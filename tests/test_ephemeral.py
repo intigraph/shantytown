@@ -3393,7 +3393,7 @@ def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_pa
     assert all(i['configured'] == 'ok' for i in hb.check(tmp_path).items)
 
 
-@pytest.mark.parametrize('moving', [False, True])
+@pytest.mark.parametrize('moving', [False, 'head', 'base'])
 def test_guarded_merge_binds_release_file_inventory_to_the_head(store, moving):
     from tests.test_release_author import files
     root, _panes, _launched = store
@@ -3405,16 +3405,25 @@ def test_guarded_merge_binds_release_file_inventory_to_the_head(store, moving):
                changed_files=1)
     reads['repos/o/n/pulls/5'] = info
     reads['repos/o/n/pulls/5/files?per_page=100'] = files()
+    info['base']['sha'] = 'c' * 40
+    reads[f'repos/o/n/compare/{"c" * 40}...{HEAD}'] = {
+        'merge_base_commit': {'sha': 'c' * 40}}
+    import base64
+    for side, sha in [('base', 'c' * 40), ('head', HEAD)]:
+        reads[f'repos/o/n/contents/pyproject.toml?ref={sha}'] = {
+            'type': 'file', 'encoding': 'base64',
+            'content': base64.b64encode(files()[0][side + '_content'].encode()).decode()}
+
     calls = []
 
     def gh(path):
         calls.append(path)
         if moving and path == 'repos/o/n/pulls/5' and calls.count(path) == 2:
-            return dict(info, head=dict(info['head'], sha='b' * 40))
+            return dict(info, **{moving: dict(info[moving], sha='b' * 40)})
         return reads[path]
 
     if moving:
-        with pytest.raises(eph.Refused, match='head moved'):
+        with pytest.raises(eph.Refused, match=f'{moving} moved'):
             cli._spawn_merge(a, rec['name'], gh=gh)
     else:
         assert cli._spawn_merge(a, rec['name'], gh=gh) == cli.OK

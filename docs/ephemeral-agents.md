@@ -1413,6 +1413,12 @@ disables the exception). They must have forge type `Bot`, use a `release-please-
 or `release-plz-` branch in the target repository itself, and supply a complete
 inventory of fewer than 100 modified files. Patches may change only version
 metadata and append changelog entries; missing or truncated patches, forks and
-implementation changes remain outside contributions. The guard rereads the head
-after fetching the files. This admits the author only: current-head CI, configured
+implementation changes remain outside contributions. The guard rereads the head and base
+after fetching the files and reads complete metadata at the immutable merge-base and
+head commits. Parsed manifests may change only their own package version; lockfile
+changes must match that package's name and old/new versions in the sibling
+manifest. Dependency versions, ambiguous package identities, duplicate JSON keys,
+and missing file contents are refused. Python `__version__` changes must be literal
+module assignments, with no trailing statements or expressions. Workspace-inherited
+versions without a concrete package version are not admitted. This admits the author only: current-head CI, configured
 review policy and outstanding change requests still apply.
