@@ -7,7 +7,7 @@ import time
 
 import pytest
 from shantytown import seeds_plate as plate, seeds_read_cache as cache
-from test_seeds_plate_projection import PROOF, fields, answer
+from test_seeds_plate_projection import PROOF, fields, answer, change_answer
 from shantytown.owner_display_cache import display_reads
 
 
@@ -25,6 +25,10 @@ def owner_wire(tmp_path, monkeypatch):
         def read(self, size):
             return json.dumps(answer(fields(title=state['title']))).encode()
     def send(request, timeout):
+        if request.get_method() == "GET":
+            response = Response()
+            response.read = lambda size: json.dumps(change_answer(request, "owner-fixture", 10)).encode()
+            return response
         with mutex:
             state['queries'] += 1
         time.sleep(.05)
@@ -196,22 +200,30 @@ def test_disabled_display_tier_reads_current_fields(owner_wire, monkeypatch):
         assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'after rollback'
 
 
-def test_own_write_during_projection_prevents_display_publication(owner_wire, monkeypatch):
+def test_own_write_during_projection_retries_without_old_generation_publication(owner_wire, monkeypatch):
     original = plate._project_fields
-    once = []
+    observations = []
     def overlap(*args, **kwargs):
         result = original(*args, **kwargs)
-        if not once:
-            once.append(True)
+        observations.append(owner_wire['title'])
+        if len(observations) == 1:
+            owner_wire['title'] = 'post-write observation'
             cache.invalidate_stale()
         return result
     monkeypatch.setattr(plate, '_project_fields', overlap)
     with display_reads():
-        plate.owner_rows(PROOF, 'worker').exact()
+        assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'post-write observation'
+    assert observations == ['actual work', 'post-write observation']
     clear_exact_entries()
-    owner_wire['title'] = 'post-write observation'
+    before = owner_wire['queries']
     with display_reads():
         assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'post-write observation'
+    assert owner_wire['queries'] > before  # The write invalidated the old display generation.
+    clear_exact_entries()
+    before = owner_wire['queries']
+    with display_reads():
+        assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'post-write observation'
+    assert owner_wire['queries'] == before  # Fresh display admission can now publish.
 
 
 def test_custom_shape_guard_is_never_borrowed_from_a_display_hit(owner_wire):
