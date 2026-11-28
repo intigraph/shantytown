@@ -69,6 +69,7 @@ def test_all_display_fields_and_dependency_classification(monkeypatch):
         "rank": None, "due_at": None, "created_at": None,
         "labels": ("blocked:external",), "revision": None, "agent_context": None, "lane": None,
         "issue_type": None, "unblocks": None, "default": None, "expires_at": None,
+        "tx": None,
     }
     assert len(calls) == 1
     assert "LIMIT 10000" in calls[0] and "schema.org/parentItem" not in calls[0]

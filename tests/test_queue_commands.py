@@ -152,8 +152,9 @@ def test_old_receipt_scope_digest_is_unchanged_by_additive_lane_field():
     from shantytown.dispatch_binding import task_digest, digest
     item = WorkItem('test-1', title='original task', rank='1', lane='now')
     original = {k: v for k, v in asdict(item).items() if k not in {
-        'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane'}}
+        'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane', 'tx'}}
     assert task_digest(item) == digest(original)
+    assert task_digest(replace(item, tx=42)) == digest(original)
     assert task_digest(replace(item, rank='2')) != task_digest(item)
 
 
