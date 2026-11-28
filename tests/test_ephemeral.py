@@ -3391,3 +3391,32 @@ def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_pa
     eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
     assert checked_files() == {paths[live['name']]}
     assert all(i['configured'] == 'ok' for i in hb.check(tmp_path).items)
+
+
+@pytest.mark.parametrize('moving', [False, True])
+def test_guarded_merge_binds_release_file_inventory_to_the_head(store, moving):
+    from tests.test_release_author import files
+    root, _panes, _launched = store
+    a, rec, reads = _guarded(root)
+    a.dry_run = True
+    info = _pr(author_association='NONE', user={'type': 'Bot', 'login': 'github-actions[bot]'},
+               head={'sha': HEAD, 'ref': 'release-please--branches--main',
+                     'repo': {'full_name': 'o/n'}}, base={'repo': {'full_name': 'o/n'}},
+               changed_files=1)
+    reads['repos/o/n/pulls/5'] = info
+    reads['repos/o/n/pulls/5/files?per_page=100'] = files()
+    calls = []
+
+    def gh(path):
+        calls.append(path)
+        if moving and path == 'repos/o/n/pulls/5' and calls.count(path) == 2:
+            return dict(info, head=dict(info['head'], sha='b' * 40))
+        return reads[path]
+
+    if moving:
+        with pytest.raises(eph.Refused, match='head moved'):
+            cli._spawn_merge(a, rec['name'], gh=gh)
+    else:
+        assert cli._spawn_merge(a, rec['name'], gh=gh) == cli.OK
+    assert calls.count('repos/o/n/pulls/5') == 2
+    assert 'repos/o/n/pulls/5/files?per_page=100' in calls

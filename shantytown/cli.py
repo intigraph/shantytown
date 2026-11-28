@@ -4173,8 +4173,16 @@ def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None
               if sha else [])
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
+    from .release_author import release_identity
+    release_files = None
+    if release_identity(info, repo, cfg.ephemeral.release_bots):
+        release_files = gh(f"repos/{repo}/pulls/{pr}/files?per_page=100")
+        # Bind file evidence to the same head; a moving PR never grants authority.
+        if (gh(f"repos/{repo}/pulls/{pr}").get("head") or {}).get("sha") != sha:
+            raise eph.Refused("the PR head moved while reading release files")
     if why := eph.merge_gate(rec, head, info, reviews, checks, verdict,
-                             review_mode=_spawn_review_mode(a, repo, reader=review_reader)):
+                             review_mode=_spawn_review_mode(a, repo, reader=review_reader),
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots):
         raise eph.Refused(why)
     if a.dry_run:
         print(f"would merge {repo}#{pr} at {head}")
