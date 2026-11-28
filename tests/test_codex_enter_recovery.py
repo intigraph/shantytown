@@ -38,15 +38,20 @@ def test_exact_owned_capture_recovers_once_without_resending_body(tmp_path, monk
 
 
 @pytest.mark.parametrize('flag', [None, '', '0', 'true', 'unknown'])
-def test_default_off_and_invalid_flags_never_retry(tmp_path, monkeypatch, flag):
+@pytest.mark.parametrize('busy', [False, True])
+def test_default_off_and_invalid_flags_preserve_main_retry(tmp_path, monkeypatch, flag, busy):
     if flag is None:
         monkeypatch.delenv('SHANTY_CODEX_ENTER_RETRY', raising=False)
     else:
         monkeypatch.setenv('SHANTY_CODEX_ENTER_RETRY', flag)
-    panes, calls = launch(tmp_path, monkeypatch)
+    from shantytown.codex_submission_trace import Trace
+    # OFF must not depend on retention, even if diagnostic storage fails.
+    monkeypatch.setattr(Trace, 'capture', lambda *a, **k: None)
+    frame = ('Working (1s • esc to interrupt)\n' + OWNED) if busy else OWNED
+    panes, calls = launch(tmp_path, monkeypatch, frame, recover=False)
     with pytest.raises(tmux.PaneSubmissionUnverified):
         panes._send('st-eph-task-abc123', BODY)
-    assert [c[-1] for c in keys(calls)] == [BODY, 'Enter']
+    assert [c[-1] for c in keys(calls)] == [BODY, 'Enter', 'Tab' if busy else 'Enter']
 
 
 @pytest.mark.parametrize('frame', [

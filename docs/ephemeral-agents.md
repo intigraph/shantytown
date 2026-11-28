@@ -1381,7 +1381,10 @@ are recorded by exception type; storage errors warn without changing delivery.
 Files are created exclusively with mode 0600; appends reject replaced, linked
 or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
 
-Ephemeral Enter recovery is **off by default**. `SHANTY_CODEX_ENTER_RETRY=1`
+The retained-frame retry gate is **off by default**. With the flag unset or
+any value other than `1`, ephemeral launches keep main's existing one
+owned-composer Enter/Tab retry, independent of trace retention.
+`SHANTY_CODEX_ENTER_RETRY=1`
 permits one extra Enter only when a fresh, retained, untruncated `retry-check`
 frame proves the complete same body still fills the composer, with no busy
 state or follow-up queue and positive current Codex identity. A placeholder,

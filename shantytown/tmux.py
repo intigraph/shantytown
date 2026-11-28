@@ -1109,10 +1109,10 @@ class Tmux:
     def _verify_codex_submission(self, pane: str, text: str, before: str, *, deadline=None, native_probe=None, trace=None) -> None:
         from . import triage
         was_busy = _codex_submission_busy(before)
-        # Ephemeral recovery is an opt-in experiment; ordinary crew delivery
-        # keeps its existing owned-composer retry behavior.
+        # The experiment adds a retained-frame gate; flag OFF preserves
+        # the existing owned-composer retry for launches and crew alike.
         launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
-        retry_enabled = not launch or os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
+        guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         def observed(screen):
@@ -1158,7 +1158,7 @@ class Tmux:
                 if seen:
                     return
                 break
-            if (retry_enabled and (not launch or attempt == 0)
+            if ((not guarded_retry or attempt == 0)
                     and attempt + 1 < _CODEX_ATTEMPTS and time.monotonic() < deadline
                     and _codex_owned_input(screen, text)):
                 # Submit only the exact body we own. Busy Codex queues with
@@ -1176,7 +1176,7 @@ class Tmux:
                 if not self._confirmed_codex(pane, self.foreground(pane)):
                     break
                 busy = _codex_submission_busy(screen)
-                if launch:
+                if guarded_retry:
                     # A retained fresh frame, not an old placeholder or suffix,
                     # must prove whole-body custody before the one extra Enter.
                     row = trace.capture('retry-check', self.capture) if trace else None
@@ -1196,7 +1196,7 @@ class Tmux:
                                              "Tab" if busy else "Enter"), check=True)
                     retry_outcome = 'sent'
                 finally:
-                    if launch:
+                    if guarded_retry and trace:
                         trace.capture('retry-enter-sent', self.capture, key='Enter',
                                       outcome=retry_outcome)
                 was_busy = busy
