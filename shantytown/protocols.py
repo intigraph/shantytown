@@ -306,6 +306,9 @@ class WorkItem:
     unblocks: str | None = None
     default: str | None = None
     expires_at: str | None = None
+    # Source transaction of this exact read, when supplied by the transport.
+    # This is observation metadata, never a later head or a freshness proof.
+    tx: int | None = None
 
 
 @runtime_checkable

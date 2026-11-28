@@ -79,6 +79,25 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
 
+    def _read_tx(self, result) -> int | None:
+        """Best-effort source cut from THIS SDK reply, not a separate watermark.
+
+        Native push reads emit this bounded diagnostic beside their row. Other
+        transports, cached stdout, changed formats and ambiguous replies remain
+        UNKNOWN. It annotates observation only; admission never consults it.
+        """
+        text = result.stderr
+        if not isinstance(text, str) or len(text) > 8192:
+            return None
+        values = []
+        for line in text.splitlines():
+            match = re.fullmatch(
+                r'sd: push read source tx ([0-9]{1,20}), local tx [0-9]{1,20}, '
+                r'freshness bound <= [0-9]{1,20} ms', line)
+            if match:
+                values.append(int(match[1]))
+        return values[0] if len(values) == 1 and values[0] <= 18446744073709551615 else None
+
     _tool = "sd"
 
     def create(self, title: str, **fields):
