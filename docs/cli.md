@@ -664,6 +664,25 @@ An external status bar needs a handful of values out of shantytown. It gets them
 commands that already answer those questions**, never as new subcommands: the count is the thesis,
 and "something wants to poll this" does not earn a slot.
 
+For callers declaring `QUIPU_AGENT=shanty-status`, plain `crew` and
+`crew --count` read a shared, display-only observation published by `tend`.
+After supervision finishes and admission locks are released, tend reuses its
+resolved registry census, panes and runtime and obtains the canonical crew
+work/cycle verdicts, including peer coverage, at most once per 300 seconds.
+The bounded read has a 15-second deadline; a failed attempt also consumes that
+publication interval. Roster rows and busy/total counts come from the same
+complete observation. The snapshot is scoped to deployment, registry, tracker,
+endpoint/graph/namespace/audience and source generation, never the bar session.
+
+The output includes its original sample time and age. At 300 seconds it is
+explicitly `STALE`; a missing, partial or 30-minute-old observation is `UNKNOWN`
+and exits nonzero. Readers never refresh it or fall back to a live tracker read.
+A failed producer retains the previous complete observation without renewing its
+age. These observations are in the private local cache, not decision evidence:
+interactive crew, governor, admission and the existing display-snapshot peer
+protocol retain their current read paths and freshness contracts. Inbox/anchor
+refresh policy is unchanged.
+
 ```
 $ st anchor --short
 aegis-1o3g
