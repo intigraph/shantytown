@@ -35,7 +35,7 @@
       "kind": "interface",
       "source": "shantytown/config.py",
       "subject": "http://aegis.gastown.local/ontology/code/shantytown/shantytown%2Fconfig.py",
-      "summary": "Configuration resolves shantytown.toml and declared env settings; only an absent file keeps defaults. Invalid declarations or read errors refuse. Scheduler, harness, inbox and escalation settings select explicit adapters; inbox operators are never sender claims; jobs name a Quipu graph, gate timed files. Optional ephemeral job profiles bind tools, skills, connectors and verdicts; anonymous job readers stay isolated. Per-job-type limits override lifetime/turn bounds and cap concurrency; queue TTL flags stale tickets. Per-harness slot caps sit under the host cap, per-harness models go on job cards; opt-in per-track shares weight the spawn queue. Unknown jobs or tracks, reserved fields and malformed values refuse. Recruitment launch readiness is a strict default-false boolean. Review enqueue defaults OFF and needs an absolute controller-selected adapter argv. Attended enqueue needs an explicit controller UID and private absolute custody directory; protected-job policy is separate.",
+      "summary": "Configuration resolves shantytown.toml and declared env settings; absent files keep defaults, invalid or unreadable files refuse. Scheduler, harness, inbox and escalation select adapters; inbox operators are not sender claims; jobs name a Quipu graph and gate timed files. Ephemeral profiles bind tools, skills, connectors and verdicts; anonymous readers stay isolated. Per-job-type limits override lifetime/turn bounds and cap concurrency; queue TTL flags stale tickets. Harness slot caps sit under the host cap; models go on job cards; opt-in per-track shares weight the spawn queue. Unknown jobs or tracks, reserved fields and malformed values refuse. Recruitment launch readiness is a strict default-false boolean. Review enqueue defaults OFF and needs an absolute controller-selected adapter argv. Attended enqueue needs an explicit controller UID and private absolute custody directory; protected-job policy is separate. ephemeral.release_bots bounds validated release-author identities.",
       "source_sha256": "313b43e85d199148f2765b5755d94670c33bd33813f3c3dc08071fdb12f65aac",
       "properties": {
         "interfaceKind": "file-format",
@@ -84,7 +84,7 @@
       "source": "docs/configuration.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
       "summary": "Review root discovery, backend selection and declared settings before changing deployment configuration. The ranking advisory supports a named board-metrics query and preserves UNKNOWN for incomplete coverage.",
-      "source_sha256": "61d402884f0c48f11a3189b6f0d5af18fff67e490171fc2e0b97acd054905aef",
+      "source_sha256": "78ededf8ffd98add225eec37d897b1e19639709ea898761e4c1c6eeb5bce526f",
       "properties": {
         "startHereOrder": 2
       }
