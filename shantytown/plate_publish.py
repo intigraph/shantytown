@@ -126,6 +126,9 @@ def publish_id(
     session: str | None = None,
     _now: float | None = None,
     title: str | None = None,
+    source: str | None = None,
+    revision: int | None = None,
+    tx: int | None = None,
 ) -> bool:
     """[`publish`] for a caller that holds an ID rather than a WorkItem.
 
@@ -146,6 +149,8 @@ def publish_id(
         # empty, when unknown: a reader keyed on "item" is unaffected.
         if title:
             payload["title"] = title
+        if source is not None:
+            payload.update(source=source, revision=revision, tx=tx)
         path = plate_path(root, agent)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Same directory as the target: os.replace is only atomic within a

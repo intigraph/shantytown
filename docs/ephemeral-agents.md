@@ -64,6 +64,23 @@ non-executable. Source tests use synthetic enrollment, forge and launcher
 fixtures with real signatures, SQLite state, planner, ledger and cards; they
 do not prove a deployed event-to-review launch.
 
+## Spawn attribution
+
+After writing the job ledger, spawn publishes `crew/<job>/plate.json` before
+launching the harness. It carries the job's item, `source: "spawn"`, the revision
+and transaction available from the existing item read, and the job's session
+when known. Unavailable revision/transaction values remain `null`; a later
+watermark is never substituted for the transaction of that read. The
+controller's harness session is never stamped onto the job's plate.
+
+An isolated job uses its own metadata root. The existing protected launch
+boundary projects only the manifest-matching spawn observation into that root
+before dropping UID. The new observation is root-owned and readable by the job,
+like its existing immutable card; controller paths, credentials and environment
+are not copied. Missing, malformed or foreign observation data abstains, and a
+publication failure does not change launch admission. Dry runs publish nothing.
+This is observability data, not a new authorization or freshness proof.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)

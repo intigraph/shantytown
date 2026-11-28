@@ -3390,3 +3390,41 @@ def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_pa
     eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
     assert checked_files() == {paths[live['name']]}
     assert all(i['configured'] == 'ok' for i in hb.check(tmp_path).items)
+
+
+def test_spawn_publishes_its_item_before_launch_without_spawner_session(store, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import plate_publish
+    root, panes, launched = store
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'controller-session')
+    item = SimpleNamespace(id='it-1', title='fixture', status='open',
+                           description='', revision=17, tx=42)
+    monkeypatch.setattr(cli, '_tracker', lambda _: SimpleNamespace(get=lambda _: item))
+    observed = []
+    def at_launch(a):
+        rec, = eph.records(root)
+        payload = json.loads(plate_publish.plate_path(root, rec['name']).read_text())
+        assert payload['item'] == rec['item'] == 'it-1'
+        assert payload['source'] == 'spawn'
+        assert payload['revision'] == 17 and payload['tx'] == 42
+        assert payload['session'] is None
+        assert plate_publish.read(root, rec['name'], session='actual-job-session') == 'it-1'
+        observed.append(payload)
+    panes.behaviour['during'] = at_launch
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    assert len(observed) == 1
+
+
+def test_spawn_plate_bookkeeping_failure_does_not_refuse_launch(store, monkeypatch):
+    from shantytown import plate_publish
+    root, panes, launched = store
+    monkeypatch.setattr(plate_publish, 'publish_id', lambda *a, **kw: False)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    assert len(launched) == 1
+
+
+def test_spawn_dry_run_does_not_publish_plate(store):
+    root, panes, launched = store
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1', '-n') == cli.OK
+    assert not list((root / 'crew').glob('*/plate.json'))
+    assert not launched

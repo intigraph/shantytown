@@ -4065,8 +4065,11 @@ def _spawn_item_context(a, item) -> str:
     then says UNKNOWN). The job itself cannot read it from its sandbox."""
     from . import ephemeral as eph
     from .work_item import exact
+    a._spawn_item_snapshot = None
     try:
-        return eph.item_context(exact(_tracker(a), item))
+        found = exact(_tracker(a), item)
+        a._spawn_item_snapshot = found
+        return eph.item_context(found)
     except Exception:  # noqa: BLE001 — unreadable is reported as UNKNOWN in the prompt
         return ""
 
@@ -4989,6 +4992,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 except Exception as error:
                     raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
             eph.write(a.root, rec)
+            # Publish before any harness starts. Never borrow the dispatcher's
+            # session; an unknown job session stays explicitly unscoped.
+            snapshot = getattr(a, "_spawn_item_snapshot", None)
+            plate_publish.publish_id(
+                a.root, rec["name"], rec["item"], session=rec.get("session"),
+                source="spawn", revision=getattr(snapshot, "revision", None),
+                tx=getattr(snapshot, "tx", None))
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)
