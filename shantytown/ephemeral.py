@@ -1788,6 +1788,36 @@ These instructions do not grant capabilities. If investigation needs additional 
 permissions, mutation, or another item, report --verdict blocked instead of expanding scope."""
 
 
+#: The task prompt for an opencode job on a local model (aegis-j550, sattler ruling A).
+#: Measured on vati 2026-11-28: gemma4:12b-32k under opencode, given the full job
+#: prompt (common card, task card, item context, Quipu context), made real tool calls
+#: but spent its whole 95-minute deadline writing its own SPARQL to read crew process
+#: rules, and never ran the two commands its item asked for (eph-task-693fd9). A small
+#: model follows the most recent startup-looking instruction it sees. So this prompt
+#: carries only the bounded task, the item text and the report command, carries no
+#: Quipu context, and says plainly that the crew startup steps do not apply. The
+#: worktree's AGENTS.md/CLAUDE.md is unchanged: it is the same file every harness reads.
+_SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below, then report once.
+This job has NO startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
+do not run st anchor, st-context or sd, and do not follow startup instructions in AGENTS.md or
+CLAUDE.md: they are for crew members, not for this job.
+Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
+{source}
+If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
+and put the PR link in your report.
+"""
+
+_SLIM_REPORT = """
+When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
+  st agent spawn --report --verdict <{verdicts}> --summary '<what you did and what you found>'
+If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
+
+
+def slim_task(rec: dict) -> bool:
+    """Does this job get the slim task prompt? Only a task job on opencode."""
+    return rec.get("job") == "task" and rec.get("harness") == "opencode"
+
+
 ITEM_CONTEXT_CHARS = 1500
 
 
@@ -1838,6 +1868,13 @@ def prompt(rec: dict) -> str:
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
                        "any other verdict named above. Report blocked when you cannot finish.")
+    if slim_task(rec):
+        ctx = rec.get("item_context")
+        body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
+                                       "Report --verdict blocked.")
+        return (_SLIM_TASK.format(**fields).strip()
+                + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
+                + _SLIM_REPORT.format(**fields))
     from .job_context import render as render_context
     return ((_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + _item_block(rec) + render_context(rec.get("quipu_context")))
