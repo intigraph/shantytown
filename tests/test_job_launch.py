@@ -19,7 +19,8 @@ def metadata(capability, tmp_path, monkeypatch):
     from shantytown import job_metadata
     spec, _, _ = capability
     digest = jobs.load(spec['principal'])[1]
-    spec = dict(spec, root=str(tmp_path / 'stores' / spec['principal']))
+    # Substitute only native ownership numbers for this unprivileged metadata fixture.
+    spec = dict(spec, root=str(tmp_path / 'stores' / spec['principal']), gid=os.getgid())
     monkeypatch.setattr(job_metadata, 'BASE', tmp_path / 'stores')
     monkeypatch.setattr(jobs, 'load', lambda _: (spec, digest))
     monkeypatch.setattr(jobs, 'inventory', lambda: [(spec, digest)])
@@ -778,3 +779,167 @@ def test_launch_renderer_refuses_a_reviewed_but_mixed_controller_inventory(capab
         render(jobs.BASE, path, output, catalog_sha256=hashlib.sha256(raw).hexdigest(),
             bindings_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     assert not output.exists()
+
+
+def test_spawn_plate_projects_into_the_isolated_job_root(metadata, monkeypatch):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER  # Actual unprivileged fixture file owner.
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    assert plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                                    session='job-session', source='spawn', revision=17, tx=42)
+    module.verify(spec)
+    module._read_plate(spec, plate_publish.plate_path(spec['controller_root'], spec['principal']),
+                       spec['controller_uid'], private_root=True)
+    assert module.publish_spawn_plate(spec)
+    target = plate_publish.plate_path(spec['root'], spec['principal'])
+    data = json.loads(target.read_text())
+    assert data['source'] == 'spawn' and data['revision'] == 17 and data['tx'] == 42
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert target.stat().st_gid == spec['gid']
+    assert plate_publish.read(spec['root'], spec['principal'], session='job-session') == 'item-1'
+    assert plate_publish.read(spec['root'], spec['principal'], session='foreign-session') is None
+    module.verify(spec)
+    assert module.prepare(spec['principal'], digest) == 'UNCHANGED'
+
+
+@pytest.mark.parametrize('fault', ['item', 'source', 'revision', 'session', 'symlink', 'foreign-owner',
+                                 'malformed', 'deep-json', 'zero-revision', 'fifo'])
+def test_isolated_spawn_plate_never_adopts_a_foreign_binding(metadata, fault):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=17, tx=42)
+    source = plate_publish.plate_path(spec['controller_root'], spec['principal'])
+    if fault == 'symlink':
+        raw = source.read_text(); source.unlink()
+        other = source.with_name('other'); other.write_text(raw); source.symlink_to(other)
+    elif fault == 'foreign-owner':
+        spec['controller_uid'] += 1
+    elif fault == 'fifo':
+        source.unlink()
+        os.mkfifo(source, mode=0o600)
+    elif fault == 'malformed':
+        source.write_text('{')
+    elif fault == 'deep-json':
+        source.write_text('[' * 1500 + ']' * 1500)
+    else:
+        data = json.loads(source.read_text())
+        data['revision' if fault == 'zero-revision' else fault] = {
+            'item': 'foreign-item', 'source': 'anchor', 'revision': True,
+            'session': 'x' * 257, 'zero-revision': 0}[fault]
+        source.write_text(json.dumps(data))
+    assert not module.publish_spawn_plate(spec)
+    assert not plate_publish.plate_path(spec['root'], spec['principal']).exists()
+    module.verify(spec)
+
+
+def test_admitted_launch_projects_own_plate_before_harness_execution(metadata, monkeypatch):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=17, tx=None)
+    original = jobs.protected
+    monkeypatch.setattr(jobs, 'protected', lambda path, **kw:
+                        None if Path(path) == Path(jobs.__file__).absolute() else original(path, **kw))
+    monkeypatch.setenv('SUDO_UID', str(spec['controller_uid']))
+    calls = []
+    monkeypatch.setattr(jobs, 'check_native', lambda *a, **kw: calls.append('native'))
+    monkeypatch.setattr(jobs, 'probe', lambda *a: calls.append('own-key'))
+    monkeypatch.setattr(jobs, 'consume', lambda *a: calls.append('consume'))
+    def execute(bound):
+        assert plate_publish.read(bound['root'], bound['principal']) == 'item-1'
+        data = json.loads(plate_publish.plate_path(bound['root'], bound['principal']).read_text())
+        assert data['revision'] == 17 and data['tx'] is None and data['session'] is None
+        calls.append('execute')
+    monkeypatch.setattr(jobs, 'execute', execute)
+    # Real execute never returns (execve); this fixture returns without running a harness.
+    assert jobs.main(['launch', spec['principal'], digest]) is None
+    assert calls == ['native', 'own-key', 'consume', 'execute']
+
+
+def test_isolated_spawn_plate_missing_source_abstains_without_mutating_inventory(metadata):
+    module, spec, digest = metadata
+    module.prepare(spec['principal'], digest)
+    assert not module.publish_spawn_plate(spec)
+    module.verify(spec)
+
+
+def test_isolated_spawn_plate_failed_write_retains_valid_metadata(metadata, monkeypatch):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=None, tx=None)
+    monkeypatch.setattr(plate_publish, 'publish_id', lambda *a, **kw: False)
+    assert not module.publish_spawn_plate(spec)
+    module.verify(spec)  # A failed observation cannot poison the immutable store.
+
+
+def test_isolated_plate_is_job_readable_even_with_private_launcher_umask(metadata):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    previous = os.umask(0o077)
+    try:
+        module.prepare(spec['principal'], digest)
+        plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                                 source='spawn', revision=17, tx=42)
+        assert module.publish_spawn_plate(spec)
+    finally:
+        os.umask(previous)
+    plate = plate_publish.plate_path(spec['root'], spec['principal'])
+    assert plate.stat().st_mode & 0o777 == 0o640
+    assert plate.stat().st_gid == spec['gid']
+    assert plate.parent.stat().st_mode & 0o777 == 0o750
+    assert plate.parent.stat().st_gid == spec['gid']
+    for parent in (Path(spec['root']), plate.parent.parent):
+        assert parent.stat().st_mode & 0o777 == 0o755
+    module.verify(spec)
+
+
+def test_isolated_plate_does_not_repair_existing_private_metadata(metadata):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=17, tx=42)
+    crew = Path(spec['root']) / 'crew'
+    crew.chmod(0o700)
+    assert not module.publish_spawn_plate(spec)
+    assert crew.stat().st_mode & 0o777 == 0o700
+    module.verify(spec)
+
+
+def test_rejected_uid_reservation_cannot_overwrite_a_live_job_plate(metadata, monkeypatch):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=17, tx=42)
+    original = jobs.protected
+    monkeypatch.setattr(jobs, 'protected', lambda path, **kw:
+                        None if Path(path) == Path(jobs.__file__).absolute() else original(path, **kw))
+    monkeypatch.setenv('SUDO_UID', str(spec['controller_uid']))
+    monkeypatch.setattr(jobs, 'check_native', lambda *a, **kw: None)
+    monkeypatch.setattr(jobs, 'probe', lambda *a: None)
+    def refused(*a):
+        raise IdentityError('fixture: slot already consumed')
+    monkeypatch.setattr(jobs, 'consume', refused)
+    monkeypatch.setattr(jobs, 'execute', lambda *a: pytest.fail('harness executed'))
+    assert jobs.main(['launch', spec['principal'], digest]) == 1
+    assert not plate_publish.plate_path(spec['root'], spec['principal']).exists()

@@ -64,6 +64,23 @@ non-executable. Source tests use synthetic enrollment, forge and launcher
 fixtures with real signatures, SQLite state, planner, ledger and cards; they
 do not prove a deployed event-to-review launch.
 
+## Spawn attribution
+
+After writing the job ledger, spawn publishes `crew/<job>/plate.json` before
+launching the harness. It carries the job's item, `source: "spawn"`, the revision
+and transaction available from the existing item read, and the job's session
+when known. Unavailable revision/transaction values remain `null`; a later
+watermark is never substituted for the transaction of that read. The
+controller's harness session is never stamped onto the job's plate.
+
+An isolated job uses its own metadata root. The existing protected launch
+boundary projects only the manifest-matching spawn observation into that root
+before dropping UID. The new observation is root-owned and readable by the job's dedicated group;
+other job UIDs cannot read it. Existing metadata permissions are not repaired; controller paths, credentials and environment
+are not copied. Missing, malformed or foreign observation data abstains, and a
+publication failure does not change launch admission. Dry runs publish nothing.
+This is observability data, not a new authorization or freshness proof.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)
@@ -1369,6 +1386,32 @@ under the excluded cache directory with known owners. Native isolated Python
 bypasses their bytecode through its separate cache prefix; the poisoned-bytecode
 control includes both ordinary and pytest-tagged poison. Arbitrary source,
 untagged bytecode, unknown tag text and redirects still refuse.
+
+### Codex launch observation
+
+Codex ephemeral submissions retain default-on, private diagnostic traces under
+`ephemeral/<job>.submission-<random-id>.jsonl` in the configured runtime root.
+Normally each trace has three records: `paste-end`, `enter-sent` (including the
+actual key, which can be Tab), and `verify` (observed or unverified). Each
+record includes UTC and monotonic timestamps, pane identity and the submitted
+body's SHA256, plus at most the last 16 KiB of the captured pane. Capture errors
+are recorded by exception type; storage errors warn without changing delivery.
+Files are created exclusively with mode 0600; appends reject replaced, linked
+or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
+
+The retained-frame retry gate is **off by default**. With the flag unset or
+any value other than `1`, ephemeral launches keep main's existing one
+owned-composer Enter/Tab retry, independent of trace retention.
+`SHANTY_CODEX_ENTER_RETRY=1`
+permits one extra Enter only when a fresh, retained, untruncated `retry-check`
+frame proves the complete same body still fills the composer, with no busy
+state or follow-up queue and positive current Codex identity. A placeholder,
+clipped body, capture/storage error or unknown state refuses recovery. The
+`retry-enter-sent` frame records the additional key, followed by final `verify`
+(at most five records total). The body is never resent, the existing deadline
+is unchanged, and unsuccessful recovery still fails as unverified. Ordinary
+crew sends retain their existing owned-composer Enter/Tab retry behavior.
+This flag is experimental; source publication does not enable it.
 
 ## Codex jobs refuse interactive approval
 
