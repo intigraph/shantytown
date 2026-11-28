@@ -643,6 +643,10 @@ def test_gh28_every_bd_list_or_ready_asks_for_everything():
         # bd ONLY. `pipx list --json` and friends are other tools with other
         # contracts; this guard is about the one that truncates silently.
         for m in re.finditer(r'(?:"bd"|_bd|\bbd_json)[^\n]{0,120}?"(ready|list)"', text):
+            # Scoped dependency-edge reads are not queue lists; sd dep list
+            # has no --limit option. Keep auditing every top-level list/ready.
+            if re.fullmatch(r'_bd_for\([^,]+,\s*"dep",\s*"list"', m.group(0)):
+                continue
             window = text[m.start():m.start() + 300]
             if '--limit' not in window:
                 offenders.append(f"{py.name}: {m.group(0)[:70]}")

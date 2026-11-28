@@ -7,7 +7,7 @@ import pytest
 from shantytown import cli
 from shantytown.dispatch import DeferRefused, DeferUnconfirmed
 from shantytown.sd import SdTracker
-from test_defer_timeout import PartialBr, dispatcher
+from test_defer_timeout import PartialBr, dispatcher as base_dispatcher
 
 
 class Seeds(PartialBr, SdTracker):
@@ -33,6 +33,12 @@ class Seeds(PartialBr, SdTracker):
                     if self.edge and self.observe else [])
             return subprocess.CompletedProcess(args, 0, json.dumps(rows), '')
         return super()._bd_for(item_id, *args)
+
+
+def dispatcher(tmp_path, tracker):
+    result = base_dispatcher(tmp_path, tracker)
+    result.dependency_defer = tracker.defer_dependency
+    return result
 
 
 def defer(tmp_path, tracker, **kwargs):
@@ -88,3 +94,25 @@ def test_cli_reports_dependency_not_label_deferral(tmp_path, monkeypatch, capsys
     out = capsys.readouterr().out
     assert 'recorded and verified dependency item-1 waits for item-2' in out
     assert 'deferred as blocked:bead' not in out
+
+
+def test_cli_injects_native_edge_writer_without_widening_tracker(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import actor_identity, dispatch_binding, queue_policy
+    tracker = Seeds()
+    base = base_dispatcher(tmp_path, tracker)
+    monkeypatch.setattr(cli, '_registry', lambda _: base.registry)
+    monkeypatch.setattr(cli, '_tracker', lambda _: tracker)
+    monkeypatch.setattr(cli, '_panes', lambda _: base.panes)
+    monkeypatch.setattr(cli, '_dispatch_gate', lambda _: None)
+    monkeypatch.setattr(cli, '_handoff_advisor', lambda _: None)
+    monkeypatch.setattr(cli, '_me', lambda _: 'worker')
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: None)
+    monkeypatch.setattr(dispatch_binding, 'binding_for', lambda *_: None)
+    monkeypatch.setattr(queue_policy, 'enabled', lambda _: False)
+    monkeypatch.setattr(queue_policy, 'setting', lambda *_: None)
+    wired = cli._wire(SimpleNamespace(root=tmp_path))
+    result = wired.defer('item-1', 'bead', 'resume_when: closed:item-2',
+                         dependency_reason='Required tested code path')
+    assert result.dependency == 'item-2'
+    assert tracker.edge and tracker.row['status'] == 'open'

@@ -570,12 +570,14 @@ class Plan:
 class Dispatcher:
     def __init__(self, registry: Registry, tracker: Tracker, panes: Panes,
                  governor=None, sender: str | None = None, audit=None, handoff=None,
-                 binding=None):
+                 binding=None, dependency_defer=None):
         self.registry = registry
         self.tracker = tracker
         self.panes = panes
         self.handoff = handoff
         self.binding = binding
+        # Optional native edge writer, composed independently of Tracker.
+        self.dependency_defer = dependency_defer
         # WHO IS DISPATCHING (aegis-5vxmz). None means "could not establish", and
         # that stays BARE — see attribution.attribute. Injected rather than read
         # from the environment here because a Dispatcher constructed in a test or
@@ -1071,11 +1073,10 @@ class Dispatcher:
             raise DeferRefused("existing notes have multiple resume markers; name one new condition or pass --until")
         active = (Condition("date", until) if until and (not written or marker.kind == "date")
                   else marker if marker else Condition("date", date) if date else None)
-        from .sd import SdTracker
-        native_bead = kind == "bead" and isinstance(self.tracker, SdTracker)
+        native_bead = kind == "bead" and self.dependency_defer is not None
         if native_bead and (active is None or active.kind != "closed"):
             raise DeferRefused(
-                "Seeds bead deferral requires resume_when: closed:<blocker-id>; "
+                "Native dependency deferral requires resume_when: closed:<blocker-id>; "
                 f"a date is not a dependency. Use sd dep add {item_id} <blocker-id> "
                 "--done-when closed")
         if active is None or not active.testable() or (
@@ -1224,7 +1225,7 @@ class Dispatcher:
                 raise DeferUnconfirmed(f"{gate_target.id}: inheritance unconfirmed; no defer or retry: {exc}") from exc
         if native_bead:
             try:
-                self.tracker.defer_dependency(item_id, active.arg, reason)
+                self.dependency_defer(item_id, active.arg, reason)
             except Exception as exc:
                 raise DeferUnconfirmed(
                     f"{item_id}: native dependency deferral unconfirmed ({exc}); "
