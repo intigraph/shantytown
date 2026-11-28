@@ -10410,10 +10410,17 @@ def _cmd_crew(a) -> int:
     answered: a stamp records WHICH BYTES an agent launched with, and one we did
     not observe would be a fabricated measurement, which is worse than a blank.
     """
+    # Only the status bar consumes tend's display observation. Interactive crew,
+    # admission and peer protocols continue to require their existing reads.
+    from .tend_display import status_command
+    display_rc = status_command(a)
+    if display_rc is not None:
+        return display_rc
     if getattr(a, "display_snapshot", False):
         from .crew_display import command
         return command(a)
-    if getattr(a, "no_priority_advice", False) and (
+    if (getattr(a, "no_priority_advice", False)
+            and getattr(a, "_tend_display_inputs", None) is None) and (
             not getattr(a, "local", False) or not getattr(a, "json", False)
             or any(getattr(a, name, False) for name in ("pane_state", "count", "governor"))):
         print("  refused: --no-priority-advice requires --local --json without "
@@ -10497,15 +10504,16 @@ def _cmd_crew(a) -> int:
     cycle_stale = {who for who in cycling
                    if (_request_age.get(who) or 0) > cycle_mod.stuck_after()}
     cycling -= cycle_stale
-    panes = _panes(a)
+    supplied = getattr(a, "_tend_display_inputs", None)
+    panes = supplied[1] if supplied is not None else _panes(a)
     try:
-        agents = _registry(a).all().exact()
+        agents = supplied[0] if supplied is not None else _registry(a).all().exact()
     except Exception as e:
         print(f"  could not tell: {e}", file=sys.stderr)
         return CANNOT_TELL
     if local:
         agents = [ag for ag in agents if ag.host in (None, local)]
-    runtime = _runtime(a, panes)
+    runtime = supplied[2] if supplied is not None else _runtime(a, panes)
     # One snapshot supplies availability and the assigned-item line. A failed
     # read is unknown, never evidence that the agent has an empty plate.
     def unavailable_plate(_who):
@@ -10519,6 +10527,8 @@ def _cmd_crew(a) -> int:
                        owners=[ag.name for ag in agents], tracker=capacity_tracker)
     except Exception:
         plate = unavailable_plate
+        if supplied is not None:
+            raise ValueError("display plate incomplete") from None
     from .plate_capacity import observed_size, MAX_ACTIVE
     from functools import cache
     plate_sizes = cache(lambda who: observed_size(capacity_tracker, who))
@@ -17636,6 +17646,10 @@ def _tend_once(a, quiet: bool = False) -> int:
     # pass so it can never claim work that did not happen.
     if not a.dry_run:
         sup_mod.PassLog(Path(a.root)).record(rep)
+        # Publish after supervision and outside admission locks; display failure
+        # must never change the recovery verdict or block the next heartbeat.
+        from .tend_display import publish
+        publish(a, agents, panes, runtime)
     return OK if rep.healthy() else CANNOT_TELL
 
 
