@@ -142,7 +142,9 @@ def invalidate_stale(*, message_only=False) -> None:
     """
     scope = _PROJECTION.get()
     while scope is not None:
-        scope["failure"] = ValueError("projection invalidated by a write; start a new scope")
+        # Writes can occur in this context; restart through the existing bounded
+        # WatermarkMoved wrappers rather than escaping them as a plain error.
+        scope["failure"] = ProjectionInvalidated("projection invalidated by a write; start a new scope")
         _forget_projection(scope)
         scope = scope["parent"]
     try:
@@ -461,6 +463,10 @@ def direct_reads():
 
 class WatermarkMoved(ValueError):
     """A changed observation; owner membership changes require full restart."""
+
+
+class ProjectionInvalidated(WatermarkMoved):
+    """A local write poisoned this scope; recovery needs a new projection."""
 
 
 class StoreChanged(WatermarkMoved):

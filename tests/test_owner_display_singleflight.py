@@ -200,29 +200,30 @@ def test_disabled_display_tier_reads_current_fields(owner_wire, monkeypatch):
         assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'after rollback'
 
 
-def test_own_write_during_projection_prevents_display_publication(owner_wire, monkeypatch):
+def test_own_write_during_projection_retries_without_old_generation_publication(owner_wire, monkeypatch):
     original = plate._project_fields
-    once = []
+    observations = []
     def overlap(*args, **kwargs):
         result = original(*args, **kwargs)
-        if not once:
-            once.append(True)
+        observations.append(owner_wire['title'])
+        if len(observations) == 1:
+            owner_wire['title'] = 'post-write observation'
             cache.invalidate_stale()
         return result
     monkeypatch.setattr(plate, '_project_fields', overlap)
     with display_reads():
-        assert not plate.owner_rows(PROOF, 'worker').complete
+        assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'post-write observation'
+    assert observations == ['actual work', 'post-write observation']
     clear_exact_entries()
-    owner_wire['title'] = 'post-write observation'
-    with display_reads():
-        assert not plate.owner_rows(PROOF, 'worker').complete  # Existing failure backoff stays active.
-    from types import SimpleNamespace
-    from shantytown import seeds_read_flight
-    monotonic = time.monotonic
-    monkeypatch.setattr(seeds_read_flight, 'time',
-                        SimpleNamespace(monotonic=lambda: monotonic() + 2, sleep=time.sleep))
+    before = owner_wire['queries']
     with display_reads():
         assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'post-write observation'
+    assert owner_wire['queries'] > before  # The write invalidated the old display generation.
+    clear_exact_entries()
+    before = owner_wire['queries']
+    with display_reads():
+        assert plate.owner_rows(PROOF, 'worker').exact()[0]['title'] == 'post-write observation'
+    assert owner_wire['queries'] == before  # Fresh display admission can now publish.
 
 
 def test_custom_shape_guard_is_never_borrowed_from_a_display_hit(owner_wire):

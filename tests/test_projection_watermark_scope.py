@@ -185,3 +185,38 @@ def test_certification_cannot_switch_servers(wire):
         with pytest.raises(ValueError, match='across servers'):
             cache.certify_projection('https://other.example.test', [GRAPH], {ENTITY}, set(), 2,
                                      lambda *a, **kw: pytest.fail('sent'))
+
+
+@pytest.mark.parametrize('wrapper_name', ['_retry_owner_projection', '_retry_deferred_projection'])
+@pytest.mark.parametrize('always_write', [False, True])
+def test_write_invalidation_uses_bounded_projection_restart(wire, monkeypatch, wrapper_name, always_write):
+    from shantytown import seeds_plate
+    state, read, certify = wire
+    monkeypatch.setattr(cache.time, 'sleep', lambda _: None)
+    scopes = []
+
+    def project(*, timeout=2):
+        scopes.append(cache._PROJECTION.get())
+        value = read('same-query')
+        if always_write or len(scopes) == 1:
+            state['tx'] += 1
+            cache.invalidate_stale()
+            # Neither cached data nor certification can escape the poisoned scope.
+            with pytest.raises(ValueError, match='invalidated'):
+                read('same-query')
+        certify()
+        return value
+
+    answer = getattr(seeds_plate, wrapper_name)(project)(timeout=2)
+    assert all(a is not b for i, a in enumerate(scopes) for b in scopes[i + 1:])
+    assert cache._PROJECTION.get() is None
+    if always_write:
+        assert len(scopes) == 3
+        assert not answer.complete
+        assert answer.at_least() == []
+        assert 'invalidated' in answer.caveat
+        assert state['requests'] == ['/watermark'] * 3
+    else:
+        assert len(scopes) == 2
+        assert answer == {'value': 11}
+        assert state['requests'] == ['/watermark', '/watermark', '/changes']
