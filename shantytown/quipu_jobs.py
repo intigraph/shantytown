@@ -415,6 +415,33 @@ def declare_rows(name: str, *, host: str, owner: str, zone: str, inbox: str,
     return Declaration(decoded, turtle, body)
 
 
+def _http_error_detail(exc, request):
+    """Bound server diagnostics; never render response/request headers."""
+    limit = 1024
+    try:
+        raw = exc.read(limit + 1)
+        text = raw[:limit].decode('utf-8', errors='replace')
+    except (OSError, ValueError):
+        return f"HTTP {exc.code}: response body unavailable"
+    # A server may reflect our credential. Redact it before rendering, even
+    # when the byte bound cuts through the reflected value.
+    for name, value in request.header_items():
+        if name.lower() != 'authorization':
+            continue
+        for secret in (value, value.split(' ', 1)[-1]):
+            if not secret:
+                continue
+            text = text.replace(secret, '[redacted]')
+            if len(raw) > limit:
+                for size in range(min(len(secret) - 1, len(text)), 0, -1):
+                    if text.endswith(secret[:size]):
+                        text = text[:-size] + '[redacted]'
+                        break
+    text = ''.join(char if char.isprintable() else ' ' for char in text)
+    suffix = ' [truncated]' if len(raw) > limit else ''
+    return f"HTTP {exc.code}: {text or '(empty body)'}{suffix}"
+
+
 class JobCatalogue:
     def __init__(self, graph: str, *, root=None, server=None, timeout=10):
         self.graph, self.server, self.timeout = _iri(graph), resolve_server(server, root).rstrip('/'), timeout
@@ -446,6 +473,9 @@ class JobCatalogue:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
                 out = json.loads(response.read(MAX_BYTES))
+        except urllib.error.HTTPError as exc:
+            raise JobsUnavailable(f"write outcome unknown ({_http_error_detail(exc, req)}); "
+                                  "read back before retrying") from None
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise JobsUnavailable(f"write outcome unknown ({exc}); read back before retrying") from exc
         if not isinstance(out, dict) or out.get('error'):
@@ -482,6 +512,9 @@ class JobCatalogue:
             if len(raw) > MAX_BYTES:
                 raise JobsUnavailable("catalogue response exceeds byte bound")
             body = json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            raise JobsUnavailable(f"could not read declared job graph "
+                                  f"({_http_error_detail(exc, req)})") from None
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise JobsUnavailable("could not read declared job graph") from exc
         if not isinstance(body, dict):
