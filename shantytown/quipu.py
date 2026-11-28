@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 import warnings
@@ -72,6 +73,22 @@ def _http_error_detail(e: urllib.error.HTTPError) -> str:
     except ValueError:
         pass
     return raw.strip()[:500] or (getattr(e, "reason", "") or "(no body)")
+
+
+def safe_write_diagnostic(text: str) -> str:
+    """Keep the refusal useful without echoing credentials or URL authorities."""
+    from .jobs import mask_secrets
+    text = mask_secrets(text)
+    text = re.sub(r"(?i)https?://[^/\s<>\"']+", "[authority]", text)
+    text = "".join(char if char.isprintable() else " " for char in text)
+    return text[:1024]
+
+
+def _write_http_detail(error, request) -> str:
+    # The jobs path already bounds reads and masks reflected bearer fragments
+    # even when the byte limit cuts through the credential.
+    from .quipu_jobs import _http_error_detail as bounded_detail
+    return safe_write_diagnostic(bounded_detail(error, request))
 
 
 def _token_from_file() -> str:
@@ -902,7 +919,10 @@ class QuipuRegistry:
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise QuipuWriteRejected(str(quipu_auth.refuse(self.server, "rejected (HTTP 401)"))) from None
-            raise QuipuUnreachable(f"quipu write failed: HTTP {e.code}") from None
+            detail = _write_http_detail(e, req)
+            if 400 <= e.code < 500:
+                raise QuipuWriteRejected(f"quipu refused the write: {detail}") from None
+            raise QuipuUnreachable(f"quipu write outcome unknown: {detail}; read back before retrying") from None
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise QuipuUnreachable(f"quipu at {self.server} unreachable: {e}") from e
         if isinstance(body, dict) and body.get("error"):
@@ -961,7 +981,10 @@ class QuipuRegistry:
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise QuipuWriteRejected(str(quipu_auth.refuse(self.server, "rejected (HTTP 401)"))) from None
-            raise QuipuUnreachable(f"quipu write failed: HTTP {e.code}") from None
+            detail = _write_http_detail(e, req)
+            if 400 <= e.code < 500:
+                raise QuipuWriteRejected(f"quipu refused the write: {detail}") from None
+            raise QuipuUnreachable(f"quipu write outcome unknown: {detail}; read back before retrying") from None
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise QuipuUnreachable(f"quipu at {self.server} unreachable: {e}") from e
         if isinstance(body, dict) and body.get("error"):

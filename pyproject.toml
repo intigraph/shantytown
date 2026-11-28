@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 packages = ["shantytown"]
 
 [project.optional-dependencies]
-test = ["pytest", "rdflib>=7.1,<8", "PyYAML>=6,<7"]
+test = ["pytest", "rdflib>=7.1,<8", "PyYAML>=6,<7", "pyshacl>=0.30,<1"]
 
 [project.scripts]
 st = "shantytown.cli:main"

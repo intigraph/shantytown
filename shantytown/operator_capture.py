@@ -253,8 +253,8 @@ def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]
     """Deliver what each spooled record still owes. Returns (written, failures).
 
     A failure leaves the statement owed and the text on disk; nothing here ever
-    deletes a record. Error text is reduced to the exception class, because a
-    remote error can carry an authority URL.
+    deletes a record. Diagnostics are bounded and screened because a remote
+    error can carry credentials or an authority URL.
     """
     unreadable: list[str] = []
     keys = [key] if key else [r.key for r in records(root, unreadable)]
@@ -268,7 +268,9 @@ def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]
                     write = _default_writer(root)
                 write(record, statement)
             except Exception as error:
-                failed.append(f"{record.key} {statement}: {type(error).__name__}")
+                from .quipu import safe_write_diagnostic
+                detail = safe_write_diagnostic(str(error))
+                failed.append(f"{record.key} {statement}: {type(error).__name__}: {detail}")
                 break   # keep order: never write trackedBy before the node exists
 
             def wrote(fresh, statement=statement):
