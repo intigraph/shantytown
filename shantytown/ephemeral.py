@@ -1522,6 +1522,9 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
                 raise Refused(f"cannot resolve the git dir of {rec['workspace']} for the job sandbox")
             if own.stdout.strip() not in roots:
                 roots.append(own.stdout.strip())
+    for extra in codex_task_scratch_roots():
+        if extra not in roots:
+            roots.append(extra)
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
@@ -1532,6 +1535,40 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
 
 #: A path GIT_SSH_COMMAND can carry unquoted: git runs that value through a shell.
 _SSH_CONFIG_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
+
+
+def codex_task_scratch_roots(home: Path | None = None) -> list:
+    """Host-declared scratch directories a Codex task job must be able to write.
+
+    A host can force build scratch outside the workspace (for example a build
+    tool's forced temporary directory, or a test-fixture namespace kept off the
+    home directory). Inside the workspace-write sandbox those read as read-only,
+    so every build or guarded test fails before it starts. The host names them,
+    one absolute path per line, in ~/.config/shantytown/codex-task-writable-roots
+    ('#' starts a comment). No file means no extra roots.
+
+    Each entry must be an existing real directory: absolute, not a symlink, not
+    '/', and not inside the home directory (home, st state and the seeds config
+    stay read-only). Anything else refuses the spawn rather than widen silently.
+    """
+    base = Path(home or Path.home())
+    path = base / ".config" / "shantytown" / "codex-task-writable-roots"
+    if not path.is_file():
+        return []
+    home_real = base.resolve()
+    roots = []
+    for line in path.read_text().splitlines():
+        entry = line.split("#", 1)[0].strip()
+        if not entry:
+            continue
+        p = Path(entry)
+        if not p.is_absolute() or p != p.resolve() or not p.is_dir() or p == Path("/"):
+            raise Refused(f"codex task scratch root {entry!r} must be an existing real absolute directory")
+        if p == home_real or home_real in p.parents:
+            raise Refused(f"codex task scratch root {entry!r} is inside the home directory")
+        if str(p) not in roots:
+            roots.append(str(p))
+    return roots
 
 
 def codex_job_ssh_command(home: Path | None = None) -> str | None:
