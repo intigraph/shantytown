@@ -19,7 +19,8 @@ def metadata(capability, tmp_path, monkeypatch):
     from shantytown import job_metadata
     spec, _, _ = capability
     digest = jobs.load(spec['principal'])[1]
-    spec = dict(spec, root=str(tmp_path / 'stores' / spec['principal']))
+    # Substitute only native ownership numbers for this unprivileged metadata fixture.
+    spec = dict(spec, root=str(tmp_path / 'stores' / spec['principal']), gid=os.getgid())
     monkeypatch.setattr(job_metadata, 'BASE', tmp_path / 'stores')
     monkeypatch.setattr(jobs, 'load', lambda _: (spec, digest))
     monkeypatch.setattr(jobs, 'inventory', lambda: [(spec, digest)])
@@ -795,7 +796,8 @@ def test_spawn_plate_projects_into_the_isolated_job_root(metadata, monkeypatch):
     target = plate_publish.plate_path(spec['root'], spec['principal'])
     data = json.loads(target.read_text())
     assert data['source'] == 'spawn' and data['revision'] == 17 and data['tx'] == 42
-    assert target.stat().st_mode & 0o777 == 0o644
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert target.stat().st_gid == spec['gid']
     assert plate_publish.read(spec['root'], spec['principal'], session='job-session') == 'item-1'
     assert plate_publish.read(spec['root'], spec['principal'], session='foreign-session') is None
     module.verify(spec)
@@ -897,8 +899,11 @@ def test_isolated_plate_is_job_readable_even_with_private_launcher_umask(metadat
     finally:
         os.umask(previous)
     plate = plate_publish.plate_path(spec['root'], spec['principal'])
-    assert plate.stat().st_mode & 0o777 == 0o644
-    for parent in (Path(spec['root']), plate.parent.parent, plate.parent):
+    assert plate.stat().st_mode & 0o777 == 0o640
+    assert plate.stat().st_gid == spec['gid']
+    assert plate.parent.stat().st_mode & 0o777 == 0o750
+    assert plate.parent.stat().st_gid == spec['gid']
+    for parent in (Path(spec['root']), plate.parent.parent):
         assert parent.stat().st_mode & 0o777 == 0o755
     module.verify(spec)
 

@@ -75,8 +75,8 @@ controller's harness session is never stamped onto the job's plate.
 
 An isolated job uses its own metadata root. The existing protected launch
 boundary projects only the manifest-matching spawn observation into that root
-before dropping UID. The new observation is root-owned and readable by the job,
-like its existing immutable card; controller paths, credentials and environment
+before dropping UID. The new observation is root-owned and readable by the job's dedicated group;
+other job UIDs cannot read it. Existing metadata permissions are not repaired; controller paths, credentials and environment
 are not copied. Missing, malformed or foreign observation data abstains, and a
 publication failure does not change launch admission. Dry runs publish nothing.
 This is observability data, not a new authorization or freshness proof.

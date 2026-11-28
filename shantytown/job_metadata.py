@@ -71,17 +71,21 @@ def publish_spawn_plate(spec):
         else:
             # Only the new observation directory: a private launcher umask
             # must not make it impossible for the separate job UID to read.
-            target.parent.chmod(0o755)
+            os.chown(target.parent, job_launch.OWNER, spec['gid'])
+            target.parent.chmod(0o750)
         job_launch.protected(target.parent, directory=True)
-        if target.parent.stat().st_mode & 0o005 != 0o005:
+        directory = target.parent.stat()
+        if (directory.st_gid != spec['gid'] or directory.st_mode & 0o050 != 0o050
+                or directory.st_mode & 0o007):
             return False
         if not plate_publish.publish_id(
                 spec['root'], spec['principal'], data['item'], session=data['session'],
                 _now=data['at'], source='spawn', revision=data['revision'], tx=data['tx']):
             return False
-        # The own-job store is immutable root-owned public metadata, like its
-        # card. The job UID must be able to read the newly created observation.
-        target.chmod(0o644)
+        # Keep the observation root-owned and readable only by this job's
+        # dedicated group; other job UIDs do not receive its item metadata.
+        os.chown(target, job_launch.OWNER, spec['gid'])
+        target.chmod(0o640)
         return True
     except (IdentityError, OSError, ValueError, KeyError):
         return False
