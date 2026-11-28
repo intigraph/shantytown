@@ -6,7 +6,7 @@ impl is hard to write, the first one has leaked into the core.
 from __future__ import annotations
 
 from .answer import Answer
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterator, Protocol, runtime_checkable
 
 # The shared ancestor for every "I could not look" in this repo. The three
@@ -308,7 +308,7 @@ class WorkItem:
     expires_at: str | None = None
     # Source transaction of this exact read, when supplied by the transport.
     # This is observation metadata, never a later head or a freshness proof.
-    tx: int | None = None
+    tx: int | None = field(default=None, compare=False)
 
 
 @runtime_checkable

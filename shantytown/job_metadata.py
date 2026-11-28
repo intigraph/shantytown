@@ -35,7 +35,9 @@ def _read_plate(spec, path, owner, *, private_root=False):
         if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != owner
                 or not private_root and meta.st_mode & 0o022):
             raise IdentityError('job plate parent custody differs')
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+    # Check the FD before reading; a controller-owned FIFO must not block the
+    # admitted launcher while it holds the UID reservation lock.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         meta = os.fstat(stream.fileno())
         if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != owner
                 or meta.st_mode & 0o022 or meta.st_size > 4096):

@@ -803,7 +803,7 @@ def test_spawn_plate_projects_into_the_isolated_job_root(metadata, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['item', 'source', 'revision', 'session', 'symlink', 'foreign-owner',
-                                 'malformed', 'deep-json', 'zero-revision'])
+                                 'malformed', 'deep-json', 'zero-revision', 'fifo'])
 def test_isolated_spawn_plate_never_adopts_a_foreign_binding(metadata, fault):
     from shantytown import plate_publish
     module, spec, digest = metadata
@@ -818,6 +818,9 @@ def test_isolated_spawn_plate_never_adopts_a_foreign_binding(metadata, fault):
         other = source.with_name('other'); other.write_text(raw); source.symlink_to(other)
     elif fault == 'foreign-owner':
         spec['controller_uid'] += 1
+    elif fault == 'fifo':
+        source.unlink()
+        os.mkfifo(source, mode=0o600)
     elif fault == 'malformed':
         source.write_text('{')
     elif fault == 'deep-json':
@@ -913,3 +916,25 @@ def test_isolated_plate_does_not_repair_existing_private_metadata(metadata):
     assert not module.publish_spawn_plate(spec)
     assert crew.stat().st_mode & 0o777 == 0o700
     module.verify(spec)
+
+
+def test_rejected_uid_reservation_cannot_overwrite_a_live_job_plate(metadata, monkeypatch):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=17, tx=42)
+    original = jobs.protected
+    monkeypatch.setattr(jobs, 'protected', lambda path, **kw:
+                        None if Path(path) == Path(jobs.__file__).absolute() else original(path, **kw))
+    monkeypatch.setenv('SUDO_UID', str(spec['controller_uid']))
+    monkeypatch.setattr(jobs, 'check_native', lambda *a, **kw: None)
+    monkeypatch.setattr(jobs, 'probe', lambda *a: None)
+    def refused(*a):
+        raise IdentityError('fixture: slot already consumed')
+    monkeypatch.setattr(jobs, 'consume', refused)
+    monkeypatch.setattr(jobs, 'execute', lambda *a: pytest.fail('harness executed'))
+    assert jobs.main(['launch', spec['principal'], digest]) == 1
+    assert not plate_publish.plate_path(spec['root'], spec['principal']).exists()

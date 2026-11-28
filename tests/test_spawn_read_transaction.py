@@ -44,3 +44,21 @@ def test_unknown_or_ambiguous_observation_stays_unknown(tmp_path, monkeypatch, s
 
 def test_legacy_transport_never_interprets_an_sdk_diagnostic(tmp_path, monkeypatch):
     assert read(BrTracker(repo=str(tmp_path)), DIAGNOSTIC, monkeypatch).tx is None
+
+
+def test_observation_does_not_change_item_identity_or_dispatch_receipt_scope():
+    from dataclasses import replace, asdict
+    from shantytown.protocols import WorkItem
+    from shantytown.dispatch_binding import task_digest, digest
+    original = WorkItem(id='fixture-item', title='original task', rank='22', revision=17)
+    observed = replace(original, tx=42)
+    assert observed == original
+    assert task_digest(observed) == task_digest(original)
+    # The old reader had no tx key at all; its receipt still has the same scope.
+    fields = asdict(original)
+    fields.pop('tx')
+    old_scope = {k: v for k, v in fields.items()
+                 if k not in {'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane'}}
+    assert task_digest(observed) == digest(old_scope)
+    assert task_digest(replace(observed, title='different task')) != task_digest(observed)
+    assert task_digest(replace(observed, rank='23')) != task_digest(observed)

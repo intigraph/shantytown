@@ -382,11 +382,6 @@ def main(argv=None):
         if argv[0] == 'check':
             print('READY ' + digest)
             return 0
-        # The controller cannot write the immutable job-owned metadata root.
-        # Project only its manifest-bound spawn observation at this admitted
-        # boundary, before the harness can issue its first instrumented action.
-        from . import job_metadata
-        job_metadata.publish_spawn_plate(spec)
         import fcntl
         protected(BASE / 'used', directory=True)
         lock_fd = os.open(BASE / 'used' / '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -396,6 +391,10 @@ def main(argv=None):
                 raise IdentityError('invalid protected job UID lock')
             fcntl.flock(lock, fcntl.LOCK_EX)
             consume(spec, digest)
+            # Only the winning admission publishes. A concurrent/rejected
+            # launch must not overwrite an already running job's observation.
+            from . import job_metadata
+            job_metadata.publish_spawn_plate(spec)
             execute(spec)
     except (IdentityError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         print('refused: ' + type(error).__name__, file=sys.stderr)
