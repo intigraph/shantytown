@@ -878,3 +878,38 @@ def test_isolated_spawn_plate_failed_write_retains_valid_metadata(metadata, monk
     monkeypatch.setattr(plate_publish, 'publish_id', lambda *a, **kw: False)
     assert not module.publish_spawn_plate(spec)
     module.verify(spec)  # A failed observation cannot poison the immutable store.
+
+
+def test_isolated_plate_is_job_readable_even_with_private_launcher_umask(metadata):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    previous = os.umask(0o077)
+    try:
+        module.prepare(spec['principal'], digest)
+        plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                                 source='spawn', revision=17, tx=42)
+        assert module.publish_spawn_plate(spec)
+    finally:
+        os.umask(previous)
+    plate = plate_publish.plate_path(spec['root'], spec['principal'])
+    assert plate.stat().st_mode & 0o777 == 0o644
+    for parent in (Path(spec['root']), plate.parent.parent, plate.parent):
+        assert parent.stat().st_mode & 0o777 == 0o755
+    module.verify(spec)
+
+
+def test_isolated_plate_does_not_repair_existing_private_metadata(metadata):
+    from shantytown import plate_publish
+    module, spec, digest = metadata
+    spec['controller_uid'] = jobs.OWNER
+    Path(spec['controller_root']).mkdir(mode=0o700)
+    module.prepare(spec['principal'], digest)
+    plate_publish.publish_id(spec['controller_root'], spec['principal'], 'item-1',
+                             source='spawn', revision=17, tx=42)
+    crew = Path(spec['root']) / 'crew'
+    crew.chmod(0o700)
+    assert not module.publish_spawn_plate(spec)
+    assert crew.stat().st_mode & 0o777 == 0o700
+    module.verify(spec)

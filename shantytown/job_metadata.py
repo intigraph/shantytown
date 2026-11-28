@@ -59,8 +59,20 @@ def publish_spawn_plate(spec):
         source = plate_publish.plate_path(spec['controller_root'], spec['principal'])
         data = _read_plate(spec, source, spec['controller_uid'], private_root=True)
         target = plate_publish.plate_path(spec['root'], spec['principal'])
-        target.parent.mkdir(mode=0o755, exist_ok=True)
+        for parent in (Path(spec['root']), target.parent.parent):
+            if parent.stat().st_mode & 0o005 != 0o005:
+                return False  # Never repair existing metadata permissions at launch.
+        try:
+            target.parent.mkdir(mode=0o755)
+        except FileExistsError:
+            pass
+        else:
+            # Only the new observation directory: a private launcher umask
+            # must not make it impossible for the separate job UID to read.
+            target.parent.chmod(0o755)
         job_launch.protected(target.parent, directory=True)
+        if target.parent.stat().st_mode & 0o005 != 0o005:
+            return False
         if not plate_publish.publish_id(
                 spec['root'], spec['principal'], data['item'], session=data['session'],
                 _now=data['at'], source='spawn', revision=data['revision'], tx=data['tx']):
@@ -146,9 +158,11 @@ def prepare(principal, digest):
     staging = BASE / ('.' + principal + '.pending')
     staging.mkdir(mode=0o700)  # exclusive; interrupted state is never overwritten
     (staging / 'crew').mkdir(mode=0o755)
+    (staging / 'crew').chmod(0o755)
     for relative, raw in contents(spec).items():
         with os.fdopen(os.open(staging / relative,
                               os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), 'wb') as output:
+            os.fchmod(output.fileno(), 0o644)
             output.write(raw)
             output.flush()
             os.fsync(output.fileno())
