@@ -423,6 +423,11 @@ def _http_error_detail(exc, request):
         text = raw[:limit].decode('utf-8', errors='replace')
     except (OSError, ValueError):
         return f"HTTP {exc.code}: response body unavailable"
+    finally:
+        try:
+            exc.close()
+        except (OSError, ValueError):
+            pass
     # A server may reflect our credential. Redact it before rendering, even
     # when the byte bound cuts through the reflected value.
     for name, value in request.header_items():

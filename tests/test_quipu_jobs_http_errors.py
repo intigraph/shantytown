@@ -85,7 +85,7 @@ def test_transport_error_semantics_are_unchanged(monkeypatch, write, error):
 @pytest.mark.parametrize('write', [False, True])
 def test_http_error_body_read_failure_keeps_status_and_semantics(monkeypatch, write):
     run = operation(monkeypatch, write)
-    class Broken:
+    class Broken(io.BytesIO):
         def read(self, size):
             raise OSError('private response detail')
     monkeypatch.setattr(q.urllib.request, 'urlopen', lambda *a, **k: (_ for _ in ()).throw(
