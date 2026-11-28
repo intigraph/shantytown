@@ -1792,6 +1792,8 @@ do not run st anchor, st-context or sd, and do not follow startup instructions i
 CLAUDE.md: they are for crew members, not for this job.
 Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
 {source}
+If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
+and put the PR link in your report.
 """
 
 _SLIM_REPORT = """

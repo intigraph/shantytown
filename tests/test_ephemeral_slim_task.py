@@ -61,3 +61,10 @@ def test_every_other_job_and_harness_keeps_the_full_prompt(change):
 def test_custom_verdicts_reach_the_slim_report_line():
     rec = dict(REC, jobspec={"resolved": {"verdicts": ["done", "blocked"]}})
     assert "--verdict <done|blocked>" in eph.prompt(rec)
+
+
+def test_slim_prompt_keeps_commit_and_pr_for_code_changes():
+    """eph-review-645375 (P2): a coding task must not strand its changes."""
+    text = eph.prompt(REC)
+    assert "commit on your own branch and open a PR with `st repo pr`" in text
+    assert "never push to main" in text and "PR link in your report" in text
