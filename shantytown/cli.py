@@ -4929,6 +4929,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
                     raise eph.Refused('attended review launch PR/head binding unproved')
                 rec['head'] = head
+            from . import task_publication
+            task_publication.capture_start(rec, gh=_gh_json)
             shared = _spawn_checkout(rec)
             if rec["job"] == "task" and rec.get("repo") and shared is None and not uid_launch:
                 # aegis-za4f D4: a named repo that resolves no checkout used to

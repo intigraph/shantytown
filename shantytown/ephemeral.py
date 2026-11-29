@@ -260,7 +260,7 @@ class Request:
     repo: str | None = None          # GitHub owner/name
     pr: int | None = None
     checkout: str | None = None      # local shared checkout for the worktree
-    head: str | None = None          # merge: the exact head the item pins (aegis-c01c.7)
+    head: str | None = None          # merge target, or requested start head for a PR task
     request_id: str | None = None    # merge: chaski's work request id, for lane release
     track: str | None = None         # work track for share routing (aegis-fye); None = roadmap
 
@@ -1802,8 +1802,9 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
 {source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
 If this job already names a PR, repair that PR: after tests pass, run
-`st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
-update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
+`st agent spawn --publish --head <full tested commit SHA>`. This publishes a fast-forward
+update to the PR's actual head branch, lease-pinned to the head recorded at task start,
+and verifies the remote SHA. Keep the job branch or that exact PR head branch.
 A moved head, hook refusal, fork, missing permission or uncertain reply means blocked: inspect
 and report it, never force, bypass hooks, blindly retry or create a competing PR.
 For NEW work only, open a PR if code changed (`st repo pr`).

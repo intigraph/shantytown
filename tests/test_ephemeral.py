@@ -3456,3 +3456,27 @@ def test_spawn_binds_the_default_opencode_task_profile(store, harness, servers):
         assert bound is None
     else:
         assert bound["resolved"]["mcp_servers"] == servers
+
+
+def test_spawn_records_start_binding_before_launch(store, monkeypatch):
+    root, _, launched = store
+    info = dict(number=7, state='open', merged=False,
+                head=dict(ref='feature/fix', sha='a' * 40, repo=dict(full_name='o/n')),
+                base=dict(ref='main', repo=dict(full_name='o/n')))
+    monkeypatch.setattr(cli, '_gh_json', lambda _: info)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7', '--item', 'it-1') == cli.OK
+    (rec,) = eph.records(root)
+    assert launched and rec['head'] == 'a' * 40
+    assert rec['task_pr_start'] == dict(repo='o/n', pr=7, branch='feature/fix',
+                                      head='a' * 40, head_repo='o/n')
+
+
+
+
+def test_task_pr_unreadable_start_refuses_before_ledger_or_launch(store, monkeypatch):
+    root, _, launched = store
+    def unavailable(_):
+        raise RuntimeError('transport unavailable')
+    monkeypatch.setattr(cli, '_gh_json', unavailable)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7', '--item', 'it-1') == cli.REFUSED
+    assert not launched and not eph.records(root)

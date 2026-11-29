@@ -1,4 +1,4 @@
-"""Explicit publication by a live task job; no forced updates or test bypasses."""
+"""Explicit publication by a live task job; start-head leases, no non-fast-forward updates or test bypasses."""
 import re
 import subprocess
 from pathlib import Path
@@ -9,6 +9,35 @@ from .forgejo import parse_remote
 
 def _git(*args):
     return subprocess.run(['git', *args], capture_output=True, text=True, timeout=60)
+
+
+def capture_start(rec, *, gh):
+    """Controller-owned PR identity, recorded before the task starts editing.
+
+    Fork tasks may still inspect their PR, but their recorded head repository
+    will never pass the internal publication gate. No publish-time re-pinning.
+    """
+    if rec.get('job') != 'task' or not rec.get('repo') or not rec.get('pr'):
+        return
+    repo, pr = rec['repo'], rec['pr']
+    try:
+        info = gh(f'repos/{repo}/pulls/{pr}')
+    except Exception as exc:
+        raise eph.Refused('task PR start read UNKNOWN (' + type(exc).__name__ + ')') from None
+    if not isinstance(info, dict):
+        raise eph.Refused('task PR start identity is malformed')
+    head, base = info.get('head') or {}, info.get('base') or {}
+    tip, branch = head.get('sha'), head.get('ref')
+    head_repo = (head.get('repo') or {}).get('full_name')
+    if (info.get('number') != pr or info.get('state') != 'open' or info.get('merged')
+            or (base.get('repo') or {}).get('full_name') != repo
+            or not isinstance(tip, str) or not eph._SHA.fullmatch(tip) or not isinstance(branch, str)
+            or not branch or branch == base.get('ref') or branch in ('main', 'master')
+            or not isinstance(head_repo, str) or not head_repo
+            or rec.get('head') and rec['head'] != tip):
+        raise eph.Refused('task PR start identity/head is unproved or moved')
+    rec['task_pr_start'] = dict(repo=repo, pr=pr, branch=branch, head=tip, head_repo=head_repo)
+    rec['head'] = tip
 
 
 def publish(rec, head, *, gh, git=_git):
@@ -32,8 +61,15 @@ def publish(rec, head, *, gh, git=_git):
             raise eph.Refused('task publication Git precondition failed: ' + args[0])
         return result.stdout.strip()
 
-    if read('symbolic-ref', '--quiet', '--short', 'HEAD') != f'wt/{name}':
-        raise eph.Refused('publication source must be this task job\'s own branch')
+    start = rec.get('task_pr_start')
+    if (not isinstance(start, dict) or start.get('repo') != repo or start.get('pr') != pr
+            or start.get('head_repo') != repo or not isinstance(start.get('head'), str)
+            or not eph._SHA.fullmatch(start['head'])
+            or not isinstance(start.get('branch'), str) or not start['branch']
+            or start['branch'] in ('main', 'master')):
+        raise eph.Refused('internal task PR start binding is unproved; never re-pin at publication')
+    if read('symbolic-ref', '--quiet', '--short', 'HEAD') not in (f'wt/{name}', start['branch']):
+        raise eph.Refused('publication source must be this task job branch or its start-bound PR head branch')
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD differs from the tested --head')
     # Share the existing source-cleanliness policy, including provisioning's
@@ -69,22 +105,27 @@ def publish(rec, head, *, gh, git=_git):
 
     info = gh(f'repos/{repo}/pulls/{pr}')
     branch, tip = binding(info)
+    if (branch, tip) != (start['branch'], start['head']):
+        raise eph.Refused('PR head moved since task start; inspect and restart before publication')
     # Fetch only the exact observed source, then prove the normal push is FF.
     read('fetch', '--no-tags', 'origin', tip)
     if git('-C', workspace, 'merge-base', '--is-ancestor', tip, head).returncode:
         raise eph.Refused('PR head is not an ancestor of the tested commit; never force publication')
     if binding(gh(f'repos/{repo}/pulls/{pr}')) != (branch, tip):
         raise eph.Refused('PR publication binding moved; inspect and re-test before publishing')
-    # No --force, lease, no-verify or alternate push URL. Re-check local HEAD
-    # immediately before the write and push the immutable tested commit.
+    # Ancestry above forbids rewriting history. The explicit old-SHA lease also
+    # refuses an otherwise-FF race after the final forge read, atomically at
+    # the receiving ref. Keep hooks, one immutable source and one push only.
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD moved before publication')
     try:
-        result = git('-C', workspace, 'push', 'origin', f'{head}:refs/heads/{branch}')
+        result = git('-C', workspace, 'push',
+                     f'--force-with-lease=refs/heads/{branch}:{start["head"]}',
+                     'origin', f'{head}:refs/heads/{branch}')
     except (OSError, subprocess.SubprocessError):
         raise eph.Refused('publication acknowledgement UNKNOWN; inspect the remote before any retry') from None
     if result.returncode:
-        raise eph.Refused('normal publication push refused or unacknowledged; inspect remote and hook result, never bypass')
+        raise eph.Refused('lease-pinned publication push refused or unacknowledged; inspect remote and hook result, never bypass')
     try:
         remote = read('ls-remote', '--heads', 'origin', f'refs/heads/{branch}')
     except (eph.Refused, OSError, subprocess.SubprocessError):

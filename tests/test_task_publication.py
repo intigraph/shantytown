@@ -37,7 +37,8 @@ def repair(tmp_path):
     info = dict(number=7, state='open', merged=False,
                 head=dict(ref='feature/fix', sha=tip, repo=dict(full_name='o/n')),
                 base=dict(ref='main', repo=dict(full_name='o/n')))
-    rec = dict(name='eph-task-abc123', job='task', state=eph.LIVE, workspace=str(ws), repo='o/n', pr=7)
+    rec = dict(name='eph-task-abc123', job='task', state=eph.LIVE, workspace=str(ws), repo='o/n', pr=7,
+               task_pr_start=dict(repo='o/n', pr=7, branch='feature/fix', head=tip, head_repo='o/n'))
     calls = []
     def run(*args):
         calls.append(args)
@@ -172,3 +173,85 @@ def test_provisioned_kit_does_not_strand_a_clean_repair(repair):
     kit.mkdir()
     (kit / 'runtime.json').write_text('{}')
     assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified'] is True
+
+
+@pytest.mark.parametrize('local_branch', ['feature/fix', 'wt/eph-task-abc123'])
+def test_start_bound_internal_pr_branch_publishes_with_exact_lease(repair, local_branch):
+    rec, head, info, run, calls, remote, _ = repair
+    if local_branch == 'feature/fix':
+        assert git('-C', rec['workspace'], 'branch', '-f', 'feature/fix', head).returncode == 0
+        assert git('-C', rec['workspace'], 'switch', 'feature/fix').returncode == 0
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    pushes = [c for c in calls if c[2] == 'push']
+    assert len(pushes) == 1
+    assert '--force-with-lease=refs/heads/feature/fix:' + rec['task_pr_start']['head'] in pushes[0]
+
+
+@pytest.mark.parametrize('fault', ['different-branch', 'different-pr', 'different-repo',
+                                  'missing-start', 'moved-before-publish', 'changed-pr-branch'])
+def test_start_binding_refuses_before_any_push(repair, fault):
+    rec, head, info, run, calls, remote, _ = repair
+    if fault == 'different-branch':
+        assert git('-C', rec['workspace'], 'switch', '-c', 'someone-else').returncode == 0
+    elif fault == 'different-pr': rec['pr'] = 8
+    elif fault == 'different-repo': rec['task_pr_start']['repo'] = 'other/n'
+    elif fault == 'missing-start': rec.pop('task_pr_start')
+    elif fault == 'moved-before-publish': rec['task_pr_start']['head'] = 'b' * 40
+    elif fault == 'changed-pr-branch': rec['task_pr_start']['branch'] = 'other-branch'
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, head, gh=lambda _: info, git=run)
+    assert not any(c[2] == 'push' for c in calls)
+
+
+def test_atomic_lease_refuses_move_after_final_forge_read_even_when_ff(repair):
+    rec, head, info, run, calls, remote, base = repair
+    original_tip = info['head']['sha']
+    def racing(*args):
+        if args[2] == 'push':
+            # Move to another ancestor immediately before the native push: an
+            # ordinary FF push would overwrite this owner change successfully.
+            assert git('--git-dir', remote, 'update-ref', 'refs/heads/feature/fix', base, original_tip).returncode == 0
+        return run(*args)
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, head, gh=lambda _: info, git=racing)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == base
+    assert len([c for c in calls if c[2] == 'push']) == 1
+
+
+def test_capture_start_records_exact_pr_identity_and_head(repair):
+    rec, _, info, _, _, _, _ = repair
+    rec.pop('task_pr_start')
+    pub.capture_start(rec, gh=lambda path: info)
+    assert rec['task_pr_start'] == dict(repo='o/n', pr=7, branch='feature/fix',
+                                      head=info['head']['sha'], head_repo='o/n')
+    assert rec['head'] == info['head']['sha']
+
+
+def test_non_pr_task_start_is_unchanged():
+    rec = dict(job='task', pr=None, repo='o/n')
+    pub.capture_start(rec, gh=lambda _: pytest.fail('no forge read'))
+    assert rec == dict(job='task', pr=None, repo='o/n')
+
+
+def test_start_head_requested_by_controller_cannot_move(repair):
+    rec, _, info, _, _, _, _ = repair
+    rec['head'] = 'b' * 40
+    with pytest.raises(eph.Refused):
+        pub.capture_start(rec, gh=lambda _: info)
+
+
+def test_fork_start_can_inspect_but_cannot_publish(repair):
+    rec, head, info, _, _, _, _ = repair
+    info['head']['repo']['full_name'] = 'external/n'
+    pub.capture_start(rec, gh=lambda _: info)
+    with pytest.raises(eph.Refused, match='internal task PR start'):
+        pub.publish(rec, head, gh=lambda _: pytest.fail('no forge read'),
+                    git=lambda *args: pytest.fail('no Git action'))
+
+
+def test_non_pr_publish_retains_existing_refusal(repair):
+    rec, head, _, _, _, _, _ = repair
+    rec['pr'] = None
+    with pytest.raises(eph.Refused, match='repairing its own PR'):
+        pub.publish(rec, head, gh=lambda _: pytest.fail('no forge read'),
+                    git=lambda *args: pytest.fail('no Git action'))
