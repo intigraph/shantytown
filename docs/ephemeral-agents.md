@@ -104,6 +104,13 @@ when known. Unavailable revision/transaction values remain `null`; a later
 watermark is never substituted for the transaction of that read. The
 controller's harness session is never stamped onto the job's plate.
 
+A later `st anchor` resolves a live job's ledger item with one exact tracker
+read, rather than looking for work owned by the ephemeral name. The permanent
+worker keeps ownership. Ended/expired jobs and missing/closed items clear the
+plate; unreadable or foreign bindings return UNKNOWN without publishing an
+empty plate. A root without the controller ledger also remains UNKNOWN: it
+does not erase or renew the protected spawn observation.
+
 An isolated job uses its own metadata root. The existing protected launch
 boundary projects only the manifest-matching spawn observation into that root
 before dropping UID. The new observation is root-owned and readable by the job's dedicated group;
