@@ -9,10 +9,12 @@ nothing here retypes a body that left the composer.
 - "stranded input remains" is NOT handled: between any ownership check and a
   submit, Codex can consume the body, and a general send() would then type it
   again (eph-review-d96f17). That variant keeps today's UNVERIFIED.
-- Empty composer: OBSERVE only, for up to `observe` seconds. The launch waited
-  for an idle Codex before typing, so a busy Codex or our end marker in the
-  transcript means the turn started. Without that evidence, the original
-  UNVERIFIED stands.
+- Empty composer: OBSERVE only, for up to `observe` seconds, for our own
+  startup END MARKER rendered in the transcript (the composer is empty, so it
+  is no longer typed input). That is evidence about THIS body. A busy Codex is
+  NOT evidence: the startup turn can resume between the launcher's idle check
+  and send(), so activity is not bound to our submission (eph-review-21c238).
+  Without the marker, the original UNVERIFIED stands.
 """
 from __future__ import annotations
 
@@ -28,7 +30,6 @@ def recover_unobserved_start(panes, session: str, body: str, marker: str, error,
                              sleep=time.sleep, clock=time.monotonic):
     """Return proof that this body started a turn, or re-raise `error`."""
     from .protocols import SubmissionObserved
-    from .tmux import _codex_submission_busy
     from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     text = str(error)
     if UNOBSERVED not in text or "body was not resent" not in text or STRANDED in text:
@@ -39,7 +40,7 @@ def recover_unobserved_start(panes, session: str, body: str, marker: str, error,
     while True:
         if input_state(screen) not in (INPUT_EMPTY, INPUT_PLACEHOLDER):
             raise error            # someone else's text: never act on it
-        if _codex_submission_busy(screen) or marker in screen:
+        if marker in screen:
             return SubmissionObserved(session, hashlib.sha256(body.encode()).hexdigest())
         if clock() >= deadline:
             raise error

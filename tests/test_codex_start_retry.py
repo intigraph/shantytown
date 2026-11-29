@@ -63,8 +63,16 @@ def test_recovery_never_calls_send_on_any_path(classify):
             pass
 
 
-def test_a_turn_that_becomes_busy_is_observed_with_no_send(classify):
-    panes = Panes("› ", "› ", "Working (3s)")
+def test_busy_activity_alone_is_not_evidence_of_this_submission(classify):
+    """eph-review-21c238: the startup turn can resume between idle check and send."""
+    panes = Panes("Working (3s)")
+    with pytest.raises(PaneSubmissionUnverified):
+        call(panes, EMPTY)
+    assert panes.sent == []
+
+
+def test_the_marker_appearing_later_is_observed_with_no_send(classify):
+    panes = Panes("› ", "Working", "<<END>>\n› ")
     result = call(panes, EMPTY)
     assert isinstance(result, SubmissionObserved) and result.matches("st-eph-task-x", "BODY")
     assert panes.sent == []
