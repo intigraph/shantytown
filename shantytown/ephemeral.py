@@ -1801,6 +1801,10 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
 {source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
+For repository-wide validation, run `python3 -m shantytown.job_validation -- just check`
+(or `python3 -m shantytown.job_validation -- pre-commit run --all-files`). Commit first:
+the runner checks that exact committed source without the projected job kit.
+Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
@@ -1841,7 +1845,9 @@ CLAUDE.md: they are for crew members, not for this job.
 Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
 {source}
 If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
-and put the PR link in your report.
+and put the PR link in your report. Use a `type(scope): description` PR title with no tracker ID.
+Commit first, then run repository checks through `python3 -m shantytown.job_validation -- just check`
+(or replace `just check` with `pre-commit run --all-files`) to exclude the projected kit.
 """
 
 _SLIM_REPORT = """
