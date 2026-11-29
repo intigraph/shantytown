@@ -1181,6 +1181,8 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--close-superseded\"], "
                      "decision=\"allow\", justification=\"st job: proved PR supersession\")")
     if source_job(rec) and rec.get("repo") and rec.get("pr"):
+        lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--read\"], "
+                     "decision=\"allow\", justification=\"st job: controller-bound PR reads\")")
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--publish\"], "
                      "decision=\"allow\", justification=\"st job: guarded task publication\")")
     lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--report\"], "
@@ -1817,6 +1819,10 @@ Use a `type(scope): description` PR title with no tracker ID; put the item ID in
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
+For an existing PR, read through `st agent spawn --read pr|pr-comments|reviews`,
+`st agent spawn --read commit --read-id <full-current-PR-head-SHA>` or
+`st agent spawn --read ci-log --read-id <numeric-CI-job-id>`. The controller verifies
+the job's own repository, PR and CI run; direct `gh api` remains forbidden.
 A moved head, hook refusal, fork, missing permission or uncertain reply means blocked: inspect
 and report it, never force, bypass hooks, blindly retry or create a competing PR.
 For NEW work only, open a PR if code changed (`st repo pr`).
