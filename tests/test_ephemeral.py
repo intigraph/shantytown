@@ -1915,8 +1915,12 @@ def test_teardown_retires_only_ended_job_emitted_settings(tmp_path, harness):
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     assert done['settings_teardown'] == 'retired'
     assert not path.exists()
-    assert path.with_name(path.name + '.retired').read_text() == 'original configuration'
-    assert history.read_text() == 'retained'
+    if harness == 'codex':
+        assert not path.parent.exists()
+        assert (tmp_path / 'history/codex' / rec['name'] / 'manifest.json').is_file()
+    else:
+        assert path.with_name(path.name + '.retired').read_text() == 'original configuration'
+        assert history.read_text() == 'retained'
 
 
 def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(tmp_path):
@@ -1965,7 +1969,9 @@ def test_settings_retirement_retains_uncertain_paths(tmp_path, obstacle):
         (tmp_path / 'crew').mkdir()
         (tmp_path / 'crew' / (rec['name'] + '.json')).write_text('{}')
     if obstacle == 'archive':
-        path.with_name(path.name + '.retired').write_text('previous')
+        archive = tmp_path / 'history/codex' / rec['name'] / 'manifest.json'
+        archive.parent.mkdir(parents=True)
+        archive.write_text('previous')
     assert eph.retire_settings(tmp_path, rec).startswith('kept (')
     assert path.read_text() == 'original'
 
@@ -3382,7 +3388,10 @@ def test_teardown_retires_the_job_profile_settings_too(tmp_path, harness):
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     assert done['settings_teardown'] == 'retired'
     assert not path.exists()
-    assert path.with_name(path.name + '.retired').read_text() == 'job profile configuration'
+    if harness == 'codex':
+        assert not path.parent.exists()
+    else:
+        assert path.with_name(path.name + '.retired').read_text() == 'job profile configuration'
 
 
 def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_path):
