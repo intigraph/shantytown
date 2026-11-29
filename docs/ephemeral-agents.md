@@ -1157,6 +1157,11 @@ never fails the ending. A later second ending keeps the first result and usage.
 An optional `[ephemeral.jobs.<job>]` table narrows the MCP and workspace skill
 kit for `review`, `merge`, `triage` or `task`. An absent table keeps the legacy
 kit. An explicit empty table selects no MCP servers or workspace skills.
+One exception: a `task` job on the `opencode` harness with no `[ephemeral.jobs.task]`
+table binds a default profile with no MCP servers, no workspace skills and no
+connectors (`job_tools.DEFAULT_SPECS`). On the local model, the crew kit's Quipu
+MCP made such a job spend its whole budget reading startup rules (aegis-j550).
+An operator `[ephemeral.jobs.task]` table still wins for every harness.
 Unknown job names and fields refuse configuration; budget/model/trigger and
 action fields are reserved for the JobSpec extension.
 

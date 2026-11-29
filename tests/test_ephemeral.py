@@ -3441,3 +3441,18 @@ def test_spawn_dry_run_does_not_publish_plate(store):
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1', '-n') == cli.OK
     assert not list((root / 'crew').glob('*/plate.json'))
     assert not launched
+
+
+@pytest.mark.parametrize("harness,servers", [("opencode", []), ("claude", None)])
+def test_spawn_binds_the_default_opencode_task_profile(store, harness, servers):
+    # aegis-j550: spawn passes the harness to the binding, so an opencode task
+    # job gets the no-MCP default and a claude task job keeps the crew rail.
+    root, panes, launched = store
+    _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+        "--harness", harness)
+    (rec,) = eph.records(root)
+    bound = rec["jobspec"]
+    if servers is None:
+        assert bound is None
+    else:
+        assert bound["resolved"]["mcp_servers"] == servers
