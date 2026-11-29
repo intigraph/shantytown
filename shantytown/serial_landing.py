@@ -195,11 +195,19 @@ _QUEUE = '''query { repository(owner:"intigraph",name:"quipu") {
 
 
 def _http_json(url, *, authorization=None):
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json, text/plain", "Cache-Control": "no-cache"}
     if authorization:
         headers["Authorization"] = authorization
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=15) as response:
+        if urllib.parse.urlsplit(url).path == '/metrics':
+            body = response.read(1024 * 1024 + 1)
+            if len(body) > 1024 * 1024:
+                raise ValueError('current process metrics coverage UNKNOWN')
+            rows = re.findall(rb'^process_start_time_seconds ([0-9.eE+-]+)$', body, re.MULTILINE)
+            if len(rows) != 1:
+                raise ValueError('current process identity UNKNOWN')
+            return {'process_start_time_seconds': float(rows[0])}
         return json.load(response)
 
 
@@ -249,6 +257,10 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     merge = main()
     observed_at = now()
     before = get(serving_url + '/version')
+    def current_process():
+        value = get(serving_url + '/metrics').get('process_start_time_seconds')
+        return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+    live_start = current_process()
     credential = Path(password_file).expanduser().read_text().strip()
     if not credential:
         raise ValueError('metrics credential UNKNOWN')
@@ -295,6 +307,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     after_at, after_start, after_scraped = process()
     if after_start != start or after_at-at > 90:
         raise ValueError('serving process changed or observation expired')
+    live_after_start = current_process()
     after = get(serving_url + '/version')
     if before.get('git_sha') != after.get('git_sha') or main() != merge:
         raise ValueError('serving or main SHA moved')
@@ -310,7 +323,8 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
              and math.isfinite(witness['since']) and 0 < witness['since'] <= observed_at)
     if not bound:
         witness = dict(git_sha=served, since=observed_at, start=start)
-    stable = (bound and at-witness['since'] >= 35*60
+    stable = (bound and live_start is not None and live_start == start == live_after_start
+              and at-witness['since'] >= 35*60
               and scraped > witness['since'] and after_scraped > witness['since']
               and 0 < start <= at-35*60)
     return dict(repo=REPO, branch='main', complete=True, merge_sha=merge,

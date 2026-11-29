@@ -12,7 +12,11 @@ It brackets the reads with main and served SHA checks. A fresh scrape may still
 belong to the previous process, so age alone never admits. The gate persists its
 first observed SHA/start pair under the existing lock, requires that pair to
 remain witnessed for 35 minutes, and requires the actual scrape timestamp to be
-later than that observation. A changed SHA or start resets the witness. Initial
+later than that observation. The process-start value must also equal fresh direct `/metrics` reads from the
+same serving origin, bracketed by `/version`. This prevents a mature witness
+from accepting an old cached scrape after a same-SHA restart. Missing or
+mismatched direct evidence waits; a witness alone is insufficient. A changed
+SHA or start resets the witness. Initial
 or missing witness remains waiting; this conservatively covers the five-minute
 settle plus thirty-minute watch. Preview reads never persist a witness. Metrics credentials use the existing private
 `ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE` setting. No new credential or trust root is

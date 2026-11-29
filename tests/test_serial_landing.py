@@ -159,6 +159,8 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
     reads = []
     metrics = []
     def get(url, **kw):
+        if url.endswith('/metrics'):
+            return dict(process_start_time_seconds=clock-100 if fault=='young' else clock-3000)
         if url.endswith('/version'):
             reads.append(url)
             return dict(git_sha='c'*40 if fault == 'unserved' or fault == 'moved' and len(reads)>1 else MERGE)
@@ -252,3 +254,48 @@ def test_machine_witness_is_saved_before_waiting_and_reused_for_new_head(tmp_pat
     assert serial.admit(tmp_path, REPO, 8, 'c'*40, read=None, machine=later,
                         perform=lambda: calls.append(8) or ('auto-merge', 'armed'))[0] == 'auto-merge'
     assert calls == [8]
+
+
+@pytest.mark.parametrize('direct_start', [None, 9990])
+def test_same_sha_restart_with_existing_witness_must_not_arm(tmp_path, monkeypatch, direct_start):
+    # Current serving process restarted at 9990 (age 10 seconds). Prometheus
+    # has not scraped it yet and still holds its previous process sample at9980.
+    clock, actual_start, last_scrape, old_start = 10000, 9990, 9980, 7000
+    merge='b'*40
+    password=tmp_path/'password';password.write_text('fixture-only')
+    monkeypatch.setenv('QUIPU_SERVER','http://service.example')
+    monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
+    def gh(path):
+        if path.endswith('/commits/main'):return {'sha':merge}
+        return [dict(number=6,merged_at='now',merge_commit_sha=merge,head={'sha':'e'*40},base={'ref':'main','repo':{'full_name':serial.REPO}})]
+    def get(url,**kwargs):
+        if url.endswith('/version'):return {'git_sha':merge}
+        if url.endswith('/metrics'):return {'process_start_time_seconds':direct_start}
+        return {'status':'success','data':{'resultType':'vector','result':[{'metric':{'job':'quipu'},'value':[clock,str(last_scrape if 'timestamp%28' in url else old_start)]}]}}
+    def run(*args,**kwargs):
+        return CompletedProcess([],0,json.dumps({'data':{'repository':{'nameWithOwner':serial.REPO,'mergeQueue':{'entries':{'nodes':[],'totalCount':0,'pageInfo':{'hasNextPage':False}}}}}}),'')
+    assert actual_start>last_scrape and clock-actual_start<35*60
+    proof=serial.machine_read(gh=gh,run=run,get=get,now=lambda:clock, witness=dict(git_sha=merge,start=old_start,since=7500))
+    assert serial.decision(serial.REPO,7,'a'*40,proof) is not None, 'fresh process wrongly admitted from preceding scrape: '+repr(proof)
+
+
+@pytest.mark.parametrize('body, expected', [
+    (b'# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 7000\n', 7000),
+    (b'process_start_time_seconds 7000\nprocess_start_time_seconds 9990\n', None),
+    (b'# no current identity\n', None),
+    (b'x' * (1024*1024+1), None),
+])
+def test_direct_process_parser_is_bounded_and_unambiguous(monkeypatch, body, expected):
+    import io
+    def open_request(request, **kw):
+        assert request.get_header('Cache-control') == 'no-cache'
+        assert request.get_header('Authorization') is None
+        return io.BytesIO(body)
+    monkeypatch.setattr(serial.urllib.request, 'urlopen', open_request)
+    if expected is None:
+        with pytest.raises(ValueError):
+            serial._http_json('http://service.example/metrics')
+    else:
+        assert serial._http_json('http://service.example/metrics')['process_start_time_seconds'] == expected
