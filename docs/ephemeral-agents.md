@@ -1651,3 +1651,24 @@ with an APPROVE verdict. For Quipu it requires a complete, unique file listing
 of at most 100 files and re-reads the PR's head, base and identity before arming.
 Missing or larger file evidence stays manual. Other repositories retain their
 existing admission rules.
+
+## Per-repository job bounds (aegis-js1)
+
+`[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
+`[ephemeral.repo_limits."<owner>/<name>".<job>]` overrides those bounds for one
+repository's jobs of that type only. Each key falls back to the job type, then to
+the global bound. For example, quipu's full `just check` outlasts a 40-turn task
+bound, while quipu reviews stay short:
+
+```toml
+[ephemeral.limits.task]
+lifetime_minutes = 90
+max_turns = 40
+
+[ephemeral.repo_limits."intigraph/quipu".task]
+lifetime_minutes = 150
+max_turns = 80
+```
+
+Keys must be `owner/name`, job types must be known, and values must be integers >= 1;
+anything else refuses at load.

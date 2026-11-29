@@ -188,6 +188,11 @@ class Ephemeral:
     # to read, edit, test and open a PR. aegis-za4f.3 adds "max_concurrent":
     # live jobs of that type at once; over it a spawn queues like any over-cap.
     limits: dict = field(default_factory=dict)
+    # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
+    # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
+    # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
+    # stopped before publishing. A repo or job with no entry keeps `limits`.
+    repo_limits: dict = field(default_factory=dict)
     # aegis-za4f.3: a ticket queued longer than this is reported to the
     # administrator and on its item, once, by the tend reap sweep. It stays
     # queued: the TTL makes a stuck queue visible, it never discards work. 0 = off.
@@ -1270,7 +1275,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots"}
 
 _EPHEMERAL_KEYS = {"max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
-                   "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits",
+                   "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
@@ -1378,6 +1383,26 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
                                   f"integer >= 1, got {value!r}")
         parsed_limits[job] = dict(bounds)
     values["limits"] = parsed_limits
+    repo_limits = tbl.get("repo_limits", {})
+    if not isinstance(repo_limits, dict):
+        raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")
+    parsed_repo_limits = {}
+    for repo, jobs in repo_limits.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not isinstance(jobs, dict):
+            raise ConfigError(f"{path}: [ephemeral.repo_limits] keys are \"owner/name\" tables, got {repo!r}")
+        _refuse_unknown(path, f"ephemeral.repo_limits.{repo}", jobs, set(EPHEMERAL_JOBS))
+        parsed_repo_limits[repo] = {}
+        for job, bounds in jobs.items():
+            if not isinstance(bounds, dict):
+                raise ConfigError(f"{path}: [ephemeral.repo_limits.\"{repo}\".{job}] must be a table")
+            _refuse_unknown(path, f"ephemeral.repo_limits.{repo}.{job}", bounds,
+                            {"lifetime_minutes", "max_turns"})
+            for key, value in bounds.items():
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise ConfigError(f"{path}: ephemeral.repo_limits.{repo}.{job}.{key} must be an "
+                                      f"integer >= 1, got {value!r}")
+            parsed_repo_limits[repo][job] = dict(bounds)
+    values["repo_limits"] = parsed_repo_limits
     by_harness = tbl.get("max_agents_by_harness", {})
     if not isinstance(by_harness, dict):
         raise ConfigError(f"{path}: [ephemeral.max_agents_by_harness] must be a table")
