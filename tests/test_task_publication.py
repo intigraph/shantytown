@@ -70,7 +70,22 @@ def test_task_can_publish_after_checking_out_its_pr_branch(repair):
     assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
 
 
-@pytest.mark.parametrize('fault', ['missing-pin', 'wrong-repo', 'wrong-pr', 'other-branch',
+@pytest.mark.parametrize('how', ['self-named', 'detached'])
+def test_a_self_named_or_detached_job_branch_publishes_the_tested_ff(repair, how):
+    """aegis-js1 cause 6: b65bd6, dee80f, 2969c4, 252dbd and e381d5 committed on
+    branches they named themselves and needed a hand fast-forward."""
+    rec, head, info, run, calls, remote, _ = repair
+    ws = rec['workspace']
+    if how == 'self-named':
+        assert git('-C', ws, 'switch', '-c', 'eph-task-abc123-repair').returncode == 0
+    else:
+        assert git('-C', ws, 'switch', '--detach', head).returncode == 0
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    assert len([c for c in calls if c[2] == 'push']) == 1
+
+
+@pytest.mark.parametrize('fault', ['missing-pin', 'wrong-repo', 'wrong-pr', 'local-main',
                                  'external', 'moved-ancestor', 'renamed'])
 def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fault):
     rec, head, info, run, calls, remote, _ = repair
@@ -78,8 +93,9 @@ def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fau
     if fault == 'missing-pin': rec.pop('publication_binding')
     elif fault == 'wrong-repo': rec['publication_binding']['repo'] = 'other/n'
     elif fault == 'wrong-pr': rec['publication_binding']['pr'] = 8
-    elif fault == 'other-branch':
-        assert git('-C', rec['workspace'], 'switch', '-c', 'unrelated').returncode == 0
+    elif fault == 'local-main':
+        assert git('-C', rec['workspace'], 'branch', '-f', 'main', head).returncode == 0
+        assert git('-C', rec['workspace'], 'switch', 'main').returncode == 0
     elif fault == 'external': info['author_association'] = 'CONTRIBUTOR'
     elif fault == 'moved-ancestor':
         # Even an advanced remote tip already contained in tested HEAD is a
