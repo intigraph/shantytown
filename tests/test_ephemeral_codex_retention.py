@@ -269,8 +269,16 @@ def test_arg0_snapshot_never_inspects_even_missing_targets(tmp_path, monkeypatch
     def forbidden(*args, **kwargs):
         raise AssertionError('snapshot followed a symlink')
 
+    real_stat = Path.stat
+
+    def stat_without_following(self, *, follow_symlinks=True):
+        # Python < 3.14 implements Path.lstat() as stat(follow_symlinks=False).
+        if follow_symlinks:
+            raise AssertionError('snapshot followed a symlink')
+        return real_stat(self, follow_symlinks=False)
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, 'stat', forbidden)
+        patch.setattr(Path, 'stat', stat_without_following)
         patch.setattr(Path, 'resolve', forbidden)
         patch.setattr(retention.os, 'walk', forbidden)
         rows = retention.snapshot(path)
