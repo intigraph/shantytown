@@ -19,7 +19,7 @@ def record():
     return dict(name='eph-task-abcdef', state=eph.DONE, harness='codex')
 
 
-def test_terminal_retirement_removes_credentials_and_preserves_history(tmp_path):
+def test_terminal_retirement_removes_credentials_and_preserves_history(codex_process_namespace, tmp_path):
     path = home(tmp_path)
     data = (path / 'sessions/2026/run.jsonl').read_bytes()
     assert eph.retire_settings(tmp_path, record()) == 'retired'
@@ -40,7 +40,7 @@ def test_unproven_termination_keeps_home(tmp_path, state):
     assert (path / 'auth.json').exists()
 
 
-def test_card_and_dry_run_keep_home(tmp_path):
+def test_card_and_dry_run_keep_home(codex_process_namespace, tmp_path):
     path = home(tmp_path)
     assert eph.retire_settings(tmp_path, record(), dry_run=True) == 'would retire'
     assert not (tmp_path / 'history').exists()
@@ -80,7 +80,7 @@ def test_custody_failures_keep_credentials_and_source(tmp_path, monkeypatch, fau
     assert (path / 'sessions/2026/run.jsonl').exists()
 
 
-def test_open_session_is_a_live_holder(tmp_path):
+def test_open_session_is_a_live_holder(codex_process_namespace, tmp_path):
     path = home(tmp_path)
     with (path / 'sessions/2026/run.jsonl').open():
         assert eph.retire_settings(tmp_path, record()).startswith('kept')
@@ -106,7 +106,7 @@ def test_reaper_retries_and_metrics_measure_remaining_homes(tmp_path, monkeypatc
     assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
 
 
-def test_interrupted_detach_is_recovered_and_counted(tmp_path):
+def test_interrupted_detach_is_recovered_and_counted(codex_process_namespace, tmp_path):
     from shantytown import ephemeral_codex_retention as retention
     path = home(tmp_path)
     detached = path.with_name('.retiring-' + path.name)
@@ -116,7 +116,7 @@ def test_interrupted_detach_is_recovered_and_counted(tmp_path):
     assert not detached.exists() and not path.exists()
 
 
-def test_idle_process_environment_holds_home(tmp_path):
+def test_idle_process_environment_holds_home(codex_process_namespace, tmp_path):
     import os
     import subprocess
     import sys
@@ -127,6 +127,7 @@ def test_idle_process_environment_holds_home(tmp_path):
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         assert child.stdout.readline() == b'ready\n'
+        (codex_process_namespace / str(child.pid)).symlink_to(f'/proc/{child.pid}')
         assert str(path) in retention.readers()
         assert eph.retire_settings(tmp_path, record()).startswith('kept')
     finally:
@@ -206,3 +207,19 @@ def test_new_session_during_final_holder_scans_keeps_home(tmp_path, scan):
     assert (path / 'auth.json').read_text() == 'private'
     assert not path.with_name('.retiring-' + path.name).exists()
     assert not (tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/late.jsonl').exists()
+
+
+@pytest.mark.parametrize('fault', ['missing', 'denied'])
+def test_uninspectable_process_keeps_home(tmp_path, codex_process_namespace, fault):
+    path = home(tmp_path)
+    # A still-present same-UID process with missing inspection data is UNKNOWN.
+    process = codex_process_namespace / '999999999'
+    process.mkdir()
+    if fault == 'denied':
+        (process / 'exe').symlink_to('/test-python')
+        (process / 'maps').write_text('')
+        (process / 'maps').chmod(0)
+    expected = 'incomplete' if fault == 'missing' else 'unavailable'
+    assert f'inspection {expected}' in eph.retire_settings(tmp_path, record())
+    assert (path / 'auth.json').read_text() == 'private'
+    assert not (tmp_path / 'history').exists()

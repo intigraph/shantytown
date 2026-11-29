@@ -441,3 +441,21 @@ def beadsless_tmp(tmp_path):
         "no writable base without a .beads ancestor on this host — this test "
         "asserts upward store resolution finds NOTHING, which the filesystem "
         "must actually provide (aegis-rig9vu)")
+
+
+@pytest.fixture
+def codex_process_namespace(tmp_path, monkeypatch):
+    """Inspect only test-owned processes; CI has unreadable same-UID daemons.
+
+    Keep real /proc data for our own process so open-file custody still runs.
+    Tests may add their children without depending on unrelated runner processes.
+    """
+    import functools
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+
+    proc = tmp_path / 'proc'
+    proc.mkdir()
+    (proc / str(os.getpid())).symlink_to(Path('/proc') / str(os.getpid()))
+    monkeypatch.setattr(retention, 'readers', functools.partial(retention.readers, proc))
+    return proc

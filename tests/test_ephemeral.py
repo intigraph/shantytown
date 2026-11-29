@@ -1904,7 +1904,7 @@ def test_report_without_a_profile_keeps_the_legacy_verdicts(store, monkeypatch, 
 
 
 @pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
-def test_teardown_retires_only_ended_job_emitted_settings(tmp_path, harness):
+def test_teardown_retires_only_ended_job_emitted_settings(codex_process_namespace, tmp_path, harness):
     from shantytown.harness import get
     rec = _rec(tmp_path, name='eph-task-abcdef', harness=harness, state=eph.LIVE)
     path = tmp_path / 'settings' / get(harness).agent_settings_name(rec['name'])
@@ -1923,7 +1923,7 @@ def test_teardown_retires_only_ended_job_emitted_settings(tmp_path, harness):
         assert history.read_text() == 'retained'
 
 
-def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(tmp_path):
+def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(codex_process_namespace, tmp_path):
     from shantytown.harness import get
     done = _rec(tmp_path, name='eph-task-abcdef', harness='codex', state=eph.DONE)
     live = _rec(tmp_path, name='eph-task-123abc', harness='codex', state=eph.LIVE,
@@ -3376,7 +3376,7 @@ def test_nothing_is_queued_for_a_closed_item(store, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
-def test_teardown_retires_the_job_profile_settings_too(tmp_path, harness):
+def test_teardown_retires_the_job_profile_settings_too(codex_process_namespace, tmp_path, harness):
     """aegis-ixj.1: a job with a tool profile launches on
     job_tools.settings_target, which teardown never retired."""
     from types import SimpleNamespace

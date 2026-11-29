@@ -38,10 +38,10 @@ def snapshot(path):
     return sorted(set(rows))
 
 
-def readers():
+def readers(proc=Path('/proc')):
     """An idle daemon may hold only CODEX_HOME, without an open session file."""
-    paths = process_paths()
-    for process in Path('/proc').iterdir():
+    paths = process_paths(proc)
+    for process in proc.iterdir():
         if not process.name.isdigit():
             continue
         try:
