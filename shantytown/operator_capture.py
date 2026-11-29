@@ -197,9 +197,8 @@ def records(root, unreadable: list | None = None) -> list[Record]:
 def resolve(root, ref: str) -> str:
     """A spool key, or an IRI / a:-name whose last segment is one.
 
-    Only messages st captured are linkable: a Directive minted by hand in Quipu
-    (e.g. a:stiwi-directive-...) has no spool record, so it is refused here and
-    gets its trackedBy through the governed write path directly."""
+    Mark/dismiss/flush operate on captured messages; track also resolves existing
+    graph Directives through a separate typed, read-back-verified path."""
     tail = ref.strip().rstrip("/").rsplit("/", 1)[-1].rsplit("#", 1)[-1]
     tail = tail.split(":", 1)[-1] if tail.startswith("a:") else tail
     _path(root, tail)
@@ -384,10 +383,72 @@ def mark(root, ref: str, *, writer=None) -> Record:
     return load(root, key)
 
 
-def track(root, ref: str, seed: str, *, writer=None) -> Record:
+@dataclass
+class LinkedDirective:
+    key: str
+    tracked_by: list[str]
+
+    def owed(self) -> list[str]:
+        return []
+
+
+def _track_existing(root, ref, seed, registry=None):
+    from .quipu import QuipuRegistry
+    registry = registry or QuipuRegistry(root=root, client_label="st-operator-capture")
+    def query(sparql):
+        rows = registry._query(sparql)
+        if getattr(registry, "_last_query_truncated", False):
+            raise CaptureRefused("directive query is truncated; resolution/read-back unproved")
+        return rows
+
+    value = ref.strip().rstrip("/")
+    if value.startswith("a:"):
+        value = value[2:]
+    if not value.startswith(("http://", "https://")):
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", value):
+            raise CaptureRefused("invalid directive natural key")
+        value = registry.onto + value
+    # Only configured-namespace IRIs can be interpolated into governed Turtle.
+    if (not value.startswith(registry.onto)
+            or not re.fullmatch(r"[A-Za-z0-9_./:-]+", value)):
+        raise CaptureRefused("invalid directive IRI")
+    typed = f"?directive a <{registry.onto}Directive> . "
+    rows = query("SELECT ?directive WHERE { " + typed
+        + f"FILTER(STR(?directive) = {_literal(value)}) }} LIMIT 2")
+    if not rows:
+        rows = query("SELECT ?directive WHERE { " + typed
+            + f"FILTER(STRSTARTS(STR(?directive), {_literal(value + '/')})) }} LIMIT 2")
+        if len(rows) >= 2:
+            raise CaptureRefused("directive natural key is ambiguous or unresolved")
+        rows = [r for r in rows if re.fullmatch(
+            re.escape(value) + r"/\d{8}T\d{6}Z", r.get("directive", ""))]
+    if len(rows) != 1:
+        raise CaptureRefused("directive is absent, ambiguous or unresolved")
+    iri = rows[0]["directive"]
+    if not re.fullmatch(re.escape(value) + r"(?:/\d{8}T\d{6}Z)?", iri):
+        raise CaptureRefused("directive resolution returned an unexpected IRI")
+    registry._knot(f"<{iri}> <{registry.onto}trackedBy> <{registry.onto}{seed}> .")
+    verified = query("SELECT ?directive WHERE { " + typed
+        + f"?directive <{registry.onto}trackedBy> <{registry.onto}{seed}> . "
+        + f"FILTER(STR(?directive) = {_literal(iri)}) }} LIMIT 2")
+    if verified != [{"directive": iri}]:
+        raise CaptureRefused("directive link write acknowledged; read-back unproved")
+    return LinkedDirective(iri, [seed])
+
+
+def track(root, ref: str, seed: str, *, writer=None, registry=None) -> Record | LinkedDirective:
     """Linking a seed is itself the confirmation that the message is a directive."""
     if not _NAME.fullmatch(seed or ""):
         raise CaptureRefused(f"not a seed id: {seed!r}")
+    tail = ref.strip().rstrip("/").rsplit("/", 1)[-1].removeprefix("a:")
+    if not _KEY.fullmatch(tail):
+        try:
+            return _track_existing(root, ref, seed, registry)
+        except CaptureRefused:
+            raise
+        except Exception as error:
+            from .quipu import safe_write_diagnostic
+            raise CaptureRefused(safe_write_diagnostic(str(error))) from error
     key = resolve(root, ref)
 
     def link(record):

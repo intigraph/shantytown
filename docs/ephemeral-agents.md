@@ -9,6 +9,11 @@ The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
 GitHub waits for required checks and uses the repository's merge queue when
 configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
 None of these states is inferred from exit zero alone.
+An attended non-author review report can arm an internal PR even when its
+signed verdict is untrusted or unavailable. Signature diagnostics remain in the
+report; they do not gate this handoff. The author agent must still be proved,
+and exact-head checks, standing change requests, outside-contributor exclusion,
+hold labels and GitHub admission requirements still apply.
 
 Read-back must bind the repository, PR node, number, base branch and exact head
 to the admitted target, with no partial GraphQL errors. Queue membership needs
