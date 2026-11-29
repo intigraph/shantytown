@@ -780,7 +780,10 @@ def test_metric_publisher_has_no_ambient_or_secret_diagnostic(monkeypatch, tmp_p
     assert duty_metrics.publish(tmp_path, now=1) is True
     assert calls == [('https://gateway.example', 'st_duties', 'fixture-host',
                      'census 0\nshantytown_item_census_complete 0\n'
-                     'shantytown_item_census_timestamp_seconds 1\n')]
+                     'shantytown_item_census_timestamp_seconds 1\n'
+                     'shantytown_ephemeral_codex_census_complete 1\n'
+                     'shantytown_ephemeral_codex_unreaped_trees 0\n'
+                     'shantytown_ephemeral_codex_unreaped_bytes 0\n')]
 
 
 def test_duty_scoped_to_another_host_is_counted_not_judged(setup, monkeypatch):
