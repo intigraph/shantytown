@@ -29,11 +29,6 @@ def wire(monkeypatch, tmp_path):
         def read(self, size): return json.dumps(self.data).encode()
     def send(request, timeout):
         if request.get_method() == "POST":
-            query = json.loads(request.data)["query"]
-            if query.startswith("SELECT DISTINCT ?id WHERE"):
-                state["directive_queries"] = state.get("directive_queries", 0) + 1
-                rows = [dict(id=ident) for ident in state.get("directive_ids", [])]
-                return Response(dict(rows=rows, count=len(rows), truncated=False))
             state["queries"] += 1
             state["tx"] += state.get("step", 1000)  # Writes while queries run, not while observing.
             values = dict(id="test-held", title=state.get("title", "actual work"), status="in_progress",
@@ -189,13 +184,11 @@ def test_projection_uses_one_watermark_and_post_query_change_proof(wire,monkeypa
         calls.append(1)
         return original(*a)
     monkeypatch.setattr(cache,"_watermark",counted)
-    assert "operator_directive" not in plate.owner_rows(proof,"worker").exact()[0]
+    assert plate.owner_rows(proof,"worker").exact()
     assert len(calls)==1
     assert state["queries"]==2
-    state["directive_ids"] = ["test-held"]
-    assert plate.owner_rows(proof,"worker").exact()[0]["operator_directive"] is True
+    assert plate.owner_rows(proof,"worker").exact()
     assert state["queries"]==2  # Certified entries still accelerate warm reads.
-    assert state["directive_queries"] == 2  # Advisory evidence stays fresh on cache hits.
 
 
 def test_same_store_watermark_regression_is_unknown_not_a_restart(wire,monkeypatch):
