@@ -1684,3 +1684,24 @@ The task briefing names `uv run --no-project --with-editable . --with '.[test]' 
 pytest ...` for a Python repository that declares a `test` extra, so a repository's own
 declared test dependencies (for shantytown, pyshacl) are present without changing the
 job's Python.
+
+## Per-repository job bounds (aegis-js1)
+
+`[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
+`[ephemeral.repo_limits."<owner>/<name>".<job>]` overrides those bounds for one
+repository's jobs of that type only. Each key falls back to the job type, then to
+the global bound. For example, quipu's full `just check` outlasts a 40-turn task
+bound, while quipu reviews stay short:
+
+```toml
+[ephemeral.limits.task]
+lifetime_minutes = 90
+max_turns = 40
+
+[ephemeral.repo_limits."intigraph/quipu".task]
+lifetime_minutes = 150
+max_turns = 80
+```
+
+Keys must be `owner/name`, job types must be known, and values must be integers >= 1;
+anything else refuses at load.

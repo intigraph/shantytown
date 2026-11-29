@@ -501,7 +501,10 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
             # Queue, never drop (aegis-1jtb): a busy lane is a wait, not a defect.
             raise LaneWait(refusal, not_before)
     name = name or new_name(req.job)
-    bounds = (getattr(policy, "limits", {}) or {}).get(req.job, {})
+    bounds = dict((getattr(policy, "limits", {}) or {}).get(req.job, {}))
+    # aegis-js1 cause 4: a repository may raise (or lower) its own job bounds.
+    bounds.update(((getattr(policy, "repo_limits", {}) or {}).get(req.repo or "", {}) or {})
+                  .get(req.job, {}))
     lifetime = bounds.get("lifetime_minutes", policy.lifetime_minutes)
     max_turns = bounds.get("max_turns", policy.max_turns)
     return {
