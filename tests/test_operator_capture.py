@@ -487,6 +487,12 @@ def test_a_record_with_a_malformed_receive_time_is_reported_unknown(tmp_path):
     assert any("TO REVIEW (1)" in line for line in lines)
 
 
+@pytest.fixture(autouse=True)
+def _dataset_queries_never_fetch_remote_graphs(monkeypatch):
+    import rdflib.plugins.sparql
+    monkeypatch.setattr(rdflib.plugins.sparql, "SPARQL_LOAD_GRAPHS", False)
+
+
 class DirectiveRegistry:
     onto = ONTO
     iri = ONTO + "mem/directive/crew/pr-landing/20261129T055417Z"
@@ -504,7 +510,7 @@ class DirectiveRegistry:
             return []
         return [{"directive": self.iri}]
 
-    def _knot(self, turtle):
+    def _knot(self, turtle, *, graph=None):
         if self.fault == "refused": raise RuntimeError("SHACL refused")
         self.writes.append(turtle)
 
@@ -535,13 +541,13 @@ def test_existing_directive_track_queries_real_typed_graph_and_cli_readback(tmp_
     class Registry:
         onto = ONTO
         def __init__(self):
-            self.graph = rdflib.Graph()
+            self.graph = rdflib.Dataset(default_union=False)
             self.graph.parse(data=f"<{DirectiveRegistry.iri}> a <{ONTO}Directive> .", format="turtle")
         def _query(self, query):
             return [{str(k): str(v) for k, v in row.asdict().items()}
                     for row in self.graph.query(query)]
-        def _knot(self, turtle):
-            self.graph.parse(data=turtle, format="turtle")
+        def _knot(self, turtle, *, graph=None):
+            (self.graph.graph(rdflib.URIRef(graph)) if graph else self.graph.default_context).parse(data=turtle, format="turtle")
 
     registry = Registry()
     monkeypatch.setattr(quipu, "QuipuRegistry", lambda **kw: registry)
@@ -560,5 +566,67 @@ def test_track_existing_directive_refuses_truncated_graph_read(tmp_path):
     registry = DirectiveRegistry()
     registry._last_query_truncated = True
     with pytest.raises(oc.CaptureRefused, match="truncated"):
+        oc.track(tmp_path, registry.iri, SEED, registry=registry)
+    assert not registry.writes
+
+
+@pytest.mark.parametrize("plane_ns", ["https://camayoc.local/plane/", "https://memory.example/planes/"])
+def test_track_directive_in_declared_memory_plane(tmp_path, monkeypatch, plane_ns):
+    """Match cy recall's dataset, and keep the link in the declaring plane."""
+    import rdflib
+    monkeypatch.setenv("CAMAYOC_PLANE_NS", plane_ns)
+    plane = plane_ns + "crew/declared"
+
+    class Registry:
+        onto = ONTO
+        def __init__(self):
+            self.dataset = rdflib.Dataset(default_union=False)
+            self.dataset.graph(rdflib.URIRef(plane)).parse(
+                data=f"<{DirectiveRegistry.iri}> a <{ONTO}Directive> .", format="turtle")
+            self.writes = []
+        def _query(self, query):
+            return [{str(k): str(v) for k, v in row.asdict().items()}
+                    for row in self.dataset.query(query)]
+        def _knot(self, turtle, *, graph=None):
+            self.writes.append(graph)
+            target = self.dataset.graph(rdflib.URIRef(graph)) if graph else self.dataset.default_context
+            target.parse(data=turtle, format="turtle")
+
+    registry = Registry()
+    for ref in (DirectiveRegistry.iri, DirectiveRegistry.iri.rsplit("/", 1)[0]):
+        assert oc.track(tmp_path, ref, SEED, registry=registry).key == DirectiveRegistry.iri
+    assert registry.writes == [plane, plane]
+    assert len(registry.dataset.default_context) == 0
+
+
+@pytest.mark.parametrize("graph", ["https://camayoc.local/plane/crew/inferred", "urn:test:scratch"])
+def test_track_does_not_promote_untrusted_graph_directives(tmp_path, graph):
+    import rdflib
+    class Registry:
+        onto = ONTO
+        def __init__(self):
+            self.dataset = rdflib.Dataset(default_union=False)
+            self.dataset.graph(rdflib.URIRef(graph)).parse(
+                data=f"<{DirectiveRegistry.iri}> a <{ONTO}Directive> .", format="turtle")
+            self.writes = []
+        def _query(self, query):
+            return [{str(k): str(v) for k, v in row.asdict().items()}
+                    for row in self.dataset.query(query)]
+        def _knot(self, *args, **kwargs):
+            self.writes.append(args)
+    registry = Registry()
+    with pytest.raises(oc.CaptureRefused, match="absent"):
+        oc.track(tmp_path, DirectiveRegistry.iri, SEED, registry=registry)
+    assert not registry.writes
+
+
+def test_declared_plane_transport_error_never_falls_back_to_root_write(tmp_path):
+    class Registry(DirectiveRegistry):
+        def _query(self, query):
+            if " FROM " in query:
+                raise RuntimeError("declared plane unreadable")
+            return super()._query(query)
+    registry = Registry()
+    with pytest.raises(oc.CaptureRefused, match="unreadable"):
         oc.track(tmp_path, registry.iri, SEED, registry=registry)
     assert not registry.writes

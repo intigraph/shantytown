@@ -412,25 +412,47 @@ def _track_existing(root, ref, seed, registry=None):
     if (not value.startswith(registry.onto)
             or not re.fullmatch(r"[A-Za-z0-9_./:-]+", value)):
         raise CaptureRefused("invalid directive IRI")
+    from .deployment import deployment_default
+    plane_ns = deployment_default(root, "CAMAYOC_PLANE_NS") or "https://camayoc.local/plane/"
+    declared = plane_ns + "crew/declared"
+    if not re.fullmatch(r"https?://[A-Za-z0-9_./:~-]+", declared):
+        raise CaptureRefused("invalid Camayoc declared plane IRI")
+    # Only ROOT and the configured trusted declared plane confer authority.
+    # Never search arbitrary graphs (inferred, scratch, imported or quarantined).
+    def scoped_query(body, graph):
+        dataset = f" FROM <{graph}>" if graph else ""
+        return query(f"SELECT ?directive{dataset} WHERE {{ {body} }} LIMIT 2")
+
     typed = f"?directive a <{registry.onto}Directive> . "
-    rows = query("SELECT ?directive WHERE { " + typed
-        + f"FILTER(STR(?directive) = {_literal(value)}) }} LIMIT 2")
-    if not rows:
-        rows = query("SELECT ?directive WHERE { " + typed
-            + f"FILTER(STRSTARTS(STR(?directive), {_literal(value + '/')})) }} LIMIT 2")
-        if len(rows) >= 2:
-            raise CaptureRefused("directive natural key is ambiguous or unresolved")
-        rows = [r for r in rows if re.fullmatch(
-            re.escape(value) + r"/\d{8}T\d{6}Z", r.get("directive", ""))]
-    if len(rows) != 1:
+    def resolve_at(suffix):
+        matches = {}
+        for graph in (None, declared):
+            rows = scoped_query(typed + suffix, graph)
+            if len(rows) >= 2:
+                raise CaptureRefused("directive natural key is ambiguous or unresolved")
+            for row in rows:
+                # Same identity in both trusted graphs is not two directives.
+                matches[row["directive"]] = graph
+        return matches
+
+    matches = resolve_at(f"FILTER(STR(?directive) = {_literal(value)})")
+    if not matches:
+        matches = resolve_at(f"FILTER(STRSTARTS(STR(?directive), {_literal(value + '/')}))")
+        matches = {iri: graph for iri, graph in matches.items() if re.fullmatch(
+            re.escape(value) + r"/\d{8}T\d{6}Z", iri)}
+    if len(matches) != 1:
         raise CaptureRefused("directive is absent, ambiguous or unresolved")
-    iri = rows[0]["directive"]
+    iri, graph = next(iter(matches.items()))
     if not re.fullmatch(re.escape(value) + r"(?:/\d{8}T\d{6}Z)?", iri):
         raise CaptureRefused("directive resolution returned an unexpected IRI")
-    registry._knot(f"<{iri}> <{registry.onto}trackedBy> <{registry.onto}{seed}> .")
-    verified = query("SELECT ?directive WHERE { " + typed
+    turtle = f"<{iri}> <{registry.onto}trackedBy> <{registry.onto}{seed}> ."
+    if graph:
+        registry._knot(turtle, graph=graph)
+    else:
+        registry._knot(turtle)
+    verified = scoped_query(typed
         + f"?directive <{registry.onto}trackedBy> <{registry.onto}{seed}> . "
-        + f"FILTER(STR(?directive) = {_literal(iri)}) }} LIMIT 2")
+        + f"FILTER(STR(?directive) = {_literal(iri)})", graph)
     if verified != [{"directive": iri}]:
         raise CaptureRefused("directive link write acknowledged; read-back unproved")
     return LinkedDirective(iri, [seed])

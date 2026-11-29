@@ -107,3 +107,22 @@ def test_hook_session_is_local_to_its_thread_and_nested_scope(monkeypatch):
                 assert request_headers()['X-Quipu-Session'] == 'inner-native-session'
             assert request_headers()['X-Quipu-Session'] == 'outer-native-session'
     assert 'X-Quipu-Session' not in request_headers()
+
+
+def test_knot_optional_named_graph_reaches_authenticated_transport(monkeypatch):
+    context(monkeypatch, QUIPU_AGENT="fixture-agent")
+    seen = []
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return json.dumps({"conforms": True, "tx_id": 1}).encode()
+    def send(req, **kwargs):
+        seen.append(json.loads(req.data))
+        assert req.get_header("Authorization") == "Bearer fixture-only"
+        return Response()
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    registry = QuipuRegistry(server="https://fixture.invalid", onto="https://fixture.invalid/ontology/")
+    registry._knot("fixture", graph="https://camayoc.local/plane/crew/declared")
+    registry._knot("fixture")
+    assert seen == [{"turtle": "fixture", "graph": "https://camayoc.local/plane/crew/declared"},
+                    {"turtle": "fixture"}]
