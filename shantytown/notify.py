@@ -617,6 +617,31 @@ class CycleBlockedNotifier:
     def signature(reason: str, paths) -> str:
         return "|".join([str(reason)] + sorted(str(p) for p in (paths or [])))
 
+    def deliver_withdrawn(self, requests) -> list[str]:
+        """Retry terminal refusal delivery until the pane accepts it.
+
+        The outbox is separate from pending cycles: failed input delivery may
+        delay this message, but must never keep a worker cycle-blocked.
+        """
+        told = []
+        for key, event in sorted(requests.refusal_notifications().items()):
+            agent = event["agent"]
+            refused = event["request"]["refused"]
+            reason = str(refused.get("reason") or "no reason recorded")
+            paths = refused.get("paths") or []
+            msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
+            if paths:
+                msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
+                        "Commit + `st repo push` in those trees. ")
+            msg += ("Keep working; after fixing the refusal, submit a NEW request with "
+                    "`st agent cycle --self -r '<updated checkpoint>'`. "
+                    "The withdrawn request will not be retried.")
+            if self._push(self._reg, self._panes, agent, msg) is None:
+                continue
+            requests.acknowledge_refusal(key)
+            told.append(agent)
+        return told
+
     def sweep(self, pending: dict) -> list[str]:
         """`pending` is Requests.pending(). Push to each agent whose refusal is
         new or has CHANGED; drop ledger entries for agents no longer refused, so a

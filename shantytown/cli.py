@@ -17636,22 +17636,15 @@ def _tend_once(a, quiet: bool = False) -> int:
                 _log(f"cycle: {who} did not complete (exit {rc_c}); "
                      "recorded refusals are terminal for this request")
         _sweep("cycle-refusal-withdraw-after", _withdraw_refused_cycles, must_run=True)
-        # TELL THE AGENTS THEMSELVES (aegis-7xptd5). The loop above records each
-        # refusal on the request (via _cmd_cycle) and reports it to stderr, where
-        # only a coordinator reading the journal would find it. The agent — the
-        # one party who can actually clear a dirty tree — was told nothing, and
-        # was told at request time to expect nothing. One line per refusal reason,
-        # re-armed when the blockage changes.
-        #
-        # Re-read pending AFTER the loop so it reflects this pass's refusals and
-        # this pass's completions, not the state we started from.
+        # Refusals are terminal scheduling state, but their delivery survives
+        # withdrawal and failed pane pushes across tend ticks (aegis-awy).
         blocked_told = _sweep("cycle-blocked-notify", lambda:
             notify_mod.CycleBlockedNotifier(
-                Path(a.root), _registry(a), panes).sweep(
-                    cycle_mod.Requests(a.root).pending()))
+                Path(a.root), _registry(a), panes).deliver_withdrawn(
+                    cycle_mod.Requests(a.root)), must_run=True)
         if blocked_told:
             print(f"  ⚠ told {len(blocked_told)} agent(s) their requested cycle is "
-                  f"blocked: {', '.join(blocked_told)}", file=sys.stderr)
+                  f"refused and withdrawn: {', '.join(blocked_told)}", file=sys.stderr)
         # ALERT THE IDLE FLEET (aegis-nk0e): the SOFT half of Rule Zero. If free
         # feedable workers and dispatchable beads coexist, push the coordinator —
         # a coordinator forgetting to dispatch is the same invisible failure w0kk

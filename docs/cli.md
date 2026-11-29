@@ -245,9 +245,12 @@ logs the observed shell count when it changes and still waits safely; it never
 stops those tasks itself. After the tasks exit, the next idle poll can serve the
 existing request. While a fresh, unrefused self-cycle request is pending,
 Stop advice and self-feed stay silent so the pane can reach idle. Refused requests are terminal: tend archives the request and refusal in
-`notify/cycle-refusals.jsonl`, then withdraws it within one tick. A new cycle
-requires a new request. Stale requests resume normal advice; automatic requests
-do not silence it.
+`notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
+`notify/cycle-refusal-outbox.json` retains worker notification evidence until
+the pane accepts the refusal reason, blocking paths, and instructions to fix
+the cause and submit a new request. Failed delivery retries next tick without
+keeping the agent cycle-blocked. A new cycle requires a new request. Stale
+requests resume normal advice; automatic requests do not silence it.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.

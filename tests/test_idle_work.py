@@ -1,6 +1,8 @@
 import json
 from unittest.mock import Mock
 
+import pytest
+
 from shantytown import cycle, idle_work
 
 
@@ -103,3 +105,69 @@ def test_archive_failure_keeps_pending_evidence(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         requests.withdraw_refused()
     assert requests.pending()['worker']['refused']['reason'] == 'refused'
+
+
+@pytest.mark.parametrize('refuse_during_tick', [False, True])
+def test_tend_delivers_withdrawn_refusal_and_retries_failed_delivery(
+        tmp_path, monkeypatch, refuse_during_tick):
+    from types import SimpleNamespace
+    from shantytown import cli, notify
+    from tests.test_cycle_refusal_backoff import _tend_world
+    from tests.test_tend import _Args
+    _tend_world(tmp_path, monkeypatch)
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'checkpoint')
+
+    def refuse(*_args):
+        requests.mark_refused('worker', 'work would be lost',
+                              [SimpleNamespace(path='/work/dirty')])
+        return cli.REFUSED
+
+    if refuse_during_tick:
+        monkeypatch.setattr(cli, '_serve_cycle_request', refuse)
+    else:
+        refuse()
+    push = Mock(return_value=None)
+    real = notify.CycleBlockedNotifier
+    monkeypatch.setattr(notify, 'CycleBlockedNotifier',
+                        lambda *a: real(*a, push=push))
+    cli._tend_once(_Args(tmp_path, backend='files'))
+    assert 'worker' not in requests.pending()
+    assert push.call_count == 1
+    message = push.call_args.args[-1]
+    assert '/work/dirty' in message and 'work would be lost' in message
+    assert 'withdrawn' in message and 'st agent cycle --self' in message
+    assert 'st repo push' in message
+    push.return_value = 'worker'
+    cli._tend_once(_Args(tmp_path, backend='files'))
+    assert push.call_count == 2  # retry survives withdrawal and a new notifier
+    cli._tend_once(_Args(tmp_path, backend='files'))
+    assert push.call_count == 2  # acknowledged delivery is not repeated
+
+
+def test_outbox_failure_keeps_refused_request(tmp_path):
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'checkpoint')
+    requests.mark_refused('worker', 'refused')
+    (tmp_path / 'notify/cycle-refusal-outbox.json').write_text('broken JSON')
+    with pytest.raises(ValueError):
+        requests.withdraw_refused()
+    assert requests.pending()['worker']['refused']['reason'] == 'refused'
+
+
+def test_new_refusal_does_not_replace_undelivered_evidence(tmp_path):
+    from shantytown import notify
+    requests = cycle.Requests(tmp_path)
+    for checkpoint in ('first', 'second'):
+        requests.request('worker', checkpoint)
+        requests.mark_refused('worker', 'same reason')
+        requests.withdraw_refused()
+    assert len(requests.refusal_notifications()) == 2
+    requests.request('worker', 'third')
+    push = Mock(return_value='worker')
+    notifier = notify.CycleBlockedNotifier(tmp_path, None, None, push=push)
+    assert notifier.deliver_withdrawn(requests) == ['worker', 'worker']
+    assert requests.refusal_notifications() == {}
+    assert requests.pending()['worker']['checkpoint'] == 'third'
+    assert push.call_count == 2
+    assert 'same reason' in push.call_args.args[-1]
