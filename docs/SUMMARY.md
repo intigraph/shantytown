@@ -9,6 +9,7 @@
 - [Why Shantytown?](why.md)
 - [See it in action](tour.md)
 - [Features](features.md)
+- [Serial landing after approval](serial-landing.md)
 - [Principles](principles.md)
 
 # Running a town
