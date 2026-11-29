@@ -147,3 +147,36 @@ def test_forged_assignment_does_not_reach_rule_one(root):
     grant = grants.resolve(root, {'id': 'test-3', 'labels': ['grant:lifegraph']},
                            assignment=assignment)
     assert grant['rule'] != 1 and grant.get('assignment_unverified') is True
+
+
+def test_recursive_parent_inherits_spawning_context(root, monkeypatch):
+    seeds = {
+        'child': {'id': 'child', 'parent': 'middle'},
+        'middle': {'id': 'middle', 'parent': 'parent'},
+        'parent': {'id': 'parent', 'labels': ['lifegraph']},
+    }
+    template = root / 'grants' / 'lifegraph.toml'
+    template.write_text(template.read_text().replace(
+        'principal = "pendant.principal"',
+        'principal = "pendant.principal"\njob = "pendant.job"'))
+    monkeypatch.setattr(grants, 'read_seed', lambda tracker, item: seeds[item])
+    grant = grants.resolve_item(root, object(), 'child', job='eph-task-123abc',
+                                principal='worker', deadline=1800000000)
+    assert grant['rule'] == 3
+    assert grant['commands'][1]['bound'] == {
+        'subject': 'parent', 'principal': 'worker', 'job': 'eph-task-123abc'}
+    assert grant['expires'] == datetime.fromtimestamp(1800000000, timezone.utc).isoformat()
+
+
+@pytest.mark.parametrize('bounds,expected', [([True], 1.0), ([False], 0.0),
+                                          ([True, False], 0.5)])
+def test_stats_counts_bound_and_unbound_act_commands(root, monkeypatch, bounds, expected):
+    from shantytown import ephemeral
+    commands = [{'name': f'home.command{i}', 'reach': 'act',
+                 'bound': {'device': 'speaker'} if bound else {}}
+                for i, bound in enumerate(bounds)]
+    commands.append({'name': 'memory.query', 'reach': 'read', 'bound': {}})
+    rec = {'name': 'eph-task-123abc', 'grant': {
+        'rule_name': 'template', 'commands': commands}}
+    monkeypatch.setattr(ephemeral, 'records', lambda root: [rec])
+    assert grants.stats(root)['bound_argument_share'] == expected

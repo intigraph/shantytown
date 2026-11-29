@@ -269,7 +269,7 @@ def stats(root, since=None):
         grant = rec['grant']
         rules[grant['rule_name']] += 1
         for c in grant['commands']:
-            if c.get('reach') in {'write', 'outward', 'spend'}:
+            if c.get('reach') in {'write', 'act', 'outward', 'spend'}:
                 bound += bool(c['bound'])
                 total += 1
         path = Path(rec.get('grant_path', str(Path(root) / 'ephemeral' / rec['name'] / 'grant.json')) + '.observe.jsonl')
@@ -338,7 +338,9 @@ def resolve_item(root, tracker, item, *, seen=(), admins=frozenset(), **kwargs):
     parent_grant = None
     verified = bool(assigned) and bool((assignment or {}).get('assigned_by'))
     if parent and not verified and not any(matches(t, seed) for t in templates(root)):
-        parent_grant = resolve_item(root, tracker, parent, seen=(*seen, item), admins=admins)
+        # Inherited binds describe the spawning job, even across multiple parents.
+        parent_grant = resolve_item(root, tracker, parent, seen=(*seen, item),
+                                    admins=admins, **kwargs)
     return resolve(root, seed, assignment=assignment, parent_grant=parent_grant, **kwargs)
 
 
