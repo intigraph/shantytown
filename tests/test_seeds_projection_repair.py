@@ -26,9 +26,6 @@ def changing(monkeypatch, tmp_path):
     def send(request, timeout):
         if request.get_method()=='POST':
             query=json.loads(request.data)['query']
-            if query.startswith('SELECT DISTINCT ?id WHERE'):
-                state['directive_queries']=state.get('directive_queries',0)+1
-                return Response(dict(rows=[],count=0,truncated=False))
             if query.lstrip().startswith('ASK'):
                 state['schema_checks']=state.get('schema_checks',0)+1
                 return Response(dict(result=bool(state.get('legacy_on_replace') and state['store']=='replacement')))
@@ -88,7 +85,6 @@ def test_returned_payload_reloads_only_changed_subject(changing):
     assert state['candidates']==1
     assert state['fields']==[[A,B],[A]]
     assert {r['id']:r['labels'] for r in rows}=={'test-a':['new-a'],'test-b':['old-b']}
-    assert state['directive_queries']==1
 
 
 def test_selected_priority_change_repairs_fields_without_candidate_restart(changing):
