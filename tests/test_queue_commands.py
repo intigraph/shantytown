@@ -294,6 +294,10 @@ def test_cli_wire_installs_gate_only_when_explicitly_enabled(tmp_path, monkeypat
     with pytest.raises(GovernorRefused, match='not in Now'):
         cli._wire(args).go('test-1', 'ellie')
     assert not panes.sent and not tracker.writes
+    monkeypatch.setenv('SHANTY_QUEUE_POLICY', 'observe')
+    assert cli._wire(args).governor(tracker.items['test-1'], 'ellie') == ''
+    from shantytown.queue_policy import observations
+    assert observations(tmp_path)['out_of_order_attempts'] == 2
     monkeypatch.setenv('SHANTY_QUEUE_POLICY', 'off')
     assert cli._wire(args).governor is None
 
