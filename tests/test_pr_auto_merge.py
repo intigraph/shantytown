@@ -394,6 +394,25 @@ def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, t
         assert len(f.calls) == 1
 
 
+@pytest.mark.parametrize("failure", ["gate query incomplete", "verify failed", None])
+def test_attended_report_refuses_unknown_veto_read(monkeypatch, tmp_path, failure):
+    from shantytown import gate_verdict as gv
+    f = Forge()
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews" if failure else ""), None))
+    def unreadable(*a, **kw):
+        raise gv.VerdictError(failure)
+    monkeypatch.setattr(gv, "approval", unreadable)
+    monkeypatch.setattr(gv, "trusted_signers", lambda: {})
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **k: "author-agent")
+    job = dict(job="review", repo="o/n", pr=7, name="reviewer-agent", head=HEAD)
+    with pytest.raises(eph.Refused, match="UNKNOWN.*veto"):
+        cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=object(),
+            review_reader=lambda *a, **k: [{"mode": "non-author"}])
+    assert not f.calls
+
+
 @pytest.mark.parametrize("note,problem", [("signed record", "verifier-not-registered"),
                                          ("", "verdict graph unavailable")])
 def test_report_attempts_auto_merge_even_when_signed_record_is_unproved(store, monkeypatch, note, problem):

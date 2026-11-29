@@ -4148,6 +4148,10 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
                                       quipu=quipu)
     if review_job is not None:
         from . import gate_verdict as gv
+        # A failed veto read is not an untrusted signature: it may hide a
+        # standing REQUEST-CHANGES that the attended approval cannot override.
+        if verdict is None:
+            raise pr_auto_merge.eph.Refused("UNKNOWN signed veto state; auto-merge not armed")
         policy, _ = _spawn_verdict_policy(a)
         author = gv.author_agent(quipu or _spawn_quipu(a), info.get("node_id") or "",
                                  graph=policy.verdict_graph) if policy.verdict_graph else None
@@ -4159,7 +4163,7 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             raise pr_auto_merge.eph.Refused("non-author exact-head review job is unproved")
         # The controller has this attended report; signer registration must not
         # strand an approval. Existing vetoes still pass through the merge gate.
-        verdict = {**(verdict or {}), "approved": True}
+        verdict = {**verdict, "approved": True}
     cfg, config_error = config.load_or_default(Path(a.root))
     if config_error:
         raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
