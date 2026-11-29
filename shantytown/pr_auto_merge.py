@@ -88,6 +88,42 @@ def admission_policy(repo, info, *, gh):
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
 
 
+def quipu_ci_authority(repo, pr, head, info, gh):
+    """Classifier inputs control required CI; approval cannot authorize auto-arm."""
+    if repo.casefold() not in {"intigraph/quipu", "scbrown/quipu"}:
+        return
+    count = info.get("changed_files")
+    base = (info.get("base") or {}).get("sha")
+    branch, node_id = (info.get("base") or {}).get("ref"), info.get("node_id")
+    if (type(count) is not int or not 1 <= count <= 100
+            or not isinstance(base, str) or not re.fullmatch('[0-9a-f]{40}', base)):
+        raise eph.Refused("Quipu CI classifier input coverage is unproved")
+    files = gh(f"repos/{repo}/pulls/{pr}/files?per_page=100")
+    if not isinstance(files, list) or len(files) != count:
+        raise eph.Refused("Quipu CI classifier input coverage is incomplete")
+    names, protected = set(), {"scripts/ci/change-class.py", "ci/change-classes.yml"}
+    for file in files:
+        if not isinstance(file, dict):
+            raise eph.Refused("Quipu CI classifier input coverage is malformed")
+        name, previous = file.get("filename"), file.get("previous_filename")
+        if (not isinstance(name, str) or not name or name in names
+                or file.get("status") not in {"added", "modified", "removed", "renamed", "copied", "changed", "unchanged"}
+                or name.startswith('/') or '..' in name.split('/')
+                or (file.get("status") == "renamed" and not previous)
+                or (previous is not None and (not isinstance(previous, str) or not previous))):
+            raise eph.Refused("Quipu CI classifier input coverage is malformed")
+        names.add(name)
+        if name.casefold() in protected or (previous and previous.casefold() in protected):
+            raise eph.Refused("Quipu CI classifier inputs require independent review and manual landing")
+    current = gh(f"repos/{repo}/pulls/{pr}")
+    if ((current.get("head") or {}).get("sha") != head
+            or (current.get("base") or {}).get("sha") != base
+            or (current.get("base") or {}).get("ref") != branch
+            or current.get("node_id") != node_id
+            or type(current.get("number")) is not int or current["number"] != pr):
+        raise eph.Refused("Quipu CI classifier input head/base binding moved")
+
+
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False, release_bots=None):
     info = gh(f"repos/{repo}/pulls/{pr}")
@@ -102,6 +138,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     from .release_author import release_branch
     if release_branch(info):
         raise eph.Refused("release-automerge owns generated release branches; cx2 will not arm publication")
+    quipu_ci_authority(repo, pr, head, info, gh)
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused("complete review history is unproved")

@@ -101,6 +101,58 @@ def test_dry_run_never_calls_effect_or_readback():
     assert f.calls == []
 
 
+@pytest.mark.parametrize('repo', ['intigraph/quipu', 'scbrown/quipu'])
+@pytest.mark.parametrize('path', ['scripts/ci/change-class.py', 'ci/change-classes.yml'])
+@pytest.mark.parametrize('rename', [False, True])
+def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(repo, path, rename):
+    f = Forge(); f.info.update(changed_files=1)
+    f.info['base']['sha'] = 'b'*40
+    files = [{'filename': 'docs/moved.md' if rename else path,
+              'status': 'renamed' if rename else 'modified'}]
+    if rename: files[0]['previous_filename'] = path
+    def gh(endpoint):
+        if '/files?' in endpoint: return files
+        return f.gh(endpoint.replace('repos/'+repo, 'repos/o/n'))
+    with pytest.raises(eph.Refused, match='classifier'):
+        auto.arm(repo, 7, HEAD, gh=gh, run=f.run, review_mode='none',
+                 verdict={'approved': True}, dry_run=True)
+    assert not f.calls
+
+
+@pytest.mark.parametrize('fault', ['none', 'missing-count', 'bool-count', 'large', 'partial',
+                                 'duplicate', 'malformed', 'missing-rename', 'head', 'base', 'branch', 'node'])
+def test_quipu_classifier_coverage_is_complete_and_bound_before_any_arm(fault):
+    import copy
+    f = Forge(); f.info.update(changed_files=1); f.info['base']['sha'] = 'b'*40
+    files = [{'filename': 'src/lib.rs', 'status': 'modified'}]
+    if fault == 'missing-count': f.info.pop('changed_files')
+    elif fault == 'bool-count': f.info['changed_files'] = True
+    elif fault == 'large': f.info['changed_files'] = 101
+    elif fault == 'partial': files = []
+    elif fault == 'duplicate': files *= 2; f.info['changed_files'] = 2
+    elif fault == 'malformed': files = [{}]
+    elif fault == 'missing-rename': files[0]['status'] = 'renamed'
+    reads = []
+    def gh(endpoint):
+        reads.append(endpoint)
+        if '/files?' in endpoint: return files
+        value = copy.deepcopy(f.gh(endpoint.replace('repos/intigraph/quipu', 'repos/o/n')))
+        if endpoint.endswith('/pulls/7') and len([r for r in reads if r.endswith('/pulls/7')]) > 1:
+            if fault == 'head': value['head']['sha'] = 'c'*40
+            elif fault == 'base': value['base']['sha'] = 'c'*40
+            elif fault == 'branch': value['base']['ref'] = 'other'
+            elif fault == 'node': value['node_id'] = 'PR_OTHER'
+        return value
+    if fault == 'none':
+        assert auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run,
+                        review_mode='none', dry_run=True)[0] == 'dry-run'
+    else:
+        with pytest.raises(eph.Refused):
+            auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run,
+                     review_mode='none', dry_run=True)
+    assert not f.calls
+
+
 def test_merge_event_cannot_construct_another_merge_agent():
     with pytest.raises(ValueError, match='never spawned'):
         pe.argv(dict(job='merge'))

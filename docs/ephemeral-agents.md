@@ -1549,3 +1549,11 @@ enables native auto-merge for them. This conservative exclusion grants no
 release authority. The release lane retains its quiet-window and one-way
 publication admission; #851's version-only content predicates remain available
 to the legacy gate. Ordinary branches keep their existing cx2 admission.
+
+Quipu's `scripts/ci/change-class.py` and `ci/change-classes.yml` control which
+checks run and require independent review and manual landing. The shared arm
+refuses edits and renames involving either path, including in `none` mode or
+with an APPROVE verdict. For Quipu it requires a complete, unique file listing
+of at most 100 files and re-reads the PR's head, base and identity before arming.
+Missing or larger file evidence stays manual. Other repositories retain their
+existing admission rules.
