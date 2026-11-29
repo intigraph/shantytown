@@ -516,13 +516,14 @@ def test_roster_batch_preserves_hooked_held_and_empty_without_per_owner_reads(mo
     wire = fields("test-a", assignee="a", status="hooked")
     wire += fields("test-b", assignee="rig/b", status="in_progress")
     queries = []
-    monkeypatch.setattr(seeds_plate, "_query", lambda p, q, t: queries.append(q) or answer(wire))
+    monkeypatch.setattr(seeds_plate, "_query", lambda p, q, t: queries.append(q) or answer(
+        [] if q.startswith('SELECT DISTINCT ?id WHERE') else wire))
     monkeypatch.setattr(tracker, "_bd", lambda *a: pytest.fail("SDK hydration"))
     read = br.plate_reader(tracker, require_complete=True, owners=["a", "rig/b", "empty"])
     assert read("a").id == "test-a"
     assert read("rig/b").id == "test-b"
     assert read("empty") is None
-    assert len(queries) == 2
+    assert len(queries) == 3  # one roster-wide dependency read, not one per owner
     assert '"hooked"' in queries[0]
     assert "VALUES ?s" in queries[1]
     assert "GRAPH ?g" not in queries[1]

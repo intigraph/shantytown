@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import date, datetime, timezone
 import fcntl
 from functools import wraps
 import hashlib
@@ -52,7 +53,105 @@ def active(row, owner):
     return (owner_name(row.get('assignee')) == owner_name(owner)
             and row.get('status') in ACTIVE
             and not _deferred_until_is_future(row.get('defer_until'))
-            and real_work(row))
+            and real_work(row)
+            and not waiting_label(row))
+
+
+def waiting_label(row):
+    """Only explicit, structured waits free a slot; prose never does."""
+    labels = label_names(row.get('labels'))
+    return (any(label.startswith('parked:') for label in labels)
+            or bool(labels & {'blocked:external', 'waiting-on:human'})
+            or row.get('blocker_kind') == 'blocked:external'
+            or native_gate_wait(row))
+
+
+def native_gate_wait(row):
+    """Only a validated future native gate frees capacity; UNKNOWN keeps it.
+
+    Seeds retains blocked status after lapse, so status alone cannot prove a
+    wait. Read the lean ledger projection on both roster and fresh admission.
+    Mixed external declarations need edge validation and remain conservative.
+    """
+    raw = row.get('external_blocker_state')
+    if not isinstance(raw, str) or len(raw) > 65536:
+        return False
+    try:
+        ledger = json.loads(raw)
+        required = {'version', 'blockers', 'managed_status', 'generation', 'events'}
+        if (not isinstance(ledger, dict) or not required <= ledger.keys()
+                or ledger.keys() - required - {'gates'}
+                or type(ledger['version']) is not int or ledger['version'] != 1
+                or ledger['blockers'] != {} or not isinstance(ledger['blockers'], dict)
+                or type(ledger['managed_status']) is not bool
+                or type(ledger['generation']) is not int or ledger['generation'] < 0
+                or not isinstance(ledger['events'], list)
+                or not isinstance(ledger.get('gates', []), list)):
+            return False
+        event_ids = set()
+        event_fields = {'event_id', 'issue_id', 'ready_generation', 'observed_at'}
+        for event in ledger['events']:
+            if (not isinstance(event, dict) or not event_fields <= event.keys()
+                    or event.keys() - event_fields - {'assignee', 'receipt'}
+                    or any(not isinstance(event[k], str)
+                           for k in ('event_id', 'issue_id', 'observed_at'))
+                    or any(event.get(k) is not None and not isinstance(event[k], str)
+                           for k in ('assignee', 'receipt'))):
+                return False
+            generation = event['ready_generation']
+            if (type(generation) is not int or not 0 <= generation <= ledger['generation']
+                    or event['issue_id'] != row.get('id')
+                    or event['event_id'] != f"seeds:unlock:{row.get('id')}:{generation}"
+                    or event['event_id'] in event_ids):
+                return False
+            event_ids.add(event['event_id'])
+        future = False
+        now = datetime.now(timezone.utc)
+        fields = {'who', 'reason', 'actor', 'created_at', 'recheck_at'}
+        for gate in ledger.get('gates', []):
+            if (not isinstance(gate, dict) or not fields <= gate.keys()
+                    or gate.keys() - fields - {'lapse_generation'}
+                    or any(not isinstance(gate[k], str) for k in fields)
+                    or not gate['who'].strip() or not gate['reason'].strip()):
+                return False
+            generation = gate.get('lapse_generation')
+            if generation is not None and (type(generation) is not int
+                    or not 0 <= generation <= ledger['generation']):
+                return False
+            instant = gate['recheck_at']
+            if len(instant) == 10:
+                deadline = datetime.combine(date.fromisoformat(instant), datetime.min.time(), timezone.utc)
+            else:
+                deadline = datetime.fromisoformat(instant.replace('Z', '+00:00'))
+                if deadline.tzinfo is None:
+                    return False
+            future |= deadline > now
+        return future
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False
+
+
+def _external_dependencies(tracker, seen, owner, *, admission=False):
+    reader = getattr(tracker, 'capacity_waiting_ids', None)
+    if callable(reader):
+        result = reader(owner, seen, admission=admission).exact()
+        if not isinstance(result, set) or not result <= {r['id'] for r in seen}:
+            raise ValueError('invalid external dependency evidence')
+        return result
+    # Legacy backends may already include positive open-blocker evidence.
+    # Missing/unreadable dependencies keep their slot; never infer a wait.
+    waiting = set()
+    for row in seen:
+        for identifier in row.get('open_blockers') or ():
+            try:
+                blocker = tracker.get(identifier)
+            except Exception:  # UNKNOWN cannot free capacity
+                continue
+            if (blocker.status in ACTIVE | {'deferred'}
+                    and owner_name(blocker.assignee) != owner_name(owner)):
+                waiting.add(row['id'])
+                break
+    return waiting
 
 
 def rows(tracker, owner, *, admission=False):
@@ -91,7 +190,7 @@ def rows(tracker, owner, *, admission=False):
     raise ValueError('tracker has no complete owner assignment reader')
 
 
-def counted_rows(tracker, owner, *, admission=False):
+def capacity_partition(tracker, owner, *, admission=False):
     source = {}
     try:
         seen = _rows_or_busy_snapshot(tracker, owner, admission=admission, source=source)
@@ -101,14 +200,25 @@ def counted_rows(tracker, owner, *, admission=False):
                         or not isinstance(row.get('title'), str)
                         or row.get('status') not in ACTIVE | {'closed', 'tombstone', 'deferred'}):
                     raise ValueError('owner assignment fields incomplete or unsupported')
-        counted = [row for row in seen if active(row, owner)]
+        candidates = [row for row in seen if active(row, owner)]
+        external = (_external_dependencies(tracker, candidates, owner, admission=admission)
+                    if candidates else set())
+        counted = [row for row in candidates if row['id'] not in external]
+        waiting = [row for row in seen if real_work(row)
+                   and owner_name(row.get('assignee')) == owner_name(owner)
+                   and row.get('status') in ACTIVE
+                   and (waiting_label(row) or row['id'] in external)]
     except Exception as error:
         if admission:
             _record_outcome('unknown_busy' if source.get('busy') else 'unknown_other', owner)
         raise CapacityUnknown(f'{owner_name(owner)} plate size UNKNOWN: {error}') from error
     if admission:
         _record_outcome(source.get('outcome', 'live'), owner)
-    return counted
+    return counted, waiting
+
+
+def counted_rows(tracker, owner, *, admission=False):
+    return capacity_partition(tracker, owner, admission=admission)[0]
 
 
 def _record_outcome(outcome, owner):
@@ -156,7 +266,7 @@ def size(tracker, owner):
 
 def ensure_room(tracker, owner, item=None, *, candidate=None):
     prospective = candidate if candidate is not None else (vars(item) if item is not None else {})
-    if prospective and not real_work(prospective):
+    if prospective and (not real_work(prospective) or waiting_label(prospective)):
         return
     # Resuming one's own haul consumes no new slot, even on an older overfull plate.
     if item is not None and active(vars(item), owner):

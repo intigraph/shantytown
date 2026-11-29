@@ -10750,9 +10750,17 @@ def _cmd_crew(a) -> int:
         plate = unavailable_plate
         if supplied is not None:
             raise ValueError("display plate incomplete") from None
-    from .plate_capacity import observed_size, MAX_ACTIVE
+    from .plate_capacity import capacity_partition, MAX_ACTIVE
     from functools import cache
-    plate_sizes = cache(lambda who: observed_size(capacity_tracker, who))
+    @cache
+    def plate_capacity_view(who):
+        try:
+            counted, waiting = capacity_partition(capacity_tracker, who)
+            return len(counted), sorted(row['id'] for row in waiting)
+        except CapacityUnknown:
+            return None, None
+    def plate_sizes(who):
+        return plate_capacity_view(who)[0]
     if getattr(a, "json", False):
         launches = _launches(a)
         from . import runtime_roll
@@ -10788,6 +10796,7 @@ def _cmd_crew(a) -> int:
                                    if ag.name in _pending else None),
                 cycle_request_stale=ag.name in cycle_stale,
                 plate_size=plate_sizes(ag.name), plate_cap=MAX_ACTIVE,
+                plate_waiting=plate_capacity_view(ag.name)[1],
                 name=ag.name, host=local or "local", role=",".join(ag.effective_roles()),
                 tree_role=ag.role, retired=bool(ag.retired),
                 role_sources=crew_role_sources(ag, cfg.roles),
@@ -10959,6 +10968,9 @@ def _cmd_crew(a) -> int:
               f"{tree_cell:<9} {work:<16} {posture:<7} {ag.pane or '—'}")
         count = plate_sizes(ag.name)
         print(f"    plate: {count if count is not None else '? UNKNOWN'}/{MAX_ACTIVE}")
+        waiting = plate_capacity_view(ag.name)[1]
+        if waiting:
+            print(f"    waiting: {', '.join(waiting)}")
         if state == "up":
             try:
                 held = plate(ag.name) if plate else None
@@ -10980,6 +10992,8 @@ def _cmd_crew(a) -> int:
               f"{row['work']:<16} {row['posture']:<7} {row['pane']}")
         count = row.get('plate_size')
         print(f"    plate: {count if type(count) is int else '? UNKNOWN'}/{MAX_ACTIVE}")
+        if row.get('plate_waiting'):
+            print(f"    waiting: {', '.join(row['plate_waiting'])}")
     for error in peer_errors:
         print("  " + error)
     if peer_results:

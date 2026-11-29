@@ -72,6 +72,7 @@ FIELDS = {
     SEEDS + "ontology/rank": "rank",
     SEEDS + "ontology/lane": "lane",
     SEEDS + "ontology/issueType": "issue_type",
+    SEEDS + "ontology/externalBlockerState": "external_blocker_state",
     SCHEMA + "scheduledTime": "defer_until",
     SEEDS + "ontology/deferUntil": "defer_until",
     "http://www.w3.org/2002/12/cal/ical#due": "due_at",
@@ -963,6 +964,8 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             value = unquote(value[len(SEEDS + "principal/") :])
         if key == "notes" and (not isinstance(value, str) or len(value) > 65536):
             raise ValueError("quiet-wait notes exceed bounded text shape")
+        if key == "external_blocker_state" and (not isinstance(value, str) or len(value) > 65536):
+            raise ValueError("native gate ledger exceeds bounded text shape")
         if key == "labels":
             if not isinstance(value, str):
                 raise ValueError("invalid label")
@@ -984,7 +987,7 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
 # the server log. The halving below stays as the fallback if the limit drops.
 # Derived, not hand-set: cost = subjects x 2 graphs x (FIELDS + notes) x 6 + 4,
 # so adding a field (seeds:lane, aegis-6vto.4) cannot silently push the first
-# attempt over the limit again. 21 fields gave 16; 22 give 15.
+# attempt over the limit again.
 _STRUCTURAL_LIMIT = 4096
 DEFERRED_FIELD_BATCH = (_STRUCTURAL_LIMIT - 4) // (2 * (len(FIELDS) + 1) * 6)
 
@@ -1260,6 +1263,52 @@ def unassigned_counts(proof, *, timeout: int = 30) -> tuple[int, int]:
     if counts[1] > counts[0]:
         raise ValueError("unassigned counts changed during observation")
     return tuple(counts)
+
+
+@declared_read_operation("capacity-waiting")
+def external_blocked_ids(proof, owner: str | None, rows: list[dict], *, timeout: int = 30) -> set[str]:
+    """Positive witnesses of open blockers outside this owner's plate.
+
+    Only explicit blocks edges and known nonterminal statuses count. Missing
+    targets/statuses remain counted work. DISTINCT bounds output by the input
+    IDs, independently of the number of blocking edges. No absence is promoted
+    into an external wait.
+    """
+    result = set()
+    for offset in range(0, len(rows), 125):
+        chunk = rows[offset:offset + 125]
+        expected = {r['id'] for r in chunk}
+        values = []
+        for row in chunk:
+            name = owner if owner is not None else row.get('assignee')
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError('external blocker owner UNKNOWN')
+            short = name.rstrip('/').rsplit('/', 1)[-1]
+            spellings = [name, short, SEEDS + 'principal/' + quote(name, safe=''),
+                         SEEDS + 'principal/' + quote(short, safe='')]
+            values.append('(' + _iri(SEEDS + 'item/' + quote(row['id'], safe=''))
+                          + ' ' + ' '.join(json.dumps(n) for n in spellings) + ')')
+        bindings = ' '.join(values)
+        branches = []
+        for graph in (proof.graph, proof.graph + '#seeds-ephemeral'):
+            branches.append(
+                '{ GRAPH ' + _iri(graph) + ' { VALUES (?s ?own ?short ?principal ?shortPrincipal) { ' + bindings + ' } '
+                f'?s a <{SCHEMA}Action> ; <{SCHEMA}identifier> ?id . '
+                + blocked_on_pattern('?s', '?blocker')
+                + f'?blocker a <{SCHEMA}Action> ; <{SEEDS}ontology/status> ?bs . '
+                + 'FILTER(?bs IN ("open","hooked","in_progress","blocked","deferred")) '
+                + 'FILTER NOT EXISTS { '
+                + f'?blocker <{SEEDS}ontology/status> ?otherStatus . FILTER(?otherStatus != ?bs) '
+                + '} '
+                + 'FILTER NOT EXISTS { '
+                + f'?blocker <{SCHEMA}agent> ?bo . FILTER(STR(?bo) IN (?own,?short,?principal,?shortPrincipal)) '
+                + '} } }')
+        wire = _query(proof, 'SELECT DISTINCT ?id WHERE { ' + ' UNION '.join(branches)
+                      + ' } LIMIT 126', timeout)['rows']
+        if len(wire) > len(expected) or any(r.get('id') not in expected for r in wire):
+            raise ValueError('invalid external blocker evidence')
+        result.update(r['id'] for r in wire)
+    return result
 
 
 @declared_read_operation("unblocked-ids")
