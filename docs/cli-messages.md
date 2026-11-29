@@ -38,6 +38,14 @@ now records them itself:
   Quipu: they spool and hand the write to a detached flush. A failed write leaves
   the statement owed and the text on disk; `st work directive flush` retries
   idempotently.
+- The persistent shape source is
+  [`knowledge/operator-message.shapes.ttl`](knowledge/operator-message.shapes.ttl).
+  Deployments must pin it in their Quipu shape set with the writer's ontology
+  namespace before flushing. A runtime-only shape proposal will not survive a
+  shape reload. This profile sanctions `OperatorMessage`; the existing
+  `Directive` shape is still needed when a message is confirmed as a directive.
+  Flush failures include a bounded, screened reason: an HTTP 4xx is a write
+  refusal, while a server or transport failure leaves the outcome unknown.
 - An off-host `st inbox` send is captured by the receiving host's own `st inbox`
   (the relay), not by the sender as well.
 - Known gaps: a pane injection st does not prefix with `[from ...]` reads as the
@@ -50,8 +58,13 @@ now records them itself:
   `st task "..." --directive <key|IRI>` confirms it and writes
   `a:trackedBy a:<seed>`. `--directive` takes only an st-captured `om-...` key
   (or an IRI ending in one) and is refused before the seed is created
-  otherwise; a Directive minted by hand in Quipu has no spool record and gets
-  its `trackedBy` through the governed write path directly. A link that is
+  otherwise. A Directive minted by hand in Quipu has no spool record and gets
+  its `trackedBy` through `st work directive track <IRI-or-natural-key> <seed>`.
+  That command resolves an existing typed Directive in the configured ontology
+  namespace, accepting an exact IRI or a unique key without its timestamp suffix,
+  then writes `trackedBy` through the governed writer and verifies read-back.
+  Missing or ambiguous directives and unproved read-back are refused; no operator
+  message is fabricated. A link that is
   refused after creation exits REFUSED, one still owed to Quipu CANNOT_TELL.
 - The administrator's `st anchor` lists messages to review, directives with no
   seed after `SHANTY_DIRECTIVE_TRACK_MINUTES`, and spooled writes still owed.

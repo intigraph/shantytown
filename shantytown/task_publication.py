@@ -1,0 +1,116 @@
+"""Explicit publication by a live task job; no non-fast-forward updates or test bypasses."""
+import re
+import subprocess
+from pathlib import Path
+
+from . import ephemeral as eph
+from .forgejo import parse_remote
+
+
+def _git(*args):
+    return subprocess.run(['git', *args], capture_output=True, text=True, timeout=60)
+
+
+def pr_binding(repo, pr, info):
+    """The launch-time publication lease, also checked against fresh forge reads."""
+    source, base = info.get('head') or {}, info.get('base') or {}
+    branch, tip = source.get('ref'), source.get('sha')
+    if (type(info.get('number')) is not int or info['number'] != pr
+            or info.get('state') != 'open' or info.get('merged')
+            or info.get('author_association') not in eph.INSIDE
+            or (source.get('repo') or {}).get('full_name') != repo
+            or (base.get('repo') or {}).get('full_name') != repo
+            or not isinstance(branch, str) or not branch or branch == base.get('ref')
+            or branch in ('main', 'master') or not eph._SHA.fullmatch(tip or '')):
+        raise eph.Refused('actual internal in-repository PR head branch is unproved; no fork/base publication')
+    return dict(repo=repo, pr=pr, branch=branch, head=tip)
+
+
+def publish(rec, head, *, gh, git=_git):
+    """Publish the tested commit to this existing PR's actual in-repo head ref.
+
+    A lost reply is UNKNOWN and is never retried here. The caller must inspect
+    the remote before deciding whether another action is needed.
+    """
+    if (not rec or not eph.source_job(rec) or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
+            or rec.get('uid_binding') or not rec.get('repo') or not rec.get('pr')):
+        raise eph.Refused('publication requires a live attended task job repairing its own PR')
+    if not re.fullmatch(r'[0-9a-f]{40}', head or ''):
+        raise eph.Refused('--head must be the full tested commit SHA')
+    workspace, name, repo, pr = rec.get('workspace'), rec.get('name'), rec['repo'], rec['pr']
+    if not workspace or not name or not Path(workspace).is_dir():
+        raise eph.Refused('task publication workspace is unproved')
+
+    def read(*args):
+        result = git('-C', workspace, *args)
+        if result.returncode:
+            raise eph.Refused('task publication Git precondition failed: ' + args[0])
+        return result.stdout.strip()
+
+    lease = rec.get('publication_binding')
+    if (not isinstance(lease, dict) or lease.get('repo') != repo or lease.get('pr') != pr
+            or not isinstance(lease.get('branch'), str)
+            or not eph._SHA.fullmatch(lease.get('head') or '')):
+        raise eph.Refused('task launch publication binding is missing; respawn against the current PR head')
+    if read('symbolic-ref', '--quiet', '--short', 'HEAD') not in (f'wt/{name}', lease['branch']):
+        raise eph.Refused('publication source must be this task job\'s branch or its pinned PR branch')
+    if read('rev-parse', 'HEAD') != head:
+        raise eph.Refused('local HEAD differs from the tested --head')
+    # Share the existing source-cleanliness policy, including provisioning's
+    # sanctioned tooling-block edits. Kit files must not strand a repair.
+    from . import pr_preflight
+    try:
+        pr_preflight.require_clean_source(workspace)
+    except pr_preflight.Refused as exc:
+        raise eph.Refused(str(exc)) from None
+    origin = parse_remote(read('remote', 'get-url', 'origin'))
+    if not origin or origin[0].lower() not in ('github.com', 'www.github.com') or '/'.join(origin[1:]).lower() != repo.lower():
+        raise eph.Refused('publication origin does not match this task job\'s GitHub repository')
+
+    def binding(info):
+        if rec.get('job') == 'triage':
+            from .pr_triage import eligible
+            if not eligible(info, repo) or info['head']['sha'] != rec.get('head'):
+                raise eph.Refused('PR triage ownership, holds or observed head changed')
+        current = pr_binding(repo, pr, info)
+        if current != lease:
+            raise eph.Refused('PR publication binding moved since task launch; inspect and re-test before publishing')
+        branch, tip = current['branch'], current['head']
+        if git('-C', workspace, 'check-ref-format', '--branch', branch).returncode:
+            raise eph.Refused('actual PR head ref is invalid')
+        return branch, tip
+
+    push_urls = read('remote', 'get-url', '--push', '--all', 'origin').splitlines()
+    push_origin = parse_remote(push_urls[0]) if len(push_urls) == 1 else None
+    if (not push_origin or push_origin[0].lower() not in ('github.com', 'www.github.com')
+            or '/'.join(push_origin[1:]).lower() != repo.lower()):
+        raise eph.Refused('publication push URL is not uniquely bound to this repository')
+
+    info = gh(f'repos/{repo}/pulls/{pr}')
+    branch, tip = binding(info)
+    # Fetch only the exact observed source, then prove the normal push is FF.
+    read('fetch', '--no-tags', 'origin', tip)
+    if git('-C', workspace, 'merge-base', '--is-ancestor', tip, head).returncode:
+        raise eph.Refused('PR head is not an ancestor of the tested commit; never force publication')
+    if binding(gh(f'repos/{repo}/pulls/{pr}')) != (branch, tip):
+        raise eph.Refused('PR publication binding moved; inspect and re-test before publishing')
+    # Ancestry forbids rewriting history; the explicit old-SHA lease atomically
+    # rejects any intervening ref change, even one an ordinary FF could replace.
+    # Keep hooks and push the immutable tested commit only once.
+    if read('rev-parse', 'HEAD') != head:
+        raise eph.Refused('local HEAD moved before publication')
+    try:
+        result = git('-C', workspace, 'push',
+                     f'--force-with-lease=refs/heads/{branch}:{lease["head"]}',
+                     'origin', f'{head}:refs/heads/{branch}')
+    except (OSError, subprocess.SubprocessError):
+        raise eph.Refused('publication acknowledgement UNKNOWN; inspect the remote before any retry') from None
+    if result.returncode:
+        raise eph.Refused('normal publication push refused or unacknowledged; inspect remote and hook result, never bypass')
+    try:
+        remote = read('ls-remote', '--heads', 'origin', f'refs/heads/{branch}')
+    except (eph.Refused, OSError, subprocess.SubprocessError):
+        raise eph.Refused('publication read-back UNKNOWN; inspect remote before any retry') from None
+    if remote.split() != [head, f'refs/heads/{branch}']:
+        raise eph.Refused('publication read-back UNKNOWN; inspect remote, never blindly repeat the push')
+    return dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)

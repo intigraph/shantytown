@@ -261,6 +261,10 @@ class BeadsTracker:
             pass
         return msg
 
+    def _read_tx(self, result) -> int | None:
+        """Legacy transports do not supply a source-cut observation."""
+        return None
+
     def get(self, item_id: str) -> WorkItem:
         r = self._bd_for(item_id, "show", item_id, "--json")
         if r.returncode != 0:
@@ -281,6 +285,7 @@ class BeadsTracker:
             d = d[0]
         return WorkItem(
             id=d.get("id", item_id),
+            tx=self._read_tx(r),
             revision=(d.get("revision") if type(d.get("revision")) is int
                       and 1 <= d["revision"] <= 18446744073709551615 else None),
             close_reason=d.get("close_reason"),

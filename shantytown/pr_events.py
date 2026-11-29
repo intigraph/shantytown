@@ -23,14 +23,16 @@ import re
 from contextlib import contextmanager
 from pathlib import Path
 
-JOBS = ("review", "task", "merge")
-REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-red")
+JOBS = ("review", "task", "triage", "auto-merge", "merge")
+REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
 # Which reasons may recruit which job. A line pairing `merge` with `ci-red` is
 # an emitter bug, and acting on it would merge on a red head.
 JOB_REASONS = {
     "review": ("new-head-unreviewed",),
     "task": ("changes-requested", "ci-red"),
-    "merge": ("green-and-approved",),
+    "triage": ("pr-old", "pr-dirty", "pr-blocked", "ci-red"),
+    "merge": ("green-and-approved",),  # old append-only producer records
+    "auto-merge": ("review-satisfied",),
 }
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -282,7 +284,7 @@ def capped(ev: dict, reviewed: set[str]) -> bool:
     replay of a head already reviewed."""
     if len(reviewed) < MAX_REVIEW_ROUNDS:
         return False
-    return ev["job"] == "task" or (ev["job"] == "review" and ev["head"] not in reviewed)
+    return ev["job"] in ("task", "triage") or (ev["job"] == "review" and ev["head"] not in reviewed)
 
 
 def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
@@ -316,6 +318,8 @@ def lock(root):
 
 def argv(ev: dict, track: str = "roadmap") -> list[str]:
     """The spawn this event asks for, exactly the contract's flags."""
+    if ev["job"] in ("merge", "auto-merge"):
+        raise ValueError("merge events are handled by GitHub auto-merge, never spawned")
     return ["--ephemeral", "--job", ev["job"], "--item", ev["item"],
             "--repo", ev["repo"], "--pr", str(ev["pr"]), "--head", ev["head"],
             "--track", track]

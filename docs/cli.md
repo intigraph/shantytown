@@ -78,7 +78,8 @@ st agent                      one agent
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
                               · --report (by the agent) · --reap (tend) · --drain
-                              · --drain-events FILE (chaski pr-lifecycle events, idempotent).
+                              · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
+                              · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
   stop <agent> [--reason]     stop it, and RECORD that it was deliberate
   harness <agent> [claude|codex]
@@ -341,6 +342,14 @@ watermark before a result is returned. Selected field changes reload those field
 membership changes restart selection. Missing, partial or changed-store evidence
 remains UNKNOWN. No stale answer is returned when the proof fails. Ordinary
 query caching and the `ST_SEEDS_READ_CACHE=0` rollback remain unchanged.
+Each projection scope makes one fresh initial `/watermark` observation, shared
+only within that scope. Its final change-feed proof uses a fresh post-query
+head; it never certifies results using only the initial mark. Even a quiet store
+requires this change proof. Failed observations and writes that invalidate the
+cache refuse the active scope; a new scope must observe again. A write restarts
+owner and deferred projections through their existing bounded retry wrappers.
+Repeated writes return an incomplete answer when that budget is exhausted.
+Bounded timeout recovery still consumes the existing shared retry and time budgets.
 
 In an interactive `st fleet dashboard`, **Left/Right** scroll assigned work eight
 characters at a time; **Home/End** show its beginning/end. `‹` marks hidden text
@@ -377,6 +386,17 @@ prompt traffic: Claude's base, cache-read and cache-creation fields are summed;
 Codex input already includes its cached subset. This makes
 `cache_read / usage_in` a provider-independent prompt-cache hit rate. The fields
 are omitted—not zeroed—when every matching transcript is unknown.
+
+`st agent stats --queue-order --since 24` reports queue refusal and override
+counts from complete records in the newest 8 MiB of the retained local feed
+audit, filtered by the requested hours and optional agent. Its `coverage` names
+the byte interval, file size at open, read limit, excluded prefix, unfinished
+tail bytes and observed timestamp range. A suffix report is `PARTIAL`; it is
+never a total for the full requested interval or the fleet. A window with no
+queue admission records reports partial zero with `queue_admission_observed=false`,
+which does not prove enforcement is active. Missing, malformed or unparseable
+records remain `UNKNOWN` with null counts. Reading this report changes neither
+the audit file nor queue enforcement mode.
 
 Forty-nine. Eight verbs at the top level and forty-one grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
@@ -420,6 +440,13 @@ writes and verifies the reason and condition before changing status, then verifi
 status, blocker kind, reason and condition together. An interrupted write returns
 non-success with read-back evidence and no automatic retry. An already-deferred
 item is only a no-op when all requested fields are present.
+
+On Seeds, `bead` requires `resume_when: closed:<blocker-id>` plus a
+`--dependency-reason`. It creates and reads back a native `sd dep add` edge
+with `--done-when closed`, then returns the item to `open`, clears its date
+deferral and removes old blocker-kind labels. The dependency controls readiness.
+A date-only bead request refuses before writing; no unchecked `blocked:bead`
+label is added. Dry runs validate the gate without writing either item or edge.
 
 CI, review and merge waits stay `in_progress`, including P0 and milestone work.
 Record the exact head/run/review wake on the item. `st work defer` refuses both
@@ -655,6 +682,25 @@ but the guard against that is now the test, not this sentence.
 An external status bar needs a handful of values out of shantytown. It gets them as **flags on the
 commands that already answer those questions**, never as new subcommands: the count is the thesis,
 and "something wants to poll this" does not earn a slot.
+
+For callers declaring `QUIPU_AGENT=shanty-status`, plain `crew` and
+`crew --count` read a shared, display-only observation published by `tend`.
+After supervision finishes and admission locks are released, tend reuses its
+resolved registry census, panes and runtime and obtains the canonical crew
+work/cycle verdicts, including peer coverage, at most once per 300 seconds.
+The bounded read has a 15-second deadline; a failed attempt also consumes that
+publication interval. Roster rows and busy/total counts come from the same
+complete observation. The snapshot is scoped to deployment, registry, tracker,
+endpoint/graph/namespace/audience and source generation, never the bar session.
+
+The output includes its original sample time and age. At 300 seconds it is
+explicitly `STALE`; a missing, partial or 30-minute-old observation is `UNKNOWN`
+and exits nonzero. Readers never refresh it or fall back to a live tracker read.
+A failed producer retains the previous complete observation without renewing its
+age. These observations are in the private local cache, not decision evidence:
+interactive crew, governor, admission and the existing display-snapshot peer
+protocol retain their current read paths and freshness contracts. Inbox/anchor
+refresh policy is unchanged.
 
 ```
 $ st anchor --short

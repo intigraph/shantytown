@@ -1,6 +1,6 @@
 [project]
 name = "shantytown"
-version = "0.22.0"
+version = "0.23.0"
 description = "A small harness for running a crew of coding agents."
 requires-python = ">=3.11"
 license = "Apache-2.0"
@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 packages = ["shantytown"]
 
 [project.optional-dependencies]
-test = ["pytest", "rdflib>=7.1,<8", "PyYAML>=6,<7"]
+test = ["pytest", "rdflib>=7.1,<8", "PyYAML>=6,<7", "pyshacl>=0.30,<1"]
 
 [project.scripts]
 st = "shantytown.cli:main"

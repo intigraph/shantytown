@@ -755,3 +755,40 @@ def test_opencode_profiled_job_verifies_against_its_kit_not_the_shared_role_file
     assert "opencode-mcp(Quipu drift)" not in provision.missing_kit(card, tmp_path)
     target = Path(jobs.prepare_settings(tmp_path, card, str(role)))
     assert set(json.loads(target.read_text())["mcp"]) == {"bobbin"}
+
+
+# aegis-j550: an opencode task job reached the crew Quipu MCP and spent its
+# budget reading startup rules. Without an operator profile it now binds a
+# default profile with no MCP servers; every other job/harness is unchanged.
+def test_opencode_task_binds_a_default_profile_without_mcp(tmp_path):
+    bound = jobs.bind(config.Ephemeral(), "task", "opencode")
+    assert bound["resolved"] == {"mcp_servers": [], "skills": [],
+                                 "claude_ai_connectors": False, "mcp_tools": {}}
+    rec = {"name": "eph-task-a1b2c3", "job": "task", "harness": "opencode", "jobspec": bound}
+    eph.write(tmp_path, rec)
+    assert jobs.selected(tmp_path, rec["name"])["mcp_servers"] == []
+
+
+@pytest.mark.parametrize("job,harness", [
+    ("task", "claude"), ("task", "codex"), ("task", "agy"), ("task", None),
+    ("review", "opencode"), ("merge", "opencode")])
+def test_other_jobs_and_harnesses_keep_the_crew_rail(job, harness):
+    assert jobs.bind(config.Ephemeral(), job, harness) is None
+
+
+def test_an_operator_task_profile_wins_over_the_opencode_default():
+    policy = config.Ephemeral(jobs={"task": profile()})
+    assert jobs.bind(policy, "task", "opencode")["resolved"]["mcp_servers"] == ["bobbin"]
+
+
+def test_default_opencode_task_config_carries_no_quipu_server(tmp_path, monkeypatch):
+    rec, card, base, ws = _opencode_job(tmp_path, monkeypatch)
+    rec["jobspec"] = jobs.bind(config.Ephemeral(), "task", "opencode")
+    eph.write(tmp_path, rec)
+    (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "quipu-read": {"type": "http", "url": "http://quipu.invalid/mcp"},
+        "bobbin": {"type": "http", "url": "http://bobbin.invalid/mcp"}}}))
+    data = json.loads(Path(jobs.prepare_settings(tmp_path, card, str(base))).read_text())
+    from shantytown.opencode import bridge_options
+    assert data["mcp"] == {}
+    assert bridge_options(json.dumps(data))["mcp_servers"] == []

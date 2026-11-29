@@ -1,0 +1,531 @@
+"""A pending CI check belongs to GitHub after an exact-head approval."""
+import json
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+
+import pytest
+
+from test_ephemeral import store  # noqa: F401
+
+from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events as pe
+
+HEAD = 'a' * 40
+
+
+def no_open_prs(path):
+    # The drain also discovers repair work; these admission tests have none.
+    assert path == 'repos/o/n/pulls?state=open&per_page=100&page=1'
+    return []
+
+
+class Forge:
+    def __init__(self):
+        self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
+                         base={'ref': 'main'}, head={'sha': HEAD}, user={'login': 'author'})
+        self.settings = {"allow_auto_merge": True}
+        self.rules = []
+        self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
+        self.reviews = []
+        self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
+                         isInMergeQueue=False, autoMergeRequest=None)
+        self.calls = []
+        self.after = 'auto'
+
+    def gh(self, path):
+        if path == 'repos/o/n': return self.settings
+        if path == 'repos/o/n/rules/branches/main': return self.rules
+        if path == 'repos/o/n/branches/main/protection': return self.protection
+        if path.endswith('/reviews?per_page=100'):
+            return self.reviews
+        assert path == 'repos/o/n/pulls/7'  # no CI reads: pending is admissible
+        return self.info
+
+    def run(self, argv, **kw):
+        if argv[1:3] == ['pr', 'merge']:
+            self.calls.append(argv)
+            assert '--admin' not in argv
+            assert argv[argv.index('--match-head-commit') + 1] == HEAD
+            if self.after == 'auto': self.node['autoMergeRequest'] = {'enabledAt': 'now'}
+            elif self.after == 'queue': self.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
+            elif self.after == 'merged': self.node.update(state='MERGED', merged=True, mergeCommit={'oid': 'b'*40})
+            elif self.after == 'moved': self.node['headRefOid'] = 'b'*40
+            elif self.after == 'lost': raise TimeoutError('unknown remote outcome')
+            elif self.after == 'refused': return CompletedProcess(argv, 1, '', 'policy refused')
+            return CompletedProcess(argv, 0, '', '')
+        assert argv[1:3] == ['api', 'graphql']
+        return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {
+            'nameWithOwner': 'o/n', 'pullRequest': self.node}}}), '')
+
+    def arm(self, **kw):
+        return auto.arm('o/n', 7, HEAD, gh=self.gh, run=self.run, **kw)
+
+
+@pytest.mark.parametrize('after,state', [('auto', 'auto-merge'), ('queue', 'enqueued'), ('merged', 'merged')])
+def test_pending_ci_is_handed_to_github_and_readback_distinguishes_outcomes(after, state):
+    f = Forge(); f.after = after
+    assert f.arm(verdict={'approved': True})[0] == state
+    assert '--auto' in f.calls[0]
+    assert len(f.calls) == 1
+    assert f.arm(verdict={'approved': True})[0] == state
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize('fault', ['head', 'draft', 'closed', 'external', 'no-review', 'veto', 'signed-veto', 'partial', 'hold'])
+def test_unapproved_or_stale_target_never_arms(fault):
+    f = Forge(); proof = {'approved': True}
+    if fault == 'head': f.info['head']['sha'] = 'b'*40
+    elif fault == 'draft': f.info['draft'] = True
+    elif fault == 'closed': f.info['state'] = 'closed'
+    elif fault == 'external': f.info['author_association'] = 'NONE'
+    elif fault == 'no-review': proof = None
+    elif fault == 'signed-veto': proof['blocking'] = ['review']
+    elif fault == 'partial': f.reviews = [{}] * 100
+    elif fault == 'hold': f.info['labels'] = [{'name': 'hold'}]
+    elif fault == 'veto': f.reviews = [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'peer'}}]
+    with pytest.raises(eph.Refused): f.arm(verdict=proof)
+    assert f.calls == []
+
+
+def test_none_mode_needs_no_verdict_but_retains_veto_and_new_head_checks():
+    f = Forge()
+    assert f.arm(review_mode='none')[0] == 'auto-merge'
+    f.info['head']['sha'] = 'b'*40
+    with pytest.raises(eph.Refused, match='head moved'): f.arm(review_mode='none')
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize('after', ['unarmed', 'moved', 'lost', 'refused'])
+def test_lost_reply_and_zero_exit_without_readback_never_claim_acceptance(after):
+    f = Forge(); f.after = after
+    with pytest.raises((eph.Refused, TimeoutError)): f.arm(verdict={'approved': True})
+    assert len(f.calls) == 1  # no retry inside the effectful call
+
+
+def test_dry_run_never_calls_effect_or_readback():
+    f = Forge()
+    assert f.arm(review_mode='none', dry_run=True)[0] == 'dry-run'
+    assert f.calls == []
+
+
+@pytest.mark.parametrize('repo', ['intigraph/quipu', 'scbrown/quipu'])
+@pytest.mark.parametrize('path', ['scripts/ci/change-class.py', 'ci/change-classes.yml'])
+@pytest.mark.parametrize('rename', [False, True])
+def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(repo, path, rename):
+    f = Forge(); f.info.update(changed_files=1)
+    f.info['base']['sha'] = 'b'*40
+    files = [{'filename': 'docs/moved.md' if rename else path,
+              'status': 'renamed' if rename else 'modified'}]
+    if rename: files[0]['previous_filename'] = path
+    def gh(endpoint):
+        if '/files?' in endpoint: return files
+        return f.gh(endpoint.replace('repos/'+repo, 'repos/o/n'))
+    with pytest.raises(eph.Refused, match='classifier'):
+        auto.arm(repo, 7, HEAD, gh=gh, run=f.run, review_mode='none',
+                 verdict={'approved': True}, dry_run=True)
+    assert not f.calls
+
+
+@pytest.mark.parametrize('fault', ['none', 'missing-count', 'bool-count', 'large', 'partial',
+                                 'duplicate', 'malformed', 'missing-rename', 'head', 'base', 'branch', 'node'])
+def test_quipu_classifier_coverage_is_complete_and_bound_before_any_arm(fault):
+    import copy
+    f = Forge(); f.info.update(changed_files=1); f.info['base']['sha'] = 'b'*40
+    files = [{'filename': 'src/lib.rs', 'status': 'modified'}]
+    if fault == 'missing-count': f.info.pop('changed_files')
+    elif fault == 'bool-count': f.info['changed_files'] = True
+    elif fault == 'large': f.info['changed_files'] = 101
+    elif fault == 'partial': files = []
+    elif fault == 'duplicate': files *= 2; f.info['changed_files'] = 2
+    elif fault == 'malformed': files = [{}]
+    elif fault == 'missing-rename': files[0]['status'] = 'renamed'
+    reads = []
+    def gh(endpoint):
+        reads.append(endpoint)
+        if '/files?' in endpoint: return files
+        value = copy.deepcopy(f.gh(endpoint.replace('repos/intigraph/quipu', 'repos/o/n')))
+        if endpoint.endswith('/pulls/7') and len([r for r in reads if r.endswith('/pulls/7')]) > 1:
+            if fault == 'head': value['head']['sha'] = 'c'*40
+            elif fault == 'base': value['base']['sha'] = 'c'*40
+            elif fault == 'branch': value['base']['ref'] = 'other'
+            elif fault == 'node': value['node_id'] = 'PR_OTHER'
+        return value
+    if fault == 'none':
+        assert auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run,
+                        review_mode='none', dry_run=True)[0] == 'dry-run'
+    else:
+        with pytest.raises(eph.Refused):
+            auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run,
+                     review_mode='none', dry_run=True)
+    assert not f.calls
+
+
+def test_merge_event_cannot_construct_another_merge_agent():
+    with pytest.raises(ValueError, match='never spawned'):
+        pe.argv(dict(job='merge'))
+
+
+def test_cli_shared_path_reads_none_policy_before_arming(monkeypatch, tmp_path):
+    f = Forge()
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
+    f.info['node_id'] = 'PR_1'
+    assert cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False), 'o/n', 7, HEAD,
+                                gh=f.gh, run=f.run,
+                                review_reader=lambda *a, **k: [{'mode': 'none'}])[0] == 'auto-merge'
+
+
+def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
+                 repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
+                 reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(pe, "review_rounds", lambda r: {("o/n", 7): {"1", "2", "3"}})
+    calls = []
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: calls.append(a) or ("auto-merge", "armed"))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(calls) == 1 and launched == [] and not eph.tickets(root)
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(calls) == 1
+
+
+def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "review"),
+                 repo="o/n", pr=7, head=HEAD, job="review", item="it-1",
+                 reason="new-head-unreviewed")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a: "none")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: ("auto-merge", "armed"))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert not launched and not eph.records(root)
+
+
+@pytest.mark.parametrize("ci", ["pending", "failure"])
+def test_optional_ci_without_queue_never_merges_at_approval(ci):
+    f = Forge(); f.protection["required_status_checks"] = None
+    f.info["ci_state"] = ci
+    with pytest.raises(eph.Refused, match="no required checks"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+def test_admin_bypass_without_queue_is_refused():
+    f = Forge(); f.protection["enforce_admins"]["enabled"] = False
+    with pytest.raises(eph.Refused, match="enforced for admins"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+def test_queue_owns_admission_even_without_legacy_admin_enforcement():
+    f = Forge(); f.rules = [{"type": "merge_queue"}]
+    f.protection = {}; f.after = "queue"
+    assert f.arm(verdict={"approved": True})[0] == "enqueued"
+    assert "--admin" not in f.calls[0]
+
+
+def test_disabled_auto_merge_reports_actionable_blocker():
+    f = Forge(); f.settings["allow_auto_merge"] = False
+    with pytest.raises(eph.Refused, match="repository owner must enable"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+def test_unknown_policy_never_calls_merge():
+    f = Forge(); original = f.gh
+    def gh(path):
+        if path.endswith('/protection'): raise RuntimeError('404')
+        return original(path)
+    f.gh = gh
+    with pytest.raises(eph.Refused, match="policy is unproved"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+@pytest.mark.parametrize('phase', ['before', 'after'])
+@pytest.mark.parametrize('fault', ['repo', 'node', 'number', 'branch', 'head', 'errors',
+    'queue-without-entry', 'entry-without-queue', 'empty-entry', 'boolean', 'merged-sha', 'closed',
+    'auto-date', 'auto-partial'])
+def test_readback_requires_exact_identity_and_consistent_queue_or_merge(phase, fault):
+    f = Forge(); f.after = 'queue'
+    original = f.run
+    def run(argv, **kwargs):
+        result = original(argv, **kwargs)
+        if argv[1:3] != ['api', 'graphql'] or phase == 'after' and not f.calls:
+            return result
+        answer = json.loads(result.stdout)
+        repository = answer['data']['repository']; node = repository['pullRequest']
+        if fault == 'repo': repository['nameWithOwner'] = 'other/project'
+        elif fault == 'node': node['id'] = 'PR_other'
+        elif fault == 'number': node['number'] = 8
+        elif fault == 'branch': node['baseRefName'] = 'other'
+        elif fault == 'head': node['headRefOid'] = 'b'*40
+        elif fault == 'errors': answer['errors'] = [{'message': 'partial result'}]
+        elif fault == 'queue-without-entry': node.update(isInMergeQueue=True, mergeQueueEntry=None)
+        elif fault == 'entry-without-queue': node.update(isInMergeQueue=False, mergeQueueEntry={'id': 'MQ_other'})
+        elif fault == 'empty-entry': node.update(isInMergeQueue=True, mergeQueueEntry={'id': ''})
+        elif fault == 'boolean': node['merged'] = 'false'
+        elif fault == 'merged-sha': node.update(state='MERGED', merged=True, isInMergeQueue=False,
+                                               mergeQueueEntry=None, mergeCommit={'oid': 'invalid'})
+        elif fault == 'closed': node['state'] = 'CLOSED'
+        elif fault in ('auto-date', 'auto-partial'):
+            node.update(isInMergeQueue=False, mergeQueueEntry=None,
+                        autoMergeRequest={'enabledAt': True} if fault == 'auto-date' else {})
+        return CompletedProcess(argv, 0, json.dumps(answer), '')
+    for _ in range(2):
+        with pytest.raises(eph.Refused):
+            auto.arm('o/n', 7, HEAD, gh=f.gh, run=run, verdict={'approved': True})
+    assert len(f.calls) == (0 if phase == 'before' else 1)
+
+
+def test_queue_readback_retains_actual_entry_identity():
+    f = Forge(); f.after = 'queue'
+    state, receipt = f.arm(verdict={'approved': True})
+    assert state == 'enqueued' and 'entry MQ_1' in receipt
+    assert len(f.calls) == 1
+
+
+def test_redispatch_after_lost_reply_keeps_identical_head_pin():
+    f = Forge(); f.after = 'lost'
+    with pytest.raises(TimeoutError):
+        f.arm(verdict={'approved': True})
+    f.after = 'auto'
+    assert f.arm(verdict={'approved': True})[0] == 'auto-merge'
+    assert len(f.calls) == 2
+    assert all(call[call.index('--match-head-commit') + 1] == HEAD for call in f.calls)
+
+
+@pytest.mark.parametrize('after,message,state', [
+    ('auto', 'already enabled', 'auto-merge'),
+    ('queue', 'already queued', 'enqueued'),
+    ('merged', 'already merged', 'merged'),
+])
+def test_second_call_already_admitted_reconciles_exact_readback(after, message, state):
+    f = Forge(); f.after = 'lost'
+    with pytest.raises(TimeoutError):
+        f.arm(verdict={'approved': True})
+    native = f.run
+    def duplicate(argv, **kw):
+        if argv[1:3] == ['pr', 'merge']:
+            native(argv, **kw)  # forge state becomes visible during this request
+            return CompletedProcess(argv, 1, '', message)
+        return native(argv, **kw)
+    f.after = after; f.run = duplicate
+    result, receipt = f.arm(verdict={'approved': True})
+    assert result == state and 'reconciled' in receipt
+    assert len(f.calls) == 2
+    assert all(call[call.index('--match-head-commit') + 1] == HEAD for call in f.calls)
+    if state == 'enqueued': assert 'MQ_1' in receipt
+    if state == 'merged': assert ('b' * 40) in receipt
+
+
+def test_closed_unmerged_readback_has_explicit_reason():
+    f = Forge(); f.node['state'] = 'CLOSED'
+    with pytest.raises(eph.Refused, match='PR is closed'):
+        f.arm(verdict={'approved': True})
+    assert not f.calls
+
+
+@pytest.mark.parametrize('after', ['unarmed', 'moved'])
+def test_already_admitted_error_text_cannot_replace_exact_readback(after):
+    f = Forge(); f.after = after
+    native = f.run
+    def duplicate(argv, **kw):
+        result = native(argv, **kw)
+        if argv[1:3] == ['pr', 'merge']:
+            return CompletedProcess(argv, 1, '', 'already enabled')
+        return result
+    f.run = duplicate
+    with pytest.raises(eph.Refused):
+        f.arm(verdict={'approved': True})
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize('fault', ['valid', 'disabled', 'source', 'fork', 'head', 'base', 'review', 'veto'])
+def test_release_lane_is_declined_before_evidence_or_native_merge(fault):
+    import base64
+    from copy import deepcopy
+    from test_release_author import files
+    f = Forge()
+    f.info.update(author_association='NONE', changed_files=1,
+                  user={'login': 'github-actions[bot]', 'type': 'Bot'})
+    f.info['head'].update(ref='release-please--branches--main', repo={'full_name': 'o/n'})
+    f.info['base'].update(sha='b'*40, repo={'full_name': 'o/n'})
+    if fault == 'fork': f.info['head']['repo']['full_name'] = 'outside/n'
+    metadata = files()
+    if fault == 'source': metadata = files('src/main.py')
+    reads = []
+    original = f.gh
+    def gh(path):
+        reads.append(path)
+        if path.endswith('/files?per_page=100'): return metadata
+        if '/compare/' in path: return {'merge_base_commit': {'sha': 'c'*40}}
+        if '/contents/' in path:
+            side = 'head' if path.endswith(HEAD) else 'base'
+            return {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(
+                metadata[0][side + '_content'].encode()).decode()}
+        if path == 'repos/o/n/pulls/7' and reads.count(path) > 1 and fault in {'head', 'base'}:
+            moved = deepcopy(f.info)
+            moved[fault]['sha'] = 'd'*40
+            return moved
+        return original(path)
+    if fault == 'veto': f.reviews = [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'peer'}}]
+    kwargs = {'gh': gh, 'run': f.run, 'review_mode': 'non-author' if fault == 'review' else 'none'}
+    if fault == 'disabled': kwargs['release_bots'] = ()
+    with pytest.raises(eph.Refused, match='release-automerge'):
+        auto.arm('o/n', 7, HEAD, **kwargs)
+    assert f.calls == []
+    assert not any('/contents/' in p for p in reads)
+
+
+@pytest.mark.parametrize('branch', ['release-please--branches--main',
+                                   'release-please--branches--main--project',
+                                   'release-plz-2026-11-29', 'release-plz-nested/package',
+                                   'release-please--custom@branch', 'release-plz-'])
+@pytest.mark.parametrize('author', ['crew', 'bot'])
+def test_cx2_never_arms_generated_release_lane_heads(branch, author):
+    f = Forge()
+    f.info['head']['ref'] = branch
+    if author == 'bot':
+        f.info['user'] = {'login': 'github-actions[bot]', 'type': 'Bot'}
+    with pytest.raises(eph.Refused, match='release-automerge'):
+        f.arm(review_mode='none')
+    assert f.calls == []
+
+
+def test_cli_passes_configured_release_bot_policy_to_shared_arm(monkeypatch, tmp_path):
+    from shantytown import config
+    (tmp_path / config.CONFIG_NAME).write_text('[ephemeral]\nrelease_bots = []\n')
+    f = Forge()
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
+    seen = []
+    def arm(*a, **kw):
+        seen.append(kw['release_bots'])
+        return 'dry-run', 'checked'
+    monkeypatch.setattr(auto, 'arm', arm)
+    cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=True), 'o/n', 7, HEAD,
+                          gh=f.gh, review_reader=lambda *a, **k: [{'mode': 'none'}])
+    assert seen == [()]
+    (tmp_path / config.CONFIG_NAME).write_text('[ephemeral]\nrelease_bots = ["human"]\n')
+    with pytest.raises(eph.Refused, match='configuration unproved'):
+        cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=True), 'o/n', 7, HEAD,
+                              gh=f.gh, review_reader=lambda *a, **k: [{'mode': 'none'}])
+    assert seen == [()]
+
+
+@pytest.mark.parametrize('branch', ['fix-version-parser', 'release-please', 'feature/release-plz-thing'])
+def test_ordinary_branches_retain_cx2_admission(branch):
+    f = Forge()
+    f.info['head']['ref'] = branch
+    assert f.arm(review_mode='none')[0] == 'auto-merge'
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize("fault", [None, "author", "unknown-author", "head", "external", "hold", "veto", "signed-veto"])
+def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, tmp_path, fault):
+    from shantytown import gate_verdict as gv
+    f = Forge()
+    proof = {"approved": False, "ignored": [{"why": "verifier-not-registered"}]}
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: proof)
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews"), None))
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **k:
+                        None if fault == "unknown-author" else "author-agent")
+    job = dict(job="review", repo="o/n", pr=7, name="reviewer-agent", head=HEAD)
+    if fault == "author": job["name"] = "author-agent"
+    if fault == "head": f.info["head"]["sha"] = "b" * 40
+    if fault == "external": f.info["author_association"] = "NONE"
+    if fault == "hold": f.info["labels"] = [{"name": "hold"}]
+    if fault == "veto": f.reviews = [{"state": "CHANGES_REQUESTED", "user": {"login": "peer"}}]
+    if fault == "signed-veto": proof["blocking"] = ["changes"]
+    def arm():
+        return cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=object(),
+            review_reader=lambda *a, **k: [{"mode": "non-author"}])
+    if fault:
+        with pytest.raises(eph.Refused): arm()
+        assert not f.calls
+    else:
+        assert arm()[0] == "auto-merge"
+        assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["gate query incomplete", "verify failed", None])
+def test_attended_report_refuses_unknown_veto_read(monkeypatch, tmp_path, failure):
+    from shantytown import gate_verdict as gv
+    f = Forge()
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews" if failure else ""), None))
+    def unreadable(*a, **kw):
+        raise gv.VerdictError(failure)
+    monkeypatch.setattr(gv, "approval", unreadable)
+    monkeypatch.setattr(gv, "trusted_signers", lambda: {})
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **k: "author-agent")
+    job = dict(job="review", repo="o/n", pr=7, name="reviewer-agent", head=HEAD)
+    with pytest.raises(eph.Refused, match="UNKNOWN.*veto"):
+        cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=object(),
+            review_reader=lambda *a, **k: [{"mode": "non-author"}])
+    assert not f.calls
+
+
+@pytest.mark.parametrize("note,problem", [("signed record", "verifier-not-registered"),
+                                         ("", "verdict graph unavailable")])
+def test_report_attempts_auto_merge_even_when_signed_record_is_unproved(store, monkeypatch, note, problem):
+    from test_ephemeral import _attended_review, _st
+    root, job = _attended_review(store, monkeypatch)
+    monkeypatch.setattr(cli, "_spawn_post_review_comment", lambda *a: ("https://example.test/review", "posted"))
+    monkeypatch.setattr(cli, "_spawn_write_verdict", lambda *a: (note, problem))
+    calls = []
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **k:
+                        calls.append((a, k)) or ("auto-merge", "armed"))
+    assert _st(root, "--report", "--verdict", "approve", "--head", HEAD,
+               "--summary", "reviewed") == cli.CANNOT_TELL
+    assert calls[0][1]["review_job"]["name"] == job["name"]
+    summary = eph.read(root, job["name"])["result"]["summary"]
+    assert "armed" in summary and problem in summary
+
+
+@pytest.mark.parametrize("trust", ["unsigned", "unpinned", "unregistered"])
+@pytest.mark.parametrize("scope", ["current-peer", "old-head", "author"])
+def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp_path, trust, scope):
+    from test_gate_verdict import FakeQuipu, GRAPH, SEED, SIGNER, _record
+    from shantytown import gate_verdict as gv
+
+    f = Forge()
+    q = FakeQuipu()
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph=GRAPH), None))
+    monkeypatch.setattr(gv, "trusted_signers", lambda: (
+        {} if trust == "unpinned" else {SIGNER: gv.public_key(SEED).hex()}))
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id="PR_1", agent="lex")
+    job = dict(job="review", repo="o/n", pr=7, name="approving-reviewer", head=HEAD)
+
+    def arm():
+        return cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=q,
+            review_reader=lambda *a, **k: [{"mode": "non-author"}])
+
+    # Prove the fixture can arm before adding the other reviewer's veto.
+    assert arm()[0] == "auto-merge"
+    f.calls.clear()
+    f.node["autoMergeRequest"] = None
+    veto = _record(pr=7, pr_node="PR_1", outcome="changes",
+                   by="lex" if scope == "author" else "blocking-reviewer",
+                   author_agent=None if scope == "author" else "lex",
+                   head="b" * 40 if scope == "old-head" else HEAD)
+    if trust == "unsigned":
+        q.knot(veto.turtle(), GRAPH)
+    else:
+        gv.write(veto, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    if scope == "current-peer":
+        with pytest.raises(eph.Refused, match="requests changes"):
+            arm()
+        assert not f.calls
+    else:
+        assert arm()[0] == "auto-merge"
+        assert len(f.calls) == 1

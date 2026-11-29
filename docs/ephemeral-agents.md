@@ -1,5 +1,43 @@
 # Ephemeral agents
 
+## Review to auto-merge
+
+A successful exact-head review enables GitHub auto-merge immediately, even
+while CI is pending. Repositories whose Quipu `repo_review_mode` is `none`
+use the same path for each ready head without recruiting a reviewer.
+The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
+GitHub waits for required checks and uses the repository's merge queue when
+configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
+None of these states is inferred from exit zero alone.
+An attended non-author review report can arm an internal PR even when its
+signed verdict is untrusted or unavailable. Signature diagnostics remain in the
+report; they do not gate this handoff. The author agent must still be proved,
+and exact-head checks, standing change requests, outside-contributor exclusion,
+hold labels and GitHub admission requirements still apply. A valid current-head
+change request from another reviewer blocks even if unsigned, unpinned or
+untrusted; signer diagnostics cannot hide a veto.
+
+Read-back must bind the repository, PR node, number, base branch and exact head
+to the admitted target, with no partial GraphQL errors. Queue membership needs
+both the queue flag and a nonempty queue-entry ID; merged state needs a full
+commit SHA and no queue entry. An inconsistent or incomplete observation refuses
+acceptance. These are read-only checks on the same auto-merge path.
+
+The controller rechecks the head, open/non-draft state, crew association and
+outstanding change requests. A moved head refuses; review-required repos
+need an approval on the new head, while mode-none repos can arm that head.
+The command's head match is a compare-and-swap at invocation, not an immutable
+future pin: GitHub automatically disarms pushes by users without write access,
+but maintainer pushes still depend on native branch protection to invalidate
+stale approvals. No branch rule or protection is changed by this feature.
+
+New merge-agent spawns and retries are retired. Queued legacy merge tickets
+are retained as dropped with a reason; existing live jobs retain their guarded
+finish/report path. The legacy merge-lane details below describe those jobs,
+not a step callers should start. No release workflow in this repository calls
+that spawn path; Release Please remains on its existing workflow.
+
+
 `st agent spawn --ephemeral` starts a short-lived, supervised agent for one job:
 review a PR, merge a PR, triage a red CI run, or do one small task. The
 administrator or a lead manages these agents, and they report back to the
@@ -25,7 +63,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
-| Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew (never an outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
+| Merging around the lane     | A merge job holds its repo's serialized merge lane for its whole life: one merge job per repo at a time, with `merge_spacing_minutes` between them. It merges only through `st agent spawn --merge --head SHA`. That command checks in code, against fresh forge reads, that the caller is a live merge job (review, triage and task jobs are refused) and that the PR is its own. It also checks that the head equals the verified SHA and the head the item pins, the PR is not a draft, the author is crew or an admitted release bot (never a real outside contribution), there is a non-author approval on that head (a GitHub APPROVE, or a signed Quipu verdict record from an agent other than the author agent; see [Signed verdicts](#signed-verdicts-one-github-account)) unless Quipu's stored query `repo_review_mode` says that repo's review mode is `none` (a missing fact, an unknown value or an unreadable query is `non-author`: fail closed; a policy change is a graph write, never a deploy), and no outstanding change request, and every check run is green. Only then does it call `gh pr merge --match-head-commit`. The agent's own gh credentials remain the residual gap. |
 
 ## Signed controller launch bridge
 
@@ -63,6 +101,30 @@ enable recruitment or accept merge verbs. Connected preparation remains
 non-executable. Source tests use synthetic enrollment, forge and launcher
 fixtures with real signatures, SQLite state, planner, ledger and cards; they
 do not prove a deployed event-to-review launch.
+
+## Spawn attribution
+
+After writing the job ledger, spawn publishes `crew/<job>/plate.json` before
+launching the harness. It carries the job's item, `source: "spawn"`, the revision
+and transaction available from the existing item read, and the job's session
+when known. Unavailable revision/transaction values remain `null`; a later
+watermark is never substituted for the transaction of that read. The
+controller's harness session is never stamped onto the job's plate.
+
+A later `st anchor` resolves a live job's ledger item with one exact tracker
+read, rather than looking for work owned by the ephemeral name. The permanent
+worker keeps ownership. Ended/expired jobs and missing/closed items clear the
+plate; unreadable or foreign bindings return UNKNOWN without publishing an
+empty plate. A root without the controller ledger also remains UNKNOWN: it
+does not erase or renew the protected spawn observation.
+
+An isolated job uses its own metadata root. The existing protected launch
+boundary projects only the manifest-matching spawn observation into that root
+before dropping UID. The new observation is root-owned and readable by the job's dedicated group;
+other job UIDs cannot read it. Existing metadata permissions are not repaired; controller paths, credentials and environment
+are not copied. Missing, malformed or foreign observation data abstains, and a
+publication failure does not change launch admission. Dry runs publish nothing.
+This is observability data, not a new authorization or freshness proof.
 
 ## Lifecycle
 
@@ -215,10 +277,9 @@ st agent spawn --pool status|size N|pause|drain|resume   # see and manage the po
 st agent spawn --stop eph-review-1a2b3c # result "stopped", report, teardown
 st agent spawn --stop q-3f9a1c2b4d5e    # cancel a queued or claimed ticket: moved aside to ephemeral/queue-removed/
 st agent spawn --retry eph-review-1a2b3c   # new agent, same job, attempt+1 (max 3)
-st agent spawn --ephemeral --job merge --item aegis-y --repo owner/name --pr 12 [--head SHA]
 st agent spawn --report --verdict done --summary 'Nonempty result'   # run BY the ephemeral agent
 st agent spawn --report --verdict approve --head SHA --evidence URL --summary 'APPROVE: findings'   # a review job
-st agent spawn --merge --head <sha>     # run BY a merge job: the guarded merge
+st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jobs
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n
 ```
 
@@ -274,6 +335,21 @@ where the requester sees it, instead of leaving the drain to drop the ticket.
 Every other refusal (authority, no administrator, governor, `max_agents = 0`)
 still refuses, as do `--retry` and scoped recruitment.
 
+**Finite exit diagnostics.** Newly created ephemeral tmux panes retain their
+native death status until the existing reaper observes them. A retained dead
+pane counts as down for reaping but remains addressable for normal teardown.
+Before a failed or blocked job is torn down, its ledger receives one
+`exit_diagnostics` record: capture/start/observed-exit timestamps, native pane
+exit code and signal when available, and the last 32 lines represented by
+finite diagnostic labels. Arbitrary terminal text is omitted, including in
+the legacy pane archive; this avoids retaining credentials by relying on an
+incomplete token-redaction pattern. The record stays below 8 KiB and shares
+the job ledger's lifecycle, with no new log or polling process. Missing panes
+or native exit facts stay explicitly UNKNOWN; exit code 137 is not promoted
+to a proven signal. Normal teardown removes retained dead panes without
+signalling their possibly reused process IDs. A killed tmux server or a lost
+observation can still leave UNKNOWN facts; historical deaths are not rebuilt.
+
 **Drain on job end, no poller.** Every end path frees its slot and kicks the
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
@@ -301,16 +377,51 @@ chaski or a timer, as an administrator or lead) recruits the job:
 
 ```
 {"event_id": "<sha256 of repo|pr|head|job>", "repo": "intigraph/quipu", "pr": 1354,
- "head": "<40-hex>", "job": "review|task|merge", "item": "<id or null>",
- "reason": "new-head-unreviewed|changes-requested|green-and-approved|ci-red",
+ "head": "<40-hex>", "job": "review|task|triage|auto-merge", "item": "<id or null>",
+ "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red|pr-old|pr-dirty|pr-blocked",
  "observed_at": "<UTC>"}
 ```
 
-Each unseen event becomes exactly
+An `auto-merge` event (`review-satisfied`) is handled directly by code before
+the review-round cap, under administrator/lead authority. Old append-only
+`merge` events take that same path and can never construct spawn arguments.
+A mode-none repository's old review event also takes the direct path.
+Only review/task/triage events recruit an agent. Deployment order: install this
+consumer before the Chaski producer emits the new event kind.
+
+Each unseen review/task/triage event becomes exactly
 `--ephemeral --job J --item I --repo R --pr N --head H --track roadmap`, through
 the same path a typed spawn takes, so the cap, the governor, authority and the
 merge job's own re-verification all apply. It is a local consumer of a file,
 not the signed controller `recruit_*` path.
+
+During each drain, open PRs in repositories named in the event file are also
+checked for repair work. Internal, non-draft, in-repository PRs older than 24h,
+with `dirty` merge state, or with red commit statuses/check runs recruit
+an ephemeral `triage` job at the observed head. `blocked` alone does not prove
+a source problem: missing approval or pending required checks still follow the
+ordinary review/auto-merge path. `hold` and `do-not-merge` labels
+prevent admission. Discovery reads at most ten pages of 100 open PRs per repo;
+a failed read or exhausted bound is reported as UNKNOWN (exit 2). Repositories
+absent from the event stream are outside this discovery scope. Missing item
+bindings remain pending; the drain does not create competing work items.
+
+PR triage takes precedence over review and auto-merge while its job is live or
+queued. It repairs the existing PR in its own worktree, merges the current base
+without rewriting history, runs tests, and uses `st agent spawn --publish --head
+SHA` for a verified normal fast-forward to the actual PR branch. The new head
+returns to the existing lifecycle review/auto-merge path. Age alone recruits one
+repair per PR, so a clean repaired head can reach review; conflicts or red checks
+on a new head can recruit another repair. Event replay, launch limits and review
+round caps still apply. Protected alert-triage jobs retain read-only permissions.
+
+A superseded PR can instead be closed with
+`st agent spawn --close-superseded REPLACEMENT_PR --head SHA --summary REASON`.
+Only its live attended PR-triage job may do this. The guard requires the original
+head and ownership to remain unchanged, honors holds, proves the replacement
+merged into the same repo/base and contains the original head, posts the reason,
+closes the original, and verifies closure. Uncertain replies require inspection
+before any retry.
 
 - **Idempotent on event_id.** Settled events are appended to
   `<root>/ephemeral/pr-events.jsonl` and never offered again. An `event_id`
@@ -605,11 +716,15 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   `targetRef` is that record, signed with quipu's v1 verdict signature
   (ed25519 over `v1|predicate|target|outcome|evidence_hash|tier|verifier`,
   quipu `src/signing.rs`). The evidence hash covers every GateApproval field,
-  so an edit after signing voids it. A failed write is reported, never
-  silent, and no merge can rest on that review.
+  so an edit after signing voids it. After an acknowledged write, the report
+  reads the exact record through the merge reader's graph, pinned keys and
+  server verification. An unregistered signer, failed read-back or unknown
+  author is reported alongside the record ID; an acknowledged write is
+  preserved, and the report does not claim merge acceptance. Neither reporting
+  nor merging enrolls a signer or relaxes trust on failure.
 - **Merge gate.** `st agent spawn --merge` reads the records on exactly the
   head, from the ONE configured `verdict_graph` (never any named graph), and
-  recomputes each evidence hash. A record counts only if its signature
+  recomputes each evidence hash. An approval counts only if its signature
   verifies under a key pinned in `/etc/shantytown/verdict-signers.json`
   (root-owned, not writable by others; `{"version": 1, "signers": {"<signer
   id>": "<public key hex>"}}`), the signer id is not an agent of the PR, AND
@@ -618,7 +733,8 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   `VerifierRegistration` and enroll its own key. Then
   chaski's rules: a verdict by the PR's author agent never counts, each other
   agent's latest word counts, any `changes` blocks, an unknown author agent
-  approves nothing. An unsigned or forged record is ignored. A Quipu read
+  approves nothing. Untrusted approvals are ignored; valid non-author change
+  requests still block regardless of signer trust. A Quipu read
   failure is "not approved".
 - **Merge job.** It merges only the head its item pins. When it ends without
   merging, its lane frees at once (spacing counts merges only) and, if
@@ -638,10 +754,17 @@ its gh credentials.
 
 **Enabling (not done here).** Register a committed graph for the records
 and set `verdict_graph`. Run one review to generate the key, then have a human
-pin its public key with sudo in `/etc/shantytown/verdict-signers.json` and
-write an `aegis:VerifierRegistration` in ROOT (`aegis:verifier` = the signer
-id, `aegis:publicKey` = the key's public half, `aegis:attests
-"github-pr-gate-approval"`). Set `lane_release` when chaski's receiver runs.
+pin its public key with sudo in `/etc/shantytown/verdict-signers.json`.
+`st agent spawn --pool status` reconciles validated operator pins into missing
+`aegis:VerifierRegistration` nodes in ROOT through the governed write path and
+verifies read-back (`aegis:verifier` = signer id, `aegis:publicKey` = public
+key, `aegis:attests "github-pr-gate-approval"`). Existing conflicting keys or
+registrations lacking that attestation require operator action; st never
+rotates them automatically. `--dry-run` reads and prints the proposed registration.
+A failed write or unproved read-back returns exit 2. Registration does not
+establish trust: trust-root endorsement remains a separate human-only action,
+and st never writes `trustTier` or a registry amendment. Set `lane_release`
+when chaski's receiver runs.
 
 ## One Shuttle run per job (aegis-za4f.19.1)
 
@@ -698,6 +821,7 @@ test suite runs with it so that no test appends to the operator's shuttle log.
 - **One GitHub identity.** A non-author GitHub APPROVE can never exist, so the approval comes from a signed Quipu verdict record (above). Until verdict records are enabled and the signer is registered, merge jobs report `blocked`. That is the safe outcome.
 - **OS isolation remains a prerequisite for unattended jobs.** Compatibility mode retains environment/ancestry restrictions and their detachment limitation. Opt-in verified identity survives session detachment. Shared Unix UIDs are not isolation; unattended launches stay gated until the separately governed distinct-UID setup is verified.
 - **Shared settings.** A spawn never rewrites the shared role settings files. Only crew launches repair the StopFailure hook there. One exception: when the job's harness has *no* role file yet, spawn emits it, using the same emitter and provisioning as `st fleet roles set`. This happens, for example, on the first `--harness agy` or `--harness opencode` job in a store where no crew card runs that harness. Without it, every job on that harness refused with "could not materialize settings" (aegis-j550). An existing file is never touched.
+- **Slim task prompt on opencode.** A `task` job on `--harness opencode` (a local model) gets a short prompt: the item text st read at spawn, the bounded task, one line to commit on its own branch and open a PR with `st repo pr` if the task changes code, and the one report command. It carries no Quipu context block and says the crew startup steps (process rules, plates, inbox, `st anchor`, `st-context`, `sd`, the startup instructions in AGENTS.md/CLAUDE.md) do not apply. Measured on vati 2026-11-28: gemma4:12b-32k given the full job prompt made real tool calls but spent its whole deadline writing its own SPARQL to read crew rules and never ran its two-command task (aegis-j550). Every other job and harness keeps the full prompt. The worktree's instruction files are unchanged.
 - **Job tool profiles on agy and opencode.** A bound JobSpec (`[ephemeral.jobs.<job>]`) is enforced for claude, codex, agy and opencode (`job_tools.prepare_settings`). An agy job gets its own canonical file (`settings/agy/job-<name>/settings.json`); its PreToolUse gate runs inside agy's hook adapter on every MCP call, and its workspace MCP kit is replaced by exactly the selected servers. The folder-trust guard admits the agy files st writes into the job worktree (`.agents/hooks.json`, `.agents/mcp_config.json`, and `.claude/settings.local.json` for a task job) only by the exact sha256 st recorded when it wrote each one; anything else at those paths refuses. An opencode job gets its own config (`settings/opencode/job-<name>/opencode.json`): `mcp` holds only the selected servers, read from the workspace `.mcp.json` that provisioning wrote for that job (never from the shared role file, which provisioning leaves untouched for a profiled job; the pre-flight compose, before provisioning, gets an empty kit), its `permission` is `{"*": "allow"}` because nobody answers an ask in a job pane (the shared role file keeps `ask`), the bridge plugin knows exactly those names, and the gate runs in the bridge before each tool. An opencode job refuses if any other opencode config (global, or the workspace) declares `mcp`: a server named there would keep a raw tool name the gate never matches. A selected server that is not provisioned also refuses. No job runs with its profile dropped, because that would widen its tool surface.
 - **Task workspace consent.** Task jobs have no per-PR allowlist to restore. Provisioning records the hash of the exact workspace consent bytes it emits for that task, so the folder-trust guard can verify them. A later edit, a different workspace, or an unproven file still refuses trust; a completed job is not rebound by provisioning.
 - **Job MCP kit.** The guard used to admit a job's `.mcp.json` when its server *names* were all in the kit, so a planted file that reused a kit name with its own command passed. Provisioning now records the sha256 of the exact `.mcp.json` bytes it publishes into an ephemeral job's own workspace (`kit_mcp_sha256`). The guard requires both conditions: the names are in the kit, and the bytes match that hash. A missing record, a symlink, or any later edit refuses trust (aegis-8et).
@@ -1098,6 +1222,11 @@ never fails the ending. A later second ending keeps the first result and usage.
 An optional `[ephemeral.jobs.<job>]` table narrows the MCP and workspace skill
 kit for `review`, `merge`, `triage` or `task`. An absent table keeps the legacy
 kit. An explicit empty table selects no MCP servers or workspace skills.
+One exception: a `task` job on the `opencode` harness with no `[ephemeral.jobs.task]`
+table binds a default profile with no MCP servers, no workspace skills and no
+connectors (`job_tools.DEFAULT_SPECS`). On the local model, the crew kit's Quipu
+MCP made such a job spend its whole budget reading startup rules (aegis-j550).
+An operator `[ephemeral.jobs.task]` table still wins for every harness.
 Unknown job names and fields refuse configuration; budget/model/trigger and
 action fields are reserved for the JobSpec extension.
 
@@ -1365,6 +1494,32 @@ bypasses their bytecode through its separate cache prefix; the poisoned-bytecode
 control includes both ordinary and pytest-tagged poison. Arbitrary source,
 untagged bytecode, unknown tag text and redirects still refuse.
 
+### Codex launch observation
+
+Codex ephemeral submissions retain default-on, private diagnostic traces under
+`ephemeral/<job>.submission-<random-id>.jsonl` in the configured runtime root.
+Normally each trace has three records: `paste-end`, `enter-sent` (including the
+actual key, which can be Tab), and `verify` (observed or unverified). Each
+record includes UTC and monotonic timestamps, pane identity and the submitted
+body's SHA256, plus at most the last 16 KiB of the captured pane. Capture errors
+are recorded by exception type; storage errors warn without changing delivery.
+Files are created exclusively with mode 0600; appends reject replaced, linked
+or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
+
+The retained-frame retry gate is **off by default**. With the flag unset or
+any value other than `1`, ephemeral launches keep main's existing one
+owned-composer Enter/Tab retry, independent of trace retention.
+`SHANTY_CODEX_ENTER_RETRY=1`
+permits one extra Enter only when a fresh, retained, untruncated `retry-check`
+frame proves the complete same body still fills the composer, with no busy
+state or follow-up queue and positive current Codex identity. A placeholder,
+clipped body, capture/storage error or unknown state refuses recovery. The
+`retry-enter-sent` frame records the additional key, followed by final `verify`
+(at most five records total). The body is never resent, the existing deadline
+is unchanged, and unsuccessful recovery still fails as unverified. Ordinary
+crew sends retain their existing owned-composer Enter/Tab retry behavior.
+This flag is experimental; source publication does not enable it.
+
 ## Codex jobs refuse interactive approval
 
 A controller-ledger-bound live or launching Codex job uses
@@ -1375,3 +1530,113 @@ No sandbox is widened and no extra command is allowed. Ordinary crew cards keep
 their operator-selected approval policy. This prevents an unattended job from
 waiting on a human picker after a sandbox-limited read fails. The policy does
 not make that read succeed or authorize a retry outside the sandbox.
+
+### Foreign-forge merge handoff
+
+A merge request whose checkout origin names Forgejo is refused before GitHub
+reads, worktree creation or pane launch. The refusal names the native
+`pr-risk merge --forge forgejo --repo OWNER/REPO --pr NUMBER` route, which must
+prove complete green before execution and read back the merge and exact-main
+CI. The handoff includes `--expected-head` with the job's pin; require the native
+helper version that implements this option. This remains a handoff rather than
+an automatic merge. Operator holds and deployment safeguards still apply.
+
+### Publishing an existing-PR task repair
+
+Task PR titles use `type(scope): description` without a tracker ID; put the item
+ID in the PR body. After committing, run repository-wide checks from the job
+worktree with `python3 -m shantytown.job_validation -- just check` (or replace
+`just check` with `pre-commit run --all-files`). The runner requires committed
+source and checks that exact HEAD in a disposable local clone under `.work/`.
+The clone contains the candidate's tracked files, including tracked harness
+configuration, but excludes the job's projected kit and instruction-block edits.
+This keeps formatters away from read-only projected hooks and excludes generated
+instruction whitespace from prose lint. Real source failures still fail; a check
+that modifies tracked files also fails. Apply any formatter fixes in the original
+worktree, commit and re-test. The live kit is never modified by this runner.
+
+At launch, an attended task job with an existing PR records its internal,
+same-repository head branch and SHA as its publication binding. The job starts
+the repair from that SHA in its own worktree, using either its job branch or
+the pinned PR branch. Older jobs without this binding must be respawned.
+After focused tests pass and the repair is committed on either allowed branch,
+an attended task job runs `st agent spawn --publish --head SHA`. The controller
+resolves that job's existing PR and updates its actual in-repository head ref,
+using a hook-preserving fast-forward update of the immutable tested SHA, with
+an explicit old-SHA lease enforced by the receiving Git ref. An intervening
+ref change refuses even if an ordinary fast-forward would succeed.
+It checks source/origin/push URL, the existing clean-source gate (including provisioned kit and private
+scratch), PR ownership/ref, ancestry and a fresh PR
+binding against the launch pin before the push, then reads back the exact remote SHA. Forks, base
+branches, moved bindings, failed hooks, divergence and unknown acknowledgements
+do not pass. Inspect the remote before retrying an uncertain write.
+The job must report the verified publication and test evidence; new work keeps
+the existing own-branch/new-PR flow. The action does not run tests, change trust,
+force updates or grant protected UID jobs a publication capability.
+
+
+Auto-merge policy prerequisites: before admission the controller reads the PR's
+actual base branch and repository settings. Disabled auto-merge reports an explicit
+BLOCKED reason for the repository owner (including rikuy and NeuralAmplifier);
+it does not change settings. Without a merge queue, legacy required checks must
+be nonempty and enforced for admins. Missing/unreadable protection, optional-only
+CI, admin bypass, and ruleset-only policies whose bypass coverage is unproved
+refuse admission. This deliberately leaves seeds/shuttle blocked until their
+owners provide enforced checks; approval alone cannot merge pending or red CI.
+Queue branches use GitHub's queue without `--admin`. Quipu's active queue ruleset
+27031319 has no bypass actors, although its legacy checks exempt admins. The
+native CLI contract sends this request through the queue; an actual pending-CI
+Quipu observation remains required before claiming its runtime acceptance.
+See https://cli.github.com/manual/gh_pr_merge .
+
+The explicit `--squash` selects squash history on non-queue repositories;
+queue repositories use the queue's configured method. This is intentional.
+The Chaski scheduled producer has no head-seen cache: a draft emits no event,
+and the next ready observation at the same head emits its first auto-merge action.
+
+
+Same-head redispatch is intentional (aegis-cx2, Dearing c38): a lost reply may
+be followed by another exact-head request if the native read still says unarmed.
+Every request retains the identical `--match-head-commit` pin. GitHub treats a
+second enable/queue/merge for that head as already admitted or refuses it;
+it cannot create a second merge or retarget another head. The controller first
+reads state and, after a nonzero command result, reconciles through the same
+strict identity/head/queue/merge observer. Error text alone never proves admission.
+A durable no-resend ledger is not required under this native idempotence contract;
+a forge response violating that contract invalidates this disposition.
+
+Release bot authors must appear in `[ephemeral].release_bots` (default:
+`github-actions[bot]`, `release-please[bot]`, `release-plz[bot]`; an empty list
+disables the exception). They must have forge type `Bot`, use a `release-please--`
+or `release-plz-` branch in the target repository itself, and supply a complete
+inventory of fewer than 100 modified files. Patches may change only version
+metadata and append changelog entries; missing or truncated patches, forks and
+implementation changes remain outside contributions. The guard rereads the head and base
+after fetching the files and reads complete metadata at the immutable merge-base and
+head commits. Parsed manifests may change only their own package version; lockfile
+changes must match that package's name and old/new versions in the sibling
+manifest. Dependency versions, ambiguous package identities, duplicate JSON keys,
+and missing file contents are refused. Python `__version__` changes must be literal
+module assignments, with no trailing statements or expressions. Workspace-inherited
+versions without a concrete package version are not admitted. These content and
+author predicates remain available to the legacy merge gate, with its head-green
+check, configured review policy and outstanding change requests. The shared cx2
+arm reserves generated release branches for release-automerge as described below;
+a version-only author exception never waives publication admission.
+
+
+Generated `release-please--…` and `release-plz-…` branches belong to
+release-automerge. The shared cx2 arm declines these namespaces for bot and
+crew authors, including when a release lane is paused or unenrolled; it never
+enables native auto-merge for them. This conservative exclusion grants no
+release authority. The release lane retains its quiet-window and one-way
+publication admission; #851's version-only content predicates remain available
+to the legacy gate. Ordinary branches keep their existing cx2 admission.
+
+Quipu's `scripts/ci/change-class.py` and `ci/change-classes.yml` control which
+checks run and require independent review and manual landing. The shared arm
+refuses edits and renames involving either path, including in `none` mode or
+with an APPROVE verdict. For Quipu it requires a complete, unique file listing
+of at most 100 files and re-reads the PR's head, base and identity before arming.
+Missing or larger file evidence stays manual. Other repositories retain their
+existing admission rules.

@@ -88,3 +88,44 @@ def test_queue_sequence_uses_directive_only_after_explicit_rank():
     from shantytown.queue_policy import key
     assert key(row('z',operator_directive=True)) < key(row('a'))
     assert key(row('a',rank='0')) < key(row('z',operator_directive=True))
+@pytest.mark.parametrize('failure', [None, RuntimeError('unavailable')])
+def test_observe_dispatch_never_refuses_queue_or_audit_failure(failure, capsys):
+    from shantytown.queue_policy import gate
+    class Tracker:
+        def queue_owner_rows(self, owner):
+            return [row('earlier', lane='now', rank='0')]
+    class Audit:
+        events = []
+        def begin(self): return 1
+        def record(self, token, **event):
+            if failure: raise failure
+            self.events.append(event)
+    audit = Audit()
+    assert gate(Tracker(), audit=audit, observe=True)(item(rank='2'), 'ellie') == ''
+    if failure:
+        assert 'audit UNKNOWN' in capsys.readouterr().err
+    else:
+        assert audit.events[-1]['state'] == 'queue_order_observed'
+        assert audit.events[-1]['refused'] is False
+    assert gate(Tracker(), observe=True, previous=lambda *a: 'other governor')(item(), 'ellie') == 'other governor'
+
+
+def test_observe_unknown_is_not_known_violation_and_dry_run_writes_nothing(tmp_path):
+    from shantytown.queue_policy import gate, observations
+    from shantytown.feed_audit import FeedAudit
+    class Tracker:
+        def queue_owner_rows(self, owner): raise RuntimeError('unavailable')
+    audit = FeedAudit(tmp_path)
+    assert gate(Tracker(), audit=audit, observe=True)(item(), 'ellie') == ''
+    result = observations(tmp_path)
+    assert result['status'] == 'PARTIAL'
+    assert result['out_of_order_attempts'] == 0
+    assert result['unknown_attempts'] == 1
+    path = tmp_path / 'logs/feed-audit.jsonl'
+    before = path.read_bytes()
+    assert gate(Tracker(), audit=audit, observe=True, dry_run=True)(item(), 'ellie') == ''
+    assert path.read_bytes() == before
+
+
+def test_observe_mode_does_not_enable_enforced_intake():
+    assert enabled('observe') is False

@@ -174,6 +174,12 @@ def live(root) -> list[dict]:
     return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
+def source_job(rec: dict) -> bool:
+    """PR triage repairs source; protected alert triage never gains this authority."""
+    return (rec.get("job") == "task" or rec.get("job") == "triage"
+            and bool(rec.get("repo") and rec.get("pr")) and not rec.get("uid_binding"))
+
+
 def task_holders(root, item: str, *, ticket: str | None = None,
                  superseded: str | None = None) -> list[str]:
     """Live task jobs and queued or claimed task tickets already on `item`.
@@ -184,10 +190,10 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     the ticket being drained and `superseded` the job a retry replaces: neither
     holds the item against its own launch. Caller holds lock()."""
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if r.get("job") == "task" and r.get("item") == item
+            if source_job(r) and r.get("item") == item
             and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if t.get("job") == "task" and t.get("item") == item and t.get("id") != ticket]
+             if source_job(t) and t.get("item") == item and t.get("id") != ticket]
     return held
 
 
@@ -295,7 +301,8 @@ GITHUB_ONLY_JOBS = ("review", "merge")
 _GITHUB_HOSTS = ("github.com", "www.github.com")
 
 
-def forge_refusal(job: str, repo: str | None, remote_url: str | None) -> str:
+def forge_refusal(job: str, repo: str | None, remote_url: str | None,
+                  pr: int | None = None, head: str | None = None) -> str:
     """Why a GitHub-only job cannot run against this repo, or "".
 
     `remote_url` is the origin of the checkout the job would be cut from. An
@@ -308,10 +315,23 @@ def forge_refusal(job: str, repo: str | None, remote_url: str | None) -> str:
     parsed = parse_remote(remote_url)
     if parsed is None or parsed[0].lower() in _GITHUB_HOSTS:
         return ""
-    return foreign_forge_line(job, repo, parsed[0])
+    return foreign_forge_line(job, repo, parsed[0], pr, head)
 
 
-def foreign_forge_line(job: str, repo: str, forge: str) -> str:
+def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
+                       head: str | None = None) -> str:
+    if job == "merge":
+        # A GitHub merge job cannot preserve its head/CI guarantees by swapping
+        # only the read commands. Hand off the whole landing to the native path.
+        target = str(pr) if pr is not None else "<number>"
+        pin = head if _SHA.fullmatch(head or "") else "<full-tested-head>"
+        return (f"--repo {repo} is hosted on {forge}, not GitHub; "
+                f"refused before any GitHub probe, worktree or pane. "
+                f"Route to the Forgejo merge path: "
+                f"pr-risk merge --forge forgejo --repo {repo} --pr {target} --expected-head {pin} "
+                f"(complete-green check first; --execute only after readiness is proven). "
+                f"Require merge read-back and exact-main CI; retain operator holds "
+                f"and revert on red. Do not retry this as a GitHub merge job")
     return (f"--repo {repo} is hosted on {forge}, not GitHub; ephemeral {job} jobs "
             f"read GitHub only, so this one would spend a slot and end blocked. "
             f"Refused before any worktree or pane: route the PR to a crew reviewer "
@@ -1157,10 +1177,16 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if rec["job"] == "merge":
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--merge\"], "
                      "decision=\"allow\", justification=\"st job: guarded merge\")")
+    if rec.get("job") == "triage" and source_job(rec):
+        lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--close-superseded\"], "
+                     "decision=\"allow\", justification=\"st job: proved PR supersession\")")
+    if source_job(rec) and rec.get("repo") and rec.get("pr"):
+        lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--publish\"], "
+                     "decision=\"allow\", justification=\"st job: guarded task publication\")")
     lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--report\"], "
                  "decision=\"allow\", justification=\"st job: report its verdict\")")
     item = str(rec.get("item") or "")
-    if rec["job"] == "task" and _ITEM.fullmatch(item):
+    if source_job(rec) and _ITEM.fullmatch(item):
         # aegis-kxu: the task prompt's first instruction is this exact read, and
         # Codex task jobs eph-task-4e5ee7/ac37d2 both sat idle on its approval
         # prompt until a human pressed y. The id is a literal token (the _ITEM
@@ -1169,7 +1195,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         # `show` returns after the read and never consults update flags.
         lines.append(f"prefix_rule(pattern=[\"st\", \"work\", \"item\", \"show\", {q(item)}], "
                      "decision=\"allow\", justification=\"st job: read its own item\")")
-    for pattern in (_CODEX_TASK_FORBID if rec["job"] == "task" else _CODEX_FORBID):
+    for pattern in (_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID):
         lines.append(f"prefix_rule(pattern={q(list(pattern))}, decision=\"forbidden\", "
                      "justification=\"st job: not part of this job\")")
     return "\n".join(lines) + "\n"
@@ -1484,7 +1510,7 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     """
     if unattended or rec.get("harness") != "codex" or rec.get("uid_binding"):
         return None
-    if rec.get("job") != "task":
+    if not source_job(rec):
         return None
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     roots = [str((cache / "shantytown" / "read-budget-v1").absolute())]
@@ -1505,6 +1531,9 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
                 raise Refused(f"cannot resolve the git dir of {rec['workspace']} for the job sandbox")
             if own.stdout.strip() not in roots:
                 roots.append(own.stdout.strip())
+    for extra in codex_task_scratch_roots():
+        if extra not in roots:
+            roots.append(extra)
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
@@ -1515,6 +1544,40 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
 
 #: A path GIT_SSH_COMMAND can carry unquoted: git runs that value through a shell.
 _SSH_CONFIG_PATH = re.compile(r"/[A-Za-z0-9_./-]+")
+
+
+def codex_task_scratch_roots(home: Path | None = None) -> list:
+    """Host-declared scratch directories a Codex task job must be able to write.
+
+    A host can force build scratch outside the workspace (for example a build
+    tool's forced temporary directory, or a test-fixture namespace kept off the
+    home directory). Inside the workspace-write sandbox those read as read-only,
+    so every build or guarded test fails before it starts. The host names them,
+    one absolute path per line, in ~/.config/shantytown/codex-task-writable-roots
+    ('#' starts a comment). No file means no extra roots.
+
+    Each entry must be an existing real directory: absolute, not a symlink, not
+    '/', and not inside the home directory (home, st state and the seeds config
+    stay read-only). Anything else refuses the spawn rather than widen silently.
+    """
+    base = Path(home or Path.home())
+    path = base / ".config" / "shantytown" / "codex-task-writable-roots"
+    if not path.is_file():
+        return []
+    home_real = base.resolve()
+    roots = []
+    for line in path.read_text().splitlines():
+        entry = line.split("#", 1)[0].strip()
+        if not entry:
+            continue
+        p = Path(entry)
+        if not p.is_absolute() or p != p.resolve() or not p.is_dir() or p == Path("/"):
+            raise Refused(f"codex task scratch root {entry!r} must be an existing real absolute directory")
+        if p == home_real or home_real in p.parents:
+            raise Refused(f"codex task scratch root {entry!r} is inside the home directory")
+        if str(p) not in roots:
+            roots.append(str(p))
+    return roots
 
 
 def codex_job_ssh_command(home: Path | None = None) -> str | None:
@@ -1746,11 +1809,39 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
 4. Report --verdict done with the diagnosis and evidence, or blocked with the exact missing evidence.""",
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
 {source}
-Commit on your own branch; open a PR if code changed (`st repo pr`). Never push to main.
-If `st repo pr` refuses or fails, do not stop with work only on disk: `git push -u origin HEAD`,
-then `gh pr create` with the same title and body, and put the refusal text in your report.
-Report --verdict done with what changed and the PR link, or blocked.""",
+Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
+For repository-wide validation, run `python3 -m shantytown.job_validation -- just check`
+(or `python3 -m shantytown.job_validation -- pre-commit run --all-files`). Commit first:
+the runner checks that exact committed source without the projected job kit.
+Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
+If this job already names a PR, repair that PR: after tests pass, run
+`st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
+update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
+A moved head, hook refusal, fork, missing permission or uncertain reply means blocked: inspect
+and report it, never force, bypass hooks, blindly retry or create a competing PR.
+For NEW work only, open a PR if code changed (`st repo pr`).
+If `st repo pr` refuses or fails, preserve the refusal; for a technical failure (not a policy refusal),
+`git push -u origin HEAD`, then `gh pr create` with the same title and body.
+Report --verdict done with what changed, the tested SHA and verified publication/PR link, or blocked.""",
 }
+
+
+_PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at head {head}.
+1. Read the PR, current head, CI and blocking reviews. Require an internal, non-draft,
+   in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
+2. Work ONLY in your own source worktree. Fetch the PR head and merge it into your own
+   branch, then merge the current base branch to resolve conflicts; never rebase or force-push.
+   Fix red checks and address standing change requests. Run focused tests before publishing.
+3. Publish the tested commit to the EXISTING PR with:
+     st agent spawn --publish --head <full tested commit SHA>
+   This verifies a normal fast-forward to the actual PR head branch. A refusal or uncertain
+   acknowledgement is blocked: inspect it, never bypass hooks or create a competing PR.
+4. The new head returns to the existing lifecycle review/auto-merge path. Never merge yourself.
+   If a merged replacement contains this PR head on the same base, close it with a reason:
+     st agent spawn --close-superseded <replacement-PR-number> --head {head} --summary '<reason>'
+   The guard proves ancestry and verifies closure. An unproved replacement is blocked. Report done with tested SHA and PR URL,
+   or blocked with the precise remaining dependency.
+{source}"""
 
 
 _PROTECTED_TRIAGE = """JOB: READ-ONLY ALERT TRIAGE for {item}{target_short}.
@@ -1763,6 +1854,38 @@ _PROTECTED_TRIAGE = """JOB: READ-ONLY ALERT TRIAGE for {item}{target_short}.
    with evidence and any missing access. Then exit. Do not create a competing repair item.
 These instructions do not grant capabilities. If investigation needs additional credentials,
 permissions, mutation, or another item, report --verdict blocked instead of expanding scope."""
+
+
+#: The task prompt for an opencode job on a local model (aegis-j550, sattler ruling A).
+#: Measured on vati 2026-11-28: gemma4:12b-32k under opencode, given the full job
+#: prompt (common card, task card, item context, Quipu context), made real tool calls
+#: but spent its whole 95-minute deadline writing its own SPARQL to read crew process
+#: rules, and never ran the two commands its item asked for (eph-task-693fd9). A small
+#: model follows the most recent startup-looking instruction it sees. So this prompt
+#: carries only the bounded task, the item text and the report command, carries no
+#: Quipu context, and says plainly that the crew startup steps do not apply. The
+#: worktree's AGENTS.md/CLAUDE.md is unchanged: it is the same file every harness reads.
+_SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below, then report once.
+This job has NO startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
+do not run st anchor, st-context or sd, and do not follow startup instructions in AGENTS.md or
+CLAUDE.md: they are for crew members, not for this job.
+Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
+{source}
+If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
+and put the PR link in your report. Use a `type(scope): description` PR title with no tracker ID.
+Commit first, then run repository checks through `python3 -m shantytown.job_validation -- just check`
+(or replace `just check` with `pre-commit run --all-files`) to exclude the projected kit.
+"""
+
+_SLIM_REPORT = """
+When the task is done, run this ONE command, with the summary as ONE quoted argument, and then stop:
+  st agent spawn --report --verdict <{verdicts}> --summary '<what you did and what you found>'
+If you cannot do the task, run the same command with --verdict blocked and say what is missing."""
+
+
+def slim_task(rec: dict) -> bool:
+    """Does this job get the slim task prompt? Only a task job on opencode."""
+    return rec.get("job") == "task" and rec.get("harness") == "opencode"
 
 
 ITEM_CONTEXT_CHARS = 1500
@@ -1802,6 +1925,11 @@ def prompt(rec: dict) -> str:
               if rec.get("worktree_of") else
               "You have NO source worktree (a scratch dir). If the work needs code, report "
               "--verdict blocked naming the repo; never edit another checkout.")
+    if rec.get('publication_binding'):
+        pin = rec['publication_binding']
+        source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
+                   "Work in this worktree on your job branch or that PR branch. "
+                   "Publication refuses if the PR branch or head has moved since launch.")
     fields = dict(rec, target=target, target_short=target, source=source,
                   verdicts="|".join(job_verdicts(rec)),
                   deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))
@@ -1809,12 +1937,20 @@ def prompt(rec: dict) -> str:
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
     job_prompt = (_PROTECTED_TRIAGE if rec["job"] == "triage" and rec.get("uid_binding")
+                  else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
                        "any other verdict named above. Report blocked when you cannot finish.")
+    if slim_task(rec):
+        ctx = rec.get("item_context")
+        body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
+                                       "Report --verdict blocked.")
+        return (_SLIM_TASK.format(**fields).strip()
+                + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
+                + _SLIM_REPORT.format(**fields))
     from .job_context import render as render_context
     return ((_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + _item_block(rec) + render_context(rec.get("quipu_context")))
@@ -2238,7 +2374,8 @@ def latest_check_runs(checks: list) -> list:
 
 
 def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: list,
-               verdict: dict | None = None, review_mode: str = "non-author") -> str:
+               verdict: dict | None = None, review_mode: str = "non-author",
+               release_files: list | None = None, release_bots: tuple | None = None) -> str:
     """Why this merge must NOT happen, or "". Pure: the caller fetched `pr`
     (GET /repos/R/pulls/N), `reviews` and the head's check runs. Enforced in
     code so "reviews never merge", the pinned head and the lane do not rest on
@@ -2255,14 +2392,42 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
     if rec.get("head") and head != rec["head"]:
         return (f"this job merges exactly the item's head {rec['head'][:12]}; "
                 f"--head {head[:12]} is a different commit")
+    if why := auto_merge_gate(head, pr, reviews, verdict, review_mode,
+                              repo=rec.get("repo"), release_files=release_files,
+                              release_bots=release_bots):
+        return why
+    if not checks:
+        return "no check runs on the head; green is unproven"
+    bad = [c.get("name", "?") for c in latest_check_runs(checks)
+           if c.get("status") != "completed"
+           or c.get("conclusion") not in ("success", "neutral", "skipped")]
+    if bad:
+        return "checks not green on the head: " + ", ".join(sorted(bad)[:5])
+    return ""
+
+
+def auto_merge_gate(head: str, pr: dict, reviews: list,
+                    verdict: dict | None = None, review_mode: str = "non-author", *,
+                    repo: str | None = None, release_files: list | None = None,
+                    release_bots: tuple | None = None) -> str:
+    """Approval and current-head checks; GitHub owns the later CI wait."""
+    if not _SHA.fullmatch(head or ""):
+        return "the approved head must be a full 40-hex SHA"
     if (pr.get("head") or {}).get("sha") != head:
         return "the PR head moved since you verified it; re-verify, never merge a moving head"
     if pr.get("state") != "open" or pr.get("merged"):
         return "the PR is not open"
     if pr.get("draft"):
         return "the PR is a draft"
-    if pr.get("author_association") not in INSIDE:
+    from .release_author import DEFAULT_BOTS, release_identity, version_only
+    release = (release_identity(pr, repo,
+                                DEFAULT_BOTS if release_bots is None else release_bots)
+               and version_only(pr, release_files))
+    if pr.get("author_association") not in INSIDE and not release:
         return "outside contribution: agents never merge these; report blocked for a human"
+    labels = {str(x.get("name", "")).lower() for x in pr.get("labels", []) if isinstance(x, dict)}
+    if labels & {"hold", "do-not-merge"}:
+        return "the PR has a merge hold"
     author = (pr.get("user") or {}).get("login")
     latest = {}
     for r in reviews:
@@ -2281,15 +2446,11 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
         why = ""
         if verdict and verdict.get("author_agent_unknown") and verdict.get("approvals"):
             why = " (the PR's author agent is unknown, so no verdict can approve it)"
+        if verdict and verdict.get("ignored"):
+            why += " (signed verdict ignored: " + "; ".join(
+                str(row.get("why", "untrusted"))[:240] for row in verdict["ignored"][:2]) + ")"
         return ("no non-author APPROVE on the current head: neither a GitHub review nor a "
                 "trusted signed verdict from an agent other than the author" + why)
-    if not checks:
-        return "no check runs on the head; green is unproven"
-    bad = [c.get("name", "?") for c in latest_check_runs(checks)
-           if c.get("status") != "completed"
-           or c.get("conclusion") not in ("success", "neutral", "skipped")]
-    if bad:
-        return "checks not green on the head: " + ", ".join(sorted(bad)[:5])
     return ""
 
 
@@ -2578,7 +2739,12 @@ def report_head(rec: dict) -> str:
 
 def report_text(rec: dict) -> str:
     r = rec["result"]
-    return report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    if diagnostic := rec.get('exit_diagnostics'):
+        text += (f"\n\nExit observation: {diagnostic['state']}; "
+                 f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
+                 "Bounded diagnostic labels and timestamps are in the job ledger.")
+    return text
 
 
 def wake_text(rec: dict) -> str:

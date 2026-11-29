@@ -696,6 +696,42 @@ class Tmux:
             r.check_returncode()
         return r.stdout if r.returncode == 0 else ""
 
+    def exit_observation(self, pane: str) -> dict | None:
+        """Native pane exit facts only; never infer a signal from 128+status."""
+        result = subprocess.run(self._cmd('display-message', '-t', pane, '-p',
+            '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_dead_time}'),
+            capture_output=True, text=True, timeout=2)
+        fields = result.stdout.strip().split('|')
+        if result.returncode:
+            raise RuntimeError('pane exit observation unavailable')
+        if len(fields) != 4 or fields[0] not in ('0', '1'):
+            raise ValueError('pane exit observation malformed')
+        if fields[0] != '1':
+            return None
+        def number(raw, maximum):
+            return (int(raw) if len(raw) <= 16 and raw.isascii() and raw.isdigit()
+                    and int(raw) <= maximum else None)
+        code, sig = number(fields[1], 255), number(fields[2], 128)
+        return {'exit_code': code, 'signal': sig,
+                'exited_at': number(fields[3], 2**53),
+                'exit_state': 'OBSERVED' if code is not None or sig is not None else 'UNKNOWN'}
+
+    def job_alive(self, pane: str) -> bool:
+        # exists() must see dead panes so kill_session still removes them.
+        # A failed census is UNKNOWN, not permission to reap a running job.
+        try:
+            result = subprocess.run(self._cmd('list-panes', '-a', '-F',
+                '#{pane_id}\t#{session_name}\t#{pane_dead}'),
+                capture_output=True, text=True, timeout=2)
+            if result.returncode:
+                return True
+            rows = [line.split('\t') for line in result.stdout.splitlines()]
+            if any(len(row) != 3 or row[2] not in ('0', '1') for row in rows):
+                return True
+            return any(pane in row[:2] and row[2] == '0' for row in rows)
+        except (OSError, subprocess.SubprocessError):
+            return True
+
     def foreground(self, pane: str) -> str | None:
         """The pane's foreground command, or None if it cannot be read.
 
@@ -930,6 +966,8 @@ class Tmux:
         # up to the break and is told nothing; the sender gets a traceback
         # instead of a delivery line. Partial delivery reported as neither
         # success nor failure is the worst of the three outcomes.
+        from .codex_submission_trace import for_launch
+        trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
         for n, chunk in enumerate(chunks):
             if n:
                 self._refuse_in_mode(pane, sent=n)
@@ -938,6 +976,8 @@ class Tmux:
                                check=True)
             if n + 1 < len(chunks):
                 time.sleep(_SEND_CHUNK_GAP_S)
+        if trace is not None:
+            trace.capture('paste-end', self.capture)
         # Refuse copy-mode before settling or returning an unsubmitted body.
         self._refuse_in_mode(pane, sent=len(chunks))
         if not submit:
@@ -976,7 +1016,15 @@ class Tmux:
         native_probe = self._codex_native_probe(pane, text) if codex else None
         subprocess.run(self._cmd("send-keys", "-t", pane, submit_key), check=True)
         if codex:
-            self._verify_codex_submission(pane, text, before, native_probe=native_probe)
+            if trace is not None:
+                trace.capture('enter-sent', self.capture, key=submit_key)
+            outcome = 'unverified'
+            try:
+                self._verify_codex_submission(pane, text, before, native_probe=native_probe, trace=trace)
+                outcome = 'observed'
+            finally:
+                if trace is not None:
+                    trace.capture('verify', self.capture, outcome=outcome)
             return SubmissionObserved(pane, hashlib.sha256(text.encode()).hexdigest())
         if claude_before is not None and claude_birth is not None:
             from .triage import input_state, strip_attrs, INPUT_EMPTY, INPUT_PLACEHOLDER
@@ -1094,9 +1142,13 @@ class Tmux:
 
         return probe
 
-    def _verify_codex_submission(self, pane: str, text: str, before: str, *, deadline=None, native_probe=None) -> None:
+    def _verify_codex_submission(self, pane: str, text: str, before: str, *, deadline=None, native_probe=None, trace=None) -> None:
         from . import triage
         was_busy = _codex_submission_busy(before)
+        # The experiment adds a retained-frame gate; flag OFF preserves
+        # the existing owned-composer retry for launches and crew alike.
+        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+        guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         def observed(screen):
@@ -1142,7 +1194,8 @@ class Tmux:
                 if seen:
                     return
                 break
-            if (attempt + 1 < _CODEX_ATTEMPTS and time.monotonic() < deadline
+            if ((not guarded_retry or attempt == 0)
+                    and attempt + 1 < _CODEX_ATTEMPTS and time.monotonic() < deadline
                     and _codex_owned_input(screen, text)):
                 # Submit only the exact body we own. Busy Codex queues with
                 # Tab; waiting for the old turn to end can strand this body.
@@ -1159,9 +1212,29 @@ class Tmux:
                 if not self._confirmed_codex(pane, self.foreground(pane)):
                     break
                 busy = _codex_submission_busy(screen)
+                if guarded_retry:
+                    # A retained fresh frame, not an old placeholder or suffix,
+                    # must prove whole-body custody before the one extra Enter.
+                    row = trace.capture('retry-check', self.capture) if trace else None
+                    if (not row or row.get('truncated') or 'screen' not in row
+                            or not _codex_owned_input(row['screen'], text)
+                            or _codex_submission_busy(row['screen'])
+                            or _codex_queue(row['screen'])
+                            or time.monotonic() >= deadline):
+                        break
+                    if not self._confirmed_codex(pane, self.foreground(pane)):
+                        break
+                    busy = False
                 self._refuse_in_mode(pane, sent=1)
-                subprocess.run(self._cmd("send-keys", "-t", pane,
-                                         "Tab" if busy else "Enter"), check=True)
+                retry_outcome = 'key-error'
+                try:
+                    subprocess.run(self._cmd("send-keys", "-t", pane,
+                                             "Tab" if busy else "Enter"), check=True)
+                    retry_outcome = 'sent'
+                finally:
+                    if guarded_retry and trace:
+                        trace.capture('retry-enter-sent', self.capture, key='Enter',
+                                      outcome=retry_outcome)
                 was_busy = busy
             else:
                 break
@@ -1304,6 +1377,10 @@ class Tmux:
         try:
             subprocess.run(
                 self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
+            if re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name):
+                # Preserve native exit facts until ordinary job teardown.
+                subprocess.run(self._cmd('set-option', '-w', '-t', name,
+                    'remain-on-exit', 'on'), check=True)
         except Exception:
             subprocess.run(self._cmd("kill-session", "-t", name),
                            capture_output=True, text=True)
@@ -1508,7 +1585,11 @@ class Tmux:
         (`st agent stop`) still VERIFIES via exists()."""
         if not self.exists(name):
             return
-        pane_pid = self._pane_pid(name)
+        # A retained dead pane's PID may already have been reused. Removing its
+        # tmux session must never signal that unrelated process.
+        dead_job = (re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name)
+                    and self.exit_observation(name) is not None)
+        pane_pid = None if dead_job else self._pane_pid(name)
         subprocess.run(self._cmd("kill-session", "-t", name), check=True)
         if pane_pid:
             self._kill_tree(pane_pid)

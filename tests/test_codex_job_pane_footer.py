@@ -61,14 +61,15 @@ def test_failed_job_keeps_its_last_screen_owner_only(tmp_path, capsys):
     class Panes:
         def capture(self, session, **kw):
             seen.update(kw, session=session)
-            return 'last screen fixture'
+            return 'last screen fixture with Bearer fixture-secret'
 
     path = cli._spawn_keep_pane(types.SimpleNamespace(root=tmp_path), Panes(),
                                 'st-eph-x', 'eph-x')
     assert path == tmp_path / 'ephemeral' / 'eph-x.pane.txt'
-    assert path.read_text() == 'last screen fixture'
+    assert path.read_text() == '[content omitted]'
+    assert 'fixture-secret' not in path.read_text()
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert seen['attrs'] and seen['history'] == 200 and seen['session'] == 'st-eph-x'
+    assert seen == {'history': 32, 'timeout': 2, 'session': 'st-eph-x'}
 
 
 def test_unreadable_pane_never_blocks_teardown(tmp_path):

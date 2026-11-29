@@ -485,3 +485,80 @@ def test_a_record_with_a_malformed_receive_time_is_reported_unknown(tmp_path):
     lines = oc.notices(tmp_path, now=AT)
     assert any("UNKNOWN (1)" in line and bad.key in line for line in lines)
     assert any("TO REVIEW (1)" in line for line in lines)
+
+
+class DirectiveRegistry:
+    onto = ONTO
+    iri = ONTO + "mem/directive/crew/pr-landing/20261129T055417Z"
+
+    def __init__(self, fault=None):
+        self.fault, self.writes = fault, []
+
+    def _query(self, query):
+        if "trackedBy" in query:
+            return [] if self.fault == "readback" else [{"directive": self.iri}]
+        if self.fault == "absent": return []
+        if self.fault == "ambiguous":
+            return [{"directive": self.iri}, {"directive": self.iri.replace("055417", "055418")}]
+        if 'STRSTARTS' not in query and f'"{self.iri}"' not in query:
+            return []
+        return [{"directive": self.iri}]
+
+    def _knot(self, turtle):
+        if self.fault == "refused": raise RuntimeError("SHACL refused")
+        self.writes.append(turtle)
+
+
+@pytest.mark.parametrize("ref", [DirectiveRegistry.iri, DirectiveRegistry.iri.rsplit("/", 1)[0],
+                                "mem/directive/crew/pr-landing", "a:mem/directive/crew/pr-landing"])
+def test_track_existing_directive_iri_or_natural_key(tmp_path, ref):
+    registry = DirectiveRegistry()
+    result = oc.track(tmp_path, ref, SEED, registry=registry)
+    assert result.key == registry.iri and result.tracked_by == [SEED] and not result.owed()
+    assert registry.writes == [f"<{registry.iri}> <{ONTO}trackedBy> <{ONTO}{SEED}> ."]
+    assert not oc.records(tmp_path)  # no fabricated OperatorMessage or local capture
+
+
+@pytest.mark.parametrize("fault", ["absent", "ambiguous", "refused", "readback"])
+def test_track_existing_directive_requires_typed_unique_resolution_and_readback(tmp_path, fault):
+    registry = DirectiveRegistry(fault)
+    with pytest.raises(oc.CaptureRefused):
+        oc.track(tmp_path, registry.iri.rsplit("/", 1)[0], SEED, registry=registry)
+    if fault in ("absent", "ambiguous", "refused"):
+        assert registry.writes == []
+
+
+def test_existing_directive_track_queries_real_typed_graph_and_cli_readback(tmp_path, monkeypatch, capsys):
+    import rdflib
+    from shantytown import cli, quipu
+
+    class Registry:
+        onto = ONTO
+        def __init__(self):
+            self.graph = rdflib.Graph()
+            self.graph.parse(data=f"<{DirectiveRegistry.iri}> a <{ONTO}Directive> .", format="turtle")
+        def _query(self, query):
+            return [{str(k): str(v) for k, v in row.asdict().items()}
+                    for row in self.graph.query(query)]
+        def _knot(self, turtle):
+            self.graph.parse(data=turtle, format="turtle")
+
+    registry = Registry()
+    monkeypatch.setattr(quipu, "QuipuRegistry", lambda **kw: registry)
+    ref = DirectiveRegistry.iri.rsplit("/", 1)[0]
+    assert cli.main(["--root", str(tmp_path), "work", "directive", "track", ref, SEED]) == cli.OK
+    assert f"trackedBy {SEED}" in capsys.readouterr().out
+    assert (rdflib.URIRef(DirectiveRegistry.iri), rdflib.URIRef(ONTO + "trackedBy"),
+            rdflib.URIRef(ONTO + SEED)) in registry.graph
+    # An identically named untyped node must never gain trackedBy.
+    registry.graph.remove((rdflib.URIRef(DirectiveRegistry.iri), rdflib.RDF.type, None))
+    with pytest.raises(oc.CaptureRefused, match="absent"):
+        oc.track(tmp_path, ref, "another-seed", registry=registry)
+
+
+def test_track_existing_directive_refuses_truncated_graph_read(tmp_path):
+    registry = DirectiveRegistry()
+    registry._last_query_truncated = True
+    with pytest.raises(oc.CaptureRefused, match="truncated"):
+        oc.track(tmp_path, registry.iri, SEED, registry=registry)
+    assert not registry.writes

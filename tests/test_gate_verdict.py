@@ -353,6 +353,35 @@ def test_a_review_report_writes_a_signed_record_the_merge_gate_accepts(root, q):
     assert out["author_agent"] == "lex"
 
 
+@pytest.mark.parametrize("failure", ["unregistered", "unreadable", "missing"])
+def test_review_report_preserves_written_record_but_refuses_unproved_merge_acceptance(
+        root, q, monkeypatch, failure):
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=NODE, agent="lex")
+    rec = _rec(root, job="review", state=eph.LIVE)
+    if failure == "unregistered":
+        monkeypatch.setattr(q, "verify", lambda payload: {
+            "trusted": False, "untrusted_reason": "verifier-not-registered"})
+    elif failure == "unreadable":
+        def unavailable(payload):
+            raise gv.VerdictError("verification unavailable")
+        monkeypatch.setattr(q, "verify", unavailable)
+    else:
+        monkeypatch.setattr(q, "knot", lambda turtle, graph: None)
+    note, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, "https://github.com/o/n/pull/5#c1",
+        gh=lambda path: _pr(), quipu=q, now=NOW)
+    assert "signed verdict record" in note
+    assert "write acknowledged" in problem and "NOT written" not in problem
+    if failure == "unregistered":
+        assert "verifier-not-registered" in problem
+        verdict = _approval(q)
+        assert not verdict["approved"]
+        assert "verifier-not-registered" in eph.merge_gate(
+            dict(rec, job="merge"), HEAD, _pr(), [], GREEN, verdict)
+    if failure != "missing":
+        assert any("GateApproval" in turtle for turtle, graph in q.knots)
+
+
 def test_review_verdict_writes_nothing_when_off_and_never_for_other_jobs(root, q, tmp_path):
     rec = _rec(root, job="review", state=eph.LIVE)
     assert cli._spawn_write_verdict(_args(root, "--report"), dict(rec, job="task"), "done",
@@ -380,23 +409,6 @@ REQ_ID = "f" * 64
 def test_a_merge_job_needs_a_pinned_head():
     with pytest.raises(eph.Refused, match="exactly the item's head"):
         eph.validate(eph.Request(job="merge", item="it-1", repo="o/n", pr=5))
-
-
-def test_the_merge_head_comes_from_the_items_chaski_request(root, monkeypatch):
-    body = "routed by chaski\n" + json.dumps({
-        "schema": "chaski.github.work-request/v1", "request_id": REQ_ID, "kind": "merge",
-        "repo": "o/n", "subject": "pr/5", "revision": HEAD, "facts": {"pr": 5}})
-    assert gv.work_request(body)["revision"] == HEAD
-
-    class Item:
-        id, description = "it-1", body
-    monkeypatch.setattr(cli, "_tracker", lambda a: type("T", (), {"get": lambda s, i: Item()})())
-    a = _args(root, "--list")
-    assert cli._spawn_merge_pin(a, None, "it-1", "o/n", 5) == (HEAD, REQ_ID)
-    with pytest.raises(eph.Refused, match="Merge exactly the item's head"):
-        cli._spawn_merge_pin(a, "b" * 40, "it-1", "o/n", 5)
-    with pytest.raises(eph.Refused, match="not a merge of o/n#6"):
-        cli._spawn_merge_pin(a, None, "it-1", "o/n", 6)
 
 
 def test_a_merge_that_ended_without_merging_frees_the_lane(root):

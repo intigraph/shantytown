@@ -237,8 +237,14 @@ only when no detector supplies a healthy observation and at least one is unknown
 `aegis_quiet_time_detector_active{reason="media"}` identifies
 the cause; `aegis_quiet_time_hold_active` is the combined launch-hold decision
 (full-effect detectors only). Per-reason
+`aegis_quiet_time_probe_enabled{reason}` shows whether each automatic detector is
+enabled. Disabled detectors remain visible as zero and omit their probe-health
+and timestamp series; OFF is not a failed observation. For enabled detectors,
 `aegis_quiet_time_probe_ok` and `aegis_quiet_time_probe_timestamp_seconds` expose
-unavailable or stale evidence. Existing gaming metrics still describe gaming only.
+unavailable or stale evidence, including UNKNOWN before the first read. Alert on
+failed, stale or missing observations only for enabled reasons. A manual hold
+remains visible independently of automatic enablement. Existing gaming metrics
+still describe gaming only.
 
 Scheduled probes deliver operational hold/lift transitions to live crew panes,
 separately from routine budget advice. Failed pane deliveries remain pending.
@@ -483,3 +489,10 @@ the utilization line and `st_governor_pace_bound` read the envelope's ratio form
 at the current elapsed, and its advisory is unavailable when that cannot be
 stated. A row declaring both `ratio` and `curve` is refused. Drains are
 unchanged.
+
+The armed stranded-owner duty and item census runs on every fleet-owner pass,
+before best-effort sweeps and outside their rotation. Its existing inventory,
+repair-action and backend-read bounds apply independently; its time does not
+consume the following 120-second best-effort admission budget. A slow cycle
+cannot skip this observation. Census failures remain incomplete/unknown, and
+no in-flight mutation is interrupted to enforce a wall-clock deadline.

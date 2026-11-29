@@ -14,10 +14,26 @@ from shantytown import pr_events as pe
 
 from test_ephemeral import _st, store  # noqa: F401
 
+@pytest.fixture(autouse=True)
+def no_discovery(monkeypatch):
+    # These tests isolate replay/admission of recorded events. Discovery has
+    # its own forge fixtures and an end-to-end drain test in test_pr_triage.
+    from shantytown import pr_triage
+    monkeypatch.setattr(pr_triage, "discover", lambda *a, **k: ([], []))
+
+
 HEAD = "a" * 40
 NEWER = "b" * 40
 REASON = {"review": "new-head-unreviewed", "task": "changes-requested",
           "merge": "green-and-approved"}
+
+
+@pytest.fixture(autouse=True)
+def _publication_binding(monkeypatch):
+    # These tests exercise drain admission/replay with an offline forge. Real
+    # launch-time metadata validation lives in test_task_publication.
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec:
+                        dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=HEAD))
 
 
 def _ev(job="task", item="it-1", head=HEAD, pr=7, repo="o/n", reason=None, **over):

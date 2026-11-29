@@ -91,8 +91,23 @@ def validate_specs(value, jobs, job_servers=None, *, resolved=False):
     return result
 
 
-def bind(policy, job):
+# aegis-j550 (sattler GO 2026-11-28): an opencode task job on the local model
+# spent its whole budget reading startup rules through the crew kit's Quipu MCP
+# (eph-task-989f42 timed out with the slim prompt delivered). Absent an operator
+# [ephemeral.jobs.<job>] profile, these (job, harness) pairs bind a default
+# profile: no MCP servers, no skills, no connectors. An operator profile for the
+# job always wins; every other pair keeps the crew-compatible rail (None).
+DEFAULT_SPECS = {
+    ("task", "opencode"): {"mcp_servers": [], "skills": [], "claude_ai_connectors": False,
+                           "mcp_tools": {}},
+}
+
+
+def bind(policy, job, harness=None):
     spec = getattr(policy, "jobs", {}).get(job)
+    if spec is None and (job, harness) in DEFAULT_SPECS:
+        from .ephemeral import JOBS
+        spec = validate_specs({job: DEFAULT_SPECS[(job, harness)]}, JOBS)[job]
     if spec is None:
         return None
     resolved = json.loads(json.dumps(spec))

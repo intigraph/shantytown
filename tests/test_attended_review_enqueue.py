@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -119,12 +120,14 @@ def test_attended_unproved_report_never_calls_action(custody, monkeypatch, fault
 def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
         store, custody, monkeypatch, tmp_path, fault):
     root, _, _ = store
-    adapter = tmp_path / 'adapter.py'
-    adapter.write_text('''import json,sys,pathlib
-r=json.load(sys.stdin)
-pathlib.Path(__file__).with_suffix('.calls').write_text('enqueue\\n')
-print(json.dumps(dict(schema=r['schema'],intent=r['intent'],attempt=r['attempt'],state='queued',receipt='queue-entry')))
-''')
+    from test_pr_auto_merge import Forge
+    native = Forge()
+    native.info.update(forge(3))
+    native.info["base"]["ref"] = "main"
+    native.node.update(id=native.info['node_id'], number=3)
+    real_auto = cli._spawn_auto_merge
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw:
+        real_auto(*a, **kw, run=native.run, review_reader=lambda *x, **k: [{"mode": "non-author"}]))
     path = root / 'shantytown.toml'
     policy = private_policy(root)
     text = path.read_text()
@@ -134,9 +137,9 @@ print(json.dumps(dict(schema=r['schema'],intent=r['intent'],attempt=r['attempt']
     text += '\nreview_enqueue_attended_uid = ' + str(os.geteuid())
     text += '\nreview_enqueue_attended_dir = ' + json.dumps(policy.review_enqueue_attended_dir)
     if fault != 'command-unset':
-        text += '\nreview_enqueue_command = ' + json.dumps([sys.executable, str(adapter)])
+        text += '\nreview_enqueue_command = ' + json.dumps([sys.executable, "unused-legacy-adapter"])
     path.write_text(text + '\n')
-    monkeypatch.setattr(cli, '_gh_json', lambda _: forge(3))
+    monkeypatch.setattr(cli, '_gh_json', lambda path: (native.gh(path) if '/pulls/' not in path else native.reviews if '/reviews?' in path else native.info))
     if fault == 'command-unset':
         assert _st(root, '--ephemeral', '--job', 'review', '--item', 'it-1',
                    '--repo', 'o/n', '--pr', '3') == cli.REFUSED
@@ -145,7 +148,9 @@ print(json.dumps(dict(schema=r['schema'],intent=r['intent'],attempt=r['attempt']
     root, rec = _attended_review(store, monkeypatch)
     if fault != 'off': assert rec['head'] == HEAD
     shared_mode = root.stat().st_mode
-    q = signed(monkeypatch, rec['name'], 3)
+    # The CLI writes at the current clock. Keep this pre-existing review older,
+    # so exact-record read-back does not correctly reject it as superseded.
+    q = signed(monkeypatch, rec['name'], 3, now=time.time() - 60)
     monkeypatch.setattr(cli, '_spawn_quipu', lambda _: q)
     monkeypatch.setattr(gv, 'load_or_generate', lambda _: SEED)
     monkeypatch.setattr(gv, 'default_key_path', lambda: tmp_path / 'unused-key')
@@ -172,5 +177,8 @@ print(json.dumps(dict(schema=r['schema'],intent=r['intent'],attempt=r['attempt']
     # normal reaper verifies the pane/workspace teardown, rather than faking DONE.
     assert final['state'] == eph.ENDING and final['result']['verdict'] == 'approve'
     assert root.stat().st_mode == shared_mode
-    assert adapter.with_suffix('.calls').exists() is (fault is None), errors
-    if fault is None: assert 'Enqueue verified: queue-entry' in final['result']['summary']
+    # Signer trust is advisory for an exact-head internal non-author approval.
+    assert bool(native.calls) is (fault in (None, 'off', 'unsigned')), errors
+    if fault in (None, 'off', 'unsigned'):
+        assert '--auto' in native.calls[0]
+        assert 'auto-merge enabled' in final['result']['summary']

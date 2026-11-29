@@ -1282,7 +1282,7 @@ def test_verified_administrator_cannot_report_as_a_job_by_changing_cwd(store, mo
 
 def test_unattended_gate_defaults_off_and_refuses_before_retry_releases_lane(store, capsys):
     root, panes, launched = store
-    rec = _rec(root, job='merge', repo='o/n', pr=1, state=eph.LIVE)
+    rec = _rec(root, job='task', repo='o/n', pr=1, state=eph.LIVE)
     (root / 'shantytown.toml').write_text('[ephemeral]\nmax_agents = 2\nunattended = true\n')
     assert config.load(root).ephemeral.unattended_uid_ready is False
     assert _st(root, '--retry', rec['name']) == cli.REFUSED
@@ -1408,7 +1408,7 @@ def test_uid_admission_failure_precedes_retry_lane_release_and_all_launch_effect
     from shantytown import job_launch
     from shantytown.actor_identity import IdentityError
     root, panes, launched = store
-    rec = _rec(root, job='merge', repo='o/n', pr=1, state=eph.LIVE)
+    rec = _rec(root, job='task', repo='o/n', pr=1, state=eph.LIVE)
     (root / 'shantytown.toml').write_text('[ephemeral]\nmax_agents = 2\nunattended = true\n'
                                          'unattended_uid_ready = true\nrequire_verified_identity = true\n')
     before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
@@ -1424,7 +1424,7 @@ def test_uid_admission_failure_precedes_retry_lane_release_and_all_launch_effect
 def test_successful_uid_probe_still_cannot_release_a_live_isolated_retry_lane(store, monkeypatch):
     from shantytown import job_launch
     root, panes, launched = store
-    rec = _rec(root, job='merge', repo='o/n', pr=1, state=eph.LIVE)
+    rec = _rec(root, job='task', repo='o/n', pr=1, state=eph.LIVE)
     (root / 'shantytown.toml').write_text('[ephemeral]\nmax_agents = 2\nunattended = true\n'
                                          'unattended_uid_ready = true\nrequire_verified_identity = true\n')
     checked = []
@@ -2014,6 +2014,32 @@ def test_forge_refusal_names_the_forge_only_for_github_only_jobs():
     assert eph.forge_refusal("review", "o/n", "git@github.com:o/n.git") == ""
     assert eph.forge_refusal("review", "o/n", "https://github.com/o/n") == ""
     assert eph.forge_refusal("review", "o/n", None) == ""      # cannot tell admits
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_forgejo_merge_routes_to_native_landing_before_github(
+        store, monkeypatch, capsys, tmp_path, harness):
+    root, _panes, launched = store
+    checkout = _checkout_with_origin(tmp_path / "native",
+                                     "ssh://git@forge.local:2222/stiwi/example.git")
+    monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
+    monkeypatch.setattr(cli, "_gh_json",
+                        lambda *a, **k: pytest.fail("Forgejo must never query GitHub"))
+    monkeypatch.setattr(cli, "_spawn_merge_outcome",
+                        lambda *a, **k: pytest.fail("no GitHub merge-state probe"))
+    monkeypatch.setattr(eph, "provision_worktree",
+                        lambda *a, **k: pytest.fail("no GitHub job worktree"))
+    rc = _st(root, "--ephemeral", "--job", "merge", "--item", "it-1",
+             "--harness", harness, "--repo", "stiwi/example", "--pr", "766",
+             "--head", "a" * 40)
+    assert rc == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "pr-risk merge --forge forgejo --repo stiwi/example --pr 766" in err
+    assert "--expected-head " + "a" * 40 in err
+    assert "complete-green" in err and "exact-main CI" in err
+    assert "merge read-back" in err
+    assert "crew reviewer" not in err
+    assert launched == [] and eph.records(root) == [] and eph.free_slots(root) == 1
 
 
 def test_a_review_on_a_forgejo_repo_refuses_before_any_worktree_or_pane(
@@ -3254,59 +3280,33 @@ def merge_store(store, monkeypatch):
     return store
 
 
-def test_a_merge_spawn_while_the_lane_is_held_queues_instead_of_failing(merge_store, capsys):
+def test_new_merge_jobs_are_retired_without_launch_or_ticket(merge_store, capsys):
     root, _panes, launched = merge_store
-    assert _merge_spawn(root, 5) == cli.OK
-    (first,) = eph.live(root)
-    capsys.readouterr()
-    assert _merge_spawn(root, 6, item="it-2") == cli.OK
-    out = capsys.readouterr().out
-    assert "QUEUED q-" in out and "held by " + first["name"] in out
-    (t,) = eph.tickets(root)
-    assert t["pr"] == 6 and t["state"] == eph.QUEUED and len(launched) == 1
-
-
-def test_a_second_merge_spawn_for_the_same_pr_refuses_naming_the_holder(merge_store, capsys):
-    root, _panes, launched = merge_store
-    assert _merge_spawn(root, 5) == cli.OK
-    (first,) = eph.live(root)
-    assert _merge_spawn(root, 5, item="it-2") == cli.REFUSED
-    err = capsys.readouterr().err
-    assert "o/n#5 already has a merge job: " + first["name"] in err
-    assert eph.tickets(root) == [] and len(launched) == 1
-    assert _merge_spawn(root, 6, item="it-2") == cli.OK      # queued behind the lane
-    assert _merge_spawn(root, 6, item="it-3") == cli.REFUSED  # the queued ticket holds #6
-    assert "o/n#6 already has a merge job: q-" in capsys.readouterr().err
-    assert len(eph.tickets(root)) == 1
-
-
-@pytest.mark.parametrize("verdict", ["merged", "enqueued"])
-def test_a_merge_spawn_for_a_pr_already_merged_or_queued_launches_nothing(
-        merge_store, monkeypatch, capsys, verdict):
-    root, _panes, launched = merge_store
-    monkeypatch.setattr(cli, "_spawn_merge_outcome",
-                        lambda repo, pr, head, **k: (verdict, f"{verdict} {repo}#{pr} at head {head}"))
     assert _merge_spawn(root, 5) == cli.REFUSED
-    assert f"{verdict} o/n#5" in capsys.readouterr().err
-    assert eph.records(root) == [] and eph.tickets(root) == [] and launched == []
+    assert "retired" in capsys.readouterr().err
+    assert launched == [] and eph.live(root) == [] and eph.tickets(root) == []
 
 
-def test_the_drain_keeps_a_lane_waiting_ticket_and_launches_the_next(merge_store, capsys):
+def test_retired_merge_retry_preserves_inflight_original(merge_store, capsys):
     root, _panes, launched = merge_store
-    assert _merge_spawn(root, 5) == cli.OK                                  # holds the lane
-    assert _merge_spawn(root, 6, item="it-2") == cli.OK                     # waits on it
-    for item in ("it-7", "it-8", "it-9"):                                   # 2 live, 1 over cap
-        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
-    assert len(eph.live(root)) == 3 and len(eph.tickets(root)) == 2
-    (task,) = [r for r in eph.live(root) if r.get("item") == "it-7"]
-    capsys.readouterr()
-    assert _st(root, "--stop", task["name"]) == cli.OK
-    _st(root, "--drain")
-    err = capsys.readouterr().err
-    left = {t["item"]: t for t in eph.tickets(root)}
-    assert list(left) == ["it-2"] and left["it-2"]["state"] == eph.QUEUED   # kept, NOT dropped
-    assert "kept queued" in err and "dropped" not in err
-    assert {r["item"] for r in eph.live(root)} == {"it-1", "it-8", "it-9"}  # the task launched
+    original = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
+    assert _st(root, "--retry", original["name"]) == cli.REFUSED
+    assert "retired" in capsys.readouterr().err
+    assert eph.read(root, original["name"])["state"] == eph.LIVE
+    assert launched == [] and eph.tickets(root) == []
+
+
+def test_queue_drops_legacy_merge_ticket_but_launches_task(merge_store):
+    root, _panes, launched = merge_store
+    ticket = eph.ticket_for(eph.Request("merge", "it-2", repo="o/n", pr=6, head="a"*40),
+                            harness="claude", priority=1, requester="boss", now=NOW)
+    eph.enqueue(root, ticket)
+    assert _st(root, "--drain") == cli.OK
+    assert not eph.tickets(root) and not launched
+    assert "merge jobs retired" in eph.dropped(root, __import__("time").time())[0]["reason"]
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-7") == cli.OK
+    assert len(launched) == 1
+
 
 def test_nothing_is_queued_for_a_closed_item(store, monkeypatch, capsys):
     root, _panes, launched = store
@@ -3365,3 +3365,94 @@ def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_pa
     eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
     assert checked_files() == {paths[live['name']]}
     assert all(i['configured'] == 'ok' for i in hb.check(tmp_path).items)
+
+
+@pytest.mark.parametrize('moving', [False, 'head', 'base'])
+def test_guarded_merge_binds_release_file_inventory_to_the_head(store, moving):
+    from tests.test_release_author import files
+    root, _panes, _launched = store
+    a, rec, reads = _guarded(root)
+    a.dry_run = True
+    info = _pr(author_association='NONE', user={'type': 'Bot', 'login': 'github-actions[bot]'},
+               head={'sha': HEAD, 'ref': 'release-please--branches--main',
+                     'repo': {'full_name': 'o/n'}}, base={'repo': {'full_name': 'o/n'}},
+               changed_files=1)
+    reads['repos/o/n/pulls/5'] = info
+    reads['repos/o/n/pulls/5/files?per_page=100'] = files()
+    info['base']['sha'] = 'c' * 40
+    reads[f'repos/o/n/compare/{"c" * 40}...{HEAD}'] = {
+        'merge_base_commit': {'sha': 'c' * 40}}
+    import base64
+    for side, sha in [('base', 'c' * 40), ('head', HEAD)]:
+        reads[f'repos/o/n/contents/pyproject.toml?ref={sha}'] = {
+            'type': 'file', 'encoding': 'base64',
+            'content': base64.b64encode(files()[0][side + '_content'].encode()).decode()}
+
+    calls = []
+
+    def gh(path):
+        calls.append(path)
+        if moving and path == 'repos/o/n/pulls/5' and calls.count(path) == 2:
+            return dict(info, **{moving: dict(info[moving], sha='b' * 40)})
+        return reads[path]
+
+    if moving:
+        with pytest.raises(eph.Refused, match=f'{moving} moved'):
+            cli._spawn_merge(a, rec['name'], gh=gh)
+    else:
+        assert cli._spawn_merge(a, rec['name'], gh=gh) == cli.OK
+    assert calls.count('repos/o/n/pulls/5') == 2
+    assert 'repos/o/n/pulls/5/files?per_page=100' in calls
+
+
+def test_spawn_publishes_its_item_before_launch_without_spawner_session(store, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import plate_publish
+    root, panes, launched = store
+    monkeypatch.setenv('CLAUDE_CODE_SESSION_ID', 'controller-session')
+    item = SimpleNamespace(id='it-1', title='fixture', status='open',
+                           description='', revision=17, tx=42)
+    monkeypatch.setattr(cli, '_tracker', lambda _: SimpleNamespace(get=lambda _: item))
+    observed = []
+    def at_launch(a):
+        rec, = eph.records(root)
+        payload = json.loads(plate_publish.plate_path(root, rec['name']).read_text())
+        assert payload['item'] == rec['item'] == 'it-1'
+        assert payload['source'] == 'spawn'
+        assert payload['revision'] == 17 and payload['tx'] == 42
+        assert payload['session'] is None
+        assert plate_publish.read(root, rec['name'], session='actual-job-session') == 'it-1'
+        observed.append(payload)
+    panes.behaviour['during'] = at_launch
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    assert len(observed) == 1
+
+
+def test_spawn_plate_bookkeeping_failure_does_not_refuse_launch(store, monkeypatch):
+    from shantytown import plate_publish
+    root, panes, launched = store
+    monkeypatch.setattr(plate_publish, 'publish_id', lambda *a, **kw: False)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    assert len(launched) == 1
+
+
+def test_spawn_dry_run_does_not_publish_plate(store):
+    root, panes, launched = store
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1', '-n') == cli.OK
+    assert not list((root / 'crew').glob('*/plate.json'))
+    assert not launched
+
+
+@pytest.mark.parametrize("harness,servers", [("opencode", []), ("claude", None)])
+def test_spawn_binds_the_default_opencode_task_profile(store, harness, servers):
+    # aegis-j550: spawn passes the harness to the binding, so an opencode task
+    # job gets the no-MCP default and a claude task job keeps the crew rail.
+    root, panes, launched = store
+    _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+        "--harness", harness)
+    (rec,) = eph.records(root)
+    bound = rec["jobspec"]
+    if servers is None:
+        assert bound is None
+    else:
+        assert bound["resolved"]["mcp_servers"] == servers

@@ -151,3 +151,77 @@ executor), not an action. Source proof: `python -m pytest -q tests/test_incident
 refusal recording, onset normalisation or the size cap each turns tests red; the
 fsyncs are durability only and no test detects their removal). No runtime
 activation, no chaski route yet.
+
+## Signed verdict -> fix-seed executor (za4f.6.2, H2)
+
+`incident_executor.execute` creates at most one fix seed from a triage verdict. It is
+source only: the verifier and the board are injected, nothing launches or signs.
+It refuses, and records the refusal in the H1 journal, when: the caller's frozen input no
+longer hashes to the digest recorded at launch (`frozen-digest`); the verifier is absent,
+raises or returns no identity (`unsigned`); the identity is not the expected signer
+(`wrong-signer`); the report is about another incident than the frozen input (H1's
+`incident-binding`); or the spec routes no `file-followup` (`no-fix-route`).
+The seed text comes from the validated report and the frozen input only. The board is
+asked for the intent's idempotency key before creating, and the key is written into the
+seed, so a redelivery after a crash finds it instead of creating a second. A board or
+journal fault raises. Still open for H3+: the real signed reader, the real board adapter,
+and bounding the refusal journal under hostile input.
+
+## Task PR to review handoff (H3)
+
+`incident_review.dispatch` consumes normalized `opened`, `reopened` and
+`synchronize` events against controller-owned frozen task state: item, repo,
+PR number, author agent and task run ID, with its recorded canonical digest.
+The forge reader must independently resolve the current PR head and native
+agent authorship. A shared forge login is not an agent identity. Stale events,
+closed PRs, changed task input and mismatched authors refuse before launch.
+
+Review policy is supplied by the repository policy reader: explicit `none`
+skips the job; absent policy defaults to `non-author`. No repository names or
+contributor exemptions are hardcoded. The injected jobs boundary prepares an
+ordinary `ephemeral.Request(job='review', ..., head=...)` through the existing
+admission path. The consumer checks the selected principal is not the author
+before launch and rechecks the forge binding after admission. The launcher must
+retain its own final head/identity/cap/governor checks; this consumer grants none.
+
+A private journal claims `(frozen task, head)` durably before calling launch.
+Duplicates, including alternate delivery actions and completed jobs, reuse the
+same receipt; a new head gets a new claim. An uncertain launch only looks up the
+same key in the controller ledger. Absence after uncertainty returns
+`launch-unknown`, never an automatic resend. Admission errors before the claim
+may be redelivered; journal and transport faults propagate visibly. The jobs
+lookup must include finished jobs, and a returned record must match the exact
+review/item/repo/PR/head/principal binding. Reconciliation reads the durable
+admission claim and requires the ledger principal to match the selected name;
+a missing or mismatched claim refuses even after a lost launch reply.
+
+This step supplies the source consumer and offline controls, with injected
+forge/policy/job boundaries, like H2's injected board. No production callback,
+CLI route, timer, signing capability or event subscription is installed here.
+The real controller adapter and one real alert end-to-end remain parent runtime
+acceptance work. The journal must be controller-owned and retained across
+restarts; a writable event producer must never supply these callbacks or state.
+
+
+## Fix seed to task handoff (source only)
+
+`incident_task.dispatch` bridges an H2 fix seed to one ordinary task admission.
+The controller freezes exactly `version: 1`, `item`, `repo`, `triage_run_id`,
+`intent_key`, `scope` and `verification`, plus their canonical digest. The repo
+and scope come from authorized controller policy; a report's proposed fix does
+not grant access. The injected native board reader must return that exact typed
+binding with `state: open`. The administrator admission callback must return
+literal `True`, both before preparation and again before launch.
+
+The injected jobs boundary reuses H3's ordinary `prepare`, `launch` and `find`
+contract, including finished jobs. A private fsynced claim binds the selected
+task principal before the one launch. Lost replies reconcile by the same key;
+an absent job after a claim stays UNKNOWN and is never resent. Scope, repo,
+intent or verification drift refuses. Duplicate delivery returns the original
+receipt. Callback, ledger and journal errors propagate rather than silently
+consume the delivery.
+
+This module installs no board adapter, event subscription, principal, launcher
+or live route. Its composition test feeds a signed synthetic triage record
+through H2 into a fix seed and one admitted task, then proves replay creates
+neither another seed nor another task. Real-alert acceptance remains separate.
