@@ -3160,12 +3160,18 @@ def _run_command(a) -> int:
     if a.cmd == "grant":
         from .grants import command
         try:
-            actor = _spawn_actor() if a.grant_action in {"assign", "clear"} else None
+            # assign/clear need the verified UID identity, never SHANTY_AGENT.
+            actor = (_spawn_actor(require_verified=True)
+                     if a.grant_action in {"assign", "clear"} else None)
             role = _registry(a).get(actor).role if actor else None
             tracker = None if a.grant_action in {"stats", "replay"} else _tracker(a)
-            print(json.dumps(command(a, tracker, actor=actor, role=role), indent=2))
+            print(json.dumps(command(a, tracker, actor=actor, role=role,
+                                     admins=_grant_admins(a)), indent=2))
             return 0
-        except (ValueError, KeyError, OSError) as error:
+        except Exception as error:
+            from .ephemeral import Refused as _Refused
+            if not isinstance(error, (ValueError, KeyError, OSError, _Refused)):
+                raise
             print(f"grant: {error}", file=sys.stderr)
             return REFUSED
     if a.cmd == "item":
@@ -3909,6 +3915,16 @@ def _cmd_new(a) -> int:
 
 
 # --- st agent spawn: ephemeral agents (aegis-c01c.2) ---------------------------
+
+def _grant_admins(a) -> frozenset:
+    """Current, unretired administrators: the only authors a grant assignment
+    comment may carry. An unreadable registry yields none, so rule 1 cannot fire."""
+    try:
+        return frozenset(c.name for c in _registry(a).all().exact()
+                         if c.role == "administrator" and not getattr(c, "retired", False))
+    except Exception:
+        return frozenset()
+
 
 def _spawn_actor(*, require_verified=False) -> str | None:
     from .actor_identity import authenticated_actor, IdentityError
@@ -5019,7 +5035,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 from .grants import bind_job
                 bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
-                         tracker=_tracker(a), persist=False)
+                         tracker=_tracker(a), persist=False, admins=_grant_admins(a))
                 if recruiter_scope is not None and a.json:
                     print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
                                       'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
@@ -5088,7 +5104,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 except Exception as error:
                     raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
             from .grants import bind_job
-            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a))
+            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
+                     admins=_grant_admins(a))
             eph.write(a.root, rec)
             # Publish before any harness starts. Never borrow the dispatcher's
             # session; an unknown job session stays explicitly unscoped.

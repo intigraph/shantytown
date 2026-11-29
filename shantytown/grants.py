@@ -77,16 +77,30 @@ def value_of(binding, seed, pendant):
     return value
 
 
-def assignment_from(comments, template):
-    # Only the newest matching assignment applies. Clear/reassign never revives
-    # an older template's add/remove list by accident.
+def assignment_from(comments, template, admins=frozenset()):
+    """The newest assignment written by a current administrator, or {}.
+
+    Attribution comes from the tracker-recorded comment author, never from the
+    body: a board writer can type any `assigned_by`. A comment counts only when
+    its author is in `admins` and equals the body's `assigned_by`. Comments by
+    anyone else are ignored entirely, so a forged later comment cannot mask or
+    replace a real assignment. No author (files backend) or no admin set means
+    no rule 1. Clear/reassign never revives an older template's list."""
     for row in reversed(comments):
-        body = row if isinstance(row, str) else row.get('body', row.get('text', ''))
-        if body.startswith(ASSIGNMENT):
+        if not isinstance(row, dict):
+            continue
+        body = row.get('body', row.get('text', ''))
+        if not isinstance(body, str) or not body.startswith(ASSIGNMENT):
+            continue
+        author = row.get('author')
+        try:
             data = json.loads(body[len(ASSIGNMENT):])
-            if data.get('template') == template:
-                return data
-            return {}
+        except ValueError:
+            continue
+        if (not isinstance(data, dict) or not isinstance(author, str) or author not in admins
+                or data.get('assigned_by') != author):
+            continue
+        return data if data.get('template') == template else {}
     return {}
 
 
@@ -191,10 +205,10 @@ def private_json(path, value):
             os.unlink(temporary)
 
 
-def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True):
+def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True, admins=frozenset()):
     """Grant errors are observations, never spawn gates."""
     try:
-        grant = (resolve_item(root, tracker, rec['item'], job=rec['name'],
+        grant = (resolve_item(root, tracker, rec['item'], admins=admins, job=rec['name'],
                               principal=rec['name'], deadline=rec['deadline'])
                  if tracker and resolver is resolve else
                  resolver(root, seed_data(seed), job=rec['name'], principal=rec['name'],
@@ -309,7 +323,7 @@ def read_seed(tracker, item):
     return data
 
 
-def resolve_item(root, tracker, item, *, seen=(), **kwargs):
+def resolve_item(root, tracker, item, *, seen=(), admins=frozenset(), **kwargs):
     if item in seen or len(seen) > 8:
         raise ValueError('grant parent cycle or depth exceeded')
     seed = read_seed(tracker, item)
@@ -317,25 +331,25 @@ def resolve_item(root, tracker, item, *, seen=(), **kwargs):
     assignment = None
     if assigned:
         from .work_item import _comments
-        assignment = assignment_from(_comments(tracker, item), assigned[0])
+        assignment = assignment_from(_comments(tracker, item), assigned[0], admins)
     parent = seed.get('parent')
     # Parent lookup is lower priority than assignment/template. An unavailable
     # parent must not prevent an explicit assignment from resolving.
     parent_grant = None
     verified = bool(assigned) and bool((assignment or {}).get('assigned_by'))
     if parent and not verified and not any(matches(t, seed) for t in templates(root)):
-        parent_grant = resolve_item(root, tracker, parent, seen=(*seen, item))
+        parent_grant = resolve_item(root, tracker, parent, seen=(*seen, item), admins=admins)
     return resolve(root, seed, assignment=assignment, parent_grant=parent_grant, **kwargs)
 
 
-def command(args, tracker, *, actor=None, role=None):
+def command(args, tracker, *, actor=None, role=None, admins=frozenset()):
     action = args.grant_action
     if action == 'stats':
         return stats(args.root, args.since)
     if action == 'replay':
         return {'state': 'not-run', 'reason': 'closed-seed replay deferred beyond slice A'}
     if action == 'show':
-        return resolve_item(args.root, tracker, args.item)
+        return resolve_item(args.root, tracker, args.item, admins=admins)
     if role != 'administrator':
         raise ValueError('grant assign/clear requires caller st role administrator')
     from .work_item import exact, _comments, comment_verified

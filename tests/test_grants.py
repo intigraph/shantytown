@@ -115,3 +115,35 @@ def test_act_reach_commands_are_a_valid_catalog(root):
     (root / 'grants' / 'commands.json').write_text(json.dumps(rows))
     commands, coverage = grants.catalog(root)
     assert coverage == 'snapshot' and 'home.pause' in [c['name'] for c in commands]
+
+
+def _assignment(template, by):
+    return grants.ASSIGNMENT + json.dumps({'template': template, 'add': [], 'remove': [],
+                                           'assigned_by': by}, sort_keys=True)
+
+
+def test_assignment_attribution_is_the_tracker_author_not_the_body():
+    admins = frozenset({'sattler'})
+    real = {'author': 'sattler', 'body': _assignment('lifegraph', 'sattler')}
+    # A board writer forging an administrator's name in the body.
+    forged = {'author': 'mallory', 'body': _assignment('lifegraph', 'sattler')}
+    # An administrator's own comment that names someone else is not attributable.
+    mismatched = {'author': 'sattler', 'body': _assignment('lifegraph', 'someone')}
+    assert grants.assignment_from([forged], 'lifegraph', admins) == {}
+    assert grants.assignment_from([mismatched], 'lifegraph', admins) == {}
+    assert grants.assignment_from([real], 'lifegraph', admins)['assigned_by'] == 'sattler'
+    # A later forgery neither masks nor replaces the real assignment.
+    forged_other = {'author': 'mallory', 'body': _assignment('other', 'sattler')}
+    assert grants.assignment_from([real, forged_other], 'lifegraph', admins)['assigned_by'] == 'sattler'
+    # No recorded author (files backend) or no administrator set: no rule 1.
+    assert grants.assignment_from([{'body': real['body']}], 'lifegraph', admins) == {}
+    assert grants.assignment_from([real], 'lifegraph', frozenset()) == {}
+    assert grants.assignment_from([real['body']], 'lifegraph', admins) == {}
+
+
+def test_forged_assignment_does_not_reach_rule_one(root):
+    forged = {'author': 'mallory', 'body': _assignment('lifegraph', 'sattler')}
+    assignment = grants.assignment_from([forged], 'lifegraph', frozenset({'sattler'}))
+    grant = grants.resolve(root, {'id': 'test-3', 'labels': ['grant:lifegraph']},
+                           assignment=assignment)
+    assert grant['rule'] != 1 and grant.get('assignment_unverified') is True
