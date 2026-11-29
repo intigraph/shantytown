@@ -4185,7 +4185,7 @@ def _spawn_review_mode(a, repo, *, reader=None) -> str:
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
-                      quipu=None, review_job=None):
+                      quipu=None, review_job=None, serial_read=None):
     from . import pr_auto_merge
     import subprocess
     gh = gh or _gh_json
@@ -4216,7 +4216,8 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
         raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
     return pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
-                              release_bots=cfg.ephemeral.release_bots)
+                              release_bots=cfg.ephemeral.release_bots, root=a.root,
+                              serial_read=serial_read)
 
 
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
@@ -5455,6 +5456,11 @@ def _spawn_drain_events(a) -> int:
                                   admit=eph.JOB_MANAGERS)
                     _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
                     print("  " + receipt)
+                    if _state == "approved-waiting":
+                        if not a.dry_run:
+                            pe.settle(a.root, ev, "approved-waiting", time.time(), receipt)
+                        counts["pending"] += 1
+                        continue  # neither admitted nor a TTL-expiring refusal
                     if not a.dry_run:
                         pe.settle(a.root, ev, "admitted", time.time(), receipt)
                     counts["admitted"] += 1

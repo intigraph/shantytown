@@ -151,7 +151,7 @@ def test_quipu_classifier_coverage_is_complete_and_bound_before_any_arm(fault):
         return value
     if fault == 'none':
         assert auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run,
-                        review_mode='none', dry_run=True)[0] == 'dry-run'
+                        review_mode='none', dry_run=True)[0] == 'approved-waiting'
     else:
         with pytest.raises(eph.Refused):
             auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run,

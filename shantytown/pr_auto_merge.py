@@ -125,7 +125,7 @@ def quipu_ci_authority(repo, pr, head, info, gh):
 
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
-        run=subprocess.run, dry_run=False, release_bots=None):
+        run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None):
     info = gh(f"repos/{repo}/pulls/{pr}")
     node_id = info.get("node_id")
     branch = (info.get("base") or {}).get("ref")
@@ -162,6 +162,20 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                                   repo=repo, release_files=release_files, release_bots=bots):
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
+    from . import serial_landing
+    if repo.casefold() == serial_landing.REPO:
+        if not dry_run:
+            state, line = read_back()
+            if state != "unarmed":
+                return state, line  # reconcile only; no new arm is requested
+        return serial_landing.admit(
+            root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
+            perform=lambda: _enable(repo, pr, head, read_back=read_back, run=run,
+                                    dry_run=dry_run), dry_run=dry_run)
+    return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)
+
+
+def _enable(repo, pr, head, *, read_back, run, dry_run):
     if dry_run:
         return "dry-run", f"would enable auto-merge for {repo}#{pr}@{head}"
     state, line = read_back()
