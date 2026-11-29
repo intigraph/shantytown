@@ -386,6 +386,17 @@ Codex input already includes its cached subset. This makes
 `cache_read / usage_in` a provider-independent prompt-cache hit rate. The fields
 are omitted—not zeroed—when every matching transcript is unknown.
 
+`st agent stats --queue-order --since 24` reports queue refusal and override
+counts from complete records in the newest 8 MiB of the retained local feed
+audit, filtered by the requested hours and optional agent. Its `coverage` names
+the byte interval, file size at open, read limit, excluded prefix, unfinished
+tail bytes and observed timestamp range. A suffix report is `PARTIAL`; it is
+never a total for the full requested interval or the fleet. A window with no
+queue admission records reports partial zero with `queue_admission_observed=false`,
+which does not prove enforcement is active. Missing, malformed or unparseable
+records remain `UNKNOWN` with null counts. Reading this report changes neither
+the audit file nor queue enforcement mode.
+
 Forty-nine. Eight verbs at the top level and forty-one grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
