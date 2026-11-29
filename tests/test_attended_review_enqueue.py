@@ -177,7 +177,8 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     # normal reaper verifies the pane/workspace teardown, rather than faking DONE.
     assert final['state'] == eph.ENDING and final['result']['verdict'] == 'approve'
     assert root.stat().st_mode == shared_mode
-    assert bool(native.calls) is (fault in (None, 'off')), errors
-    if fault in (None, 'off'):
+    # Signer trust is advisory for an exact-head internal non-author approval.
+    assert bool(native.calls) is (fault in (None, 'off', 'unsigned')), errors
+    if fault in (None, 'off', 'unsigned'):
         assert '--auto' in native.calls[0]
         assert 'auto-merge enabled' in final['result']['summary']
