@@ -4390,14 +4390,15 @@ def _spawn_result_route(a, panes):
 
 
 def _spawn_keep_pane(a, panes, session, name):
-    """Save a failed job's last screen before its pane is killed (aegis-e579).
+    """Save bounded diagnostic labels before a failed job's pane is killed.
 
     A launch that fails on what the pane showed leaves nothing to diagnose once
     teardown kills the session. Best effort and owner-only: a failed capture
-    never blocks teardown. The launch line carries no secrets by invariant.
+    never blocks teardown. Arbitrary screen text is omitted, not token-masked.
     """
     try:
-        screen = panes.capture(session, history=200, attrs=True, timeout=2)
+        from .job_exit import safe_tail
+        screen = '\n'.join(safe_tail(panes.capture(session, history=32, timeout=2)))
     except Exception:  # noqa: BLE001 — teardown must proceed regardless
         return None
     if not screen:
@@ -4445,6 +4446,14 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         return current, [lane] if lane else []
+    if verdict in ('failed', 'blocked') and rec.get('result') is None:
+        from . import job_exit
+        diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
+        with eph.lock(a.root):
+            current = eph.read(a.root, name)
+            if current is not None and current.get('result') is None:
+                current.setdefault('exit_diagnostics', diagnostic)
+                eph.write(a.root, current)
     card_of, is_up, wake = _spawn_result_route(a, panes)
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                persist_event=events.persist,
@@ -5637,7 +5646,7 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
             return None
         return eph.awaiting_approval(screen) if screen else None
 
-    lines = eph.reap(a.root, pane_alive=panes.exists, end=end, now=time.time(),
+    lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting)
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
