@@ -52,8 +52,17 @@ def publish(rec, head, *, gh, git=_git):
             or not isinstance(lease.get('branch'), str)
             or not eph._SHA.fullmatch(lease.get('head') or '')):
         raise eph.Refused('task launch publication binding is missing; respawn against the current PR head')
-    if read('symbolic-ref', '--quiet', '--short', 'HEAD') not in (f'wt/{name}', lease['branch']):
-        raise eph.Refused('publication source must be this task job\'s branch or its pinned PR branch')
+    # aegis-js1 cause 6: the LOCAL branch name carries no authority. Jobs named
+    # their own branches (eph-task-b65bd6-repair, fix/ssx53-grants) and every
+    # such repair needed a hand fast-forward. What is published is decided
+    # below: the job's own worktree, HEAD == the tested --head, the pinned PR
+    # head an ancestor of it, a lease on that head and a read-back. Only a
+    # local main/master stays refused, so "never push main" reads plainly.
+    local = git('-C', workspace, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+    if local.returncode not in (0, 1):
+        raise eph.Refused('task publication Git precondition failed: symbolic-ref')
+    if local.returncode == 0 and local.stdout.strip() in ('main', 'master'):
+        raise eph.Refused('publication source must not be a local main/master branch')
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD differs from the tested --head')
     # Share the existing source-cleanliness policy, including provisioning's

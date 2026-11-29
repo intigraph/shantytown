@@ -1580,9 +1580,12 @@ worktree, commit and re-test. The live kit is never modified by this runner.
 
 At launch, an attended task job with an existing PR records its internal,
 same-repository head branch and SHA as its publication binding. The job starts
-the repair from that SHA in its own worktree, using either its job branch or
-the pinned PR branch. Older jobs without this binding must be respawned.
-After focused tests pass and the repair is committed on either allowed branch,
+the repair from that SHA in its own worktree. The local branch name carries no
+authority (aegis-js1): any branch except a local `main`/`master`, or a detached
+HEAD, may hold the repair. Publication is decided by the worktree, the tested
+SHA, the pinned head's ancestry, the lease and the read-back. Older jobs without
+this binding must be respawned.
+After focused tests pass and the repair is committed,
 an attended task job runs `st agent spawn --publish --head SHA`. The controller
 resolves that job's existing PR and updates its actual in-repository head ref,
 using a hook-preserving fast-forward update of the immutable tested SHA, with

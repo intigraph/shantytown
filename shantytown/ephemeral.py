@@ -2049,7 +2049,7 @@ def prompt(rec: dict) -> str:
     if rec.get('publication_binding'):
         pin = rec['publication_binding']
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
-                   "Work in this worktree on your job branch or that PR branch. "
+                   "Work in this worktree on any branch except main. "
                    "Publication refuses if the PR branch or head has moved since launch.")
     fields = dict(rec, target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
