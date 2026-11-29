@@ -671,6 +671,17 @@ A task job edits source, so it needs more than a review's sandbox:
   force pushes, branch deletion, reset, rebase, and `gh pr merge`/`gh api` are
   exec-policy `forbidden`. Branch protection on the forge stays the boundary
   for main.
+- **PR reads.** Attended source jobs bound to an existing PR may run
+  `st agent spawn --read pr|pr-comments|reviews` or
+  `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
+  For a CI job, use `st agent spawn --read ci-log --read-id <numeric-job-id>`.
+  The controller builds explicit GET requests from the live job record, with
+  no caller-supplied repository, API path, method, body or transport flags.
+  Log reads verify the CI job and run IDs, repository, PR association and
+  current head SHA before requesting logs. Forks and unrelated commits/runs
+  are refused. Comments and reviews return one API page per invocation.
+  Direct `gh api` stays forbidden; these reads do not grant writes or pushes.
+  Task jobs can fetch and show their own PR head with their existing git access.
 - **Own item.** The prompt tells the job to `st work item show <item>`, so the
   rules allow exactly that command for the job's own item id, a literal token.
   Another item, a wildcard, and update/comment/close still need approval.

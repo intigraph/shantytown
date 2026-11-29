@@ -2110,6 +2110,9 @@ def build_parser() -> argparse.ArgumentParser:
                          help="end dead or expired jobs (st fleet tend runs this)")
     sp_mode.add_argument("--publish", action="store_true",
                          help="run BY an attended task job after tests: publish --head to its existing PR head branch")
+    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'reviews', 'commit', 'ci-log'),
+                         help="controller-built GET for this source job's own PR")
+    sp.add_argument("--read-id", help="CI job id or full current PR head SHA for --read")
     sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
                          help="PR triage only: close its own head with a proved merged replacement and --summary reason")
     sp_mode.add_argument("--merge", action="store_true",
@@ -4695,6 +4698,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             result = pr_triage.close_superseded(eph.read(a.root, inside), a.head,
                         a.close_superseded, a.summary, gh=_gh_json)
             print(json.dumps(result))
+            return OK
+        if getattr(a, "read", None):
+            from . import job_reads
+            if a.pr_repo or a.pr or a.head:
+                raise eph.Refused("--read takes its repository and PR head only from the job record")
+            claimed = os.environ.get("SHANTY_AGENT")
+            if (not inside or (policy.require_verified_identity and actor != inside)
+                    or claimed and claimed != inside):
+                raise eph.Refused("--read requires this source job's own verified identity")
+            print(job_reads.read(eph.read(a.root, inside), a.read, a.read_id))
             return OK
         if getattr(a, "publish", False):
             from . import task_publication

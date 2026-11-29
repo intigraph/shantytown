@@ -171,6 +171,8 @@ TASK = dict(job="task", harness="codex", name="eph-task-a1b2c3")
     # aegis-za4f D1: a task job commits and pushes ITS OWN branch.
     ("git status", None),
     ("git diff origin/main", None),
+    ("git fetch origin refs/pull/7/head", None),
+    ("git show FETCH_HEAD", None),
     ("git commit -m fix", None),
     ("git push -u origin eph-task-a1b2c3", None),
     # ...but never the base branch, never a rewrite, never a direct merge.
@@ -188,6 +190,21 @@ def test_task_jobs_get_git_on_their_own_branch_only(tmp_path, cmd, decision):
     out = subprocess.run([_codex(), "execpolicy", "check", "-r", str(path), *cmd.split()],
                          capture_output=True, text=True, check=True).stdout
     assert json.loads(out).get("decision") == decision
+
+
+@pytest.mark.skipif(_codex() is None, reason="needs a codex CLI with execpolicy")
+@pytest.mark.parametrize('cmd,decision', [
+    ('st agent spawn --read ci-log --read-id 12', 'allow'),
+    ('gh api --method GET repos/owner/repo/actions/jobs/12/logs', 'forbidden'),
+    ('gh api --method GET repos/other/repo/actions/jobs/12/logs', 'forbidden'),
+    ('gh api --method POST repos/owner/repo/issues', 'forbidden'),
+])
+def test_controller_reads_preserve_api_refusals(tmp_path, cmd, decision):
+    rec = dict(TASK, repo='owner/repo', pr=7)
+    path = eph.write_codex_job_rules(rec, tmp_path, unattended=False)
+    out = subprocess.run([_codex(), 'execpolicy', 'check', '-r', str(path), *cmd.split()],
+                         capture_output=True, text=True, check=True).stdout
+    assert json.loads(out).get('decision') == decision
 
 
 def test_task_sandbox_is_network_plus_exact_roots_never_full_access(tmp_path, monkeypatch):
