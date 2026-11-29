@@ -1944,16 +1944,18 @@ def prompt(rec: dict) -> str:
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
                        "any other verdict named above. Report blocked when you cannot finish.")
+    from .grants import briefing
+    grant_line = ("\n\n" + briefing(rec["grant"])) if rec.get("grant") else ""
     if slim_task(rec):
         ctx = rec.get("item_context")
         body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
                                        "Report --verdict blocked.")
         return (_SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
-                + _SLIM_REPORT.format(**fields))
+                + _SLIM_REPORT.format(**fields) + grant_line)
     from .job_context import render as render_context
     return ((_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
-            + _item_block(rec) + render_context(rec.get("quipu_context")))
+            + _item_block(rec) + render_context(rec.get("quipu_context")) + grant_line)
 
 
 # --- delivering the job: paste, SEE it, submit, SEE the turn start -----------

@@ -511,6 +511,9 @@ class ClaudeHarness:
             f"{key}={shlex.quote(value)} "
             for key, value in _settings_env(card.role, root).items()
             if key != "BOBBIN_ROLE" and (not credential_env or key != "QUIPU_AUTH_TOKEN"))
+        from .grants import environment as grant_environment
+        carried_env += "".join(f"{key}={shlex.quote(value)} "
+                               for key, value in grant_environment(root, card.name).items())
         root_env = f"SHANTY_ROOT={Path(root).resolve()} " if root else ""
         # Carry the same declared actor for Seeds and the legacy tracker.
         # This is attribution, not an authenticated signing identity.
@@ -1023,6 +1026,9 @@ class CodexHarness:
             f"{key}={shlex.quote(value)} "
             for key, value in _settings_env(card.role, root).items()
             if key != "BOBBIN_ROLE" and (not credential_env or key != "QUIPU_AUTH_TOKEN"))
+        from .grants import environment as grant_environment
+        carried_env += "".join(f"{key}={shlex.quote(value)} "
+                               for key, value in grant_environment(root, card.name).items())
         root_env = f"SHANTY_ROOT={Path(root).resolve()} " if root else ""
         st_roles = f"ST_ROLES={','.join(card.effective_roles())} "
         st_domain = f"ST_ROLE_DOMAIN={card.domain} " if card.domain else ""
