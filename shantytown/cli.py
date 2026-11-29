@@ -17636,19 +17636,18 @@ def _tend_once(a, quiet: bool = False) -> int:
                 _log(f"cycle: {who} did not complete (exit {rc_c}); "
                      "recorded refusals are terminal for this request")
         _sweep("cycle-refusal-withdraw-after", _withdraw_refused_cycles, must_run=True)
-        # TELL THE AGENTS THEMSELVES (aegis-7xptd5). The loop above records each
-        # refusal on the request (via _cmd_cycle) and reports it to stderr, where
-        # only a coordinator reading the journal would find it. The agent — the
-        # one party who can actually clear a dirty tree — was told nothing, and
-        # was told at request time to expect nothing. One line per refusal reason,
-        # re-armed when the blockage changes.
-        #
-        # Re-read pending AFTER the loop so it reflects this pass's refusals and
-        # this pass's completions, not the state we started from.
-        blocked_told = _sweep("cycle-blocked-notify", lambda:
-            notify_mod.CycleBlockedNotifier(
-                Path(a.root), _registry(a), panes).sweep(
-                    cycle_mod.Requests(a.root).pending()))
+        # Refusal recovery must not erase the reason before the owner sees it.
+        # Delivery retries independently from the now-terminal cycle request.
+        def _tell_cycle_refusals():
+            requests = cycle_mod.Requests(a.root)
+            notices = requests.refusal_notices()
+            told = notify_mod.CycleBlockedNotifier(
+                Path(a.root), _registry(a), panes).sweep(notices)
+            requests.acknowledge_refusals(notices, told)
+            return told
+
+        blocked_told = _sweep("cycle-blocked-notify", _tell_cycle_refusals,
+                              must_run=True)
         if blocked_told:
             print(f"  ⚠ told {len(blocked_told)} agent(s) their requested cycle is "
                   f"blocked: {', '.join(blocked_told)}", file=sys.stderr)
@@ -17661,6 +17660,9 @@ def _tend_once(a, quiet: bool = False) -> int:
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
             verdict_for=_card_verdict).sweep(agents), must_run=True)
+        # Publish this tick's idle census even when other duty sweeps are disabled.
+        from . import duty_metrics
+        _sweep("idle-work-metrics", lambda: duty_metrics.publish(a.root), must_run=True)
         if idle:
             print(f"  ⚠ alerted the coordinator — {len(idle)} newly-idle feedable "
                   f"worker(s) with work ready: {', '.join(idle)}", file=sys.stderr)

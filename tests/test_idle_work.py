@@ -103,3 +103,62 @@ def test_archive_failure_keeps_pending_evidence(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         requests.withdraw_refused()
     assert requests.pending()['worker']['refused']['reason'] == 'refused'
+
+
+def test_refusal_notice_survives_withdrawal_and_failed_delivery(tmp_path):
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'checkpoint')
+    requests.mark_refused('worker', 'dirty workspace')
+    requests.withdraw_refused()
+    notices = requests.refusal_notices()
+    assert notices['worker']['refused']['reason'] == 'dirty workspace'
+    # A failed send does not acknowledge the outbox; a later tick can retry.
+    assert requests.refusal_notices() == notices
+    requests.acknowledge_refusals(notices, ['worker'])
+    assert requests.refusal_notices() == {}
+
+
+def test_old_notice_ack_cannot_remove_a_new_refusal(tmp_path):
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'first')
+    requests.mark_refused('worker', 'first blockage')
+    requests.withdraw_refused()
+    old = requests.refusal_notices()
+    requests.request('worker', 'second')
+    requests.mark_refused('worker', 'second blockage')
+    requests.withdraw_refused()
+    requests.acknowledge_refusals(old, ['worker'])
+    assert requests.refusal_notices()['worker']['checkpoint'] == 'second'
+
+
+def test_duration_page_fires_after_early_retry_page(tmp_path):
+    push = Mock(return_value='admin')
+    for now in (0, 300, 600, 2699):
+        idle_work.observe(tmp_path, {'worker': 'item'}, None, None,
+                          push=push, log=lambda _: None, now=now)
+    assert push.call_count == 1
+    idle_work.observe(tmp_path, {'worker': 'item'}, None, None,
+                      push=push, log=lambda _: None, now=2700)
+    assert push.call_count == 2
+
+
+def test_tend_delivers_withdrawn_refusal_and_retries_failed_notice(tmp_path, monkeypatch):
+    from shantytown import cli, notify
+    from tests.test_cycle_refusal_backoff import _tend_world
+    from tests.test_tend import _Args
+    _tend_world(tmp_path, monkeypatch)
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'checkpoint')
+    requests.mark_refused('worker', 'dirty workspace')
+    deliver = Mock(return_value=None)
+    real = notify.CycleBlockedNotifier
+    monkeypatch.setattr(notify, 'CycleBlockedNotifier',
+                        lambda *a: real(*a, push=deliver))
+    cli._tend_once(_Args(tmp_path, backend='files'))
+    assert 'worker' not in requests.pending()
+    assert requests.refusal_notices()['worker']['refused']['reason'] == 'dirty workspace'
+    deliver.return_value = 'worker'
+    cli._tend_once(_Args(tmp_path, backend='files'))
+    assert requests.refusal_notices() == {}
+    assert 'dirty workspace' in deliver.call_args.args[-1]
+    assert 'withdrawn' in deliver.call_args.args[-1]

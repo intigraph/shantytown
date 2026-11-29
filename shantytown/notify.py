@@ -631,14 +631,17 @@ class CycleBlockedNotifier:
             live.add(agent)
             sig = self.signature(refused.get("reason", ""),
                                  refused.get("paths"))
+            # Same cause on a fresh request is a new refusal, not a delivered notice.
+            if record.get("requested_at") is not None:
+                sig += "|" + str(record["requested_at"])
             if ledger.get(agent) == sig:
                 continue
             paths = refused.get("paths") or []
             if paths:
                 more = (f" (+{len(paths) - 1} more)" if len(paths) > 1 else "")
                 msg = (f"your requested context cycle is BLOCKED on {paths[0]}{more}: "
-                       f"commit + `st repo push` there, or the request stays pending and "
-                       f"you keep running on the context you asked to shed. "
+                       f"commit + `st repo push` there, then submit a new cycle request. "
+                       f"The refused request was withdrawn; your pane remains running. "
                        f"`st agent cycle {agent}` shows every blocking tree.")
             else:
                 # aegis-zxor / aegis-ba55qp: with no paths the refusal is not a
@@ -646,9 +649,8 @@ class CycleBlockedNotifier:
                 # recorded; "an unreadable tree" sent agents hunting for one.
                 reason = str(refused.get("reason") or "no reason recorded").strip()
                 msg = (f"your requested context cycle is not served yet: {reason[:200]}. "
-                       f"No tree blocks it; the request stays pending and is retried. "
-                       f"`st agent cycle {agent} --cancel` withdraws it if a relaunch "
-                       f"already served it or it cannot complete.")
+                       f"The refused request was withdrawn; your pane remains running. "
+                       f"Resolve that reason before submitting a new cycle request.")
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue        # unreachable pane: retried next sweep, not swallowed
             ledger[agent] = sig

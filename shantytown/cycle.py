@@ -799,6 +799,27 @@ class Requests:
             self._save(data)
             return True
 
+    def refusal_notices(self) -> dict:
+        """Undelivered terminal refusals, independent of the pending requests."""
+        path = self.path.with_name("cycle-refusal-notices.json")
+        try:
+            data = json.loads(path.read_text())
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError("invalid refusal notice outbox")
+        return data
+
+    def acknowledge_refusals(self, observed: dict, delivered) -> None:
+        from .files import write_json_atomic
+        with self._locked():
+            notices = self.refusal_notices()
+            for name in delivered:
+                # A concurrent new refusal must not be acknowledged by an old send.
+                if name in observed and notices.get(name) == observed[name]:
+                    notices.pop(name, None)
+            write_json_atomic(self.path.with_name("cycle-refusal-notices.json"), notices)
+
     def withdraw_refused(self) -> dict:
         """Archive terminal refusals before removing them from the pending map.
 
@@ -819,6 +840,10 @@ class Requests:
                                                  withdrawn_at=time.time())) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
+            from .files import write_json_atomic
+            notices = self.refusal_notices()
+            notices.update(refused)
+            write_json_atomic(self.path.with_name("cycle-refusal-notices.json"), notices)
             self._save({name: record for name, record in data.items()
                         if name not in refused})
             return refused
