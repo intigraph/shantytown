@@ -2108,6 +2108,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="end dead or expired jobs (st fleet tend runs this)")
     sp_mode.add_argument("--publish", action="store_true",
                          help="run BY an attended task job after tests: publish --head to its existing PR head branch")
+    sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
+                         help="PR triage only: close its own head with a proved merged replacement and --summary reason")
     sp_mode.add_argument("--merge", action="store_true",
                          help="run BY a merge job: the guarded merge of its own PR "
                               "(lane, pinned head, green CI, non-author approval)")
@@ -4148,7 +4150,7 @@ def _spawn_review_mode(a, repo, *, reader=None) -> str:
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
-                      quipu=None):
+                      quipu=None, review_job=None):
     from . import pr_auto_merge
     import subprocess
     gh = gh or _gh_json
@@ -4156,6 +4158,24 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     info = gh(f"repos/{repo}/pulls/{pr}")
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
+    if review_job is not None:
+        from . import gate_verdict as gv
+        # A failed veto read is not an untrusted signature: it may hide a
+        # standing REQUEST-CHANGES that the attended approval cannot override.
+        if verdict is None:
+            raise pr_auto_merge.eph.Refused("UNKNOWN signed veto state; auto-merge not armed")
+        policy, _ = _spawn_verdict_policy(a)
+        author = gv.author_agent(quipu or _spawn_quipu(a), info.get("node_id") or "",
+                                 graph=policy.verdict_graph) if policy.verdict_graph else None
+        reviewer = review_job.get("name")
+        if (review_job.get("job") != "review" or review_job.get("repo") != repo
+                or review_job.get("pr") != pr or not reviewer or not author
+                or reviewer.lower() == author.lower()
+                or review_job.get("head") not in (None, head)):
+            raise pr_auto_merge.eph.Refused("non-author exact-head review job is unproved")
+        # The controller has this attended report; signer registration must not
+        # strand an approval. Existing vetoes still pass through the merge gate.
+        verdict = {**verdict, "approved": True}
     cfg, config_error = config.load_or_default(Path(a.root))
     if config_error:
         raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
@@ -4635,10 +4655,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
-            if job.get("job") == "review" and a.verdict == "approve" and note and not problem:
+            if job.get("job") == "review" and a.verdict == "approve":
                 try:
-                    _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head)
+                    _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
+                                                         review_job=job)
                     summary += "\n\n" + receipt
+                    problem = ""  # Signature diagnostics above are advisory after admission.
                 except Exception as error:  # reporting and teardown remain mandatory
                     problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
                     summary += "\n\n" + problem
@@ -4651,6 +4673,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(f"  reported {rec['result']['verdict']} to {rec['administrator']} and "
                   f"{rec['item']}; this session is being torn down.")
             return OK if not problems else CANNOT_TELL
+        if getattr(a, "close_superseded", None) is not None:
+            from . import pr_triage
+            claimed = os.environ.get("SHANTY_AGENT")
+            if (not inside or (policy.require_verified_identity and actor != inside)
+                    or claimed and claimed != inside):
+                raise eph.Refused("supersession requires this PR triage job's verified identity")
+            if a.dry_run:
+                raise eph.Refused("supersession has no dry-run mutation")
+            result = pr_triage.close_superseded(eph.read(a.root, inside), a.head,
+                        a.close_superseded, a.summary, gh=_gh_json)
+            print(json.dumps(result))
+            return OK
         if getattr(a, "publish", False):
             from . import task_publication
             me = inside
@@ -4752,7 +4786,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
-                              head=head if a.job == "merge" or recruiter_scope or recruitment else None, request_id=request_id,
+                              head=head if a.job in ("merge", "triage") or recruiter_scope or recruitment else None, request_id=request_id,
                               track=getattr(a, "track", None))
             if req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
@@ -4763,6 +4797,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused(refusal)
         if req.job == "merge":
             raise eph.Refused("merge jobs are retired; a successful review enables GitHub auto-merge")
+        if req.job == "triage" and req.repo and req.pr:
+            from . import pr_triage
+            info = _gh_json(f"repos/{req.repo}/pulls/{req.pr}")
+            if not pr_triage.eligible(info, req.repo):
+                raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
+            if not req.head or (info.get("head") or {}).get("sha") != req.head:
+                raise eph.Refused("PR triage head is unproved or moved; nothing launched")
+
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
         if recruitment is not None:
@@ -4822,7 +4864,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # recorded reason carries over rather than the retry being refused
             # by the sibling it was deliberately launched beside.
             despite = ((old.get("despite_live") or {}).get("reason") or "").strip() or None
-        if a.retry and req.job == "task" and not despite:
+        if a.retry and (req.job == "task" or req.job == "triage" and req.pr) and not despite:
             # Checked again under the lock below; this pass exists because the
             # supersede that follows ends the original, and a retry refused for
             # a sibling job afterwards had already lost the original's lane
@@ -4851,7 +4893,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             held = (eph.task_holders(a.root, req.item,
                                      ticket=ticket["id"] if ticket is not None else None,
                                      superseded=retry_of)
-                    if req.job == "task" else [])
+                    if req.job == "task" or req.job == "triage" and req.pr else [])
             if held and not despite:
                 raise eph.Refused(
                     f"{req.item} already has a task job: {', '.join(held)}; nothing was "
@@ -4939,10 +4981,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
                     raise eph.Refused('attended review launch PR/head binding unproved')
                 rec['head'] = head
-            if rec['job'] == 'task' and rec.get('pr') and not uid_launch:
+            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
             shared = _spawn_checkout(rec)
-            if rec["job"] == "task" and rec.get("repo") and shared is None and not uid_launch:
+            if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
                 # aegis-za4f D4: a named repo that resolves no checkout used to
                 # fall back to a scratch dir silently, so a task job had no
                 # source to edit and could only report blocked. Refuse instead.
@@ -5198,6 +5240,18 @@ def _spawn_pool(a, cfg, actor) -> int:
     if action == "status" and not rest:
         for line in eph.pool_status(a.root, policy, cfg.ephemeral.max_agents, now):
             print("  " + line)
+        from . import gate_verdict as gv
+        pins = gv.trusted_signers()
+        if pins:
+            try:
+                for line in gv.reconcile_signers(quipu=_spawn_quipu(a), signers=pins,
+                                                 dry_run=a.dry_run):
+                    print("  " + line)
+            except (gv.VerdictError, RuntimeError, OSError, ValueError) as exc:
+                from .quipu import safe_write_diagnostic
+                print("  verdict signer registration UNKNOWN: " + safe_write_diagnostic(str(exc)),
+                      file=sys.stderr)
+                return CANNOT_TELL
         return OK
     if action == "size" and len(rest) == 1:
         if rest[0] == "config":
@@ -5275,10 +5329,32 @@ def _spawn_drain_events(a) -> int:
             if not a.dry_run:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
+        from . import pr_triage
+        repairs, discovery_problems = pr_triage.discover(events, gh=_gh_json, now=time.time())
+        for problem in discovery_problems:
+            print(f"  events: {problem}", file=sys.stderr)
+            rc = CANNOT_TELL
+        observed_heads = pe.current_heads(events + repairs)
+        settled = pe.settled(a.root)
+        active = [*eph.live(a.root), *eph.tickets(a.root)]
+        triaged = {(r["repo"], r["pr"]) for r in settled.values()
+                   if r.get("job") == "triage" and r.get("outcome") == "admitted"}
+        # Age alone gets one repair per PR. Otherwise every repaired head of
+        # an old PR would recruit another triage instead of reaching review.
+        repairs = [r for r in repairs if r["reason"] != "pr-old" or
+                   (r["repo"], r["pr"]) not in triaged or r["event_id"] in settled]
+        repairing = {(r["repo"], r["pr"]) for r in repairs
+                     if r["event_id"] not in settled or any(
+                         j.get("job") == "triage" and (j.get("repo"), j.get("pr")) ==
+                         (r["repo"], r["pr"]) for j in active)}
+        repairing |= {(j.get("repo"), j.get("pr")) for j in active
+                      if j.get("job") == "triage" and j.get("pr")}
+        # Repair before review or auto-merge; never launch both on the same PR.
+        events = repairs + [e for e in events if (e["repo"], e["pr"]) not in repairing]
         done = pe.settled(a.root)
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
-        heads = pe.current_heads(events)
+        heads = observed_heads
         rounds = pe.review_rounds(a.root)
         seen = set()
         for ev in events:
@@ -9578,9 +9654,19 @@ def _resolve_anchor(a, me, *, require_complete=False, display=None):
     _anchor_tracker = _tracker(a)
     if display is None:
         display = not require_complete
+    from . import ephemeral as eph
+    if eph.is_ephemeral_name(me):
+        # A job runs its ledger seed, which remains owned by the permanent
+        # worker. An owner-plate query would resolve empty and erase the plate
+        # published before launch. Resolve the live binding and current row;
+        # unavailable evidence follows anchor's existing UNKNOWN path.
+        from .job_plate import current_item
+        plate = lambda who: current_item(a.root, who, _anchor_tracker)
+    else:
+        plate = _plate(a, tracker=_anchor_tracker, display=display, snapshot=require_complete,
+                       require_complete=require_complete, owners=[me])
     p = do_anchor(me, registry, panes,
-                  plate=_plate(a, tracker=_anchor_tracker, display=display, snapshot=require_complete,
-                               require_complete=require_complete, owners=[me]),
+                  plate=plate,
                   lead_status=_lead_status(registry, panes),
                   harness=_hn, mcp_preapproved=_mcp)
     return p, _anchor_tracker, registry

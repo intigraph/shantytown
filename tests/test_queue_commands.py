@@ -177,6 +177,76 @@ def test_unknown_ordering_is_not_counted_as_proven_out_of_order(tmp_path):
     assert report['out_of_order_attempts'] == 0 and report['unknown_attempts'] == 1
 
 
+def test_audit_suffix_counts_only_complete_records_and_reports_excluded_history(tmp_path, monkeypatch):
+    audit = FeedAudit(tmp_path)
+    audit.record('old', leg='queue', worker='ellie', item='old', refused=True,
+                 state='queue_order_refused', reason='old refusal')
+    old = audit.path.read_bytes()
+    audit.record('recent', leg='queue', worker='ellie', item='recent', refused=True,
+                 state='queue_order_refused', reason='recent refusal')
+    recent = audit.path.read_bytes()[len(old):]
+    # Start inside an earlier JSON record, including a split UTF-8 character.
+    prefix = ('{"padding":"' + '\N{SNOWMAN}' * 300 + '"}\n').encode()
+    audit.path.write_bytes(old + prefix + recent)
+    monkeypatch.setattr(queue_policy, 'AUDIT_READ_BYTES', len(recent) + 5)
+    result = queue_policy.observations(tmp_path)
+    assert result['status'] == 'PARTIAL'
+    assert result['out_of_order_attempts'] == 1
+    assert [r['item'] for r in result['observations']] == ['recent']
+    coverage = result['coverage']
+    assert coverage['prefix_excluded'] is True
+    assert coverage['byte_start'] == len(old + prefix)
+    assert coverage['byte_end'] == len(old + prefix + recent)
+    assert coverage['bytes_read'] == len(recent) + 5
+    assert coverage['complete_requested_interval'] is False
+
+
+def test_recent_audit_window_keeps_time_owner_filters_and_unknown_orders(tmp_path, monkeypatch):
+    path = tmp_path / 'logs/feed-audit.jsonl'; path.parent.mkdir()
+    def event(at, worker, state='queue_order_refused'):
+        return json.dumps(dict(at=at, worker=worker, state=state, leg='queue',
+                               item='test-1', refused=True)).encode() + b'\n'
+    prefix = b'{"padding":"' + b'x' * 1000 + b'"}\n'
+    recent = event(10, 'ellie') + event(20, 'other') + event(30, 'ellie', 'queue_order_unknown')
+    path.write_bytes(prefix + recent)
+    monkeypatch.setattr(queue_policy, 'AUDIT_READ_BYTES', len(recent) + 5)
+    result = queue_policy.observations(tmp_path, since=15, owner='ellie')
+    assert result['out_of_order_attempts'] == 0 and result['unknown_attempts'] == 1
+    assert result['coverage']['first_record_epoch'] == 10
+    assert result['coverage']['last_record_epoch'] == 30
+
+
+def test_unfinished_audit_tail_is_excluded_explicitly_and_malformed_record_is_unknown(tmp_path):
+    audit = FeedAudit(tmp_path)
+    audit.record('one', leg='queue', worker='ellie', item='test-1', refused=True,
+                 state='queue_order_refused', reason='not Now')
+    with audit.path.open('ab') as handle:
+        handle.write(b'{"unfinished":')
+    result = queue_policy.observations(tmp_path)
+    assert result['status'] == 'PARTIAL' and result['out_of_order_attempts'] == 1
+    assert result['coverage']['trailing_partial_bytes'] == len(b'{"unfinished":')
+    with audit.path.open('ab') as handle:
+        handle.write(b'\n')
+    assert queue_policy.observations(tmp_path)['out_of_order_attempts'] is None
+
+
+def test_window_without_queue_admission_is_partial_zero_not_activation_proof(tmp_path):
+    path = tmp_path / 'logs/feed-audit.jsonl'; path.parent.mkdir()
+    path.write_text('{"at":1,"leg":"other"}\n')
+    result = queue_policy.observations(tmp_path)
+    assert result['status'] == 'PARTIAL' and result['out_of_order_attempts'] == 0
+    assert result['queue_admission_observed'] is False
+    assert result['coverage']['complete_requested_interval'] is False
+
+
+def test_audit_record_larger_than_window_cannot_be_a_false_zero(tmp_path, monkeypatch):
+    path = tmp_path / 'logs/feed-audit.jsonl'; path.parent.mkdir()
+    path.write_bytes(b'x' * 200)
+    monkeypatch.setattr(queue_policy, 'AUDIT_READ_BYTES', 100)
+    result = queue_policy.observations(tmp_path)
+    assert result['status'] == 'UNKNOWN' and result['out_of_order_attempts'] is None
+
+
 def test_quoted_promotion_native_refusal_never_retries(tmp_path):
     tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
     tracker.fail = RuntimeError('lane now full; displace test-other first')

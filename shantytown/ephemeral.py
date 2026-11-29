@@ -174,6 +174,12 @@ def live(root) -> list[dict]:
     return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
+def source_job(rec: dict) -> bool:
+    """PR triage repairs source; protected alert triage never gains this authority."""
+    return (rec.get("job") == "task" or rec.get("job") == "triage"
+            and bool(rec.get("repo") and rec.get("pr")) and not rec.get("uid_binding"))
+
+
 def task_holders(root, item: str, *, ticket: str | None = None,
                  superseded: str | None = None) -> list[str]:
     """Live task jobs and queued or claimed task tickets already on `item`.
@@ -184,10 +190,10 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     the ticket being drained and `superseded` the job a retry replaces: neither
     holds the item against its own launch. Caller holds lock()."""
     held = [f"{r['name']} ({r.get('state')})" for r in live(root)
-            if r.get("job") == "task" and r.get("item") == item
+            if source_job(r) and r.get("item") == item
             and r.get("name") != superseded]
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
-             if t.get("job") == "task" and t.get("item") == item and t.get("id") != ticket]
+             if source_job(t) and t.get("item") == item and t.get("id") != ticket]
     return held
 
 
@@ -1171,13 +1177,16 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if rec["job"] == "merge":
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--merge\"], "
                      "decision=\"allow\", justification=\"st job: guarded merge\")")
-    if rec["job"] == "task" and rec.get("repo") and rec.get("pr"):
+    if rec.get("job") == "triage" and source_job(rec):
+        lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--close-superseded\"], "
+                     "decision=\"allow\", justification=\"st job: proved PR supersession\")")
+    if source_job(rec) and rec.get("repo") and rec.get("pr"):
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--publish\"], "
                      "decision=\"allow\", justification=\"st job: guarded task publication\")")
     lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--report\"], "
                  "decision=\"allow\", justification=\"st job: report its verdict\")")
     item = str(rec.get("item") or "")
-    if rec["job"] == "task" and _ITEM.fullmatch(item):
+    if source_job(rec) and _ITEM.fullmatch(item):
         # aegis-kxu: the task prompt's first instruction is this exact read, and
         # Codex task jobs eph-task-4e5ee7/ac37d2 both sat idle on its approval
         # prompt until a human pressed y. The id is a literal token (the _ITEM
@@ -1186,7 +1195,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         # `show` returns after the read and never consults update flags.
         lines.append(f"prefix_rule(pattern=[\"st\", \"work\", \"item\", \"show\", {q(item)}], "
                      "decision=\"allow\", justification=\"st job: read its own item\")")
-    for pattern in (_CODEX_TASK_FORBID if rec["job"] == "task" else _CODEX_FORBID):
+    for pattern in (_CODEX_TASK_FORBID if source_job(rec) else _CODEX_FORBID):
         lines.append(f"prefix_rule(pattern={q(list(pattern))}, decision=\"forbidden\", "
                      "justification=\"st job: not part of this job\")")
     return "\n".join(lines) + "\n"
@@ -1501,7 +1510,7 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     """
     if unattended or rec.get("harness") != "codex" or rec.get("uid_binding"):
         return None
-    if rec.get("job") != "task":
+    if not source_job(rec):
         return None
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     roots = [str((cache / "shantytown" / "read-budget-v1").absolute())]
@@ -1801,6 +1810,10 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
 {source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
+For repository-wide validation, run `python3 -m shantytown.job_validation -- just check`
+(or `python3 -m shantytown.job_validation -- pre-commit run --all-files`). Commit first:
+the runner checks that exact committed source without the projected job kit.
+Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
@@ -1811,6 +1824,24 @@ If `st repo pr` refuses or fails, preserve the refusal; for a technical failure 
 `git push -u origin HEAD`, then `gh pr create` with the same title and body.
 Report --verdict done with what changed, the tested SHA and verified publication/PR link, or blocked.""",
 }
+
+
+_PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at head {head}.
+1. Read the PR, current head, CI and blocking reviews. Require an internal, non-draft,
+   in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
+2. Work ONLY in your own source worktree. Fetch the PR head and merge it into your own
+   branch, then merge the current base branch to resolve conflicts; never rebase or force-push.
+   Fix red checks and address standing change requests. Run focused tests before publishing.
+3. Publish the tested commit to the EXISTING PR with:
+     st agent spawn --publish --head <full tested commit SHA>
+   This verifies a normal fast-forward to the actual PR head branch. A refusal or uncertain
+   acknowledgement is blocked: inspect it, never bypass hooks or create a competing PR.
+4. The new head returns to the existing lifecycle review/auto-merge path. Never merge yourself.
+   If a merged replacement contains this PR head on the same base, close it with a reason:
+     st agent spawn --close-superseded <replacement-PR-number> --head {head} --summary '<reason>'
+   The guard proves ancestry and verifies closure. An unproved replacement is blocked. Report done with tested SHA and PR URL,
+   or blocked with the precise remaining dependency.
+{source}"""
 
 
 _PROTECTED_TRIAGE = """JOB: READ-ONLY ALERT TRIAGE for {item}{target_short}.
@@ -1841,7 +1872,9 @@ CLAUDE.md: they are for crew members, not for this job.
 Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
 {source}
 If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
-and put the PR link in your report.
+and put the PR link in your report. Use a `type(scope): description` PR title with no tracker ID.
+Commit first, then run repository checks through `python3 -m shantytown.job_validation -- just check`
+(or replace `just check` with `pre-commit run --all-files`) to exclude the projected kit.
 """
 
 _SLIM_REPORT = """
@@ -1904,6 +1937,7 @@ def prompt(rec: dict) -> str:
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
     job_prompt = (_PROTECTED_TRIAGE if rec["job"] == "triage" and rec.get("uid_binding")
+                  else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
     custom = job_verdicts(rec) != VERDICTS

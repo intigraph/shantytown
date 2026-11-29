@@ -481,6 +481,57 @@ def trusted_signers(path: Path | None = None, owner: int | None = None) -> dict:
     return checked
 
 
+def reconcile_signers(*, quipu, signers: dict, dry_run: bool = False) -> list[str]:
+    """Publish operator-pinned public keys, without granting trust-root authority.
+
+    A conflicting registration is an operator decision, never an automatic key
+    rotation. Reads precede every write so a later invocation can reconcile a
+    committed write whose reply was lost without duplicating it.
+    """
+    lines = []
+    for signer, pin in sorted(signers.items()):
+        public = pin.get("public_key") if isinstance(pin, dict) else pin
+        if (not isinstance(signer, str) or not _AGENT.fullmatch(signer)
+                or not isinstance(public, str) or not _HEX_KEY.fullmatch(public)
+                or isinstance(pin, dict) and not valid_job_pin(signer, pin)):
+            raise VerdictError("invalid pinned verdict signer")
+        query = (f"PREFIX a: <{AEGIS}> SELECT ?registration ?key ?predicate WHERE {{ "
+                 f"?registration a a:VerifierRegistration ; a:verifier {json.dumps(signer)} . "
+                 "OPTIONAL { ?registration a:publicKey ?key } "
+                 "OPTIONAL { ?registration a:attests ?predicate } } LIMIT 4097")
+
+        def matches(rows):
+            if len(rows) >= 4097:
+                raise VerdictError(f"{signer}: registration inventory incomplete")
+            if rows and any(_cell(row, "key") != public for row in rows):
+                raise VerdictError(f"{signer}: registered public key conflicts with operator pin")
+            return any(_cell(row, "predicate") == PREDICATE_ID for row in rows)
+
+        rows = quipu.query(query)
+        if matches(rows):
+            lines.append(f"{signer}: registration verified; trust-root endorsement unchanged")
+            continue
+        if rows:
+            raise VerdictError(f"{signer}: existing registration does not attest {PREDICATE_ID}; operator action required")
+        if dry_run:
+            lines.append(f"{signer}: would register operator-pinned public key")
+            continue
+        # The identity includes the pin so a later rotation cannot silently
+        # modify a registration that a human has already endorsed.
+        digest = hashlib.sha256(f"{signer}|{public}".encode()).hexdigest()
+        iri = AEGIS + "verdict-signer-registration-" + digest
+        turtle = (f"@prefix a: <{AEGIS}> .\n"
+                  "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
+                  f"<{iri}> a a:VerifierRegistration ; "
+                  f"a:verifier {json.dumps(signer)} ; a:publicKey {json.dumps(public)} ; "
+                  f"a:attests {json.dumps(PREDICATE_ID)} ; a:validFrom {json.dumps(now_stamp(time.time()))}^^xsd:dateTime .\n")
+        quipu.knot(turtle, None)  # ROOT, through the bearer/provenance/SHACL write path.
+        if not matches(quipu.query(query)):
+            raise VerdictError(f"{signer}: registration write acknowledged but read-back unproved")
+        lines.append(f"{signer}: registration created and verified; human trust-root endorsement remains separate")
+    return lines
+
+
 def valid_job_pin(name, pin):
     """A registered per-job key is authority for one reviewer and PR head only."""
     return (isinstance(pin, dict) and set(pin) == {'public_key', 'principal', 'repo', 'pr', 'pr_node', 'head', 'author_agent'}
@@ -560,8 +611,10 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     """The verified agent-verdict approval state of exactly `head`.
 
     The rules are chaski #49's (`github_routes.approval`), plus the signature:
-    only records Quipu reports `trusted` count at all; a verdict by the PR's
-    author agent never counts; each other agent's latest word on the head
+    only records Quipu reports `trusted` can approve; valid `changes` records
+    veto regardless of signer trust so attended approvals cannot bypass them.
+    A verdict by the PR's author agent never counts; each other agent's
+    latest word on the head
     counts; an approval with no `changes` approves; an unknown author agent
     approves nothing (fail closed). Raises VerdictError when Quipu cannot be
     read, which the caller treats as "not approved".
@@ -644,7 +697,10 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
             why_not = "quipu does not report the recorded signature as trusted" + suffix
         if not trusted:
             ignored.append({"record": gate, "why": why_not})
-            continue
+            # Attended approvals can arm without signer trust. Apply the same
+            # trust posture to vetoes or an unregistered reviewer disappears.
+            if record.outcome != "changes":
+                continue
         if author:
             stated_authors.add(author.lower())
         key = record.by.lower()

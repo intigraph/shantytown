@@ -32,7 +32,7 @@ def publish(rec, head, *, gh, git=_git):
     A lost reply is UNKNOWN and is never retried here. The caller must inspect
     the remote before deciding whether another action is needed.
     """
-    if (not rec or rec.get('job') != 'task' or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
+    if (not rec or not eph.source_job(rec) or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or rec.get('uid_binding') or not rec.get('repo') or not rec.get('pr')):
         raise eph.Refused('publication requires a live attended task job repairing its own PR')
     if not re.fullmatch(r'[0-9a-f]{40}', head or ''):
@@ -68,6 +68,10 @@ def publish(rec, head, *, gh, git=_git):
         raise eph.Refused('publication origin does not match this task job\'s GitHub repository')
 
     def binding(info):
+        if rec.get('job') == 'triage':
+            from .pr_triage import eligible
+            if not eligible(info, repo) or info['head']['sha'] != rec.get('head'):
+                raise eph.Refused('PR triage ownership, holds or observed head changed')
         current = pr_binding(repo, pr, info)
         if current != lease:
             raise eph.Refused('PR publication binding moved since task launch; inspect and re-test before publishing')

@@ -68,3 +68,10 @@ def test_slim_prompt_keeps_commit_and_pr_for_code_changes():
     text = eph.prompt(REC)
     assert "commit on your own branch and open a PR with `st repo pr`" in text
     assert "never push to main" in text and "PR link in your report" in text
+
+
+@pytest.mark.parametrize('harness', ['opencode', 'codex', 'claude', 'agy'])
+def test_task_prompts_name_validation_runner_and_squash_title_rule(harness):
+    text = eph.prompt(dict(REC, harness=harness))
+    assert 'python3 -m shantytown.job_validation -- just check' in text
+    assert '`type(scope): description` PR title with no tracker ID' in text

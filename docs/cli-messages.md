@@ -58,8 +58,13 @@ now records them itself:
   `st task "..." --directive <key|IRI>` confirms it and writes
   `a:trackedBy a:<seed>`. `--directive` takes only an st-captured `om-...` key
   (or an IRI ending in one) and is refused before the seed is created
-  otherwise; a Directive minted by hand in Quipu has no spool record and gets
-  its `trackedBy` through the governed write path directly. A link that is
+  otherwise. A Directive minted by hand in Quipu has no spool record and gets
+  its `trackedBy` through `st work directive track <IRI-or-natural-key> <seed>`.
+  That command resolves an existing typed Directive in the configured ontology
+  namespace, accepting an exact IRI or a unique key without its timestamp suffix,
+  then writes `trackedBy` through the governed writer and verifies read-back.
+  Missing or ambiguous directives and unproved read-back are refused; no operator
+  message is fabricated. A link that is
   refused after creation exits REFUSED, one still owed to Quipu CANNOT_TELL.
 - The administrator's `st anchor` lists messages to review, directives with no
   seed after `SHANTY_DIRECTIVE_TRACK_MINUTES`, and spooled writes still owed.

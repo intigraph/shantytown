@@ -9,6 +9,13 @@ The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
 GitHub waits for required checks and uses the repository's merge queue when
 configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
 None of these states is inferred from exit zero alone.
+An attended non-author review report can arm an internal PR even when its
+signed verdict is untrusted or unavailable. Signature diagnostics remain in the
+report; they do not gate this handoff. The author agent must still be proved,
+and exact-head checks, standing change requests, outside-contributor exclusion,
+hold labels and GitHub admission requirements still apply. A valid current-head
+change request from another reviewer blocks even if unsigned, unpinned or
+untrusted; signer diagnostics cannot hide a veto.
 
 Read-back must bind the repository, PR node, number, base branch and exact head
 to the admitted target, with no partial GraphQL errors. Queue membership needs
@@ -103,6 +110,13 @@ and transaction available from the existing item read, and the job's session
 when known. Unavailable revision/transaction values remain `null`; a later
 watermark is never substituted for the transaction of that read. The
 controller's harness session is never stamped onto the job's plate.
+
+A later `st anchor` resolves a live job's ledger item with one exact tracker
+read, rather than looking for work owned by the ephemeral name. The permanent
+worker keeps ownership. Ended/expired jobs and missing/closed items clear the
+plate; unreadable or foreign bindings return UNKNOWN without publishing an
+empty plate. A root without the controller ledger also remains UNKNOWN: it
+does not erase or renew the protected spawn observation.
 
 An isolated job uses its own metadata root. The existing protected launch
 boundary projects only the manifest-matching spawn observation into that root
@@ -348,8 +362,8 @@ chaski or a timer, as an administrator or lead) recruits the job:
 
 ```
 {"event_id": "<sha256 of repo|pr|head|job>", "repo": "intigraph/quipu", "pr": 1354,
- "head": "<40-hex>", "job": "review|task|auto-merge", "item": "<id or null>",
- "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red",
+ "head": "<40-hex>", "job": "review|task|triage|auto-merge", "item": "<id or null>",
+ "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red|pr-old|pr-dirty|pr-blocked",
  "observed_at": "<UTC>"}
 ```
 
@@ -357,14 +371,42 @@ An `auto-merge` event (`review-satisfied`) is handled directly by code before
 the review-round cap, under administrator/lead authority. Old append-only
 `merge` events take that same path and can never construct spawn arguments.
 A mode-none repository's old review event also takes the direct path.
-Only review/task events recruit an agent. Deployment order: install this
+Only review/task/triage events recruit an agent. Deployment order: install this
 consumer before the Chaski producer emits the new event kind.
 
-Each unseen review/task event becomes exactly
+Each unseen review/task/triage event becomes exactly
 `--ephemeral --job J --item I --repo R --pr N --head H --track roadmap`, through
 the same path a typed spawn takes, so the cap, the governor, authority and the
 merge job's own re-verification all apply. It is a local consumer of a file,
 not the signed controller `recruit_*` path.
+
+During each drain, open PRs in repositories named in the event file are also
+checked for repair work. Internal, non-draft, in-repository PRs older than 24h,
+with `dirty` merge state, or with red commit statuses/check runs recruit
+an ephemeral `triage` job at the observed head. `blocked` alone does not prove
+a source problem: missing approval or pending required checks still follow the
+ordinary review/auto-merge path. `hold` and `do-not-merge` labels
+prevent admission. Discovery reads at most ten pages of 100 open PRs per repo;
+a failed read or exhausted bound is reported as UNKNOWN (exit 2). Repositories
+absent from the event stream are outside this discovery scope. Missing item
+bindings remain pending; the drain does not create competing work items.
+
+PR triage takes precedence over review and auto-merge while its job is live or
+queued. It repairs the existing PR in its own worktree, merges the current base
+without rewriting history, runs tests, and uses `st agent spawn --publish --head
+SHA` for a verified normal fast-forward to the actual PR branch. The new head
+returns to the existing lifecycle review/auto-merge path. Age alone recruits one
+repair per PR, so a clean repaired head can reach review; conflicts or red checks
+on a new head can recruit another repair. Event replay, launch limits and review
+round caps still apply. Protected alert-triage jobs retain read-only permissions.
+
+A superseded PR can instead be closed with
+`st agent spawn --close-superseded REPLACEMENT_PR --head SHA --summary REASON`.
+Only its live attended PR-triage job may do this. The guard requires the original
+head and ownership to remain unchanged, honors holds, proves the replacement
+merged into the same repo/base and contains the original head, posts the reason,
+closes the original, and verifies closure. Uncertain replies require inspection
+before any retry.
 
 - **Idempotent on event_id.** Settled events are appended to
   `<root>/ephemeral/pr-events.jsonl` and never offered again. An `event_id`
@@ -667,7 +709,7 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   nor merging enrolls a signer or relaxes trust on failure.
 - **Merge gate.** `st agent spawn --merge` reads the records on exactly the
   head, from the ONE configured `verdict_graph` (never any named graph), and
-  recomputes each evidence hash. A record counts only if its signature
+  recomputes each evidence hash. An approval counts only if its signature
   verifies under a key pinned in `/etc/shantytown/verdict-signers.json`
   (root-owned, not writable by others; `{"version": 1, "signers": {"<signer
   id>": "<public key hex>"}}`), the signer id is not an agent of the PR, AND
@@ -676,7 +718,8 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   `VerifierRegistration` and enroll its own key. Then
   chaski's rules: a verdict by the PR's author agent never counts, each other
   agent's latest word counts, any `changes` blocks, an unknown author agent
-  approves nothing. An unsigned or forged record is ignored. A Quipu read
+  approves nothing. Untrusted approvals are ignored; valid non-author change
+  requests still block regardless of signer trust. A Quipu read
   failure is "not approved".
 - **Merge job.** It merges only the head its item pins. When it ends without
   merging, its lane frees at once (spacing counts merges only) and, if
@@ -696,10 +739,17 @@ its gh credentials.
 
 **Enabling (not done here).** Register a committed graph for the records
 and set `verdict_graph`. Run one review to generate the key, then have a human
-pin its public key with sudo in `/etc/shantytown/verdict-signers.json` and
-write an `aegis:VerifierRegistration` in ROOT (`aegis:verifier` = the signer
-id, `aegis:publicKey` = the key's public half, `aegis:attests
-"github-pr-gate-approval"`). Set `lane_release` when chaski's receiver runs.
+pin its public key with sudo in `/etc/shantytown/verdict-signers.json`.
+`st agent spawn --pool status` reconciles validated operator pins into missing
+`aegis:VerifierRegistration` nodes in ROOT through the governed write path and
+verifies read-back (`aegis:verifier` = signer id, `aegis:publicKey` = public
+key, `aegis:attests "github-pr-gate-approval"`). Existing conflicting keys or
+registrations lacking that attestation require operator action; st never
+rotates them automatically. `--dry-run` reads and prints the proposed registration.
+A failed write or unproved read-back returns exit 2. Registration does not
+establish trust: trust-root endorsement remains a separate human-only action,
+and st never writes `trustTier` or a registry amendment. Set `lane_release`
+when chaski's receiver runs.
 
 ## One Shuttle run per job (aegis-za4f.19.1)
 
@@ -1478,6 +1528,18 @@ an automatic merge. Operator holds and deployment safeguards still apply.
 
 ### Publishing an existing-PR task repair
 
+Task PR titles use `type(scope): description` without a tracker ID; put the item
+ID in the PR body. After committing, run repository-wide checks from the job
+worktree with `python3 -m shantytown.job_validation -- just check` (or replace
+`just check` with `pre-commit run --all-files`). The runner requires committed
+source and checks that exact HEAD in a disposable local clone under `.work/`.
+The clone contains the candidate's tracked files, including tracked harness
+configuration, but excludes the job's projected kit and instruction-block edits.
+This keeps formatters away from read-only projected hooks and excludes generated
+instruction whitespace from prose lint. Real source failures still fail; a check
+that modifies tracked files also fails. Apply any formatter fixes in the original
+worktree, commit and re-test. The live kit is never modified by this runner.
+
 At launch, an attended task job with an existing PR records its internal,
 same-repository head branch and SHA as its publication binding. The job starts
 the repair from that SHA in its own worktree, using either its job branch or
@@ -1555,3 +1617,11 @@ enables native auto-merge for them. This conservative exclusion grants no
 release authority. The release lane retains its quiet-window and one-way
 publication admission; #851's version-only content predicates remain available
 to the legacy gate. Ordinary branches keep their existing cx2 admission.
+
+Quipu's `scripts/ci/change-class.py` and `ci/change-classes.yml` control which
+checks run and require independent review and manual landing. The shared arm
+refuses edits and renames involving either path, including in `none` mode or
+with an APPROVE verdict. For Quipu it requires a complete, unique file listing
+of at most 100 files and re-reads the PR's head, base and identity before arming.
+Missing or larger file evidence stays manual. Other repositories retain their
+existing admission rules.
