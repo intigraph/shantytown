@@ -182,8 +182,8 @@ def test_tend_resumes_idle_codex_lead_with_active_anchor(tmp_path, monkeypatch):
     assert panes.sent == [("p-dearing", panes.sent[0][1])]
     assert "HAUL RESUME: aegis-pimvc" in panes.sent[0][1]
     assert "p-admin" not in [pane for pane, _ in panes.sent]
-    # Still-idle is deduplicated; leaving/re-entering idle re-arms elsewhere.
-    assert alerter.sweep(reg.all().exact()) == []
+    # A submitted wake is not proof a turn started.
+    assert alerter.sweep(reg.all().exact()) == ["dearing"]
 
 
 # --- FAIL OPEN --------------------------------------------------------------
@@ -291,12 +291,12 @@ def test_an_already_idle_hauler_is_FED_its_next_bead_not_the_coordinator(tmp_pat
     assert claims == ["aegis-9"], "the fed bead is claimed in_progress"
 
 
-def test_the_feed_is_once_per_idle_episode(tmp_path, monkeypatch):
+def test_the_feed_retries_each_idle_tick(tmp_path, monkeypatch):
     alerter, panes = _hauling_world(tmp_path, monkeypatch, claims=[])
     alerter.sweep([])
     alerter.sweep([])
     alerter.sweep([])
-    assert len(panes.sent) == 1, "a 30s heartbeat must not re-spam the worker"
+    assert len([p for p, _ in panes.sent if p == "p-billy"]) == 3
 
 
 def test_natural_feed_journals_acted_on_with_backend_and_window(tmp_path, monkeypatch):
@@ -419,17 +419,15 @@ def test_an_unreadable_in_progress_set_feeds_nobody(tmp_path, monkeypatch):
     assert panes.sent == [] and claims == []
 
 
-def test_the_feed_with_open_anchor_is_still_once_per_idle_episode(tmp_path, monkeypatch):
-    """The drain-safety claim the inversion rests on, pinned: with the anchor
-    guard gone, the newly-idle dedup alone must bound tend to ONE feed per
-    idle episode."""
+def test_the_feed_with_open_anchor_retries_each_idle_tick(tmp_path, monkeypatch):
+    """An existing anchor does not suppress the next ready-item wake."""
     alerter, panes = _hauling_world(
         tmp_path, monkeypatch, claims=[],
         in_progress=[{"id": "aegis-1", "assignee": "billy"}])
     alerter.sweep([])
     alerter.sweep([])
     alerter.sweep([])
-    assert len(panes.sent) == 1, "one feed per idle episode, anchor or not"
+    assert len([p for p, _ in panes.sent if p == "p-billy"]) == 3
 
 
 def test_past_the_handoff_line_tend_instructs_the_reset_not_food(tmp_path, monkeypatch):
@@ -498,7 +496,7 @@ def test_assignment_after_idle_alert_rearms_the_workers_haul(tmp_path, monkeypat
     assert claims == ["work-1"]
     assert panes.sent[-1][0] == "p-billy"
     alerter.sweep([])
-    assert claims == ["work-1"], "same work must not be sent again"
+    assert claims == ["work-1", "work-1"], "idle wakes retry"
 
 
 def test_next_item_rearms_even_when_busy_turn_falls_between_sweeps(tmp_path, monkeypatch):
@@ -513,7 +511,7 @@ def test_next_item_rearms_even_when_busy_turn_falls_between_sweeps(tmp_path, mon
     assert alerter.sweep([]) == ["billy"]
     assert claims == ["work-1", "work-2"]
     alerter.sweep([])
-    assert len(panes.sent) == 2
+    assert len(panes.sent) == 3
 
 
 def test_tend_haul_honours_stop_stamp_and_gaming_hold(tmp_path, monkeypatch):
@@ -536,14 +534,14 @@ def test_tend_haul_honours_stop_stamp_and_gaming_hold(tmp_path, monkeypatch):
         assert alerter.sweep([]) == ["billy"], "hold must not spend delivery dedup"
 
 
-def test_appending_behind_same_next_item_does_not_repeat_delivery(tmp_path, monkeypatch):
+def test_appending_behind_same_next_item_keeps_retrying_head(tmp_path, monkeypatch):
     ready = [{"id": "work-1", "assignee": "billy"}]
     claims = []
     alerter, panes = _hauling_world(tmp_path, monkeypatch, ready=ready, claims=claims)
     alerter.sweep([])
     ready.append({"id": "work-2", "assignee": "billy"})
     alerter.sweep([])
-    assert claims == ["work-1"] and len(panes.sent) == 1
+    assert claims == ["work-1", "work-1"] and len(panes.sent) == 2
 
 
 def test_tend_haul_advance_delivers_and_logs_priority_advice(tmp_path, monkeypatch):

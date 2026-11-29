@@ -1,0 +1,92 @@
+"""Idle owned-work recovery evidence, from the scheduled tend observation.
+
+# arming: library; IdleFleetAlerter runs on every non-preview tend tick.
+"""
+import json
+import time
+from pathlib import Path
+
+from .files import write_json_atomic
+
+
+def feedback_panel(screen):
+    # Match the complete footer, never a lone 'dismiss' in transcript prose.
+    from .triage import strip_attrs
+    tail = strip_attrs(screen).splitlines()[-8:]
+    return any('1 to review' in line and '2 to send' in line
+               and '0 to dismiss' in line for line in tail)
+
+
+def clear_panels(root, reg, panes, log):
+    from .ephemeral import is_ephemeral_name
+    from .feed_check import haul_hold_reason, st_launched_agents
+    from .runtime import live_wiring
+    from .tend import is_retired
+    stamped = st_launched_agents(root)
+    if stamped is None:
+        return
+    for card in reg.all().exact():
+        if (is_ephemeral_name(card.name) or is_retired(card)
+                or card.name not in stamped or not card.pane
+                or haul_hold_reason(root, card.name)
+                or not panes.exists(card.pane)):
+            continue
+        try:
+            wiring = live_wiring(card.pane, panes.cmdline)
+            if wiring is None or 'send' not in wiring.directions:
+                continue
+            if feedback_panel(panes.capture(card.pane, attrs=True)):
+                if panes.dismiss_feedback(card.pane):
+                    log(f'idle-work: dismissed feedback draft for {card.name}')
+        except Exception as exc:
+            log(f'idle-work: feedback recovery unavailable for {card.name} ({type(exc).__name__})')
+
+
+def observe(root, heads, reg, panes, *, push, log, now=None):
+    now = time.time() if now is None else now
+    path = Path(root) / 'notify/idle-work.json'
+    try:
+        previous = json.loads(path.read_text()).get('agents', {})
+    except (OSError, ValueError, AttributeError):
+        previous = {}
+    agents = {}
+    for name, item in heads.items():
+        old = previous.get(name, {})
+        same = old.get('item') == item
+        since = old.get('since', now) if same else now
+        # Backward clock movement begins a new measurable interval.
+        since = min(now, since)
+        ticks = old.get('ticks', 0) + 1 if same else 1
+        agents[name] = dict(item=item, since=since, ticks=ticks,
+                            paged=bool(old.get('paged')) if same else False,
+                            duration_paged=bool(old.get('duration_paged')) if same else False)
+    overdue = [name for name, row in agents.items() if now - row['since'] > 900]
+    # N=3 unsuccessful idle observations; the duration page is independently
+    # >15m idle continuously for another 30m (45m since first observation).
+    page = [name for name, row in agents.items()
+            if ((not row['paged'] and row['ticks'] >= 3)
+                or (not row['duration_paged'] and now - row['since'] >= 2700))]
+    if page:
+        target = push(reg, panes, 'IDLE WITH READY WORK: ' + ', '.join(page)
+                      + '; repeated automatic wakes have not started work. Inspect these panes.')
+        if target is not None:
+            for name in page:
+                agents[name]['paged'] = True
+                if now - agents[name]['since'] >= 2700:
+                    agents[name]['duration_paged'] = True
+            log('idle-work: paged administrator for ' + ', '.join(page))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, dict(checked_at=now, agents=agents, over_15m=len(overdue)))
+
+
+def metrics(root, *, now):
+    try:
+        report = json.loads((Path(root) / 'notify/idle-work.json').read_text())
+        stamp = report['checked_at']
+        if not 0 <= now - stamp <= 900:
+            raise ValueError('stale census')
+        count = report['over_15m']
+        return (f'shantytown_crew_idle_ready_timestamp_seconds {stamp}\n'
+                f'shantytown_crew_idle_ready_over_15m {count}\n')
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''

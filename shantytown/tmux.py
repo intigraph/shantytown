@@ -1298,6 +1298,16 @@ class Tmux:
         _journal_send(pane, "<select:Down>")
         subprocess.run(self._cmd("send-keys", "-t", pane, "Down"), check=True)
 
+    def dismiss_feedback(self, pane: str) -> bool:
+        """Dismiss only the observed feedback draft, with its dedicated key."""
+        from .idle_work import feedback_panel
+        self._refuse_in_mode(pane)
+        if not feedback_panel(self.capture(pane, attrs=True)):
+            return False
+        _journal_send(pane, "<feedback-dismiss:0>")
+        subprocess.run(self._cmd("send-keys", "-t", pane, "0"), check=True)
+        return True
+
     def option(self, pane: str, n: int) -> None:
         """Send ONE DIGIT, 1-9, to pick an option from a blocking picker.
 

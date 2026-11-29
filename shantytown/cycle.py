@@ -799,6 +799,30 @@ class Requests:
             self._save(data)
             return True
 
+    def withdraw_refused(self) -> dict:
+        """Archive terminal refusals before removing them from the pending map.
+
+        Hold the shared lock across both writes so a new request cannot be
+        mistaken for the refused one. Archive first: a failed write keeps the
+        evidence pending for the next tick.
+        """
+        with self._locked():
+            data = self._load()
+            refused = {name: record for name, record in data.items()
+                       if isinstance(record, dict) and record.get("refused")}
+            if not refused:
+                return {}
+            history = self.path.with_name("cycle-refusals.jsonl")
+            with history.open("a") as stream:
+                for name, record in sorted(refused.items()):
+                    stream.write(json.dumps(dict(agent=name, request=record,
+                                                 withdrawn_at=time.time())) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._save({name: record for name, record in data.items()
+                        if name not in refused})
+            return refused
+
     def clear(self, agent: str) -> None:
         """Drop a completed or explicitly cancelled request. Otherwise only AFTER
         the cycle is performed — a

@@ -164,12 +164,11 @@ def test_an_idle_claude_LEAD_is_fed_its_ready_haul(tmp_path, monkeypatch):
     assert claims == ["aegis-2b2tti"], "the fed bead is claimed in_progress"
 
 
-def test_the_lead_feed_is_once_per_idle_episode(tmp_path, monkeypatch):
-    """Same self-termination as the worker path: a 5-minute timer must not
-    re-type into a lead's pane every cycle."""
+def test_the_lead_feed_retries_each_idle_tick(tmp_path, monkeypatch):
+    """A still-idle lead needs another wake next tick."""
     alerter, panes = _lead_hauling_world(tmp_path, monkeypatch, [])
     alerter.sweep([]); alerter.sweep([]); alerter.sweep([])
-    assert len(panes.sent) == 1
+    assert len([p for p, _ in panes.sent if p == "p-dearing"]) == 3
 
 
 # --- tend must say the same thing the worker's own stop says (aegis-yeu49c) --
@@ -273,10 +272,10 @@ def test_tend_governor_chooses_admitted_head_before_delivery_dedup(tmp_path, mon
     alerter._verdict_for = lambda card: current[0]
     assert alerter.sweep([]) == ['dearing']
     assert claims == ['urgent']
-    assert alerter.sweep([]) == []
+    assert alerter.sweep([]) == ['dearing']
     current[0] = Verdict(reading=Reading())
     assert alerter.sweep([]) == ['dearing']
-    assert claims == ['urgent', 'low']
+    assert claims == ['urgent', 'urgent', 'low']
 
 
 def test_tend_feed_passes_resolved_seed_examples(tmp_path, monkeypatch):
