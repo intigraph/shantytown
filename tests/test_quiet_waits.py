@@ -86,5 +86,12 @@ def test_idle_sweep_rearms_after_pending_event_becomes_terminal(tmp_path, monkey
     state["terminal"] = True
     assert alerter.sweep([]) == ["dearing"]
     assert len(panes.sent) == 1 and "HAUL RESUME" in panes.sent[0][1]
+    # A delivered wake does not prove a turn started. An agent still idle
+    # after the event is terminal must be re-woken on the next tend tick.
+    assert alerter.sweep([]) == ["dearing"]
+    assert len(panes.sent) == 2
+    assert all("HAUL RESUME" in message for _, message in panes.sent)
+    # Retrying must still respect a renewed wait; it cannot bypass the gate.
+    state["terminal"] = False
     assert alerter.sweep([]) == []
-    assert len(panes.sent) == 1
+    assert len(panes.sent) == 2
