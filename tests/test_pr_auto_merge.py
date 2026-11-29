@@ -227,3 +227,59 @@ def test_queue_readback_retains_actual_entry_identity():
     state, receipt = f.arm(verdict={'approved': True})
     assert state == 'enqueued' and 'entry MQ_1' in receipt
     assert len(f.calls) == 1
+
+
+def test_redispatch_after_lost_reply_keeps_identical_head_pin():
+    f = Forge(); f.after = 'lost'
+    with pytest.raises(TimeoutError):
+        f.arm(verdict={'approved': True})
+    f.after = 'auto'
+    assert f.arm(verdict={'approved': True})[0] == 'auto-merge'
+    assert len(f.calls) == 2
+    assert all(call[call.index('--match-head-commit') + 1] == HEAD for call in f.calls)
+
+
+@pytest.mark.parametrize('after,message,state', [
+    ('auto', 'already enabled', 'auto-merge'),
+    ('queue', 'already queued', 'enqueued'),
+    ('merged', 'already merged', 'merged'),
+])
+def test_second_call_already_admitted_reconciles_exact_readback(after, message, state):
+    f = Forge(); f.after = 'lost'
+    with pytest.raises(TimeoutError):
+        f.arm(verdict={'approved': True})
+    native = f.run
+    def duplicate(argv, **kw):
+        if argv[1:3] == ['pr', 'merge']:
+            native(argv, **kw)  # forge state becomes visible during this request
+            return CompletedProcess(argv, 1, '', message)
+        return native(argv, **kw)
+    f.after = after; f.run = duplicate
+    result, receipt = f.arm(verdict={'approved': True})
+    assert result == state and 'reconciled' in receipt
+    assert len(f.calls) == 2
+    assert all(call[call.index('--match-head-commit') + 1] == HEAD for call in f.calls)
+    if state == 'enqueued': assert 'MQ_1' in receipt
+    if state == 'merged': assert ('b' * 40) in receipt
+
+
+def test_closed_unmerged_readback_has_explicit_reason():
+    f = Forge(); f.node['state'] = 'CLOSED'
+    with pytest.raises(eph.Refused, match='PR is closed'):
+        f.arm(verdict={'approved': True})
+    assert not f.calls
+
+
+@pytest.mark.parametrize('after', ['unarmed', 'moved'])
+def test_already_admitted_error_text_cannot_replace_exact_readback(after):
+    f = Forge(); f.after = after
+    native = f.run
+    def duplicate(argv, **kw):
+        result = native(argv, **kw)
+        if argv[1:3] == ['pr', 'merge']:
+            return CompletedProcess(argv, 1, '', 'already enabled')
+        return result
+    f.run = duplicate
+    with pytest.raises(eph.Refused):
+        f.arm(verdict={'approved': True})
+    assert len(f.calls) == 1

@@ -34,6 +34,8 @@ def observe(repo, pr, head, *, run, node_id, branch):
             or type(node.get("merged")) is not bool
             or type(node.get("isInMergeQueue")) is not bool):
         raise eph.Refused("auto-merge read-back identity/head moved or is unproved")
+    if node.get("state") == "CLOSED" and node.get("merged") is False:
+        raise eph.Refused("auto-merge PR is closed")
     if node.get("merged") is True:
         sha = (node.get("mergeCommit") or {}).get("oid")
         if (node.get("state") != "MERGED" or not isinstance(sha, str)
@@ -115,6 +117,11 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     r = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--auto", "--squash",
              "--match-head-commit", head], capture_output=True, text=True, timeout=120)
     if r.returncode:
+        # A repeated request may lose the race to an earlier accepted request.
+        # Reconcile by the same strict observer; error text is not admission.
+        state, line = read_back()
+        if state != "unarmed":
+            return state, line + "; reconciled after nonzero command result"
         raise eph.Refused("GitHub refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
     state, line = read_back()
     if state == "unarmed":

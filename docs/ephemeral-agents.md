@@ -1505,3 +1505,14 @@ The explicit `--squash` selects squash history on non-queue repositories;
 queue repositories use the queue's configured method. This is intentional.
 The Chaski scheduled producer has no head-seen cache: a draft emits no event,
 and the next ready observation at the same head emits its first auto-merge action.
+
+
+Same-head redispatch is intentional (aegis-cx2, Dearing c38): a lost reply may
+be followed by another exact-head request if the native read still says unarmed.
+Every request retains the identical `--match-head-commit` pin. GitHub treats a
+second enable/queue/merge for that head as already admitted or refuses it;
+it cannot create a second merge or retarget another head. The controller first
+reads state and, after a nonzero command result, reconciles through the same
+strict identity/head/queue/merge observer. Error text alone never proves admission.
+A durable no-resend ledger is not required under this native idempotence contract;
+a forge response violating that contract invalidates this disposition.
