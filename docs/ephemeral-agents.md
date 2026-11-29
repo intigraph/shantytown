@@ -1247,7 +1247,18 @@ One exception: a `task` job on the `opencode` harness with no `[ephemeral.jobs.t
 table binds a default profile with no MCP servers, no workspace skills and no
 connectors (`job_tools.DEFAULT_SPECS`). On the local model, the crew kit's Quipu
 MCP made such a job spend its whole budget reading startup rules (aegis-j550).
-An operator `[ephemeral.jobs.task]` table still wins for every harness.
+An operator `[ephemeral.jobs.task]` table wins over that default for every
+harness. To keep a job's kit but give one harness a different one, add
+`[ephemeral.jobs.<job>.by_harness.<harness>]` (`claude`, `codex`, `agy` or
+`opencode`). It is a whole JobSpec that replaces the job's table for that harness
+only. Other harnesses, and their binding hashes, are unchanged, and a bound record
+never carries `by_harness`:
+
+```toml
+[ephemeral.jobs.task.by_harness.opencode]
+mcp_servers = []
+skills = []
+```
 Unknown job names and fields refuse configuration; budget/model/trigger and
 action fields are reserved for the JobSpec extension.
 
