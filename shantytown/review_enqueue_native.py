@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import subprocess
@@ -121,6 +122,50 @@ def current_author(candidate, *, quipu=None, run=subprocess.run):
     return verdict['author_agent']
 
 
+def native_receipt(result, candidate, *, run):
+    """A successful submission is not proof of queue membership.
+
+    The current helper returns internal-green JSON and performs its own PR
+    read-back. Require exact queue/merged evidence too, without another write.
+    A missing entry or a moved head leaves the consumed attempt UNKNOWN.
+    """
+    if (not isinstance(result, dict)
+            or result.get('repo') != candidate['repo']
+            or type(result.get('number')) is not int or result['number'] != candidate['pr']
+            or result.get('head') != candidate['head']
+            or result.get('ready') is not True or result.get('executed') is not True
+            or result.get('mode') != 'internal-green'
+            or result.get('state') not in ('submitted', 'merged')):
+        raise IdentityError('native submission identity unproved')
+    query = '''query($id:ID!) { node(id:$id) { ... on PullRequest {
+      id number headRefOid baseRefName repository { nameWithOwner }
+      isInMergeQueue mergeQueueEntry { id } merged mergeCommit { oid }
+    } } }'''
+    observed = run(['gh', 'api', 'graphql', '--input', '-'],
+        input=json.dumps(dict(query=query, variables=dict(id=candidate['pr_node']))),
+        capture_output=True, text=True, timeout=30, check=True)
+    answer = json.loads(observed.stdout, object_pairs_hook=custody._unique)
+    pr = (answer.get('data') or {}).get('node') or {}
+    if (answer.get('errors') or pr.get('id') != candidate['pr_node']
+            or type(pr.get('number')) is not int or pr['number'] != candidate['pr']
+            or pr.get('headRefOid') != candidate['head'] or pr.get('baseRefName') != 'main'
+            or (pr.get('repository') or {}).get('nameWithOwner') != candidate['repo']
+            or type(pr.get('merged')) is not bool or type(pr.get('isInMergeQueue')) is not bool):
+        raise IdentityError('native queue read-back identity unproved')
+    if pr['merged']:
+        sha = (pr.get('mergeCommit') or {}).get('oid')
+        if (not isinstance(sha, str) or not re.fullmatch('[0-9a-f]{40}', sha)
+                or pr['isInMergeQueue'] or pr.get('mergeQueueEntry') is not None
+                or (result['state'] == 'merged' and result.get('merge_sha') != sha)):
+            raise IdentityError('native merged read-back unproved')
+        return 'merged:' + sha
+    entry = (pr.get('mergeQueueEntry') or {}).get('id')
+    if (result['state'] != 'submitted' or not pr['isInMergeQueue']
+            or not isinstance(entry, str) or not 0 < len(entry) <= 512):
+        raise IdentityError('native queue membership unproved; reconcile without retry')
+    return entry
+
+
 def execute(request, *, root, bindings, native, quipu=None, run=subprocess.run):
     intent = checked_attempt(request, root)
     candidate = intent['candidate']
@@ -155,17 +200,22 @@ def execute(request, *, root, bindings, native, quipu=None, run=subprocess.run):
         answer = run([sys.executable, '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
                       str(native), 'enqueue', str(Path(bindings) / record_name),
                       '--checkout', binding['checkout'], '--expect-record', record['id'],
-                      '--diff-bound', '--execute'], capture_output=True, text=True, timeout=120,
+                      '--expected-head', candidate['head'], '--diff-bound', '--execute'],
+                     capture_output=True, text=True, timeout=120,
                      pass_fds=(lease.fd,))
     lines = answer.stdout.splitlines()
-    if answer.returncode or not lines or not lines[-1].startswith('ENQUEUE VERIFIED '):
+    if answer.returncode or not lines or len(answer.stdout.encode()) > custody.MAX_BYTES:
         raise IdentityError('native queue outcome UNKNOWN; reconcile without retry')
-    result = json.loads(lines[-1].removeprefix('ENQUEUE VERIFIED '))
-    if (result.get('record') != record['id'] or result.get('head') != candidate['head']
-            or not isinstance(result.get('entry'), str) or not 0 < len(result['entry']) <= 512):
-        raise IdentityError('native queue receipt binding unproved')
+    result = json.loads(lines[-1].removeprefix('ENQUEUE VERIFIED '), object_pairs_hook=custody._unique)
+    if lines[-1].startswith('ENQUEUE VERIFIED '):
+        if (result.get('record') != record['id'] or result.get('head') != candidate['head']
+                or not isinstance(result.get('entry'), str) or not 0 < len(result['entry']) <= 512):
+            raise IdentityError('native queue receipt binding unproved')
+        receipt = result['entry']
+    else:
+        receipt = native_receipt(result, candidate, run=run)
     return dict(schema=request['schema'], intent=request['intent'], attempt=request['attempt'],
-                state='queued', receipt=result['entry'])
+                state='queued', receipt=receipt)
 
 
 def main():

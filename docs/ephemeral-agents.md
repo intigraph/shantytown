@@ -1238,10 +1238,10 @@ The adapter matches the consumed private custody attempt and classification to
 the candidate, reads the current PR node and head, then re-verifies the exact
 GateApproval with both local operator signer pins and Quipu's recorded signature
 verification. A revoked signer, CHANGES, unknown author, changed node/head or
-mismatched record refuses. It then runs ONE unchanged native `enqueue` execute
-with `--expect-record`; the native helper retains its record integrity, current
-CI, review, operator hold and shared service-order checks. Native review
-exemption does not waive the separately required signed job approval. A
+mismatched record refuses. It then runs ONE native `enqueue` execute
+with `--expect-record` and `--expected-head`, retaining the native helper's
+current admission policy. Native review exemption does not waive the separately
+required signed job approval. A
 GateApproval is never converted into a native content-review receipt.
 
 Only an exact `ENQUEUE VERIFIED` record/head/entry response becomes `queued`.
@@ -1249,6 +1249,22 @@ A timeout, process failure or mismatched reply is UNKNOWN, even if it resembles
 a refusal: a remote write may already have happened. The outer report custody
 retains that result without retry. No merge command or merge job is invoked.
 This source contract and offline process fixtures are not real queue acceptance.
+
+The invocation also supplies `--expected-head` with the signed candidate's full
+SHA. Current internal-green native helpers treat the legacy record only as a
+target pointer, so `--expect-record` alone does not pin the approved source.
+Their native branch protection, complete-green CI and contributor checks remain
+authoritative; the adapter does not supply a review or CI override.
+
+For the current JSON `submitted`/`merged` result, the adapter checks repository,
+PR number, head, readiness and execution identity, then makes one read-only
+GraphQL observation of the PR node. Only the same repository, PR node, head and
+main branch with an actual queue entry or a verified merged commit becomes a
+terminal custody receipt. A merged receipt is stored as `merged:<commit SHA>`
+in the existing `queued` terminal state; it does not claim the PR remains in the
+queue. An absent queue entry, changed head, partial response or lost reply stays
+UNKNOWN and never resends. The earlier exact `ENQUEUE VERIFIED` receipt format
+remains supported on this same native invocation. No second enqueue path is used.
 
 ### Automatic trusted binding production
 
