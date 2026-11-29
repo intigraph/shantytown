@@ -1262,6 +1262,48 @@ def unassigned_counts(proof, *, timeout: int = 30) -> tuple[int, int]:
     return tuple(counts)
 
 
+def _external_state_ready(value, now: str) -> bool:
+    """Read the supported Seeds ledger conservatively; never mutate/reconcile it.
+
+    Gates lapse at read time just as sd ready does. Unsupported or unreadable
+    metadata is not evidence of runnable work.
+    """
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > 65_536:
+            return False
+        ledger = json.loads(value)
+        if (not isinstance(ledger, dict) or type(ledger.get("version")) is not int
+                or ledger["version"] != 1
+                or set(ledger) - {"version", "blockers", "managed_status", "generation", "events", "gates"}
+                or type(ledger.get("managed_status")) is not bool
+                or type(ledger.get("generation")) is not int or ledger["generation"] < 0
+                or not isinstance(ledger.get("events"), list)
+                or not isinstance(ledger.get("blockers"), dict)
+                or not isinstance(ledger.get("gates", []), list)):
+            return False
+        for blocker in ledger["blockers"].values():
+            if not isinstance(blocker, dict) or blocker.get("state") != "done":
+                return False
+        for gate in ledger.get("gates", []):
+            if (not isinstance(gate, dict)
+                    or set(gate) - {"who", "reason", "recheck_at", "actor", "created_at", "lapse_generation"}
+                    or not isinstance(gate.get("actor"), str)
+                    or not isinstance(gate.get("created_at"), str)):
+                return False
+            due = gate.get("recheck_at")
+            if (not isinstance(due, str) or not due
+                    or not isinstance(gate.get("who"), str) or not gate["who"].strip()
+                    or not isinstance(gate.get("reason"), str) or not gate["reason"].strip()):
+                return False
+            # Validate syntax before using Seeds' canonical string comparison.
+            datetime.fromisoformat(due.replace("Z", "+00:00"))
+            if due > now:
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 @declared_read_operation("unblocked-ids")
 def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
     """SDK-native readiness test on already projected IDs, in bounded batches.
@@ -1270,6 +1312,7 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
     native blocks predicate participates; related/parent links do not gate it.
     """
     result = set()
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
     # A correlated NOT EXISTS costs seconds per batch on a real board (61gx).
     # Return eligibility and active-blocker evidence in one observation instead.
@@ -1294,10 +1337,12 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
                     'FILTER(?bs != "closed" && ?bs != "tombstone") ')
                 for evidence, extra in (("eligible", ""), ("blocked", blocker)):
                     branches.append(
-                        f"{{ GRAPH {_iri(graph)} {{ {candidate}{extra} }} "
+                        f"{{ GRAPH {_iri(graph)} {{ {candidate}{extra} "
+                        f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockerState> ?externalState }} "
+                        f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockedOn> ?externalEdge }} }} "
                         f"BIND({json.dumps(graph)} AS ?graph) "
                         f"BIND({json.dumps(evidence)} AS ?evidence) }}")
-        query = "SELECT DISTINCT ?id ?graph ?evidence WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
+        query = "SELECT DISTINCT ?id ?graph ?evidence ?externalState ?externalEdge WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
         wire = _query(proof, query, timeout)["rows"]
         if len(wire) >= 1000 or any(
             not isinstance(r.get("id"), str) or r["id"] not in expected
@@ -1307,6 +1352,18 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
             raise ValueError("invalid readiness response")
         eligible = {(r["graph"], r["id"]) for r in wire if r["evidence"] == "eligible"}
         blocked = {(r["graph"], r["id"]) for r in wire if r["evidence"] == "blocked"}
+        blocked.update((r["graph"], r["id"]) for r in wire
+                       if (("externalState" in r and not _external_state_ready(r["externalState"], now))
+                           or ("externalEdge" in r and "externalState" not in r)))
+        states = {}
+        for row in wire:
+            if "externalState" in row:
+                key = (row["graph"], row["id"])
+                states.setdefault(key, []).append(row["externalState"])
+        # A repeated row from two evidence branches is normal; two different
+        # declarations are ambiguous and must never authorize continuation.
+        blocked.update(key for key, values in states.items()
+                       if any(value != values[0] for value in values[1:]))
         if not blocked <= eligible:
             raise ValueError("invalid readiness evidence")
         # A blocker in another graph must not suppress an eligible observation.

@@ -988,8 +988,8 @@ class SdTracker(BrTracker):
         proof = self.prove_store()
         rows = owner_rows(proof, None, feed_owners=(owner,),
                           active_only=True, include_waits=True, timeout=self.timeout).exact()
-        # Active status is not proof that technical dependencies are closed.
-        # Reobserve native blocks edges each pass; closure restores eligibility.
+        # Active status proves neither closed dependencies nor a lapsed external
+        # gate. The shared readiness projection reobserves both each pass.
         ready = self._candidate_ready(rows, proof)
         return Answer.complete_read(self._tend_order([r for r in rows if r["id"] in ready]),
                                     how="owner-scoped unblocked haul active anchors")
