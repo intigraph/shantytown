@@ -169,7 +169,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             if state != "unarmed":
                 return state, line  # reconcile only; no new arm is requested
         return serial_landing.admit(
-            root, repo, pr, head, read=serial_read or (lambda _: serial_landing.machine_read(gh=gh, run=run)),
+            root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
             perform=lambda: _enable(repo, pr, head, read_back=read_back, run=run,
                                     dry_run=dry_run), dry_run=dry_run)
     return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)

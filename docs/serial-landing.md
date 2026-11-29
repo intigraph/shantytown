@@ -8,9 +8,13 @@ identity drift and other UNKNOWN results become `approved-waiting`.
 
 The reader uses GitHub main/associated-PR and mergeQueue reads, the service's
 `/version` git SHA, and Prometheus `process_start_time_seconds{job="quipu"}`.
-It brackets the reads with main and served SHA checks. The compiled SHA belongs
-to the immutable serving process; its start time covers the five-minute settle
-plus thirty-minute watch. Metrics credentials use the existing private
+It brackets the reads with main and served SHA checks. A fresh scrape may still
+belong to the previous process, so age alone never admits. The gate persists its
+first observed SHA/start pair under the existing lock, requires that pair to
+remain witnessed for 35 minutes, and requires the actual scrape timestamp to be
+later than that observation. A changed SHA or start resets the witness. Initial
+or missing witness remains waiting; this conservatively covers the five-minute
+settle plus thirty-minute watch. Preview reads never persist a witness. Metrics credentials use the existing private
 `ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE` setting. No new credential or trust root is
 created. The existing hold is selected by `SHANTY_SERIAL_HOLD_FILE`.
 `QUIPU_SERVER` and `SHANTY_SERIAL_METRICS_URL` supply service coordinates; missing

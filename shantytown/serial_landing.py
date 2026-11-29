@@ -59,14 +59,14 @@ def _read(path):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return {"waiting": {}, "reservation": None}
+        return {"waiting": {}, "reservation": None, "serving": None}
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_mode & 0o022 or info.st_size > 256 * 1024):
             raise ValueError("serial landing state is unsafe")
         value = json.loads(stream.read(256 * 1024 + 1))
-    if (not isinstance(value, dict) or set(value) != {"waiting", "reservation"}
+    if (not isinstance(value, dict) or set(value) not in ({"waiting", "reservation"}, {"waiting", "reservation", "serving"})
             or not isinstance(value["waiting"], dict)
             or len(value["waiting"]) > 100
             or any(not _identity(row) or key != str(row["pr"])
@@ -76,6 +76,12 @@ def _read(path):
                 or not isinstance(value["reservation"].get("base"), str)
                 or not SHA.fullmatch(value["reservation"]["base"]))):
         raise ValueError("serial landing state UNKNOWN")
+    witness = value.setdefault("serving", None)
+    if witness is not None and (not isinstance(witness, dict)
+            or not isinstance(witness.get("git_sha"), str) or not SHA.fullmatch(witness["git_sha"])
+            or any(type(witness.get(key)) not in (int, float) or not math.isfinite(witness[key])
+                   or witness[key] <= 0 for key in ("since", "start"))):
+        raise ValueError("serving witness UNKNOWN")
     return value
 
 
@@ -120,7 +126,7 @@ def _locked(root, *, write=True):
         yield path
 
 
-def admit(root, repo, pr, head, *, read, perform, dry_run=False):
+def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None):
     """Hold one cross-process reservation before any remote auto-arm.
 
     A lost effect reply retains custody. Only a trusted fresh snapshot proving
@@ -139,7 +145,10 @@ def admit(root, repo, pr, head, *, read, perform, dry_run=False):
             return "approved-waiting", "approved-waiting: retained head requires manual operator go"
         state["waiting"][str(pr)] = {"pr": pr, "head": head}
         try:
-            snapshot = read(repo) if callable(read) else None
+            snapshot = (read(repo) if callable(read) else
+                        machine(state.get("serving")) if callable(machine) else None)
+            if callable(machine) and isinstance(snapshot, dict):
+                state["serving"] = snapshot.get("witness")
         except Exception:
             snapshot = None
         why = decision(repo, pr, head, snapshot)
@@ -194,7 +203,7 @@ def _http_json(url, *, authorization=None):
         return json.load(response)
 
 
-def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
+def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=None):
     """Read existing machine sources; no writer, poller or automatic enqueue.
 
     Exceptions become UNKNOWN at admit(). Credentials remain inside this reader.
@@ -238,6 +247,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
         merged_pr.update(matching[0])
         return sha
     merge = main()
+    observed_at = now()
     before = get(serving_url + '/version')
     credential = Path(password_file).expanduser().read_text().strip()
     if not credential:
@@ -264,8 +274,8 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
         scraped = sample('timestamp(' + query + ')', at)
         if not all(math.isfinite(v) for v in (at, start, scraped)) or not -1 <= at-scraped <= 90:
             raise ValueError('serving process sample stale')
-        return at, start
-    at, start = process()
+        return at, start, scraped
+    at, start, scraped = process()
     # A stable process cannot change its compiled git SHA. Re-read serving and
     # main identities around the metrics and native queue reads to detect drift.
     answer = run(['gh', 'api', 'graphql', '-f', 'query=' + _QUEUE],
@@ -282,14 +292,29 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
             or (entries.get('pageInfo') or {}).get('hasNextPage') is not False):
         raise ValueError('complete queue UNKNOWN')
     queued = [dict(pr=n['pullRequest']['number'], head=n['pullRequest']['headRefOid']) for n in nodes]
-    after_at, after_start = process()
+    after_at, after_start, after_scraped = process()
     if after_start != start or after_at-at > 90:
         raise ValueError('serving process changed or observation expired')
     after = get(serving_url + '/version')
     if before.get('git_sha') != after.get('git_sha') or main() != merge:
         raise ValueError('serving or main SHA moved')
+    served = after.get('git_sha')
+    if not isinstance(served, str) or not SHA.fullmatch(served):
+        raise ValueError('served SHA UNKNOWN')
+    # A recent scrape can still belong to the previous process. The first
+    # observed SHA/start pair starts a durable 35-minute witness; neither age
+    # nor two immediate version reads can substitute for that observation.
+    bound = (isinstance(witness, dict) and witness.get('git_sha') == served
+             and witness.get('start') == start
+             and type(witness.get('since')) in (int, float)
+             and math.isfinite(witness['since']) and 0 < witness['since'] <= observed_at)
+    if not bound:
+        witness = dict(git_sha=served, since=observed_at, start=start)
+    stable = (bound and at-witness['since'] >= 35*60
+              and scraped > witness['since'] and after_scraped > witness['since']
+              and 0 < start <= at-35*60)
     return dict(repo=REPO, branch='main', complete=True, merge_sha=merge,
                 deployed_sha=after.get('git_sha'), queued=queued, armed=[], order=[],
-                stable=0 < start <= at-35*60, hold=held,
+                stable=stable, witness=witness, hold=held,
                 previous=dict(pr=merged_pr.get('number'), head=(merged_pr.get('head') or {}).get('sha'),
                               state='merged', merge_sha=merge))
