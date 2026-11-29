@@ -1,4 +1,4 @@
-"""Recover an unobserved Codex job start without ever retyping it (aegis-js1 cause 7).
+"""Observe an unobserved Codex job start; never send anything (aegis-js1 cause 7).
 
 About six job launches on 2026-11-29 failed with "Codex submission in <pane>
 not observed; body was not resent". None carried "stranded input remains":
@@ -6,9 +6,9 @@ Codex had taken the body and st stopped watching before the turn became
 visible. Retyping in that state could run a job twice (eph-review-e66f27), so
 nothing here retypes a body that left the composer.
 
-- "stranded input remains": our exact body is still in the composer, which
-  proves it never ran. One more send() submits it; its owned-input path never
-  retypes.
+- "stranded input remains" is NOT handled: between any ownership check and a
+  submit, Codex can consume the body, and a general send() would then type it
+  again (eph-review-d96f17). That variant keeps today's UNVERIFIED.
 - Empty composer: OBSERVE only, for up to `observe` seconds. The launch waited
   for an idle Codex before typing, so a busy Codex or our end marker in the
   transcript means the turn started. Without that evidence, the original
@@ -28,14 +28,13 @@ def recover_unobserved_start(panes, session: str, body: str, marker: str, error,
                              sleep=time.sleep, clock=time.monotonic):
     """Return proof that this body started a turn, or re-raise `error`."""
     from .protocols import SubmissionObserved
-    from .tmux import _codex_owned_input, _codex_submission_busy
+    from .tmux import _codex_submission_busy
     from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     text = str(error)
-    if UNOBSERVED not in text or "body was not resent" not in text:
+    if UNOBSERVED not in text or "body was not resent" not in text or STRANDED in text:
         raise error
+    # Observation only: this function never sends a key or a body.
     screen = panes.capture(session, history=200, attrs=True, timeout=2)
-    if STRANDED in text and _codex_owned_input(screen, body):
-        return panes.send(session, body)
     deadline = clock() + observe
     while True:
         if input_state(screen) not in (INPUT_EMPTY, INPUT_PLACEHOLDER):

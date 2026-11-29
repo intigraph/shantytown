@@ -43,10 +43,24 @@ def call(panes, error, observe=3.0):
                                       clock=clock)
 
 
-def test_a_stranded_body_is_submitted_once_without_retyping(classify):
+def test_a_stranded_body_is_never_resubmitted_or_retyped(classify):
+    """eph-review-d96f17: an owned body can be consumed between check and send."""
     classify.update(owned=True, input=triage.INPUT_QUEUED)
-    panes = Panes("› BODY")
-    assert call(panes, STRANDED) == "observed" and panes.sent == ["BODY"]
+    panes = Panes("› BODY", "› ")
+    with pytest.raises(PaneSubmissionUnverified) as raised:
+        call(panes, STRANDED)
+    assert raised.value is STRANDED and panes.sent == []
+
+
+def test_recovery_never_calls_send_on_any_path(classify):
+    class NoSend(Panes):
+        def send(self, *_a):
+            raise AssertionError("recovery must never send")
+    for screens in (["› "], ["Working"], ["<<END>>"]):
+        try:
+            call(NoSend(*screens), EMPTY)
+        except PaneSubmissionUnverified:
+            pass
 
 
 def test_a_turn_that_becomes_busy_is_observed_with_no_send(classify):
