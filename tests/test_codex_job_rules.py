@@ -296,7 +296,11 @@ def test_task_job_rules_allow_the_exact_read_of_its_own_item():
     # command (`st work item show <own item>`) stopped on an approval prompt.
     body = eph.codex_job_rules(OWN, unattended=False)
     assert OWN_READ in body
-    assert body.count('decision="allow"') == 2
+    # The first task declaration now precedes the item read (aegis-ssx5.6.12).
+    assert ('prefix_rule(pattern=["st", "agent", "stats", "--begin-task", "aegis-x1"], '
+            'decision="allow", justification="st job: declare its own session task")') in body
+    assert '["st", "agent", "spawn", "--report"], decision="allow"' in body
+    assert body.count('decision="allow"') == 3
     assert '"*"' not in body and "aegis-x1*" not in body
 
 
