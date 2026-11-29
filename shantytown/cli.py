@@ -6881,8 +6881,8 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
         try:
             submitted = panes.send(session, attribute(prompt, "st startup"))
         except PaneSubmissionUnverified as unobserved:
-            # aegis-js1 cause 7: resubmit only a body proven stranded, otherwise
-            # observe longer; never retype (codex_start_retry).
+            # aegis-js1 cause 7: observe longer for this launch's end marker;
+            # recovery never sends input (codex_start_retry).
             if job is None or harness_mod.name_for(card, root=a.root) != "codex":
                 raise
             from .codex_start_retry import recover_unobserved_start
