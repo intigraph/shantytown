@@ -9566,9 +9566,19 @@ def _resolve_anchor(a, me, *, require_complete=False, display=None):
     _anchor_tracker = _tracker(a)
     if display is None:
         display = not require_complete
+    from . import ephemeral as eph
+    if eph.is_ephemeral_name(me):
+        # A job runs its ledger seed, which remains owned by the permanent
+        # worker. An owner-plate query would resolve empty and erase the plate
+        # published before launch. Resolve the live binding and current row;
+        # unavailable evidence follows anchor's existing UNKNOWN path.
+        from .job_plate import current_item
+        plate = lambda who: current_item(a.root, who, _anchor_tracker)
+    else:
+        plate = _plate(a, tracker=_anchor_tracker, display=display, snapshot=require_complete,
+                       require_complete=require_complete, owners=[me])
     p = do_anchor(me, registry, panes,
-                  plate=_plate(a, tracker=_anchor_tracker, display=display, snapshot=require_complete,
-                               require_complete=require_complete, owners=[me]),
+                  plate=plate,
                   lead_status=_lead_status(registry, panes),
                   harness=_hn, mcp_preapproved=_mcp)
     return p, _anchor_tracker, registry
