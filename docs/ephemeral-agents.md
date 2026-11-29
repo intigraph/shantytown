@@ -1,5 +1,36 @@
 # Ephemeral agents
 
+## Review to auto-merge
+
+A successful exact-head review enables GitHub auto-merge immediately, even
+while CI is pending. Repositories whose Quipu `repo_review_mode` is `none`
+use the same path for each ready head without recruiting a reviewer.
+The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
+GitHub waits for required checks and uses the repository's merge queue when
+configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
+None of these states is inferred from exit zero alone.
+
+Read-back must bind the repository, PR node, number, base branch and exact head
+to the admitted target, with no partial GraphQL errors. Queue membership needs
+both the queue flag and a nonempty queue-entry ID; merged state needs a full
+commit SHA and no queue entry. An inconsistent or incomplete observation refuses
+acceptance. These are read-only checks on the same auto-merge path.
+
+The controller rechecks the head, open/non-draft state, crew association and
+outstanding change requests. A moved head refuses; review-required repos
+need an approval on the new head, while mode-none repos can arm that head.
+The command's head match is a compare-and-swap at invocation, not an immutable
+future pin: GitHub automatically disarms pushes by users without write access,
+but maintainer pushes still depend on native branch protection to invalidate
+stale approvals. No branch rule or protection is changed by this feature.
+
+New merge-agent spawns and retries are retired. Queued legacy merge tickets
+are retained as dropped with a reason; existing live jobs retain their guarded
+finish/report path. The legacy merge-lane details below describe those jobs,
+not a step callers should start. No release workflow in this repository calls
+that spawn path; Release Please remains on its existing workflow.
+
+
 `st agent spawn --ephemeral` starts a short-lived, supervised agent for one job:
 review a PR, merge a PR, triage a red CI run, or do one small task. The
 administrator or a lead manages these agents, and they report back to the
@@ -232,10 +263,9 @@ st agent spawn --pool status|size N|pause|drain|resume   # see and manage the po
 st agent spawn --stop eph-review-1a2b3c # result "stopped", report, teardown
 st agent spawn --stop q-3f9a1c2b4d5e    # cancel a queued or claimed ticket: moved aside to ephemeral/queue-removed/
 st agent spawn --retry eph-review-1a2b3c   # new agent, same job, attempt+1 (max 3)
-st agent spawn --ephemeral --job merge --item aegis-y --repo owner/name --pr 12 [--head SHA]
 st agent spawn --report --verdict done --summary 'Nonempty result'   # run BY the ephemeral agent
 st agent spawn --report --verdict approve --head SHA --evidence URL --summary 'APPROVE: findings'   # a review job
-st agent spawn --merge --head <sha>     # run BY a merge job: the guarded merge
+st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jobs
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n
 ```
 
@@ -318,12 +348,19 @@ chaski or a timer, as an administrator or lead) recruits the job:
 
 ```
 {"event_id": "<sha256 of repo|pr|head|job>", "repo": "intigraph/quipu", "pr": 1354,
- "head": "<40-hex>", "job": "review|task|merge", "item": "<id or null>",
- "reason": "new-head-unreviewed|changes-requested|green-and-approved|ci-red",
+ "head": "<40-hex>", "job": "review|task|auto-merge", "item": "<id or null>",
+ "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red",
  "observed_at": "<UTC>"}
 ```
 
-Each unseen event becomes exactly
+An `auto-merge` event (`review-satisfied`) is handled directly by code before
+the review-round cap, under administrator/lead authority. Old append-only
+`merge` events take that same path and can never construct spawn arguments.
+A mode-none repository's old review event also takes the direct path.
+Only review/task events recruit an agent. Deployment order: install this
+consumer before the Chaski producer emits the new event kind.
+
+Each unseen review/task event becomes exactly
 `--ephemeral --job J --item I --repo R --pr N --head H --track roadmap`, through
 the same path a typed spawn takes, so the cap, the governor, authority and the
 merge job's own re-verification all apply. It is a local consumer of a file,
@@ -1450,6 +1487,36 @@ the existing own-branch/new-PR flow. The action does not run tests, change trust
 force updates or grant protected UID jobs a publication capability.
 
 
+Auto-merge policy prerequisites: before admission the controller reads the PR's
+actual base branch and repository settings. Disabled auto-merge reports an explicit
+BLOCKED reason for the repository owner (including rikuy and NeuralAmplifier);
+it does not change settings. Without a merge queue, legacy required checks must
+be nonempty and enforced for admins. Missing/unreadable protection, optional-only
+CI, admin bypass, and ruleset-only policies whose bypass coverage is unproved
+refuse admission. This deliberately leaves seeds/shuttle blocked until their
+owners provide enforced checks; approval alone cannot merge pending or red CI.
+Queue branches use GitHub's queue without `--admin`. Quipu's active queue ruleset
+27031319 has no bypass actors, although its legacy checks exempt admins. The
+native CLI contract sends this request through the queue; an actual pending-CI
+Quipu observation remains required before claiming its runtime acceptance.
+See https://cli.github.com/manual/gh_pr_merge .
+
+The explicit `--squash` selects squash history on non-queue repositories;
+queue repositories use the queue's configured method. This is intentional.
+The Chaski scheduled producer has no head-seen cache: a draft emits no event,
+and the next ready observation at the same head emits its first auto-merge action.
+
+
+Same-head redispatch is intentional (aegis-cx2, Dearing c38): a lost reply may
+be followed by another exact-head request if the native read still says unarmed.
+Every request retains the identical `--match-head-commit` pin. GitHub treats a
+second enable/queue/merge for that head as already admitted or refuses it;
+it cannot create a second merge or retarget another head. The controller first
+reads state and, after a nonzero command result, reconciles through the same
+strict identity/head/queue/merge observer. Error text alone never proves admission.
+A durable no-resend ledger is not required under this native idempotence contract;
+a forge response violating that contract invalidates this disposition.
+
 Release bot authors must appear in `[ephemeral].release_bots` (default:
 `github-actions[bot]`, `release-please[bot]`, `release-plz[bot]`; an empty list
 disables the exception). They must have forge type `Bot`, use a `release-please--`
@@ -1463,5 +1530,8 @@ changes must match that package's name and old/new versions in the sibling
 manifest. Dependency versions, ambiguous package identities, duplicate JSON keys,
 and missing file contents are refused. Python `__version__` changes must be literal
 module assignments, with no trailing statements or expressions. Workspace-inherited
-versions without a concrete package version are not admitted. This admits the author only: current-head CI, configured
-review policy and outstanding change requests still apply.
+versions without a concrete package version are not admitted. The shared auto-merge
+controller collects the same immutable content evidence and rereads both head and
+base before admission, using the configured bot list. This admits the author only:
+GitHub required CI, configured review policy and outstanding change requests still
+apply; the retired merge-job compatibility path retains its head-green check.

@@ -17,15 +17,19 @@ def test_approve_report_enqueues_exactly_once_through_reaper(custody, monkeypatc
     rec = dict(name=spec['principal'], job='review', state=eph.LIVE,
                repo=spec['review']['repo'], pr=spec['review']['pr'], head=spec['review']['head'],
                uid_binding={'uid': spec['uid'], 'sha256': 'a' * 64})
-    adapter = root / 'adapter.py'
-    adapter.write_text('''import json,sys,pathlib
-r=json.load(sys.stdin)
-p=pathlib.Path(__file__).with_suffix('.calls')
-p.write_text(p.read_text()+'enqueue\\n' if p.exists() else 'enqueue\\n')
-print(json.dumps(dict(schema=r['schema'],intent=r['intent'],attempt=r['attempt'],state='queued',receipt='native-queue-receipt')))
-''')
+    from test_pr_auto_merge import Forge, HEAD
+    forge = Forge()
+    forge.info["head"]["sha"] = spec["review"]["head"]
+    forge.node["headRefOid"] = spec["review"]["head"]
+    # Scope and signature are checked by the real job_review.confirmed above;
+    # the controller path's native effect is exercised through a local forge.
+    def arm(a, repo, pr, head):
+        from shantytown import pr_auto_merge
+        return pr_auto_merge.arm("o/n", 7, head, gh=forge.gh, run=forge.run,
+                                 verdict={"approved": True})
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
     policy = SimpleNamespace(queue_ttl_minutes=0, review_enqueue_enabled=True,
-                             review_enqueue_command=(sys.executable, str(adapter)))
+                             review_enqueue_command=(sys.executable, "unused-adapter"))
     monkeypatch.setattr(cli.config, 'load_or_default', lambda _: (SimpleNamespace(ephemeral=policy), None))
     monkeypatch.setattr(cli, '_panes', lambda _: SimpleNamespace(exists=lambda _: True))
     monkeypatch.setattr(eph, 'live', lambda _: [rec])
@@ -38,12 +42,12 @@ print(json.dumps(dict(schema=r['schema'],intent=r['intent'],attempt=r['attempt']
     monkeypatch.setattr(cli, '_spawn_end', lambda *a, **kw: endings.append(a))
     for _ in range(2):
         assert cli._spawn_reap(SimpleNamespace(root=root), quiet=True) == cli.OK
-    assert adapter.with_suffix('.calls').read_text() == 'enqueue\n'
-    intent, = directory.glob('*.json')
-    assert json.loads(intent.read_text())['state'] == 'queued'
-    assert len(endings) == 2  # duplicate delivery still permits independent teardown
-    print('two signed APPROVE reports -> adapter calls:', len(adapter.with_suffix('.calls').read_text().splitlines()))
-    print('durable intent state:', json.loads(intent.read_text())['state'])
+    assert len(forge.calls) == 1
+    assert "--auto" in forge.calls[0]
+    assert forge.node["autoMergeRequest"]
+    assert not list(directory.glob("*.json"))  # no separate enqueue intent or merge job
+    assert len(endings) == 2
+
 
 
 @pytest.mark.parametrize('fault', ['off', 'changes', 'unsigned', 'wrong-head', 'controller'])

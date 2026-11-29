@@ -1282,7 +1282,7 @@ def test_verified_administrator_cannot_report_as_a_job_by_changing_cwd(store, mo
 
 def test_unattended_gate_defaults_off_and_refuses_before_retry_releases_lane(store, capsys):
     root, panes, launched = store
-    rec = _rec(root, job='merge', repo='o/n', pr=1, state=eph.LIVE)
+    rec = _rec(root, job='task', repo='o/n', pr=1, state=eph.LIVE)
     (root / 'shantytown.toml').write_text('[ephemeral]\nmax_agents = 2\nunattended = true\n')
     assert config.load(root).ephemeral.unattended_uid_ready is False
     assert _st(root, '--retry', rec['name']) == cli.REFUSED
@@ -1408,7 +1408,7 @@ def test_uid_admission_failure_precedes_retry_lane_release_and_all_launch_effect
     from shantytown import job_launch
     from shantytown.actor_identity import IdentityError
     root, panes, launched = store
-    rec = _rec(root, job='merge', repo='o/n', pr=1, state=eph.LIVE)
+    rec = _rec(root, job='task', repo='o/n', pr=1, state=eph.LIVE)
     (root / 'shantytown.toml').write_text('[ephemeral]\nmax_agents = 2\nunattended = true\n'
                                          'unattended_uid_ready = true\nrequire_verified_identity = true\n')
     before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
@@ -1424,7 +1424,7 @@ def test_uid_admission_failure_precedes_retry_lane_release_and_all_launch_effect
 def test_successful_uid_probe_still_cannot_release_a_live_isolated_retry_lane(store, monkeypatch):
     from shantytown import job_launch
     root, panes, launched = store
-    rec = _rec(root, job='merge', repo='o/n', pr=1, state=eph.LIVE)
+    rec = _rec(root, job='task', repo='o/n', pr=1, state=eph.LIVE)
     (root / 'shantytown.toml').write_text('[ephemeral]\nmax_agents = 2\nunattended = true\n'
                                          'unattended_uid_ready = true\nrequire_verified_identity = true\n')
     checked = []
@@ -3280,59 +3280,33 @@ def merge_store(store, monkeypatch):
     return store
 
 
-def test_a_merge_spawn_while_the_lane_is_held_queues_instead_of_failing(merge_store, capsys):
+def test_new_merge_jobs_are_retired_without_launch_or_ticket(merge_store, capsys):
     root, _panes, launched = merge_store
-    assert _merge_spawn(root, 5) == cli.OK
-    (first,) = eph.live(root)
-    capsys.readouterr()
-    assert _merge_spawn(root, 6, item="it-2") == cli.OK
-    out = capsys.readouterr().out
-    assert "QUEUED q-" in out and "held by " + first["name"] in out
-    (t,) = eph.tickets(root)
-    assert t["pr"] == 6 and t["state"] == eph.QUEUED and len(launched) == 1
-
-
-def test_a_second_merge_spawn_for_the_same_pr_refuses_naming_the_holder(merge_store, capsys):
-    root, _panes, launched = merge_store
-    assert _merge_spawn(root, 5) == cli.OK
-    (first,) = eph.live(root)
-    assert _merge_spawn(root, 5, item="it-2") == cli.REFUSED
-    err = capsys.readouterr().err
-    assert "o/n#5 already has a merge job: " + first["name"] in err
-    assert eph.tickets(root) == [] and len(launched) == 1
-    assert _merge_spawn(root, 6, item="it-2") == cli.OK      # queued behind the lane
-    assert _merge_spawn(root, 6, item="it-3") == cli.REFUSED  # the queued ticket holds #6
-    assert "o/n#6 already has a merge job: q-" in capsys.readouterr().err
-    assert len(eph.tickets(root)) == 1
-
-
-@pytest.mark.parametrize("verdict", ["merged", "enqueued"])
-def test_a_merge_spawn_for_a_pr_already_merged_or_queued_launches_nothing(
-        merge_store, monkeypatch, capsys, verdict):
-    root, _panes, launched = merge_store
-    monkeypatch.setattr(cli, "_spawn_merge_outcome",
-                        lambda repo, pr, head, **k: (verdict, f"{verdict} {repo}#{pr} at head {head}"))
     assert _merge_spawn(root, 5) == cli.REFUSED
-    assert f"{verdict} o/n#5" in capsys.readouterr().err
-    assert eph.records(root) == [] and eph.tickets(root) == [] and launched == []
+    assert "retired" in capsys.readouterr().err
+    assert launched == [] and eph.live(root) == [] and eph.tickets(root) == []
 
 
-def test_the_drain_keeps_a_lane_waiting_ticket_and_launches_the_next(merge_store, capsys):
+def test_retired_merge_retry_preserves_inflight_original(merge_store, capsys):
     root, _panes, launched = merge_store
-    assert _merge_spawn(root, 5) == cli.OK                                  # holds the lane
-    assert _merge_spawn(root, 6, item="it-2") == cli.OK                     # waits on it
-    for item in ("it-7", "it-8", "it-9"):                                   # 2 live, 1 over cap
-        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
-    assert len(eph.live(root)) == 3 and len(eph.tickets(root)) == 2
-    (task,) = [r for r in eph.live(root) if r.get("item") == "it-7"]
-    capsys.readouterr()
-    assert _st(root, "--stop", task["name"]) == cli.OK
-    _st(root, "--drain")
-    err = capsys.readouterr().err
-    left = {t["item"]: t for t in eph.tickets(root)}
-    assert list(left) == ["it-2"] and left["it-2"]["state"] == eph.QUEUED   # kept, NOT dropped
-    assert "kept queued" in err and "dropped" not in err
-    assert {r["item"] for r in eph.live(root)} == {"it-1", "it-8", "it-9"}  # the task launched
+    original = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
+    assert _st(root, "--retry", original["name"]) == cli.REFUSED
+    assert "retired" in capsys.readouterr().err
+    assert eph.read(root, original["name"])["state"] == eph.LIVE
+    assert launched == [] and eph.tickets(root) == []
+
+
+def test_queue_drops_legacy_merge_ticket_but_launches_task(merge_store):
+    root, _panes, launched = merge_store
+    ticket = eph.ticket_for(eph.Request("merge", "it-2", repo="o/n", pr=6, head="a"*40),
+                            harness="claude", priority=1, requester="boss", now=NOW)
+    eph.enqueue(root, ticket)
+    assert _st(root, "--drain") == cli.OK
+    assert not eph.tickets(root) and not launched
+    assert "merge jobs retired" in eph.dropped(root, __import__("time").time())[0]["reason"]
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-7") == cli.OK
+    assert len(launched) == 1
+
 
 def test_nothing_is_queued_for_a_closed_item(store, monkeypatch, capsys):
     root, _panes, launched = store

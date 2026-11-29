@@ -23,14 +23,15 @@ import re
 from contextlib import contextmanager
 from pathlib import Path
 
-JOBS = ("review", "task", "merge")
-REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-red")
+JOBS = ("review", "task", "auto-merge", "merge")
+REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-red", "review-satisfied")
 # Which reasons may recruit which job. A line pairing `merge` with `ci-red` is
 # an emitter bug, and acting on it would merge on a red head.
 JOB_REASONS = {
     "review": ("new-head-unreviewed",),
     "task": ("changes-requested", "ci-red"),
-    "merge": ("green-and-approved",),
+    "merge": ("green-and-approved",),  # old append-only producer records
+    "auto-merge": ("review-satisfied",),
 }
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -316,6 +317,8 @@ def lock(root):
 
 def argv(ev: dict, track: str = "roadmap") -> list[str]:
     """The spawn this event asks for, exactly the contract's flags."""
+    if ev["job"] in ("merge", "auto-merge"):
+        raise ValueError("merge events are handled by GitHub auto-merge, never spawned")
     return ["--ephemeral", "--job", ev["job"], "--item", ev["item"],
             "--repo", ev["repo"], "--pr", str(ev["pr"]), "--head", ev["head"],
             "--track", track]

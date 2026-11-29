@@ -1,0 +1,144 @@
+"""Review completion hands the CI wait to GitHub, without a merge agent."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from urllib.parse import quote
+
+from . import ephemeral as eph
+
+_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { nameWithOwner pullRequest(number: $number) {
+    id number baseRefName state merged mergedAt headRefOid mergeCommit { oid }
+    autoMergeRequest { enabledAt } isInMergeQueue
+    mergeQueueEntry { id position enqueuedAt state }
+  } }
+}"""
+
+
+def observe(repo, pr, head, *, run, node_id, branch):
+    owner, name = repo.split("/", 1)
+    r = run(["gh", "api", "graphql", "-f", f"query={_QUERY}",
+             "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
+            capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise eph.Refused("auto-merge read-back unavailable: " + (r.stderr or "")[:200])
+    answer = json.loads(r.stdout)
+    repository = (answer.get("data") or {}).get("repository") or {}
+    node = repository.get("pullRequest")
+    if (answer.get("errors") or repository.get("nameWithOwner") != repo
+            or not isinstance(node, dict) or node.get("headRefOid") != head
+            or node.get("id") != node_id or type(node.get("number")) is not int
+            or node["number"] != pr or node.get("baseRefName") != branch
+            or type(node.get("merged")) is not bool
+            or type(node.get("isInMergeQueue")) is not bool):
+        raise eph.Refused("auto-merge read-back identity/head moved or is unproved")
+    if node.get("state") == "CLOSED" and node.get("merged") is False:
+        raise eph.Refused("auto-merge PR is closed")
+    if node.get("merged") is True:
+        sha = (node.get("mergeCommit") or {}).get("oid")
+        if (node.get("state") != "MERGED" or not isinstance(sha, str)
+                or not re.fullmatch('[0-9a-f]{40}', sha) or node["isInMergeQueue"]
+                or node.get("mergeQueueEntry") is not None):
+            raise eph.Refused("auto-merge merged read-back is unproved")
+        return "merged", eph.merge_outcome(node, repo, pr, head)[1]
+    entry = node.get("mergeQueueEntry")
+    entry_id = entry.get("id") if isinstance(entry, dict) else None
+    if (node.get("state") != "OPEN"
+            or node["isInMergeQueue"] != bool(isinstance(entry_id, str) and 0 < len(entry_id) <= 512)
+            or (not node["isInMergeQueue"] and entry is not None)):
+        raise eph.Refused("auto-merge queue read-back is inconsistent")
+    if node["isInMergeQueue"]:
+        return "enqueued", eph.merge_outcome(node, repo, pr, head)[1] + f"; entry {entry_id}"
+    request = node.get("autoMergeRequest")
+    if request is not None and (not isinstance(request, dict)
+            or not isinstance(request.get("enabledAt"), str) or not request["enabledAt"]):
+        raise eph.Refused("auto-merge enabled read-back is incomplete")
+    if request is not None:
+        return "auto-merge", f"auto-merge enabled for {repo}#{pr}@{head}; waiting on GitHub requirements"
+    return "unarmed", f"{repo}#{pr}@{head}: auto-merge is not enabled"
+
+
+def admission_policy(repo, info, *, gh):
+    """Never turn optional CI into an immediate merge at approval."""
+    try:
+        settings = gh(f"repos/{repo}")
+        if settings.get("allow_auto_merge") is not True:
+            raise eph.Refused("BLOCKED: repository auto-merge is disabled; repository owner must enable it")
+        branch = (info.get("base") or {}).get("ref")
+        if not isinstance(branch, str) or not branch:
+            raise eph.Refused("BLOCKED: base branch is unproved")
+        branch = quote(branch, safe="")
+        rules = gh(f"repos/{repo}/rules/branches/{branch}")
+        if not isinstance(rules, list) or len(rules) >= 100:
+            raise eph.Refused("BLOCKED: complete base branch rules are unproved")
+        if any(r.get("type") == "merge_queue" for r in rules):
+            return  # Native queue owns admission; never use --admin.
+        protection = gh(f"repos/{repo}/branches/{branch}/protection")
+        required = protection.get("required_status_checks") or {}
+        checks = required.get("checks") or required.get("contexts") or []
+        # Conservative for legacy protection: operator credentials may be admin.
+        # A ruleset-only setup needs a separately proved bypass policy, not a guess.
+        if not checks or (protection.get("enforce_admins") or {}).get("enabled") is not True:
+            raise eph.Refused("BLOCKED: no required checks enforced for admins and no merge queue; refusing optional-CI merge")
+    except eph.Refused:
+        raise
+    except Exception as exc:
+        raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
+
+
+def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
+        run=subprocess.run, dry_run=False, release_bots=None):
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    node_id = info.get("node_id")
+    branch = (info.get("base") or {}).get("ref")
+    if (type(info.get("number")) is not int or info["number"] != pr
+            or not isinstance(node_id, str) or not node_id
+            or not isinstance(branch, str) or not branch):
+        raise eph.Refused("auto-merge target node/number/base is unproved")
+    def read_back():
+        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    if not isinstance(reviews, list) or len(reviews) >= 100:
+        raise eph.Refused("complete review history is unproved")
+    if info.get("merged") and (info.get("head") or {}).get("sha") == head:
+        return read_back()
+    from .release_author import DEFAULT_BOTS, release_identity, release_contents
+    bots = DEFAULT_BOTS if release_bots is None else release_bots
+    release_files = None
+    if release_identity(info, repo, bots):
+        try:
+            release_files = release_contents(
+                info, gh(f"repos/{repo}/pulls/{pr}/files?per_page=100"), repo, gh)
+        except (RuntimeError, AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+            raise eph.Refused("release metadata contents are unproved") from exc
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("head") or {}).get("sha") != head:
+            raise eph.Refused("the PR head moved while reading release files")
+        if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
+            raise eph.Refused("the PR base moved while reading release files")
+    if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
+                                  repo=repo, release_files=release_files, release_bots=bots):
+        raise eph.Refused(why)
+    admission_policy(repo, info, gh=gh)
+    if dry_run:
+        return "dry-run", f"would enable auto-merge for {repo}#{pr}@{head}"
+    state, line = read_back()
+    if state != "unarmed":
+        return state, line
+    # --auto lets GitHub wait for required checks and select its merge queue.
+    # --match-head-commit prevents a race between our read and this request.
+    r = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--auto", "--squash",
+             "--match-head-commit", head], capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        # A repeated request may lose the race to an earlier accepted request.
+        # Reconcile by the same strict observer; error text is not admission.
+        state, line = read_back()
+        if state != "unarmed":
+            return state, line + "; reconciled after nonzero command result"
+        raise eph.Refused("GitHub refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
+    state, line = read_back()
+    if state == "unarmed":
+        raise eph.Refused(line + "; exit 0 alone does not prove admission")
+    return state, line
