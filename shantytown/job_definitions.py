@@ -90,6 +90,12 @@ def resolve(kind, *, expected=None, runner=None):
         if (not isinstance(raw['initial'], str) or not isinstance(raw['terminal'], list)
                 or not isinstance(raw['transitions'], list) or not raw['transitions']):
             raise DefinitionUnavailable('Quipu definition state machine malformed')
+        # A valid digest authenticates content, not its shape. Refuse before a
+        # signer starts a run that next_state cannot safely fold.
+        if any(not isinstance(t, dict) or any(
+                not isinstance(t.get(field), str) or not t[field]
+                for field in ('step', 'from', 'to')) for t in raw['transitions']):
+            raise DefinitionUnavailable('Quipu definition state machine malformed')
         return raw, digest
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError) as exc:
         if isinstance(exc, DefinitionUnavailable):

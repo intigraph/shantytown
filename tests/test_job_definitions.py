@@ -96,3 +96,28 @@ def test_resolver_process_output_and_deadline_are_bounded():
         with pytest.raises(subprocess.TimeoutExpired):
             jd._bounded_run([sys.executable,'-c','import time; time.sleep(10)'],
                             stdout=output,stderr=errors,timeout=.1)
+
+
+@pytest.mark.parametrize('transition', [
+    None, [], 'claim', {},
+    {'from': 'spawned', 'to': 'claimed'},
+    {'step': 'claim', 'to': 'claimed'},
+    {'step': 'claim', 'from': 'spawned'},
+    *[{'step': 'claim', 'from': 'spawned', 'to': 'claimed', field: value}
+      for field in ('step', 'from', 'to') for value in (None, 1, [], '')],
+])
+def test_malformed_transition_refuses_before_signer_and_records_error(monkeypatch, transition):
+    reply = fixture()
+    reply['definition']['transitions'] = [transition]
+    reply['digest'] = hashlib.sha256(json.dumps(
+        reply['definition'], sort_keys=True, separators=(',', ':'),
+        ensure_ascii=True).encode()).hexdigest()
+    monkeypatch.setattr(jd, '_bounded_run', runner(reply))
+    calls = []
+    class Signer:
+        identity = 'test'
+        def start(self, *args): calls.append('start')
+    entry = jr.begin({'name': 'eph-task-test', 'job': 'task'}, Signer())
+    assert calls == []
+    assert entry['state'] is None
+    assert entry['error'] == 'start refused: Quipu definition state machine malformed'
