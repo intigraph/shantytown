@@ -1654,11 +1654,12 @@ existing admission rules.
 
 ## Unobserved Codex job start (aegis-js1)
 
-A Codex job launch whose first submission ends "not observed; body was not
-resent" gets one retry, and only when the pane proves the body did not land
-(`shantytown/codex_start_retry.py`). If our exact body is stranded in the
-composer, `send()` submits it once without retyping it. If the composer is empty,
-Codex is idle, and the startup end marker is nowhere in 200 lines of history, the
-body is typed once more. In every other case, such as a visible marker, busy
-Codex or someone else's text, the original UNVERIFIED stands and nothing is
-resent. Other UNVERIFIED variants are never retried here.
+A Codex job launch whose first submission ends "not observed; ... body was not
+resent" is recovered without ever retyping the body
+(`shantytown/codex_start_retry.py`). When the error says "stranded input remains"
+and our exact body is still in the composer, `send()` submits it once; that path
+never retypes. With an empty composer, st only observes for up to 30 s more. The
+launch waited for an idle Codex before typing, so a busy Codex or our end marker
+in the transcript proves the turn started. Without that evidence, the original
+UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
+marker may be wrapped or out of the captured history), so st never resends it.

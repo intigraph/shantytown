@@ -1,89 +1,92 @@
-"""aegis-js1 cause 7: retry an unobserved Codex job start only when provably undelivered."""
+"""aegis-js1 cause 7: recover an unobserved Codex job start without ever retyping it."""
 import pytest
 
 from shantytown import codex_start_retry as r
 from shantytown import tmux, triage
+from shantytown.protocols import SubmissionObserved
 from shantytown.tmux import PaneSubmissionUnverified
 
-UNOBSERVED = PaneSubmissionUnverified(
-    "UNVERIFIED: Codex submission in st-eph-task-x not observed; body was not resent, "
-    "check delivery before retrying")
+# The exact production strings (tmux.py, Tmux.send).
+EMPTY = PaneSubmissionUnverified(
+    "UNVERIFIED: Codex submission in st-eph-task-x not observed; "
+    "body was not resent, check delivery before retrying")
+STRANDED = PaneSubmissionUnverified(
+    "UNVERIFIED: Codex submission in st-eph-task-x not observed; stranded input remains; "
+    "body was not resent, check delivery before retrying")
 
 
 class Panes:
-    def __init__(self, screen):
-        self.screen, self.sent = screen, []
+    def __init__(self, *screens):
+        self.screens, self.sent = list(screens), []
 
     def capture(self, *_a, **_k):
-        return self.screen
+        return self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
 
     def send(self, session, body):
-        self.sent.append((session, body))
+        self.sent.append(body)
         return "observed"
 
 
 @pytest.fixture
 def classify(monkeypatch):
-    state = dict(owned=False, busy=False, input=triage.INPUT_EMPTY)
+    state = dict(owned=False, input=triage.INPUT_EMPTY)
     monkeypatch.setattr(tmux, "_codex_owned_input", lambda s, t: state["owned"])
-    monkeypatch.setattr(tmux, "_codex_submission_busy", lambda s: state["busy"])
+    monkeypatch.setattr(tmux, "_codex_submission_busy", lambda s: "Working" in s)
     monkeypatch.setattr(triage, "input_state", lambda s: state["input"])
     return state
 
 
-def call(panes, error=UNOBSERVED):
-    return r.retry_unobserved_start(panes, "st-eph-task-x", "BODY", "<<END-MARK>>", error,
-                                    sleep=lambda _s: None)
+def call(panes, error, observe=3.0):
+    clock = iter(range(0, 1000)).__next__
+    return r.recover_unobserved_start(panes, "st-eph-task-x", "BODY", "<<END>>", error,
+                                      observe=observe, poll=1, sleep=lambda _s: None,
+                                      clock=clock)
 
 
-def test_body_stranded_in_composer_is_submitted_once(classify):
+def test_a_stranded_body_is_submitted_once_without_retyping(classify):
     classify.update(owned=True, input=triage.INPUT_QUEUED)
     panes = Panes("› BODY")
-    assert call(panes) == "observed" and panes.sent == [("st-eph-task-x", "BODY")]
+    assert call(panes, STRANDED) == "observed" and panes.sent == ["BODY"]
 
 
-def test_empty_idle_pane_with_no_marker_retypes_once(classify):
+def test_a_turn_that_becomes_busy_is_observed_with_no_send(classify):
+    panes = Panes("› ", "› ", "Working (3s)")
+    result = call(panes, EMPTY)
+    assert isinstance(result, SubmissionObserved) and result.matches("st-eph-task-x", "BODY")
+    assert panes.sent == []
+
+
+def test_the_marker_in_the_transcript_is_observed_with_no_send(classify):
+    panes = Panes("<<END>>\n› ")
+    assert isinstance(call(panes, EMPTY), SubmissionObserved) and panes.sent == []
+
+
+def test_a_consumed_body_with_no_visible_marker_is_never_retyped(classify):
+    """eph-review-e66f27 negative control: an empty idle pane does not prove non-delivery."""
     panes = Panes("› ")
-    assert call(panes) == "observed" and len(panes.sent) == 1
-
-
-def test_marker_in_history_never_resends(classify):
-    panes = Panes("... <<END-MARK>> ...\n› ")
-    with pytest.raises(PaneSubmissionUnverified):
-        call(panes)
-    assert panes.sent == []
-
-
-def test_busy_codex_never_resends(classify):
-    classify.update(busy=True)
-    panes = Panes("Working")
-    with pytest.raises(PaneSubmissionUnverified):
-        call(panes)
-    assert panes.sent == []
-
-
-def test_someone_elses_text_in_composer_never_resends(classify):
-    classify.update(owned=False, input=triage.INPUT_QUEUED)
-    panes = Panes("› other text")
-    with pytest.raises(PaneSubmissionUnverified):
-        call(panes)
-    assert panes.sent == []
-
-
-def test_other_unverified_variants_are_not_retried(classify):
-    panes = Panes("› ")
-    other = PaneSubmissionUnverified("UNVERIFIED: empty composer in p not confirmed; nothing added")
     with pytest.raises(PaneSubmissionUnverified) as raised:
-        call(panes, other)
-    assert raised.value is other and panes.sent == []
+        call(panes, EMPTY)
+    assert raised.value is EMPTY and panes.sent == []
 
 
-def test_a_failed_retry_is_not_retried_again(classify):
-    class Failing(Panes):
-        def send(self, session, body):
-            self.sent.append(body)
-            raise UNOBSERVED
-    panes = Failing("› ")
+def test_empty_composer_message_never_takes_the_stranded_path(classify):
+    classify.update(owned=True, input=triage.INPUT_QUEUED)   # even if the screen looks owned
+    panes = Panes("› BODY")
     with pytest.raises(PaneSubmissionUnverified):
-        call(panes)
-    assert len(panes.sent) == 1
+        call(panes, EMPTY)
+    assert panes.sent == []
+
+
+def test_someone_elses_text_is_never_acted_on(classify):
+    classify.update(input=triage.INPUT_QUEUED)
+    panes = Panes("› other")
+    with pytest.raises(PaneSubmissionUnverified):
+        call(panes, STRANDED)
+    assert panes.sent == []
+
+
+def test_other_unverified_variants_are_not_handled(classify):
+    other = PaneSubmissionUnverified("UNVERIFIED: Codex queued input in p; not delivered")
+    with pytest.raises(PaneSubmissionUnverified) as raised:
+        call(Panes("› "), other)
+    assert raised.value is other
