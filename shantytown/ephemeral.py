@@ -1557,6 +1557,51 @@ JOB_TOOL_ENV = {"XDG_RUNTIME_DIR": "run", "ANSIBLE_LOCAL_TEMP": "ansible-local",
                 "ANSIBLE_REMOTE_TEMP": "ansible-remote", "UV_CACHE_DIR": "uv-cache"}
 
 
+def _private_dir_at(parent_fd: int, name: str) -> int:
+    """Open (creating if absent) one owner-only directory under parent_fd, never via a symlink."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as error:
+        raise Refused(f"job tool dir {name!r} is not a plain directory ({error.strerror}); "
+                      "refusing to launch through it") from None
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid():
+        os.close(fd)
+        raise Refused(f"job tool dir {name!r} is owned by uid {st.st_uid}; refusing to launch")
+    import stat
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.fchmod(fd, 0o700)
+    return fd
+
+
+def make_job_tool_dirs(workspace, directories) -> None:
+    """Create .work/job-env/<leaf> under the workspace, component by component.
+
+    Every component is opened with O_NOFOLLOW relative to its parent's
+    descriptor, so a symlinked .work, job-env or leaf refuses the launch rather
+    than redirecting it outside the worktree. Each directory st owns here ends
+    0700 even if it already existed with a wider mode (eph-review-22f9e7).
+    """
+    root = os.open(str(workspace), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        work = _private_dir_at(root, ".work")
+        try:
+            env = _private_dir_at(work, "job-env")
+            try:
+                for directory in directories:
+                    os.close(_private_dir_at(env, Path(directory).name))
+            finally:
+                os.close(env)
+        finally:
+            os.close(work)
+    finally:
+        os.close(root)
+
+
 def codex_job_tool_env(rec: dict) -> dict:
     """Job-local tool-shell directories, or {} when the path would need quoting."""
     workspace = rec.get("workspace")
@@ -1647,8 +1692,8 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
         return None
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     (cache / "shantytown" / "read-budget-v1").mkdir(mode=0o700, parents=True, exist_ok=True)
-    for directory in codex_job_tool_env(rec).values():
-        Path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if env := codex_job_tool_env(rec):
+        make_job_tool_dirs(rec["workspace"], env.values())
     path = Path(home) / CODEX_SANDBOX_FILE
     for p in (Path(home), path):
         if p.is_symlink():

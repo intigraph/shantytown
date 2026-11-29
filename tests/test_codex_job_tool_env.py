@@ -60,3 +60,34 @@ def test_writing_the_sandbox_creates_owner_only_tool_dirs(tmp_path, monkeypatch)
     eph.write_codex_job_sandbox(rec, home, unattended=False, cache_home=tmp_path / "cache")
     for directory in eph.codex_job_tool_env(rec).values():
         assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700, directory
+
+
+def test_an_existing_permissive_tool_dir_is_tightened_to_0700(tmp_path):
+    rec = _rec(tmp_path)
+    run = tmp_path / "ws" / ".work" / "job-env" / "run"
+    run.mkdir(parents=True)
+    os.chmod(run, 0o755)
+    os.chmod(run.parent, 0o755)
+    eph.make_job_tool_dirs(rec["workspace"], eph.codex_job_tool_env(rec).values())
+    assert stat.S_IMODE(os.stat(run).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(run.parent).st_mode) == 0o700
+
+
+@pytest.mark.parametrize("link", [".work", ".work/job-env", ".work/job-env/run"])
+def test_a_symlink_anywhere_in_the_chain_refuses(tmp_path, link):
+    rec = _rec(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = tmp_path / "ws" / link
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(outside)
+    with pytest.raises(eph.Refused):
+        eph.make_job_tool_dirs(rec["workspace"], eph.codex_job_tool_env(rec).values())
+    assert list(outside.iterdir()) == []
+
+
+def test_a_regular_file_in_place_of_a_dir_refuses(tmp_path):
+    rec = _rec(tmp_path)
+    (tmp_path / "ws" / ".work").write_text("x")
+    with pytest.raises(eph.Refused):
+        eph.make_job_tool_dirs(rec["workspace"], eph.codex_job_tool_env(rec).values())
