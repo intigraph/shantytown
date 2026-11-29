@@ -696,10 +696,17 @@ its gh credentials.
 
 **Enabling (not done here).** Register a committed graph for the records
 and set `verdict_graph`. Run one review to generate the key, then have a human
-pin its public key with sudo in `/etc/shantytown/verdict-signers.json` and
-write an `aegis:VerifierRegistration` in ROOT (`aegis:verifier` = the signer
-id, `aegis:publicKey` = the key's public half, `aegis:attests
-"github-pr-gate-approval"`). Set `lane_release` when chaski's receiver runs.
+pin its public key with sudo in `/etc/shantytown/verdict-signers.json`.
+`st agent spawn --pool status` reconciles validated operator pins into missing
+`aegis:VerifierRegistration` nodes in ROOT through the governed write path and
+verifies read-back (`aegis:verifier` = signer id, `aegis:publicKey` = public
+key, `aegis:attests "github-pr-gate-approval"`). Existing conflicting keys or
+registrations lacking that attestation require operator action; st never
+rotates them automatically. `--dry-run` reads and prints the proposed registration.
+A failed write or unproved read-back returns exit 2. Registration does not
+establish trust: trust-root endorsement remains a separate human-only action,
+and st never writes `trustTier` or a registry amendment. Set `lane_release`
+when chaski's receiver runs.
 
 ## One Shuttle run per job (aegis-za4f.19.1)
 

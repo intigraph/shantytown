@@ -5186,6 +5186,18 @@ def _spawn_pool(a, cfg, actor) -> int:
     if action == "status" and not rest:
         for line in eph.pool_status(a.root, policy, cfg.ephemeral.max_agents, now):
             print("  " + line)
+        from . import gate_verdict as gv
+        pins = gv.trusted_signers()
+        if pins:
+            try:
+                for line in gv.reconcile_signers(quipu=_spawn_quipu(a), signers=pins,
+                                                 dry_run=a.dry_run):
+                    print("  " + line)
+            except (gv.VerdictError, RuntimeError, OSError, ValueError) as exc:
+                from .quipu import safe_write_diagnostic
+                print("  verdict signer registration UNKNOWN: " + safe_write_diagnostic(str(exc)),
+                      file=sys.stderr)
+                return CANNOT_TELL
         return OK
     if action == "size" and len(rest) == 1:
         if rest[0] == "config":
