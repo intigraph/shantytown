@@ -987,7 +987,7 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
 # the server log. The halving below stays as the fallback if the limit drops.
 # Derived, not hand-set: cost = subjects x 2 graphs x (FIELDS + notes) x 6 + 4,
 # so adding a field (seeds:lane, aegis-6vto.4) cannot silently push the first
-# attempt over the limit again. 21 fields gave 16; 22 give 15.
+# attempt over the limit again.
 _STRUCTURAL_LIMIT = 4096
 DEFERRED_FIELD_BATCH = (_STRUCTURAL_LIMIT - 4) // (2 * (len(FIELDS) + 1) * 6)
 
