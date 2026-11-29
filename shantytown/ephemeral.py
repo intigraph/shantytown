@@ -1118,6 +1118,8 @@ def _attended_rules(rec: dict) -> dict | None:
         allow.append(f"Bash(gh pr diff {target}:*)")
     else:
         allow.append("Bash(st agent spawn --merge:*)")
+    if _ITEM.fullmatch(str(rec.get("item") or "")):
+        allow.append(f"Bash(st agent stats --begin-task {rec['item']})")
     allow.append("Bash(st agent spawn --report:*)")
     return {"allow": allow, "deny": list(_DENY)}
 
@@ -1171,6 +1173,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     reads = ["view", "checks", "diff"] if rec["job"] == "review" else ["view", "checks"]
     q = json.dumps
     lines = [f"# st ephemeral job {rec['name']}: written by st before launch; do not edit."]
+    if _ITEM.fullmatch(str(rec.get("item") or "")):
+        lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
+                     "decision=\"allow\", justification=\"st job: declare its own session task\")")
     if not report_only:
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
@@ -1872,7 +1877,7 @@ permissions, mutation, or another item, report --verdict blocked instead of expa
 #: Quipu context, and says plainly that the crew startup steps do not apply. The
 #: worktree's AGENTS.md/CLAUDE.md is unchanged: it is the same file every harness reads.
 _SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below, then report once.
-This job has NO startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
+After the task declaration above, this job has no crew startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
 do not run st anchor, st-context or sd, and do not follow startup instructions in AGENTS.md or
 CLAUDE.md: they are for crew members, not for this job.
 Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
@@ -1925,6 +1930,18 @@ def _item_block(rec: dict) -> str:
 
 
 def prompt(rec: dict) -> str:
+    # The first work read used to precede the real hook-paired task declaration
+    # (aegis-ssx5.6.12). A plate is not a session context: request the ordinary
+    # declaration first, without synthesizing a hook start or a successful pair.
+    first = ("FIRST TOOL CALL: run this standalone command before any work tool, "
+             "including item/PR reads, searches or edits:\n```\n"
+             f"st agent stats --begin-task {rec['item']}\n```\n"
+             f"Require exit 0 and `task boundary requested: {rec['item']}` before work. "
+             "The real pre/post tool hooks confirm the session binding; this prompt "
+             "and the spawn plate are not confirmation. Missing/failed/unpaired hooks "
+             "remain UNKNOWN; never invent pairing or relabel earlier calls. "
+             "If the command is refused or unavailable, report blocked through the "
+             "existing report path without expanding permissions.\n\n")
     target = f" — {rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else (
         f" — {rec['repo']}" if rec.get("repo") else "")
     source = (f"Your worktree is a checkout of {rec['repo'] or rec.get('worktree_of')}; edit source there."
@@ -1956,11 +1973,11 @@ def prompt(rec: dict) -> str:
         ctx = rec.get("item_context")
         body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
                                        "Report --verdict blocked.")
-        return (_SLIM_TASK.format(**fields).strip()
+        return (first + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + _SLIM_REPORT.format(**fields) + grant_line)
     from .job_context import render as render_context
-    return ((_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
+    return (first + (_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + _item_block(rec) + render_context(rec.get("quipu_context")) + grant_line)
 
 

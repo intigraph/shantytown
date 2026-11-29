@@ -104,6 +104,16 @@ do not prove a deployed event-to-review launch.
 
 ## Spawn attribution
 
+Every job prompt begins with a standalone `st agent stats --begin-task <item>`
+before work tools, including item/PR reads. This also applies to the slim task
+prompt. Attended allowlists admit that local declaration for the exact job item;
+protected profiles retain their existing permissions and report blocked if it is
+unavailable. The actual successful pre/post hook pair establishes the session
+context. A prompt, spawn plate or printed marker alone does not prove pairing.
+Missing, failed, foreign and future contexts stay UNKNOWN, and earlier records
+are never relabelled. Hooks remain observation-only; natural installed evidence
+is still required to establish coverage, including the declaration control itself.
+
 After writing the job ledger, spawn publishes `crew/<job>/plate.json` before
 launching the harness. It carries the job's item, `source: "spawn"`, the revision
 and transaction available from the existing item read, and the job's session

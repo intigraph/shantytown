@@ -30,7 +30,7 @@ def test_opencode_task_prompt_is_task_item_and_report_only():
 
 def test_opencode_task_prompt_says_the_startup_steps_do_not_apply():
     text = eph.prompt(REC)
-    assert "NO startup steps" in text
+    assert "After the task declaration above, this job has no crew startup steps" in text
     assert "Do not read crew rules" in text
     for word in ("st anchor", "st-context", "sd", "AGENTS.md"):
         assert word in text
