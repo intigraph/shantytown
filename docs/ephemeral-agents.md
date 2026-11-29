@@ -194,6 +194,11 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
 ```
 
 The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
+Legacy guarded merge attempts append `merge_gate_decisions` to that record,
+with the allowed/refused decision, exact refusal reason, repository, PR, head
+and timestamp. These observations use the atomic ledger writer; a recording
+failure is silent and leaves the merge outcome unchanged. They do not mark
+the job's `result` complete.
 The card in `<root>/crew/<name>.json` is an ordinary worker card, so the census,
 the governor, `st crew` and the launch path all see the agent with no special
 cases. Teardown deletes the card **before** it kills the pane, so a tend pass

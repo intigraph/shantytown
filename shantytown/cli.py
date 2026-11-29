@@ -4232,7 +4232,10 @@ def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None
                           "use the verified review report Action")
     rec = eph.read(a.root, me)
     if rec is None or rec.get("job") != "merge":
-        raise eph.Refused(eph.merge_gate(rec, a.head or "", {}, [], []))
+        why = eph.merge_gate(rec, a.head or "", {}, [], [])
+        eph.record_merge_gate_decision(a.root, me, why, (rec or {}).get("repo"),
+                                       (rec or {}).get("pr"), a.head or "")
+        raise eph.Refused(why)
     repo, pr = rec["repo"], rec["pr"]
     head = a.head or ""
     info = gh(f"repos/{repo}/pulls/{pr}")
@@ -4256,9 +4259,11 @@ def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None
             raise eph.Refused("the PR head moved while reading release files")
         if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
             raise eph.Refused("the PR base moved while reading release files")
-    if why := eph.merge_gate(rec, head, info, reviews, checks, verdict,
+    why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
                              review_mode=_spawn_review_mode(a, repo, reader=review_reader),
-                             release_files=release_files, release_bots=cfg.ephemeral.release_bots):
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots)
+    eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
+    if why:
         raise eph.Refused(why)
     if a.dry_run:
         print(f"would merge {repo}#{pr} at {head}")

@@ -1000,6 +1000,57 @@ def test_guarded_merge_refuses_a_review_job_and_merges_only_when_the_gate_passes
         cli._spawn_merge(a, review["name"], gh=lambda p: 1 / 0, run=lambda *a, **k: 1 / 0)
 
 
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("write_fails", [False, True])
+def test_guarded_merge_records_decisions_without_changing_outcome(
+        store, monkeypatch, capsys, refused, write_fails):
+    root, _panes, _launched = store
+    rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
+    info = _pr(draft=refused)
+    reads = {"repos/o/n/pulls/5": info,
+             "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+             f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
+    a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
+    a.root = root
+    why = eph.merge_gate(rec, HEAD, info, GOOD_REVIEW, GREEN)
+    assert bool(why) == refused
+    if write_fails:
+        def fail(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(eph, 'write', fail)
+    ran = []
+    if refused:
+        with pytest.raises(eph.Refused) as error:
+            cli._spawn_merge(a, rec['name'], gh=reads.__getitem__, run=_merge_run(ran))
+        assert str(error.value) == why
+        assert ran == []
+        assert capsys.readouterr() == ('', '')
+    else:
+        assert cli._spawn_merge(a, rec['name'], gh=reads.__getitem__,
+                                run=_merge_run(ran)) == cli.OK
+        output = capsys.readouterr()
+        assert output.err == ''
+        assert output.out.count('\n') == 1
+        assert 'now report --verdict merged' in output.out
+    saved = eph.read(root, rec['name'])
+    assert saved['result'] is None and saved['state'] == eph.LIVE
+    rows = saved.get('merge_gate_decisions', [])
+    if write_fails:
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0] == dict(decision='refused' if refused else 'allowed',
+                               why=why, repo='o/n', pr=5, head=HEAD, at=rows[0]['at'])
+        assert isinstance(rows[0]['at'], float)
+        # The ending must retain the observation and still produce its result.
+        eph.record_result(root, rec['name'], 'blocked' if refused else 'merged',
+                          'finished', 'report', now=100)
+        saved = eph.read(root, rec['name'])
+        assert saved['merge_gate_decisions'] == rows
+        assert saved['result']['summary'] == 'finished'
+
+
 def test_a_job_result_reaches_the_administrator_as_a_result_not_a_stop():
     """Measured 10/28: the admin's drain said "re-dispatch eph-review-* — STOPPED"."""
     from shantytown.events import StopEvent
