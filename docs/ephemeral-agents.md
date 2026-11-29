@@ -1478,13 +1478,17 @@ an automatic merge. Operator holds and deployment safeguards still apply.
 
 ### Publishing an existing-PR task repair
 
-After focused tests pass and the repair is committed on the job's own branch,
+At launch, an attended task job with an existing PR records its internal,
+same-repository head branch and SHA as its publication binding. The job starts
+the repair from that SHA in its own worktree, using either its job branch or
+the pinned PR branch. Older jobs without this binding must be respawned.
+After focused tests pass and the repair is committed on either allowed branch,
 an attended task job runs `st agent spawn --publish --head SHA`. The controller
 resolves that job's existing PR and updates its actual in-repository head ref,
 using a normal hook-preserving fast-forward push of the immutable tested SHA.
 It checks source/origin/push URL, the existing clean-source gate (including provisioned kit and private
 scratch), PR ownership/ref, ancestry and a fresh PR
-binding before the push, then reads back the exact remote SHA. Forks, base
+binding against the launch pin before the push, then reads back the exact remote SHA. Forks, base
 branches, moved bindings, failed hooks, divergence and unknown acknowledgements
 do not pass. Inspect the remote before retrying an uncertain write.
 The job must report the verified publication and test evidence; new work keeps

@@ -11,6 +11,21 @@ def _git(*args):
     return subprocess.run(['git', *args], capture_output=True, text=True, timeout=60)
 
 
+def pr_binding(repo, pr, info):
+    """The launch-time publication lease, also checked against fresh forge reads."""
+    source, base = info.get('head') or {}, info.get('base') or {}
+    branch, tip = source.get('ref'), source.get('sha')
+    if (type(info.get('number')) is not int or info['number'] != pr
+            or info.get('state') != 'open' or info.get('merged')
+            or info.get('author_association') not in eph.INSIDE
+            or (source.get('repo') or {}).get('full_name') != repo
+            or (base.get('repo') or {}).get('full_name') != repo
+            or not isinstance(branch, str) or not branch or branch == base.get('ref')
+            or branch in ('main', 'master') or not eph._SHA.fullmatch(tip or '')):
+        raise eph.Refused('actual internal in-repository PR head branch is unproved; no fork/base publication')
+    return dict(repo=repo, pr=pr, branch=branch, head=tip)
+
+
 def publish(rec, head, *, gh, git=_git):
     """Publish the tested commit to this existing PR's actual in-repo head ref.
 
@@ -32,8 +47,13 @@ def publish(rec, head, *, gh, git=_git):
             raise eph.Refused('task publication Git precondition failed: ' + args[0])
         return result.stdout.strip()
 
-    if read('symbolic-ref', '--quiet', '--short', 'HEAD') != f'wt/{name}':
-        raise eph.Refused('publication source must be this task job\'s own branch')
+    lease = rec.get('publication_binding')
+    if (not isinstance(lease, dict) or lease.get('repo') != repo or lease.get('pr') != pr
+            or not isinstance(lease.get('branch'), str)
+            or not eph._SHA.fullmatch(lease.get('head') or '')):
+        raise eph.Refused('task launch publication binding is missing; respawn against the current PR head')
+    if read('symbolic-ref', '--quiet', '--short', 'HEAD') not in (f'wt/{name}', lease['branch']):
+        raise eph.Refused('publication source must be this task job\'s branch or its pinned PR branch')
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD differs from the tested --head')
     # Share the existing source-cleanliness policy, including provisioning's
@@ -48,15 +68,10 @@ def publish(rec, head, *, gh, git=_git):
         raise eph.Refused('publication origin does not match this task job\'s GitHub repository')
 
     def binding(info):
-        branch = (info.get('head') or {}).get('ref')
-        tip = (info.get('head') or {}).get('sha')
-        base = info.get('base') or {}
-        if (info.get('number') != pr or info.get('state') != 'open' or info.get('merged')
-                or ((info.get('head') or {}).get('repo') or {}).get('full_name') != repo
-                or (base.get('repo') or {}).get('full_name') != repo
-                or not isinstance(branch, str) or branch == base.get('ref')
-                or branch in ('main', 'master') or not eph._SHA.fullmatch(tip or '')):
-            raise eph.Refused('actual in-repository PR head branch is unproved; no fork/base publication')
+        current = pr_binding(repo, pr, info)
+        if current != lease:
+            raise eph.Refused('PR publication binding moved since task launch; inspect and re-test before publishing')
+        branch, tip = current['branch'], current['head']
         if git('-C', workspace, 'check-ref-format', '--branch', branch).returncode:
             raise eph.Refused('actual PR head ref is invalid')
         return branch, tip

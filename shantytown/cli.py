@@ -3964,6 +3964,16 @@ def _spawn_verdict_policy(a):
     return cfg.ephemeral, cfg
 
 
+def _spawn_task_publication_binding(rec):
+    from .task_publication import pr_binding
+    from .ephemeral import Refused
+    try:
+        info = _gh_json(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+    except (RuntimeError, ValueError, OSError) as error:
+        raise Refused('task launch PR publication binding is unreadable') from error
+    return pr_binding(rec['repo'], rec['pr'], info)
+
+
 def _spawn_quipu(a):
     from . import gate_verdict as gv
     from .quipu import resolve_server
@@ -4929,6 +4939,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
                     raise eph.Refused('attended review launch PR/head binding unproved')
                 rec['head'] = head
+            if rec['job'] == 'task' and rec.get('pr') and not uid_launch:
+                rec['publication_binding'] = _spawn_task_publication_binding(rec)
             shared = _spawn_checkout(rec)
             if rec["job"] == "task" and rec.get("repo") and shared is None and not uid_launch:
                 # aegis-za4f D4: a named repo that resolves no checkout used to
