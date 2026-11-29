@@ -1436,11 +1436,32 @@ end-to-end budget or real approve-to-merge acceptance.
 ### Retired job settings
 
 After authoritative teardown, the emitted per-agent configuration is renamed
-with a `.retired` suffix. Session history, rules, credentials and other files
-remain in the job home. The ordinary reap pass also repairs settings left by
+with a `.retired` suffix. For Codex, terminal teardown instead archives every
+session JSONL under
+`history/codex/<job>/`, verifies SHA-256 against the source, and durably writes a
+manifest before removing the entire `settings/codex/agent-<job>/` tree, including
+credentials. Other harnesses retain session history and credentials in the job home.
+A live process holding the Codex home (open files, mappings, executable, working
+directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
+unexpected symlinks, changed source files and conflicting archives retain it for a later
+reap pass. The provisioned top-level `auth.json` symlink is removed as a leaf;
+its target is never read, archived, counted or removed, even if the link is broken.
+After detach and the final holder scan, the complete home inventory must still
+match the archived snapshot (allowing only the root ctime change from rename).
+A newly created session retains the home and restores its original name.
+Dry run never creates archives or removes files.
+The existing duty metrics publisher exports
+`shantytown_ephemeral_codex_unreaped_trees` and
+`shantytown_ephemeral_codex_unreaped_bytes` (allocated regular-file bytes) for all
+remaining ephemeral homes, including live and unknown jobs.
+`shantytown_ephemeral_codex_census_complete` is zero on an incomplete census,
+and count/byte samples are omitted. These metrics use the existing configured
+governor Pushgateway; without it they are not published.
+
+The ordinary reap pass also repairs settings left by
 older completed jobs; its dry run reports the proposed retirement. It uses the
 job ledger, preserves live jobs and unknown settings, and refuses symlinked
-paths, surviving crew cards and existing retirement archives. This prevents
+paths, surviving crew cards and conflicting retirement archives. This prevents
 ended jobs from appearing as unknown-role hook drift without hiding live hook
 failures.
 
@@ -1721,3 +1742,16 @@ max_turns = 80
 
 Keys must be `owner/name`, job types must be known, and values must be integers >= 1;
 anything else refuses at load.
+
+## Unobserved Codex job start (aegis-js1)
+
+A Codex job launch whose first submission ends "not observed; ... body was not
+resent" is given up to 30 s more OBSERVATION and nothing is ever sent
+(`shantytown/codex_start_retry.py`). The "stranded input remains" variant is not
+handled: Codex can consume the body between a check and a submit, and any send
+could then duplicate the job. Only our
+startup end marker rendered in the transcript (with an empty composer) counts as
+evidence. A busy Codex does not, because the startup turn can resume between the
+idle check and the send. Without that evidence, the original
+UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
+marker may be wrapped or out of the captured history), so st never resends it.

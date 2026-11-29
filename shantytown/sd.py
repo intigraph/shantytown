@@ -765,6 +765,28 @@ class SdTracker(BrTracker):
         except (OSError, ValueError, RuntimeError) as error:
             return Answer.capped([], how="Seeds capacity owner scope", caveat=str(error))
 
+    def capacity_waiting_ids(self, agent, rows, *, admission=False):
+        """Positive external-blocker witnesses; never hydrate a whole board."""
+        try:
+            if not admission and agent in getattr(self, '_roster_waiting', {}):
+                answer = self._roster_waiting[agent]
+                if not answer.complete:
+                    return answer
+                ids = {row['id'] for row in rows}
+                return Answer.complete_read(answer.exact() & ids, how=answer.how)
+            if self._use_remote_projection():
+                from .seeds_plate import external_blocked_ids
+                found = external_blocked_ids(self.prove_store(), agent, rows,
+                                             timeout=self.timeout)
+                return Answer.complete_read(found, how='Seeds external blocking dependencies')
+            # Old SDK rows carry open_blockers. Keep that bounded legacy path.
+            from .plate_capacity import _external_dependencies
+            from types import SimpleNamespace
+            return Answer.complete_read(_external_dependencies(SimpleNamespace(get=self.get), rows, agent),
+                                        how='SDK open blocking dependencies')
+        except (OSError, ValueError, RuntimeError) as error:
+            return Answer.capped(set(), how='Seeds external blocking dependencies', caveat=str(error))
+
     def _candidate_ready(self, rows, proof=None):
         """aegis-jve: readiness for a candidate SCAN (plates, tend, haul, ranking).
 
@@ -796,11 +818,23 @@ class SdTracker(BrTracker):
         self._roster_answers = {}
         self._roster_capacity = {}
         self._roster_ready = {}
+        self._roster_waiting = {}
         if not answer.complete:
             self._roster_answers = {agent: answer for agent in agents}
             self._roster_capacity = {agent: answer for agent in agents}
             return
         rows = answer.exact()
+        # Batch the named roster; mutation admission never reuses this render.
+        try:
+            from .seeds_plate import external_blocked_ids
+            external = external_blocked_ids(self.prove_store(), None, rows, timeout=self.timeout)
+            for agent in agents:
+                ids = {r['id'] for r in rows if r.get('assignee') in {agent, agent.split('/')[-1]}}
+                self._roster_waiting[agent] = Answer.complete_read(
+                    ids & external, how='roster-scoped external blockers')
+        except (OSError, ValueError, RuntimeError) as error:
+            self._roster_waiting = {agent: Answer.capped(set(), how='roster external blockers',
+                                                       caveat=str(error)) for agent in agents}
         for agent in agents:
             owners = {agent, agent.split("/")[-1]}
             own = [row for row in rows if row.get("assignee") in owners]

@@ -240,17 +240,30 @@ that cycle or latch a work ceiling. Finish critical work before checkpointing.
 Before ending the turn for a cycle, stop or await only your own running background
 tasks. Claude agents use `TaskStop` for their running tasks; Codex agents inspect
 with `/ps`, then stop or await their running processes. A remaining background
-shell prevents the cycle from reaching its idle boundary. The self-cycle waiter
-logs the observed shell count when it changes and still waits safely; it never
-stops those tasks itself. After the tasks exit, the next idle poll can serve the
-existing request. While a fresh, unrefused self-cycle request is pending,
-Stop advice and self-feed stay silent so the pane can reach idle. Refused requests are terminal: tend archives the request and refusal in
+shell is reported rather than stopped. For automatic in-place cycles, known
+shells wait one quiet observation; unknown Codex shell ownership waits two.
+The next quiet pass may perform a soft clear, preserving the process and its
+tasks. This grace cannot authorize a process replacement, runtime update,
+busy pane, typed input or stopped agent. The resume brief records the shell
+observation, including UNKNOWN when no shell list is available. Optional bundle
+custody failures are warnings in that brief; dirty and reachable unpushed work
+still refuse under the normal Git guard. While a fresh, unrefused request is pending,
+Stop advice and self-feed stay silent so the pane can reach idle. A timeout,
+transport failure or indeterminate preflight is recorded as `unknown`; the
+original request stays pending for the next natural tend tick. The detached
+waiter returns rather than retrying an unknown preflight in a loop. No new
+retry map is created. Genuine refusals (including policy/governor refusals)
+are recorded as `refused` and remain terminal: tend archives the request in
 `notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
 `notify/cycle-refusal-outbox.json` retains worker notification evidence until
 the pane accepts the refusal reason, blocking paths, and instructions to fix
 the cause and submit a new request. Failed delivery retries next tick without
 keeping the agent cycle-blocked. A new cycle requires a new request. Stale
 requests resume normal advice; automatic requests do not silence it.
+Refusal notices include exact inspection and push commands. The outbox path
+that tend calls throttles repeated same-reason deliveries to thirty minutes.
+A throttled event stays in that outbox until delivered; failed delivery still
+retries on the next tick. Delivery never re-schedules a terminal cycle.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.
@@ -352,6 +365,21 @@ a new invocation reads fresh work. Seeds roster membership and status validation
 share one candidate observation, and capacity reuses the same render. Missing,
 unknown-only or nonplain-only statuses keep assignments and capacity UNKNOWN;
 a failed read never means an empty roster.
+
+The ten-item plate cap counts actionable assignments. Explicit `parked:*`,
+`blocked:external` and `waiting-on:human` waits, and items with a known open
+blocking dependency held elsewhere, do not consume a slot. `st crew` still
+lists their IDs as `waiting` (`plate_waiting` in JSON). An unreadable dependency
+never proves spare capacity; work blocked on another item held by the same
+owner still counts. Seeds batches external-blocker evidence for the roster,
+while assignment admission reads it fresh rather than reusing a display.
+Native `sd blockers gate` waits also free a slot when their bounded version-1
+ledger proves a future gate. Dates lapse at midnight UTC. Lapsed gates count
+again even if Seeds retains `blocked` status. Malformed or unsupported ledgers
+keep their slots. Mixed external declarations conservatively count until
+their additional edge evidence can be validated.
+Wait labels and dependency ownership are board-writer assertions; capacity
+admission relies on their accuracy.
 
 Seeds owner projections can retain a bounded successful candidate observation
 across unrelated transactions. The scoped change feed must certify its original

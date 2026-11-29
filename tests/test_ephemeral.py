@@ -1904,7 +1904,7 @@ def test_report_without_a_profile_keeps_the_legacy_verdicts(store, monkeypatch, 
 
 
 @pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
-def test_teardown_retires_only_ended_job_emitted_settings(tmp_path, harness):
+def test_teardown_retires_only_ended_job_emitted_settings(codex_process_namespace, tmp_path, harness):
     from shantytown.harness import get
     rec = _rec(tmp_path, name='eph-task-abcdef', harness=harness, state=eph.LIVE)
     path = tmp_path / 'settings' / get(harness).agent_settings_name(rec['name'])
@@ -1915,11 +1915,15 @@ def test_teardown_retires_only_ended_job_emitted_settings(tmp_path, harness):
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     assert done['settings_teardown'] == 'retired'
     assert not path.exists()
-    assert path.with_name(path.name + '.retired').read_text() == 'original configuration'
-    assert history.read_text() == 'retained'
+    if harness == 'codex':
+        assert not path.parent.exists()
+        assert (tmp_path / 'history/codex' / rec['name'] / 'manifest.json').is_file()
+    else:
+        assert path.with_name(path.name + '.retired').read_text() == 'original configuration'
+        assert history.read_text() == 'retained'
 
 
-def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(tmp_path):
+def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(codex_process_namespace, tmp_path):
     from shantytown.harness import get
     done = _rec(tmp_path, name='eph-task-abcdef', harness='codex', state=eph.DONE)
     live = _rec(tmp_path, name='eph-task-123abc', harness='codex', state=eph.LIVE,
@@ -1965,7 +1969,9 @@ def test_settings_retirement_retains_uncertain_paths(tmp_path, obstacle):
         (tmp_path / 'crew').mkdir()
         (tmp_path / 'crew' / (rec['name'] + '.json')).write_text('{}')
     if obstacle == 'archive':
-        path.with_name(path.name + '.retired').write_text('previous')
+        archive = tmp_path / 'history/codex' / rec['name'] / 'manifest.json'
+        archive.parent.mkdir(parents=True)
+        archive.write_text('previous')
     assert eph.retire_settings(tmp_path, rec).startswith('kept (')
     assert path.read_text() == 'original'
 
@@ -3370,7 +3376,7 @@ def test_nothing_is_queued_for_a_closed_item(store, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
-def test_teardown_retires_the_job_profile_settings_too(tmp_path, harness):
+def test_teardown_retires_the_job_profile_settings_too(codex_process_namespace, tmp_path, harness):
     """aegis-ixj.1: a job with a tool profile launches on
     job_tools.settings_target, which teardown never retired."""
     from types import SimpleNamespace
@@ -3382,7 +3388,10 @@ def test_teardown_retires_the_job_profile_settings_too(tmp_path, harness):
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     assert done['settings_teardown'] == 'retired'
     assert not path.exists()
-    assert path.with_name(path.name + '.retired').read_text() == 'job profile configuration'
+    if harness == 'codex':
+        assert not path.parent.exists()
+    else:
+        assert path.with_name(path.name + '.retired').read_text() == 'job profile configuration'
 
 
 def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_path):

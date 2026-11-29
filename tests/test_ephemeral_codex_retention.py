@@ -1,0 +1,225 @@
+"""Ended homes must disappear only after verifiable session custody."""
+import hashlib
+
+import pytest
+
+from shantytown import ephemeral as eph
+
+
+def home(root):
+    path = root / 'settings/codex/agent-eph-task-abcdef'
+    (path / 'sessions/2026').mkdir(parents=True)
+    (path / 'sessions/2026/run.jsonl').write_text('{"session":"retained"}\n')
+    (path / 'auth.json').write_text('private')
+    (path / 'config.toml').write_text('config')
+    return path
+
+
+def record():
+    return dict(name='eph-task-abcdef', state=eph.DONE, harness='codex')
+
+
+def test_terminal_retirement_removes_credentials_and_preserves_history(codex_process_namespace, tmp_path):
+    path = home(tmp_path)
+    data = (path / 'sessions/2026/run.jsonl').read_bytes()
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+    assert not path.exists()
+    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    assert (archive / 'sessions/2026/run.jsonl').read_bytes() == data
+    assert not (archive / 'auth.json').exists()
+    import json
+    manifest = json.loads((archive / 'manifest.json').read_text())
+    assert manifest['sessions']['sessions/2026/run.jsonl'] == hashlib.sha256(data).hexdigest()
+    assert eph.retire_settings(tmp_path, record()) == 'none'
+
+
+@pytest.mark.parametrize('state', [eph.LIVE, eph.ENDING, eph.LAUNCHING])
+def test_unproven_termination_keeps_home(tmp_path, state):
+    path = home(tmp_path)
+    assert eph.retire_settings(tmp_path, dict(record(), state=state)).startswith('kept')
+    assert (path / 'auth.json').exists()
+
+
+def test_card_and_dry_run_keep_home(codex_process_namespace, tmp_path):
+    path = home(tmp_path)
+    assert eph.retire_settings(tmp_path, record(), dry_run=True) == 'would retire'
+    assert not (tmp_path / 'history').exists()
+    card = tmp_path / 'crew/eph-task-abcdef.json'
+    card.parent.mkdir()
+    card.write_text('{}')
+    assert eph.retire_settings(tmp_path, record()).startswith('kept')
+    assert path.exists()
+
+
+@pytest.mark.parametrize('fault', ['holder', 'unknown', 'late-holder', 'copy', 'conflict', 'link', 'mutate'])
+def test_custody_failures_keep_credentials_and_source(tmp_path, monkeypatch, fault):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    calls = []
+
+    def observe():
+        calls.append(1)
+        if fault == 'unknown':
+            raise retention.Refused('unknown')
+        if fault == 'holder' or (fault == 'late-holder' and len(calls) == 3):
+            return {str(path)}
+        if fault == 'mutate' and len(calls) == 2:
+            (path / 'sessions/2026/run.jsonl').write_text('late write')
+        return set()
+
+    if fault == 'copy':
+        monkeypatch.setattr(retention.shutil, 'copyfileobj', lambda *a: (_ for _ in ()).throw(OSError()))
+    if fault == 'conflict':
+        target = tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/run.jsonl'
+        target.parent.mkdir(parents=True)
+        target.write_text('older archive')
+    if fault == 'link':
+        (path / 'external').symlink_to(tmp_path)
+    assert retention.retire(tmp_path, record()['name'], observe=observe).startswith('kept')
+    assert (path / 'auth.json').read_text() == 'private'
+    assert (path / 'sessions/2026/run.jsonl').exists()
+
+
+def test_open_session_is_a_live_holder(codex_process_namespace, tmp_path):
+    path = home(tmp_path)
+    with (path / 'sessions/2026/run.jsonl').open():
+        assert eph.retire_settings(tmp_path, record()).startswith('kept')
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+
+
+def test_reaper_retries_and_metrics_measure_remaining_homes(tmp_path, monkeypatch):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    eph.write(tmp_path, record())
+    monkeypatch.setattr(retention, 'readers', lambda: {str(path)})
+    args = dict(pane_alive=lambda _: True, end=lambda *a: None, now=0)
+    assert any('kept' in line for line in eph.reap(tmp_path, **args))
+    before = retention.metrics(tmp_path)
+    assert 'unreaped_trees 1\n' in before
+    assert f'unreaped_bytes {sum(p.stat().st_blocks * 512 for p in path.rglob("*") if p.is_file())}\n' in before
+    monkeypatch.setattr(retention, 'readers', lambda: set())
+    assert any('retired' in line for line in eph.reap(tmp_path, **args))
+    assert 'unreaped_trees 0\n' in retention.metrics(tmp_path)
+    assert not path.exists()
+    path.parent.rmdir()
+    path.parent.symlink_to(tmp_path)
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+
+
+def test_interrupted_detach_is_recovered_and_counted(codex_process_namespace, tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    detached = path.with_name('.retiring-' + path.name)
+    path.rename(detached)
+    assert 'unreaped_trees 1\n' in retention.metrics(tmp_path)
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+    assert not detached.exists() and not path.exists()
+
+
+def test_idle_process_environment_holds_home(codex_process_namespace, tmp_path):
+    import os
+    import subprocess
+    import sys
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    child = subprocess.Popen([sys.executable, '-c', 'import sys; print("ready", flush=True); sys.stdin.read()'],
+                             env=dict(os.environ, CODEX_HOME=str(path)),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline() == b'ready\n'
+        (codex_process_namespace / str(child.pid)).symlink_to(f'/proc/{child.pid}')
+        assert str(path) in retention.readers()
+        assert eph.retire_settings(tmp_path, record()).startswith('kept')
+    finally:
+        child.communicate(timeout=5)
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+
+
+@pytest.mark.parametrize('missing_credentials', [False, True])
+def test_provisioned_auth_link_is_counted_and_retired(tmp_path, monkeypatch, missing_credentials):
+    from shantytown.harness import CodexHarness
+    from shantytown import ephemeral_codex_retention as retention
+
+    operator_home = tmp_path / 'operator-codex'
+    operator_home.mkdir()
+    credential = operator_home / 'auth.json'
+    credential.write_text('operator secret')
+    monkeypatch.setenv('CODEX_HOME', str(operator_home))
+    path = home(tmp_path)
+    CodexHarness().provision(str(path / 'config.toml'))
+    assert (path / 'auth.json').is_symlink()
+    assert (path / 'auth.json').readlink() == credential
+    if missing_credentials:
+        credential.unlink()
+    data = (path / 'sessions/2026/run.jsonl').read_bytes()
+    allocated = sum(p.lstat().st_blocks * 512 for p in path.rglob('*')
+                    if p.is_file() and not p.is_symlink())
+    assert retention.metrics(tmp_path) == (
+        'shantytown_ephemeral_codex_census_complete 1\n'
+        'shantytown_ephemeral_codex_unreaped_trees 1\n'
+        f'shantytown_ephemeral_codex_unreaped_bytes {allocated}\n')
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+    assert not path.exists()
+    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    assert (archive / 'sessions/2026/run.jsonl').read_bytes() == data
+    import json
+    manifest = json.loads((archive / 'manifest.json').read_text())
+    assert manifest['sessions'] == {'sessions/2026/run.jsonl': hashlib.sha256(data).hexdigest()}
+    assert not (archive / 'auth.json').exists()
+    if missing_credentials:
+        assert not credential.exists()
+    else:
+        assert credential.read_text() == 'operator secret'
+    assert 'unreaped_trees 0\n' in retention.metrics(tmp_path)
+
+
+def test_session_symlink_still_refuses_archive_and_removal(tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    outside = tmp_path / 'outside.jsonl'
+    outside.write_text('external session')
+    (path / 'sessions/linked.jsonl').symlink_to(outside)
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()).startswith('kept')
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    assert not (tmp_path / 'history').exists()
+    assert outside.read_text() == 'external session'
+    assert path.exists()
+
+
+@pytest.mark.parametrize('scan', [2, 3])
+def test_new_session_during_final_holder_scans_keeps_home(tmp_path, scan):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    calls = 0
+
+    def observe():
+        nonlocal calls
+        calls += 1
+        current = path if path.exists() else path.with_name('.retiring-' + path.name)
+        if calls == scan:
+            (current / 'sessions/2026/late.jsonl').write_text('unarchived session')
+        return set()
+
+    assert retention.retire(tmp_path, record()['name'], observe=observe).startswith('kept')
+    assert (path / 'sessions/2026/late.jsonl').read_text() == 'unarchived session'
+    assert (path / 'auth.json').read_text() == 'private'
+    assert not path.with_name('.retiring-' + path.name).exists()
+    assert not (tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/late.jsonl').exists()
+
+
+@pytest.mark.parametrize('fault', ['missing', 'denied'])
+def test_uninspectable_process_keeps_home(tmp_path, codex_process_namespace, fault):
+    path = home(tmp_path)
+    # A still-present same-UID process with missing inspection data is UNKNOWN.
+    process = codex_process_namespace / '999999999'
+    process.mkdir()
+    if fault == 'denied':
+        (process / 'exe').symlink_to('/test-python')
+        (process / 'maps').write_text('')
+        (process / 'maps').chmod(0)
+    expected = 'incomplete' if fault == 'missing' else 'unavailable'
+    assert f'inspection {expected}' in eph.retire_settings(tmp_path, record())
+    assert (path / 'auth.json').read_text() == 'private'
+    assert not (tmp_path / 'history').exists()
