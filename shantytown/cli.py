@@ -4903,7 +4903,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if uid_launch:
                 rec['uid_binding'] = {'uid': uid_launch[0]['uid'], 'sha256': uid_launch[1]}
             from .job_tools import bind as bind_jobspec
-            rec["jobspec"] = bind_jobspec(policy, rec["job"])
+            rec["jobspec"] = bind_jobspec(policy, rec["job"], rec["harness"])
             rec["item_context"] = item_ctx
             rec["quipu_context"] = graph_ctx
             known = {h.name for h in harness_mod.all_harnesses()}
