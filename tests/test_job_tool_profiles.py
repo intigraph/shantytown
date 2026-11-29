@@ -792,3 +792,79 @@ def test_default_opencode_task_config_carries_no_quipu_server(tmp_path, monkeypa
     from shantytown.opencode import bridge_options
     assert data["mcp"] == {}
     assert bridge_options(json.dumps(data))["mcp_servers"] == []
+
+
+# aegis-j550 ruling A: vati's operator [ephemeral.jobs.task] kit (za4f) outranks
+# the built-in opencode default, so the operator needs a per-harness override.
+_VATI_TASK = '''[ephemeral.jobs.task]
+mcp_servers = ["bobbin", "yupana", "quipu-read"]
+skills = ["bobbin", "yupana", "quipu"]
+claude_ai_connectors = false
+[ephemeral.jobs.task.mcp_tools]
+quipu-read = ["quipu_query", "quipu_ask"]
+'''
+_OPENCODE_OVERRIDE = '''[ephemeral.jobs.task.by_harness.opencode]
+mcp_servers = []
+skills = []
+'''
+
+
+def test_operator_opencode_override_drops_the_task_kit_for_opencode_only(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    policy = config.load(tmp_path).ephemeral
+    oc = jobs.bind(policy, "task", "opencode")
+    assert oc["resolved"] == {"mcp_servers": [], "skills": [],
+                              "claude_ai_connectors": False, "mcp_tools": {}}
+    for harness in ("claude", "codex", "agy", None):
+        kit = jobs.bind(policy, "task", harness)["resolved"]
+        assert kit["mcp_servers"] == ["bobbin", "yupana", "quipu-read"]
+        assert "by_harness" not in kit
+    rec = {"name": "eph-task-a1b2c3", "job": "task", "harness": "opencode", "jobspec": oc}
+    eph.write(tmp_path, rec)
+    assert jobs.selected(tmp_path, rec["name"])["mcp_servers"] == []
+
+
+def test_without_the_override_the_operator_kit_still_reaches_opencode(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK)
+    policy = config.load(tmp_path).ephemeral
+    assert "quipu-read" in jobs.bind(policy, "task", "opencode")["resolved"]["mcp_servers"]
+
+
+def test_an_override_leaves_the_other_harnesses_binding_hash_unchanged(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK)
+    before = jobs.bind(config.load(tmp_path).ephemeral, "task", "claude")["sha256"]
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    assert jobs.bind(config.load(tmp_path).ephemeral, "task", "claude")["sha256"] == before
+
+
+@pytest.mark.parametrize("raw", [
+    {"task": {"by_harness": {"gemini": {}}}},
+    {"task": {"by_harness": {"opencode": "none"}}},
+    {"task": {"by_harness": {"opencode": {"by_harness": {}}}}},
+    {"task": {"by_harness": {"opencode": {"mcp_servers": "bobbin"}}}},
+    {"task": {"by_harness": []}},
+])
+def test_malformed_by_harness_overrides_refuse(raw):
+    with pytest.raises(ValueError):
+        jobs.validate_specs(raw, eph.JOBS)
+
+
+def test_a_bound_record_carrying_by_harness_refuses(tmp_path):
+    spec = {"mcp_servers": [], "skills": [], "claude_ai_connectors": False, "mcp_tools": {},
+            "by_harness": {}}
+    digest = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    eph.write(tmp_path, {"name": "eph-task-a1b2c3", "job": "task", "harness": "opencode",
+                         "jobspec": {"resolved": spec, "sha256": digest}})
+    with pytest.raises(ValueError):
+        jobs.selected(tmp_path, "eph-task-a1b2c3")
+
+
+def test_the_override_reaches_the_opencode_job_config(tmp_path, monkeypatch):
+    rec, card, base, ws = _opencode_job(tmp_path, monkeypatch)
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    rec["jobspec"] = jobs.bind(config.load(tmp_path).ephemeral, "task", "opencode")
+    eph.write(tmp_path, rec)
+    (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "quipu-read": {"type": "http", "url": "http://quipu.invalid/mcp"}}}))
+    data = json.loads(Path(jobs.prepare_settings(tmp_path, card, str(base))).read_text())
+    assert data["mcp"] == {}
