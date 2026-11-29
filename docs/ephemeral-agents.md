@@ -1667,6 +1667,7 @@ of at most 100 files and re-reads the PR's head, base and identity before arming
 Missing or larger file evidence stays manual. Other repositories retain their
 existing admission rules.
 
+<<<<<<< HEAD
 ## Job tool-shell environment (aegis-js1)
 
 A Codex task job's tool shells get owner-only (0700) directories inside the job's own
@@ -1684,3 +1685,17 @@ The task briefing names `uv run --no-project --with-editable . --with '.[test]' 
 pytest ...` for a Python repository that declares a `test` extra, so a repository's own
 declared test dependencies (for shantytown, pyshacl) are present without changing the
 job's Python.
+=======
+## Unobserved Codex job start (aegis-js1)
+
+A Codex job launch whose first submission ends "not observed; ... body was not
+resent" is given up to 30 s more OBSERVATION and nothing is ever sent
+(`shantytown/codex_start_retry.py`). The "stranded input remains" variant is not
+handled: Codex can consume the body between a check and a submit, and any send
+could then duplicate the job. Only our
+startup end marker rendered in the transcript (with an empty composer) counts as
+evidence. A busy Codex does not, because the startup turn can resume between the
+idle check and the send. Without that evidence, the original
+UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
+marker may be wrapped or out of the captured history), so st never resends it.
+>>>>>>> dd46c9f5891460706211313b0afdc29e7dfe8fda
