@@ -109,6 +109,33 @@ def test_label_without_assignment_comment_is_not_rule_one(root):
     assert grant['assigned_by'] is None
 
 
+@pytest.mark.parametrize('invalid', [
+    [], None, 'record', 1,
+    {'command': []}, {'command': {}}, {'command': None},
+    {'verdict': []}, {'verdict': None},
+    {'reason': []}, {'reason': {}}, {'reason': None},
+    {'grant_digest': []}, {'grant_digest': None},
+])
+def test_stats_invalid_observe_record_is_unknown(root, monkeypatch, invalid):
+    from shantytown import ephemeral
+    rec = {'name': 'eph-task-123abc', 'item': 'test-1', 'deadline': 1800000000}
+    grant = grants.bind_job(root, rec, {'id': 'test-1'})
+    monkeypatch.setattr(ephemeral, 'records', lambda root: [rec])
+    row = {'grant_digest': grant['digest'], 'command': 'home.play',
+           'verdict': 'would-refuse', 'reason': 'not-granted'}
+    if isinstance(invalid, dict):
+        row.update(invalid)
+    else:
+        row = invalid
+    Path(rec['grant_path'] + '.observe.jsonl').write_text(json.dumps(row) + '\n')
+    result = grants.stats(root)
+    assert result['state'] == 'unknown'
+    assert result['unknown_logs'] == 1
+    assert result['calls'] == 0
+    assert result['would_refuse'] == {}
+    assert result['would_refuse_commands'] == {}
+
+
 def test_act_reach_commands_are_a_valid_catalog(root):
     rows = json.loads((root / 'grants' / 'commands.json').read_text())
     rows.append({'name': 'home.pause', 'reach': 'act'})

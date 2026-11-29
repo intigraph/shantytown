@@ -282,8 +282,18 @@ def stats(root, since=None):
             empty += not lines
             for line in lines:
                 row = json.loads(line)
-                if row.get('grant_digest', row.get('digest')) != grant['digest']:
+                # Valid JSON can still be a malformed observation, not an empty log.
+                if not isinstance(row, dict):
+                    raise ValueError('observe record must be an object')
+                observed_digest = row.get('grant_digest', row.get('digest'))
+                if not isinstance(observed_digest, str):
+                    raise ValueError('observe digest must be a string')
+                if observed_digest != grant['digest']:
                     continue
+                if not all(isinstance(row.get(key), str) for key in ('command', 'verdict')):
+                    raise ValueError('observe command and verdict must be strings')
+                if row['verdict'] == 'would-refuse' and not isinstance(row.get('reason'), str):
+                    raise ValueError('observe refusal reason must be a string')
                 calls += 1
                 called.add(row['command'])
                 if row['verdict'] == 'would-refuse':
