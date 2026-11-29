@@ -12,6 +12,12 @@ from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events a
 HEAD = 'a' * 40
 
 
+def no_open_prs(path):
+    # The drain also discovers repair work; these admission tests have none.
+    assert path == 'repos/o/n/pulls?state=open&per_page=100&page=1'
+    return []
+
+
 class Forge:
     def __init__(self):
         self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
@@ -118,6 +124,7 @@ def test_cli_shared_path_reads_none_policy_before_arming(monkeypatch, tmp_path):
 def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path, monkeypatch):
     from test_ephemeral import _st
     root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
     event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
                  repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
                  reason="review-satisfied")
@@ -135,6 +142,7 @@ def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path,
 def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeypatch):
     from test_ephemeral import _st
     root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
     event = dict(event_id=pe.event_id("o/n", 7, HEAD, "review"),
                  repo="o/n", pr=7, head=HEAD, job="review", item="it-1",
                  reason="new-head-unreviewed")
