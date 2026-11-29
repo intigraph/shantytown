@@ -123,6 +123,7 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     from test_pr_auto_merge import Forge
     native = Forge()
     native.info.update(forge(3))
+    native.info["base"]["ref"] = "main"
     real_auto = cli._spawn_auto_merge
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw:
         real_auto(*a, **kw, run=native.run, review_reader=lambda *x, **k: [{"mode": "non-author"}]))
@@ -137,7 +138,7 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     if fault != 'command-unset':
         text += '\nreview_enqueue_command = ' + json.dumps([sys.executable, "unused-legacy-adapter"])
     path.write_text(text + '\n')
-    monkeypatch.setattr(cli, '_gh_json', lambda path: native.reviews if '/reviews?' in path else native.info)
+    monkeypatch.setattr(cli, '_gh_json', lambda path: (native.gh(path) if '/pulls/' not in path else native.reviews if '/reviews?' in path else native.info))
     if fault == 'command-unset':
         assert _st(root, '--ephemeral', '--job', 'review', '--item', 'it-1',
                    '--repo', 'o/n', '--pr', '3') == cli.REFUSED

@@ -1479,3 +1479,23 @@ do not pass. Inspect the remote before retrying an uncertain write.
 The job must report the verified publication and test evidence; new work keeps
 the existing own-branch/new-PR flow. The action does not run tests, change trust,
 force updates or grant protected UID jobs a publication capability.
+
+
+Auto-merge policy prerequisites: before admission the controller reads the PR's
+actual base branch and repository settings. Disabled auto-merge reports an explicit
+BLOCKED reason for the repository owner (including rikuy and NeuralAmplifier);
+it does not change settings. Without a merge queue, legacy required checks must
+be nonempty and enforced for admins. Missing/unreadable protection, optional-only
+CI, admin bypass, and ruleset-only policies whose bypass coverage is unproved
+refuse admission. This deliberately leaves seeds/shuttle blocked until their
+owners provide enforced checks; approval alone cannot merge pending or red CI.
+Queue branches use GitHub's queue without `--admin`. Quipu's active queue ruleset
+27031319 has no bypass actors, although its legacy checks exempt admins. The
+native CLI contract sends this request through the queue; an actual pending-CI
+Quipu observation remains required before claiming its runtime acceptance.
+See https://cli.github.com/manual/gh_pr_merge .
+
+The explicit `--squash` selects squash history on non-queue repositories;
+queue repositories use the queue's configured method. This is intentional.
+The Chaski scheduled producer has no head-seen cache: a draft emits no event,
+and the next ready observation at the same head emits its first auto-merge action.

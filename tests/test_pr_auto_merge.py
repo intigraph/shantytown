@@ -15,7 +15,10 @@ HEAD = 'a' * 40
 class Forge:
     def __init__(self):
         self.info = dict(state='open', draft=False, author_association='MEMBER',
-                         head={'sha': HEAD}, user={'login': 'author'})
+                         base={'ref': 'main'}, head={'sha': HEAD}, user={'login': 'author'})
+        self.settings = {"allow_auto_merge": True}
+        self.rules = []
+        self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
         self.reviews = []
         self.node = dict(state='OPEN', merged=False, headRefOid=HEAD,
                          isInMergeQueue=False, autoMergeRequest=None)
@@ -23,6 +26,9 @@ class Forge:
         self.after = 'auto'
 
     def gh(self, path):
+        if path == 'repos/o/n': return self.settings
+        if path == 'repos/o/n/rules/branches/main': return self.rules
+        if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
         assert path == 'repos/o/n/pulls/7'  # no CI reads: pending is admissible
@@ -136,3 +142,44 @@ def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeyp
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: ("auto-merge", "armed"))
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert not launched and not eph.records(root)
+
+
+@pytest.mark.parametrize("ci", ["pending", "failure"])
+def test_optional_ci_without_queue_never_merges_at_approval(ci):
+    f = Forge(); f.protection["required_status_checks"] = None
+    f.info["ci_state"] = ci
+    with pytest.raises(eph.Refused, match="no required checks"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+def test_admin_bypass_without_queue_is_refused():
+    f = Forge(); f.protection["enforce_admins"]["enabled"] = False
+    with pytest.raises(eph.Refused, match="enforced for admins"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+def test_queue_owns_admission_even_without_legacy_admin_enforcement():
+    f = Forge(); f.rules = [{"type": "merge_queue"}]
+    f.protection = {}; f.after = "queue"
+    assert f.arm(verdict={"approved": True})[0] == "enqueued"
+    assert "--admin" not in f.calls[0]
+
+
+def test_disabled_auto_merge_reports_actionable_blocker():
+    f = Forge(); f.settings["allow_auto_merge"] = False
+    with pytest.raises(eph.Refused, match="repository owner must enable"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls
+
+
+def test_unknown_policy_never_calls_merge():
+    f = Forge(); original = f.gh
+    def gh(path):
+        if path.endswith('/protection'): raise RuntimeError('404')
+        return original(path)
+    f.gh = gh
+    with pytest.raises(eph.Refused, match="policy is unproved"):
+        f.arm(verdict={"approved": True})
+    assert not f.calls

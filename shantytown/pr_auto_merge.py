@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from urllib.parse import quote
 
 from . import ephemeral as eph
 
@@ -35,6 +36,34 @@ def observe(repo, pr, head, *, run):
     return "unarmed", f"{repo}#{pr}@{head}: auto-merge is not enabled"
 
 
+def admission_policy(repo, info, *, gh):
+    """Never turn optional CI into an immediate merge at approval."""
+    try:
+        settings = gh(f"repos/{repo}")
+        if settings.get("allow_auto_merge") is not True:
+            raise eph.Refused("BLOCKED: repository auto-merge is disabled; repository owner must enable it")
+        branch = (info.get("base") or {}).get("ref")
+        if not isinstance(branch, str) or not branch:
+            raise eph.Refused("BLOCKED: base branch is unproved")
+        branch = quote(branch, safe="")
+        rules = gh(f"repos/{repo}/rules/branches/{branch}")
+        if not isinstance(rules, list) or len(rules) >= 100:
+            raise eph.Refused("BLOCKED: complete base branch rules are unproved")
+        if any(r.get("type") == "merge_queue" for r in rules):
+            return  # Native queue owns admission; never use --admin.
+        protection = gh(f"repos/{repo}/branches/{branch}/protection")
+        required = protection.get("required_status_checks") or {}
+        checks = required.get("checks") or required.get("contexts") or []
+        # Conservative for legacy protection: operator credentials may be admin.
+        # A ruleset-only setup needs a separately proved bypass policy, not a guess.
+        if not checks or (protection.get("enforce_admins") or {}).get("enabled") is not True:
+            raise eph.Refused("BLOCKED: no required checks enforced for admins and no merge queue; refusing optional-CI merge")
+    except eph.Refused:
+        raise
+    except Exception as exc:
+        raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
+
+
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False):
     info = gh(f"repos/{repo}/pulls/{pr}")
@@ -45,6 +74,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         return observe(repo, pr, head, run=run)
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode):
         raise eph.Refused(why)
+    admission_policy(repo, info, gh=gh)
     if dry_run:
         return "dry-run", f"would enable auto-merge for {repo}#{pr}@{head}"
     state, line = observe(repo, pr, head, run=run)
