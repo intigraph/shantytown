@@ -1478,6 +1478,18 @@ an automatic merge. Operator holds and deployment safeguards still apply.
 
 ### Publishing an existing-PR task repair
 
+Task PR titles use `type(scope): description` without a tracker ID; put the item
+ID in the PR body. After committing, run repository-wide checks from the job
+worktree with `python3 -m shantytown.job_validation -- just check` (or replace
+`just check` with `pre-commit run --all-files`). The runner requires committed
+source and checks that exact HEAD in a disposable local clone under `.work/`.
+The clone contains the candidate's tracked files, including tracked harness
+configuration, but excludes the job's projected kit and instruction-block edits.
+This keeps formatters away from read-only projected hooks and excludes generated
+instruction whitespace from prose lint. Real source failures still fail; a check
+that modifies tracked files also fails. Apply any formatter fixes in the original
+worktree, commit and re-test. The live kit is never modified by this runner.
+
 After focused tests pass and the repair is committed on the job's own branch,
 an attended task job runs `st agent spawn --publish --head SHA`. The controller
 resolves that job's existing PR and updates its actual in-repository head ref,
