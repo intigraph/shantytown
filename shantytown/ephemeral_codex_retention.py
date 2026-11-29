@@ -167,6 +167,13 @@ def retire(root, name, *, dry_run=False, observe=None):
             active = observe()
             if referenced(path, active) or referenced(detached, active):
                 raise Refused('live holder after detach')
+            # Rename changes only the root directory's ctime. Recheck every
+            # entry after the final holder scan so newly created sessions cannot
+            # disappear merely because they were absent from the archive map.
+            admitted = [row[:-1] if row[0] == '.' else row for row in before]
+            current = [row[:-1] if row[0] == '.' else row for row in snapshot(detached)]
+            if current != admitted:
+                raise Refused('home inventory changed after detach')
             for rel, expected in hashes.items():
                 if digest(detached / rel) != expected or digest(archive / rel) != expected:
                     raise Refused('session custody changed')

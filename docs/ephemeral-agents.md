@@ -1430,6 +1430,9 @@ directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
 unexpected symlinks, changed source files and conflicting archives retain it for a later
 reap pass. The provisioned top-level `auth.json` symlink is removed as a leaf;
 its target is never read, archived, counted or removed, even if the link is broken.
+After detach and the final holder scan, the complete home inventory must still
+match the archived snapshot (allowing only the root ctime change from rename).
+A newly created session retains the home and restores its original name.
 Dry run never creates archives or removes files.
 The existing duty metrics publisher exports
 `shantytown_ephemeral_codex_unreaped_trees` and

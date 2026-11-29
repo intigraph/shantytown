@@ -184,3 +184,25 @@ def test_session_symlink_still_refuses_archive_and_removal(tmp_path):
     assert not (tmp_path / 'history').exists()
     assert outside.read_text() == 'external session'
     assert path.exists()
+
+
+@pytest.mark.parametrize('scan', [2, 3])
+def test_new_session_during_final_holder_scans_keeps_home(tmp_path, scan):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    calls = 0
+
+    def observe():
+        nonlocal calls
+        calls += 1
+        current = path if path.exists() else path.with_name('.retiring-' + path.name)
+        if calls == scan:
+            (current / 'sessions/2026/late.jsonl').write_text('unarchived session')
+        return set()
+
+    assert retention.retire(tmp_path, record()['name'], observe=observe).startswith('kept')
+    assert (path / 'sessions/2026/late.jsonl').read_text() == 'unarchived session'
+    assert (path / 'auth.json').read_text() == 'private'
+    assert not path.with_name('.retiring-' + path.name).exists()
+    assert not (tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/late.jsonl').exists()
