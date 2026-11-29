@@ -137,7 +137,7 @@ def test_waiting_head_does_not_reenter_drain_without_manual_go(store, tmp_path, 
 
 
 @pytest.mark.parametrize('fault', ['clear', 'queued', 'unserved', 'young', 'stale',
-                                 'ambiguous', 'moved', 'hold', 'partial', 'credential', 'restart'])
+                                 'ambiguous', 'moved', 'hold', 'partial', 'credential', 'restart', 'rounding', 'future'])
 def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
     home = tmp_path
     credential = home / '.config/aegis/pushgateway_password'
@@ -165,7 +165,7 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
         timestamp_query = 'timestamp%28' in url
         if not timestamp_query:
             metrics.append(url)
-        rows = [dict(metric=dict(job='quipu'), value=[clock,
+        rows = [dict(metric=dict(job='quipu'), value=[clock+0.0005 if fault=='rounding' else clock+10 if fault=='future' else clock,
                     str((clock-100 if fault=='stale' else clock) if timestamp_query else (clock-100 if fault=='young' or fault=='restart' and len(metrics)>1 else clock-3000))])]
         if fault == 'ambiguous': rows *= 2
         return dict(status='success', data=dict(resultType='vector', result=rows))
@@ -174,12 +174,12 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
         return CompletedProcess(argv, 0, json.dumps(dict(data=dict(repository=dict(
             nameWithOwner=REPO, mergeQueue=dict(entries=dict(nodes=nodes, totalCount=len(nodes),
             pageInfo=dict(hasNextPage=fault=='partial'))))))), '')
-    if fault in ('stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart'):
+    if fault in ('stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart', 'future'):
         with pytest.raises(ValueError):
             serial.machine_read(gh=gh, run=run, get=get, now=lambda: clock, home=home)
     else:
         proof = serial.machine_read(gh=gh, run=run, get=get, now=lambda: clock, home=home)
-        assert (serial.decision(REPO, 7, HEAD, proof) is None) == (fault=='clear')
+        assert (serial.decision(REPO, 7, HEAD, proof) is None) == (fault in ('clear', 'rounding'))
 
 
 def test_waiting_head_cannot_arm_later_without_manual_go(tmp_path):

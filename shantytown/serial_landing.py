@@ -253,7 +253,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
                 or (rows[0].get('metric') or {}).get('job') != 'quipu'):
             raise ValueError('serving process UNKNOWN')
         stamp, value = rows[0]['value']
-        if not math.isfinite(float(stamp)) or not 0 <= at-float(stamp) <= 90:
+        if not math.isfinite(float(stamp)) or not -1 <= at-float(stamp) <= 90:
             raise ValueError('metrics query stale')
         return float(value)
     def process():
@@ -262,7 +262,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
         start = sample(query, at)
         # Instant-vector timestamps are evaluation time, not scrape time.
         scraped = sample('timestamp(' + query + ')', at)
-        if not all(math.isfinite(v) for v in (at, start, scraped)) or not 0 <= at-scraped <= 90:
+        if not all(math.isfinite(v) for v in (at, start, scraped)) or not -1 <= at-scraped <= 90:
             raise ValueError('serving process sample stale')
         return at, start
     at, start = process()
