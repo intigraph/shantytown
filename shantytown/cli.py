@@ -4140,7 +4140,7 @@ def _spawn_review_mode(a, repo, *, reader=None) -> str:
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
-                      quipu=None):
+                      quipu=None, review_job=None):
     from . import pr_auto_merge
     import subprocess
     gh = gh or _gh_json
@@ -4148,6 +4148,24 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     info = gh(f"repos/{repo}/pulls/{pr}")
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
+    if review_job is not None:
+        from . import gate_verdict as gv
+        # A failed veto read is not an untrusted signature: it may hide a
+        # standing REQUEST-CHANGES that the attended approval cannot override.
+        if verdict is None:
+            raise pr_auto_merge.eph.Refused("UNKNOWN signed veto state; auto-merge not armed")
+        policy, _ = _spawn_verdict_policy(a)
+        author = gv.author_agent(quipu or _spawn_quipu(a), info.get("node_id") or "",
+                                 graph=policy.verdict_graph) if policy.verdict_graph else None
+        reviewer = review_job.get("name")
+        if (review_job.get("job") != "review" or review_job.get("repo") != repo
+                or review_job.get("pr") != pr or not reviewer or not author
+                or reviewer.lower() == author.lower()
+                or review_job.get("head") not in (None, head)):
+            raise pr_auto_merge.eph.Refused("non-author exact-head review job is unproved")
+        # The controller has this attended report; signer registration must not
+        # strand an approval. Existing vetoes still pass through the merge gate.
+        verdict = {**verdict, "approved": True}
     cfg, config_error = config.load_or_default(Path(a.root))
     if config_error:
         raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
@@ -4627,10 +4645,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
-            if job.get("job") == "review" and a.verdict == "approve" and note and not problem:
+            if job.get("job") == "review" and a.verdict == "approve":
                 try:
-                    _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head)
+                    _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
+                                                         review_job=job)
                     summary += "\n\n" + receipt
+                    problem = ""  # Signature diagnostics above are advisory after admission.
                 except Exception as error:  # reporting and teardown remain mandatory
                     problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
                     summary += "\n\n" + problem

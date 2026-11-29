@@ -611,8 +611,10 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     """The verified agent-verdict approval state of exactly `head`.
 
     The rules are chaski #49's (`github_routes.approval`), plus the signature:
-    only records Quipu reports `trusted` count at all; a verdict by the PR's
-    author agent never counts; each other agent's latest word on the head
+    only records Quipu reports `trusted` can approve; valid `changes` records
+    veto regardless of signer trust so attended approvals cannot bypass them.
+    A verdict by the PR's author agent never counts; each other agent's
+    latest word on the head
     counts; an approval with no `changes` approves; an unknown author agent
     approves nothing (fail closed). Raises VerdictError when Quipu cannot be
     read, which the caller treats as "not approved".
@@ -695,7 +697,10 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
             why_not = "quipu does not report the recorded signature as trusted" + suffix
         if not trusted:
             ignored.append({"record": gate, "why": why_not})
-            continue
+            # Attended approvals can arm without signer trust. Apply the same
+            # trust posture to vetoes or an unregistered reviewer disappears.
+            if record.outcome != "changes":
+                continue
         if author:
             stated_authors.add(author.lower())
         key = record.by.lower()
