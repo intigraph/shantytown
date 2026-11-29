@@ -201,3 +201,27 @@ CLI route, timer, signing capability or event subscription is installed here.
 The real controller adapter and one real alert end-to-end remain parent runtime
 acceptance work. The journal must be controller-owned and retained across
 restarts; a writable event producer must never supply these callbacks or state.
+
+
+## Fix seed to task handoff (source only)
+
+`incident_task.dispatch` bridges an H2 fix seed to one ordinary task admission.
+The controller freezes exactly `version: 1`, `item`, `repo`, `triage_run_id`,
+`intent_key`, `scope` and `verification`, plus their canonical digest. The repo
+and scope come from authorized controller policy; a report's proposed fix does
+not grant access. The injected native board reader must return that exact typed
+binding with `state: open`. The administrator admission callback must return
+literal `True`, both before preparation and again before launch.
+
+The injected jobs boundary reuses H3's ordinary `prepare`, `launch` and `find`
+contract, including finished jobs. A private fsynced claim binds the selected
+task principal before the one launch. Lost replies reconcile by the same key;
+an absent job after a claim stays UNKNOWN and is never resent. Scope, repo,
+intent or verification drift refuses. Duplicate delivery returns the original
+receipt. Callback, ledger and journal errors propagate rather than silently
+consume the delivery.
+
+This module installs no board adapter, event subscription, principal, launcher
+or live route. Its composition test feeds a signed synthetic triage record
+through H2 into a fix seed and one admitted task, then proves replay creates
+neither another seed nor another task. Real-alert acceptance remains separate.
