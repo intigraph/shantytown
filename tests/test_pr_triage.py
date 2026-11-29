@@ -35,7 +35,6 @@ def forge(pr, *, status='success', conclusion='success'):
 @pytest.mark.parametrize('change,want', [
     ({}, 'pr-old'),
     ({'created_at': '2026-11-29T00:00:00Z', 'mergeable_state': 'dirty'}, 'pr-dirty'),
-    ({'created_at': '2026-11-29T00:00:00Z', 'mergeable_state': 'blocked'}, 'pr-blocked'),
 ])
 def test_age_or_merge_state_discovers_a_pinned_triage(change, want):
     pr = info(); pr.update(change)
@@ -46,12 +45,13 @@ def test_age_or_merge_state_discovers_a_pinned_triage(change, want):
     assert pe.argv(events[0])[2:4] == ['triage', '--item']
 
 
+@pytest.mark.parametrize('merge_state', ['clean', 'blocked'])
 @pytest.mark.parametrize('status,conclusion,want', [
     ('failure', 'success', True), ('success', 'failure', True),
     ('pending', None, False), ('success', 'success', False),
 ])
-def test_recent_pr_needs_observed_red(status, conclusion, want):
-    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+def test_recent_pr_needs_observed_red(merge_state, status, conclusion, want):
+    pr = info(); pr.update(created_at='2026-11-28T12:00:00Z', mergeable_state=merge_state)
     events, problems = pt.discover([_ev()], gh=forge(pr, status=status, conclusion=conclusion), now=NOW)
     assert problems == []
     assert bool(events) == want
@@ -106,6 +106,23 @@ def test_triage_takes_precedence_over_review_and_auto_merge(store, tmp_path, mon
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['triage']
     assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('status,conclusion', [('success', 'success'), ('pending', None)])
+def test_blocked_waiting_pr_still_recruits_review(store, tmp_path, monkeypatch,
+                                                status, conclusion):
+    root, panes, launched = store
+    with (root / 'shantytown.toml').open('a') as f:
+        f.write('[ephemeral.harness_by_job]\nreview = "claude"\n')
+    pr = info()
+    pr.update(created_at='2026-11-28T12:00:00Z', mergeable_state='blocked')
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, status=status, conclusion=conclusion))
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    path = _write(tmp_path / 'events', _ev(job='review'))
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert [r['job'] for r in eph.records(root)] == ['review']
     assert len(launched) == 1
 
 

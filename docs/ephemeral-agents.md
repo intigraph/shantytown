@@ -368,8 +368,10 @@ not the signed controller `recruit_*` path.
 
 During each drain, open PRs in repositories named in the event file are also
 checked for repair work. Internal, non-draft, in-repository PRs older than 24h,
-with `dirty`/`blocked` merge state, or with red commit statuses/check runs recruit
-an ephemeral `triage` job at the observed head. `hold` and `do-not-merge` labels
+with `dirty` merge state, or with red commit statuses/check runs recruit
+an ephemeral `triage` job at the observed head. `blocked` alone does not prove
+a source problem: missing approval or pending required checks still follow the
+ordinary review/auto-merge path. `hold` and `do-not-merge` labels
 prevent admission. Discovery reads at most ten pages of 100 open PRs per repo;
 a failed read or exhausted bound is reported as UNKNOWN (exit 2). Repositories
 absent from the event stream are outside this discovery scope. Missing item

@@ -24,8 +24,10 @@ def eligible(info, repo):
 
 def reason(info, now):
     state = str(info.get("mergeable_state", "")).lower()
-    if state in {"dirty", "blocked"}:
-        return "pr-" + state
+    # GitHub also reports blocked for missing approvals or pending required
+    # checks; treating those as repair work starves the required review.
+    if state == "dirty":
+        return "pr-dirty"
     created = info.get("created_at")
     if isinstance(created, str):
         try:
