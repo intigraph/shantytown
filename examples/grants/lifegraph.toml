@@ -1,0 +1,15 @@
+name = "lifegraph"
+
+[match]
+labels = ["lifegraph"]
+
+[[commands]]
+name = "memory.query"
+
+[[commands]]
+name = "memory.record"
+[commands.binds]
+subject = "seed.id"
+principal = "pendant.principal"
+[commands.limits.count]
+max = 10

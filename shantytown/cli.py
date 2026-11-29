@@ -5017,6 +5017,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                   "the job's worktree from; pass --checkout <path> or clone "
                                   "it first. Not falling back to a scratch dir.")
             if a.dry_run:
+                from .grants import bind_job
+                bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
+                         tracker=_tracker(a), persist=False)
                 if recruiter_scope is not None and a.json:
                     print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
                                       'controller_handoff': 'gated', 'principal': recruiter_scope.principal,

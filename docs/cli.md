@@ -63,6 +63,8 @@ st work                       the item and the board
                               files are deprecated; see docs/jobs.md
   directive [list|mark|dismiss|track|flush]
                               operator messages st captured verbatim; mark/track confirm a Directive
+  grant [show|assign|clear|stats|replay]
+                              unsigned observe-only job grants; see grants.md
 st agent                      one agent
   new <agent>                 create an agent from a card
   spawn --pool <status|size N|config|pause|drain|resume>
@@ -398,7 +400,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Forty-nine. Eight verbs at the top level and forty-one grouped commands under five groups
+Fifty. Eight verbs at the top level and forty-two grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying

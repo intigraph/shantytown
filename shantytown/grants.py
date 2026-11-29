@@ -49,7 +49,7 @@ def catalog(root):
     rows = json.loads(path.read_text())
     if not isinstance(rows, list) or any(not isinstance(r, dict) or
             not isinstance(r.get('name'), str) or r.get('reach') not in
-            {'read', 'write', 'outward', 'spend'} for r in rows):
+            {'read', 'write', 'act', 'outward', 'spend'} for r in rows):
         raise ValueError('invalid Camayoc command catalog')
     if len({r['name'] for r in rows}) != len(rows):
         raise ValueError('duplicate command in catalog')
@@ -93,12 +93,18 @@ def assignment_from(comments, template):
 def resolve(root, seed, *, job='', principal='', deadline=None, now=None,
             parent_grant=None, assignment=None, pendant=None, heuristic=None):
     seed = seed_data(seed)
+    pendant = {'principal': principal, 'job': job, **(pendant or {})}
     now = datetime.now(timezone.utc) if now is None else now
     commands, coverage = catalog(root)
     available = templates(root)
     assigned = [x[6:] for x in seed.get('labels', []) if x.startswith('grant:')]
     selected = None
     rule, name = 5, 'default'
+    # A label alone is not an assignment: anyone with board access can set one.
+    # Rule 1 needs the parseable assignment comment `st work grant assign` writes.
+    unverified = bool(assigned) and not (assignment or {}).get('assigned_by')
+    if unverified:
+        assigned = []
     if assigned:
         if len(assigned) != 1:
             raise ValueError('multiple grant assignments')
@@ -156,6 +162,8 @@ def resolve(root, seed, *, job='', principal='', deadline=None, now=None,
         assigned_by=assignment.get('assigned_by') if rule == 1 else None,
         commands=kept, removed=removed, knowledge=[], asks=asks,
         heuristic='not-used', catalog=coverage)
+    if unverified:
+        result['assignment_unverified'] = True
     # Heuristics never select commands, even if a future caller supplies one.
     if heuristic:
         result['knowledge'] = list(heuristic.get('knowledge', []))
@@ -183,7 +191,7 @@ def private_json(path, value):
             os.unlink(temporary)
 
 
-def bind_job(root, rec, seed, *, tracker=None, resolver=resolve):
+def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True):
     """Grant errors are observations, never spawn gates."""
     try:
         grant = (resolve_item(root, tracker, rec['item'], job=rec['name'],
@@ -191,7 +199,7 @@ def bind_job(root, rec, seed, *, tracker=None, resolver=resolve):
                  if tracker and resolver is resolve else
                  resolver(root, seed_data(seed), job=rec['name'], principal=rec['name'],
                           deadline=rec['deadline']))
-        if tracker:
+        if tracker and persist:
             from .work_item import _comments, comment_verified
             for ask in grant['asks']:
                 body = 'Grant observe Ask (nonblocking): ' + json.dumps(ask, sort_keys=True)
@@ -216,6 +224,8 @@ def bind_job(root, rec, seed, *, tracker=None, resolver=resolve):
             grant['catalog'] = 'UNKNOWN'
         grant['digest'] = digest(grant)
     rec['grant'] = grant
+    if not persist:
+        return grant
     path = Path(root).resolve() / 'ephemeral' / rec['name'] / 'grant.json'
     try:
         private_json(path, grant)
@@ -239,7 +249,7 @@ def stats(root, since=None):
     from .ephemeral import records
     rows = [r for r in records(root) if r.get('grant') and
             (not since or r['grant']['resolved_at'] >= since)]
-    rules, reasons, never = Counter(), Counter(), Counter()
+    rules, reasons, never, refused_commands = Counter(), Counter(), Counter(), Counter()
     calls, bound, total, logs, empty, unknown = 0, 0, 0, 0, 0, 0
     for rec in rows:
         grant = rec['grant']
@@ -264,6 +274,7 @@ def stats(root, since=None):
                 called.add(row['command'])
                 if row['verdict'] == 'would-refuse':
                     reasons[row['reason']] += 1
+                    refused_commands[row['command']] += 1
             never.update(c['name'] for c in grant['commands'] if c['name'] not in called)
         except (OSError, ValueError, KeyError):
             unknown += 1
@@ -271,7 +282,8 @@ def stats(root, since=None):
         jobs=len(rows), rules=dict(rules), shares={k: v / len(rows) for k, v in rules.items()},
         default_rate=rules['default'] / len(rows) if rows else None,
         bound_argument_share=bound / total if total else None,
-        granted_never_called=dict(never), would_refuse=dict(reasons), calls=calls,
+        granted_never_called=dict(never), would_refuse=dict(reasons),
+        would_refuse_commands=dict(refused_commands), calls=calls,
         logs=logs, empty_logs=empty, unknown_logs=unknown, not_run_logs=len(rows)-logs)
 
 
@@ -310,7 +322,8 @@ def resolve_item(root, tracker, item, *, seen=(), **kwargs):
     # Parent lookup is lower priority than assignment/template. An unavailable
     # parent must not prevent an explicit assignment from resolving.
     parent_grant = None
-    if parent and not assigned and not any(matches(t, seed) for t in templates(root)):
+    verified = bool(assigned) and bool((assignment or {}).get('assigned_by'))
+    if parent and not verified and not any(matches(t, seed) for t in templates(root)):
         parent_grant = resolve_item(root, tracker, parent, seen=(*seen, item))
     return resolve(root, seed, assignment=assignment, parent_grant=parent_grant, **kwargs)
 
@@ -320,13 +333,7 @@ def command(args, tracker, *, actor=None, role=None):
     if action == 'stats':
         return stats(args.root, args.since)
     if action == 'replay':
-        seeds = json.loads(Path(args.file).read_text())
-        if not isinstance(seeds, list) or len(seeds) != 50 or any(s.get('status') != 'closed' for s in seeds):
-            raise ValueError('replay requires exactly 50 closed seed snapshots')
-        results = [resolve(args.root, s) for s in seeds]
-        counts = Counter(g['rule_name'] for g in results)
-        return {'seeds': len(results), 'rules': dict(counts),
-                'template_match_rate': counts['template'] / len(results)}
+        return {'state': 'not-run', 'reason': 'closed-seed replay deferred beyond slice A'}
     if action == 'show':
         return resolve_item(args.root, tracker, args.item)
     if role != 'administrator':
@@ -369,4 +376,4 @@ def add_parser(parser):
     clear.add_argument('item')
     clear.add_argument('--dry-run', action='store_true')
     actions.add_parser('stats').add_argument('--since', help='UTC ISO timestamp')
-    actions.add_parser('replay').add_argument('file', help='JSON array of 50 closed seed snapshots')
+    actions.add_parser('replay', help='report deferred closed-seed replay')
