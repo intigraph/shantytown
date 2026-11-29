@@ -401,3 +401,50 @@ def test_real_sandbox_ssh_reads_config_only_with_the_override(tmp_path, monkeypa
     if not any(Path("/etc/ssh/ssh_config.d").glob("*.conf")):
         pytest.skip("no system Include here; the unfixed control cannot fail")
     assert plain.returncode != 0 and "Bad owner" in plain.stderr
+
+
+def _scratch_file(home, text):
+    path = home / ".config" / "shantytown" / "codex-task-writable-roots"
+    path.parent.mkdir(parents=True)
+    path.write_text(text)
+
+
+def test_task_sandbox_adds_host_declared_scratch_roots(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    cargo_tmp, fixtures = tmp_path / "cargo-tmp", tmp_path / "fixtures" / "1000"
+    cargo_tmp.mkdir()
+    fixtures.mkdir(parents=True)
+    _scratch_file(home, f"# forced build scratch\n{cargo_tmp}\n\n{fixtures}  # guard namespace\n{cargo_tmp}\n")
+    args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / "cache")
+    roots = json.loads(args[-1].split("=", 1)[1])
+    assert roots == [str(tmp_path / "cache" / "shantytown" / "read-budget-v1"), str(cargo_tmp), str(fixtures)]
+    assert "danger-full-access" not in " ".join(args)
+
+
+def test_no_scratch_file_keeps_the_exact_roots(tmp_path):
+    assert eph.codex_task_scratch_roots(tmp_path / "home") == []
+
+
+@pytest.mark.parametrize("entry", ["relative/dir", "/", "{missing}", "{link}", "{inhome}", "{home}"])
+def test_scratch_roots_refuse_anything_but_a_real_directory_outside_home(tmp_path, entry):
+    home = tmp_path / "home"
+    (home / "inside").mkdir(parents=True)
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    entry = entry.format(missing=tmp_path / "missing", link=tmp_path / "link",
+                         inhome=home / "inside", home=home)
+    _scratch_file(home, entry + "\n")
+    with pytest.raises(eph.Refused):
+        eph.codex_task_scratch_roots(home)
+
+
+def test_unattended_or_non_task_jobs_never_read_scratch_roots(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    _scratch_file(home, "relative/would-refuse\n")
+    assert eph.codex_job_sandbox(TASK, unattended=True, cache_home=tmp_path) is None
+    assert eph.codex_job_sandbox(dict(TASK, job="review", repo="a/b", pr=1),
+                                 unattended=False, cache_home=tmp_path) is None
