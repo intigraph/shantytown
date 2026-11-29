@@ -187,6 +187,98 @@ def test_session_symlink_still_refuses_archive_and_removal(tmp_path):
     assert path.exists()
 
 
+ARG0_NAMES = ('apply_patch', 'applypatch', 'codex-linux-sandbox', 'codex-execve-wrapper')
+
+
+def arg0_links(path, target):
+    directory = path / 'tmp/arg0/codex-arg0fixture'
+    directory.mkdir(parents=True)
+    for name in ARG0_NAMES:
+        (directory / name).symlink_to(target)
+    return directory
+
+
+def test_sdk_arg0_links_retire_without_touching_target(tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / 'worker/packages/standalone/releases/0.161.0-test/bin/codex'
+    target.parent.mkdir(parents=True)
+    target.write_text('shared SDK executable')
+    before = target.stat()
+    arg0_links(path, target)
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+    assert not path.exists()
+    assert target.stat() == before
+    assert target.read_text() == 'shared SDK executable'
+    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    assert not (archive / 'tmp').exists()
+    assert (archive / 'sessions/2026/run.jsonl').is_file()
+
+
+@pytest.mark.parametrize('fault', ['unknown-name', 'outside-arg0', 'foreign-target',
+                                 'relative', 'dot', 'parent', 'leaf', 'nested-release',
+                                 'empty-release', 'empty-suffix', 'directory-link',
+                                 'fifo', 'hardlink'])
+def test_unapproved_arg0_links_keep_home(tmp_path, fault):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / 'worker/packages/standalone/releases/0.161.0-test/bin/codex'
+    directory = arg0_links(path, target)
+    if fault == 'unknown-name':
+        (directory / 'unknown').symlink_to(target)
+    elif fault == 'outside-arg0':
+        (path / 'tmp/apply_patch').symlink_to(target)
+    elif fault == 'empty-suffix':
+        directory.rename(directory.with_name('codex-arg0'))
+    elif fault == 'directory-link':
+        directory.rename(path / 'sdk-links')
+        directory.symlink_to(path / 'sdk-links', target_is_directory=True)
+    elif fault == 'fifo':
+        import os
+        os.mkfifo(directory / 'apply_patch-fifo')
+    elif fault == 'hardlink':
+        import os
+        os.link(path / 'config.toml', directory / 'hardlinked-config')
+    else:
+        (directory / 'apply_patch').unlink()
+        targets = {
+            'foreign-target': str(tmp_path / 'foreign/codex'),
+            'relative': '../../worker/packages/standalone/releases/v/bin/codex',
+            'dot': str(target.parent) + '/./codex',
+            'parent': str(target.parent) + '/../bin/codex',
+            'leaf': str(target.with_name('other')),
+            'nested-release': str(target.parent.parent) + '/nested/bin/codex',
+            'empty-release': str(path.parent / 'worker/packages/standalone/releases/bin/codex'),
+        }
+        (directory / 'apply_patch').symlink_to(targets[fault])
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()).startswith('kept')
+    assert path.exists()
+    assert not (tmp_path / 'history').exists()
+
+
+def test_arg0_snapshot_never_inspects_even_missing_targets(tmp_path, monkeypatch):
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / 'worker/packages/standalone/releases/missing/bin/codex'
+    arg0_links(path, target)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('snapshot followed a symlink')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', forbidden)
+        patch.setattr(Path, 'resolve', forbidden)
+        patch.setattr(retention.os, 'walk', forbidden)
+        rows = retention.snapshot(path)
+    import stat
+    assert sum(stat.S_ISLNK(row[3]) for row in rows) == 4
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+
+
 @pytest.mark.parametrize('scan', [2, 3])
 def test_new_session_during_final_holder_scans_keeps_home(tmp_path, scan):
     from shantytown import ephemeral_codex_retention as retention

@@ -14,27 +14,52 @@ import stat
 from .codex_retention import Refused, owned, process_paths, referenced
 
 
-def walk_error(error):
-    raise error
+def sdk_arg0_link(path, entry, info):
+    """Admit SDK dispatch links by metadata/text, never inspecting the binary."""
+    if not stat.S_ISLNK(info.st_mode):
+        return False
+    parts = entry.relative_to(path).parts
+    if (len(parts) != 4 or parts[:2] != ('tmp', 'arg0')
+            or not parts[2].startswith('codex-arg0') or parts[2] == 'codex-arg0'
+            or parts[3] not in ('apply_patch', 'applypatch', 'codex-linux-sandbox',
+                                'codex-execve-wrapper')):
+        return False
+    # Path normalizes dot components, so reject them in the original link text.
+    text = os.readlink(entry)
+    if not text.startswith('/') or any(part in ('.', '..') for part in text.split('/')):
+        return False
+    target = Path(text)
+    prefix = path.parent / 'worker/packages/standalone/releases'
+    try:
+        release = target.relative_to(prefix).parts
+    except ValueError:
+        return False
+    return (len(release) == 3 and release[1:] == ('bin', 'codex')
+            and text == str(prefix / release[0] / 'bin/codex'))
 
 
 def snapshot(path):
-    """Admit the provisioned credential leaf without inspecting its target."""
+    """Admit provisioned auth and SDK dispatch leaves without following them."""
     owned(path, directory=True)
     rows = []
-    for parent, dirs, files in os.walk(path, onerror=walk_error):
-        for name in ['.', *dirs, *files]:
-            entry = Path(parent) if name == '.' else Path(parent) / name
-            info = owned(entry)
-            # Provisioning shares operator auth by link; rmtree unlinks this
-            # leaf, while the archive and byte census must never follow it.
-            auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
-            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or auth_link):
-                raise Refused('non-regular home entry')
-            if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
-                raise Refused('hard-linked home entry')
-            rows.append((str(entry.relative_to(path)), info.st_dev, info.st_ino,
-                         info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    pending = [path]
+    while pending:
+        entry = pending.pop()
+        info = owned(entry)
+        # Provisioning shares operator auth by link; rmtree unlinks this
+        # leaf, while the archive and byte census must never follow it.
+        auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
+                or auth_link or sdk_arg0_link(path, entry, info)):
+            raise Refused('non-regular home entry')
+        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+            raise Refused('hard-linked home entry')
+        rows.append((str(entry.relative_to(path)), info.st_dev, info.st_ino,
+                     info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        # os.walk classifies links by following them to discover directories.
+        # Only lstat-proven directories enter this inventory traversal.
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(entry.iterdir())
     return sorted(set(rows))
 
 
