@@ -765,10 +765,8 @@ class IdleFleetAlerter:
 
     It REUSES feed_check's free-feedable + dispatchable computation exactly, so the
     soft push and the hard gate agree on who is free and what is ready — no second
-    opinion. And it reuses the blocked-worker push's dedup: alert once per idle
-    EPISODE per worker, with haul delivery also re-armed by a changed next item.
-    Thus a still-idle fleet does not re-spam, and a whole turn between scrapes
-    cannot hide the worker's next assignment.
+    opinion. Unassigned-work alerts deduplicate per idle episode. Owned ready
+    work retries every observed idle tick until the pane starts a turn.
 
     FAIL OPEN: any error (tmux, bd, registry) pushes nothing and returns []. A
     broken detector must never block a stop or a dispatch — it just goes quiet.
@@ -910,8 +908,8 @@ class IdleFleetAlerter:
         - UNHAULING idle + UNASSIGNED ready work -> ONE idle-fleet alert to the
           coordinator (unchanged nk0e behavior, minus the workers below).
         - HAULING idle (ready beads already ASSIGNED to them) -> the COORDINATOR
-          HEARS NOTHING; the WORKER gets a self-feed nudge instead, once per idle
-          episode. This is the haul design's core ask ("without notifying the
+          HEARS NOTHING on the first wakes; the WORKER gets a self-feed nudge
+          every idle tick, with repeated failures paged to the administrator. This is the haul design's core ask ("without notifying the
           coordinator") and, until the stop-hook advance lands, the BELT that
           keeps an excluded worker from stalling silently — no coordinator ping
           may ever mean nobody-pings. It survives as the fallback layer under
@@ -932,6 +930,8 @@ class IdleFleetAlerter:
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
             return []
+        from .idle_work import clear_panels
+        clear_panels(self._root, self._reg, self._panes, self._log)
         try:
             free = feed_check.free_feedable_workers(self._reg, self._panes, self._runtime,
                                                     root=self._shanty_root)
@@ -989,6 +989,9 @@ class IdleFleetAlerter:
         already &= set(observed_idle)
 
         if not observed_idle:
+            from .idle_work import observe
+            observe(self._root, {}, self._reg, self._panes, push=self._push,
+                    log=self._log)
             self._save([], heads={})
             return []
 
@@ -1048,6 +1051,12 @@ class IdleFleetAlerter:
                 heads[worker] = candidates[0]
         previous = self._load_work()
         already -= {w for w, item in heads.items() if previous.get(w) != item}
+        # Delivery is not proof a turn started. Retry owned work on every
+        # observed idle tick; the per-window audit still fences replay.
+        already -= set(heads)
+        from .idle_work import observe
+        observe(self._root, heads, self._reg, self._panes, push=self._push,
+                log=self._log)
         newly = [w for w in observed_idle if w not in already]
         if not newly:
             self._save(already, heads=heads)
@@ -1300,9 +1309,7 @@ class IdleFleetAlerter:
             self._log(f"idle-fleet: {len(held)} item(s) ready and NONE clear the "
                       f"priority floor — {held[0][2]}. Correctly not alerting.")
         if not newly or not ready:
-            # Nothing for the coordinator this pass. Record who was HANDLED
-            # (still-idle already + the nudged), so a still-idle hauling worker
-            # is not re-nudged every interval; an un-nudged one stays pending.
+            # Keep coordinator episode state; owned work is re-armed above.
             self._save(sorted(already | set(nudged)), heads=heads)
             return nudged
 

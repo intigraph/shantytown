@@ -17407,6 +17407,14 @@ def _tend_once(a, quiet: bool = False) -> int:
                 return []
             return _sweep(label, fn, must_run=must_run)
 
+        def _withdraw_refused_cycles():
+            records = cycle_mod.Requests(a.root).withdraw_refused()
+            for who, record in records.items():
+                _log(f"cycle: withdrew terminal refusal for {who}: "
+                     f"{record['refused'].get('reason', '')}")
+            return []
+
+        _sweep("cycle-refusal-withdraw", _withdraw_refused_cycles, must_run=True)
         # aegis-9emo: census freshness cannot depend on rotation or slow cycles.
         # Keep its existing bounded inventories, repair-action cap and backend
         # read bounds; never interrupt a mutation. Charge best-effort work its
@@ -17624,16 +17632,10 @@ def _tend_once(a, quiet: bool = False) -> int:
                 from . import resume_idle_cycle
                 # Completed work must retain its receipt even after the budget.
                 resume_idle_cycle.emit(request, who, st_now, rc_c)
-            # The request is cleared by _cmd_cycle ONLY on a completed cycle, so a
-            # refusal (dirty tree, no checkpoint) leaves it pending and the agent
-            # is retried next pass rather than silently dropped. That is the right
-            # direction: a request that evaporates on the first refusal is worse
-            # than no request, because the agent stops asking.
             if rc_c != OK:
-                print(f"  ⚠ tend: {who} REQUESTED a cycle and it did not complete "
-                      f"(exit {rc_c}) — the request stays pending. Usually a dirty "
-                      f"or unpushed tree; run `st agent cycle {who} -r '...'` to see it.",
-                      file=sys.stderr)
+                _log(f"cycle: {who} did not complete (exit {rc_c}); "
+                     "recorded refusals are terminal for this request")
+        _sweep("cycle-refusal-withdraw-after", _withdraw_refused_cycles, must_run=True)
         # TELL THE AGENTS THEMSELVES (aegis-7xptd5). The loop above records each
         # refusal on the request (via _cmd_cycle) and reports it to stderr, where
         # only a coordinator reading the journal would find it. The agent — the
@@ -17655,10 +17657,10 @@ def _tend_once(a, quiet: bool = False) -> int:
         # a coordinator forgetting to dispatch is the same invisible failure w0kk
         # fixed for blocked workers. Deduped per idle episode, fail-open, and it
         # reuses the SAME free/dispatchable computation as hfta's hard gate.
-        idle = _fleet_sweep("idle-fleet", lambda: notify_mod.IdleFleetAlerter(
+        idle = _sweep("idle-fleet", lambda: notify_mod.IdleFleetAlerter(
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
-            verdict_for=_card_verdict).sweep(agents))
+            verdict_for=_card_verdict).sweep(agents), must_run=True)
         if idle:
             print(f"  ⚠ alerted the coordinator — {len(idle)} newly-idle feedable "
                   f"worker(s) with work ready: {', '.join(idle)}", file=sys.stderr)
