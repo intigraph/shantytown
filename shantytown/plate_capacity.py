@@ -52,7 +52,39 @@ def active(row, owner):
     return (owner_name(row.get('assignee')) == owner_name(owner)
             and row.get('status') in ACTIVE
             and not _deferred_until_is_future(row.get('defer_until'))
-            and real_work(row))
+            and real_work(row)
+            and not waiting_label(row))
+
+
+def waiting_label(row):
+    """Only explicit, structured waits free a slot; prose never does."""
+    labels = label_names(row.get('labels'))
+    return (any(label.startswith('parked:') for label in labels)
+            or bool(labels & {'blocked:external', 'waiting-on:human'})
+            or row.get('blocker_kind') == 'blocked:external')
+
+
+def _external_dependencies(tracker, seen, owner, *, admission=False):
+    reader = getattr(tracker, 'capacity_waiting_ids', None)
+    if callable(reader):
+        result = reader(owner, seen, admission=admission).exact()
+        if not isinstance(result, set) or not result <= {r['id'] for r in seen}:
+            raise ValueError('invalid external dependency evidence')
+        return result
+    # Legacy backends may already include positive open-blocker evidence.
+    # Missing/unreadable dependencies keep their slot; never infer a wait.
+    waiting = set()
+    for row in seen:
+        for identifier in row.get('open_blockers') or ():
+            try:
+                blocker = tracker.get(identifier)
+            except Exception:  # UNKNOWN cannot free capacity
+                continue
+            if (blocker.status in ACTIVE | {'deferred'}
+                    and owner_name(blocker.assignee) != owner_name(owner)):
+                waiting.add(row['id'])
+                break
+    return waiting
 
 
 def rows(tracker, owner, *, admission=False):
@@ -91,7 +123,7 @@ def rows(tracker, owner, *, admission=False):
     raise ValueError('tracker has no complete owner assignment reader')
 
 
-def counted_rows(tracker, owner, *, admission=False):
+def capacity_partition(tracker, owner, *, admission=False):
     source = {}
     try:
         seen = _rows_or_busy_snapshot(tracker, owner, admission=admission, source=source)
@@ -101,14 +133,25 @@ def counted_rows(tracker, owner, *, admission=False):
                         or not isinstance(row.get('title'), str)
                         or row.get('status') not in ACTIVE | {'closed', 'tombstone', 'deferred'}):
                     raise ValueError('owner assignment fields incomplete or unsupported')
-        counted = [row for row in seen if active(row, owner)]
+        candidates = [row for row in seen if active(row, owner)]
+        external = (_external_dependencies(tracker, candidates, owner, admission=admission)
+                    if candidates else set())
+        counted = [row for row in candidates if row['id'] not in external]
+        waiting = [row for row in seen if real_work(row)
+                   and owner_name(row.get('assignee')) == owner_name(owner)
+                   and row.get('status') in ACTIVE
+                   and (waiting_label(row) or row['id'] in external)]
     except Exception as error:
         if admission:
             _record_outcome('unknown_busy' if source.get('busy') else 'unknown_other', owner)
         raise CapacityUnknown(f'{owner_name(owner)} plate size UNKNOWN: {error}') from error
     if admission:
         _record_outcome(source.get('outcome', 'live'), owner)
-    return counted
+    return counted, waiting
+
+
+def counted_rows(tracker, owner, *, admission=False):
+    return capacity_partition(tracker, owner, admission=admission)[0]
 
 
 def _record_outcome(outcome, owner):
@@ -156,7 +199,7 @@ def size(tracker, owner):
 
 def ensure_room(tracker, owner, item=None, *, candidate=None):
     prospective = candidate if candidate is not None else (vars(item) if item is not None else {})
-    if prospective and not real_work(prospective):
+    if prospective and (not real_work(prospective) or waiting_label(prospective)):
         return
     # Resuming one's own haul consumes no new slot, even on an older overfull plate.
     if item is not None and active(vars(item), owner):

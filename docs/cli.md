@@ -353,6 +353,14 @@ share one candidate observation, and capacity reuses the same render. Missing,
 unknown-only or nonplain-only statuses keep assignments and capacity UNKNOWN;
 a failed read never means an empty roster.
 
+The ten-item plate cap counts actionable assignments. Explicit `parked:*`,
+`blocked:external` and `waiting-on:human` waits, and items with a known open
+blocking dependency held elsewhere, do not consume a slot. `st crew` still
+lists their IDs as `waiting` (`plate_waiting` in JSON). An unreadable dependency
+never proves spare capacity; work blocked on another item held by the same
+owner still counts. Seeds batches external-blocker evidence for the roster,
+while assignment admission reads it fresh rather than reusing a display.
+
 Seeds owner projections can retain a bounded successful candidate observation
 across unrelated transactions. The scoped change feed must certify its original
 watermark before a result is returned. Selected field changes reload those fields;

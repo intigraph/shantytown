@@ -1262,6 +1262,52 @@ def unassigned_counts(proof, *, timeout: int = 30) -> tuple[int, int]:
     return tuple(counts)
 
 
+@declared_read_operation("capacity-waiting")
+def external_blocked_ids(proof, owner: str | None, rows: list[dict], *, timeout: int = 30) -> set[str]:
+    """Positive witnesses of open blockers outside this owner's plate.
+
+    Only explicit blocks edges and known nonterminal statuses count. Missing
+    targets/statuses remain counted work. DISTINCT bounds output by the input
+    IDs, independently of the number of blocking edges. No absence is promoted
+    into an external wait.
+    """
+    result = set()
+    for offset in range(0, len(rows), 125):
+        chunk = rows[offset:offset + 125]
+        expected = {r['id'] for r in chunk}
+        values = []
+        for row in chunk:
+            name = owner if owner is not None else row.get('assignee')
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError('external blocker owner UNKNOWN')
+            short = name.rstrip('/').rsplit('/', 1)[-1]
+            spellings = [name, short, SEEDS + 'principal/' + quote(name, safe=''),
+                         SEEDS + 'principal/' + quote(short, safe='')]
+            values.append('(' + _iri(SEEDS + 'item/' + quote(row['id'], safe=''))
+                          + ' ' + ' '.join(json.dumps(n) for n in spellings) + ')')
+        bindings = ' '.join(values)
+        branches = []
+        for graph in (proof.graph, proof.graph + '#seeds-ephemeral'):
+            branches.append(
+                '{ GRAPH ' + _iri(graph) + ' { VALUES (?s ?own ?short ?principal ?shortPrincipal) { ' + bindings + ' } '
+                f'?s a <{SCHEMA}Action> ; <{SCHEMA}identifier> ?id . '
+                + blocked_on_pattern('?s', '?blocker')
+                + f'?blocker a <{SCHEMA}Action> ; <{SEEDS}ontology/status> ?bs . '
+                + 'FILTER(?bs IN ("open","hooked","in_progress","blocked","deferred")) '
+                + 'FILTER NOT EXISTS { '
+                + f'?blocker <{SEEDS}ontology/status> ?otherStatus . FILTER(?otherStatus != ?bs) '
+                + '} '
+                + 'FILTER NOT EXISTS { '
+                + f'?blocker <{SCHEMA}agent> ?bo . FILTER(STR(?bo) IN (?own,?short,?principal,?shortPrincipal)) '
+                + '} } }')
+        wire = _query(proof, 'SELECT DISTINCT ?id WHERE { ' + ' UNION '.join(branches)
+                      + ' } LIMIT 126', timeout)['rows']
+        if len(wire) > len(expected) or any(r.get('id') not in expected for r in wire):
+            raise ValueError('invalid external blocker evidence')
+        result.update(r['id'] for r in wire)
+    return result
+
+
 @declared_read_operation("unblocked-ids")
 def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
     """SDK-native readiness test on already projected IDs, in bounded batches.

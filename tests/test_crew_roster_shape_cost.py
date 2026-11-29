@@ -91,7 +91,7 @@ def test_actual_roster_render_has_one_fused_guard_no_per_owner_amplification(wor
     assert not any(q.startswith('ASK') for q in calls)
     assert sum('unsupported-owner-status' in q for q in calls)==1
     assert len(constructors)==1
-    assert len(calls)==2  # one guarded candidate read, one field batch
+    assert len(calls)==3  # guarded candidates, fields, one roster-wide blocker read
 
 
 @pytest.mark.parametrize('bad',[None,Literal('future'),URIRef('urn:status:open'),Literal('open',lang='en')])
@@ -116,7 +116,35 @@ def test_fused_and_separate_shape_observations_render_identical_rows(world,monke
     with monkeypatch.context() as before:
         before.setattr(sp.RenderShapeReads,'__init__',separate)
         baseline = render()
-        assert len(calls)==3 and sum(q.startswith('ASK') for q in calls)==1
+        assert len(calls)==4 and sum(q.startswith('ASK') for q in calls)==1
     current = render()
     assert current == baseline
-    assert len(calls)==2 and not any(q.startswith('ASK') for q in calls)
+    assert len(calls)==3 and not any(q.startswith('ASK') for q in calls)
+
+
+def test_external_dependency_waits_visible_without_per_owner_query(world):
+    data,calls,constructors,store,render = world
+    graph=data.graph(URIRef(G))
+    blocker=URIRef(sp.SEEDS+'item/blocker')
+    graph.add((blocker,RDF.type,URIRef(sp.SCHEMA+'Action')))
+    graph.add((blocker,URIRef(sp.SCHEMA+'identifier'),Literal('blocker')))
+    graph.add((blocker,URIRef(sp.SCHEMA+'name'),Literal('Blocking work')))
+    graph.add((blocker,URIRef(sp.SEEDS+'ontology/priority'),Literal(1)))
+    graph.add((blocker,URIRef(sp.SEEDS+'ontology/status'),Literal('open')))
+    graph.add((blocker,URIRef(sp.SCHEMA+'agent'),Literal('another-owner')))
+    for name in NAMES:
+        graph.add((URIRef(sp.SEEDS+'item/test-'+name),URIRef(sp.BLOCKED_ON[0]),blocker))
+    rows=render()
+    assert all(r['plate_size']==0 for r in rows)
+    assert all(r['plate_waiting']==['test-'+r['name']] for r in rows)
+    assert len(calls)==3
+    # A blocker held by the same owner remains actionable for that owner.
+    graph.set((blocker,URIRef(sp.SCHEMA+'agent'),Literal(NAMES[0])))
+    rows=render()
+    assert next(r for r in rows if r['name']==NAMES[0])['plate_size']==2
+    graph.set((blocker,URIRef(sp.SEEDS+'ontology/status'),Literal('closed')))
+    assert all(r['plate_size']==1 for r in render())
+    # Contradictory lifecycle evidence cannot prove spare capacity.
+    graph.set((blocker,URIRef(sp.SCHEMA+'agent'),Literal('another-owner')))
+    graph.add((blocker,URIRef(sp.SEEDS+'ontology/status'),Literal('open')))
+    assert all(r['plate_size']==1 for r in render())
