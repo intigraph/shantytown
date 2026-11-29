@@ -14,6 +14,14 @@ from shantytown import pr_events as pe
 
 from test_ephemeral import _st, store  # noqa: F401
 
+@pytest.fixture(autouse=True)
+def no_discovery(monkeypatch):
+    # These tests isolate replay/admission of recorded events. Discovery has
+    # its own forge fixtures and an end-to-end drain test in test_pr_triage.
+    from shantytown import pr_triage
+    monkeypatch.setattr(pr_triage, "discover", lambda *a, **k: ([], []))
+
+
 HEAD = "a" * 40
 NEWER = "b" * 40
 REASON = {"review": "new-head-unreviewed", "task": "changes-requested",

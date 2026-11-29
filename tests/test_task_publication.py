@@ -126,7 +126,8 @@ def test_task_policy_grants_publish_only_for_its_existing_pr():
     rule = '"--publish"'
     assert rule in eph.codex_job_rules(rec, unattended=False)
     assert rule not in eph.codex_job_rules(dict(rec, pr=None), unattended=False)
-    assert rule not in eph.codex_job_rules(dict(rec, job='triage'), unattended=False)
+    assert rule in eph.codex_job_rules(dict(rec, job='triage'), unattended=False)
+    assert rule not in eph.codex_job_rules(dict(rec, job='triage', pr=None), unattended=False)
     assert eph.codex_job_rules(dict(rec, uid_binding={'uid': 1}), unattended=False) is None
 
 
@@ -172,3 +173,24 @@ def test_provisioned_kit_does_not_strand_a_clean_repair(repair):
     kit.mkdir()
     (kit / 'runtime.json').write_text('{}')
     assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified'] is True
+
+
+def test_attended_pr_triage_publishes_with_the_same_ff_guard(repair):
+    rec, head, info, run, calls, remote, base = repair
+    rec.update(job='triage', head=info['head']['sha'])
+    info.update(author_association='MEMBER', labels=[], draft=False)
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('fault', ['hold', 'outside', 'head'])
+def test_pr_triage_publication_rechecks_ownership_hold_and_observed_head(repair, fault):
+    rec, head, info, run, calls, remote, base = repair
+    rec.update(job='triage', head=info['head']['sha'])
+    info.update(author_association='MEMBER', labels=[], draft=False)
+    if fault == 'hold': info['labels'] = [dict(name='hold')]
+    if fault == 'outside': info['author_association'] = 'NONE'
+    if fault == 'head': rec['head'] = 'b' * 40
+    with pytest.raises(eph.Refused, match='ownership, holds or observed head'):
+        pub.publish(rec, head, gh=lambda _: info, git=run)
+    assert not any(c[2] == 'push' for c in calls)

@@ -1,0 +1,133 @@
+"""Discover repair work during the existing PR event drain, never in a new loop."""
+import json
+
+from datetime import datetime, timezone
+
+from . import ephemeral as eph, pr_events as pe
+from .pr_binding import primary
+from .pr_preflight import Refused
+
+MAX_PAGES = 10
+PAGE_SIZE = 100
+OLD_AFTER_S = 24 * 3600
+RED = {"failure", "error", "timed_out", "cancelled", "action_required", "startup_failure"}
+
+
+def eligible(info, repo):
+    """Only internal, open, non-held PRs with an in-repository head are repairable."""
+    return (info.get("state") == "open" and not info.get("merged")
+            and not info.get("draft") and info.get("author_association") in eph.INSIDE
+            and (info.get("head", {}).get("repo") or {}).get("full_name") == repo
+            and (info.get("base", {}).get("repo") or {}).get("full_name") == repo
+            and not {x.get("name") for x in info.get("labels", [])} & {"hold", "do-not-merge"})
+
+
+def reason(info, now):
+    state = str(info.get("mergeable_state", "")).lower()
+    if state in {"dirty", "blocked"}:
+        return "pr-" + state
+    created = info.get("created_at")
+    if isinstance(created, str):
+        try:
+            age = now - datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+            if age > OLD_AFTER_S:
+                return "pr-old"
+        except ValueError:
+            pass
+    return None
+
+
+def discover(events, *, gh, now):
+    """Scan open PRs in repositories named by the event stream, including PRs
+    with no actionable lifecycle event. Bounded pages are explicit UNKNOWN,
+    never an absence claim. Return synthetic events and diagnostic problems.
+    """
+    found, problems = [], []
+    items = {(e["repo"], e["pr"]): e["item"] for e in events if e.get("item")}
+    for repo in sorted({e["repo"] for e in events}):
+        try:
+            for page in range(1, MAX_PAGES + 1):
+                rows = gh(f"repos/{repo}/pulls?state=open&per_page={PAGE_SIZE}&page={page}")
+                if not isinstance(rows, list):
+                    raise ValueError("open-PR list is unreadable")
+                for row in rows:
+                    # List responses already carry ownership and hold fields;
+                    # avoid CI reads for contributions we must never repair.
+                    if not eligible(row, repo):
+                        continue
+                    pr = row["number"]
+                    info = gh(f"repos/{repo}/pulls/{pr}")
+                    if not eligible(info, repo):
+                        continue
+                    head = info.get("head", {}).get("sha")
+                    if not eph._SHA.fullmatch(head or ""):
+                        raise ValueError(f"PR #{pr} head is unproved")
+                    why = reason(info, now)
+                    if why in (None, "pr-old"):
+                        status = gh(f"repos/{repo}/commits/{head}/status")
+                        checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
+                        if (status.get("state") in RED or any(
+                                c.get("conclusion") in RED for c in checks.get("check_runs", []))):
+                            why = "ci-red"
+                        elif checks.get("total_count", 0) > 100:
+                            problems.append(f"{repo}#{pr}: check coverage UNKNOWN (over 100 checks)")
+                    if why is None:
+                        continue
+                    try:
+                        item = primary(info.get("body"))
+                    except Refused:
+                        item = items.get((repo, pr))
+                    ev = dict(event_id=pe.event_id(repo, pr, head, "triage"), repo=repo,
+                              pr=pr, head=head, job="triage", item=item, reason=why,
+                              observed_at=datetime.fromtimestamp(now, timezone.utc).isoformat())
+                    found.append(pe.parse(json.dumps(ev)))
+                if len(rows) < PAGE_SIZE:
+                    break
+            else:
+                problems.append(f"{repo}: open-PR coverage UNKNOWN (page bound {MAX_PAGES})")
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+            problems.append(f"{repo}: PR triage discovery UNKNOWN ({exc})")
+    return found, problems
+
+
+def close_superseded(rec, head, replacement, summary, *, gh):
+    """Close only a live attended PR-triage job's own exact head, with forge
+    proof that a merged replacement contains it. No retry after a write.
+    """
+    if (not rec or rec.get('job') != 'triage' or not eph.source_job(rec)
+            or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
+        raise eph.Refused('supersession requires a live attended PR triage job')
+    if (head != rec.get('head') or not eph._SHA.fullmatch(head or '')
+            or type(replacement) is not int or replacement < 1 or replacement == rec['pr']
+            or not isinstance(summary, str) or not summary.strip() or len(summary) > 1500):
+        raise eph.Refused('supersession needs the observed head, another PR and a bounded reason')
+    repo, pr = rec['repo'], rec['pr']
+    path = f'repos/{repo}/pulls/{pr}'
+
+    def original():
+        info = gh(path)
+        if not eligible(info, repo) or info['head']['sha'] != head:
+            raise eph.Refused('supersession PR ownership, holds or head changed')
+        return info
+
+    info = original()
+    other = gh(f'repos/{repo}/pulls/{replacement}')
+    merged = other.get('merge_commit_sha')
+    if (not other.get('merged') or not eph._SHA.fullmatch(merged or '')
+            or (other.get('base', {}).get('repo') or {}).get('full_name') != repo
+            or other.get('base', {}).get('ref') != info['base']['ref']):
+        raise eph.Refused('replacement is not proved merged into the same repository/base')
+    compare = gh(f'repos/{repo}/compare/{head}...{merged}')
+    if compare.get('status') not in ('ahead', 'identical') or (compare.get('merge_base_commit') or {}).get('sha') != head:
+        raise eph.Refused('merged replacement does not prove it contains this PR head')
+    original()
+    try:
+        gh(f'repos/{repo}/issues/{pr}/comments', '-X', 'POST', '-f',
+           f'body=Superseded by #{replacement}: {summary.strip()}')
+        gh(path, '-X', 'PATCH', '-f', 'state=closed')
+        closed = gh(path)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise eph.Refused('supersession acknowledgement UNKNOWN; inspect before any retry') from exc
+    if closed.get('state') != 'closed' or closed.get('merged') or closed.get('head', {}).get('sha') != head:
+        raise eph.Refused('supersession read-back UNKNOWN; inspect before any retry')
+    return dict(repo=repo, pr=pr, replacement=replacement, closed=True, verified=True)
