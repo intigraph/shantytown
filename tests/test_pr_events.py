@@ -28,6 +28,14 @@ REASON = {"review": "new-head-unreviewed", "task": "changes-requested",
           "merge": "green-and-approved"}
 
 
+@pytest.fixture(autouse=True)
+def _publication_binding(monkeypatch):
+    # These tests exercise drain admission/replay with an offline forge. Real
+    # launch-time metadata validation lives in test_task_publication.
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec:
+                        dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=HEAD))
+
+
 def _ev(job="task", item="it-1", head=HEAD, pr=7, repo="o/n", reason=None, **over):
     ev = {"event_id": pe.event_id(repo, pr, head, job), "repo": repo, "pr": pr,
           "head": head, "job": job, "item": item, "reason": reason or REASON.get(job, "ci-red"),

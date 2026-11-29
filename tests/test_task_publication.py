@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from shantytown import ephemeral as eph, task_publication as pub
+from test_ephemeral import store  # noqa: F401
 
 
 def git(*args):
@@ -34,10 +35,11 @@ def repair(tmp_path):
     file.write_text('tested fix')
     assert git('-C', ws, 'commit', '-am', 'tested fix').returncode == 0
     head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
-    info = dict(number=7, state='open', merged=False,
+    info = dict(number=7, state='open', merged=False, author_association='MEMBER',
                 head=dict(ref='feature/fix', sha=tip, repo=dict(full_name='o/n')),
                 base=dict(ref='main', repo=dict(full_name='o/n')))
     rec = dict(name='eph-task-abc123', job='task', state=eph.LIVE, workspace=str(ws), repo='o/n', pr=7)
+    rec['publication_binding'] = dict(repo='o/n', pr=7, branch='feature/fix', head=tip)
     calls = []
     def run(*args):
         calls.append(args)
@@ -55,7 +57,72 @@ def test_publishes_actual_pr_ref_not_job_branch_and_leaves_main(repair):
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/main').stdout.strip() == base
     pushes = [c for c in calls if c[2] == 'push']
     assert len(pushes) == 1 and pushes[0][-1] == head + ':refs/heads/feature/fix'
+    assert '--force-with-lease=refs/heads/feature/fix:' + info['head']['sha'] in pushes[0]
     assert all('--force' not in c and '--no-verify' not in c for c in calls)
+
+
+def test_task_can_publish_after_checking_out_its_pr_branch(repair):
+    rec, head, info, run, calls, remote, _ = repair
+    ws = rec['workspace']
+    assert git('-C', ws, 'switch', 'feature/fix').returncode == 0
+    assert git('-C', ws, 'merge', '--ff-only', head).returncode == 0
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('fault', ['missing-pin', 'wrong-repo', 'wrong-pr', 'other-branch',
+                                 'external', 'moved-ancestor', 'renamed'])
+def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fault):
+    rec, head, info, run, calls, remote, _ = repair
+    tip = info['head']['sha']
+    if fault == 'missing-pin': rec.pop('publication_binding')
+    elif fault == 'wrong-repo': rec['publication_binding']['repo'] = 'other/n'
+    elif fault == 'wrong-pr': rec['publication_binding']['pr'] = 8
+    elif fault == 'other-branch':
+        assert git('-C', rec['workspace'], 'switch', '-c', 'unrelated').returncode == 0
+    elif fault == 'external': info['author_association'] = 'CONTRIBUTOR'
+    elif fault == 'moved-ancestor':
+        # Even an advanced remote tip already contained in tested HEAD is a
+        # moved launch lease, not permission to overwrite another job's work.
+        info['head']['sha'] = head
+    elif fault == 'renamed': info['head']['ref'] = 'feature/renamed'
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, head, gh=lambda _: info, git=run)
+    assert not [c for c in calls if c[2] == 'push']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == tip
+
+
+def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _, _, info, _, _, _, _ = repair
+    monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
+                        if path == 'repos/o/n' else info)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
+               '--item', 'it-1') == cli.OK
+    rec, = eph.records(root)
+    assert rec['publication_binding'] == dict(repo='o/n', pr=7, branch='feature/fix',
+                                             head=info['head']['sha'])
+    assert info['head']['sha'] in eph.prompt(rec)
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('fault', ['external', 'fork', 'closed', 'base'])
+def test_spawn_refuses_unsafe_publication_target_before_launch(store, repair, monkeypatch, fault):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _, _, info, _, _, _, _ = repair
+    if fault == 'external': info['author_association'] = 'NONE'
+    elif fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
+    elif fault == 'closed': info['state'] = 'closed'
+    elif fault == 'base': info['head']['ref'] = 'main'
+    monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
+                        if path == 'repos/o/n' else info)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
+               '--item', 'it-1') == cli.REFUSED
+    assert launched == []
 
 
 @pytest.mark.parametrize('fault', ['hook', 'dirty', 'untracked', 'wrong-head', 'fork', 'base', 'diverged', 'moved', 'push-url'])
@@ -173,6 +240,21 @@ def test_provisioned_kit_does_not_strand_a_clean_repair(repair):
     kit.mkdir()
     (kit / 'runtime.json').write_text('{}')
     assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified'] is True
+
+
+def test_atomic_lease_refuses_move_after_final_forge_read_even_when_ff(repair):
+    rec, head, info, run, calls, remote, base = repair
+    original_tip = info['head']['sha']
+    def racing(*args):
+        if args[2] == 'push':
+            # Move to another ancestor immediately before the native push: an
+            # ordinary FF push would overwrite this owner change successfully.
+            assert git('--git-dir', remote, 'update-ref', 'refs/heads/feature/fix', base, original_tip).returncode == 0
+        return run(*args)
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, head, gh=lambda _: info, git=racing)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == base
+    assert len([c for c in calls if c[2] == 'push']) == 1
 
 
 def test_attended_pr_triage_publishes_with_the_same_ff_guard(repair):

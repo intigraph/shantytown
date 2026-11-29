@@ -1925,6 +1925,11 @@ def prompt(rec: dict) -> str:
               if rec.get("worktree_of") else
               "You have NO source worktree (a scratch dir). If the work needs code, report "
               "--verdict blocked naming the repo; never edit another checkout.")
+    if rec.get('publication_binding'):
+        pin = rec['publication_binding']
+        source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
+                   "Work in this worktree on your job branch or that PR branch. "
+                   "Publication refuses if the PR branch or head has moved since launch.")
     fields = dict(rec, target=target, target_short=target, source=source,
                   verdicts="|".join(job_verdicts(rec)),
                   deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))

@@ -93,6 +93,7 @@ def test_drain_discovers_a_pr_without_its_own_event_once(store, tmp_path, monkey
     assert _st(root, '--drain-events', str(path)) == cli.OK
     (rec,) = eph.records(root)
     assert (rec['job'], rec['pr'], rec['head']) == ('triage', 8, HEAD)
+    assert rec['publication_binding'] == dict(repo='o/n', pr=8, branch='topic', head=HEAD)
     assert len(launched) == 1
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert len(launched) == 1
