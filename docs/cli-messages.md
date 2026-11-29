@@ -63,6 +63,12 @@ now records them itself:
   That command resolves an existing typed Directive in the configured ontology
   namespace, accepting an exact IRI or a unique key without its timestamp suffix,
   then writes `trackedBy` through the governed writer and verifies read-back.
+  Resolution reads ROOT and Camayoc's trusted declared plane only; the link and
+  its read-back use the graph containing the typed Directive. The plane follows
+  `CAMAYOC_PLANE_NS` (deployment `[env]`, then environment; default
+  `https://camayoc.local/plane/`) plus `crew/declared`, matching `cy recall`.
+  Inferred and unrelated named graphs do not confer directive authority; an
+  unreadable or truncated trusted graph refuses tracking.
   Missing or ambiguous directives and unproved read-back are refused; no operator
   message is fabricated. A link that is
   refused after creation exits REFUSED, one still owed to Quipu CANNOT_TELL.

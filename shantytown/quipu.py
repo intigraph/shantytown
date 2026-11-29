@@ -962,7 +962,7 @@ class QuipuRegistry:
             cur = a.reports_to if a else None
         return False
 
-    def _knot(self, turtle: str) -> None:
+    def _knot(self, turtle: str, *, graph: str | None = None) -> None:
         from . import quipu_auth
         try:
             headers = quipu_auth.write_headers(self.server)
@@ -972,7 +972,7 @@ class QuipuRegistry:
             headers["X-Quipu-Client"] = self.client_label
         req = urllib.request.Request(
             self.server + "/knot",
-            data=json.dumps({"turtle": turtle}).encode(),
+            data=json.dumps({"turtle": turtle, **({"graph": graph} if graph else {})}).encode(),
             headers=headers,
         )
         try:
