@@ -132,3 +132,55 @@ def test_idle_process_environment_holds_home(tmp_path):
     finally:
         child.communicate(timeout=5)
     assert eph.retire_settings(tmp_path, record()) == 'retired'
+
+
+@pytest.mark.parametrize('missing_credentials', [False, True])
+def test_provisioned_auth_link_is_counted_and_retired(tmp_path, monkeypatch, missing_credentials):
+    from shantytown.harness import CodexHarness
+    from shantytown import ephemeral_codex_retention as retention
+
+    operator_home = tmp_path / 'operator-codex'
+    operator_home.mkdir()
+    credential = operator_home / 'auth.json'
+    credential.write_text('operator secret')
+    monkeypatch.setenv('CODEX_HOME', str(operator_home))
+    path = home(tmp_path)
+    CodexHarness().provision(str(path / 'config.toml'))
+    assert (path / 'auth.json').is_symlink()
+    assert (path / 'auth.json').readlink() == credential
+    if missing_credentials:
+        credential.unlink()
+    data = (path / 'sessions/2026/run.jsonl').read_bytes()
+    allocated = sum(p.lstat().st_blocks * 512 for p in path.rglob('*')
+                    if p.is_file() and not p.is_symlink())
+    assert retention.metrics(tmp_path) == (
+        'shantytown_ephemeral_codex_census_complete 1\n'
+        'shantytown_ephemeral_codex_unreaped_trees 1\n'
+        f'shantytown_ephemeral_codex_unreaped_bytes {allocated}\n')
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+    assert not path.exists()
+    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    assert (archive / 'sessions/2026/run.jsonl').read_bytes() == data
+    import json
+    manifest = json.loads((archive / 'manifest.json').read_text())
+    assert manifest['sessions'] == {'sessions/2026/run.jsonl': hashlib.sha256(data).hexdigest()}
+    assert not (archive / 'auth.json').exists()
+    if missing_credentials:
+        assert not credential.exists()
+    else:
+        assert credential.read_text() == 'operator secret'
+    assert 'unreaped_trees 0\n' in retention.metrics(tmp_path)
+
+
+def test_session_symlink_still_refuses_archive_and_removal(tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    outside = tmp_path / 'outside.jsonl'
+    outside.write_text('external session')
+    (path / 'sessions/linked.jsonl').symlink_to(outside)
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()).startswith('kept')
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    assert not (tmp_path / 'history').exists()
+    assert outside.read_text() == 'external session'
+    assert path.exists()

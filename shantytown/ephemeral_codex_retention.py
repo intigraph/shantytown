@@ -19,14 +19,17 @@ def walk_error(error):
 
 
 def snapshot(path):
-    """Refuse links, foreign ownership and special files before copying anything."""
+    """Admit the provisioned credential leaf without inspecting its target."""
     owned(path, directory=True)
     rows = []
     for parent, dirs, files in os.walk(path, onerror=walk_error):
         for name in ['.', *dirs, *files]:
             entry = Path(parent) if name == '.' else Path(parent) / name
             info = owned(entry)
-            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            # Provisioning shares operator auth by link; rmtree unlinks this
+            # leaf, while the archive and byte census must never follow it.
+            auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or auth_link):
                 raise Refused('non-regular home entry')
             if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
                 raise Refused('hard-linked home entry')
@@ -87,9 +90,9 @@ def archive_sessions(root, name, path, rows):
     archive = root / 'history/codex' / name
     physical(root, archive, create=True)
     hashes = {}
-    for rel, *_ in rows:
+    for rel, _, _, mode, *_ in rows:
         source = path / rel
-        if source.suffix != '.jsonl' or not source.is_file():
+        if source.suffix != '.jsonl' or not stat.S_ISREG(mode):
             continue
         expected = digest(source)
         target = archive / rel

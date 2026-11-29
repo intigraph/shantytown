@@ -1427,8 +1427,10 @@ manifest before removing the entire `settings/codex/agent-<job>/` tree, includin
 credentials. Other harnesses retain session history and credentials in the job home.
 A live process holding the Codex home (open files, mappings, executable, working
 directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
-symlinks, changed source files and conflicting archives retain it for a later
-reap pass. Dry run never creates archives or removes files.
+unexpected symlinks, changed source files and conflicting archives retain it for a later
+reap pass. The provisioned top-level `auth.json` symlink is removed as a leaf;
+its target is never read, archived, counted or removed, even if the link is broken.
+Dry run never creates archives or removes files.
 The existing duty metrics publisher exports
 `shantytown_ephemeral_codex_unreaped_trees` and
 `shantytown_ephemeral_codex_unreaped_bytes` (allocated regular-file bytes) for all
