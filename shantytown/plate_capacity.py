@@ -59,10 +59,11 @@ def active(row, owner):
 
 def waiting_label(row):
     """Only explicit, structured waits free a slot; prose never does."""
+    # blocker_kind is derived by readers and can outlive removed labels in a
+    # proposed update. Only the candidate's labels prove an explicit wait.
     labels = label_names(row.get('labels'))
     return (any(label.startswith('parked:') for label in labels)
             or bool(labels & {'blocked:external', 'waiting-on:human'})
-            or row.get('blocker_kind') == 'blocked:external'
             or native_gate_wait(row))
 
 
