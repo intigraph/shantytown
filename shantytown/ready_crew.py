@@ -79,8 +79,9 @@ class ReadyCrewWaker:
                 continue
             head = ranked[0]
             ep = store.get(name, {})
-            if ep.get('head') != head:
+            if not ep:
                 ep = dict(head=head, since=now, attempts=0)
+            ep['head'] = head  # re-ranking is not evidence that the pane worked
             ep['attempts'] += 1
             # push_to_own_pane runs the ordinary input ownership/send guards.
             try:
@@ -93,13 +94,22 @@ class ReadyCrewWaker:
             if result is not None:
                 sent.append(name)
             # Still idle after repeated attempts is evidence the wake did not take.
-            if ((ep['attempts'] >= 3 or now - ep['since'] >= 45 * 60)
-                    and now - ep.get('paged_at', -1e30) >= 1800):
-                if self.page(self.reg, self.panes,
-                             f'Crew idle with ready work: {name}, head {head}, '
-                             f'{ep["attempts"]} wake attempts, {(now-ep["since"])/60:.0f}m idle; '
-                             'check input delivery and dispatch.') is not None:
-                    ep['paged_at'] = now
+            retry_due = ep['attempts'] >= 3 and not ep.get('retry_paged')
+            idle_due = (now - ep['since'] >= 45 * 60
+                        and now - ep.get('idle_paged_at', -1e30) >= 1800)
+            if retry_due or idle_due:
+                try:
+                    paged = self.page(self.reg, self.panes,
+                                      f'Crew idle with ready work: {name}, head {head}, '
+                                      f'{ep["attempts"]} wake attempts, {(now-ep["since"])/60:.0f}m idle; '
+                                      'check input delivery and dispatch.')
+                except Exception:
+                    paged = None
+                if paged is not None:
+                    if retry_due:
+                        ep['retry_paged'] = True
+                    if idle_due:
+                        ep['idle_paged_at'] = now
             episodes[name] = ep
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(self.path, dict(checked_at=now, episodes=episodes))

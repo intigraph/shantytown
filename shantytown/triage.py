@@ -148,8 +148,10 @@ def _split_dim(segment: str) -> tuple[str, str]:
 
 def feedback_panel(screen: str) -> bool:
     """Only the observed feedback draft, never an approval/permission picker."""
-    text = ' '.join(strip_attrs(screen).splitlines()[-12:]).lower()
-    return all(label in text for label in ('1 to review', '2 to send', '0 to dismiss'))
+    lines = [line.strip() for line in strip_attrs(screen).splitlines() if line.strip()]
+    return bool(lines and re.fullmatch(
+        r'1 to review\s*[·|]\s*2 to send\s*[·|]\s*0 to dismiss',
+        lines[-1], re.IGNORECASE))
 
 
 def strip_attrs(screen: str) -> str:

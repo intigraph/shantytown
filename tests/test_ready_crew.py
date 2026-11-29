@@ -99,6 +99,8 @@ def test_refused_cycle_owner_receives_work_in_the_same_tick(world, monkeypatch):
     ('1 to review · 2 to send · 0 to dismiss', True),
     ('Permission required: 1 allow, 2 deny', False),
     ('idle prompt', False),
+    ('1 to review · 2 to send · 0 to dismiss\n❯ ', False),
+    ('Example: 1 to review · 2 to send · 0 to dismiss', False),
 ])
 def test_real_adapter_sends_zero_only_after_panel_read(monkeypatch, panel, allowed):
     from shantytown import tmux
@@ -113,3 +115,27 @@ def test_real_adapter_sends_zero_only_after_panel_read(monkeypatch, panel, allow
     if allowed:
         assert calls[0][-3:] == ['-l', '--', '0']
     assert '0' not in tmux.OPTION_KEYS
+
+
+def test_plate_reranking_cannot_hide_a_continuing_idle_episode(world):
+    x = world
+    x.w.sweep(x.cards)
+    x.clock[0] = 1000
+    x.rows[0]['id'] = 'another-item'
+    x.w.sweep(x.cards)
+    assert 'over_15m 1' in m.metrics(x.root, now=1000)
+    assert json.loads(x.w.path.read_text())['episodes']['worker']['attempts'] == 2
+
+
+def test_early_delivery_alert_cannot_suppress_sustained_idle_alert(world):
+    x = world
+    for at in [0, 300, 600]:
+        x.clock[0] = at
+        x.w.sweep(x.cards)
+    assert len(x.pages) == 1
+    x.clock[0] = 45 * 60
+    x.w.sweep(x.cards)
+    assert len(x.pages) == 2  # >15-minute gauge held for another 30 minutes
+    x.clock[0] += 300
+    x.w.sweep(x.cards)
+    assert len(x.pages) == 2
