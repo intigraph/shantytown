@@ -617,6 +617,31 @@ class CycleBlockedNotifier:
     def signature(reason: str, paths) -> str:
         return "|".join([str(reason)] + sorted(str(p) for p in (paths or [])))
 
+    def deliver_withdrawn(self, requests) -> list[str]:
+        """Retry terminal refusal delivery until the pane accepts it.
+
+        The outbox is separate from pending cycles: failed input delivery may
+        delay this message, but must never keep a worker cycle-blocked.
+        """
+        told = []
+        for key, event in sorted(requests.refusal_notifications().items()):
+            agent = event["agent"]
+            refused = event["request"]["refused"]
+            reason = str(refused.get("reason") or "no reason recorded")
+            paths = refused.get("paths") or []
+            msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
+            if paths:
+                msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
+                        "Commit + `st repo push` in those trees. ")
+            msg += ("Keep working; after fixing the refusal, submit a NEW request with "
+                    "`st agent cycle --self -r '<updated checkpoint>'`. "
+                    "The withdrawn request will not be retried.")
+            if self._push(self._reg, self._panes, agent, msg) is None:
+                continue
+            requests.acknowledge_refusal(key)
+            told.append(agent)
+        return told
+
     def sweep(self, pending: dict) -> list[str]:
         """`pending` is Requests.pending(). Push to each agent whose refusal is
         new or has CHANGED; drop ledger entries for agents no longer refused, so a
@@ -765,10 +790,8 @@ class IdleFleetAlerter:
 
     It REUSES feed_check's free-feedable + dispatchable computation exactly, so the
     soft push and the hard gate agree on who is free and what is ready — no second
-    opinion. And it reuses the blocked-worker push's dedup: alert once per idle
-    EPISODE per worker, with haul delivery also re-armed by a changed next item.
-    Thus a still-idle fleet does not re-spam, and a whole turn between scrapes
-    cannot hide the worker's next assignment.
+    opinion. Unassigned-work alerts deduplicate per idle episode. Owned ready
+    work retries every observed idle tick until the pane starts a turn.
 
     FAIL OPEN: any error (tmux, bd, registry) pushes nothing and returns []. A
     broken detector must never block a stop or a dispatch — it just goes quiet.
@@ -888,7 +911,7 @@ class IdleFleetAlerter:
         if heads is not None:
             # Write work first: interruption may repeat a feed, never hide new work.
             write_json_atomic(self.path.with_name("idle_fleet_work.json"),
-                              {w: heads[w] for w in alerted if w in heads})
+                              heads)
         write_json_atomic(self.path, sorted(alerted))
 
     def _pane_context_k(self, worker: str) -> float | None:
@@ -910,8 +933,8 @@ class IdleFleetAlerter:
         - UNHAULING idle + UNASSIGNED ready work -> ONE idle-fleet alert to the
           coordinator (unchanged nk0e behavior, minus the workers below).
         - HAULING idle (ready beads already ASSIGNED to them) -> the COORDINATOR
-          HEARS NOTHING; the WORKER gets a self-feed nudge instead, once per idle
-          episode. This is the haul design's core ask ("without notifying the
+          HEARS NOTHING on the first wakes; the WORKER gets a self-feed nudge
+          every idle tick, with repeated failures paged to the administrator. This is the haul design's core ask ("without notifying the
           coordinator") and, until the stop-hook advance lands, the BELT that
           keeps an excluded worker from stalling silently — no coordinator ping
           may ever mean nobody-pings. It survives as the fallback layer under
@@ -932,6 +955,8 @@ class IdleFleetAlerter:
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
             return []
+        from .idle_work import clear_panels
+        clear_panels(self._root, self._reg, self._panes, self._log)
         try:
             free = feed_check.free_feedable_workers(self._reg, self._panes, self._runtime,
                                                     root=self._shanty_root)
@@ -989,6 +1014,9 @@ class IdleFleetAlerter:
         already &= set(observed_idle)
 
         if not observed_idle:
+            from .idle_work import observe
+            observe(self._root, {}, self._reg, self._panes, push=self._push,
+                    log=self._log)
             self._save([], heads={})
             return []
 
@@ -1038,16 +1066,29 @@ class IdleFleetAlerter:
         # after an idle alert. Dedup the next item, not just the worker's name.
         # Reading the queue BEFORE dedup is essential: otherwise new work is
         # invisible precisely when the fallback is needed.
+        previous = self._load_work()
         heads = {}
+        retry_active = {}
         for worker in observed_idle:
             own_active = [b.get("id") for b in active
                           if (b.get("assignee") or "").split("/")[-1] == worker]
-            candidates = (own_active if worker in resumable and own_active else
+            if previous.get(worker) in own_active:
+                retry_active[worker] = previous[worker]
+            candidates = ([retry_active[worker]] if worker in retry_active else
+                          own_active if worker in resumable and own_active else
                           [bid for bid in queues.get(worker, ()) if bid not in own_active])
             if candidates:
                 heads[worker] = candidates[0]
-        previous = self._load_work()
         already -= {w for w, item in heads.items() if previous.get(w) != item}
+        # Delivery is not proof a turn started. Retry owned work on every
+        # observed idle tick; the per-window audit still fences replay.
+        already -= set(heads)
+        # Persist before claiming: a claim changes ready to active even when
+        # delivery fails or the process stops before recording the send.
+        self._save(sorted(already), heads=heads)
+        from .idle_work import observe
+        observe(self._root, heads, self._reg, self._panes, push=self._push,
+                log=self._log)
         newly = [w for w in observed_idle if w not in already]
         if not newly:
             self._save(already, heads=heads)
@@ -1115,7 +1156,8 @@ class IdleFleetAlerter:
             except Exception:
                 open_anchors = None            # could not tell -> feed nobody
         for worker in hauling_newly:
-            beads = queues[worker]
+            beads = ([retry_active[worker]] if worker in retry_active
+                     else queues[worker])
             if open_anchors is None:
                 self._log(f"haul: {worker} idle with {len(beads)} queued but "
                           f"anchor state unreadable — not fed this pass")
@@ -1125,7 +1167,8 @@ class IdleFleetAlerter:
             if worker in resumable and own_active:
                 from .tracker_examples import for_deployment
                 examples = for_deployment(self._root, self._reg)
-                bead = own_active[0]
+                bead = next((b for b in own_active
+                             if b.get("id") == retry_active.get(worker)), own_active[0])
                 target = push_to_own_pane(
                     self._reg, self._panes, worker,
                     feed_check.haul_resume_message(
@@ -1136,7 +1179,8 @@ class IdleFleetAlerter:
                               f"anchor {bead.get('id', '?')}")
                 continue
             feedable = [b for b in beads
-                        if b not in open_anchors.get(worker, ())]
+                        if b not in open_anchors.get(worker, ())
+                        or b == retry_active.get(worker)]
             if not feedable:
                 self._log(f"haul: {worker} idle but every queued item is its "
                           f"own open anchor — not fed this pass")
@@ -1213,27 +1257,28 @@ class IdleFleetAlerter:
                                    worker=worker, item=nid, eligible=True,
                                    attempted=True, acted_on=True,
                                    reason=f"{verdict} is an empty buffer")
-                self._audit.record(window_id, leg="claim", backend=backend,
-                                   worker=worker, item=nid, eligible=True,
-                                   attempted=True, reason="claim attempted")
-                try:
-                    feed_check.bd_claim(cwd, nid, root=self._root, reg=self._reg)
+                if nid != retry_active.get(worker):
                     self._audit.record(window_id, leg="claim", backend=backend,
                                        worker=worker, item=nid, eligible=True,
-                                       attempted=True, acted_on=True,
-                                       serve_id=serve_id, state="claim_committed",
-                                       reason="claim command completed")
-                except feed_check.OperationClaimRefused as exc:
-                    self._audit.record(window_id, leg="claim", backend=backend,
-                                       worker=worker, item=nid, eligible=False,
-                                       attempted=True, refused=True,
-                                       reason=f"operation claim refused: {exc}")
-                    continue
-                except Exception as exc:
-                    self._audit.record(window_id, leg="claim", backend=backend,
-                                       worker=worker, item=nid, eligible=True,
-                                       attempted=True, refused=True,
-                                       reason=f"best-effort claim failed: {type(exc).__name__}: {exc}")
+                                       attempted=True, reason="claim attempted")
+                    try:
+                        feed_check.bd_claim(cwd, nid, root=self._root, reg=self._reg)
+                        self._audit.record(window_id, leg="claim", backend=backend,
+                                           worker=worker, item=nid, eligible=True,
+                                           attempted=True, acted_on=True,
+                                           serve_id=serve_id, state="claim_committed",
+                                           reason="claim command completed")
+                    except feed_check.OperationClaimRefused as exc:
+                        self._audit.record(window_id, leg="claim", backend=backend,
+                                           worker=worker, item=nid, eligible=False,
+                                           attempted=True, refused=True,
+                                           reason=f"operation claim refused: {exc}")
+                        continue
+                    except Exception as exc:
+                        self._audit.record(window_id, leg="claim", backend=backend,
+                                           worker=worker, item=nid, eligible=True,
+                                           attempted=True, refused=True,
+                                           reason=f"best-effort claim failed: {type(exc).__name__}: {exc}")
                 repeats = sb.times_served(self._shanty_root, worker, nid,
                                           spend.started)
                 sb.record_item(self._shanty_root, worker, spend.session, nid)
@@ -1300,9 +1345,7 @@ class IdleFleetAlerter:
             self._log(f"idle-fleet: {len(held)} item(s) ready and NONE clear the "
                       f"priority floor — {held[0][2]}. Correctly not alerting.")
         if not newly or not ready:
-            # Nothing for the coordinator this pass. Record who was HANDLED
-            # (still-idle already + the nudged), so a still-idle hauling worker
-            # is not re-nudged every interval; an un-nudged one stays pending.
+            # Keep coordinator episode state; owned work is re-armed above.
             self._save(sorted(already | set(nudged)), heads=heads)
             return nudged
 

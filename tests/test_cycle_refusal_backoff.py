@@ -32,19 +32,20 @@ def test_a_fresh_request_is_served(tmp_path, monkeypatch):
     assert _served(tmp_path, monkeypatch) == 1
 
 
-def test_a_recent_refusal_is_not_re_served_and_stays_pending(tmp_path, monkeypatch):
+def test_a_recent_refusal_is_terminal_and_archived(tmp_path, monkeypatch):
     _tend_world(tmp_path, monkeypatch)
     r = cycle.Requests(tmp_path)
     r.request("worker", "ckpt")
     assert r.mark_refused("worker", "work would be lost or stranded")
     assert _served(tmp_path, monkeypatch) == 0
-    # Never dropped: the agent still has its request and its refusal reason.
-    rec = cycle.Requests(tmp_path).pending()["worker"]
+    assert "worker" not in r.pending()
+    import json
+    rec = json.loads((tmp_path / "notify/cycle-refusals.jsonl").read_text())["request"]
     assert rec["checkpoint"] == "ckpt"
     assert rec["refused"]["reason"].startswith("work would be lost")
 
 
-def test_a_refusal_past_the_interval_is_retried(tmp_path, monkeypatch):
+def test_an_old_refusal_is_also_terminal(tmp_path, monkeypatch):
     _tend_world(tmp_path, monkeypatch)
     r = cycle.Requests(tmp_path)
     r.request("worker", "ckpt")
@@ -52,7 +53,8 @@ def test_a_refusal_past_the_interval_is_retried(tmp_path, monkeypatch):
     data = r._load()
     data["worker"]["refused"]["at"] = time.time() - cli._CYCLE_REFUSED_RETRY_S - 1
     r._save(data)
-    assert _served(tmp_path, monkeypatch) == 1
+    assert _served(tmp_path, monkeypatch) == 0
+    assert "worker" not in r.pending()
 
 
 def test_a_new_request_after_a_refusal_is_served_immediately(tmp_path, monkeypatch):

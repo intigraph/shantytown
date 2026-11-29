@@ -33,6 +33,7 @@ part whose failure destroys work.
 """
 from __future__ import annotations
 import fnmatch
+import hashlib
 import fcntl
 from contextlib import contextmanager
 import json
@@ -798,6 +799,54 @@ class Requests:
             data.pop(agent)
             self._save(data)
             return True
+
+    def refusal_notifications(self) -> dict:
+        """Undelivered terminal refusals, independent of cycle scheduling."""
+        path = self.path.with_name("cycle-refusal-outbox.json")
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            return {}
+
+    def acknowledge_refusal(self, key: str) -> None:
+        from .files import write_json_atomic
+        with self._locked():
+            outbox = self.refusal_notifications()
+            outbox.pop(key, None)
+            write_json_atomic(self.path.with_name("cycle-refusal-outbox.json"), outbox)
+
+    def withdraw_refused(self) -> dict:
+        """Archive terminal refusals before removing them from the pending map.
+
+        Hold the shared lock across both writes so a new request cannot be
+        mistaken for the refused one. Archive first: a failed write keeps the
+        evidence pending for the next tick.
+        """
+        with self._locked():
+            data = self._load()
+            refused = {name: record for name, record in data.items()
+                       if isinstance(record, dict) and record.get("refused")}
+            if not refused:
+                return {}
+            # Persist delivery evidence BEFORE removing scheduling state. A pane
+            # that cannot receive input must not strand the cycle request again.
+            from .files import write_json_atomic
+            outbox = self.refusal_notifications()
+            for name, record in refused.items():
+                event = dict(agent=name, request=record)
+                key = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+                outbox[key] = event
+            write_json_atomic(self.path.with_name("cycle-refusal-outbox.json"), outbox)
+            history = self.path.with_name("cycle-refusals.jsonl")
+            with history.open("a") as stream:
+                for name, record in sorted(refused.items()):
+                    stream.write(json.dumps(dict(agent=name, request=record,
+                                                 withdrawn_at=time.time())) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._save({name: record for name, record in data.items()
+                        if name not in refused})
+            return refused
 
     def clear(self, agent: str) -> None:
         """Drop a completed or explicitly cancelled request. Otherwise only AFTER

@@ -17407,6 +17407,14 @@ def _tend_once(a, quiet: bool = False) -> int:
                 return []
             return _sweep(label, fn, must_run=must_run)
 
+        def _withdraw_refused_cycles():
+            records = cycle_mod.Requests(a.root).withdraw_refused()
+            for who, record in records.items():
+                _log(f"cycle: withdrew terminal refusal for {who}: "
+                     f"{record['refused'].get('reason', '')}")
+            return []
+
+        _sweep("cycle-refusal-withdraw", _withdraw_refused_cycles, must_run=True)
         # aegis-9emo: census freshness cannot depend on rotation or slow cycles.
         # Keep its existing bounded inventories, repair-action cap and backend
         # read bounds; never interrupt a mutation. Charge best-effort work its
@@ -17624,32 +17632,19 @@ def _tend_once(a, quiet: bool = False) -> int:
                 from . import resume_idle_cycle
                 # Completed work must retain its receipt even after the budget.
                 resume_idle_cycle.emit(request, who, st_now, rc_c)
-            # The request is cleared by _cmd_cycle ONLY on a completed cycle, so a
-            # refusal (dirty tree, no checkpoint) leaves it pending and the agent
-            # is retried next pass rather than silently dropped. That is the right
-            # direction: a request that evaporates on the first refusal is worse
-            # than no request, because the agent stops asking.
             if rc_c != OK:
-                print(f"  ⚠ tend: {who} REQUESTED a cycle and it did not complete "
-                      f"(exit {rc_c}) — the request stays pending. Usually a dirty "
-                      f"or unpushed tree; run `st agent cycle {who} -r '...'` to see it.",
-                      file=sys.stderr)
-        # TELL THE AGENTS THEMSELVES (aegis-7xptd5). The loop above records each
-        # refusal on the request (via _cmd_cycle) and reports it to stderr, where
-        # only a coordinator reading the journal would find it. The agent — the
-        # one party who can actually clear a dirty tree — was told nothing, and
-        # was told at request time to expect nothing. One line per refusal reason,
-        # re-armed when the blockage changes.
-        #
-        # Re-read pending AFTER the loop so it reflects this pass's refusals and
-        # this pass's completions, not the state we started from.
+                _log(f"cycle: {who} did not complete (exit {rc_c}); "
+                     "recorded refusals are terminal for this request")
+        _sweep("cycle-refusal-withdraw-after", _withdraw_refused_cycles, must_run=True)
+        # Refusals are terminal scheduling state, but their delivery survives
+        # withdrawal and failed pane pushes across tend ticks (aegis-awy).
         blocked_told = _sweep("cycle-blocked-notify", lambda:
             notify_mod.CycleBlockedNotifier(
-                Path(a.root), _registry(a), panes).sweep(
-                    cycle_mod.Requests(a.root).pending()))
+                Path(a.root), _registry(a), panes).deliver_withdrawn(
+                    cycle_mod.Requests(a.root)), must_run=True)
         if blocked_told:
             print(f"  ⚠ told {len(blocked_told)} agent(s) their requested cycle is "
-                  f"blocked: {', '.join(blocked_told)}", file=sys.stderr)
+                  f"refused and withdrawn: {', '.join(blocked_told)}", file=sys.stderr)
         # ALERT THE IDLE FLEET (aegis-nk0e): the SOFT half of Rule Zero. If free
         # feedable workers and dispatchable beads coexist, push the coordinator —
         # a coordinator forgetting to dispatch is the same invisible failure w0kk
@@ -17658,7 +17653,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         idle = _fleet_sweep("idle-fleet", lambda: notify_mod.IdleFleetAlerter(
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
-            verdict_for=_card_verdict).sweep(agents))
+            verdict_for=_card_verdict).sweep(agents), must_run=True)
         if idle:
             print(f"  ⚠ alerted the coordinator — {len(idle)} newly-idle feedable "
                   f"worker(s) with work ready: {', '.join(idle)}", file=sys.stderr)
