@@ -191,7 +191,9 @@ same key in the controller ledger. Absence after uncertainty returns
 `launch-unknown`, never an automatic resend. Admission errors before the claim
 may be redelivered; journal and transport faults propagate visibly. The jobs
 lookup must include finished jobs, and a returned record must match the exact
-review/item/repo/PR/head/principal binding.
+review/item/repo/PR/head/principal binding. Reconciliation reads the durable
+admission claim and requires the ledger principal to match the selected name;
+a missing or mismatched claim refuses even after a lost launch reply.
 
 This step supplies the source consumer and offline controls, with injected
 forge/policy/job boundaries, like H2's injected board. No production callback,

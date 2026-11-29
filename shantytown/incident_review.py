@@ -51,9 +51,9 @@ def _bound(record, request, author):
             and record['name'].casefold() != author.casefold())
 
 
-def _receipt(journal, key):
+def _receipt(journal, key, *, prefix='review-'):
     try:
-        fd = os.open(os.path.join(journal, 'review-' + key + '.json'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(os.path.join(journal, prefix + key + '.json'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, 'rb') as stream:
@@ -122,7 +122,15 @@ def dispatch(event, *, frozen, frozen_sha256, journal, read_pr, review_mode, job
     existing = jobs.find(key)
     replay = existing is not None
     if existing is not None:
-        if not _bound(existing, request, author):
+        # The ledger alone cannot establish which principal admission selected:
+        # a substituted launch record must stay refused after retries/lost replies.
+        admitted = _receipt(journal, key, prefix='review-claim-')
+        if (not isinstance(admitted, dict)
+                or set(admitted) != {'version', 'key', 'head', 'name'}
+                or type(admitted['version']) is not int or admitted['version'] != 1
+                or admitted['key'] != key or admitted['head'] != request.head
+                or not _bound(existing, request, author)
+                or existing['name'] != admitted['name']):
             return Refusal('review-binding')
     else:
         claim = 'review-claim-' + key + '.json'

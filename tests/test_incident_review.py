@@ -217,13 +217,21 @@ def test_valid_review_principal_cannot_review_its_own_authored_pr(ctx):
     assert not ctx['jobs'].launches
 
 
-def test_launcher_cannot_mutate_selected_identity_and_receipt_together(ctx):
+@pytest.mark.parametrize('lost_reply', [False, True])
+def test_launcher_cannot_mutate_selected_identity_and_receipt_together(ctx, lost_reply):
     original = ctx['jobs'].launch
     def launch(prepared, key):
         prepared['name'] = 'eph-review-333333'
         original(prepared, key)
     ctx['jobs'].launch = launch
+    ctx['jobs'].lost = lost_reply
+    if lost_reply:
+        with pytest.raises(TimeoutError):
+            go(ctx)
+    else:
+        assert go(ctx).reason == 'review-binding'
     assert go(ctx).reason == 'review-binding'
+    assert len(ctx['jobs'].launches) == len(ctx['jobs'].prepares) == 1
 
 
 def test_whitespace_author_alias_refuses_frozen_binding(ctx):
@@ -231,3 +239,24 @@ def test_whitespace_author_alias_refuses_frozen_binding(ctx):
     ctx['row']['author_agent'] = frozen['author_agent']
     assert go(ctx, frozen=frozen, digest=_digest(frozen)).reason == 'task-binding'
     assert not ctx['jobs'].prepares
+
+
+@pytest.mark.parametrize('fault', ['missing', 'version', 'key', 'head', 'name', 'extra'])
+def test_reconciliation_requires_valid_durable_admission_claim(ctx, fault):
+    import json
+    from pathlib import Path
+    ctx['jobs'].lost = True
+    with pytest.raises(TimeoutError):
+        go(ctx)
+    key = ctx['jobs'].launches[0][1]
+    claim = Path(ctx['journal'], 'review-claim-' + key + '.json')
+    if fault == 'missing':
+        claim.unlink()
+    else:
+        admitted = json.loads(claim.read_text())
+        admitted[fault] = {'version': True, 'key': 'other', 'head': MOVED,
+                           'name': 'eph-review-333333', 'extra': 'unexpected'}[fault]
+        claim.write_text(json.dumps(admitted))
+    assert go(ctx).reason == 'review-binding'
+    assert len(ctx['jobs'].launches) == len(ctx['jobs'].prepares) == 1
+    assert not Path(ctx['journal'], 'review-' + key + '.json').exists()
