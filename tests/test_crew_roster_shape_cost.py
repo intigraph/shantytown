@@ -13,6 +13,51 @@ G = 'https://example.test/project/roster-cost'
 NAMES = tuple(f'agent{i}' for i in range(14))
 
 
+@pytest.mark.parametrize('kind,expected', [('active',0), ('date',0), ('lapsed',10),
+    ('malformed',10), ('version',10), ('bad-date',10), ('empty',10),
+    ('bad-gate',10), ('bad-event',10), ('mixed',10), ('partial',10)])
+def test_native_gate_capacity_roster_and_fresh_admission(world, kind, expected):
+    from shantytown.plate_capacity import capacity_partition, ensure_room, PlateFull
+    data,calls,constructors,store,render = world
+    graph = data.graph(URIRef(G))
+    gate = dict(who='operator', reason='Decision', actor='fixture',
+                created_at='2026-11-29T00:00:00Z', recheck_at='2099-12-01T00:00:00Z')
+    ledger = dict(version=1, blockers={}, managed_status=True, generation=0,
+                  events=[], gates=[gate])
+    if kind == 'date': gate['recheck_at'] = '2099-12-01'
+    if kind == 'lapsed': gate['recheck_at'] = '2000-01-01T00:00:00Z'
+    if kind == 'version': ledger['version'] = 2
+    if kind == 'bad-date': gate['recheck_at'] = 'tomorrow'
+    if kind == 'empty': ledger['gates'] = []
+    if kind == 'bad-gate': gate['who'] = ''
+    if kind == 'bad-event': ledger['events'] = [{}]
+    if kind == 'mixed': ledger['blockers'] = {'urn:external': {}}
+    if kind == 'partial': del ledger['generation']
+    for i in range(10):
+        identifier = 'test-agent0' + (f'-{i}' if i else '')
+        subject = URIRef(sp.SEEDS+'item/'+identifier)
+        graph.remove((subject, None, None))
+        graph.add((subject, RDF.type, URIRef(sp.SCHEMA+'Action')))
+        for predicate,value in [(sp.SCHEMA+'identifier',identifier),
+                (sp.SCHEMA+'name','Gated work'), (sp.SCHEMA+'agent','agent0'),
+                (sp.SEEDS+'ontology/status','blocked'), (sp.SEEDS+'ontology/priority',1),
+                (sp.SEEDS+'ontology/externalBlockerState',
+                 '{' if kind == 'malformed' else json.dumps(ledger))]:
+            graph.add((subject,URIRef(predicate),Literal(value)))
+    agent = next(r for r in render() if r['name']=='agent0')
+    assert agent['plate_size'] == expected
+    assert len(agent['plate_waiting']) == 10-expected
+    assert len(calls) == 3
+    tracker = cli._tracker(None)
+    with sp.seeds_read_cache.direct_reads():
+        counted,waiting = capacity_partition(tracker,'agent0',admission=True)
+        assert len(counted)==expected and len(waiting)==10-expected
+        if expected:
+            with pytest.raises(PlateFull): ensure_room(tracker,'agent0',candidate={'title':'New'})
+        else:
+            ensure_room(tracker,'agent0',candidate={'title':'New'})
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch, capsys):
     root = tmp_path / 'world'

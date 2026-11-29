@@ -360,6 +360,13 @@ lists their IDs as `waiting` (`plate_waiting` in JSON). An unreadable dependency
 never proves spare capacity; work blocked on another item held by the same
 owner still counts. Seeds batches external-blocker evidence for the roster,
 while assignment admission reads it fresh rather than reusing a display.
+Native `sd blockers gate` waits also free a slot when their bounded version-1
+ledger proves a future gate. Dates lapse at midnight UTC. Lapsed gates count
+again even if Seeds retains `blocked` status. Malformed or unsupported ledgers
+keep their slots. Mixed external declarations conservatively count until
+their additional edge evidence can be validated.
+Wait labels and dependency ownership are board-writer assertions; capacity
+admission relies on their accuracy.
 
 Seeds owner projections can retain a bounded successful candidate observation
 across unrelated transactions. The scoped change feed must certify its original

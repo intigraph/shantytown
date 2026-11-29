@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import date, datetime, timezone
 import fcntl
 from functools import wraps
 import hashlib
@@ -61,7 +62,73 @@ def waiting_label(row):
     labels = label_names(row.get('labels'))
     return (any(label.startswith('parked:') for label in labels)
             or bool(labels & {'blocked:external', 'waiting-on:human'})
-            or row.get('blocker_kind') == 'blocked:external')
+            or row.get('blocker_kind') == 'blocked:external'
+            or native_gate_wait(row))
+
+
+def native_gate_wait(row):
+    """Only a validated future native gate frees capacity; UNKNOWN keeps it.
+
+    Seeds retains blocked status after lapse, so status alone cannot prove a
+    wait. Read the lean ledger projection on both roster and fresh admission.
+    Mixed external declarations need edge validation and remain conservative.
+    """
+    raw = row.get('external_blocker_state')
+    if not isinstance(raw, str) or len(raw) > 65536:
+        return False
+    try:
+        ledger = json.loads(raw)
+        required = {'version', 'blockers', 'managed_status', 'generation', 'events'}
+        if (not isinstance(ledger, dict) or not required <= ledger.keys()
+                or ledger.keys() - required - {'gates'}
+                or type(ledger['version']) is not int or ledger['version'] != 1
+                or ledger['blockers'] != {} or not isinstance(ledger['blockers'], dict)
+                or type(ledger['managed_status']) is not bool
+                or type(ledger['generation']) is not int or ledger['generation'] < 0
+                or not isinstance(ledger['events'], list)
+                or not isinstance(ledger.get('gates', []), list)):
+            return False
+        event_ids = set()
+        event_fields = {'event_id', 'issue_id', 'ready_generation', 'observed_at'}
+        for event in ledger['events']:
+            if (not isinstance(event, dict) or not event_fields <= event.keys()
+                    or event.keys() - event_fields - {'assignee', 'receipt'}
+                    or any(not isinstance(event[k], str)
+                           for k in ('event_id', 'issue_id', 'observed_at'))
+                    or any(event.get(k) is not None and not isinstance(event[k], str)
+                           for k in ('assignee', 'receipt'))):
+                return False
+            generation = event['ready_generation']
+            if (type(generation) is not int or not 0 <= generation <= ledger['generation']
+                    or event['issue_id'] != row.get('id')
+                    or event['event_id'] != f"seeds:unlock:{row.get('id')}:{generation}"
+                    or event['event_id'] in event_ids):
+                return False
+            event_ids.add(event['event_id'])
+        future = False
+        now = datetime.now(timezone.utc)
+        fields = {'who', 'reason', 'actor', 'created_at', 'recheck_at'}
+        for gate in ledger.get('gates', []):
+            if (not isinstance(gate, dict) or not fields <= gate.keys()
+                    or gate.keys() - fields - {'lapse_generation'}
+                    or any(not isinstance(gate[k], str) for k in fields)
+                    or not gate['who'].strip() or not gate['reason'].strip()):
+                return False
+            generation = gate.get('lapse_generation')
+            if generation is not None and (type(generation) is not int
+                    or not 0 <= generation <= ledger['generation']):
+                return False
+            instant = gate['recheck_at']
+            if len(instant) == 10:
+                deadline = datetime.combine(date.fromisoformat(instant), datetime.min.time(), timezone.utc)
+            else:
+                deadline = datetime.fromisoformat(instant.replace('Z', '+00:00'))
+                if deadline.tzinfo is None:
+                    return False
+            future |= deadline > now
+        return future
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return False
 
 
 def _external_dependencies(tracker, seen, owner, *, admission=False):

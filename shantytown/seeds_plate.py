@@ -72,6 +72,7 @@ FIELDS = {
     SEEDS + "ontology/rank": "rank",
     SEEDS + "ontology/lane": "lane",
     SEEDS + "ontology/issueType": "issue_type",
+    SEEDS + "ontology/externalBlockerState": "external_blocker_state",
     SCHEMA + "scheduledTime": "defer_until",
     SEEDS + "ontology/deferUntil": "defer_until",
     "http://www.w3.org/2002/12/cal/ical#due": "due_at",
@@ -963,6 +964,8 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             value = unquote(value[len(SEEDS + "principal/") :])
         if key == "notes" and (not isinstance(value, str) or len(value) > 65536):
             raise ValueError("quiet-wait notes exceed bounded text shape")
+        if key == "external_blocker_state" and (not isinstance(value, str) or len(value) > 65536):
+            raise ValueError("native gate ledger exceeds bounded text shape")
         if key == "labels":
             if not isinstance(value, str):
                 raise ValueError("invalid label")

@@ -825,7 +825,6 @@ class SdTracker(BrTracker):
             return
         rows = answer.exact()
         # Batch the named roster; mutation admission never reuses this render.
-        self._roster_waiting = {}
         try:
             from .seeds_plate import external_blocked_ids
             external = external_blocked_ids(self.prove_store(), None, rows, timeout=self.timeout)
