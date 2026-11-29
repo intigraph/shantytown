@@ -155,6 +155,7 @@ class Ephemeral:
     max_turns: int = 40
     max_context_k: int = 300
     merge_spacing_minutes: int = 10
+    release_bots: tuple = ("github-actions[bot]", "release-please[bot]", "release-plz[bot]")
     # None = inherit the administrator card's `dangerous` posture.
     unattended: bool | None = None
     require_verified_identity: bool = False
@@ -1273,7 +1274,7 @@ _EPHEMERAL_KEYS = {"max_agents", "lifetime_minutes", "max_turns", "max_context_k
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path"}
+                   "disk_floor_gb", "disk_path", "release_bots"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 
 
@@ -1292,6 +1293,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    bots = tbl.get("release_bots", list(Ephemeral.release_bots))
+    if (not isinstance(bots, list) or len(bots) > 16
+            or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
+        raise ConfigError(f"{path}: ephemeral.release_bots must be a bounded list of bot logins")
+    values["release_bots"] = tuple(bots)
     disk_path = tbl.get("disk_path", "")
     if (not isinstance(disk_path, str) or any(c in disk_path for c in "\r\n\0")
             or disk_path and not Path(disk_path).is_absolute()):

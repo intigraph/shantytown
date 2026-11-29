@@ -4178,8 +4178,23 @@ def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None
               if sha else [])
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
+    from .release_author import release_identity, release_contents
+    release_files = None
+    if release_identity(info, repo, cfg.ephemeral.release_bots):
+        release_files = gh(f"repos/{repo}/pulls/{pr}/files?per_page=100")
+        try:
+            release_files = release_contents(info, release_files, repo, gh)
+        except (RuntimeError, AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+            raise eph.Refused("release metadata contents are unproved") from exc
+        # Bind file evidence to the same head; a moving PR never grants authority.
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("head") or {}).get("sha") != sha:
+            raise eph.Refused("the PR head moved while reading release files")
+        if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
+            raise eph.Refused("the PR base moved while reading release files")
     if why := eph.merge_gate(rec, head, info, reviews, checks, verdict,
-                             review_mode=_spawn_review_mode(a, repo, reader=review_reader)):
+                             review_mode=_spawn_review_mode(a, repo, reader=review_reader),
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots):
         raise eph.Refused(why)
     if a.dry_run:
         print(f"would merge {repo}#{pr} at {head}")

@@ -2335,7 +2335,8 @@ def latest_check_runs(checks: list) -> list:
 
 
 def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: list,
-               verdict: dict | None = None, review_mode: str = "non-author") -> str:
+               verdict: dict | None = None, review_mode: str = "non-author",
+               release_files: list | None = None, release_bots: tuple | None = None) -> str:
     """Why this merge must NOT happen, or "". Pure: the caller fetched `pr`
     (GET /repos/R/pulls/N), `reviews` and the head's check runs. Enforced in
     code so "reviews never merge", the pinned head and the lane do not rest on
@@ -2358,7 +2359,11 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
         return "the PR is not open"
     if pr.get("draft"):
         return "the PR is a draft"
-    if pr.get("author_association") not in INSIDE:
+    from .release_author import DEFAULT_BOTS, release_identity, version_only
+    release = (release_identity(pr, rec.get("repo"),
+                                DEFAULT_BOTS if release_bots is None else release_bots)
+               and version_only(pr, release_files))
+    if pr.get("author_association") not in INSIDE and not release:
         return "outside contribution: agents never merge these; report blocked for a human"
     author = (pr.get("user") or {}).get("login")
     latest = {}

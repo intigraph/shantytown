@@ -35,8 +35,8 @@
       "kind": "interface",
       "source": "shantytown/config.py",
       "subject": "http://aegis.gastown.local/ontology/code/shantytown/shantytown%2Fconfig.py",
-      "summary": "Configuration resolves shantytown.toml and declared env settings; only an absent file keeps defaults. Invalid declarations or read errors refuse. Scheduler, harness, inbox and escalation settings select explicit adapters; inbox operators are never sender claims; jobs name a Quipu graph, gate timed files. Optional ephemeral job profiles bind tools, skills, connectors and verdicts; anonymous job readers stay isolated. Per-job-type limits override lifetime/turn bounds and cap concurrency; queue TTL flags stale tickets. Per-harness slot caps sit under the host cap, per-harness models go on job cards; opt-in per-track shares weight the spawn queue. Unknown jobs or tracks, reserved fields and malformed values refuse. Recruitment launch readiness is a strict default-false boolean. Review enqueue defaults OFF and needs an absolute controller-selected adapter argv. Attended enqueue needs an explicit controller UID and private absolute custody directory; protected-job policy is separate.",
-      "source_sha256": "1778380be56be6f9671660ad75c8b6aab9b3f4e64e7ac2f3267dc9110ad616d5",
+      "summary": "Configuration resolves shantytown.toml and declared env settings; absent files keep defaults, invalid or unreadable files refuse. Scheduler, harness, inbox and escalation select adapters; inbox operators are not sender claims; jobs name a Quipu graph and gate timed files. Ephemeral profiles bind tools, skills, connectors and verdicts; anonymous readers stay isolated. Per-job-type limits override lifetime/turn bounds and cap concurrency; queue TTL flags stale tickets. Harness slot caps sit under the host cap; models go on job cards; opt-in per-track shares weight the spawn queue. Unknown jobs or tracks, reserved fields and malformed values refuse. Recruitment launch readiness is a strict default-false boolean. Review enqueue defaults OFF and needs an absolute controller-selected adapter argv. Attended enqueue needs an explicit controller UID and private absolute custody directory; protected-job policy is separate. ephemeral.release_bots bounds validated release-author identities.",
+      "source_sha256": "313b43e85d199148f2765b5755d94670c33bd33813f3c3dc08071fdb12f65aac",
       "properties": {
         "interfaceKind": "file-format",
         "publicName": "shantytown.toml and SHANTY_* settings"
@@ -84,7 +84,7 @@
       "source": "docs/configuration.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
       "summary": "Review root discovery, backend selection and declared settings before changing deployment configuration. The ranking advisory supports a named board-metrics query and preserves UNKNOWN for incomplete coverage.",
-      "source_sha256": "bd927841fc635eab7608116e94a3c9725dd03b9bd6e5ecf8032e7970505ee33b",
+      "source_sha256": "f029a8aacd086a1c99bd7c6e1f41e893b6d8ab1e2bec4cb79ddbeed5fdd5de82",
       "properties": {
         "startHereOrder": 2
       }
