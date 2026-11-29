@@ -355,8 +355,8 @@ chaski or a timer, as an administrator or lead) recruits the job:
 
 ```
 {"event_id": "<sha256 of repo|pr|head|job>", "repo": "intigraph/quipu", "pr": 1354,
- "head": "<40-hex>", "job": "review|task|auto-merge", "item": "<id or null>",
- "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red",
+ "head": "<40-hex>", "job": "review|task|triage|auto-merge", "item": "<id or null>",
+ "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red|pr-old|pr-dirty|pr-blocked",
  "observed_at": "<UTC>"}
 ```
 
@@ -364,14 +364,42 @@ An `auto-merge` event (`review-satisfied`) is handled directly by code before
 the review-round cap, under administrator/lead authority. Old append-only
 `merge` events take that same path and can never construct spawn arguments.
 A mode-none repository's old review event also takes the direct path.
-Only review/task events recruit an agent. Deployment order: install this
+Only review/task/triage events recruit an agent. Deployment order: install this
 consumer before the Chaski producer emits the new event kind.
 
-Each unseen review/task event becomes exactly
+Each unseen review/task/triage event becomes exactly
 `--ephemeral --job J --item I --repo R --pr N --head H --track roadmap`, through
 the same path a typed spawn takes, so the cap, the governor, authority and the
 merge job's own re-verification all apply. It is a local consumer of a file,
 not the signed controller `recruit_*` path.
+
+During each drain, open PRs in repositories named in the event file are also
+checked for repair work. Internal, non-draft, in-repository PRs older than 24h,
+with `dirty` merge state, or with red commit statuses/check runs recruit
+an ephemeral `triage` job at the observed head. `blocked` alone does not prove
+a source problem: missing approval or pending required checks still follow the
+ordinary review/auto-merge path. `hold` and `do-not-merge` labels
+prevent admission. Discovery reads at most ten pages of 100 open PRs per repo;
+a failed read or exhausted bound is reported as UNKNOWN (exit 2). Repositories
+absent from the event stream are outside this discovery scope. Missing item
+bindings remain pending; the drain does not create competing work items.
+
+PR triage takes precedence over review and auto-merge while its job is live or
+queued. It repairs the existing PR in its own worktree, merges the current base
+without rewriting history, runs tests, and uses `st agent spawn --publish --head
+SHA` for a verified normal fast-forward to the actual PR branch. The new head
+returns to the existing lifecycle review/auto-merge path. Age alone recruits one
+repair per PR, so a clean repaired head can reach review; conflicts or red checks
+on a new head can recruit another repair. Event replay, launch limits and review
+round caps still apply. Protected alert-triage jobs retain read-only permissions.
+
+A superseded PR can instead be closed with
+`st agent spawn --close-superseded REPLACEMENT_PR --head SHA --summary REASON`.
+Only its live attended PR-triage job may do this. The guard requires the original
+head and ownership to remain unchanged, honors holds, proves the replacement
+merged into the same repo/base and contains the original head, posts the reason,
+closes the original, and verifies closure. Uncertain replies require inspection
+before any retry.
 
 - **Idempotent on event_id.** Settled events are appended to
   `<root>/ephemeral/pr-events.jsonl` and never offered again. An `event_id`

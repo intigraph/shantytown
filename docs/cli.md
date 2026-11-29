@@ -78,7 +78,8 @@ st agent                      one agent
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
                               · --report (by the agent) · --reap (tend) · --drain
-                              · --drain-events FILE (chaski pr-lifecycle events, idempotent).
+                              · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
+                              · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
   stop <agent> [--reason]     stop it, and RECORD that it was deliberate
   harness <agent> [claude|codex]
