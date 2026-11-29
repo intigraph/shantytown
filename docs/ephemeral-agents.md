@@ -13,7 +13,9 @@ An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report; they do not gate this handoff. The author agent must still be proved,
 and exact-head checks, standing change requests, outside-contributor exclusion,
-hold labels and GitHub admission requirements still apply.
+hold labels and GitHub admission requirements still apply. A valid current-head
+change request from another reviewer blocks even if unsigned, unpinned or
+untrusted; signer diagnostics cannot hide a veto.
 
 Read-back must bind the repository, PR node, number, base branch and exact head
 to the admitted target, with no partial GraphQL errors. Queue membership needs
@@ -672,7 +674,7 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   nor merging enrolls a signer or relaxes trust on failure.
 - **Merge gate.** `st agent spawn --merge` reads the records on exactly the
   head, from the ONE configured `verdict_graph` (never any named graph), and
-  recomputes each evidence hash. A record counts only if its signature
+  recomputes each evidence hash. An approval counts only if its signature
   verifies under a key pinned in `/etc/shantytown/verdict-signers.json`
   (root-owned, not writable by others; `{"version": 1, "signers": {"<signer
   id>": "<public key hex>"}}`), the signer id is not an agent of the PR, AND
@@ -681,7 +683,8 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   `VerifierRegistration` and enroll its own key. Then
   chaski's rules: a verdict by the PR's author agent never counts, each other
   agent's latest word counts, any `changes` blocks, an unknown author agent
-  approves nothing. An unsigned or forged record is ignored. A Quipu read
+  approves nothing. Untrusted approvals are ignored; valid non-author change
+  requests still block regardless of signer trust. A Quipu read
   failure is "not approved".
 - **Merge job.** It merges only the head its item pins. When it ends without
   merging, its lane frees at once (spacing counts merges only) and, if
