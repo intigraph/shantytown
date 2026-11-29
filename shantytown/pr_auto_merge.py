@@ -2,36 +2,58 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
 
 _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state merged mergedAt headRefOid mergeCommit { oid }
+  repository(owner: $owner, name: $name) { nameWithOwner pullRequest(number: $number) {
+    id number baseRefName state merged mergedAt headRefOid mergeCommit { oid }
     autoMergeRequest { enabledAt } isInMergeQueue
-    mergeQueueEntry { position enqueuedAt state }
+    mergeQueueEntry { id position enqueuedAt state }
   } }
 }"""
 
 
-def observe(repo, pr, head, *, run):
+def observe(repo, pr, head, *, run, node_id, branch):
     owner, name = repo.split("/", 1)
     r = run(["gh", "api", "graphql", "-f", f"query={_QUERY}",
              "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
             capture_output=True, text=True, timeout=60)
     if r.returncode:
         raise eph.Refused("auto-merge read-back unavailable: " + (r.stderr or "")[:200])
-    node = ((json.loads(r.stdout).get("data") or {}).get("repository") or {}).get("pullRequest")
-    if not isinstance(node, dict) or node.get("headRefOid") != head:
-        raise eph.Refused("auto-merge read-back head moved or is unproved")
+    answer = json.loads(r.stdout)
+    repository = (answer.get("data") or {}).get("repository") or {}
+    node = repository.get("pullRequest")
+    if (answer.get("errors") or repository.get("nameWithOwner") != repo
+            or not isinstance(node, dict) or node.get("headRefOid") != head
+            or node.get("id") != node_id or type(node.get("number")) is not int
+            or node["number"] != pr or node.get("baseRefName") != branch
+            or type(node.get("merged")) is not bool
+            or type(node.get("isInMergeQueue")) is not bool):
+        raise eph.Refused("auto-merge read-back identity/head moved or is unproved")
     if node.get("merged") is True:
+        sha = (node.get("mergeCommit") or {}).get("oid")
+        if (node.get("state") != "MERGED" or not isinstance(sha, str)
+                or not re.fullmatch('[0-9a-f]{40}', sha) or node["isInMergeQueue"]
+                or node.get("mergeQueueEntry") is not None):
+            raise eph.Refused("auto-merge merged read-back is unproved")
         return "merged", eph.merge_outcome(node, repo, pr, head)[1]
-    if node.get("isInMergeQueue") is True or isinstance(node.get("mergeQueueEntry"), dict):
-        return "enqueued", eph.merge_outcome(node, repo, pr, head)[1]
-    if (node.get("state") == "OPEN" and isinstance(node.get("autoMergeRequest"), dict)
-            and node["autoMergeRequest"].get("enabledAt")):
+    entry = node.get("mergeQueueEntry")
+    entry_id = entry.get("id") if isinstance(entry, dict) else None
+    if (node.get("state") != "OPEN"
+            or node["isInMergeQueue"] != bool(isinstance(entry_id, str) and 0 < len(entry_id) <= 512)
+            or (not node["isInMergeQueue"] and entry is not None)):
+        raise eph.Refused("auto-merge queue read-back is inconsistent")
+    if node["isInMergeQueue"]:
+        return "enqueued", eph.merge_outcome(node, repo, pr, head)[1] + f"; entry {entry_id}"
+    request = node.get("autoMergeRequest")
+    if request is not None and (not isinstance(request, dict)
+            or not isinstance(request.get("enabledAt"), str) or not request["enabledAt"]):
+        raise eph.Refused("auto-merge enabled read-back is incomplete")
+    if request is not None:
         return "auto-merge", f"auto-merge enabled for {repo}#{pr}@{head}; waiting on GitHub requirements"
     return "unarmed", f"{repo}#{pr}@{head}: auto-merge is not enabled"
 
@@ -67,17 +89,25 @@ def admission_policy(repo, info, *, gh):
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False):
     info = gh(f"repos/{repo}/pulls/{pr}")
+    node_id = info.get("node_id")
+    branch = (info.get("base") or {}).get("ref")
+    if (type(info.get("number")) is not int or info["number"] != pr
+            or not isinstance(node_id, str) or not node_id
+            or not isinstance(branch, str) or not branch):
+        raise eph.Refused("auto-merge target node/number/base is unproved")
+    def read_back():
+        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused("complete review history is unproved")
     if info.get("merged") and (info.get("head") or {}).get("sha") == head:
-        return observe(repo, pr, head, run=run)
+        return read_back()
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode):
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
     if dry_run:
         return "dry-run", f"would enable auto-merge for {repo}#{pr}@{head}"
-    state, line = observe(repo, pr, head, run=run)
+    state, line = read_back()
     if state != "unarmed":
         return state, line
     # --auto lets GitHub wait for required checks and select its merge queue.
@@ -86,7 +116,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
              "--match-head-commit", head], capture_output=True, text=True, timeout=120)
     if r.returncode:
         raise eph.Refused("GitHub refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
-    state, line = observe(repo, pr, head, run=run)
+    state, line = read_back()
     if state == "unarmed":
         raise eph.Refused(line + "; exit 0 alone does not prove admission")
     return state, line

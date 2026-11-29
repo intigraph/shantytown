@@ -124,6 +124,7 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     native = Forge()
     native.info.update(forge(3))
     native.info["base"]["ref"] = "main"
+    native.node.update(id=native.info['node_id'], number=3)
     real_auto = cli._spawn_auto_merge
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw:
         real_auto(*a, **kw, run=native.run, review_reader=lambda *x, **k: [{"mode": "non-author"}]))

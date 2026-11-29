@@ -10,6 +10,12 @@ GitHub waits for required checks and uses the repository's merge queue when
 configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
 None of these states is inferred from exit zero alone.
 
+Read-back must bind the repository, PR node, number, base branch and exact head
+to the admitted target, with no partial GraphQL errors. Queue membership needs
+both the queue flag and a nonempty queue-entry ID; merged state needs a full
+commit SHA and no queue entry. An inconsistent or incomplete observation refuses
+acceptance. These are read-only checks on the same auto-merge path.
+
 The controller rechecks the head, open/non-draft state, crew association and
 outstanding change requests. A moved head refuses; review-required repos
 need an approval on the new head, while mode-none repos can arm that head.

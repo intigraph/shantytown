@@ -14,13 +14,13 @@ HEAD = 'a' * 40
 
 class Forge:
     def __init__(self):
-        self.info = dict(state='open', draft=False, author_association='MEMBER',
+        self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
                          base={'ref': 'main'}, head={'sha': HEAD}, user={'login': 'author'})
         self.settings = {"allow_auto_merge": True}
         self.rules = []
         self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
         self.reviews = []
-        self.node = dict(state='OPEN', merged=False, headRefOid=HEAD,
+        self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
                          isInMergeQueue=False, autoMergeRequest=None)
         self.calls = []
         self.after = 'auto'
@@ -40,14 +40,15 @@ class Forge:
             assert '--admin' not in argv
             assert argv[argv.index('--match-head-commit') + 1] == HEAD
             if self.after == 'auto': self.node['autoMergeRequest'] = {'enabledAt': 'now'}
-            elif self.after == 'queue': self.node['isInMergeQueue'] = True
-            elif self.after == 'merged': self.node.update(merged=True, mergeCommit={'oid': 'b'*40})
+            elif self.after == 'queue': self.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
+            elif self.after == 'merged': self.node.update(state='MERGED', merged=True, mergeCommit={'oid': 'b'*40})
             elif self.after == 'moved': self.node['headRefOid'] = 'b'*40
             elif self.after == 'lost': raise TimeoutError('unknown remote outcome')
             elif self.after == 'refused': return CompletedProcess(argv, 1, '', 'policy refused')
             return CompletedProcess(argv, 0, '', '')
         assert argv[1:3] == ['api', 'graphql']
-        return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {'pullRequest': self.node}}}), '')
+        return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {
+            'nameWithOwner': 'o/n', 'pullRequest': self.node}}}), '')
 
     def arm(self, **kw):
         return auto.arm('o/n', 7, HEAD, gh=self.gh, run=self.run, **kw)
@@ -183,3 +184,46 @@ def test_unknown_policy_never_calls_merge():
     with pytest.raises(eph.Refused, match="policy is unproved"):
         f.arm(verdict={"approved": True})
     assert not f.calls
+
+
+@pytest.mark.parametrize('phase', ['before', 'after'])
+@pytest.mark.parametrize('fault', ['repo', 'node', 'number', 'branch', 'head', 'errors',
+    'queue-without-entry', 'entry-without-queue', 'empty-entry', 'boolean', 'merged-sha', 'closed',
+    'auto-date', 'auto-partial'])
+def test_readback_requires_exact_identity_and_consistent_queue_or_merge(phase, fault):
+    f = Forge(); f.after = 'queue'
+    original = f.run
+    def run(argv, **kwargs):
+        result = original(argv, **kwargs)
+        if argv[1:3] != ['api', 'graphql'] or phase == 'after' and not f.calls:
+            return result
+        answer = json.loads(result.stdout)
+        repository = answer['data']['repository']; node = repository['pullRequest']
+        if fault == 'repo': repository['nameWithOwner'] = 'other/project'
+        elif fault == 'node': node['id'] = 'PR_other'
+        elif fault == 'number': node['number'] = 8
+        elif fault == 'branch': node['baseRefName'] = 'other'
+        elif fault == 'head': node['headRefOid'] = 'b'*40
+        elif fault == 'errors': answer['errors'] = [{'message': 'partial result'}]
+        elif fault == 'queue-without-entry': node.update(isInMergeQueue=True, mergeQueueEntry=None)
+        elif fault == 'entry-without-queue': node.update(isInMergeQueue=False, mergeQueueEntry={'id': 'MQ_other'})
+        elif fault == 'empty-entry': node.update(isInMergeQueue=True, mergeQueueEntry={'id': ''})
+        elif fault == 'boolean': node['merged'] = 'false'
+        elif fault == 'merged-sha': node.update(state='MERGED', merged=True, isInMergeQueue=False,
+                                               mergeQueueEntry=None, mergeCommit={'oid': 'invalid'})
+        elif fault == 'closed': node['state'] = 'CLOSED'
+        elif fault in ('auto-date', 'auto-partial'):
+            node.update(isInMergeQueue=False, mergeQueueEntry=None,
+                        autoMergeRequest={'enabledAt': True} if fault == 'auto-date' else {})
+        return CompletedProcess(argv, 0, json.dumps(answer), '')
+    for _ in range(2):
+        with pytest.raises(eph.Refused):
+            auto.arm('o/n', 7, HEAD, gh=f.gh, run=run, verdict={'approved': True})
+    assert len(f.calls) == (0 if phase == 'before' else 1)
+
+
+def test_queue_readback_retains_actual_entry_identity():
+    f = Forge(); f.after = 'queue'
+    state, receipt = f.arm(verdict={'approved': True})
+    assert state == 'enqueued' and 'entry MQ_1' in receipt
+    assert len(f.calls) == 1
