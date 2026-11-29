@@ -412,12 +412,12 @@ def assess(agent: str, trees, checkpoint: str, staleness,
             # could-not-tell (None) keeps gating.
             if s.unpushed and not s.dirty:
                 if custody is not None:
+                    receipt = None
                     try:
                         receipt = custody(tree)
-                    except ValueError as error:
-                        risks.append(TreeRisk(str(tree), unpushed=s.unpushed,
-                                              note=str(error)))
-                        continue
+                    except (OSError, ValueError) as error:
+                        custody_notices.append(
+                            f"bundle custody warning for {tree}: {error}; ordinary Git loss guard retained")
                     if receipt:
                         custody_notices.append(receipt)
                         continue
@@ -712,6 +712,46 @@ class Requests:
             self._save(data)
             return True
 
+    def shell_idle_pass(self, agent: str, reason: str, *, advance=False) -> bool:
+        """Finite grace for a soft clear only; never mint a cycle request.
+
+        One quiet pass for known shells, two for unknown Codex ownership. The
+        locked final boundary reads the counter without advancing it.
+        """
+        with self._locked():
+            data = self._load()
+            record = data.get(agent)
+            if not isinstance(record, dict) or record.get('no_in_place'):
+                return False
+            prior = record.get('shell_idle') or {}
+            count = prior.get('passes', 0) if prior.get('reason') == reason else 0
+            if type(count) is not int or count < 0:
+                return False
+            if advance:
+                count = min(count + 1, 3)
+                record['shell_idle'] = {'reason': reason, 'passes': count}
+                self._save(data)
+            needed = 3 if 'zero is not visible' in reason else 2
+            return count >= needed
+
+    def mark_unknown(self, agent: str, reason: str) -> bool:
+        """Keep indeterminate observations pending for the next natural tick.
+
+        No retry loop or second scheduling map; a prior genuine refusal is
+        never erased by a later failed observation (awy c25).
+        """
+        with self._locked():
+            data = self._load()
+            record = data.get(agent)
+            if agent not in data:
+                return False
+            if not isinstance(record, dict):
+                record = {'checkpoint': str(record), 'checkpoint_bead': '', 'quipu_nodes': []}
+            record['observation'] = {'kind': 'unknown', 'reason': reason, 'at': time.time()}
+            data[agent] = record
+            self._save(data)
+            return True
+
     def mark_refused(self, agent: str, reason: str, risks=()) -> bool:
         """Record WHY a pending cycle did not happen (aegis-7xptd5).
 
@@ -737,7 +777,7 @@ class Requests:
                 record = {"checkpoint": str(data[agent]), "checkpoint_bead": "",
                           "quipu_nodes": []}
             paths = [getattr(r, "path", "") or "" for r in risks]
-            record["refused"] = {"reason": reason,
+            record["refused"] = {"kind": "refused", "reason": reason,
                                  "paths": [p for p in paths if p],
                                  "at": time.time()}
             data[agent] = record

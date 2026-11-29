@@ -583,7 +583,7 @@ class CycleBlockedNotifier:
     refusal goes only to tend's stderr. Measured 2026-09-01: six agents in that
     state at once, for over an hour, none of them told.
 
-    ONE line per refusal REASON, not per pass. tend runs every five minutes and a
+    ONE line per refusal REASON per thirty minutes, not per pass. tend runs every five minutes and a
     dirty tree stays dirty, so an un-deduped push would be twelve interruptions an
     hour telling an agent the same thing — which is how a channel stops being
     read. The ledger key is the refusal signature (reason + the blocking paths),
@@ -617,6 +617,15 @@ class CycleBlockedNotifier:
     def signature(reason: str, paths) -> str:
         return "|".join([str(reason)] + sorted(str(p) for p in (paths or [])))
 
+    @staticmethod
+    def remedy(agent, paths):
+        import shlex
+        if paths:
+            tree = shlex.quote(str(paths[0]))
+            return (f"Inspect `git -C {tree} status`, commit your changes, then "
+                    f"run `st repo push {tree}`. ")
+        return f"Inspect `st agent cycle {shlex.quote(agent)} --dry-run -r 'inspect refusal'`. "
+
     def deliver_withdrawn(self, requests) -> list[str]:
         """Retry terminal refusal delivery until the pane accepts it.
 
@@ -624,20 +633,32 @@ class CycleBlockedNotifier:
         delay this message, but must never keep a worker cycle-blocked.
         """
         told = []
+        ledger = self._load()
         for key, event in sorted(requests.refusal_notifications().items()):
             agent = event["agent"]
             refused = event["request"]["refused"]
             reason = str(refused.get("reason") or "no reason recorded")
             paths = refused.get("paths") or []
+            sig = self.signature(reason, paths)
+            previous = ledger.get(agent)
+            sent_at = previous.get('sent_at') if isinstance(previous, dict) else None
+            if (isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool)
+                    and previous.get('signature') == sig
+                    and 0 <= time.time() - sent_at < 1800):
+                # Keep this event: suppressed is not delivered.
+                continue
             msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
             if paths:
                 msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
                         "Commit + `st repo push` in those trees. ")
+            msg += self.remedy(agent, paths)
             msg += ("Keep working; after fixing the refusal, submit a NEW request with "
                     "`st agent cycle --self -r '<updated checkpoint>'`. "
                     "The withdrawn request will not be retried.")
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue
+            ledger[agent] = {'signature': sig, 'sent_at': time.time()}
+            self._save(ledger)
             requests.acknowledge_refusal(key)
             told.append(agent)
         return told
@@ -656,7 +677,11 @@ class CycleBlockedNotifier:
             live.add(agent)
             sig = self.signature(refused.get("reason", ""),
                                  refused.get("paths"))
-            if ledger.get(agent) == sig:
+            previous = ledger.get(agent)
+            sent_at = previous.get('sent_at') if isinstance(previous, dict) else None
+            if (isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool)
+                    and previous.get('signature') == sig
+                    and 0 <= time.time() - sent_at < 1800):
                 continue
             paths = refused.get("paths") or []
             if paths:
@@ -674,9 +699,10 @@ class CycleBlockedNotifier:
                        f"No tree blocks it; the request stays pending and is retried. "
                        f"`st agent cycle {agent} --cancel` withdraws it if a relaunch "
                        f"already served it or it cannot complete.")
+            msg += ' ' + self.remedy(agent, paths)
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue        # unreachable pane: retried next sweep, not swallowed
-            ledger[agent] = sig
+            ledger[agent] = {'signature': sig, 'sent_at': time.time()}
             told.append(agent)
         # RE-ARM on anything no longer refused — the request was served, cleared,
         # or re-made. Keeping the entry would silence the NEXT refusal.
