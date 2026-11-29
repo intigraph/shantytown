@@ -283,3 +283,63 @@ def test_already_admitted_error_text_cannot_replace_exact_readback(after):
     with pytest.raises(eph.Refused):
         f.arm(verdict={'approved': True})
     assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize('fault', ['valid', 'disabled', 'source', 'fork', 'head', 'base', 'review', 'veto'])
+def test_release_author_evidence_reaches_shared_auto_merge_path(fault):
+    import base64
+    from copy import deepcopy
+    from test_release_author import files
+    f = Forge()
+    f.info.update(author_association='NONE', changed_files=1,
+                  user={'login': 'github-actions[bot]', 'type': 'Bot'})
+    f.info['head'].update(ref='release-please--branches--main', repo={'full_name': 'o/n'})
+    f.info['base'].update(sha='b'*40, repo={'full_name': 'o/n'})
+    if fault == 'fork': f.info['head']['repo']['full_name'] = 'outside/n'
+    metadata = files()
+    if fault == 'source': metadata = files('src/main.py')
+    reads = []
+    original = f.gh
+    def gh(path):
+        reads.append(path)
+        if path.endswith('/files?per_page=100'): return metadata
+        if '/compare/' in path: return {'merge_base_commit': {'sha': 'c'*40}}
+        if '/contents/' in path:
+            side = 'head' if path.endswith(HEAD) else 'base'
+            return {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(
+                metadata[0][side + '_content'].encode()).decode()}
+        if path == 'repos/o/n/pulls/7' and reads.count(path) > 1 and fault in {'head', 'base'}:
+            moved = deepcopy(f.info)
+            moved[fault]['sha'] = 'd'*40
+            return moved
+        return original(path)
+    if fault == 'veto': f.reviews = [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'peer'}}]
+    kwargs = {'gh': gh, 'run': f.run, 'review_mode': 'non-author' if fault == 'review' else 'none'}
+    if fault == 'disabled': kwargs['release_bots'] = ()
+    if fault == 'valid':
+        assert auto.arm('o/n', 7, HEAD, **kwargs)[0] == 'auto-merge'
+        assert len(f.calls) == 1
+        assert any('/contents/' in p for p in reads)
+    else:
+        with pytest.raises(eph.Refused): auto.arm('o/n', 7, HEAD, **kwargs)
+        assert f.calls == []
+
+
+def test_cli_passes_configured_release_bot_policy_to_shared_arm(monkeypatch, tmp_path):
+    from shantytown import config
+    (tmp_path / config.CONFIG_NAME).write_text('[ephemeral]\nrelease_bots = []\n')
+    f = Forge()
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
+    seen = []
+    def arm(*a, **kw):
+        seen.append(kw['release_bots'])
+        return 'dry-run', 'checked'
+    monkeypatch.setattr(auto, 'arm', arm)
+    cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=True), 'o/n', 7, HEAD,
+                          gh=f.gh, review_reader=lambda *a, **k: [{'mode': 'none'}])
+    assert seen == [()]
+    (tmp_path / config.CONFIG_NAME).write_text('[ephemeral]\nrelease_bots = ["human"]\n')
+    with pytest.raises(eph.Refused, match='configuration unproved'):
+        cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=True), 'o/n', 7, HEAD,
+                              gh=f.gh, review_reader=lambda *a, **k: [{'mode': 'none'}])
+    assert seen == [()]

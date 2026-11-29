@@ -89,7 +89,7 @@ def admission_policy(repo, info, *, gh):
 
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
-        run=subprocess.run, dry_run=False):
+        run=subprocess.run, dry_run=False, release_bots=None):
     info = gh(f"repos/{repo}/pulls/{pr}")
     node_id = info.get("node_id")
     branch = (info.get("base") or {}).get("ref")
@@ -104,7 +104,22 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         raise eph.Refused("complete review history is unproved")
     if info.get("merged") and (info.get("head") or {}).get("sha") == head:
         return read_back()
-    if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode):
+    from .release_author import DEFAULT_BOTS, release_identity, release_contents
+    bots = DEFAULT_BOTS if release_bots is None else release_bots
+    release_files = None
+    if release_identity(info, repo, bots):
+        try:
+            release_files = release_contents(
+                info, gh(f"repos/{repo}/pulls/{pr}/files?per_page=100"), repo, gh)
+        except (RuntimeError, AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+            raise eph.Refused("release metadata contents are unproved") from exc
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("head") or {}).get("sha") != head:
+            raise eph.Refused("the PR head moved while reading release files")
+        if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
+            raise eph.Refused("the PR base moved while reading release files")
+    if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
+                                  repo=repo, release_files=release_files, release_bots=bots):
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
     if dry_run:

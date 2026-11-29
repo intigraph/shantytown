@@ -693,7 +693,8 @@ def _wire(a) -> Dispatcher:
     return Dispatcher(registry, tracker, panes,
                       governor=dispatch_gate, sender=authenticated_actor() or _me(a),
                       audit=FeedAudit(Path(a.root)), handoff=_handoff_advisor(a),
-                      binding=binding_for(a.root, tracker, registry, panes))
+                      binding=binding_for(a.root, tracker, registry, panes),
+                      dependency_defer=getattr(tracker, "defer_dependency", None))
 
 
 
@@ -1953,7 +1954,8 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("item")
     df.add_argument("kind", choices=tuple(BLOCKER_KIND_LABELS),
                     help="dependency, human, access and external kinds are blockers; parked means "
-                         "deliberately set aside with no blocker")
+                         "deliberately set aside with no blocker. Native dependency deferral requires "
+                         "resume_when: closed:<blocker-id> and creates a native dependency")
     reason = df.add_mutually_exclusive_group(required=True)
     reason.add_argument("--reason", help="short reason; prefer --reason-file for prose")
     reason.add_argument("--reason-file", type=Path,
@@ -4144,8 +4146,12 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     info = gh(f"repos/{repo}/pulls/{pr}")
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
+    cfg, config_error = config.load_or_default(Path(a.root))
+    if config_error:
+        raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
     return pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
-                              run=run or subprocess.run, dry_run=getattr(a, "dry_run", False))
+                              run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
+                              release_bots=cfg.ephemeral.release_bots)
 
 
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
@@ -4171,8 +4177,23 @@ def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None
               if sha else [])
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
+    from .release_author import release_identity, release_contents
+    release_files = None
+    if release_identity(info, repo, cfg.ephemeral.release_bots):
+        release_files = gh(f"repos/{repo}/pulls/{pr}/files?per_page=100")
+        try:
+            release_files = release_contents(info, release_files, repo, gh)
+        except (RuntimeError, AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+            raise eph.Refused("release metadata contents are unproved") from exc
+        # Bind file evidence to the same head; a moving PR never grants authority.
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("head") or {}).get("sha") != sha:
+            raise eph.Refused("the PR head moved while reading release files")
+        if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
+            raise eph.Refused("the PR base moved while reading release files")
     if why := eph.merge_gate(rec, head, info, reviews, checks, verdict,
-                             review_mode=_spawn_review_mode(a, repo, reader=review_reader)):
+                             review_mode=_spawn_review_mode(a, repo, reader=review_reader),
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots):
         raise eph.Refused(why)
     if a.dry_run:
         print(f"would merge {repo}#{pr} at {head}")
@@ -9821,6 +9842,11 @@ def _cmd_defer(a) -> int:
         return CANNOT_TELL
     if "gate_scope_flag:" in r.reason:
         print("  ⚠ gate scope flagged for Sattler on the next natural tend pass.", file=sys.stderr)
+    if r.dependency:
+        verb = "would record" if a.dry_run else "recorded and verified"
+        print(f"  {verb} dependency {a.item} waits for {r.dependency} to close; "
+              "item returns to open with no date deferral or blocked label.")
+        return OK
     if r.noop:
         print(f"  {a.item} is already deferred as {r.label} — nothing to write.")
         return OK

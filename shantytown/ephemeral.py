@@ -2335,7 +2335,8 @@ def latest_check_runs(checks: list) -> list:
 
 
 def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: list,
-               verdict: dict | None = None, review_mode: str = "non-author") -> str:
+               verdict: dict | None = None, review_mode: str = "non-author",
+               release_files: list | None = None, release_bots: tuple | None = None) -> str:
     """Why this merge must NOT happen, or "". Pure: the caller fetched `pr`
     (GET /repos/R/pulls/N), `reviews` and the head's check runs. Enforced in
     code so "reviews never merge", the pinned head and the lane do not rest on
@@ -2352,7 +2353,9 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
     if rec.get("head") and head != rec["head"]:
         return (f"this job merges exactly the item's head {rec['head'][:12]}; "
                 f"--head {head[:12]} is a different commit")
-    if why := auto_merge_gate(head, pr, reviews, verdict, review_mode):
+    if why := auto_merge_gate(head, pr, reviews, verdict, review_mode,
+                              repo=rec.get("repo"), release_files=release_files,
+                              release_bots=release_bots):
         return why
     if not checks:
         return "no check runs on the head; green is unproven"
@@ -2365,7 +2368,9 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
 
 
 def auto_merge_gate(head: str, pr: dict, reviews: list,
-                    verdict: dict | None = None, review_mode: str = "non-author") -> str:
+                    verdict: dict | None = None, review_mode: str = "non-author", *,
+                    repo: str | None = None, release_files: list | None = None,
+                    release_bots: tuple | None = None) -> str:
     """Approval and current-head checks; GitHub owns the later CI wait."""
     if not _SHA.fullmatch(head or ""):
         return "the approved head must be a full 40-hex SHA"
@@ -2375,7 +2380,11 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
         return "the PR is not open"
     if pr.get("draft"):
         return "the PR is a draft"
-    if pr.get("author_association") not in INSIDE:
+    from .release_author import DEFAULT_BOTS, release_identity, version_only
+    release = (release_identity(pr, repo,
+                                DEFAULT_BOTS if release_bots is None else release_bots)
+               and version_only(pr, release_files))
+    if pr.get("author_association") not in INSIDE and not release:
         return "outside contribution: agents never merge these; report blocked for a human"
     labels = {str(x.get("name", "")).lower() for x in pr.get("labels", []) if isinstance(x, dict)}
     if labels & {"hold", "do-not-merge"}:

@@ -389,3 +389,13 @@ and clean ancestry. `review_enqueue_enabled` defaults false and requires an
 absolute `review_enqueue_command` when enabled. See [attended review reports
 and enqueue](attended-review-enqueue.md) for enrollment, the ordinary native
 adapter, refusal behavior and the separate protected-job policy contract.
+
+### Release bot authors
+
+`ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
+`["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
+at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
+`[bot]` suffix). A non-list, more than 16 entries, or a nonmatching entry refuses
+configuration. An empty list disables the release-author exception. These
+identities still require the same-repository release branch and version-only
+content checks described in [Ephemeral agents](ephemeral-agents.md).
