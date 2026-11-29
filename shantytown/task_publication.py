@@ -1,4 +1,4 @@
-"""Explicit publication by a live task job; no forced updates or test bypasses."""
+"""Explicit publication by a live task job; no non-fast-forward updates or test bypasses."""
 import re
 import subprocess
 from pathlib import Path
@@ -90,12 +90,15 @@ def publish(rec, head, *, gh, git=_git):
         raise eph.Refused('PR head is not an ancestor of the tested commit; never force publication')
     if binding(gh(f'repos/{repo}/pulls/{pr}')) != (branch, tip):
         raise eph.Refused('PR publication binding moved; inspect and re-test before publishing')
-    # No --force, lease, no-verify or alternate push URL. Re-check local HEAD
-    # immediately before the write and push the immutable tested commit.
+    # Ancestry forbids rewriting history; the explicit old-SHA lease atomically
+    # rejects any intervening ref change, even one an ordinary FF could replace.
+    # Keep hooks and push the immutable tested commit only once.
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD moved before publication')
     try:
-        result = git('-C', workspace, 'push', 'origin', f'{head}:refs/heads/{branch}')
+        result = git('-C', workspace, 'push',
+                     f'--force-with-lease=refs/heads/{branch}:{lease["head"]}',
+                     'origin', f'{head}:refs/heads/{branch}')
     except (OSError, subprocess.SubprocessError):
         raise eph.Refused('publication acknowledgement UNKNOWN; inspect the remote before any retry') from None
     if result.returncode:

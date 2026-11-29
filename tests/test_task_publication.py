@@ -57,6 +57,7 @@ def test_publishes_actual_pr_ref_not_job_branch_and_leaves_main(repair):
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/main').stdout.strip() == base
     pushes = [c for c in calls if c[2] == 'push']
     assert len(pushes) == 1 and pushes[0][-1] == head + ':refs/heads/feature/fix'
+    assert '--force-with-lease=refs/heads/feature/fix:' + info['head']['sha'] in pushes[0]
     assert all('--force' not in c and '--no-verify' not in c for c in calls)
 
 
@@ -238,3 +239,18 @@ def test_provisioned_kit_does_not_strand_a_clean_repair(repair):
     kit.mkdir()
     (kit / 'runtime.json').write_text('{}')
     assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified'] is True
+
+
+def test_atomic_lease_refuses_move_after_final_forge_read_even_when_ff(repair):
+    rec, head, info, run, calls, remote, base = repair
+    original_tip = info['head']['sha']
+    def racing(*args):
+        if args[2] == 'push':
+            # Move to another ancestor immediately before the native push: an
+            # ordinary FF push would overwrite this owner change successfully.
+            assert git('--git-dir', remote, 'update-ref', 'refs/heads/feature/fix', base, original_tip).returncode == 0
+        return run(*args)
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, head, gh=lambda _: info, git=racing)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == base
+    assert len([c for c in calls if c[2] == 'push']) == 1
