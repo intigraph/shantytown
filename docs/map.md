@@ -33,6 +33,7 @@ every chapter; this page routes by task.
 |---|---|
 | Send messages and dispatch items | [Routing](routing.md), [tour](tour.md) |
 | Run a short-lived agent for one job | [Ephemeral agents](ephemeral-agents.md) |
+| Resolve pinned job definitions and plan the Quipu cutover | [Job definition registry](job-definition-registry.md) |
 | Inspect templates, bindings and grant observations | [Observe-only job grants](grants.md) |
 | Declare a routine or react to an event | [Jobs](jobs.md), [workflows](workflows.md), [one occurrence](single-occurrence-jobs.md) |
 | Use one agent for everyday tasks | [Everyday work](everyday-work.md) |

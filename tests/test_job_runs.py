@@ -7,6 +7,7 @@ signer's transitions verify — with a tampered signature shown failing.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
 import subprocess
@@ -16,6 +17,20 @@ import pytest
 
 from shantytown import ephemeral as eph
 from shantytown import job_runs as jr
+
+
+@pytest.fixture(autouse=True)
+def published_definitions(monkeypatch):
+    """Registry fixture rather than production-embedded transition dictionaries."""
+    monkeypatch.setenv('SHANTY_JOB_DEFINITIONS', 'quipu')
+    def resolve(kind, *, expected=None):
+        name = jr.job_definitions.NAMES.get(kind, jr.job_definitions.NAMES['task'])
+        raw = json.loads((Path(__file__).parent / 'fixtures/job-definitions' / (name + '.json')).read_text())
+        digest = hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+        if expected is not None and expected != digest:
+            raise jr.job_definitions.DefinitionUnavailable('pinned digest mismatch')
+        return raw, digest
+    monkeypatch.setattr(jr.job_definitions, 'resolve', resolve)
 
 
 class FakeSigner:
@@ -402,10 +417,12 @@ def test_real_shuttle_refuses_an_unregistered_signer_and_mints_no_key(tmp_path, 
     s = jr.RegisteredKeySigner(identity="eph-task-abc123", binary=shutil.which("shuttle"))
     rec = dict(_rec(), administrator="eph-task-abc123")
     rec["shuttle_run"] = jr.begin(rec, s)
-    # Review of #758: without these, a refused START left state None and step()
-    # raised "no started run", passing without the key ever being asked for.
-    assert rec["shuttle_run"]["error"] is None and rec["shuttle_run"]["state"] == "spawned"
-    with pytest.raises(jr.RunRefused, match="signing key"):
+    # Released Shuttle 0.10 signs START too. Assert its concrete key refusal,
+    # rather than accepting a later "no started run" as evidence of key custody.
+    assert 'start refused:' in rec['shuttle_run']['error']
+    assert 'signing key' in rec['shuttle_run']['error']
+    assert rec['shuttle_run']['state'] is None
+    with pytest.raises(jr.RunRefused, match="no started run.*signing key"):
         jr.step(rec, "claim", s)
-    assert rec["shuttle_run"]["state"] == "spawned"
+    assert rec["shuttle_run"]["state"] is None
     assert list(keys.iterdir()) == []

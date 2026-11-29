@@ -1,0 +1,62 @@
+{
+  "name": "st-ephemeral-task-v1",
+  "initial": "spawned",
+  "terminal": [
+    "reported",
+    "failed"
+  ],
+  "transitions": [
+    {
+      "step": "claim",
+      "from": "spawned",
+      "to": "claimed"
+    },
+    {
+      "step": "work",
+      "from": "claimed",
+      "to": "worked"
+    },
+    {
+      "step": "open-pr",
+      "from": "worked",
+      "to": "pr-open"
+    },
+    {
+      "step": "report",
+      "from": "claimed",
+      "to": "reported"
+    },
+    {
+      "step": "report",
+      "from": "worked",
+      "to": "reported"
+    },
+    {
+      "step": "report",
+      "from": "pr-open",
+      "to": "reported"
+    },
+    {
+      "step": "fail",
+      "from": "spawned",
+      "to": "failed"
+    },
+    {
+      "step": "fail",
+      "from": "claimed",
+      "to": "failed"
+    },
+    {
+      "step": "fail",
+      "from": "worked",
+      "to": "failed"
+    },
+    {
+      "step": "fail",
+      "from": "pr-open",
+      "to": "failed"
+    }
+  ],
+  "version": "1",
+  "parameters": {}
+}

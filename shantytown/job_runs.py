@@ -36,54 +36,34 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
+from . import job_definitions, job_run_compat
 
 #: Versioned names: a changed lifecycle is a NEW definition. Re-defining the
 #: same name would let one run's history fold against another's edges.
-TASK = {
-    "name": "st-ephemeral-task-v1",
-    "initial": "spawned",
-    "terminal": ["reported", "failed"],
-    "transitions": [
-        {"step": "claim", "from": "spawned", "to": "claimed"},
-        {"step": "work", "from": "claimed", "to": "worked"},
-        {"step": "open-pr", "from": "worked", "to": "pr-open"},
-        {"step": "report", "from": "claimed", "to": "reported"},
-        {"step": "report", "from": "worked", "to": "reported"},
-        {"step": "report", "from": "pr-open", "to": "reported"},
-        {"step": "fail", "from": "spawned", "to": "failed"},
-        {"step": "fail", "from": "claimed", "to": "failed"},
-        {"step": "fail", "from": "worked", "to": "failed"},
-        {"step": "fail", "from": "pr-open", "to": "failed"},
-    ],
-}
-REVIEW = {
-    "name": "st-ephemeral-review-v1",
-    "initial": "spawned",
-    "terminal": ["enqueued", "reported", "changes-requested", "rejected", "failed"],
-    "transitions": [
-        {"step": "claim", "from": "spawned", "to": "claimed"},
-        {"step": "approve", "from": "claimed", "to": "approved"},
-        {"step": "request-changes", "from": "claimed", "to": "changes-requested"},
-        {"step": "reject", "from": "claimed", "to": "rejected"},
-        {"step": "enqueue", "from": "approved", "to": "enqueued"},
-        # Approved but not enqueued by this job (no merge queue on the repo):
-        # the run still ends, and says it ended short of the queue.
-        {"step": "report", "from": "approved", "to": "reported"},
-        {"step": "fail", "from": "spawned", "to": "failed"},
-        {"step": "fail", "from": "claimed", "to": "failed"},
-        {"step": "fail", "from": "approved", "to": "failed"},
-    ],
-}
-DEFINITIONS = {d["name"]: d for d in (TASK, REVIEW)}
+TASK = job_run_compat.TASK
+REVIEW = job_run_compat.REVIEW
+CODE_CHANGE = {'name': job_definitions.NAMES['code-change']}
 
 
 class RunRefused(Exception):
     """A transition the definition or the signer does not allow. Message = why."""
 
 
+def quipu_definitions_enabled():
+    mode = os.environ.get('SHANTY_JOB_DEFINITIONS', 'local')
+    if mode not in ('local', 'quipu'):
+        raise RunRefused('unknown job definition source; expected local or quipu')
+    return mode == 'quipu'
+
+
 def definition_for(job: str | None) -> dict:
     """Review jobs end on a verdict; every other job kind is the task shape."""
-    return REVIEW if job == "review" else TASK
+    if not quipu_definitions_enabled():
+        return REVIEW if job == 'review' else TASK
+    try:
+        return job_definitions.resolve(job)[0]
+    except job_definitions.DefinitionUnavailable as exc:
+        raise RunRefused(str(exc)) from exc
 
 
 def next_state(defn: dict, current: str, step: str) -> str:
@@ -110,7 +90,7 @@ def ending_steps(defn: dict, current: str, verdict: str, *, pr: bool = False) ->
     """
     if current in defn["terminal"]:
         return []
-    if defn is REVIEW:
+    if defn['name'] == REVIEW['name']:
         path = {"approve": ["approve", "report"],
                 "request-changes": ["request-changes"],
                 "reject": ["reject"]}.get(verdict)
@@ -241,24 +221,37 @@ def _entry(rec: dict) -> dict:
 
 def _definition(entry: dict) -> dict:
     """A stale or hand-edited ledger entry names no known definition: refuse."""
+    kind = next((k for k, name in job_definitions.NAMES.items() if name == entry.get('definition')), None)
+    if kind is None:
+        raise RunRefused(f"unknown run definition {entry.get('definition')!r}")
+    if not entry.get('definition_digest'):
+        if not quipu_definitions_enabled() and entry['definition'] in job_run_compat.DEFINITIONS:
+            return job_run_compat.DEFINITIONS[entry['definition']]
+        raise RunRefused('run has no known pinned definition; cannot infer a digest')
     try:
-        return DEFINITIONS[entry["definition"]]
-    except (KeyError, TypeError):
-        raise RunRefused(f"unknown run definition {entry.get('definition')!r}") from None
+        return job_definitions.resolve(kind, expected=entry['definition_digest'])[0]
+    except job_definitions.DefinitionUnavailable as exc:
+        raise RunRefused(str(exc)) from exc
 
 
 def begin(rec: dict, signer: Signer | None) -> dict:
     """Start the job's run. Returns the `shuttle_run` ledger entry to store."""
-    defn = definition_for(rec.get("job"))
-    entry = {"run": rec["name"], "definition": defn["name"], "state": None,
+    kind = rec.get('job')
+    entry = {"run": rec["name"], "definition": job_definitions.NAMES.get(kind, TASK['name']), "state": None,
              "signer": None, "steps": [], "error": None}
     if signer is None:
         entry["error"] = "no signer configured (SHANTY_JOB_RUNS=none or no shuttle/administrator)"
         return entry
     entry["signer"] = f"{type(signer).__name__}:{signer.identity}"
     try:
+        if quipu_definitions_enabled():
+            defn, digest = job_definitions.resolve(kind)
+            entry['definition_digest'] = digest
+            entry['definition_version'] = defn['version']
+        else:
+            defn = definition_for(kind)
         signer.start(defn, rec["name"])
-    except RunRefused as e:
+    except (RunRefused, job_definitions.DefinitionUnavailable) as e:
         entry["error"] = f"start refused: {e}"
         return entry
     entry["state"] = defn["initial"]
@@ -273,8 +266,13 @@ def step(rec: dict, name: str, signer: Signer | None) -> dict:
     if not entry.get("state"):
         raise RunRefused(f"job {rec.get('name')} has no started run"
                          + (f" ({entry['error']})" if entry.get("error") else ""))
-    defn = _definition(entry)
-    to_state = next_state(defn, entry["state"], name)
+    try:
+        defn = _definition(entry)
+        to_state = next_state(defn, entry["state"], name)
+    except RunRefused as exc:
+        entry['error'] = f'{name} refused: {exc}'
+        rec['shuttle_run'] = entry
+        raise
     if signer is None:
         raise RunRefused("no signer configured")
     try:

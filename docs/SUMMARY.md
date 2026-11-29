@@ -98,6 +98,7 @@
 
 # Jobs and reviews
 
+- [Pinned job definitions in Quipu](job-definition-registry.md)
 - [One declared occurrence](single-occurrence-jobs.md)
 - [Read-only alert triage job](alert-triage-job.md)
 - [Job slots](job-slots.md)
