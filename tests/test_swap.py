@@ -40,7 +40,7 @@ def test_dispatch_imports_no_tracker():
             if node.level:  # relative: from .protocols import ...
                 imported.add(node.module)
 
-    for bad in ("beads", "files", "tmux", "json", "subprocess", "sqlite3"):
+    for bad in ("beads", "br", "sd", "files", "tmux", "json", "subprocess", "sqlite3"):
         assert bad not in imported, f"dispatch imports {bad!r} — the abstraction is decorative"
 
 

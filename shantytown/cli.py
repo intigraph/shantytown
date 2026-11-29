@@ -693,7 +693,8 @@ def _wire(a) -> Dispatcher:
     return Dispatcher(registry, tracker, panes,
                       governor=dispatch_gate, sender=authenticated_actor() or _me(a),
                       audit=FeedAudit(Path(a.root)), handoff=_handoff_advisor(a),
-                      binding=binding_for(a.root, tracker, registry, panes))
+                      binding=binding_for(a.root, tracker, registry, panes),
+                      dependency_defer=getattr(tracker, "defer_dependency", None))
 
 
 
@@ -1953,7 +1954,8 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("item")
     df.add_argument("kind", choices=tuple(BLOCKER_KIND_LABELS),
                     help="dependency, human, access and external kinds are blockers; parked means "
-                         "deliberately set aside with no blocker")
+                         "deliberately set aside with no blocker. Native dependency deferral requires "
+                         "resume_when: closed:<blocker-id> and creates a native dependency")
     reason = df.add_mutually_exclusive_group(required=True)
     reason.add_argument("--reason", help="short reason; prefer --reason-file for prose")
     reason.add_argument("--reason-file", type=Path,
@@ -9808,6 +9810,11 @@ def _cmd_defer(a) -> int:
         return CANNOT_TELL
     if "gate_scope_flag:" in r.reason:
         print("  ⚠ gate scope flagged for Sattler on the next natural tend pass.", file=sys.stderr)
+    if r.dependency:
+        verb = "would record" if a.dry_run else "recorded and verified"
+        print(f"  {verb} dependency {a.item} waits for {r.dependency} to close; "
+              "item returns to open with no date deferral or blocked label.")
+        return OK
     if r.noop:
         print(f"  {a.item} is already deferred as {r.label} — nothing to write.")
         return OK
