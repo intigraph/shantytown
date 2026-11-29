@@ -286,7 +286,7 @@ def test_already_admitted_error_text_cannot_replace_exact_readback(after):
 
 
 @pytest.mark.parametrize('fault', ['valid', 'disabled', 'source', 'fork', 'head', 'base', 'review', 'veto'])
-def test_release_author_evidence_reaches_shared_auto_merge_path(fault):
+def test_release_lane_is_declined_before_evidence_or_native_merge(fault):
     import base64
     from copy import deepcopy
     from test_release_author import files
@@ -316,13 +316,25 @@ def test_release_author_evidence_reaches_shared_auto_merge_path(fault):
     if fault == 'veto': f.reviews = [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'peer'}}]
     kwargs = {'gh': gh, 'run': f.run, 'review_mode': 'non-author' if fault == 'review' else 'none'}
     if fault == 'disabled': kwargs['release_bots'] = ()
-    if fault == 'valid':
-        assert auto.arm('o/n', 7, HEAD, **kwargs)[0] == 'auto-merge'
-        assert len(f.calls) == 1
-        assert any('/contents/' in p for p in reads)
-    else:
-        with pytest.raises(eph.Refused): auto.arm('o/n', 7, HEAD, **kwargs)
-        assert f.calls == []
+    with pytest.raises(eph.Refused, match='release-automerge'):
+        auto.arm('o/n', 7, HEAD, **kwargs)
+    assert f.calls == []
+    assert not any('/contents/' in p for p in reads)
+
+
+@pytest.mark.parametrize('branch', ['release-please--branches--main',
+                                   'release-please--branches--main--project',
+                                   'release-plz-2026-11-29', 'release-plz-nested/package',
+                                   'release-please--custom@branch', 'release-plz-'])
+@pytest.mark.parametrize('author', ['crew', 'bot'])
+def test_cx2_never_arms_generated_release_lane_heads(branch, author):
+    f = Forge()
+    f.info['head']['ref'] = branch
+    if author == 'bot':
+        f.info['user'] = {'login': 'github-actions[bot]', 'type': 'Bot'}
+    with pytest.raises(eph.Refused, match='release-automerge'):
+        f.arm(review_mode='none')
+    assert f.calls == []
 
 
 def test_cli_passes_configured_release_bot_policy_to_shared_arm(monkeypatch, tmp_path):
@@ -343,3 +355,11 @@ def test_cli_passes_configured_release_bot_policy_to_shared_arm(monkeypatch, tmp
         cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=True), 'o/n', 7, HEAD,
                               gh=f.gh, review_reader=lambda *a, **k: [{'mode': 'none'}])
     assert seen == [()]
+
+
+@pytest.mark.parametrize('branch', ['fix-version-parser', 'release-please', 'feature/release-plz-thing'])
+def test_ordinary_branches_retain_cx2_admission(branch):
+    f = Forge()
+    f.info['head']['ref'] = branch
+    assert f.arm(review_mode='none')[0] == 'auto-merge'
+    assert len(f.calls) == 1

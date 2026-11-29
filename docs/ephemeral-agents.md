@@ -1530,8 +1530,17 @@ changes must match that package's name and old/new versions in the sibling
 manifest. Dependency versions, ambiguous package identities, duplicate JSON keys,
 and missing file contents are refused. Python `__version__` changes must be literal
 module assignments, with no trailing statements or expressions. Workspace-inherited
-versions without a concrete package version are not admitted. The shared auto-merge
-controller collects the same immutable content evidence and rereads both head and
-base before admission, using the configured bot list. This admits the author only:
-GitHub required CI, configured review policy and outstanding change requests still
-apply; the retired merge-job compatibility path retains its head-green check.
+versions without a concrete package version are not admitted. These content and
+author predicates remain available to the legacy merge gate, with its head-green
+check, configured review policy and outstanding change requests. The shared cx2
+arm reserves generated release branches for release-automerge as described below;
+a version-only author exception never waives publication admission.
+
+
+Generated `release-please--…` and `release-plz-…` branches belong to
+release-automerge. The shared cx2 arm declines these namespaces for bot and
+crew authors, including when a release lane is paused or unenrolled; it never
+enables native auto-merge for them. This conservative exclusion grants no
+release authority. The release lane retains its quiet-window and one-way
+publication admission; #851's version-only content predicates remain available
+to the legacy gate. Ordinary branches keep their existing cx2 admission.

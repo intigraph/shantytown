@@ -99,6 +99,9 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         raise eph.Refused("auto-merge target node/number/base is unproved")
     def read_back():
         return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    from .release_author import release_branch
+    if release_branch(info):
+        raise eph.Refused("release-automerge owns generated release branches; cx2 will not arm publication")
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused("complete review history is unproved")

@@ -9,6 +9,16 @@ DEFAULT_BOTS = ("github-actions[bot]", "release-please[bot]", "release-plz[bot]"
 VERSION = re.compile(r'(?<![\w.])\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?![\w.])')
 
 
+def release_branch(pr):
+    """Generated release namespace, reserved even while its lane is paused.
+
+    This is a conservative exclusion, not a grant of release authority.
+    Enrollment, quiet windows and publication admission stay with that lane.
+    """
+    branch = (pr.get('head') or {}).get('ref')
+    return isinstance(branch, str) and branch.startswith(('release-please--', 'release-plz-'))
+
+
 def release_identity(pr, repo, bots=DEFAULT_BOTS):
     """A configured bot on a generated branch of the target itself, never a fork."""
     user, head, base = (pr.get(k) or {} for k in ('user', 'head', 'base'))
