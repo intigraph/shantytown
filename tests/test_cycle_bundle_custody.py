@@ -203,3 +203,29 @@ def test_source_identity_moved_during_digest_refuses(saved, monkeypatch, digest_
     monkeypatch.setattr(custody, '_digest', moving_digest)
     with pytest.raises(ValueError, match='ref or head moved'):
         verify(saved)
+
+
+def test_unavailable_optional_receipt_does_not_block_a_published_tree(tmp_path, monkeypatch):
+    from test_cycle_fetch_timeout import world
+    from shantytown import cli
+    args,_,_,_,_,actions=world(tmp_path,monkeypatch)
+    def unavailable(*a):raise ValueError('item has no root-accepted bundle custody receipt')
+    monkeypatch.setattr(cli,'_cycle_bundle_custody',unavailable)
+    assert cli._cmd_cycle(args)==cli.OK
+    assert actions==['stop','launch','dispatch']
+    assert 'ordinary Git loss guard retained' in args._cycle_warnings[0]
+    # The actual artifact handed to SessionStart retains the warning.
+    # Use the documented writer directly as the CLI may consume/drop a brief.
+    from shantytown.protocols import Agent
+    written=cli._write_resume_brief(args,Agent(name='worker'),'worker','checkpoint')
+    assert 'bundle custody unavailable' in open(written).read()
+
+
+def test_missing_custody_never_waives_dirty_or_reachable_unpushed_work(saved):
+    tree,_,_,_=saved
+    def missing(_):raise ValueError('receipt unavailable')
+    clean_unpushed=lambda _:SimpleNamespace(dirty=False,unpushed=1,error=None)
+    assert not cycle.assess('worker',[tree],'saved',clean_unpushed,
+                            reachable=lambda _:True,custody=missing).ok
+    dirty=lambda _:SimpleNamespace(dirty=True,unpushed=0,error=None)
+    assert not cycle.assess('worker',[tree],'saved',dirty,custody=missing).ok

@@ -121,7 +121,7 @@ def test_the_timeout_names_the_live_shell_that_held_it(tmp_path, monkeypatch, ca
     # aegis-cch: an administrator's idle pane kept one background shell for the
     # whole window, and the timeout said only "never idle", which reads as a
     # busy agent. The blocker is named, with its count, so it can be stopped.
-    cycle.Requests(tmp_path).request("hammond", "ckpt")
+    cycle.Requests(tmp_path).request("hammond", "ckpt", no_in_place=True)
     served = _waiter_world(tmp_path, monkeypatch, itertools.repeat(IDLE_WITH_SHELL))
     t = itertools.count(0, 60)
     rc = cli._serve_own_request(argparse.Namespace(root=tmp_path), "hammond",
@@ -267,10 +267,17 @@ def test_cycle_request_names_background_task_cleanup(admin, monkeypatch, capsys,
 def test_waiter_reports_shell_hold_then_cycles_when_it_exits(tmp_path, monkeypatch, capsys):
     cycle.Requests(tmp_path).request('hammond', 'checkpoint', 'fixture-checkpoint')
     served = _waiter_world(tmp_path, monkeypatch, [IDLE_WITH_SHELL, IDLE_WITH_SHELL, IDLE])
+    original = cli._serve_cycle_request
+    attempts = []
+    def bounded_attempt(*args):
+        attempts.append(1)
+        return cli.CANNOT_TELL if len(attempts) == 1 else original(*args)
+    monkeypatch.setattr(cli, '_serve_cycle_request', bounded_attempt)
     sleeps = []
     rc = cli._serve_own_request(argparse.Namespace(root=tmp_path), 'hammond',
         sleep=sleeps.append, clock=itertools.count().__next__)
     output = capsys.readouterr().err
-    assert rc == cli.OK and len(served) == 1 and len(sleeps) == 2
+    assert rc == cli.OK and len(served) == 1 and len(sleeps) == 1
+    assert len(attempts) == 2  # soft boundary is attempted after one quiet wait
     assert output.count('waiting: 1 background shell running') == 1
     assert 'stop or await your own tasks' in output

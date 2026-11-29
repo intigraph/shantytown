@@ -77,7 +77,11 @@ def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, cap
     assert "fetch timed out after 0.3s" in output.err
     assert "Traceback" not in output.err
     assert card.read_bytes() == card_before
-    assert requests.path.read_bytes() == request_before
+    before_record = json.loads(request_before)['worker']
+    after_record = requests.pending()['worker']
+    assert after_record['refused']['reason'] == 'fetch timed out after 0.3s'
+    assert {k:v for k,v in after_record.items() if k != 'refused'} == {
+        k:v for k,v in before_record.items() if k != 'refused'}
     assert actions == []
     pid = int(pidfile.read_text())
     # A timed-out fetch must not leave its transport running in the background.

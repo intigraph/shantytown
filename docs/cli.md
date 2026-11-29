@@ -240,10 +240,14 @@ that cycle or latch a work ceiling. Finish critical work before checkpointing.
 Before ending the turn for a cycle, stop or await only your own running background
 tasks. Claude agents use `TaskStop` for their running tasks; Codex agents inspect
 with `/ps`, then stop or await their running processes. A remaining background
-shell prevents the cycle from reaching its idle boundary. The self-cycle waiter
-logs the observed shell count when it changes and still waits safely; it never
-stops those tasks itself. After the tasks exit, the next idle poll can serve the
-existing request. While a fresh, unrefused self-cycle request is pending,
+shell is reported rather than stopped. For automatic in-place cycles, known
+shells wait one quiet observation; unknown Codex shell ownership waits two.
+The next quiet pass may perform a soft clear, preserving the process and its
+tasks. This grace cannot authorize a process replacement, runtime update,
+busy pane, typed input or stopped agent. The resume brief records the shell
+observation, including UNKNOWN when no shell list is available. Optional bundle
+custody failures are warnings in that brief; dirty and reachable unpushed work
+still refuse under the normal Git guard. While a fresh, unrefused request is pending,
 Stop advice and self-feed stay silent so the pane can reach idle. Refused requests are terminal: tend archives the request and refusal in
 `notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
 `notify/cycle-refusal-outbox.json` retains worker notification evidence until
@@ -251,6 +255,9 @@ the pane accepts the refusal reason, blocking paths, and instructions to fix
 the cause and submit a new request. Failed delivery retries next tick without
 keeping the agent cycle-blocked. A new cycle requires a new request. Stale
 requests resume normal advice; automatic requests do not silence it.
+Refusal notices include exact inspection and push commands. A still-pending
+legacy refusal is reminded at most once per thirty minutes; terminal outbox
+delivery remains independent from cycle scheduling.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.

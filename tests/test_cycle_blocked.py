@@ -220,3 +220,25 @@ def test_control_the_old_undifferentiated_reading_is_reproducible():
     """
     states = _crew_states(cycling={"malcolm", "ellie"}, cycle_blocked=set())
     assert states == {"malcolm": "cycling", "ellie": "cycling"}
+
+
+def test_same_pending_refusal_is_repeated_only_after_thirty_minutes(tmp_path, monkeypatch):
+    from shantytown import notify
+    now=[1000.0]
+    monkeypatch.setattr(notify.time,'time',lambda:now[0])
+    n,panes=_notifier(tmp_path)
+    pending=_pending(['/work'])
+    assert n.sweep(pending)==['malcolm']
+    now[0]+=1799
+    assert n.sweep(pending)==[]
+    now[0]+=1
+    assert n.sweep(pending)==['malcolm']
+    assert len(panes.sent)==2
+
+
+def test_refusal_has_an_exact_quoted_inspection_and_push_command(tmp_path):
+    n,panes=_notifier(tmp_path)
+    assert n.sweep(_pending(['/work/my project']))==['malcolm']
+    text=panes.sent[0][1]
+    assert "git -C '/work/my project' status" in text
+    assert "st repo push '/work/my project'" in text
