@@ -1667,7 +1667,6 @@ of at most 100 files and re-reads the PR's head, base and identity before arming
 Missing or larger file evidence stays manual. Other repositories retain their
 existing admission rules.
 
-<<<<<<< HEAD
 ## Job tool-shell environment (aegis-js1)
 
 A Codex task job's tool shells get owner-only (0700) directories inside the job's own
@@ -1685,7 +1684,7 @@ The task briefing names `uv run --no-project --with-editable . --with '.[test]' 
 pytest ...` for a Python repository that declares a `test` extra, so a repository's own
 declared test dependencies (for shantytown, pyshacl) are present without changing the
 job's Python.
-=======
+
 ## Per-repository job bounds (aegis-js1)
 
 `[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
@@ -1706,4 +1705,3 @@ max_turns = 80
 
 Keys must be `owner/name`, job types must be known, and values must be integers >= 1;
 anything else refuses at load.
->>>>>>> origin/owen/js1-repo-limits
