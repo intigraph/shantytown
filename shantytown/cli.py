@@ -6883,7 +6883,16 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                     a._startup_failure = "startup anchor remained busy after 60s; nothing typed"
                     return False
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
-        submitted = panes.send(session, attribute(prompt, "st startup"))
+        try:
+            submitted = panes.send(session, attribute(prompt, "st startup"))
+        except PaneSubmissionUnverified as unobserved:
+            # aegis-js1 cause 7: observe longer for this launch's end marker;
+            # recovery never sends input (codex_start_retry).
+            if job is None or harness_mod.name_for(card, root=a.root) != "codex":
+                raise
+            from .codex_start_retry import recover_unobserved_start
+            submitted = recover_unobserved_start(
+                panes, session, attribute(prompt, "st startup"), marker, unobserved)
         if harness_mod.name_for(card, root=a.root) == "codex":
             from .protocols import SubmissionObserved
             if (not isinstance(submitted, SubmissionObserved)
