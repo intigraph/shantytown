@@ -687,9 +687,11 @@ def _wire(a) -> Dispatcher:
     registry, tracker, panes = _registry(a), _tracker(a), _panes(a)
     from .queue_policy import enabled as queue_enabled, gate as queue_gate, setting
     dispatch_gate = _dispatch_gate(a)
-    if queue_enabled(setting(a.root, "SHANTY_QUEUE_POLICY")):
+    queue_mode = setting(a.root, "SHANTY_QUEUE_POLICY")
+    if queue_enabled(queue_mode) or queue_mode == "observe":
         dispatch_gate = queue_gate(tracker, dispatch_gate, audit=FeedAudit(Path(a.root)),
-                                  dry_run=getattr(a, 'dry_run', False))
+                                  dry_run=getattr(a, 'dry_run', False),
+                                  observe=queue_mode == 'observe')
     return Dispatcher(registry, tracker, panes,
                       governor=dispatch_gate, sender=authenticated_actor() or _me(a),
                       audit=FeedAudit(Path(a.root)), handoff=_handoff_advisor(a),

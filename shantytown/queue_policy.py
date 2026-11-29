@@ -30,11 +30,11 @@ def setting(root, name):
 
 
 def enabled(value):
-    if value in (None, '', 'off'):
+    if value in (None, '', 'off', 'observe'):
         return False
     if value == 'enforce':
         return True
-    raise ValueError('queue policy UNKNOWN; choose off or enforce')
+    raise ValueError('queue policy UNKNOWN; choose off, observe or enforce')
 
 
 def validate(rows):
@@ -216,7 +216,7 @@ def stage(tracker, item, plan):
                    'would_pause': [r['id'] for r in sorted(rows, key=key) if r['lane'] == 'now']}
 
 
-def gate(tracker, previous=None, *, audit=None, dry_run=False):
+def gate(tracker, previous=None, *, audit=None, dry_run=False, observe=False):
     def check(item, owner):
         if previous is not None:
             reason = previous(item, owner)
@@ -239,13 +239,20 @@ def gate(tracker, previous=None, *, audit=None, dry_run=False):
         if reason and audit is not None and not dry_run:
             try:
                 audit.record(audit.begin(), leg='queue', worker=owner, item=item.id,
-                    refused=True, reason=reason,
-                    state=('queue_order_busy' if 'quipu busy' in reason else
+                    refused=not observe, reason=reason,
+                    state=(('queue_order_observe_unknown' if 'UNKNOWN' in reason
+                            else 'queue_order_observed') if observe else
+                           'queue_order_busy' if 'quipu busy' in reason else
                            'queue_order_unknown' if 'UNKNOWN' in reason else
                            'queue_order_refused'))
             except Exception as error:
-                return f'queue audit UNKNOWN ({type(error).__name__}); no dispatch'
-        return reason
+                if observe:
+                    import sys
+                    print(f'queue observation audit UNKNOWN ({type(error).__name__})',
+                          file=sys.stderr)
+                else:
+                    return f'queue audit UNKNOWN ({type(error).__name__}); no dispatch'
+        return '' if observe else reason
     return check
 
 
@@ -295,23 +302,24 @@ def observations(root, *, since=0, owner=None):
         coverage |= {'first_record_epoch': min(times) if times else None,
                      'last_record_epoch': max(times) if times else None}
         overridden = ('queue_order_override', 'queue_order_unknown_override')
+        advised = ('queue_order_observed', 'queue_order_observe_unknown')
         selected = [row for row in rows if row.get('state') in (
-            'queue_order_refused', 'queue_order_unknown', 'queue_order_busy', *overridden)]
+            'queue_order_refused', 'queue_order_unknown', 'queue_order_busy', *overridden, *advised)]
         admission_observed = bool(selected)
         if any(row.get('leg') != 'queue'
-               or row.get('refused') is not (row['state'] not in overridden)
+               or row.get('refused') is not (row['state'] not in (*overridden, *advised))
                or not row.get('item') or not row.get('worker')
                or type(row.get('at')) not in (int, float)
                or not math.isfinite(row['at']) for row in selected):
             return unknown | {'reason': 'queue audit malformed'}
         selected = [row for row in selected if row['at'] >= since
                     and (owner is None or row['worker'] == owner)]
-        count = sum(row['state'] == 'queue_order_refused' for row in selected)
+        count = sum(row['state'] in ('queue_order_refused', 'queue_order_observed') for row in selected)
         overrides = sum(row['state'] in overridden for row in selected)
         # A busy refusal and an override taken while the board was UNKNOWN both
         # leave the order unproven, so they keep the report PARTIAL (aegis-jve).
         unknowns = sum(row['state'] in ('queue_order_unknown', 'queue_order_busy',
-                                        'queue_order_unknown_override') for row in selected)
+                                        'queue_order_unknown_override', 'queue_order_observe_unknown') for row in selected)
         return unknown | {'status': 'PARTIAL' if (
                               unknowns or start or trailing or not admission_observed) else 'OBSERVED',
                           'scope': 'complete records in retained local audit byte window; '
