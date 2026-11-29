@@ -1368,6 +1368,8 @@ def _refusal_backing_off(request: dict, now: float | None = None) -> bool:
     Fails toward SERVING: a refusal with no readable time is retried, so a
     malformed record can only cost a pass, never strand a request."""
     refused = request.get("refused") if isinstance(request, dict) else None
+    if isinstance(refused, dict) and 'background' in str(refused.get('reason', '')):
+        return False  # bounded idle-pass shell grace, not a 30-minute stall
     at = refused.get("at") if isinstance(refused, dict) else None
     if not isinstance(at, (int, float)) or isinstance(at, bool):
         return False
@@ -13382,10 +13384,10 @@ def _cancel_cycle_request(a) -> int:
         return REFUSED
     with cycle_mod.lifecycle_lock(a.root, agent_name):
         requests = cycle_mod.Requests(a.root)
-        had = requests.pending().get(agent_name)
+        had = requests.retryable().get(agent_name)
         requests.clear(agent_name)
         marker = soft_cycle.abandon(a.root, agent_name)
-        gone = agent_name not in requests.pending() and not soft_cycle.pending(
+        gone = agent_name not in requests.retryable() and not soft_cycle.pending(
             a.root, agent_name)
     if not gone:
         print(f"  could not tell: {agent_name}'s request or clear marker is still "
@@ -13646,7 +13648,24 @@ def _cmd_cycle(a) -> int:
     import subprocess
     try:
         cfg = config.load(a.root)
-        custody = _cycle_bundle_custody(a, agent_name)
+        # Receipt custody is advisory for a context cycle (aegis-awy).
+        # Dirty/unpushed Git work still follows the existing loss guard.
+        try:
+            custody_check = _cycle_bundle_custody(a, agent_name)
+        except ValueError as error:
+            print(f"  warning: cycle custody: {error}; retained in resume checkpoint",
+                  file=sys.stderr)
+            a.reason += f"\nCycle custody warning: {error}"
+            custody_check = None
+        def custody(tree):
+            if custody_check is None:
+                return None
+            try:
+                return custody_check(tree)
+            except ValueError as error:
+                print(f"  warning: cycle custody: {error}", file=sys.stderr)
+                a.reason += f"\nCycle custody warning: {error}"
+                return None
         verdict = cycle_mod.assess(
             agent_name, trees, a.reason,
             # untracked_all: the default porcelain collapses `?? .playwright-mcp/` to
@@ -13658,16 +13677,23 @@ def _cmd_cycle(a) -> int:
                 cycle_per_install=True,
                 fetch_timeout=cfg.keep_current_fetch_timeout_seconds),
             allow_loss=a.allow_loss, custody=custody)
+        if 'Cycle custody warning:' in a.reason:
+            verdict.checkpoint = a.reason.strip()
     except subprocess.TimeoutExpired as e:
         command = e.cmd if isinstance(e.cmd, (list, tuple)) else []
         operation = "fetch" if "fetch" in command else "Git preflight"
+        _record_cycle_refusal(a.root, agent_name,
+                              f"tree is stale: {operation} timed out after {e.timeout:g}s", [])
         print(f"  refused: tree is stale: {operation} timed out after {e.timeout:g}s; "
-              "cycle state unchanged", file=sys.stderr)
+              "pane/work unchanged; refusal recorded", file=sys.stderr)
         return REFUSED
     except (config.ConfigError, OSError) as e:
+        _record_cycle_refusal(a.root, agent_name,
+                              f"cycle preflight: {str(e).splitlines()[0]}", [])
         print(f"  refused: cycle preflight: {str(e).splitlines()[0]}", file=sys.stderr)
         return REFUSED
     except ValueError as e:
+        _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {e}", [])
         print(f"  refused: cycle custody/preflight: {e}", file=sys.stderr)
         return REFUSED
     if not verdict.ok:
@@ -13880,10 +13906,17 @@ def _serve_cycle_request(a, who: str, request: dict) -> int:
     so they are carried forward; only an empty set falls back to an explicit
     machine exemption. THE REQUEST decides in-place vs replace (aegis-2fxldr),
     never the server's own namespace."""
+    requests = cycle_mod.Requests(a.root)
+    if not requests.activate_retry(who, request):
+        return OK  # cancelled, served, or superseded; never resurrect it
     nodes = list(request.get("quipu_nodes") or [])
-    return _cmd_cycle(argparse.Namespace(**{
+    checkpoint = request.get("checkpoint", "")
+    if refused := request.get('refused'):
+        checkpoint += ("\nPrevious cycle refusal (background work is preserved only by a soft cycle): "
+                       + str(refused.get('reason', 'UNKNOWN')))
+    result = _cmd_cycle(argparse.Namespace(**{
         **vars(a), "cmd": "cycle", "agent": who,
-        "reason": request.get("checkpoint", ""), "self_": False,
+        "reason": checkpoint, "self_": False,
         "serve_request": False, "_automatic_cycle": True,
         "_runtime_update": bool(request.get("runtime_update")),
         "_runtime_update_key": (request.get("runtime_update") or {}).get("key"),
@@ -13895,6 +13928,12 @@ def _serve_cycle_request(a, who: str, request: dict) -> int:
         "allow_loss": request.get("allow_loss") is True and not request.get("auto", False),
         "bundle_custody_item": list(request.get("bundle_custody_items") or []),
         "dry_run": False}))
+    if result == REFUSED:
+        current = requests.pending().get(who)
+        if current and not current.get("refused"):
+            requests.mark_refused(who, "cycle preflight refused; inspect the self-cycle log")
+        requests.withdraw_refused()
+    return result
 
 
 SELF_SERVE_ENV = "SHANTY_SELF_CYCLE_SERVE"
@@ -13943,7 +13982,7 @@ def _serve_own_request(a, agent: str, *, sleep=time.sleep, clock=time.monotonic)
     blocker = "never idle (last read: pane unreadable)"
     last_shells = None
     while clock() < deadline:
-        request = cycle_mod.Requests(a.root).pending().get(agent)
+        request = cycle_mod.Requests(a.root).retryable().get(agent)
         if request is None:
             print(f"  {agent}: no pending request; nothing to serve.")
             return OK
@@ -13962,8 +14001,7 @@ def _serve_own_request(a, agent: str, *, sleep=time.sleep, clock=time.monotonic)
                       "stop or await your own tasks before ending the turn.",
                       file=sys.stderr, flush=True)
             last_shells = read.shells
-        if (read is not None and read.state in (triage_mod.IDLE, triage_mod.SATURATED)
-                and not read.shells):
+        if read is not None and read.state in (triage_mod.IDLE, triage_mod.SATURATED):
             if _serve_cycle_request(a, agent, request) == OK:
                 return OK
             # Refused under the lock (went busy, a shell, a dirty tree). The
@@ -14142,8 +14180,24 @@ def _safeguard_reports(a, agents, rep, panes):
     return primary + safeguard.report(a.root, fallback, agents, panes, _plate(a), deliver, log)
 
 
+def _bounded_shell_refusal(reason, root, name):
+    """One idle pass for visible shells, two for unknown Codex ownership.
+
+    This permits only the soft clear; the locked performer enforces that mode.
+    Busy/auth/input/stop guards remain unconditional.
+    """
+    if not reason or root is None:
+        return reason
+    request = cycle_mod.Requests(root).retryable().get(name, {})
+    if request.get('no_in_place') or not request:
+        return reason
+    attempts = (request.get('refused') or {}).get('attempts', 0)
+    needed = 2 if 'zero is not visible' in reason else 1
+    return '' if attempts >= needed else reason
+
+
 def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
-                             *, allow_limited=False) -> str:
+                             *, allow_limited=False, allow_shell_grace=True) -> str:
     """Observe a quiet pane and fresh shell ownership under the lifecycle lock."""
     if not session or not panes.exists(session):
         return ""
@@ -14177,11 +14231,13 @@ def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
             triage_mod.strip_attrs(screen), name, agent=card.name, root=root,
             process_shells=claude_shells.counter(panes, session))
         if refusal or name != "codex":
-            return refusal
+            return (_bounded_shell_refusal(refusal, root, card.name)
+                    if allow_shell_grace else refusal)
         # The native read may wait on IPC. Recheck busy/input before mutation.
         fresh = panes.capture(session, attrs=True)
-        return pane_refusal(fresh) or notify_mod._visible_shell_block(
-            triage_mod.strip_attrs(fresh))
+        visible = notify_mod._visible_shell_block(triage_mod.strip_attrs(fresh))
+        return pane_refusal(fresh) or (
+            _bounded_shell_refusal(visible, root, card.name) if allow_shell_grace else visible)
     except Exception as e:  # unreadable is never idle/zero
         return f"cycle boundary unreadable ({type(e).__name__})"
 
@@ -14214,6 +14270,13 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
                                           "runtime checkpoint/session no longer verified", [])
                     return REFUSED, chosen.mode
             chosen = _cycle_plan(a, card, session, panes, runtime)
+            request = cycle_mod.Requests(a.root).retryable().get(agent_name, {})
+            prior = str((request.get('refused') or {}).get('reason', ''))
+            if 'background' in prior and chosen.mode != 'soft':
+                if refusal := _automatic_cycle_refusal(
+                        card, session, panes, runtime, a.root, allow_shell_grace=False, **opts):
+                    _record_cycle_refusal(a.root, agent_name, refusal, [])
+                    return REFUSED, chosen.mode
         rc, performed = _perform_cycle_locked(a, card, agent_name, session, panes,
                                               runtime, chosen, verdict)
         if rc == OK:
@@ -16954,6 +17017,12 @@ def _tend_once(a, quiet: bool = False) -> int:
         _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+    if not getattr(a, 'dry_run', False):
+        try:
+            # End legacy refused attempts before feed/roster observation.
+            cycle_mod.Requests(a.root).withdraw_refused()
+        except (OSError, ValueError) as exc:
+            print(f"  ⚠ cycle retries unreadable ({type(exc).__name__}); preserved", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:
         return rc
     # Best-effort sweeps shed by the pass budget (aegis-qwadc). Declared HERE
@@ -17595,7 +17664,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         # a cycle is not also prompted for one in the same pass.
         for who, request in _sweep(
                 "cycle-requests",
-                lambda: sorted(cycle_mod.Requests(a.root).pending().items())) or []:
+                lambda: sorted(cycle_mod.Requests(a.root).retryable().items())) or []:
             # Graph context and in-place vs replace come from THE REQUEST; see
             # _serve_cycle_request (aegis-5pchx, aegis-2fxldr).
             # AN AUTO REQUEST IS SERVED ONLY AT A TURN BOUNDARY (aegis-zl7jwm).
@@ -17646,10 +17715,15 @@ def _tend_once(a, quiet: bool = False) -> int:
         blocked_told = _sweep("cycle-blocked-notify", lambda:
             notify_mod.CycleBlockedNotifier(
                 Path(a.root), _registry(a), panes).sweep(
-                    cycle_mod.Requests(a.root).pending()))
+                    cycle_mod.Requests(a.root).retryable()), must_run=True)
         if blocked_told:
             print(f"  ⚠ told {len(blocked_told)} agent(s) their requested cycle is "
                   f"blocked: {', '.join(blocked_told)}", file=sys.stderr)
+        # A positive idle observation must act without an administrator turn.
+        from .ready_crew import ReadyCrewWaker
+        _sweep('ready-crew-wake', lambda: ReadyCrewWaker(
+            Path(a.root), _registry(a), panes, runtime,
+            verdict=_card_verdict).sweep(agents), must_run=True)
         # ALERT THE IDLE FLEET (aegis-nk0e): the SOFT half of Rule Zero. If free
         # feedable workers and dispatchable beads coexist, push the coordinator —
         # a coordinator forgetting to dispatch is the same invisible failure w0kk
@@ -17658,7 +17732,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         idle = _fleet_sweep("idle-fleet", lambda: notify_mod.IdleFleetAlerter(
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
-            verdict_for=_card_verdict).sweep(agents))
+            verdict_for=_card_verdict, owned_waker=True).sweep(agents))
         if idle:
             print(f"  ⚠ alerted the coordinator — {len(idle)} newly-idle feedable "
                   f"worker(s) with work ready: {', '.join(idle)}", file=sys.stderr)

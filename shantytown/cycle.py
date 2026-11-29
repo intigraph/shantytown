@@ -607,6 +607,66 @@ class Requests:
 
     def __init__(self, root):
         self.path = Path(root) / "notify" / "cycle-requests.json"
+        self.retry_path = self.path.with_name("cycle-retries.json")
+
+    def _retries(self) -> dict:
+        try:
+            with self.retry_path.open('rb') as stream:
+                raw = stream.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError('cycle retry ledger exceeds bound')
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError('cycle retry ledger malformed; preserve for recovery')
+            return value
+        except FileNotFoundError:
+            return {}
+
+    def _save_retries(self, value):
+        from .files import write_json_atomic
+        write_json_atomic(self.retry_path, value)
+
+    def retryable(self) -> dict:
+        """Refused attempts retain their checkpoint, but hold no feed custody."""
+        return {**self._retries(), **self.pending()}
+
+    def withdraw_refused(self) -> list[str]:
+        """End refused attempts; archive one retry per agent before removal.
+
+        A crash between writes leaves a duplicate, never a lost checkpoint.
+        Active records win on read. The same lock fences new requests/cancel.
+        """
+        with self._locked():
+            active, retries = self._load(), self._retries()
+            names = [n for n, r in active.items()
+                     if isinstance(r, dict) and r.get("refused")]
+            if names:
+                for name in names:
+                    retries[name] = active[name]
+                self._save_retries(retries)
+                for name in names:
+                    active.pop(name)
+                self._save(active)
+            return names
+
+    def activate_retry(self, agent, observed) -> bool:
+        """CAS: a cancelled/replaced retry must never resurrect an old request."""
+        with self._locked():
+            active, retries = self._load(), self._retries()
+            if agent in active:
+                current = self.pending().get(agent)
+                if current.get('auto') and observed.get('auto'):
+                    # A legacy automatic override is never authority to lose work.
+                    current = {k: v for k, v in current.items() if k != 'allow_loss'}
+                    observed = {k: v for k, v in observed.items() if k != 'allow_loss'}
+                return current == observed
+            if retries.get(agent) != observed:
+                return False
+            active[agent] = retries[agent]
+            self._save(active)
+            retries.pop(agent)
+            self._save_retries(retries)
+            return True
 
     def _load(self) -> dict:
         try:
@@ -642,7 +702,7 @@ class Requests:
                 settings_stale=False) -> bool:
         with self._locked():
             data = self._load()
-            if only_if_absent and agent in data:
+            if only_if_absent and (agent in data or agent in self._retries()):
                 return False
             data[agent] = {"checkpoint": checkpoint,
                            "checkpoint_bead": checkpoint_bead,
@@ -683,6 +743,9 @@ class Requests:
                 # the depth sweep must not withdraw it (notify.AutoCycler).
                 data[agent]["settings_stale"] = True
             self._save(data)
+            retries = self._retries()
+            if retries.pop(agent, None) is not None:
+                self._save_retries(retries)
             return True
 
     def require_replace(self, agent: str) -> bool | None:
@@ -697,9 +760,12 @@ class Requests:
         """
         with self._locked():
             data = self._load()
-            if agent not in data:
+            retries = self._retries()
+            suspended = agent not in data and agent in retries
+            target = retries if suspended else data
+            if agent not in target:
                 return None
-            record = data[agent]
+            record = target[agent]
             if not isinstance(record, dict):
                 record = {"checkpoint": str(record), "checkpoint_bead": "",
                           "quipu_nodes": []}
@@ -707,8 +773,11 @@ class Requests:
                 return False
             record["no_in_place"] = True
             record["settings_stale"] = True
-            data[agent] = record
-            self._save(data)
+            target[agent] = record
+            if suspended:
+                self._save_retries(target)
+            else:
+                self._save(target)
             return True
 
     def mark_refused(self, agent: str, reason: str, risks=()) -> bool:
@@ -736,8 +805,10 @@ class Requests:
                 record = {"checkpoint": str(data[agent]), "checkpoint_bead": "",
                           "quipu_nodes": []}
             paths = [getattr(r, "path", "") or "" for r in risks]
+            previous = record.get('refused') or {}
             record["refused"] = {"reason": reason,
                                  "paths": [p for p in paths if p],
+                                 "attempts": previous.get('attempts', 0) + 1,
                                  "at": time.time()}
             data[agent] = record
             self._save(data)
@@ -791,12 +862,15 @@ class Requests:
         """
         with self._locked():
             data = self._load()
-            record = data.get(agent)
+            retries = self._retries()
+            record = data.get(agent) or retries.get(agent)
             asked = record.get("requested_at") if isinstance(record, dict) else None
             if not isinstance(asked, (int, float)) or asked >= started_at:
                 return False
-            data.pop(agent)
+            data.pop(agent, None)
             self._save(data)
+            if retries.pop(agent, None) is not None:
+                self._save_retries(retries)
             return True
 
     def clear(self, agent: str) -> None:
@@ -809,6 +883,9 @@ class Requests:
             data = self._load()
             if data.pop(agent, None) is not None:
                 self._save(data)
+            retries = self._retries()
+            if retries.pop(agent, None) is not None:
+                self._save_retries(retries)
 
 
 def refusal_summary(record) -> tuple[str, str]:

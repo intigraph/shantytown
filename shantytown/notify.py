@@ -595,11 +595,12 @@ class CycleBlockedNotifier:
     rather than being recorded as told.
     """
 
-    def __init__(self, root, reg, panes, *, push=push_to_own_pane):
+    def __init__(self, root, reg, panes, *, push=push_to_own_pane, now=None):
         self.path = Path(root) / "notify" / "cycle-blocked.json"
         self._reg = reg
         self._panes = panes
         self._push = push
+        self._now = now or time.time
 
     def _load(self) -> dict:
         try:
@@ -631,27 +632,29 @@ class CycleBlockedNotifier:
             live.add(agent)
             sig = self.signature(refused.get("reason", ""),
                                  refused.get("paths"))
-            if ledger.get(agent) == sig:
+            previous = ledger.get(agent)
+            if (isinstance(previous, dict) and previous.get('signature') == sig
+                    and self._now() - previous.get('at', 0) < 1800):
                 continue
             paths = refused.get("paths") or []
             if paths:
                 more = (f" (+{len(paths) - 1} more)" if len(paths) > 1 else "")
                 msg = (f"your requested context cycle is BLOCKED on {paths[0]}{more}: "
-                       f"commit + `st repo push` there, or the request stays pending and "
-                       f"you keep running on the context you asked to shed. "
-                       f"`st agent cycle {agent}` shows every blocking tree.")
+                       f"run `git -C {paths[0]} status`, then commit + `st repo push`; "
+                       f"`st agent cycle {agent} --cancel` cancels the retry. "
+                       f"The refused attempt is withdrawn; ready work may continue.")
             else:
                 # aegis-zxor / aegis-ba55qp: with no paths the refusal is not a
                 # tree at all (a pane state, a baseline, a gate). Say what WAS
                 # recorded; "an unreadable tree" sent agents hunting for one.
                 reason = str(refused.get("reason") or "no reason recorded").strip()
                 msg = (f"your requested context cycle is not served yet: {reason[:200]}. "
-                       f"No tree blocks it; the request stays pending and is retried. "
+                       f"The refused attempt is withdrawn; checkpoint retained for retry. "
                        f"`st agent cycle {agent} --cancel` withdraws it if a relaunch "
                        f"already served it or it cannot complete.")
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue        # unreachable pane: retried next sweep, not swallowed
-            ledger[agent] = sig
+            ledger[agent] = {'signature': sig, 'at': self._now()}
             told.append(agent)
         # RE-ARM on anything no longer refused — the request was served, cleared,
         # or re-made. Keeping the entry would silence the NEXT refusal.
@@ -777,7 +780,9 @@ class IdleFleetAlerter:
     def __init__(self, root, reg, panes, runtime, *, push=push_to_admin,
                  bd_ready=None, bd_in_progress=None, context_k=None,
                  handoff_k=None, log=None, audit=None, input_preflight=None,
-                 turn_receipts=None, balance=None, verdict_for=None):
+                 turn_receipts=None, balance=None, verdict_for=None,
+                 owned_waker=False):
+        self._owned_waker = owned_waker
         self._verdict_for = verdict_for
         # WHICH LANE to feed first (aegis-03cstj). A CALLABLE, so the cost is paid
         # only when there is something to feed, and OPTIONAL so every existing
@@ -1048,6 +1053,10 @@ class IdleFleetAlerter:
                 heads[worker] = candidates[0]
         previous = self._load_work()
         already -= {w for w, item in heads.items() if previous.get(w) != item}
+        if self._owned_waker:
+            # The per-tick ready-crew waker owns plate continuations this pass;
+            # this legacy sweep still alerts about unassigned fleet work.
+            already |= set(queues)
         newly = [w for w in observed_idle if w not in already]
         if not newly:
             self._save(already, heads=heads)

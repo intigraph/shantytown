@@ -1336,6 +1336,16 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "-l", "--", key),
                        check=True)
 
+    def dismiss_feedback(self, pane: str) -> bool:
+        """Dismiss only a freshly observed feedback draft; no generic option 0."""
+        from .triage import feedback_panel
+        if not feedback_panel(self.capture(pane, attrs=True)):
+            return False
+        self._refuse_in_mode(pane)
+        _journal_send(pane, '<feedback-dismiss:0>')
+        subprocess.run(self._cmd('send-keys', '-t', pane, '-l', '--', '0'), check=True)
+        return True
+
     def new_session(self, name: str, cwd: str | None = None) -> str:
         """Create a DETACHED, EMPTY session; return its address (the name).
 
@@ -1772,6 +1782,15 @@ class NullPanes:
         if self.in_mode:
             raise PaneInMode(f"pane {pane} is in a tmux mode: NOT DELIVERED.")
         self.picked.append((pane, key))
+
+    def dismiss_feedback(self, pane: str) -> bool:
+        from .triage import feedback_panel
+        if not feedback_panel(self.capture(pane, attrs=True)):
+            return False
+        if self.in_mode:
+            raise PaneInMode(f"pane {pane} is in a tmux mode: NOT DELIVERED.")
+        self.picked.append((pane, 'feedback-dismiss:0'))
+        return True
 
     def cmdline(self, pane: str) -> str | None:
         """The launch line of the "process" in `pane`: the SEED if one was given,

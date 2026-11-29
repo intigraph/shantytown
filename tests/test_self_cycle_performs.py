@@ -117,7 +117,7 @@ IDLE_WITH_SHELL = ("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle) ·
                    "← for agents")
 
 
-def test_the_timeout_names_the_live_shell_that_held_it(tmp_path, monkeypatch, capsys):
+def test_idle_shell_reaches_the_bounded_cycle_gate(tmp_path, monkeypatch, capsys):
     # aegis-cch: an administrator's idle pane kept one background shell for the
     # whole window, and the timeout said only "never idle", which reads as a
     # busy agent. The blocker is named, with its count, so it can be stopped.
@@ -127,8 +127,8 @@ def test_the_timeout_names_the_live_shell_that_held_it(tmp_path, monkeypatch, ca
     rc = cli._serve_own_request(argparse.Namespace(root=tmp_path), "hammond",
                                 sleep=lambda s: None, clock=t.__next__)
     err = capsys.readouterr().err
-    assert rc == cli.REFUSED and served == []
-    assert "held by 1 background shell" in err and "never idle" not in err
+    assert rc == cli.OK and len(served) == 1
+    assert "1 background shell" in err and "never idle" not in err
 
 
 def test_the_timeout_names_a_busy_pane_as_busy(tmp_path, monkeypatch, capsys):
@@ -271,6 +271,6 @@ def test_waiter_reports_shell_hold_then_cycles_when_it_exits(tmp_path, monkeypat
     rc = cli._serve_own_request(argparse.Namespace(root=tmp_path), 'hammond',
         sleep=sleeps.append, clock=itertools.count().__next__)
     output = capsys.readouterr().err
-    assert rc == cli.OK and len(served) == 1 and len(sleeps) == 2
+    assert rc == cli.OK and len(served) == 1 and len(sleeps) == 0
     assert output.count('waiting: 1 background shell running') == 1
     assert 'stop or await your own tasks' in output

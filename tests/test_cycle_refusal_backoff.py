@@ -39,7 +39,7 @@ def test_a_recent_refusal_is_not_re_served_and_stays_pending(tmp_path, monkeypat
     assert r.mark_refused("worker", "work would be lost or stranded")
     assert _served(tmp_path, monkeypatch) == 0
     # Never dropped: the agent still has its request and its refusal reason.
-    rec = cycle.Requests(tmp_path).pending()["worker"]
+    rec = cycle.Requests(tmp_path).retryable()["worker"]
     assert rec["checkpoint"] == "ckpt"
     assert rec["refused"]["reason"].startswith("work would be lost")
 
@@ -101,7 +101,8 @@ def test_a_busy_pane_refuses_before_the_costly_guard(tmp_path, monkeypatch):
     from tests.test_tend import BUSY
     rc, walked = _serve_with_pane(tmp_path, monkeypatch, BUSY)
     assert rc == cli.REFUSED and walked == []
-    assert "worker" in cycle.Requests(tmp_path).pending()
+    assert "worker" not in cycle.Requests(tmp_path).pending()
+    assert "worker" in cycle.Requests(tmp_path).retryable()
 
 
 def test_an_idle_pane_still_reaches_the_guard(tmp_path, monkeypatch):

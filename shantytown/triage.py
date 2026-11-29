@@ -146,6 +146,12 @@ def _split_dim(segment: str) -> tuple[str, str]:
     return _ANSI.sub("", "".join(undimmed)), _ANSI.sub("", "".join(dimmed))
 
 
+def feedback_panel(screen: str) -> bool:
+    """Only the observed feedback draft, never an approval/permission picker."""
+    text = ' '.join(strip_attrs(screen).splitlines()[-12:]).lower()
+    return all(label in text for label in ('1 to review', '2 to send', '0 to dismiss'))
+
+
 def strip_attrs(screen: str) -> str:
     """The plain-text view of an attribute-carrying capture.
 
