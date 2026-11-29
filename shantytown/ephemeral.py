@@ -2315,6 +2315,23 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
     if rec.get("head") and head != rec["head"]:
         return (f"this job merges exactly the item's head {rec['head'][:12]}; "
                 f"--head {head[:12]} is a different commit")
+    if why := auto_merge_gate(head, pr, reviews, verdict, review_mode):
+        return why
+    if not checks:
+        return "no check runs on the head; green is unproven"
+    bad = [c.get("name", "?") for c in latest_check_runs(checks)
+           if c.get("status") != "completed"
+           or c.get("conclusion") not in ("success", "neutral", "skipped")]
+    if bad:
+        return "checks not green on the head: " + ", ".join(sorted(bad)[:5])
+    return ""
+
+
+def auto_merge_gate(head: str, pr: dict, reviews: list,
+                    verdict: dict | None = None, review_mode: str = "non-author") -> str:
+    """Approval and current-head checks; GitHub owns the later CI wait."""
+    if not _SHA.fullmatch(head or ""):
+        return "the approved head must be a full 40-hex SHA"
     if (pr.get("head") or {}).get("sha") != head:
         return "the PR head moved since you verified it; re-verify, never merge a moving head"
     if pr.get("state") != "open" or pr.get("merged"):
@@ -2323,6 +2340,9 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
         return "the PR is a draft"
     if pr.get("author_association") not in INSIDE:
         return "outside contribution: agents never merge these; report blocked for a human"
+    labels = {str(x.get("name", "")).lower() for x in pr.get("labels", []) if isinstance(x, dict)}
+    if labels & {"hold", "do-not-merge"}:
+        return "the PR has a merge hold"
     author = (pr.get("user") or {}).get("login")
     latest = {}
     for r in reviews:
@@ -2346,13 +2366,6 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
                 str(row.get("why", "untrusted"))[:240] for row in verdict["ignored"][:2]) + ")"
         return ("no non-author APPROVE on the current head: neither a GitHub review nor a "
                 "trusted signed verdict from an agent other than the author" + why)
-    if not checks:
-        return "no check runs on the head; green is unproven"
-    bad = [c.get("name", "?") for c in latest_check_runs(checks)
-           if c.get("status") != "completed"
-           or c.get("conclusion") not in ("success", "neutral", "skipped")]
-    if bad:
-        return "checks not green on the head: " + ", ".join(sorted(bad)[:5])
     return ""
 
 

@@ -4087,24 +4087,6 @@ def _spawn_item_work_request(a, item) -> dict | None:
     return gv.work_request(getattr(found, "description", None))
 
 
-def _spawn_merge_pin(a, req_head, item, repo, pr) -> tuple[str | None, str | None]:
-    """(head, request_id) for a merge job: --head, or the item's chaski request.
-    Both given and different is refused: the item names the head to merge."""
-    from . import ephemeral as eph
-    wr = _spawn_item_work_request(a, item)
-    if wr is not None:
-        facts = wr.get("facts") or {}
-        if (wr.get("kind") != "merge" or wr.get("repo") != repo
-                or str(facts.get("pr", wr.get("subject", ""))).removeprefix("pr/") != str(pr)):
-            raise eph.Refused(f"{item}'s work request is not a merge of {repo}#{pr}")
-        revision = wr.get("revision")
-        if req_head and revision and req_head != revision:
-            raise eph.Refused(f"{item} pins head {str(revision)[:12]}; --head {req_head[:12]} "
-                              "differs. Merge exactly the item's head")
-        return req_head or revision, wr.get("request_id")
-    return req_head, None
-
-
 def _spawn_lane_release(a, rec, *, run=None) -> str:
     """A merge job that ended WITHOUT merging hands chaski's lane turn back now
     instead of waiting out the lease. Off unless [ephemeral] lane_release is set.
@@ -4151,6 +4133,19 @@ def _spawn_review_mode(a, repo, *, reader=None) -> str:
     except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
         return "non-author"
     return eph.review_mode_from_rows(rows)
+
+
+def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
+                      quipu=None):
+    from . import pr_auto_merge
+    import subprocess
+    gh = gh or _gh_json
+    mode = _spawn_review_mode(a, repo, reader=review_reader)
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
+                                      quipu=quipu)
+    return pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
+                              run=run or subprocess.run, dry_run=getattr(a, "dry_run", False))
 
 
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
@@ -4609,20 +4604,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
-            if attended and a.verdict == 'approve' and cfg.ephemeral.review_enqueue_enabled:
+            if job.get("job") == "review" and a.verdict == "approve" and note and not problem:
                 try:
-                    from . import review_enqueue
-                    if problem:
-                        raise eph.Refused('signed verdict write/read-back unproved')
-                    message = dict(verdict=a.verdict, head=a.head,
-                        signer=policy.verdict_signer or f"st-review.{cfg.host_name or 'host'}")
-                    intent = review_enqueue.report(a.root, job, None, message, policy)
-                    if intent is None or intent['state'] != 'queued':
-                        raise eph.Refused('enqueue Action did not verify queued state')
-                    summary += '\n\nEnqueue verified: ' + intent['receipt']
+                    _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head)
+                    summary += "\n\n" + receipt
                 except Exception as error:  # reporting and teardown remain mandatory
-                    problem = 'enqueue Action unproved (' + type(error).__name__ + ')'
-                    summary += '\n\n' + problem
+                    problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
+                    summary += "\n\n" + problem
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
                                        detached=True)
             if problem:
@@ -4731,8 +4719,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     "non-default clone); no ticket was queued"
                     + ("; --checkout without --repo names no repository" if a.checkout else ""))
             head, request_id = a.head, None
-            if a.job == "merge" and a.pr_repo and a.pr:
-                head, request_id = _spawn_merge_pin(a, a.head, a.item, a.pr_repo, a.pr)
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
                               head=head if a.job == "merge" or recruiter_scope or recruitment else None, request_id=request_id,
@@ -4744,6 +4730,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # ledger lock or cutting a worktree: a foreign forge costs nothing.
         if refusal := _spawn_forge_refusal(req):
             raise eph.Refused(refusal)
+        if req.job == "merge":
+            raise eph.Refused("merge jobs are retired; a successful review enables GitHub auto-merge")
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
         if recruitment is not None:
@@ -4819,16 +4807,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # drain=False: this slot is the retry's, not the queue's.
             _spawn_end(a, a.retry, "failed", f"superseded by a retry ({actor})",
                        "retried", detached=False, drain=False)
-        if req.job == "merge" and req.repo and req.pr:
-            # aegis-1jtb: a PR the forge already merged or holds in its merge
-            # queue needs no merge job. #753 got three, each re-running a merge
-            # the queue already had. Unreadable proceeds: the guarded merge
-            # reads again before it acts.
-            import subprocess as _sp
-            state, line = _spawn_merge_outcome(req.repo, req.pr, req.head or "",
-                                               run=_sp.run, attempts=1)
-            if state in ("merged", "enqueued"):
-                raise eph.Refused(f"{line}; no merge job was launched or queued")
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
         from .job_context import collect as collect_job_context
@@ -5285,6 +5263,36 @@ def _spawn_drain_events(a) -> int:
                 counts["superseded"] += 1
                 print(f"  superseded {label}: the PR has a newer head")
                 continue
+            if ev["job"] in ("merge", "auto-merge"):
+                stale = _drain_event_pr_stale(ev)
+                if stale:
+                    if not a.dry_run:
+                        pe.settle(a.root, ev, "superseded", time.time(), stale)
+                    counts["superseded"] += 1
+                    print(f"  superseded {label}: {stale}; no spawn")
+                    continue
+            # Old emitters may still send merge events. Consume them in code,
+            # before review-round caps, with no LLM job or respawn path.
+            if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
+                    _spawn_review_mode(a, ev["repo"]) == "none"):
+                try:
+                    cfg, error = config.load_or_default(Path(a.root))
+                    if error:
+                        raise eph.Refused("auto-merge configuration unproved")
+                    registry = FilesRegistry(Path(a.root) / "crew")
+                    eph.authority(_spawn_actor(require_verified=cfg.ephemeral.require_verified_identity),
+                                  lambda name: registry.get(name).role,
+                                  require_verified=cfg.ephemeral.require_verified_identity,
+                                  admit=eph.JOB_MANAGERS)
+                    _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
+                    print("  " + receipt)
+                    if not a.dry_run:
+                        pe.settle(a.root, ev, "admitted", time.time(), receipt)
+                    counts["admitted"] += 1
+                except Exception as error:
+                    rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
+                continue
             if ev["item"] is None:
                 rc = CANNOT_TELL
                 _drain_event_pending(a, pe, ev, label, refused, counts,
@@ -5464,6 +5472,11 @@ def _spawn_drain(a, policy) -> int:
     from . import ephemeral as eph
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
+    if not a.dry_run:
+        with eph.lock(a.root):
+            for ticket in eph.tickets(a.root):
+                if ticket.get("job") == "merge":
+                    eph.drop(a.root, ticket["id"], "merge jobs retired; GitHub auto-merge owns CI wait", time.time())
     if a.dry_run:
         free = max(0, policy.max_agents - len(eph.live(a.root)))
         queued = eph.tickets(a.root)
@@ -5572,13 +5585,13 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
                                 pass
                         if verified and verdict == 'approve':
                             try:
-                                from . import review_enqueue
-                                cfg, config_error = config.load_or_default(Path(a.root))
-                                if config_error:
-                                    raise IdentityError('enqueue configuration unproved')
-                                review_enqueue.report(a.root, rec, spec, result, cfg.ephemeral)
+                                _state, receipt = _spawn_auto_merge(
+                                    a, rec["repo"], rec["pr"], result["review"]["head"])
+                                summary += "\n\n" + receipt
                             except Exception as error:  # preserve reporting and teardown
-                                problems.append(f"{rec['name']}: enqueue Action unproved ({type(error).__name__})")
+                                detail = f"auto-merge unproved ({type(error).__name__}: {str(error)[:240]})"
+                                summary += "\n\n" + detail
+                                problems.append(f"{rec['name']}: {detail}")
                         if not verified:
                             verdict = 'blocked'
                             summary = 'Review signature/scope unproved; no controller signing fallback. ' + summary

@@ -1,5 +1,30 @@
 # Ephemeral agents
 
+## Review to auto-merge
+
+A successful exact-head review enables GitHub auto-merge immediately, even
+while CI is pending. Repositories whose Quipu `repo_review_mode` is `none`
+use the same path for each ready head without recruiting a reviewer.
+The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
+GitHub waits for required checks and uses the repository's merge queue when
+configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
+None of these states is inferred from exit zero alone.
+
+The controller rechecks the head, open/non-draft state, crew association and
+outstanding change requests. A moved head refuses; review-required repos
+need an approval on the new head, while mode-none repos can arm that head.
+The command's head match is a compare-and-swap at invocation, not an immutable
+future pin: GitHub automatically disarms pushes by users without write access,
+but maintainer pushes still depend on native branch protection to invalidate
+stale approvals. No branch rule or protection is changed by this feature.
+
+New merge-agent spawns and retries are retired. Queued legacy merge tickets
+are retained as dropped with a reason; existing live jobs retain their guarded
+finish/report path. The legacy merge-lane details below describe those jobs,
+not a step callers should start. No release workflow in this repository calls
+that spawn path; Release Please remains on its existing workflow.
+
+
 `st agent spawn --ephemeral` starts a short-lived, supervised agent for one job:
 review a PR, merge a PR, triage a red CI run, or do one small task. The
 administrator or a lead manages these agents, and they report back to the
@@ -232,10 +257,9 @@ st agent spawn --pool status|size N|pause|drain|resume   # see and manage the po
 st agent spawn --stop eph-review-1a2b3c # result "stopped", report, teardown
 st agent spawn --stop q-3f9a1c2b4d5e    # cancel a queued or claimed ticket: moved aside to ephemeral/queue-removed/
 st agent spawn --retry eph-review-1a2b3c   # new agent, same job, attempt+1 (max 3)
-st agent spawn --ephemeral --job merge --item aegis-y --repo owner/name --pr 12 [--head SHA]
 st agent spawn --report --verdict done --summary 'Nonempty result'   # run BY the ephemeral agent
 st agent spawn --report --verdict approve --head SHA --evidence URL --summary 'APPROVE: findings'   # a review job
-st agent spawn --merge --head <sha>     # run BY a merge job: the guarded merge
+st agent spawn --merge --head <sha>     # legacy live jobs only; no new merge jobs
 st agent spawn --reap                   # the sweep tend runs; by hand for a dry look with -n
 ```
 
@@ -318,12 +342,19 @@ chaski or a timer, as an administrator or lead) recruits the job:
 
 ```
 {"event_id": "<sha256 of repo|pr|head|job>", "repo": "intigraph/quipu", "pr": 1354,
- "head": "<40-hex>", "job": "review|task|merge", "item": "<id or null>",
- "reason": "new-head-unreviewed|changes-requested|green-and-approved|ci-red",
+ "head": "<40-hex>", "job": "review|task|auto-merge", "item": "<id or null>",
+ "reason": "new-head-unreviewed|changes-requested|review-satisfied|ci-red",
  "observed_at": "<UTC>"}
 ```
 
-Each unseen event becomes exactly
+An `auto-merge` event (`review-satisfied`) is handled directly by code before
+the review-round cap, under administrator/lead authority. Old append-only
+`merge` events take that same path and can never construct spawn arguments.
+A mode-none repository's old review event also takes the direct path.
+Only review/task events recruit an agent. Deployment order: install this
+consumer before the Chaski producer emits the new event kind.
+
+Each unseen review/task event becomes exactly
 `--ephemeral --job J --item I --repo R --pr N --head H --track roadmap`, through
 the same path a typed spawn takes, so the cap, the governor, authority and the
 merge job's own re-verification all apply. It is a local consumer of a file,

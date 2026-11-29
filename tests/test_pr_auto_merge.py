@@ -1,0 +1,138 @@
+"""A pending CI check belongs to GitHub after an exact-head approval."""
+import json
+from subprocess import CompletedProcess
+from types import SimpleNamespace
+
+import pytest
+
+from test_ephemeral import store  # noqa: F401
+
+from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events as pe
+
+HEAD = 'a' * 40
+
+
+class Forge:
+    def __init__(self):
+        self.info = dict(state='open', draft=False, author_association='MEMBER',
+                         head={'sha': HEAD}, user={'login': 'author'})
+        self.reviews = []
+        self.node = dict(state='OPEN', merged=False, headRefOid=HEAD,
+                         isInMergeQueue=False, autoMergeRequest=None)
+        self.calls = []
+        self.after = 'auto'
+
+    def gh(self, path):
+        if path.endswith('/reviews?per_page=100'):
+            return self.reviews
+        assert path == 'repos/o/n/pulls/7'  # no CI reads: pending is admissible
+        return self.info
+
+    def run(self, argv, **kw):
+        if argv[1:3] == ['pr', 'merge']:
+            self.calls.append(argv)
+            assert '--admin' not in argv
+            assert argv[argv.index('--match-head-commit') + 1] == HEAD
+            if self.after == 'auto': self.node['autoMergeRequest'] = {'enabledAt': 'now'}
+            elif self.after == 'queue': self.node['isInMergeQueue'] = True
+            elif self.after == 'merged': self.node.update(merged=True, mergeCommit={'oid': 'b'*40})
+            elif self.after == 'moved': self.node['headRefOid'] = 'b'*40
+            elif self.after == 'lost': raise TimeoutError('unknown remote outcome')
+            elif self.after == 'refused': return CompletedProcess(argv, 1, '', 'policy refused')
+            return CompletedProcess(argv, 0, '', '')
+        assert argv[1:3] == ['api', 'graphql']
+        return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {'pullRequest': self.node}}}), '')
+
+    def arm(self, **kw):
+        return auto.arm('o/n', 7, HEAD, gh=self.gh, run=self.run, **kw)
+
+
+@pytest.mark.parametrize('after,state', [('auto', 'auto-merge'), ('queue', 'enqueued'), ('merged', 'merged')])
+def test_pending_ci_is_handed_to_github_and_readback_distinguishes_outcomes(after, state):
+    f = Forge(); f.after = after
+    assert f.arm(verdict={'approved': True})[0] == state
+    assert '--auto' in f.calls[0]
+    assert len(f.calls) == 1
+    assert f.arm(verdict={'approved': True})[0] == state
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize('fault', ['head', 'draft', 'closed', 'external', 'no-review', 'veto', 'signed-veto', 'partial', 'hold'])
+def test_unapproved_or_stale_target_never_arms(fault):
+    f = Forge(); proof = {'approved': True}
+    if fault == 'head': f.info['head']['sha'] = 'b'*40
+    elif fault == 'draft': f.info['draft'] = True
+    elif fault == 'closed': f.info['state'] = 'closed'
+    elif fault == 'external': f.info['author_association'] = 'NONE'
+    elif fault == 'no-review': proof = None
+    elif fault == 'signed-veto': proof['blocking'] = ['review']
+    elif fault == 'partial': f.reviews = [{}] * 100
+    elif fault == 'hold': f.info['labels'] = [{'name': 'hold'}]
+    elif fault == 'veto': f.reviews = [{'state': 'CHANGES_REQUESTED', 'user': {'login': 'peer'}}]
+    with pytest.raises(eph.Refused): f.arm(verdict=proof)
+    assert f.calls == []
+
+
+def test_none_mode_needs_no_verdict_but_retains_veto_and_new_head_checks():
+    f = Forge()
+    assert f.arm(review_mode='none')[0] == 'auto-merge'
+    f.info['head']['sha'] = 'b'*40
+    with pytest.raises(eph.Refused, match='head moved'): f.arm(review_mode='none')
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize('after', ['unarmed', 'moved', 'lost', 'refused'])
+def test_lost_reply_and_zero_exit_without_readback_never_claim_acceptance(after):
+    f = Forge(); f.after = after
+    with pytest.raises((eph.Refused, TimeoutError)): f.arm(verdict={'approved': True})
+    assert len(f.calls) == 1  # no retry inside the effectful call
+
+
+def test_dry_run_never_calls_effect_or_readback():
+    f = Forge()
+    assert f.arm(review_mode='none', dry_run=True)[0] == 'dry-run'
+    assert f.calls == []
+
+
+def test_merge_event_cannot_construct_another_merge_agent():
+    with pytest.raises(ValueError, match='never spawned'):
+        pe.argv(dict(job='merge'))
+
+
+def test_cli_shared_path_reads_none_policy_before_arming(monkeypatch, tmp_path):
+    f = Forge()
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
+    f.info['node_id'] = 'PR_1'
+    assert cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False), 'o/n', 7, HEAD,
+                                gh=f.gh, run=f.run,
+                                review_reader=lambda *a, **k: [{'mode': 'none'}])[0] == 'auto-merge'
+
+
+def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
+                 repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
+                 reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(pe, "review_rounds", lambda r: {("o/n", 7): {"1", "2", "3"}})
+    calls = []
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: calls.append(a) or ("auto-merge", "armed"))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(calls) == 1 and launched == [] and not eph.tickets(root)
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(calls) == 1
+
+
+def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "review"),
+                 repo="o/n", pr=7, head=HEAD, job="review", item="it-1",
+                 reason="new-head-unreviewed")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a: "none")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: ("auto-merge", "armed"))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert not launched and not eph.records(root)

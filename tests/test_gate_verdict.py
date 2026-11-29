@@ -411,23 +411,6 @@ def test_a_merge_job_needs_a_pinned_head():
         eph.validate(eph.Request(job="merge", item="it-1", repo="o/n", pr=5))
 
 
-def test_the_merge_head_comes_from_the_items_chaski_request(root, monkeypatch):
-    body = "routed by chaski\n" + json.dumps({
-        "schema": "chaski.github.work-request/v1", "request_id": REQ_ID, "kind": "merge",
-        "repo": "o/n", "subject": "pr/5", "revision": HEAD, "facts": {"pr": 5}})
-    assert gv.work_request(body)["revision"] == HEAD
-
-    class Item:
-        id, description = "it-1", body
-    monkeypatch.setattr(cli, "_tracker", lambda a: type("T", (), {"get": lambda s, i: Item()})())
-    a = _args(root, "--list")
-    assert cli._spawn_merge_pin(a, None, "it-1", "o/n", 5) == (HEAD, REQ_ID)
-    with pytest.raises(eph.Refused, match="Merge exactly the item's head"):
-        cli._spawn_merge_pin(a, "b" * 40, "it-1", "o/n", 5)
-    with pytest.raises(eph.Refused, match="not a merge of o/n#6"):
-        cli._spawn_merge_pin(a, None, "it-1", "o/n", 6)
-
-
 def test_a_merge_that_ended_without_merging_frees_the_lane(root):
     first = _rec(root)
     first.update(state=eph.DONE, ended_at=NOW, result={"verdict": "blocked", "cause": "report"})
