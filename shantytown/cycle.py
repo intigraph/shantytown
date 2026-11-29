@@ -734,6 +734,24 @@ class Requests:
             needed = 3 if 'zero is not visible' in reason else 2
             return count >= needed
 
+    def mark_unknown(self, agent: str, reason: str) -> bool:
+        """Keep indeterminate observations pending for the next natural tick.
+
+        No retry loop or second scheduling map; a prior genuine refusal is
+        never erased by a later failed observation (awy c25).
+        """
+        with self._locked():
+            data = self._load()
+            record = data.get(agent)
+            if agent not in data:
+                return False
+            if not isinstance(record, dict):
+                record = {'checkpoint': str(record), 'checkpoint_bead': '', 'quipu_nodes': []}
+            record['observation'] = {'kind': 'unknown', 'reason': reason, 'at': time.time()}
+            data[agent] = record
+            self._save(data)
+            return True
+
     def mark_refused(self, agent: str, reason: str, risks=()) -> bool:
         """Record WHY a pending cycle did not happen (aegis-7xptd5).
 
@@ -759,7 +777,7 @@ class Requests:
                 record = {"checkpoint": str(data[agent]), "checkpoint_bead": "",
                           "quipu_nodes": []}
             paths = [getattr(r, "path", "") or "" for r in risks]
-            record["refused"] = {"reason": reason,
+            record["refused"] = {"kind": "refused", "reason": reason,
                                  "paths": [p for p in paths if p],
                                  "at": time.time()}
             data[agent] = record

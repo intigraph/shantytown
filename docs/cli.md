@@ -248,16 +248,22 @@ busy pane, typed input or stopped agent. The resume brief records the shell
 observation, including UNKNOWN when no shell list is available. Optional bundle
 custody failures are warnings in that brief; dirty and reachable unpushed work
 still refuse under the normal Git guard. While a fresh, unrefused request is pending,
-Stop advice and self-feed stay silent so the pane can reach idle. Refused requests are terminal: tend archives the request and refusal in
+Stop advice and self-feed stay silent so the pane can reach idle. A timeout,
+transport failure or indeterminate preflight is recorded as `unknown`; the
+original request stays pending for the next natural tend tick. The detached
+waiter returns rather than retrying an unknown preflight in a loop. No new
+retry map is created. Genuine refusals (including policy/governor refusals)
+are recorded as `refused` and remain terminal: tend archives the request in
 `notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
 `notify/cycle-refusal-outbox.json` retains worker notification evidence until
 the pane accepts the refusal reason, blocking paths, and instructions to fix
 the cause and submit a new request. Failed delivery retries next tick without
 keeping the agent cycle-blocked. A new cycle requires a new request. Stale
 requests resume normal advice; automatic requests do not silence it.
-Refusal notices include exact inspection and push commands. A still-pending
-legacy refusal is reminded at most once per thirty minutes; terminal outbox
-delivery remains independent from cycle scheduling.
+Refusal notices include exact inspection and push commands. The outbox path
+that tend calls throttles repeated same-reason deliveries to thirty minutes.
+A throttled event stays in that outbox until delivered; failed delivery still
+retries on the next tick. Delivery never re-schedules a terminal cycle.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.

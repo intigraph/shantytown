@@ -59,7 +59,7 @@ def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, cap
                                                      already_refused):
     args, _, clone, card, requests, actions = world(tmp_path, monkeypatch)
     if already_refused:
-        requests.mark_refused("worker", "prior refusal")
+        requests.mark_unknown("worker", "prior indeterminate observation")
     card_before, request_before = card.read_bytes(), requests.path.read_bytes()
     _run(clone, "remote", "set-url", "tracked", "ssh://fixture.invalid/repo")
     pidfile = tmp_path / "transport.pid"
@@ -69,7 +69,7 @@ def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, cap
     monkeypatch.setenv("GIT_SSH_COMMAND", str(transport))
     monkeypatch.setenv("GIT_SSH_VARIANT", "ssh")
     started = time.monotonic()
-    assert cli._cmd_cycle(args) == cli.REFUSED
+    assert cli._cmd_cycle(args) == cli.CANNOT_TELL
     assert time.monotonic() - started < 10
     output = capsys.readouterr()
     assert not output.out
@@ -79,9 +79,11 @@ def test_hanging_fetch_refuses_without_mutating_state(tmp_path, monkeypatch, cap
     assert card.read_bytes() == card_before
     before_record = json.loads(request_before)['worker']
     after_record = requests.pending()['worker']
-    assert after_record['refused']['reason'] == 'fetch timed out after 0.3s'
-    assert {k:v for k,v in after_record.items() if k != 'refused'} == {
-        k:v for k,v in before_record.items() if k != 'refused'}
+    assert after_record['refused'] is None
+    assert after_record['observation']['kind'] == 'unknown'
+    assert after_record['observation']['reason'] == 'fetch timed out after 0.3s'
+    assert {k:v for k,v in after_record.items() if k != 'observation'} == {
+        k:v for k,v in before_record.items() if k != 'observation'}
     assert actions == []
     pid = int(pidfile.read_text())
     # A timed-out fetch must not leave its transport running in the background.
@@ -218,3 +220,22 @@ def test_many_trees_each_receive_the_full_fetch_budget(tmp_path, monkeypatch):
     assert observed == [(str(tree), 180) for tree in trees]
     assert actions == ["stop", "launch", "dispatch"]
     assert requests.pending() == {}
+
+
+@pytest.mark.parametrize('status,terminal',[(400,True),(403,True),(408,False),(429,False),(503,False)])
+def test_explicit_http_refusal_is_distinct_from_transient_transport(tmp_path,monkeypatch,status,terminal):
+    from urllib.error import HTTPError
+    args,_,_,_,requests,actions=world(tmp_path,monkeypatch)
+    def fail(*a,**kw):raise HTTPError('https://example.test/preflight',status,'fixture',None,None)
+    monkeypatch.setattr(cli,'_agent_trees',fail)
+    assert cli._cmd_cycle(args)==(cli.REFUSED if terminal else cli.CANNOT_TELL)
+    record=requests.pending()['worker']
+    if terminal:
+        assert record['refused']['kind']=='refused'
+        assert requests.withdraw_refused()
+        assert requests.pending()=={}
+    else:
+        assert record['observation']['kind']=='unknown' and record['refused'] is None
+        assert requests.withdraw_refused()=={}
+        assert requests.pending()['worker']['checkpoint']=='fixture checkpoint'
+    assert actions==[]

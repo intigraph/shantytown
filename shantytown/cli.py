@@ -13346,6 +13346,14 @@ def _record_cycle_refusal(root, agent, reason, risks):
               "cycle remains refused", file=sys.stderr)
 
 
+def _record_cycle_unknown(root, agent, reason):
+    try:
+        cycle_mod.Requests(root).mark_unknown(agent, reason)
+    except (OSError, ValueError) as error:
+        print(f"  warning: could not save UNKNOWN receipt ({error}); request remains pending",
+              file=sys.stderr)
+
+
 def _cancel_cycle_request(a) -> int:
     """`st agent cycle <who> --cancel`: withdraw a request; never touch a pane.
 
@@ -13641,16 +13649,22 @@ def _cmd_cycle(a) -> int:
                 print(f"  waiting: {agent_name}: {early}; soft clear will recheck next idle pass",
                       file=sys.stderr)
                 return CANNOT_TELL
+            if ('unreadable' in early or 'zero is not visible' in early
+                    or early.startswith(('pane reads unknown', 'pane reads cannot-tell'))):
+                _record_cycle_unknown(a.root, agent_name, early)
+                print(f"  UNKNOWN: {agent_name}: {early}; request pending for the next natural tick",
+                      file=sys.stderr)
+                return CANNOT_TELL
             _record_cycle_refusal(a.root, agent_name, early, [])
             print(f"  refused: {agent_name}: {early}; the request stays "
                   f"pending for the next idle pass", file=sys.stderr)
             return REFUSED
-    trees = _agent_trees(a, card, sweep=True)
     # Refuse a timed-out preflight BEFORE writing cycle state or stopping a pane.
     # A pending request must remain exactly as the caller left it so a later
     # attempt can retry; timeout is not evidence of unsaved work.
     import subprocess
     try:
+        trees = _agent_trees(a, card, sweep=True)
         cfg = config.load(a.root)
         try:
             custody = _cycle_bundle_custody(a, agent_name)
@@ -13674,19 +13688,24 @@ def _cmd_cycle(a) -> int:
     except subprocess.TimeoutExpired as e:
         command = e.cmd if isinstance(e.cmd, (list, tuple)) else []
         operation = "fetch" if "fetch" in command else "Git preflight"
-        _record_cycle_refusal(a.root, agent_name,
-                              f"{operation} timed out after {e.timeout:g}s", [])
-        print(f"  refused: tree is stale: {operation} timed out after {e.timeout:g}s; "
-              "cycle state unchanged", file=sys.stderr)
-        return REFUSED
-    except (config.ConfigError, OSError) as e:
+        _record_cycle_unknown(a.root, agent_name, f"{operation} timed out after {e.timeout:g}s")
+        print(f"  UNKNOWN: tree is stale: {operation} timed out after {e.timeout:g}s; "
+              "request pending for the next natural tick", file=sys.stderr)
+        return CANNOT_TELL
+    except config.ConfigError as e:
         _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {str(e).splitlines()[0]}", [])
         print(f"  refused: cycle preflight: {str(e).splitlines()[0]}", file=sys.stderr)
         return REFUSED
-    except ValueError as e:
-        _record_cycle_refusal(a.root, agent_name, f"cycle custody/preflight: {e}", [])
-        print(f"  refused: cycle custody/preflight: {e}", file=sys.stderr)
-        return REFUSED
+    except (OSError, ValueError) as e:
+        from urllib.error import HTTPError
+        if isinstance(e, HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
+            _record_cycle_refusal(a.root, agent_name, f"cycle preflight: {e}", [])
+            print(f"  refused: cycle preflight: {e}", file=sys.stderr)
+            return REFUSED
+        _record_cycle_unknown(a.root, agent_name, f"cycle preflight: {e}")
+        print(f"  UNKNOWN: cycle preflight: {e}; request pending for the next natural tick",
+              file=sys.stderr)
+        return CANNOT_TELL
     if not verdict.ok:
         print(f"  refused: {verdict.render()}", file=sys.stderr)
         # aegis-7xptd5: STAMP THE REFUSAL ON THE PENDING REQUEST. The refusal is
@@ -13989,8 +14008,12 @@ def _serve_own_request(a, agent: str, *, sleep=time.sleep, clock=time.monotonic)
         if (read is not None and read.state in (triage_mod.IDLE, triage_mod.SATURATED)
                 and (not read.shells or (not request.get('no_in_place')
                                          and not request.get('runtime_update')))):
-            if _serve_cycle_request(a, agent, request) == OK:
+            result = _serve_cycle_request(a, agent, request)
+            if result == OK:
                 return OK
+            latest = cycle_mod.Requests(a.root).pending().get(agent, {})
+            if result == CANNOT_TELL and (latest.get('observation') or {}).get('kind') == 'unknown':
+                return CANNOT_TELL  # leave retry to the next natural tend tick
             # Refused under the lock (went busy, a shell, a dirty tree). The
             # request is still pending; keep waiting, more slowly.
             sleep(SELF_SERVE_RETRY_S)
@@ -14246,6 +14269,11 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
                 opts.update(allow_shell_grace=True)
             if refusal := _automatic_cycle_refusal(card, session, panes, runtime,
                                                    a.root, **opts):
+                if 'unreadable' in refusal or 'zero is not visible' in refusal:
+                    _record_cycle_unknown(a.root, agent_name, refusal)
+                    print(f"  UNKNOWN: {agent_name}: {refusal}; request remains pending",
+                          file=sys.stderr)
+                    return CANNOT_TELL, chosen.mode
                 _record_cycle_refusal(a.root, agent_name, refusal, [])
                 print(f"  refused: {agent_name}: {refusal}; the request stays "
                       f"pending for the next idle pass", file=sys.stderr)

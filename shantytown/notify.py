@@ -633,11 +633,20 @@ class CycleBlockedNotifier:
         delay this message, but must never keep a worker cycle-blocked.
         """
         told = []
+        ledger = self._load()
         for key, event in sorted(requests.refusal_notifications().items()):
             agent = event["agent"]
             refused = event["request"]["refused"]
             reason = str(refused.get("reason") or "no reason recorded")
             paths = refused.get("paths") or []
+            sig = self.signature(reason, paths)
+            previous = ledger.get(agent)
+            sent_at = previous.get('sent_at') if isinstance(previous, dict) else None
+            if (isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool)
+                    and previous.get('signature') == sig
+                    and 0 <= time.time() - sent_at < 1800):
+                # Keep this event: suppressed is not delivered.
+                continue
             msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
             if paths:
                 msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
@@ -648,6 +657,8 @@ class CycleBlockedNotifier:
                     "The withdrawn request will not be retried.")
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue
+            ledger[agent] = {'signature': sig, 'sent_at': time.time()}
+            self._save(ledger)
             requests.acknowledge_refusal(key)
             told.append(agent)
         return told

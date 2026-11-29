@@ -281,3 +281,17 @@ def test_waiter_reports_shell_hold_then_cycles_when_it_exits(tmp_path, monkeypat
     assert len(attempts) == 2  # soft boundary is attempted after one quiet wait
     assert output.count('waiting: 1 background shell running') == 1
     assert 'stop or await your own tasks' in output
+
+
+def test_waiter_does_not_loop_after_unknown_preflight(tmp_path,monkeypatch):
+    requests=cycle.Requests(tmp_path);requests.request('hammond','checkpoint')
+    _waiter_world(tmp_path,monkeypatch,itertools.repeat(IDLE))
+    calls=[]
+    def unknown(*a):
+        calls.append(1);requests.mark_unknown('hammond','fetch timeout');return cli.CANNOT_TELL
+    monkeypatch.setattr(cli,'_serve_cycle_request',unknown)
+    sleeps=[]
+    result=cli._serve_own_request(argparse.Namespace(root=tmp_path),'hammond',
+                                 sleep=sleeps.append,clock=itertools.count().__next__)
+    assert result==cli.CANNOT_TELL and calls==[1] and sleeps==[]
+    assert requests.pending()['hammond']['observation']['kind']=='unknown'
