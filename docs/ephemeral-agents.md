@@ -1651,3 +1651,14 @@ with an APPROVE verdict. For Quipu it requires a complete, unique file listing
 of at most 100 files and re-reads the PR's head, base and identity before arming.
 Missing or larger file evidence stays manual. Other repositories retain their
 existing admission rules.
+
+## Unobserved Codex job start (aegis-js1)
+
+A Codex job launch whose first submission ends "not observed; body was not
+resent" gets one retry, and only when the pane proves the body did not land
+(`shantytown/codex_start_retry.py`). If our exact body is stranded in the
+composer, `send()` submits it once without retyping it. If the composer is empty,
+Codex is idle, and the startup end marker is nowhere in 200 lines of history, the
+body is typed once more. In every other case, such as a visible marker, busy
+Codex or someone else's text, the original UNVERIFIED stands and nothing is
+resent. Other UNVERIFIED variants are never retried here.
