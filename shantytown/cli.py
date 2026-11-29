@@ -17650,7 +17650,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         # a coordinator forgetting to dispatch is the same invisible failure w0kk
         # fixed for blocked workers. Deduped per idle episode, fail-open, and it
         # reuses the SAME free/dispatchable computation as hfta's hard gate.
-        idle = _sweep("idle-fleet", lambda: notify_mod.IdleFleetAlerter(
+        idle = _fleet_sweep("idle-fleet", lambda: notify_mod.IdleFleetAlerter(
             Path(a.root), _registry(a), panes, runtime, log=_log,
             balance=lambda: _fleet_balance(a),
             verdict_for=_card_verdict).sweep(agents), must_run=True)

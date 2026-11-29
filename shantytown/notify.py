@@ -911,7 +911,7 @@ class IdleFleetAlerter:
         if heads is not None:
             # Write work first: interruption may repeat a feed, never hide new work.
             write_json_atomic(self.path.with_name("idle_fleet_work.json"),
-                              {w: heads[w] for w in alerted if w in heads})
+                              heads)
         write_json_atomic(self.path, sorted(alerted))
 
     def _pane_context_k(self, worker: str) -> float | None:
@@ -1066,19 +1066,26 @@ class IdleFleetAlerter:
         # after an idle alert. Dedup the next item, not just the worker's name.
         # Reading the queue BEFORE dedup is essential: otherwise new work is
         # invisible precisely when the fallback is needed.
+        previous = self._load_work()
         heads = {}
+        retry_active = {}
         for worker in observed_idle:
             own_active = [b.get("id") for b in active
                           if (b.get("assignee") or "").split("/")[-1] == worker]
-            candidates = (own_active if worker in resumable and own_active else
+            if previous.get(worker) in own_active:
+                retry_active[worker] = previous[worker]
+            candidates = ([retry_active[worker]] if worker in retry_active else
+                          own_active if worker in resumable and own_active else
                           [bid for bid in queues.get(worker, ()) if bid not in own_active])
             if candidates:
                 heads[worker] = candidates[0]
-        previous = self._load_work()
         already -= {w for w, item in heads.items() if previous.get(w) != item}
         # Delivery is not proof a turn started. Retry owned work on every
         # observed idle tick; the per-window audit still fences replay.
         already -= set(heads)
+        # Persist before claiming: a claim changes ready to active even when
+        # delivery fails or the process stops before recording the send.
+        self._save(sorted(already), heads=heads)
         from .idle_work import observe
         observe(self._root, heads, self._reg, self._panes, push=self._push,
                 log=self._log)
@@ -1149,7 +1156,8 @@ class IdleFleetAlerter:
             except Exception:
                 open_anchors = None            # could not tell -> feed nobody
         for worker in hauling_newly:
-            beads = queues[worker]
+            beads = ([retry_active[worker]] if worker in retry_active
+                     else queues[worker])
             if open_anchors is None:
                 self._log(f"haul: {worker} idle with {len(beads)} queued but "
                           f"anchor state unreadable — not fed this pass")
@@ -1159,7 +1167,8 @@ class IdleFleetAlerter:
             if worker in resumable and own_active:
                 from .tracker_examples import for_deployment
                 examples = for_deployment(self._root, self._reg)
-                bead = own_active[0]
+                bead = next((b for b in own_active
+                             if b.get("id") == retry_active.get(worker)), own_active[0])
                 target = push_to_own_pane(
                     self._reg, self._panes, worker,
                     feed_check.haul_resume_message(
@@ -1170,7 +1179,8 @@ class IdleFleetAlerter:
                               f"anchor {bead.get('id', '?')}")
                 continue
             feedable = [b for b in beads
-                        if b not in open_anchors.get(worker, ())]
+                        if b not in open_anchors.get(worker, ())
+                        or b == retry_active.get(worker)]
             if not feedable:
                 self._log(f"haul: {worker} idle but every queued item is its "
                           f"own open anchor — not fed this pass")
@@ -1247,27 +1257,28 @@ class IdleFleetAlerter:
                                    worker=worker, item=nid, eligible=True,
                                    attempted=True, acted_on=True,
                                    reason=f"{verdict} is an empty buffer")
-                self._audit.record(window_id, leg="claim", backend=backend,
-                                   worker=worker, item=nid, eligible=True,
-                                   attempted=True, reason="claim attempted")
-                try:
-                    feed_check.bd_claim(cwd, nid, root=self._root, reg=self._reg)
+                if nid != retry_active.get(worker):
                     self._audit.record(window_id, leg="claim", backend=backend,
                                        worker=worker, item=nid, eligible=True,
-                                       attempted=True, acted_on=True,
-                                       serve_id=serve_id, state="claim_committed",
-                                       reason="claim command completed")
-                except feed_check.OperationClaimRefused as exc:
-                    self._audit.record(window_id, leg="claim", backend=backend,
-                                       worker=worker, item=nid, eligible=False,
-                                       attempted=True, refused=True,
-                                       reason=f"operation claim refused: {exc}")
-                    continue
-                except Exception as exc:
-                    self._audit.record(window_id, leg="claim", backend=backend,
-                                       worker=worker, item=nid, eligible=True,
-                                       attempted=True, refused=True,
-                                       reason=f"best-effort claim failed: {type(exc).__name__}: {exc}")
+                                       attempted=True, reason="claim attempted")
+                    try:
+                        feed_check.bd_claim(cwd, nid, root=self._root, reg=self._reg)
+                        self._audit.record(window_id, leg="claim", backend=backend,
+                                           worker=worker, item=nid, eligible=True,
+                                           attempted=True, acted_on=True,
+                                           serve_id=serve_id, state="claim_committed",
+                                           reason="claim command completed")
+                    except feed_check.OperationClaimRefused as exc:
+                        self._audit.record(window_id, leg="claim", backend=backend,
+                                           worker=worker, item=nid, eligible=False,
+                                           attempted=True, refused=True,
+                                           reason=f"operation claim refused: {exc}")
+                        continue
+                    except Exception as exc:
+                        self._audit.record(window_id, leg="claim", backend=backend,
+                                           worker=worker, item=nid, eligible=True,
+                                           attempted=True, refused=True,
+                                           reason=f"best-effort claim failed: {type(exc).__name__}: {exc}")
                 repeats = sb.times_served(self._shanty_root, worker, nid,
                                           spend.started)
                 sb.record_item(self._shanty_root, worker, spend.session, nid)

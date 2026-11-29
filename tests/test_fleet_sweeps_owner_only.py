@@ -32,3 +32,19 @@ def test_every_fleet_sweep_label_goes_through_the_owner_gate():
     for label in cli.FLEET_SWEEPS:
         assert f'_fleet_sweep("{label}"' in src, label
         assert not re.search(rf'(?<!_fleet)_sweep\("{label}"', src), label
+
+
+def test_non_owner_tend_never_runs_idle_board_claims(tmp_path, monkeypatch):
+    from shantytown import notify
+    from shantytown.tmux import NullPanes
+
+    (tmp_path / 'crew').mkdir()
+    monkeypatch.setattr(cli, 'Tmux', lambda *a, **kw: NullPanes())
+    monkeypatch.setattr(cli, 'runs_fleet_sweeps', lambda *a, **kw: False)
+    calls = []
+    monkeypatch.setattr(notify.IdleFleetAlerter, 'sweep',
+                        lambda *a: calls.append('idle-fleet'))
+    args = SimpleNamespace(root=tmp_path, dry_run=False, backend='files',
+                           repo=None, registry='files')
+    cli._tend_once(args)
+    assert calls == [], 'non-owner must not claim work or notify its coordinator'

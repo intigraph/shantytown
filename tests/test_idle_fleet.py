@@ -12,6 +12,8 @@ from __future__ import annotations
 from shantytown.answer import Answer
 import json
 
+import pytest
+
 from shantytown import notify
 from shantytown import input_box
 from shantytown.feed_audit import FeedAudit
@@ -555,3 +557,46 @@ def test_tend_haul_advance_delivers_and_logs_priority_advice(tmp_path, monkeypat
     messages = [text for pane, text in panes.sent if pane == 'p-billy']
     assert any('high (P1)' in text for text in messages)
     assert any('high (P1)' in text for text in logs)
+
+
+@pytest.mark.parametrize("role", ["worker", "lead"])
+@pytest.mark.parametrize("delivery_fails", [False, True])
+def test_claimed_claude_head_retries_after_failed_delivery(
+        tmp_path, monkeypatch, role, delivery_fails):
+    ready = [{"id": "work-1", "assignee": "billy"},
+             {"id": "work-2", "assignee": "billy"}]
+    active = []
+    claims = []
+    alerter, panes = _hauling_world(tmp_path, monkeypatch, ready=ready)
+    alerter._bd_in_progress = lambda cwd: list(active)
+    monkeypatch.setattr("shantytown.feed_check.idle_resumable_codex",
+                        lambda *a, **kw: [])
+
+    def claim(cwd, nid, **kw):
+        claims.append(nid)
+        row = next(row for row in ready if row['id'] == nid)
+        ready.remove(row)
+        active.append({**row, 'status': 'in_progress'})
+
+    monkeypatch.setattr("shantytown.feed_check.bd_claim", claim)
+    from dataclasses import replace
+    from shantytown.tmux import PaneNotAgent
+    alerter._reg._a["billy"] = replace(alerter._reg.get("billy"), role=role)
+    original_send = panes.send
+    if delivery_fails:
+        panes.send = lambda *a: (_ for _ in ()).throw(PaneNotAgent("delivery failed"))
+    assert alerter.sweep([]) == ([] if delivery_fails else ["billy"])
+    # A fresh tend process must retain the head even when delivery failed.
+    retry, _ = _hauling_world(tmp_path, monkeypatch, ready=ready)
+    retry._reg = alerter._reg
+    retry._bd_in_progress = alerter._bd_in_progress
+    retry._panes = panes
+    panes.send = original_send
+    assert retry.sweep([]) == ['billy']
+    assert claims == ['work-1']
+    assert 'work-1' in panes.sent[-1][1]
+    assert 'work-2' not in panes.sent[-1][1]
+    assert json.loads((tmp_path / 'notify/idle_fleet_work.json').read_text()) == {
+        'billy': 'work-1'}
+    assert retry.sweep([]) == ['billy'], 'successful delivery is not a started turn'
+    assert claims == ['work-1']

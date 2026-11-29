@@ -496,3 +496,9 @@ repair-action and backend-read bounds apply independently; its time does not
 consume the following 120-second best-effort admission budget. A slow cycle
 cannot skip this observation. Census failures remain incomplete/unknown, and
 no in-flight mutation is interrupted to enforce a wall-clock deadline.
+
+Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
+rotate. A claimed wake item remains the retry target while the pane stays idle,
+including after failed delivery and across tend restarts; retrying does not claim
+another plate item. Existing unrelated active anchors do not become retry targets.
+Non-owner hosts retain local supervision but do not run this shared-board sweep.
