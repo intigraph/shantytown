@@ -33,6 +33,7 @@ every chapter; this page routes by task.
 |---|---|
 | Send messages and dispatch items | [Routing](routing.md), [tour](tour.md) |
 | Run a short-lived agent for one job | [Ephemeral agents](ephemeral-agents.md) |
+| Inspect templates, bindings and grant observations | [Observe-only job grants](grants.md) |
 | Declare a routine or react to an event | [Jobs](jobs.md), [workflows](workflows.md), [one occurrence](single-occurrence-jobs.md) |
 | Use one agent for everyday tasks | [Everyday work](everyday-work.md) |
 | Change an item's scope with its owner in view | [Rescope](rescope.md) |

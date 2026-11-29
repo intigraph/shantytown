@@ -1,9 +1,9 @@
-"""st — the CLI. Eight verbs, five groups, forty-one grouped commands: forty-nine, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-two grouped commands: fifty, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
     work  → item · repool · defer · hold-feed [--until|--clear|--status] · cost [--sync] · dream [--run] · triage
-            · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush]
+            · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush] · grant [show|assign|clear|stats|replay]
     agent → new · spawn [--ephemeral|--list|--stop|--retry|--report|--reap|--drain] · stop · harness · account · cycle [--self|--allow-loss] · advise [--related|--decision]
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
     fleet → start [--mode] · tend [--install|--status|--reauth|--target]
@@ -1884,6 +1884,9 @@ def build_parser() -> argparse.ArgumentParser:
     # The whole hand-back, in one verified write (aegis-ap4gm fix #1): the
     # documented `bd update -a ""` clears the assignee and LEAVES the status at
     # in_progress, dropping the item off every feed mechanism at once.
+    from .grants import add_parser as grant_parser
+    grant_parser(leaf("grant", help="observe-only job grants"))
+
     wi = leaf("item", help="backend-neutral exact-ID show/update/comment/close")
     wi.add_argument("item_action", choices=("show", "update", "comment", "close", "rescope", "ack", "review-reservation"))
     wi.add_argument("item")
@@ -3157,6 +3160,23 @@ def _run_command(a) -> int:
         return _cmd_go(a)
     if a.cmd == "repool":
         return _cmd_repool(a)
+    if a.cmd == "grant":
+        from .grants import command
+        try:
+            # assign/clear need the verified UID identity, never SHANTY_AGENT.
+            actor = (_spawn_actor(require_verified=True)
+                     if a.grant_action in {"assign", "clear"} else None)
+            role = _registry(a).get(actor).role if actor else None
+            tracker = None if a.grant_action in {"stats", "replay"} else _tracker(a)
+            print(json.dumps(command(a, tracker, actor=actor, role=role,
+                                     admins=_grant_admins(a)), indent=2))
+            return 0
+        except Exception as error:
+            from .ephemeral import Refused as _Refused
+            if not isinstance(error, (ValueError, KeyError, OSError, _Refused)):
+                raise
+            print(f"grant: {error}", file=sys.stderr)
+            return REFUSED
     if a.cmd == "item":
         from .br import NothingWritten, TrackerUpdateError, redact_cause
         from .work_item import command
@@ -3898,6 +3918,16 @@ def _cmd_new(a) -> int:
 
 
 # --- st agent spawn: ephemeral agents (aegis-c01c.2) ---------------------------
+
+def _grant_admins(a) -> frozenset:
+    """Current, unretired administrators: the only authors a grant assignment
+    comment may carry. An unreadable registry yields none, so rule 1 cannot fire."""
+    try:
+        return frozenset(c.name for c in _registry(a).all().exact()
+                         if c.role == "administrator" and not getattr(c, "retired", False))
+    except Exception:
+        return frozenset()
+
 
 def _spawn_actor(*, require_verified=False) -> str | None:
     from .actor_identity import authenticated_actor, IdentityError
@@ -5016,6 +5046,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                   "the job's worktree from; pass --checkout <path> or clone "
                                   "it first. Not falling back to a scratch dir.")
             if a.dry_run:
+                from .grants import bind_job
+                bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
+                         tracker=_tracker(a), persist=False, admins=_grant_admins(a))
                 if recruiter_scope is not None and a.json:
                     print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
                                       'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
@@ -5083,6 +5116,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         raise eph.Refused('controller governor did not admit the review')
                 except Exception as error:
                     raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+            from .grants import bind_job
+            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
+                     admins=_grant_admins(a))
             eph.write(a.root, rec)
             # Publish before any harness starts. Never borrow the dispatcher's
             # session; an unknown job session stays explicitly unscoped.

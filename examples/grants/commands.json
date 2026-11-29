@@ -1,0 +1,4 @@
+[
+  {"name": "memory.query", "reach": "read"},
+  {"name": "memory.record", "reach": "write"}
+]
