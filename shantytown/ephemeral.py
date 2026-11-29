@@ -2734,7 +2734,12 @@ def report_head(rec: dict) -> str:
 
 def report_text(rec: dict) -> str:
     r = rec["result"]
-    return report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    if diagnostic := rec.get('exit_diagnostics'):
+        text += (f"\n\nExit observation: {diagnostic['state']}; "
+                 f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
+                 "Bounded diagnostic labels and timestamps are in the job ledger.")
+    return text
 
 
 def wake_text(rec: dict) -> str:

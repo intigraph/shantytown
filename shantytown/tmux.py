@@ -696,6 +696,42 @@ class Tmux:
             r.check_returncode()
         return r.stdout if r.returncode == 0 else ""
 
+    def exit_observation(self, pane: str) -> dict | None:
+        """Native pane exit facts only; never infer a signal from 128+status."""
+        result = subprocess.run(self._cmd('display-message', '-t', pane, '-p',
+            '#{pane_dead}|#{pane_dead_status}|#{pane_dead_signal}|#{pane_dead_time}'),
+            capture_output=True, text=True, timeout=2)
+        fields = result.stdout.strip().split('|')
+        if result.returncode:
+            raise RuntimeError('pane exit observation unavailable')
+        if len(fields) != 4 or fields[0] not in ('0', '1'):
+            raise ValueError('pane exit observation malformed')
+        if fields[0] != '1':
+            return None
+        def number(raw, maximum):
+            return (int(raw) if len(raw) <= 16 and raw.isascii() and raw.isdigit()
+                    and int(raw) <= maximum else None)
+        code, sig = number(fields[1], 255), number(fields[2], 128)
+        return {'exit_code': code, 'signal': sig,
+                'exited_at': number(fields[3], 2**53),
+                'exit_state': 'OBSERVED' if code is not None or sig is not None else 'UNKNOWN'}
+
+    def job_alive(self, pane: str) -> bool:
+        # exists() must see dead panes so kill_session still removes them.
+        # A failed census is UNKNOWN, not permission to reap a running job.
+        try:
+            result = subprocess.run(self._cmd('list-panes', '-a', '-F',
+                '#{pane_id}\t#{session_name}\t#{pane_dead}'),
+                capture_output=True, text=True, timeout=2)
+            if result.returncode:
+                return True
+            rows = [line.split('\t') for line in result.stdout.splitlines()]
+            if any(len(row) != 3 or row[2] not in ('0', '1') for row in rows):
+                return True
+            return any(pane in row[:2] and row[2] == '0' for row in rows)
+        except (OSError, subprocess.SubprocessError):
+            return True
+
     def foreground(self, pane: str) -> str | None:
         """The pane's foreground command, or None if it cannot be read.
 
@@ -1341,6 +1377,10 @@ class Tmux:
         try:
             subprocess.run(
                 self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
+            if re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name):
+                # Preserve native exit facts until ordinary job teardown.
+                subprocess.run(self._cmd('set-option', '-w', '-t', name,
+                    'remain-on-exit', 'on'), check=True)
         except Exception:
             subprocess.run(self._cmd("kill-session", "-t", name),
                            capture_output=True, text=True)
@@ -1545,7 +1585,11 @@ class Tmux:
         (`st agent stop`) still VERIFIES via exists()."""
         if not self.exists(name):
             return
-        pane_pid = self._pane_pid(name)
+        # A retained dead pane's PID may already have been reused. Removing its
+        # tmux session must never signal that unrelated process.
+        dead_job = (re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name)
+                    and self.exit_observation(name) is not None)
+        pane_pid = None if dead_job else self._pane_pid(name)
         subprocess.run(self._cmd("kill-session", "-t", name), check=True)
         if pane_pid:
             self._kill_tree(pane_pid)

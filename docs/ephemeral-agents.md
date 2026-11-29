@@ -335,6 +335,21 @@ where the requester sees it, instead of leaving the drain to drop the ticket.
 Every other refusal (authority, no administrator, governor, `max_agents = 0`)
 still refuses, as do `--retry` and scoped recruitment.
 
+**Finite exit diagnostics.** Newly created ephemeral tmux panes retain their
+native death status until the existing reaper observes them. A retained dead
+pane counts as down for reaping but remains addressable for normal teardown.
+Before a failed or blocked job is torn down, its ledger receives one
+`exit_diagnostics` record: capture/start/observed-exit timestamps, native pane
+exit code and signal when available, and the last 32 lines represented by
+finite diagnostic labels. Arbitrary terminal text is omitted, including in
+the legacy pane archive; this avoids retaining credentials by relying on an
+incomplete token-redaction pattern. The record stays below 8 KiB and shares
+the job ledger's lifecycle, with no new log or polling process. Missing panes
+or native exit facts stay explicitly UNKNOWN; exit code 137 is not promoted
+to a proven signal. Normal teardown removes retained dead panes without
+signalling their possibly reused process IDs. A killed tmux server or a lost
+observation can still leave UNKNOWN facts; historical deaths are not rebuilt.
+
 **Drain on job end, no poller.** Every end path frees its slot and kicks the
 queue: `--stop` and the reaper after their synchronous teardown, `--report`
 from its detached teardown once the pane is gone. The drain
