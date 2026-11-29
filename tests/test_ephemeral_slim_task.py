@@ -73,5 +73,8 @@ def test_slim_prompt_keeps_commit_and_pr_for_code_changes():
 @pytest.mark.parametrize('harness', ['opencode', 'codex', 'claude', 'agy'])
 def test_task_prompts_name_validation_runner_and_squash_title_rule(harness):
     text = eph.prompt(dict(REC, harness=harness))
-    assert 'python3 -m shantytown.job_validation -- just check' in text
+    import shlex, sys
+    assert f'{shlex.quote(sys.executable)} -m shantytown.job_validation -- just check' in text
+    assert 'python3 -m shantytown.job_validation' not in text
+    assert "uv run --no-project --with-editable . --with '.[test]'" in text
     assert '`type(scope): description` PR title with no tracker ID' in text

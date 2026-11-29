@@ -1541,7 +1541,31 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
     if ssh := codex_job_ssh_command():
         args += ["-c", "shell_environment_policy.set.GIT_SSH_COMMAND=" + json.dumps(ssh)]
+    for key, value in codex_job_tool_env(rec).items():
+        args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
     return args
+
+
+#: aegis-js1 causes 1-3. Inside the workspace-write sandbox, /run/user/<uid>
+#: and ~/.ansible/tmp read as read-only and ~/.cache/uv is not writable, so
+#: tests needing a runtime dir, goldblum's pre-push ansible-lint and uv all
+#: failed before the work was checked. Tool shells get owner-only directories
+#: inside the job's own worktree scratch (.work is excluded from the clean-tree
+#: check). Codex's own process environment, CODEX_HOME and socket are unchanged:
+#: shell_environment_policy reaches tool shells only.
+JOB_TOOL_ENV = {"XDG_RUNTIME_DIR": "run", "ANSIBLE_LOCAL_TEMP": "ansible-local",
+                "ANSIBLE_REMOTE_TEMP": "ansible-remote", "UV_CACHE_DIR": "uv-cache"}
+
+
+def codex_job_tool_env(rec: dict) -> dict:
+    """Job-local tool-shell directories, or {} when the path would need quoting."""
+    workspace = rec.get("workspace")
+    if not workspace:
+        return {}
+    base = Path(workspace).absolute() / ".work" / "job-env"
+    if not _SSH_CONFIG_PATH.fullmatch(str(base)):
+        return {}
+    return {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
 
 
 #: A path GIT_SSH_COMMAND can carry unquoted: git runs that value through a shell.
@@ -1623,6 +1647,8 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
         return None
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     (cache / "shantytown" / "read-budget-v1").mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory in codex_job_tool_env(rec).values():
+        Path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
     path = Path(home) / CODEX_SANDBOX_FILE
     for p in (Path(home), path):
         if p.is_symlink():
@@ -1644,7 +1670,12 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|sandbox_workspace_write\.writable_roots=\[.*\]'
                           # codex_job_ssh_command's exact shape: ssh, -F, one
                           # unquoted path. Nothing else a shell would run.
-                          r'|shell_environment_policy\.set\.GIT_SSH_COMMAND="ssh -F /[A-Za-z0-9_./-]+"')
+                          r'|shell_environment_policy\.set\.GIT_SSH_COMMAND="ssh -F /[A-Za-z0-9_./-]+"'
+                          # codex_job_tool_env's exact shape: a fixed key, a path
+                          # under the job's own .work/job-env scratch.
+                          r'|shell_environment_policy\.set\.(?:XDG_RUNTIME_DIR|ANSIBLE_LOCAL_TEMP'
+                          r'|ANSIBLE_REMOTE_TEMP|UV_CACHE_DIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
+                          r'(?:run|ansible-local|ansible-remote|uv-cache)"')
 
 
 def codex_daemon_sandbox_args(name: str, home: Path) -> list:
@@ -1812,9 +1843,10 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
     "task": """JOB: do {item}'s acceptance criteria. Read it with `st work item show {item}`.
 {source}
 Commit on your own branch. Run the focused tests BEFORE publishing. Never push to main.
-For repository-wide validation, run `python3 -m shantytown.job_validation -- just check`
-(or `python3 -m shantytown.job_validation -- pre-commit run --all-files`). Commit first:
+For repository-wide validation, run `{validate} -- just check`
+(or `{validate} -- pre-commit run --all-files`). Commit first:
 the runner checks that exact committed source without the projected job kit.
+{test_deps}
 Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
@@ -1879,8 +1911,9 @@ Work item: {item}. Work only inside your current directory. You end at {deadline
 {source}
 If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
 and put the PR link in your report. Use a `type(scope): description` PR title with no tracker ID.
-Commit first, then run repository checks through `python3 -m shantytown.job_validation -- just check`
+Commit first, then run repository checks through `{validate} -- just check`
 (or replace `just check` with `pre-commit run --all-files`) to exclude the projected kit.
+{test_deps}
 """
 
 _SLIM_REPORT = """
@@ -1924,6 +1957,26 @@ def _item_block(rec: dict) -> str:
             "do not run st-context or sd for it; network/read authority remains bounded by the job profile; do not assume missing facts are absent):\n" + body)
 
 
+#: aegis-js1 cause 2: the job's Python need not carry a repository's test
+#: dependencies (pyshacl for shantytown). uv installs the repository's own
+#: declared extra into a throwaway environment; UV_CACHE_DIR is job-local.
+TEST_DEPS_LINE = ("For a Python repository that declares a `test` extra, run its tests with "
+                  "`uv run --no-project --with-editable . --with '.[test]' python -m pytest ...` "
+                  "so its declared test dependencies are present.")
+
+
+def validation_command() -> str:
+    """The job_validation runner on st's OWN interpreter (aegis-js1 cause 5).
+
+    A job's `python3` is the system interpreter, which need not have shantytown
+    installed (measured 2026-11-29: ModuleNotFoundError in four quipu jobs).
+    The spawner runs inside st's installed environment, so sys.executable can
+    import shantytown by construction.
+    """
+    import shlex
+    return f"{shlex.quote(sys.executable)} -m shantytown.job_validation"
+
+
 def prompt(rec: dict) -> str:
     target = f" — {rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else (
         f" — {rec['repo']}" if rec.get("repo") else "")
@@ -1937,6 +1990,7 @@ def prompt(rec: dict) -> str:
                    "Work in this worktree on your job branch or that PR branch. "
                    "Publication refuses if the PR branch or head has moved since launch.")
     fields = dict(rec, target=target, target_short=target, source=source,
+                  validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
                   deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))
     # Protected jobs must never inherit the attended triage prompt's permission

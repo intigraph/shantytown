@@ -1556,7 +1556,9 @@ an automatic merge. Operator holds and deployment safeguards still apply.
 
 Task PR titles use `type(scope): description` without a tracker ID; put the item
 ID in the PR body. After committing, run repository-wide checks from the job
-worktree with `python3 -m shantytown.job_validation -- just check` (or replace
+worktree with `<st's own interpreter> -m shantytown.job_validation -- just check`
+(the briefing names the exact interpreter, because a job's system `python3` need not
+have shantytown installed; or replace
 `just check` with `pre-commit run --all-files`). The runner requires committed
 source and checks that exact HEAD in a disposable local clone under `.work/`.
 The clone contains the candidate's tracked files, including tracked harness
@@ -1651,3 +1653,21 @@ with an APPROVE verdict. For Quipu it requires a complete, unique file listing
 of at most 100 files and re-reads the PR's head, base and identity before arming.
 Missing or larger file evidence stays manual. Other repositories retain their
 existing admission rules.
+
+## Job tool-shell environment (aegis-js1)
+
+A Codex task job's tool shells get owner-only (0700) directories inside the job's own
+worktree scratch, `<worktree>/.work/job-env/`, which is excluded from the clean-tree
+check. `XDG_RUNTIME_DIR` is `run/`, `ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` are
+`ansible-local/` and `ansible-remote/`, and `UV_CACHE_DIR` is `uv-cache/`. Inside the
+workspace-write sandbox, `/run/user/<uid>`, `~/.ansible/tmp` and `~/.cache/uv` read as
+read-only, so tests needing a runtime dir, goldblum's pre-push ansible-lint and `uv` all
+failed before the work could be checked. The directories reach tool shells only, through
+`shell_environment_policy.set`; Codex's own process, `CODEX_HOME` and socket are unchanged,
+and no writable root is added. The daemon start line accepts exactly these four keys
+with a path under `.work/job-env/`; any other value refuses the launch.
+
+The task briefing names `uv run --no-project --with-editable . --with '.[test]' python -m
+pytest ...` for a Python repository that declares a `test` extra, so a repository's own
+declared test dependencies (for shantytown, pyshacl) are present without changing the
+job's Python.
