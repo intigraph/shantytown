@@ -3087,7 +3087,7 @@ def _try_remove_workspace(rec: dict, root, git=_git) -> str:
 
 
 def retire_settings(root, rec: dict, *, dry_run: bool = False) -> str:
-    """Retire the emitted config only; preserve job history, rules and secrets.
+    """Retire terminal settings; archive Codex sessions before removing its home.
 
     DONE is the lifecycle proof, not a name prefix or a missing pane. Never
     follow settings symlinks or overwrite an earlier retirement archive.
@@ -3102,6 +3102,9 @@ def retire_settings(root, rec: dict, *, dry_run: bool = False) -> str:
     card = root / "crew" / f"{name}.json"
     if card.exists() or card.is_symlink():
         return "kept (crew card still present)"
+    if rec.get("harness") == "codex":
+        from .ephemeral_codex_retention import retire
+        return retire(root, name, dry_run=dry_run)
     try:
         rels = [get_harness(rec["harness"]).agent_settings_name(name)]
         # MEASURED (aegis-ixj.1, 2026-11-27): a job with a tool profile launches

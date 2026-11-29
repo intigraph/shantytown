@@ -1420,11 +1420,27 @@ end-to-end budget or real approve-to-merge acceptance.
 ### Retired job settings
 
 After authoritative teardown, the emitted per-agent configuration is renamed
-with a `.retired` suffix. Session history, rules, credentials and other files
-remain in the job home. The ordinary reap pass also repairs settings left by
+with a `.retired` suffix. For Codex, terminal teardown instead archives every
+session JSONL under
+`history/codex/<job>/`, verifies SHA-256 against the source, and durably writes a
+manifest before removing the entire `settings/codex/agent-<job>/` tree, including
+credentials. Other harnesses retain session history and credentials in the job home.
+A live process holding the Codex home (open files, mappings, executable, working
+directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
+symlinks, changed source files and conflicting archives retain it for a later
+reap pass. Dry run never creates archives or removes files.
+The existing duty metrics publisher exports
+`shantytown_ephemeral_codex_unreaped_trees` and
+`shantytown_ephemeral_codex_unreaped_bytes` (allocated regular-file bytes) for all
+remaining ephemeral homes, including live and unknown jobs.
+`shantytown_ephemeral_codex_census_complete` is zero on an incomplete census,
+and count/byte samples are omitted. These metrics use the existing configured
+governor Pushgateway; without it they are not published.
+
+The ordinary reap pass also repairs settings left by
 older completed jobs; its dry run reports the proposed retirement. It uses the
 job ledger, preserves live jobs and unknown settings, and refuses symlinked
-paths, surviving crew cards and existing retirement archives. This prevents
+paths, surviving crew cards and conflicting retirement archives. This prevents
 ended jobs from appearing as unknown-role hook drift without hiding live hook
 failures.
 
