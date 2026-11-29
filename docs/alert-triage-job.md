@@ -166,3 +166,36 @@ asked for the intent's idempotency key before creating, and the key is written i
 seed, so a redelivery after a crash finds it instead of creating a second. A board or
 journal fault raises. Still open for H3+: the real signed reader, the real board adapter,
 and bounding the refusal journal under hostile input.
+
+## Task PR to review handoff (H3)
+
+`incident_review.dispatch` consumes normalized `opened`, `reopened` and
+`synchronize` events against controller-owned frozen task state: item, repo,
+PR number, author agent and task run ID, with its recorded canonical digest.
+The forge reader must independently resolve the current PR head and native
+agent authorship. A shared forge login is not an agent identity. Stale events,
+closed PRs, changed task input and mismatched authors refuse before launch.
+
+Review policy is supplied by the repository policy reader: explicit `none`
+skips the job; absent policy defaults to `non-author`. No repository names or
+contributor exemptions are hardcoded. The injected jobs boundary prepares an
+ordinary `ephemeral.Request(job='review', ..., head=...)` through the existing
+admission path. The consumer checks the selected principal is not the author
+before launch and rechecks the forge binding after admission. The launcher must
+retain its own final head/identity/cap/governor checks; this consumer grants none.
+
+A private journal claims `(frozen task, head)` durably before calling launch.
+Duplicates, including alternate delivery actions and completed jobs, reuse the
+same receipt; a new head gets a new claim. An uncertain launch only looks up the
+same key in the controller ledger. Absence after uncertainty returns
+`launch-unknown`, never an automatic resend. Admission errors before the claim
+may be redelivered; journal and transport faults propagate visibly. The jobs
+lookup must include finished jobs, and a returned record must match the exact
+review/item/repo/PR/head/principal binding.
+
+This step supplies the source consumer and offline controls, with injected
+forge/policy/job boundaries, like H2's injected board. No production callback,
+CLI route, timer, signing capability or event subscription is installed here.
+The real controller adapter and one real alert end-to-end remain parent runtime
+acceptance work. The journal must be controller-owned and retained across
+restarts; a writable event producer must never supply these callbacks or state.
