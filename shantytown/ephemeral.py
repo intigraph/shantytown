@@ -2823,6 +2823,25 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
     return _run_guarded(root, name, "end", go)
 
 
+def record_merge_gate_decision(root, name: str, why: str, repo, pr, head: str) -> None:
+    """Observe the gate without changing merge authority or job completion."""
+    import time
+    try:
+        with lock(root):
+            rec = read(root, name)
+            if rec is None:
+                return
+            # result=None means the job is still running; telemetry must not
+            # turn a live job into an already reported result.
+            rec.setdefault("merge_gate_decisions", []).append({
+                "decision": "refused" if why else "allowed", "why": why,
+                "repo": repo, "pr": pr, "head": head, "at": time.time(),
+            })
+            write(root, rec)
+    except Exception:  # noqa: BLE001 - observation must not change a merge outcome
+        pass
+
+
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
                   now: float) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
