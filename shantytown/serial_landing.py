@@ -243,9 +243,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
     if not credential:
         raise ValueError('metrics credential UNKNOWN')
     authorization = 'Basic ' + base64.b64encode(('aegis:' + credential).encode()).decode()
-    def process():
-        at = now()
-        query = 'process_start_time_seconds{job="quipu"}'
+    def sample(query, at):
         payload = get(metrics_url + '/api/v1/query?' + urllib.parse.urlencode(
             {'query': query, 'time': at}), authorization=authorization)
         data = payload.get('data') or {}
@@ -255,8 +253,16 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None):
                 or (rows[0].get('metric') or {}).get('job') != 'quipu'):
             raise ValueError('serving process UNKNOWN')
         stamp, value = rows[0]['value']
-        start, stamp = float(value), float(stamp)
-        if not all(math.isfinite(v) for v in (at, start, stamp)) or not 0 <= at-stamp <= 90:
+        if not math.isfinite(float(stamp)) or not 0 <= at-float(stamp) <= 90:
+            raise ValueError('metrics query stale')
+        return float(value)
+    def process():
+        at = now()
+        query = 'process_start_time_seconds{job="quipu"}'
+        start = sample(query, at)
+        # Instant-vector timestamps are evaluation time, not scrape time.
+        scraped = sample('timestamp(' + query + ')', at)
+        if not all(math.isfinite(v) for v in (at, start, scraped)) or not 0 <= at-scraped <= 90:
             raise ValueError('serving process sample stale')
         return at, start
     at, start = process()

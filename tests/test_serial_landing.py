@@ -162,9 +162,11 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
         if url.endswith('/version'):
             reads.append(url)
             return dict(git_sha='c'*40 if fault == 'unserved' or fault == 'moved' and len(reads)>1 else MERGE)
-        metrics.append(url)
-        rows = [dict(metric=dict(job='quipu'), value=[clock-100 if fault=='stale' else clock,
-                    str(clock-100 if fault=='young' or fault=='restart' and len(metrics)>1 else clock-3000)])]
+        timestamp_query = 'timestamp%28' in url
+        if not timestamp_query:
+            metrics.append(url)
+        rows = [dict(metric=dict(job='quipu'), value=[clock,
+                    str((clock-100 if fault=='stale' else clock) if timestamp_query else (clock-100 if fault=='young' or fault=='restart' and len(metrics)>1 else clock-3000))])]
         if fault == 'ambiguous': rows *= 2
         return dict(status='success', data=dict(resultType='vector', result=rows))
     def run(argv, **kw):
