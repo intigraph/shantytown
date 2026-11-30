@@ -8,6 +8,16 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.24.1](https://github.com/intigraph/shantytown/compare/v0.24.0...v0.24.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **ephemeral:** admit lead SDK dispatch links during home retirement ([cbe72a2](https://github.com/intigraph/shantytown/commit/cbe72a26caf0578e8371cdeadabe296a6c069ff7))
+* **ephemeral:** retire homes with lead-profile SDK links ([#906](https://github.com/intigraph/shantytown/issues/906)) ([cbe72a2](https://github.com/intigraph/shantytown/commit/cbe72a26caf0578e8371cdeadabe296a6c069ff7))
+* **ephemeral:** tolerate the protected PAM helper in the Codex home reaper ([#904](https://github.com/intigraph/shantytown/issues/904)) ([59f5e8f](https://github.com/intigraph/shantytown/commit/59f5e8f52b05f2c05874264f640362263868737a))
+* **retention:** recognize protected systemd PAM helpers ([59f5e8f](https://github.com/intigraph/shantytown/commit/59f5e8f52b05f2c05874264f640362263868737a))
+
 ## [0.24.0](https://github.com/intigraph/shantytown/compare/v0.23.0...v0.24.0) (2026-11-30)
 
 
