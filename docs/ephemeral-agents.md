@@ -1264,6 +1264,14 @@ never carries `by_harness`:
 mcp_servers = []
 skills = []
 ```
+
+A `task` job whose launch resolves no MCP servers is refused as a provisioning
+error (aegis-za4f D3). The one exception is a job bound to a `by_harness`
+override for its own harness that selects `mcp_servers = []`: the bound record's
+`selected_by` names that override and its hash still verifies, so the launcher
+admits the empty kit and says so. An empty job-wide table, the built-in opencode
+default, an override for another harness, or an override that lists servers which
+did not provision still refuse.
 Unknown job names and fields refuse configuration; budget/model/trigger and
 action fields are reserved for the JobSpec extension.
 

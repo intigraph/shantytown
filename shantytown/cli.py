@@ -6582,7 +6582,12 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             # aegis-za4f D3: a task job with no MCP kit cannot query Quipu or
             # search code, and looks healthy on every surface. Refuse it.
             _job = (_eph.read(a.root, card.name) or {}).get("job")
-            if _job == "task":
+            from .job_tools import explicit_empty_kit
+            if _job == "task" and explicit_empty_kit(a.root, card.name):
+                # aegis-j550: the operator chose no MCP servers for this harness.
+                print("  provisioned 0 MCP server(s): the job's by_harness override "
+                      "selects none")
+            elif _job == "task":
                 return _launch_refused(
                     a, f"{card.name}: task job resolved NO MCP servers "
                     f"(template {prov_mod.provision_dir(a.root)}; check "
