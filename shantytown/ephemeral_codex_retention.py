@@ -51,7 +51,10 @@ def snapshot(path):
         auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
                 or auth_link or sdk_arg0_link(path, entry, info)):
-            raise Refused('non-regular home entry')
+            kind = ('symlink' if stat.S_ISLNK(info.st_mode) else
+                    'socket' if stat.S_ISSOCK(info.st_mode) else
+                    'fifo' if stat.S_ISFIFO(info.st_mode) else 'device-or-unknown')
+            raise Refused(f'non-regular home entry: type={kind}')
         if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
             raise Refused('hard-linked home entry')
         rows.append((str(entry.relative_to(path)), info.st_dev, info.st_ino,

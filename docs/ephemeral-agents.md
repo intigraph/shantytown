@@ -1452,7 +1452,12 @@ credentials. Other harnesses retain session history and credentials in the job h
 A live process holding the Codex home (open files, mappings, executable, working
 directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
 unexpected symlinks, changed source files and conflicting archives retain it for a later
-reap pass. The provisioned top-level `auth.json` symlink is removed as a leaf;
+reap pass. Permission-denied entries are tolerated only for the exactly identified
+systemd user manager or its same-user `(sd-pam)` child (matching command and
+verified manager parent); readable holder paths still prevent removal. Other
+unreadable processes remain unknown and retain the home. Unexpected home entries
+report their type (symlink, socket, FIFO or device/unknown) without private paths.
+The provisioned top-level `auth.json` symlink is removed as a leaf;
 its target is never read, archived, counted or removed, even if the link is broken.
 Codex SDK dispatch symlinks are also removed as leaves, only at
 `tmp/arg0/codex-arg0<suffix>/` with the names `apply_patch`, `applypatch`,

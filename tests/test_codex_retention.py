@@ -383,3 +383,58 @@ def test_vanished_process_and_closed_descriptor_keep_existing_semantics(manager_
     (current / "fd/9").symlink_to("/closed/fd")
     monkeypatch.setattr(os, "readlink", read)
     assert retention.process_paths(proc) == {"/fixture/executable"}
+
+
+@pytest.mark.parametrize('operation', ['exe-readlink', 'maps-read', 'fd-list',
+                                       'fd-readlink', 'cwd-readlink', 'environ-read'])
+def test_protected_pam_child_permission_denial(manager_proc, monkeypatch, operation):
+    proc, current, manager = manager_proc
+    helper = proc / str(int(manager.name) + 1)
+    (helper / 'fd').mkdir(parents=True)
+    (helper / 'comm').write_bytes(b'(sd-pam)\n')
+    (helper / 'cmdline').write_bytes(b'(sd-pam)\0\0')
+    (helper / 'status').write_text(f'PPid:\t{manager.name}\n')
+    (helper / 'exe').symlink_to('/fixture/pam')
+    (helper / 'maps').write_text('')
+    (helper / 'fd/9').symlink_to('/fixture/denied')
+    (helper / 'fd/10').symlink_to('/fixture/live-home/session')
+    deny_process_operation(monkeypatch, helper, operation)
+    assert retention.process_read(helper, operation, lambda: (_ for _ in ()).throw(
+        PermissionError(13, 'private'))) is None
+    paths = retention.process_paths(proc)
+    assert '/fixture/executable' in paths
+    if operation != 'fd-list':
+        assert '/fixture/live-home/session' in paths
+    from shantytown import ephemeral_codex_retention as homes
+    root = proc.parent / 'deployment'
+    home = root / 'settings/codex/agent-eph-task-abcdef'
+    (home / 'sessions').mkdir(parents=True)
+    (home / 'sessions/run.jsonl').write_text('session\n')
+    (home / 'auth.json').write_text('private')
+    assert homes.retire(root, 'eph-task-abcdef', observe=lambda: paths) == 'retired'
+    assert not home.exists()
+    assert (root / 'history/codex/eph-task-abcdef/sessions/run.jsonl').read_text() == 'session\n'
+    assert 'unreaped_trees 0\n' in homes.metrics(root)
+
+
+@pytest.mark.parametrize('fault', ['comm', 'cmdline', 'parent', 'missing', 'uid', 'io'])
+def test_pam_impostor_or_unknown_still_refuses(manager_proc, monkeypatch, fault):
+    proc, current, manager = manager_proc
+    helper = proc / str(int(manager.name) + 1)
+    helper.mkdir()
+    (helper / 'comm').write_bytes(b'(sd-pam)\n')
+    (helper / 'cmdline').write_bytes(b'(sd-pam)\0')
+    (helper / 'status').write_text(f'PPid:\t{manager.name}\n')
+    if fault == 'comm':
+        (helper / 'comm').write_bytes(b'codex\n')
+    elif fault == 'cmdline':
+        (helper / 'cmdline').write_bytes(b'(sd-pam)\0--other\0')
+    elif fault == 'parent':
+        (manager / 'cmdline').write_bytes(b'other\0')
+    elif fault == 'missing':
+        (helper / 'status').unlink()
+    elif fault == 'uid':
+        monkeypatch.setattr(retention.os, 'getuid', lambda: helper.stat().st_uid + 1)
+    deny_process_operation(monkeypatch, helper, 'exe-readlink', 5 if fault == 'io' else 13)
+    with pytest.raises(retention.Refused, match='operation=exe-readlink'):
+        retention.process_read(helper, 'exe-readlink', lambda: os.readlink(helper / 'exe'))

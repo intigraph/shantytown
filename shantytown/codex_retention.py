@@ -85,8 +85,32 @@ def systemd_user_manager(process: Path):
         return False
 
 
+def systemd_pam_helper(process: Path):
+    """Recognize the protected PAM child of an exactly identified user manager.
+
+    A process name alone is not custody evidence: require its readable command
+    and parent identity too, and still inspect every readable holder path.
+    """
+    try:
+        if process.stat().st_uid != os.getuid():
+            return False
+        if (process / "comm").read_bytes() != b"(sd-pam)\n":
+            return False
+        if (process / "cmdline").read_bytes().rstrip(b"\0 ") != b"(sd-pam)":
+            return False
+        parents = [line.split(b":", 1)[1].strip()
+                   for line in (process / "status").read_bytes().splitlines()
+                   if line.startswith(b"PPid:")]
+        if len(parents) != 1 or not parents[0].isdigit():
+            return False
+        parent = process.parent / str(int(parents[0]))
+        return parent != process and systemd_user_manager(parent)
+    except OSError:
+        return False
+
+
 def process_read(process: Path, operation, read):
-    """Retain UNKNOWN; only the exact user manager may lack a protected entry."""
+    """Retain UNKNOWN except for positively identified protected systemd helpers."""
     if operation not in {"exe-readlink", "maps-read", "fd-list", "fd-readlink",
                          "cwd-readlink", "environ-read"}:
         raise ValueError("unknown process inspection operation")
@@ -95,7 +119,8 @@ def process_read(process: Path, operation, read):
     except FileNotFoundError:
         raise  # retain the caller's vanished-process/closed-descriptor handling
     except OSError as error:
-        if error.errno in (errno.EACCES, errno.EPERM) and systemd_user_manager(process):
+        if error.errno in (errno.EACCES, errno.EPERM) and (
+                systemd_user_manager(process) or systemd_pam_helper(process)):
             return None
         # No exception text or target paths: both can contain private payloads.
         raise Refused(f"live process inspection unavailable: operation={operation} "
@@ -106,7 +131,7 @@ def process_paths(proc: Path = Path("/proc")):
     """Same-UID readers; an unreadable live process is UNKNOWN, never absent.
 
     Inspect executable/mappings/open-file paths. On permission denial only,
-    read the exact user-manager identity; never report its command contents.
+    read the exact user-manager or PAM-child identity; never report command contents.
     Other-UID payload use is outside this contract.
     """
     if not proc.is_dir():
