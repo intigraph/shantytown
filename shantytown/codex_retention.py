@@ -6,6 +6,7 @@ Only packages/standalone/releases is in scope. State and sessions are not.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -67,11 +68,46 @@ def release_snapshot(path: Path):
     return {"identity": identity, "bytes": allocated, "newest": newest}
 
 
+def systemd_user_manager(process: Path):
+    """Exact readable identity for the non-dumpable user manager, not a name hint."""
+    try:
+        if process.stat().st_uid != os.getuid():
+            return False
+        if (process / "comm").read_bytes() != b"systemd\n":
+            return False
+        if (process / "cmdline").read_bytes() != b"/usr/lib/systemd/systemd\0--user\0":
+            return False
+        parents = [line.split(b":", 1)[1].strip()
+                   for line in (process / "status").read_bytes().splitlines()
+                   if line.startswith(b"PPid:")]
+        return parents == [b"1"]
+    except OSError:
+        return False
+
+
+def process_read(process: Path, operation, read):
+    """Retain UNKNOWN; only the exact user manager may lack a protected entry."""
+    if operation not in {"exe-readlink", "maps-read", "fd-list", "fd-readlink",
+                         "cwd-readlink", "environ-read"}:
+        raise ValueError("unknown process inspection operation")
+    try:
+        return read()
+    except FileNotFoundError:
+        raise  # retain the caller's vanished-process/closed-descriptor handling
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EPERM) and systemd_user_manager(process):
+            return None
+        # No exception text or target paths: both can contain private payloads.
+        raise Refused(f"live process inspection unavailable: operation={operation} "
+                      f"pid={int(process.name)} errno={error.errno}") from None
+
+
 def process_paths(proc: Path = Path("/proc")):
     """Same-UID readers; an unreadable live process is UNKNOWN, never absent.
 
-    Inspect only executable/mappings/open-file paths, not environment, command
-    arguments or file contents. Other-UID payload use is outside this contract.
+    Inspect executable/mappings/open-file paths. On permission denial only,
+    read the exact user-manager identity; never report its command contents.
+    Other-UID payload use is outside this contract.
     """
     if not proc.is_dir():
         raise Refused("process filesystem unavailable")
@@ -83,23 +119,28 @@ def process_paths(proc: Path = Path("/proc")):
             if process.stat().st_uid != os.getuid():
                 continue
             saw_self = saw_self or process.name == str(os.getpid())
-            paths.add(os.readlink(process / "exe").removesuffix(" (deleted)"))
-            for line in (process / "maps").read_text().splitlines():
+            executable = process_read(process, "exe-readlink", lambda: os.readlink(process / "exe"))
+            if executable is not None:
+                paths.add(executable.removesuffix(" (deleted)"))
+            maps = process_read(process, "maps-read", lambda: (process / "maps").read_text())
+            for line in (maps or "").splitlines():
                 columns = line.split(maxsplit=5)
                 if len(columns) == 6 and columns[5].startswith("/"):
                     paths.add(columns[5].removesuffix(" (deleted)"))
-            for fd in (process / "fd").iterdir():
+            descriptors = process_read(process, "fd-list", lambda: list((process / "fd").iterdir()))
+            for fd in descriptors or []:
                 try:
-                    value = os.readlink(fd).removesuffix(" (deleted)")
-                    if value.startswith("/"):
-                        paths.add(value)
+                    value = process_read(process, "fd-readlink", lambda: os.readlink(fd))
+                    if value is not None and value.startswith("/"):
+                        paths.add(value.removesuffix(" (deleted)"))
                 except FileNotFoundError:
                     continue  # this particular descriptor closed
         except FileNotFoundError:
             if process.exists():
                 raise Refused("live process inspection incomplete") from None
-        except OSError:
-            raise Refused("live process inspection unavailable") from None
+        except OSError as error:
+            raise Refused(f"live process inspection unavailable: operation=stat "
+                          f"pid={int(process.name)} errno={error.errno}") from None
     if not saw_self:
         raise Refused("process inspection lacks its own positive control")
     return paths

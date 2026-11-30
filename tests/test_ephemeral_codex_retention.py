@@ -323,3 +323,82 @@ def test_uninspectable_process_keeps_home(tmp_path, codex_process_namespace, fau
     assert f'inspection {expected}' in eph.retire_settings(tmp_path, record())
     assert (path / 'auth.json').read_text() == 'private'
     assert not (tmp_path / 'history').exists()
+
+
+@pytest.mark.parametrize("condition", ["exact", "other-name", "wrong-parent", "missing-identity"])
+def test_protected_user_manager_identity_and_holder_paths(tmp_path, monkeypatch, condition):
+    import os
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+    from shantytown import codex_retention as shared
+    proc = tmp_path / "proc"
+    current = proc / str(os.getpid())
+    manager = proc / str(os.getpid() + 100000)
+    for process in (current, manager):
+        (process / "fd").mkdir(parents=True)
+        (process / "exe").symlink_to("/fixture/exe")
+        (process / "maps").write_text("")
+        (process / "cwd").symlink_to("/fixture/cwd")
+        (process / "environ").write_bytes(b"")
+    (manager / "comm").write_bytes(b"other\n" if condition == "other-name" else b"systemd\n")
+    (manager / "cmdline").write_bytes(b"/usr/lib/systemd/systemd\0--user\0")
+    (manager / "status").write_bytes(b"PPid:\t2\n" if condition == "wrong-parent" else b"PPid:\t1\n")
+    if condition == "missing-identity":
+        (manager / "cmdline").unlink()
+    path = home(tmp_path)
+    (manager / "fd/10").symlink_to(path / "sessions/2026/run.jsonl")
+    readlink = os.readlink
+    read_bytes = Path.read_bytes
+    def link(entry, *args, **kwargs):
+        if entry in (manager / "exe", manager / "cwd"):
+            raise PermissionError(13, "PRIVATE payload", "/PRIVATE/target")
+        return readlink(entry, *args, **kwargs)
+    def read(entry, *args, **kwargs):
+        if entry == manager / "environ":
+            raise PermissionError(13, "PRIVATE environment")
+        return read_bytes(entry, *args, **kwargs)
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(retention, "process_paths", lambda _: shared.process_paths(proc))
+    if condition != "exact":
+        with pytest.raises(retention.Refused, match="operation=exe-readlink") as error:
+            retention.readers(proc)
+        assert "PRIVATE" not in str(error.value)
+        return
+    paths = retention.readers(proc)
+    assert str(path / "sessions/2026/run.jsonl") in paths
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: paths).startswith("kept")
+    assert path.exists()  # readable manager fd still prevents retirement
+    (manager / "fd/10").unlink()
+    assert retention.readers(proc) == {"/fixture/exe", "/fixture/cwd"}
+
+
+@pytest.mark.parametrize("operation", ["cwd-readlink", "environ-read"])
+def test_unknown_holder_permission_error_still_keeps_home(tmp_path, monkeypatch, operation):
+    import os
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+    proc = tmp_path / "proc"
+    process = proc / str(os.getpid())
+    process.mkdir(parents=True)
+    (process / "cwd").symlink_to("/fixture/cwd")
+    (process / "environ").write_bytes(b"")
+    monkeypatch.setattr(retention, "process_paths", lambda _: set())
+    original_link, original_read = os.readlink, Path.read_bytes
+    def link(entry, *args, **kwargs):
+        if entry == process / "cwd" and operation == "cwd-readlink":
+            raise PermissionError(13, "PRIVATE payload")
+        return original_link(entry, *args, **kwargs)
+    def read(entry, *args, **kwargs):
+        if entry == process / "environ" and operation == "environ-read":
+            raise PermissionError(13, "PRIVATE payload")
+        return original_read(entry, *args, **kwargs)
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    with pytest.raises(retention.Refused) as error:
+        retention.readers(proc)
+    assert str(error.value) == (f"live process inspection unavailable: operation={operation} "
+                                f"pid={process.name} errno=13")
+    path = home(tmp_path)
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: retention.readers(proc)).startswith("kept")
+    assert path.exists()

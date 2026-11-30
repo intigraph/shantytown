@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import stat
 
-from .codex_retention import Refused, owned, process_paths, referenced
+from .codex_retention import Refused, owned, process_paths, process_read, referenced
 
 
 def sdk_arg0_link(path, entry, info):
@@ -72,15 +72,19 @@ def readers(proc=Path('/proc')):
         try:
             if process.stat().st_uid != os.getuid():
                 continue
-            paths.add(os.readlink(process / 'cwd'))
-            for entry in (process / 'environ').read_bytes().split(b'\0'):
+            cwd = process_read(process, 'cwd-readlink', lambda: os.readlink(process / 'cwd'))
+            if cwd is not None:
+                paths.add(cwd)
+            environment = process_read(process, 'environ-read', lambda: (process / 'environ').read_bytes())
+            for entry in (environment or b'').split(b'\0'):
                 if entry.startswith(b'CODEX_HOME='):
                     paths.add(os.fsdecode(entry.split(b'=', 1)[1]))
         except FileNotFoundError:
             if process.exists():
                 raise Refused('live holder inspection incomplete') from None
-        except OSError:
-            raise Refused('live holder inspection unavailable') from None
+        except OSError as error:
+            raise Refused(f'live holder inspection unavailable: operation=stat '
+                          f'pid={int(process.name)} errno={error.errno}') from None
     return paths
 
 
