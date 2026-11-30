@@ -454,8 +454,9 @@ def test_teardown_removes_the_card_before_the_pane(tmp_path):
         order.append(("kill", session, card.exists()))
     done = eph.teardown(tmp_path, rec["name"], kill_session=kill)
     assert order == [("kill", f"st-{rec['name']}", False)]
-    assert done["state"] == eph.DONE and done["workspace_teardown"] == "removed"
-    assert not scratch.exists()
+    assert done["state"] == eph.DONE
+    assert done["workspace_teardown"].startswith("kept (not git-backed)")
+    assert scratch.exists()
 
 
 def _git(*args, cwd):
@@ -1116,6 +1117,11 @@ def _job_tree(root, name, label):
     _git('add', '.', cwd=repo)
     _git('-c', 'user.email=test@example.org', '-c', 'user.name=Test',
          'commit', '-qm', 'base', cwd=repo)
+    remote = root / f'{label}-remote.git'
+    _git('clone', '--bare', str(repo), str(remote), cwd=root)
+    _git('remote', 'add', 'origin', str(remote), cwd=repo)
+    _git('fetch', 'origin', cwd=repo)
+    # Fixture defaults can name the initial branch differently.
     _git('update-ref', 'refs/remotes/origin/main', 'HEAD', cwd=repo)
 
     def create(shared, agent):
@@ -1135,7 +1141,9 @@ def _job_tree(root, name, label):
     return repo, tree
 
 
-def test_teardown_collects_multiple_job_created_trees_and_keeps_output(tmp_path):
+def test_teardown_collects_multiple_job_created_trees_and_keeps_output(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     scratch = eph.ledger_dir(tmp_path) / 'scratch' / rec['name']
     scratch.mkdir(parents=True)
@@ -1143,7 +1151,7 @@ def test_teardown_collects_multiple_job_created_trees_and_keeps_output(tmp_path)
     eph.write(tmp_path, rec)
     _, clean = _job_tree(tmp_path, rec['name'], 'clean')
     _, dirty = _job_tree(tmp_path, rec['name'], 'dirty')
-    (clean / '.mcp.json').write_text('{}')  # launcher kit alone is removable
+    (clean / '.mcp.json').write_text('{}')  # nonignored launcher kit is retained
     (dirty / 'tracked.txt').write_text('output\n')
     assert len(eph.read(tmp_path, rec['name'])['worktrees']) == 2
     # A destination recorded during pane termination must survive the stale
@@ -1152,10 +1160,11 @@ def test_teardown_collects_multiple_job_created_trees_and_keeps_output(tmp_path)
     def kill(_):
         late.append(_job_tree(tmp_path, rec['name'], 'late')[1])
     done = eph.teardown(tmp_path, rec['name'], kill_session=kill)
-    assert not scratch.exists() and not clean.exists() and not late[0].exists()
+    assert scratch.exists() and clean.exists() and not late[0].exists()
     assert (dirty / 'tracked.txt').read_text() == 'output\n'
     outcomes = {e['workspace']: e['result'] for e in done['worktree_teardowns']}
-    assert outcomes[str(clean)] == outcomes[str(late[0])] == 'removed'
+    assert outcomes[str(clean)].startswith('kept (holds work)')
+    assert outcomes[str(late[0])] == 'removed'
     assert outcomes[str(dirty)].startswith('kept (holds work)')
     assert eph.read(tmp_path, rec['name']) == done
 
@@ -1241,7 +1250,9 @@ def test_missing_job_identity_cannot_acquire_a_worktree_receipt(tmp_path):
     assert not called and eph.records(tmp_path) == []
 
 
-def test_spawn_tree_recorded_again_is_only_cleaned_once(tmp_path):
+def test_spawn_tree_recorded_again_is_only_cleaned_once(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     repo, tree = _job_tree(tmp_path, rec['name'], 'project')
     latest = eph.read(tmp_path, rec['name'])
@@ -2870,7 +2881,9 @@ def _cache_tree(tmp_path):
     return tree, run
 
 
-def test_purge_build_caches_removes_only_an_ignored_target(tmp_path):
+def test_purge_build_caches_removes_only_an_ignored_target(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     tree, run = _cache_tree(tmp_path)
     assert disk_mod.purge_build_caches(tree, git=eph._git) == ["target"]
     assert not (tree / "target").exists() and (tree / "src.rs").exists()
@@ -2900,28 +2913,18 @@ def test_purge_build_caches_removes_only_an_ignored_target(tmp_path):
     assert (tree3 / "target" / "debug" / "blob").exists()
 
 
-def test_reap_purges_build_cache_of_an_ended_kept_worktree_once(tmp_path):
+def test_reap_does_not_override_completion_keep_policy(tmp_path):
     tree, _run = _cache_tree(tmp_path)
     root = tmp_path / "st"
     rec = dict(name="eph-task-aaaaaa", state=eph.DONE, workspace=str(tree),
                workspace_teardown=f"kept (holds work): {tree}")
     eph.write(root, rec)
-    lines = eph.reap(root, pane_alive=lambda p: False, end=lambda *a, **k: None,
-                     now=1.0e9, dry_run=True)
-    assert any("would purge build caches" in l for l in lines)
-    assert (tree / "target").exists()                       # dry run touched nothing
-    lines = eph.reap(root, pane_alive=lambda p: False, end=lambda *a, **k: None,
-                     now=1.0e9)
-    assert any("purged target/" in l for l in lines) and not (tree / "target").exists()
-    assert eph.read(root, rec["name"])["build_cache_purged"] == ["target"]
-    (tree / "target").mkdir()                               # once: not re-swept
-    eph.reap(root, pane_alive=lambda p: False, end=lambda *a, **k: None, now=1.0e9)
-    assert (tree / "target").exists()
-    # A job not proven over, or a tree not kept as its own, is never swept.
-    rec2 = dict(rec, name="eph-task-bbbbbb", workspace_teardown="kept (worktree identity uncertain)")
-    eph.write(root, rec2)
-    eph.reap(root, pane_alive=lambda p: False, end=lambda *a, **k: None, now=1.0e9)
-    assert (tree / "target").exists()
+    for dry_run in (True, False):
+        lines = eph.reap(root, pane_alive=lambda p: False, end=lambda *a, **k: None,
+                         now=1.0e9, dry_run=dry_run)
+        assert not any("purge" in line for line in lines)
+        assert (tree / "target").is_dir()
+    assert "build_cache_purged" not in eph.read(root, rec["name"])
 
 
 def test_crew_governor_json_omits_disk_when_no_floor(tmp_path, monkeypatch, capsys):
@@ -2944,7 +2947,9 @@ def _cargo_target(tree, rel='target'):
     return target
 
 
-def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_path):
+def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     # aegis-g68w.32 fix A: a worktree kept for a dirty file used to keep its
     # rebuildable target/ too, ~30 GB of /srv/fleet across ended eph jobs.
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
@@ -2957,8 +2962,8 @@ def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_pat
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     [entry] = done['worktree_teardowns']
     assert entry['result'].startswith('kept (holds work)')
-    assert 'cleared 2 ignored cargo target/' in entry['result']
-    assert not top.exists() and not nested.exists()
+    assert 'kept warm' in entry['result']
+    assert sum(p.exists() for p in (top, nested)) == 1
     assert (tree / 'tracked.txt').read_text() == 'output\n'
     assert (tree / 'notes.txt').read_text() == 'untracked work\n'
     assert (tree / '.gitignore').read_text() == 'target/\n'
