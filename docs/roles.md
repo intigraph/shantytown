@@ -52,6 +52,13 @@ ESCALATE  — genuinely needs the administrator. Rises.
 **The administrator only ever sees what a lead couldn't absorb or place.** That's the filter, and it's
 the entire point of the tier.
 
+An active work item is not necessarily runnable. The stop-hook haul respects
+Seeds external blocker gates as well as seed dependencies: it does not prompt a
+worker to resume gated work until the gate lapses or is removed. Unreadable or
+unsupported blocker metadata does not prove readiness. The native readiness
+projection reads this metadata within its existing candidate and response bounds;
+ledgers over 64 KiB remain held for an explicit owner disposition.
+
 ## Why this exists — the thing it fixes
 
 Without a lead tier, every stop event reaches one coordinator. We ran that: **one agent received
