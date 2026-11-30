@@ -1265,45 +1265,93 @@ def unassigned_counts(proof, *, timeout: int = 30) -> tuple[int, int]:
     return tuple(counts)
 
 
-def _external_state_ready(value, now: str) -> bool:
-    """Read the supported Seeds ledger conservatively; never mutate/reconcile it.
+def _external_state_ready(value, now: str, *, edges=(), identifier=None) -> bool:
+    """Validate the supported Seeds ledger before computing gate readiness."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate external metadata key')
+            result[key] = value
+        return result
 
-    Gates lapse at read time just as sd ready does. Unsupported or unreadable
-    metadata is not evidence of runnable work.
-    """
+    def uint(value):
+        return type(value) is int and 0 <= value <= 2**64 - 1
+
+    def optional_text(value):
+        return value is None or isinstance(value, str)
+
+    def instant(value):
+        # Support canonical dates and UTC instants only. Other XSD encodings
+        # need a matching parser, not a guess that the gate has lapsed.
+        if not isinstance(value, str) or not re.fullmatch(
+                r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d*[1-9])?Z)?', value):
+            return False
+        datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return True
+
     try:
         if not isinstance(value, str) or len(value.encode("utf-8")) > 65_536:
             return False
-        ledger = json.loads(value)
+        ledger = json.loads(value, object_pairs_hook=unique_object)
         if (not isinstance(ledger, dict) or type(ledger.get("version")) is not int
                 or ledger["version"] != 1
                 or set(ledger) - {"version", "blockers", "managed_status", "generation", "events", "gates"}
                 or type(ledger.get("managed_status")) is not bool
-                or type(ledger.get("generation")) is not int or ledger["generation"] < 0
+                or not uint(ledger.get("generation"))
                 or not isinstance(ledger.get("events"), list)
                 or not isinstance(ledger.get("blockers"), dict)
                 or not isinstance(ledger.get("gates", []), list)):
             return False
-        for blocker in ledger["blockers"].values():
-            if not isinstance(blocker, dict) or blocker.get("state") != "done":
+        if set(edges) != set(ledger['blockers']):
+            return False
+        for iri, blocker in ledger['blockers'].items():
+            _iri(iri)
+            if (not isinstance(blocker, dict)
+                    or set(blocker) - {'iri', 'graph', 'ask', 'condition', 'state',
+                                      'observed_at', 'actor', 'created_at'}
+                    or blocker.get('iri') != iri
+                    or not isinstance(blocker.get('ask'), str)
+                    or len(blocker['ask'].encode('utf-8')) > 16_384
+                    or not all(isinstance(blocker.get(k), str) for k in ('condition', 'actor', 'created_at'))
+                    or not optional_text(blocker.get('observed_at'))
+                    or not optional_text(blocker.get('graph'))
+                    or blocker.get('state') != 'done'):
                 return False
+            if blocker.get('graph') is not None:
+                _iri(blocker['graph'])
+        event_ids = set()
+        for event in ledger['events']:
+            if (not isinstance(event, dict)
+                    or set(event) - {'event_id', 'issue_id', 'assignee', 'ready_generation', 'observed_at', 'receipt'}
+                    or not isinstance(event.get('event_id'), str)
+                    or event.get('issue_id') != identifier
+                    or not uint(event.get('ready_generation'))
+                    or event['ready_generation'] > ledger['generation']
+                    or not isinstance(event.get('observed_at'), str)
+                    or not optional_text(event.get('assignee'))
+                    or not optional_text(event.get('receipt'))
+                    or event['event_id'] != f"seeds:unlock:{identifier}:{event['ready_generation']}"
+                    or event['event_id'] in event_ids):
+                return False
+            event_ids.add(event['event_id'])
         for gate in ledger.get("gates", []):
             if (not isinstance(gate, dict)
                     or set(gate) - {"who", "reason", "recheck_at", "actor", "created_at", "lapse_generation"}
                     or not isinstance(gate.get("actor"), str)
                     or not isinstance(gate.get("created_at"), str)):
                 return False
-            due = gate.get("recheck_at")
-            if (not isinstance(due, str) or not due
-                    or not isinstance(gate.get("who"), str) or not gate["who"].strip()
-                    or not isinstance(gate.get("reason"), str) or not gate["reason"].strip()):
+            lapse = gate.get('lapse_generation')
+            if lapse is not None and (not uint(lapse) or lapse > ledger['generation']):
                 return False
-            # Validate syntax before using Seeds' canonical string comparison.
-            datetime.fromisoformat(due.replace("Z", "+00:00"))
-            if due > now:
+            due = gate.get("recheck_at")
+            if (not instant(due)
+                    or not isinstance(gate.get("who"), str) or not gate["who"].strip()
+                    or not isinstance(gate.get("reason"), str) or not gate["reason"].strip()
+                    or due > now):
                 return False
         return True
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return False
 
 
@@ -1388,10 +1436,11 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
                     branches.append(
                         f"{{ GRAPH {_iri(graph)} {{ {candidate}{extra} "
                         f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockerState> ?externalState }} "
-                        f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockedOn> ?externalEdge }} }} "
+                        f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockedOn> ?externalEdge . "
+                        "BIND(isIRI(?externalEdge) AS ?externalEdgeIsIri) } } "
                         f"BIND({json.dumps(graph)} AS ?graph) "
                         f"BIND({json.dumps(evidence)} AS ?evidence) }}")
-        query = "SELECT DISTINCT ?id ?graph ?evidence ?externalState ?externalEdge WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
+        query = "SELECT DISTINCT ?id ?graph ?evidence ?externalState ?externalEdge ?externalEdgeIsIri WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
         wire = _query(proof, query, timeout)["rows"]
         if len(wire) >= 1000 or any(
             not isinstance(r.get("id"), str) or r["id"] not in expected
@@ -1401,18 +1450,29 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
             raise ValueError("invalid readiness response")
         eligible = {(r["graph"], r["id"]) for r in wire if r["evidence"] == "eligible"}
         blocked = {(r["graph"], r["id"]) for r in wire if r["evidence"] == "blocked"}
-        blocked.update((r["graph"], r["id"]) for r in wire
-                       if (("externalState" in r and not _external_state_ready(r["externalState"], now))
-                           or ("externalEdge" in r and "externalState" not in r)))
-        states = {}
+        declarations, edges, malformed_edges = {}, {}, set()
         for row in wire:
-            if "externalState" in row:
-                key = (row["graph"], row["id"])
-                states.setdefault(key, []).append(row["externalState"])
-        # A repeated row from two evidence branches is normal; two different
-        # declarations are ambiguous and must never authorize continuation.
-        blocked.update(key for key, values in states.items()
-                       if any(value != values[0] for value in values[1:]))
+            key = (row['graph'], row['id'])
+            if 'externalState' in row:
+                declarations.setdefault(key, set()).add(row['externalState'])
+            if 'externalEdge' in row:
+                edge = row['externalEdge']
+                if not isinstance(edge, str) or row.get('externalEdgeIsIri') is not True:
+                    malformed_edges.add(key)
+                else:
+                    edges.setdefault(key, set()).add(edge)
+        # Evidence branches may repeat a declaration/edge. Aggregate the
+        # complete bounded graph/item set before comparing with ledger keys.
+        for key in eligible:
+            states = declarations.get(key, set())
+            if key in malformed_edges or len(states) > 1:
+                blocked.add(key)
+            elif states:
+                if not _external_state_ready(next(iter(states)), now,
+                                             edges=edges.get(key, set()), identifier=key[1]):
+                    blocked.add(key)
+            elif edges.get(key):
+                blocked.add(key)
         if not blocked <= eligible:
             raise ValueError("invalid readiness evidence")
         # A blocker in another graph must not suppress an eligible observation.
