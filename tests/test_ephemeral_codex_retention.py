@@ -406,3 +406,28 @@ def test_unknown_holder_permission_error_still_keeps_home(tmp_path, monkeypatch,
     path = home(tmp_path)
     assert retention.retire(tmp_path, record()["name"], observe=lambda: retention.readers(proc)).startswith("kept")
     assert path.exists()
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'socket', 'fifo'])
+def test_unknown_home_entry_reports_type_without_private_path(tmp_path, monkeypatch, kind):
+    import os
+    import socket
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    entry = path / 'PRIVATE-entry'
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        if kind == 'symlink':
+            entry.symlink_to(tmp_path / 'PRIVATE-target')
+        elif kind == 'socket':
+            monkeypatch.chdir(path)
+            sock.bind(entry.name)
+        else:
+            os.mkfifo(entry)
+        result = retention.retire(tmp_path, record()['name'], observe=lambda: set())
+        assert f'non-regular home entry: type={kind}' in result
+        assert 'PRIVATE' not in result
+        assert (path / 'auth.json').exists()
+        assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    finally:
+        sock.close()
