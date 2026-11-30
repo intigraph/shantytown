@@ -773,6 +773,25 @@ def codex_sessions_setup(daemon_home: Path, durable: Path) -> str:
             f"ln -sfn {dur} {dh}; }} || true")
 
 
+def codex_current_link_setup(target: str, current: Path) -> str:
+    """Leave an identical updater pointer untouched; replace others atomically."""
+    code = (
+        "import os, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "target, current = sys.argv[1], Path(sys.argv[2])\n"
+        "try:\n"
+        "    same = os.readlink(current) == target\n"
+        "except OSError:\n"
+        "    same = False\n"
+        "if not same:\n"
+        "    with tempfile.TemporaryDirectory(prefix='.current.shantytown-', dir=current.parent) as directory:\n"
+        "        temporary = Path(directory) / 'current'\n"
+        "        temporary.symlink_to(target)\n"
+        "        os.replace(temporary, current)\n"
+    )
+    return shlex.join((sys.executable, "-c", code, target, str(current)))
+
+
 def codex_standalone_binary(home: Path) -> Path:
     """Return the managed Codex binary, repairing a stale ``current`` link.
 
@@ -1125,10 +1144,7 @@ class CodexHarness:
                     # the per-card packages view.  Codex rewrites the shared
                     # pointer to that absolute /run path even without a version
                     # change, so restore the role-relative pointer after start.
-                    repair_after_start = (
-                        f" && ln -sfn {shlex.quote(target)} "
-                        f"{shlex.quote(str(current))}"
-                    )
+                    repair_after_start = " && " + codex_current_link_setup(target, current)
             standalone = current.parent
             # A role-shared daemon cannot carry a truthful card identity: tool
             # shells and hooks inherit the app-server's environment, not the
@@ -1202,8 +1218,9 @@ class CodexHarness:
                 f"mkdir -p {shlex.quote(str(daemon_home / 'packages' / 'standalone'))}",
                 f"ln -sfn {shlex.quote(str(standalone / 'releases'))} "
                 f"{shlex.quote(str(daemon_home / 'packages' / 'standalone' / 'releases'))}",
-                f"ln -sfn {shlex.quote(daemon_current_target)} "
-                f"{shlex.quote(str(daemon_home / 'packages' / 'standalone' / 'current'))}",
+                codex_current_link_setup(
+                    daemon_current_target,
+                    daemon_home / 'packages' / 'standalone' / 'current'),
             ))
             # THE CARD'S PERMISSION OPT-IN HAS TO REACH THE DAEMON, NOT ONLY THE
             # TUI (aegis-7okaae). Under Remote Control the model's shell commands

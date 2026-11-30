@@ -294,12 +294,76 @@ def test_codex_remote_control_repairs_stale_current_pointer(tmp_path, stale_targ
     assert current.readlink() == expected
     assert (current / "codex").is_file()
     assert "codex remote-control start" in launch
-    assert f"ln -sfn {expected} {current}" in launch
+    assert harness_mod.codex_current_link_setup(str(expected), current) in launch
     daemon_standalone = (Path(os.environ.get("XDG_RUNTIME_DIR", Path.home() / ".cache")) /
                          "shantytown/codex/ellie/packages/standalone")
     assert f"ln -sfn {standalone / 'releases'} {daemon_standalone / 'releases'}" in launch
-    assert f"ln -sfn {expected} {daemon_standalone / 'current'}" in launch
+    assert harness_mod.codex_current_link_setup(str(expected), daemon_standalone / 'current') in launch
     assert f"{cfg.parent / 'packages'} {daemon_standalone.parent}" not in launch
+
+
+@pytest.fixture
+def short_codex_runtime():
+    import tempfile
+    # Unix sockets have a 107-byte path limit, even in the guarded test root.
+    with tempfile.TemporaryDirectory(prefix="wc-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+def test_codex_launch_preserves_identical_current_links(tmp_path, monkeypatch, short_codex_runtime):
+    """Execute both launch-emitted pointer commands without starting a daemon."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_codex_runtime))
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "true"\n')
+    cfg = root / "settings/codex/worker/config.toml"
+    standalone = cfg.parent / "packages/standalone"
+    target = "releases/0.161.0-test"
+    binary = standalone / target / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("")
+    role_current = standalone / "current"
+    role_current.symlink_to(target)
+    daemon_current = short_codex_runtime / "shantytown/codex/fixture/packages/standalone/current"
+    daemon_current.parent.mkdir(parents=True)
+    daemon_current.symlink_to(target)
+    links = (role_current, daemon_current)
+    metadata = lambda p: (p.lstat().st_ino, p.lstat().st_mtime_ns, p.lstat().st_ctime_ns)
+    before = [metadata(p) for p in links]
+    launch = CODEX.launch(Agent(name="fixture", role="worker"), str(cfg), root=root)
+    for link in links:
+        command = harness_mod.codex_current_link_setup(target, link)
+        assert command in launch
+        subprocess.run(["sh", "-c", command], check=True)
+    assert [metadata(p) for p in links] == before
+    assert [os.readlink(p) for p in links] == [target, target]
+
+
+@pytest.mark.parametrize("old_target", [None, "releases/old", "/missing/absolute"])
+def test_codex_current_link_replacement_is_atomic(tmp_path, monkeypatch, old_target):
+    import shlex
+    current = tmp_path / "current with spaces"
+    if old_target is not None:
+        current.symlink_to(old_target)
+    target = "releases/new with 'quotes'"
+    argv = shlex.split(harness_mod.codex_current_link_setup(target, current))
+    replace = os.replace
+    observed = []
+
+    def checked_replace(source, destination):
+        assert destination == current
+        assert os.readlink(source) == target
+        if old_target is not None:
+            assert os.readlink(current) == old_target
+        observed.append(source)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", checked_replace)
+    monkeypatch.setattr("sys.argv", argv[2:])
+    exec(compile(argv[2], "<launch-current-link>", "exec"), {})
+    assert len(observed) == 1
+    assert os.readlink(current) == target
+    assert list(tmp_path.iterdir()) == [current]
 
 
 def test_codex_path_shim_survives_card_runtime_cleanup(tmp_path):

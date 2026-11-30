@@ -337,6 +337,10 @@ run the TUI but cannot start Remote Control. If that managed payload is missing,
 This lets a new host start workers even when it inherits an enabled relay setting.
 The warning also appears during `st agent new <agent> --dry-run`.
 
+Launch leaves an identical standalone `current` symlink untouched, preserving
+its inode and timestamps. A changed pointer is replaced atomically using a
+temporary symlink beside it, for both the role and per-card daemon homes.
+
 For discovery and phone enrollment of an **existing** crew server, use the
 [phone access runbook](android-crew-sessions.md). It distinguishes explicit card
 selection from the ordinary computer host, explains non-issuing inspection,
