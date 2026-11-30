@@ -520,3 +520,150 @@ def test_capped_escalation_replay_after_settlement_crash_is_keyed(store, tmp_pat
     assert events.pending("boss") == []      # a delivered escalation stays delivered
     assert len(list((root / "events").glob("*.json"))) == 1
     assert launched == []
+
+
+# Actual Chaski main_red.py projection (6a2e3730), separate from PR/thread work.
+def _main_red(branch="main", head=HEAD, **over):
+    ev = dict(repo="o/n", branch=branch, head=head, pr=None, job="task", item="it-1",
+              reason="main-red", failing=["Tests"], red_at="2026-11-30T04:00:00Z",
+              observed_at="2026-11-30T04:01:00Z",
+              event_id=pe.event_id("o/n", branch, head, "task"))
+    ev.update(over)
+    return ev
+
+
+@pytest.mark.parametrize("bad", [dict(pr=7), dict(job="merge"), dict(head="bad"),
+    dict(branch="../main"),dict(branch="--help"),dict(failing=[]),dict(failing=[123]),
+    dict(failing=["x"*257]),dict(red_at="bad"),dict(item="--help"),dict(event_id="0"*64)])
+def test_main_red_parser_negative_controls(bad):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(_main_red(**bad)))
+
+
+def test_main_red_contract_and_numeric_branch_cannot_collide_with_pr():
+    ev=pe.parse(json.dumps(_main_red(branch="7")))
+    assert ev["producer_event_id"]==pe.event_id("o/n",7,HEAD,"task")
+    assert ev["event_id"]!=ev["producer_event_id"]
+    assert pe.parse(json.dumps(pe.main_red_wire(ev)))==ev
+    assert "--pr" not in pe.argv(ev) and pe.argv(ev)[-3:]==[HEAD,"--track","roadmap"]
+    assert pe.scope(ev)!=("o/n",None)
+
+
+def test_main_red_drain_replay_latency_and_prompt(store,tmp_path,monkeypatch,capsys):
+    root,panes,launched=store
+    monkeypatch.setattr(cli,"_drain_main_red_stale",lambda ev:"")
+    monkeypatch.setattr(cli,"_drain_event_pr_stale",lambda ev:pytest.fail("main-red is not a PR"))
+    from shantytown import pr_triage
+    monkeypatch.setattr(pr_triage,"discover",lambda events,**kw: ([],[]) if not events else pytest.fail("PR discovery saw branch"))
+    path=_write(tmp_path/'main.jsonl',_main_red())
+    assert _st(root,"--drain-events",str(path))==cli.OK
+    assert _st(root,"--drain-events",str(path))==cli.OK
+    assert len(launched)==1
+    job=eph.records(root)[0]
+    assert job['pr'] is None and job['head']==HEAD
+    assert job['main_red_event']['failing']==['Tests']
+    prompt=cli._spawn_main_red_prompt(job)
+    assert 'MAIN-RED TRIAGE' in prompt and 'Tests' in prompt and HEAD in prompt
+    assert 'event_to_spawn_s=' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stale",["default head recovered green","default branch/head superseded",None])
+def test_main_red_fresh_proof_refuses_unknown_and_skips_stale(store,tmp_path,monkeypatch,stale):
+    root,panes,launched=store
+    def proof(ev):
+        if stale is None: raise ValueError('truncated')
+        return stale
+    monkeypatch.setattr(cli,'_drain_main_red_stale',proof)
+    path=_write(tmp_path/'main.jsonl',_main_red())
+    assert _st(root,'--drain-events',str(path))==(cli.CANNOT_TELL if stale is None else cli.OK)
+    assert launched==[]
+    assert bool(pe.settled(root))==(stale is not None)
+
+
+def test_main_red_branch_scope_supersedes_and_keeps_other_branch(store,tmp_path,monkeypatch):
+    root,panes,launched=store
+    monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
+    path=_write(tmp_path/'main.jsonl',_main_red(),_main_red(head=NEWER))
+    assert _st(root,'--drain-events',str(path))==cli.OK
+    assert len(launched)==1 and eph.records(root)[0]['head']==NEWER
+    assert pe.current_heads([pe.parse(json.dumps(_main_red())),pe.parse(json.dumps(_main_red(branch='stable')))])=={
+        ('o/n','branch','main'):HEAD,('o/n','branch','stable'):HEAD}
+
+
+def _main_forge(head=HEAD,state='FAILURE',extra=None,truncated=False):
+    checks=[dict(__typename='CheckRun',name='Tests',status='COMPLETED',conclusion=state,
+                 startedAt='2026-11-30T04:00:00Z',completedAt='2026-11-30T04:01:00Z')]
+    if extra: checks.append(extra)
+    return dict(data=dict(repository=dict(defaultBranchRef=dict(name='main',target=dict(oid=head,
+        statusCheckRollup=dict(contexts=dict(nodes=checks,pageInfo=dict(hasNextPage=truncated))))))))
+
+
+def test_main_red_native_forge_proof_latest_context_and_unknown(monkeypatch):
+    ev=pe.parse(json.dumps(_main_red()))
+    for data,want in [(_main_forge(),''),(_main_forge(head=NEWER),'superseded'),
+                      (_main_forge(state='SUCCESS'),'green')]:
+        monkeypatch.setattr(cli,'_gh_json',lambda *args:data)
+        assert want in cli._drain_main_red_stale(ev)
+    newer=dict(__typename='CheckRun',name='Tests',status='COMPLETED',conclusion='SUCCESS',
+               startedAt='2026-11-30T04:02:00Z',completedAt='2026-11-30T04:03:00Z')
+    monkeypatch.setattr(cli,'_gh_json',lambda *args:_main_forge(extra=newer))
+    assert 'green' in cli._drain_main_red_stale(ev)
+    for data in (_main_forge(truncated=True),{},dict(errors=[dict(message='denied')]),_main_forge(state='PENDING')):
+        monkeypatch.setattr(cli,'_gh_json',lambda *args:data)
+        with pytest.raises((ValueError,KeyError,TypeError)):
+            cli._drain_main_red_stale(ev)
+
+
+def test_main_red_queue_metadata_and_revalidation(store,tmp_path,monkeypatch):
+    root,panes,launched=store
+    monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
+    monkeypatch.setattr(cli,'_spawn_governor_refusal',lambda *a: 'governor held')
+    path=_write(tmp_path/'main.jsonl',_main_red())
+    assert _st(root,'--drain-events',str(path))==cli.CANNOT_TELL
+    assert not launched and not pe.settled(root)
+    monkeypatch.setattr(cli,'_spawn_governor_refusal',lambda *a: None)
+    assert _st(root,'--drain-events',str(path))==cli.OK
+    assert len(launched)==1
+    job=eph.records(root)[0]
+    (root/'dummy').write_text('unrelated')
+    ev=pe.parse(json.dumps(_main_red()))
+    assert pe.in_flight(ev,[dict(job='task',repo='o/n',pr=None,head=HEAD,name='unrelated')],[],0) is None
+    assert pe.in_flight(ev,[job],[],0)==job['name']
+
+
+@pytest.mark.parametrize('recovered',[False,True])
+def test_main_red_real_queue_preserves_context_and_rechecks_before_launch(store,tmp_path,monkeypatch,recovered):
+    root,panes,launched=store
+    monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
+    monkeypatch.setattr(eph,'kick_drain',lambda root:None)
+    monkeypatch.setattr(cli,'_spawn_item_state',lambda *a,**kw:'open')
+    path=_write(tmp_path/'queue.jsonl',_main_red(),_main_red(branch='stable',head=NEWER,item='it-2',
+        event_id=pe.event_id('o/n','stable',NEWER,'task')))
+    assert _st(root,'--drain-events',str(path))==cli.OK
+    assert len(launched)==1
+    ticket=eph.tickets(root)[0]
+    assert ticket['main_red_event']['branch']=='stable' and ticket['head']==NEWER
+    first=eph.live(root)[0]
+    assert _st(root,'--stop',first['name'])==cli.OK
+    if recovered: monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'default head recovered green')
+    _st(root,'--drain')
+    if recovered:
+        assert len(launched)==1
+    else:
+        assert len(launched)==2 and eph.read(root,launched[-1].name)['main_red_event']['branch']=='stable'
+        assert isinstance(eph.read(root,launched[-1].name)['event_to_spawn_s'],float)
+
+
+def test_main_red_retry_carries_metadata_and_revalidates_head(store,tmp_path,monkeypatch):
+    root,panes,launched=store
+    monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
+    path=_write(tmp_path/'retry.jsonl',_main_red())
+    assert _st(root,'--drain-events',str(path))==cli.OK
+    job=eph.records(root)[0]
+    assert _st(root,'--stop',job['name'])==cli.OK
+    monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'default branch/head superseded')
+    assert _st(root,'--retry',job['name'])==cli.REFUSED
+    assert len(launched)==1
+    monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
+    assert _st(root,'--retry',job['name'])==cli.OK
+    assert eph.read(root,launched[-1].name)['main_red_event']==job['main_red_event']

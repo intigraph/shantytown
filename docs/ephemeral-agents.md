@@ -1762,3 +1762,26 @@ evidence. A busy Codex does not, because the startup turn can resume between the
 idle check and the send. Without that evidence, the original
 UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
 marker may be wrapped or out of the captured history), so st never resends it.
+
+
+### Red default-branch events
+
+The event drain also accepts Chaski `main-red` actions: `pr` is explicitly null,
+`branch` and an exact 40-hex `head` identify the default-branch commit, and
+`job` is `task`. The producer digest is SHA256 of `repo|branch|head|task`.
+The consumer verifies that digest and uses a separate ledger namespace, so a
+numeric branch cannot collide with a PR event. Supersession is per repository
+and branch, and missing work-item attribution stays pending.
+
+Before recruitment and again at queue/retry admission, a bounded forge read
+must confirm the same default head and a failed newest-per-name check. Recovered
+or superseded commits do not recruit; unreadable, incomplete or truncated reads
+fail closed. The normal task governor, share routing, cap, queue and report
+path still apply. Branch/head and failing-check evidence survive queue and
+retry; the receiver marks check names as data in the task prompt.
+
+`event_to_spawn_s` is stored on the actual job from the producer's `red_at`.
+Queue admission reports pending latency, and missing/future timestamps remain
+unknown. Source support does not enable an emitter, change a producer pin, or
+arm a drain schedule. Activation and natural event -> job -> verdict/latency
+acceptance require the separate operator deployment lane.

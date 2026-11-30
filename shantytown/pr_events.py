@@ -74,6 +74,59 @@ def event_id(repo: str, pr: int, head: str, job: str) -> str:
     return hashlib.sha256(f"{repo}|{pr}|{head}|{job}".encode()).hexdigest()
 
 
+def is_main_red(ev: dict) -> bool:
+    return ev.get("reason") == "main-red"
+
+
+def scope(ev: dict) -> tuple:
+    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (ev["repo"], ev["pr"])
+
+
+def main_red_wire(ev: dict) -> dict:
+    return {**ev, "event_id": ev["producer_event_id"]}
+
+
+def _parse_main_red(ev: dict) -> dict:
+    from datetime import datetime
+    repo, branch, head = ev.get("repo"), ev.get("branch"), ev.get("head")
+    if (not isinstance(repo, str) or not _REPO.fullmatch(repo)
+            or any(x in (".", "..") or x.startswith("-") for x in repo.split("/"))):
+        raise ValueError("main-red repo is not OWNER/NAME")
+    if (not isinstance(branch, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", branch)
+            or any(x in ("", ".", "..") for x in branch.split("/"))):
+        raise ValueError("main-red branch is invalid")
+    if not isinstance(head, str) or not _SHA.fullmatch(head):
+        raise ValueError("main-red head is not a 40-hex SHA")
+    if "pr" not in ev or ev["pr"] is not None or ev.get("job") != "task":
+        raise ValueError("main-red requires null pr and task job")
+    item = ev.get("item")
+    if item is not None and (not isinstance(item, str) or not _ITEM.fullmatch(item)):
+        raise ValueError("main-red work item is invalid")
+    failing = ev.get("failing")
+    if (not isinstance(failing, list) or not 1 <= len(failing) <= 100
+            or any(not isinstance(x, str) or not x or len(x) > 256
+                   or any(ord(c) < 32 for c in x) for x in failing)):
+        raise ValueError("main-red failing checks are invalid")
+    for field in ("red_at", "observed_at"):
+        stamp = ev.get(field)
+        if stamp is None and field == "red_at":
+            continue  # producer permits unknown completion time; never invent latency
+        try:
+            if not isinstance(stamp, str) or len(stamp) > 40 or datetime.fromisoformat(stamp.replace("Z", "+00:00")).tzinfo is None:
+                raise ValueError()
+        except ValueError:
+            raise ValueError("main-red timestamp is invalid") from None
+    want = event_id(repo, branch, head, "task")
+    if ev.get("event_id") != want:
+        raise ValueError("main-red event_id is not sha256(repo|branch|head|task)")
+    # Numeric branch names can collide with the legacy PR identity. Keep the
+    # producer's exact contract, but separate its consumer ledger namespace.
+    eid = hashlib.sha256(("st.main-red/v1\n" + want).encode()).hexdigest()
+    return dict(event_id=eid, producer_event_id=want, repo=repo, branch=branch,
+                head=head, job="task", pr=None, item=item, reason="main-red",
+                failing=failing, red_at=ev.get("red_at"), observed_at=ev.get("observed_at"))
+
+
 def parse(line: str) -> dict:
     """One validated event, or ValueError naming what is wrong. Every field is
     checked because each one becomes an argv value for the spawn."""
@@ -83,6 +136,8 @@ def parse(line: str) -> dict:
         raise ValueError(f"not JSON ({e.msg})") from None
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
+    if is_main_red(ev):
+        return _parse_main_red(ev)
     repo, pr, head, job = ev.get("repo"), ev.get("pr"), ev.get("head"), ev.get("job")
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
         raise ValueError(f"repo {repo!r} is not OWNER/NAME")
@@ -136,7 +191,7 @@ def current_heads(events: list[dict]) -> dict[tuple[str, int], str]:
     last line for a PR is the newest observation. That is an emitter contract
     requirement: lines are appended in observation order. A line appended out
     of order would supersede the newer head it came after."""
-    return {(e["repo"], e["pr"]): e["head"] for e in events}
+    return {scope(e): e["head"] for e in events}
 
 
 def ledger_path(root) -> Path:
@@ -207,7 +262,8 @@ def new_jobs(ev: dict, before: set[str], after: list[dict]) -> list[str]:
     to launch; one that left none was refused before any job existed."""
     return [r["name"] for r in after
             if r.get("name") not in before
-            and (r.get("job"), r.get("repo"), r.get("pr")) == (ev["job"], ev["repo"], ev["pr"])]
+            and (r.get("job"), r.get("repo"), r.get("pr")) == (ev["job"], ev["repo"], ev["pr"])
+            and (not is_main_red(ev) or r.get("request_id") == ev["event_id"])]
 
 
 def pr_state(ev: dict, info: dict) -> str | None:
@@ -251,6 +307,8 @@ def in_flight(ev: dict, live: list[dict], tickets: list[dict], since: float) -> 
     task on an older head of the same PR settled a new head's refused event
     as admitted, and the new head's fix never ran (review of #776)."""
     for r in [*live, *tickets]:
+        if is_main_red(ev) and r.get("request_id") != ev["event_id"]:
+            continue
         if (r.get("job"), r.get("repo"), r.get("pr")) != (ev["job"], ev["repo"], ev["pr"]):
             continue
         if r.get("head") is not None:
@@ -295,6 +353,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
     rec = {"event_id": ev["event_id"], "repo": ev["repo"], "pr": ev["pr"],
            "head": ev["head"], "job": ev["job"], "item": ev["item"],
            "outcome": outcome, "at": now}
+    if is_main_red(ev):
+        rec["branch"] = ev["branch"]
     if detail:
         rec["detail"] = detail[:300]
     with open(p, "a") as fh:
@@ -320,6 +380,9 @@ def argv(ev: dict, track: str = "roadmap") -> list[str]:
     """The spawn this event asks for, exactly the contract's flags."""
     if ev["job"] in ("merge", "auto-merge"):
         raise ValueError("merge events are handled by GitHub auto-merge, never spawned")
+    if is_main_red(ev):
+        return ["--ephemeral", "--job", "task", "--item", ev["item"],
+                "--repo", ev["repo"], "--head", ev["head"], "--track", track]
     return ["--ephemeral", "--job", ev["job"], "--item", ev["item"],
             "--repo", ev["repo"], "--pr", str(ev["pr"]), "--head", ev["head"],
             "--track", track]
