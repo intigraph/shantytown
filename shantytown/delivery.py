@@ -466,6 +466,7 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
         messages, readable = [], False
     socket = getattr(panes, 'socket', None)
     pending = []
+    unknown_receipts = set()
     with Custody(root, card.pane, socket) as custody:
         observed = list(custody.records())
         _end_custody(custody, observed, panes, card.pane, screen, phase='orphan',
@@ -492,12 +493,28 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
                 # Disappearance from unread is not acknowledgement: the row
                 # may have been deleted. Use the existing optional receipt
                 # reader, including read rows, and verify the exact ID.
+                from .inbox import MessageGraphInbox
+                native = (isinstance(getattr(box, 'raw', box), MessageGraphInbox)
+                          and MessageGraphInbox._is_window(record['pointer']))
                 reader = getattr(box, 'find_delivery', None)
                 try:
-                    receipt = reader(card.name, record['receipt_marker']) if reader else None
+                    if native:
+                        # A retained ID needs its receipt, not a full-history
+                        # marker scan for every custody record (aegis-n0wc).
+                        receipt = box.get_message(card.name, record['pointer'])
+                        if (receipt is None or receipt.id != record['pointer']
+                                or receipt.to != card.name
+                                or not isinstance(receipt.body, str)
+                                or not receipt.body.startswith(record['receipt_marker'] + ' ')
+                                or type(receipt.read) is not bool):
+                            raise ValueError('exact retained receipt UNKNOWN')
+                    else:
+                        receipt = reader(card.name, record['receipt_marker']) if reader else None
                 except Exception:
                     receipt = None
                     readable = False
+                    if native:
+                        unknown_receipts.add(record['id'])
                 if receipt and receipt.id == record['pointer'] and receipt.read:
                     record['state'] = 'acknowledged'
                     custody.save(record)
@@ -520,7 +537,9 @@ def supervise(root, reg, card, panes, box, screen, *, now=None, deadline=None):
                 custody.save(record)
             pending.append(record)
         # After receipts: a queue the idle pane no longer shows ends custody.
-        _end_custody(custody, pending, panes, card.pane, screen, phase='dequeue')
+        # An idle composer cannot discharge an unreadable native receipt.
+        _end_custody(custody, [r for r in pending if r['id'] not in unknown_receipts],
+                     panes, card.pane, screen, phase='dequeue')
         pending = [r for r in pending if r['state'] not in TERMINAL]
 
     # ONE recovery attempt per retained body; never type into a queued, busy,
