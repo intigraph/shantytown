@@ -1446,6 +1446,13 @@ directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
 unexpected symlinks, changed source files and conflicting archives retain it for a later
 reap pass. The provisioned top-level `auth.json` symlink is removed as a leaf;
 its target is never read, archived, counted or removed, even if the link is broken.
+Codex SDK dispatch symlinks are also removed as leaves, only at
+`tmp/arg0/codex-arg0<suffix>/` with the names `apply_patch`, `applypatch`,
+`codex-linux-sandbox` or `codex-execve-wrapper`. Their absolute link text must
+name `worker/packages/standalone/releases/<release>/bin/codex` under the same
+Codex settings root, with one release component and no `.` or `..` segments.
+The inventory uses `lstat` and `readlink` without inspecting the destination;
+unknown names, locations and foreign targets still retain the home.
 After detach and the final holder scan, the complete home inventory must still
 match the archived snapshot (allowing only the root ctime change from rename).
 A newly created session retains the home and restores its original name.
