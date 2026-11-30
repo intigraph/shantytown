@@ -134,6 +134,9 @@ def purge_build_caches(dest, *, git) -> list[str]:
         # debris: the same proof teardown demands (#765, aegis-g68w.32).
         if not ((cache / "CACHEDIR.TAG").is_file() or (dest / "Cargo.toml").is_file()):
             continue
+        from .event_cleanup import in_use
+        if in_use(cache) is not False:
+            continue
         _shutil.rmtree(cache, ignore_errors=True)
         if not cache.exists():
             removed.append(name)

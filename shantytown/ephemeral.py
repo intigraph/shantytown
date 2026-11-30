@@ -3075,11 +3075,7 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
     dest = Path(ws)
     shared = rec.get("worktree_of")
     if not shared:
-        scratch = ledger_dir(root) / "scratch"
-        if scratch in dest.parents:
-            shutil.rmtree(dest, ignore_errors=True)
-            return "removed"
-        return "kept (not st's scratch)"
+        return 'kept (not git-backed): ' + str(dest)
     if dest.is_symlink():
         return f"kept (symlink): {dest}"
     common = git('-C', str(dest), 'rev-parse', '--path-format=absolute', '--git-common-dir')
@@ -3090,15 +3086,12 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or Path(common.stdout.strip()).resolve() != Path(source.stdout.strip()).resolve()
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
-    if worktree_holds_work(dest, git=git):
-        cleared = clear_ignored_cargo_targets(dest, git=git)
-        note = f"; cleared {len(cleared)} ignored cargo target/" if cleared else ""
-        return f"kept (holds work): {dest}{note}"
-    r = git("-C", shared, "worktree", "remove", "--force", str(dest))
-    if r.returncode != 0:
-        return f"kept (git worktree remove failed: {(r.stderr or '').strip()[:120]})"
-    git("-C", shared, "branch", "-D", f"wt/{rec['name']}")
-    return "removed"
+    from . import event_cleanup
+    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git)
+    if not dest.exists():
+        return 'removed'
+    return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
+
 
 
 def _try_remove_workspace(rec: dict, root, git=_git) -> str:
@@ -3217,6 +3210,12 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             owned = dict(entry, name=name)
             results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
         rec['worktree_teardowns'] = results
+        # Exact external owner declarations also apply to scratch-only jobs.
+        from . import event_cleanup
+        try:
+            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            rec['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
         rec["state"] = DONE
         rec["settings_teardown"] = retire_settings(root, rec)
         rec["torn_down_at"] = time.time() if now is None else now
@@ -3335,28 +3334,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                     write(root, rec)
                 if result in ("retired", "would retire") or result.startswith("kept"):
                     out.append(f"{rec['name']}: settings {result}")
-            # Jobs torn down before teardown purged build caches still hold
-            # them on the worktree filesystem (aegis-xa6w). DONE is the proof the
-            # job is over; "kept (holds work)" is the proof the tree's identity
-            # was verified as this job's own when it was kept.
-            ws = rec.get("workspace")
-            if (str(rec.get("workspace_teardown", "")).startswith("kept (holds work)")
-                    and not rec.get("build_cache_purged") and ws and Path(ws).is_dir()
-                    and not Path(ws).is_symlink()):
-                if dry_run:
-                    if any((Path(ws) / n).is_dir() for n in disk_build_caches()):
-                        out.append(f"{rec['name']}: would purge build caches in {ws}")
-                    continue
-                try:
-                    from . import disk
-                    purged = disk.purge_build_caches(ws, git=_git)
-                except (OSError, subprocess.SubprocessError) as exc:
-                    out.append(f"{rec['name']}: build cache purge uncertain ({type(exc).__name__})")
-                    continue
-                rec["build_cache_purged"] = purged
-                write(root, rec)
-                if purged:
-                    out.append(f"{rec['name']}: purged {', '.join(purged)}/ in {ws}")
+            # Build storage is reclaimed at the completion event, not by a
+            # later DONE-ledger sweep: that sweep could discard the newest
+            # warm target or output reused by another process (t8x).
     for rec in live(root):
         name = rec["name"]
         if rec["state"] == ENDING:

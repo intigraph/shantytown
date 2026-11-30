@@ -14316,6 +14316,14 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
         rc, performed = _perform_cycle_locked(a, card, agent_name, session, panes,
                                               runtime, chosen, verdict)
         if rc == OK:
+            # Event-bound, own roots only. Never remove the primary workspace.
+            from . import event_cleanup
+            try:
+                event_cleanup.cleanup(a.root, agent_name,
+                    _agent_trees(a, card, sweep=True), primary=[card.workspace] if getattr(card, "workspace", None) else [],
+                    trigger='cycle')
+            except (OSError, ValueError, WorkspaceError) as error:
+                print(f"cleanup cycle retained storage: {type(error).__name__}")
             # Cleared INSIDE the lock, so a second server (tend and the --self
             # waiter) that was waiting on it sees no request and stands down.
             # ANY performed cycle serves the request, including an operator's

@@ -1,0 +1,277 @@
+"""Event-bound reclamation of declared, regenerable storage.
+
+No global sweep. Unknown Git/process state always retains storage. A primary
+checkout is never removed. External targets require an explicit owner/repo row.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
+
+
+def git(*args):
+    return subprocess.run(['git', *map(str, args)], capture_output=True, text=True, timeout=30)
+
+
+def inside(path, root):
+    return path == root or root in path.parents
+
+
+def real_directory(path):
+    path = Path(path).absolute()
+    return '..' not in path.parts and path.is_dir() and all(not p.is_symlink() for p in (path, *path.parents))
+
+
+def allocated(path):
+    """Allocated bytes, matching du; never follow links or cross mounts."""
+    device = path.stat().st_dev
+    seen = set()
+    total = 0
+    def unreadable(error):
+        raise error
+    for folder, dirs, files in os.walk(path, followlinks=False, onerror=unreadable):
+        for p in [Path(folder), *(Path(folder) / f for f in files)]:
+            st = p.lstat()
+            if st.st_dev != device:
+                raise ValueError('nested filesystem')
+            key = (st.st_dev, st.st_ino)
+            if key not in seen:
+                total += st.st_blocks * 512
+                seen.add(key)
+        for d in dirs:
+            p = Path(folder) / d
+            if p.is_symlink() or p.stat().st_dev != device:
+                raise ValueError('nested link or filesystem')
+    return total
+
+
+def in_use(path, proc=Path('/proc')):
+    """True/False/None: cwd and open-fd proof, not a process-name guess."""
+    if not proc.is_dir():
+        return None
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            links = [process / 'cwd', *(process / 'fd').iterdir()]
+            for link in links:
+                try:
+                    target = Path(os.readlink(link).removesuffix(' (deleted)'))
+                except FileNotFoundError:
+                    continue
+                if target.is_absolute() and inside(target, path):
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+    return False
+
+
+def ignored_directories(tree, run=git):
+    result = run('-C', tree, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory')
+    if result.returncode:
+        raise ValueError('ignored inventory unreadable')
+    for rel in result.stdout.split('\0'):
+        p = tree / rel.rstrip('/')
+        if not rel or p.name not in DERIVED or not real_directory(p) or not inside(p, tree) or p == tree:
+            continue
+        tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
+        if tracked.returncode or tracked.stdout:
+            continue
+        yield p
+
+
+def tree_refusal(tree, run=git, *, fetch=True):
+    listing = run('-C', tree, 'worktree', 'list', '--porcelain')
+    if listing.returncode:
+        return 'worktree inventory unreadable'
+    entries = listing.stdout.split('\n\n')
+    entry = next((e for e in entries if e.splitlines() and e.splitlines()[0] == f'worktree {tree}'), None)
+    if entry is None or '\nlocked' in entry:
+        return 'unregistered or locked worktree'
+    stash = run('-C', tree, 'stash', 'list')
+    if stash.returncode or stash.stdout.strip():
+        return 'stash present or unreadable'
+    state = run('-C', tree, 'status', '--porcelain', '--ignored', '--untracked-files=all')
+    if state.returncode or any(not line.startswith('!! ') for line in state.stdout.splitlines()):
+        return 'dirty or untracked work, or unreadable status'
+    peers = run('-C', tree, 'remote')
+    if peers.returncode or not peers.stdout.strip():
+        return 'no configured remote'
+    if fetch:
+        fetched = run('-C', tree, 'fetch', '--all')
+        if fetched.returncode:
+            return 'remote refresh failed'
+    remote = run('-C', tree, 'branch', '-r', '--contains', 'HEAD')
+    if remote.returncode or not remote.stdout.strip():
+        return 'HEAD not backed by a fetched remote'
+    return ''
+
+
+def policy(root, owner):
+    path = Path(root) / 'cleanup.json'
+    if not path.exists():
+        return {'targets': [], 'keep': []}
+    if path.is_symlink():
+        raise ValueError('cleanup policy symlink')
+    data = json.loads(path.read_text())
+    if data.get('version') != 1:
+        raise ValueError('unknown cleanup policy version')
+    row = data.get('owners', {}).get(owner, {})
+    targets, keep = row.get('targets', []), row.get('keep', [])
+    if not isinstance(targets, list) or not isinstance(keep, list):
+        raise ValueError('invalid owner cleanup declaration')
+    for t in targets:
+        if set(t) != {'path', 'repo'} or not all(isinstance(v, str) and Path(v).is_absolute() for v in t.values()):
+            raise ValueError('external target needs exact absolute path and repo')
+    if any(not isinstance(k, str) or not Path(k).is_absolute() for k in keep):
+        raise ValueError('keep paths must be absolute')
+    return {'targets': targets, 'keep': keep}
+
+
+def metrics(root):
+    path = Path(root) / 'cleanup' / 'bytes.json'
+    try:
+        totals = json.loads(path.read_text()) if path.exists() else {}
+        totals = {t: int(totals.get(t, 0)) for t in ('cycle', 'ephemeral')}
+        if any(v < 0 for v in totals.values()):
+            raise ValueError('negative total')
+    except (OSError, ValueError, TypeError, AttributeError):
+        return '# cleanup counter unavailable; totals unknown\n'
+    return '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
+        f'st_cleanup_bytes_freed_total{{trigger="{t}"}} {int(totals.get(t, 0))}\n'
+        for t in ('cycle', 'ephemeral'))
+
+
+def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print):
+    """Only caller-declared own trees, plus exact configured owner targets.
+
+    Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
+    Caller must prove the lifecycle boundary; no periodic caller is installed.
+    """
+    busy = in_use if busy is None else busy
+    rows = []
+    state = Path(root) / 'cleanup'
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            cfg = policy(root, owner)
+            trees = list(dict.fromkeys(Path(p).absolute() for p in trees if p))
+            primary = {Path(p).absolute() for p in primary if p}
+            keep = {Path(p).absolute() for p in cfg['keep']}
+            # External targets are never inferred from basename, age or a global
+            # cargo directory. Keep the newest declared target per repository.
+            groups = {}
+            registered = set()
+            for target in cfg['targets']:
+                p = Path(target['path'])
+                if real_directory(p):
+                    common = run('-C', target['repo'], 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                    if common.returncode == 0 and common.stdout.strip():
+                        groups.setdefault(common.stdout.strip(), []).append(p)
+                        registered.add(p)
+            candidates = []
+            for tree in trees:
+                if real_directory(tree):
+                    listing = run('-C', tree, 'worktree', 'list', '--porcelain')
+                    entry = next((e for e in listing.stdout.split('\n\n')
+                                  if e.splitlines() and e.splitlines()[0] == f'worktree {tree}'), '')
+                    if listing.returncode or not entry or '\nlocked' in entry:
+                        rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
+                        continue
+                    candidates.extend((p, 'ignored build output') for p in ignored_directories(tree, run))
+            for target in cfg['targets']:
+                p, repo = Path(target['path']), Path(target['repo'])
+                if (p in registered and real_directory(p) and real_directory(repo) and p != repo
+                        and not inside(repo, p) and (p / 'CACHEDIR.TAG').is_file()
+                        and not (p / 'CACHEDIR.TAG').is_symlink()):
+                    candidates.append((p, 'declared cargo target'))
+            # In-tree Cargo targets participate in the same per-repository
+            # warm policy as external targets; other derived output is disposable.
+            for tree in trees:
+                if not real_directory(tree):
+                    continue
+                common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                if common.returncode:
+                    continue
+                for path, _ in candidates:
+                    if path.name == 'target' and inside(path, tree):
+                        groups.setdefault(common.stdout.strip(), []).append(path)
+            for targets in groups.values():
+                keep.add(max(targets, key=lambda p: p.stat().st_mtime_ns))
+            for path, reason in dict(candidates).items():
+                if any(inside(path, k) or inside(k, path) for k in keep):
+                    rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
+                    continue
+                use = busy(path)
+                if use is not False:
+                    rows.append(dict(path=str(path), bytes=0, reason='in use' if use else 'process state unknown'))
+                    continue
+                size = allocated(path)
+                # A second observation immediately before removal; uncertain
+                # process reads never count as an idle target.
+                if busy(path) is not False:
+                    rows.append(dict(path=str(path), bytes=0, reason='use changed or unknown'))
+                    continue
+                shutil.rmtree(path)
+                rows.append(dict(path=str(path), bytes=size, reason=reason))
+            for tree in trees:
+                if not real_directory(tree):
+                    continue
+                if tree in primary or not (tree / '.git').is_file():
+                    rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))
+                    continue
+                refusal = ('contains kept warm target' if any(inside(k, tree) for k in keep)
+                           else tree_refusal(tree, run))
+                if not refusal and busy(tree) is not False:
+                    refusal = 'worktree in use or process state unknown'
+                if refusal:
+                    rows.append(dict(path=str(tree), bytes=0, reason=refusal))
+                    continue
+                size = allocated(tree)
+                # --force is needed for ignored files only. No branch deletion;
+                # clean status, stash and remote proof above precede it.
+                common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                if common.returncode or not common.stdout.strip():
+                    rows.append(dict(path=str(tree), bytes=0, reason='common repository unknown'))
+                    continue
+                refusal = tree_refusal(tree, run, fetch=False)
+                if refusal or busy(tree) is not False:
+                    rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
+                    continue
+                result = run('-C', tree, 'worktree', 'remove', '--force', str(tree))
+                if result.returncode:
+                    rows.append(dict(path=str(tree), bytes=0, reason='git removal refused'))
+                    continue
+                run('--git-dir', common.stdout.strip(), 'worktree', 'prune')
+                rows.append(dict(path=str(tree), bytes=size, reason='clean remote-backed worktree'))
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+            rows.append(dict(path=str(root), bytes=0, reason='cleanup unknown: ' + type(error).__name__))
+        with (state / 'events.jsonl').open('a') as receipt:
+            for row in rows:
+                receipt.write(json.dumps(dict(at=time.time(), trigger=trigger, owner=owner, **row)) + '\n')
+            receipt.flush()
+            os.fsync(receipt.fileno())
+        for row in rows:
+            log(f"cleanup {trigger}: {row['path']} bytes={row['bytes']} {row['reason']}")
+        counter = state / 'bytes.json'
+        try:
+            totals = json.loads(counter.read_text()) if counter.exists() else {}
+            totals[trigger] = int(totals.get(trigger, 0)) + sum(r['bytes'] for r in rows)
+            fd, tmp = tempfile.mkstemp(dir=state)
+            with os.fdopen(fd, 'w') as output:
+                json.dump(totals, output)
+            os.replace(tmp, counter)
+        except (OSError, ValueError, TypeError):
+            log('cleanup counter unavailable; no invented total')
+    return rows
