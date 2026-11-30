@@ -8,6 +8,57 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.24.0](https://github.com/intigraph/shantytown/compare/v0.23.0...v0.24.0) (2026-11-30)
+
+
+### Features
+
+* **cleanup:** reclaim safe owned storage at lifecycle events ([#899](https://github.com/intigraph/shantytown/issues/899)) ([f1c166a](https://github.com/intigraph/shantytown/commit/f1c166ab9f338b4e73fd7b6210f9e980c97bff5b))
+* **ephemeral:** add controller-bound PR and CI log reads ([#876](https://github.com/intigraph/shantytown/issues/876)) ([aa4db18](https://github.com/intigraph/shantytown/commit/aa4db18b87120b98c176463f79585aa554e74945))
+* **ephemeral:** per-harness operator JobSpec override (by_harness) ([#890](https://github.com/intigraph/shantytown/issues/890)) ([58550ba](https://github.com/intigraph/shantytown/commit/58550ba82950e002940db8c87d6df3bfc03b2270))
+* **ephemeral:** per-repository job bounds ([#887](https://github.com/intigraph/shantytown/issues/887)) ([efbb84d](https://github.com/intigraph/shantytown/commit/efbb84d707612dfca0fa21faa2ae21c0056ad384))
+* **ephemeral:** record every guarded-merge gate decision on the job record ([#883](https://github.com/intigraph/shantytown/issues/883)) ([2efb304](https://github.com/intigraph/shantytown/commit/2efb304dfff5a98f94c49cdc1a1c818bc3a31ed8))
+* **ephemeral:** recruit triage for old and unhealthy PRs during event drain ([#863](https://github.com/intigraph/shantytown/issues/863)) ([a5adaf9](https://github.com/intigraph/shantytown/commit/a5adaf9209198aa5722fd7257a32385539cdb85d))
+* **grants:** observe-only grant resolution, job briefing and st work grant ([#875](https://github.com/intigraph/shantytown/issues/875)) ([f80c784](https://github.com/intigraph/shantytown/commit/f80c784c7c5233bf8a96029915f7666a6d4de90d))
+* **incident-task:** admit one task per frozen fix seed ([#873](https://github.com/intigraph/shantytown/issues/873)) ([b145f78](https://github.com/intigraph/shantytown/commit/b145f78b81556220acda7e0171e7c2e6ae79f429))
+* **incident:** freeze controller fix scope against execution receipts ([#878](https://github.com/intigraph/shantytown/issues/878)) ([2fd20c3](https://github.com/intigraph/shantytown/commit/2fd20c32d551d625a7042ea6c8e6dc705b28e9a3))
+* **plate:** break explicit rank ties with operator directive evidence ([#841](https://github.com/intigraph/shantytown/issues/841)) ([0d3f638](https://github.com/intigraph/shantytown/commit/0d3f638a6f7ae77c0d3ff466c3f98ad684f673f9))
+* **queue:** observe dispatch order without refusing ([#872](https://github.com/intigraph/shantytown/issues/872)) ([6334450](https://github.com/intigraph/shantytown/commit/6334450bd08f709605d6f3fb3789644db8736af6))
+* resolve pinned job definitions from Quipu behind explicit cutover ([#894](https://github.com/intigraph/shantytown/issues/894)) ([e912600](https://github.com/intigraph/shantytown/commit/e9126001096226a2ef4e7354aacd6781a3e0d987))
+
+
+### Bug Fixes
+
+* **anchor:** retain ephemeral job seed attribution ([#869](https://github.com/intigraph/shantytown/issues/869)) ([48f20c6](https://github.com/intigraph/shantytown/commit/48f20c6eaf82f0c32221520deefcabfa9f918bbd))
+* **auto-merge:** protect Quipu CI classifier authority inputs ([#861](https://github.com/intigraph/shantytown/issues/861)) ([8928709](https://github.com/intigraph/shantytown/commit/892870921dc707910570332ff15044a7468eaf89))
+* **codex:** preserve identical standalone current links ([#898](https://github.com/intigraph/shantytown/issues/898)) ([3cde31b](https://github.com/intigraph/shantytown/commit/3cde31bfcef8ddcc24a5c27174e606c1a06f1b60))
+* **crew:** count actionable plate assignments and show waits ([#889](https://github.com/intigraph/shantytown/issues/889)) ([21a0d58](https://github.com/intigraph/shantytown/commit/21a0d5897ca8473a378890a20e15ecc574c53ab0))
+* **crew:** enforce capacity when releasing external waits ([#895](https://github.com/intigraph/shantytown/issues/895)) ([906ee0c](https://github.com/intigraph/shantytown/commit/906ee0c5d6dc93672ab281f74940c8ca6bb1b04f))
+* **cycle:** bound quiet shell waits and preserve refusal advice ([#891](https://github.com/intigraph/shantytown/issues/891)) ([fd98b3c](https://github.com/intigraph/shantytown/commit/fd98b3c033956f3a3b24ba50d7e9910faf770676))
+* **delivery:** read retained native receipts by exact ID ([#897](https://github.com/intigraph/shantytown/issues/897)) ([d5c7470](https://github.com/intigraph/shantytown/commit/d5c7470a2a13c1501868449f247ca976538fdc32))
+* **directives:** resolve trusted Camayoc declared directives ([#874](https://github.com/intigraph/shantytown/issues/874)) ([7bd6db8](https://github.com/intigraph/shantytown/commit/7bd6db868de7c054fccf46932926c6e2558dad43))
+* **ephemeral:** admit a task job whose by_harness override selects no MCP servers ([#903](https://github.com/intigraph/shantytown/issues/903)) ([c493155](https://github.com/intigraph/shantytown/commit/c493155251c4376f346e7ed976a529b5fb784809))
+* **ephemeral:** archive sessions and reap ended Codex homes ([#892](https://github.com/intigraph/shantytown/issues/892)) ([b167bd1](https://github.com/intigraph/shantytown/commit/b167bd198c0268270aa46addc630d4c96c287a03))
+* **ephemeral:** declare the task before job work tools ([#882](https://github.com/intigraph/shantytown/issues/882)) ([33e35aa](https://github.com/intigraph/shantytown/commit/33e35aa2c8968f73a9f018295ca797cb03639f44))
+* **ephemeral:** job-local runtime, ansible and uv dirs; name st's interpreter for validation ([#884](https://github.com/intigraph/shantytown/issues/884)) ([a2e1e76](https://github.com/intigraph/shantytown/commit/a2e1e76ad4292de78c75edfff3616f5dfb82073c))
+* **ephemeral:** publish a task repair from any local branch except main ([#885](https://github.com/intigraph/shantytown/issues/885)) ([a0e2ba6](https://github.com/intigraph/shantytown/commit/a0e2ba6a709c10b4995dd638dc74c74e4e2eca2d))
+* **ephemeral:** queue attended approvals and track existing directives ([#862](https://github.com/intigraph/shantytown/issues/862)) ([41f09a4](https://github.com/intigraph/shantytown/commit/41f09a42972705168a93e42844391c715471041d))
+* **ephemeral:** record guarded merge gate decisions ([b167bd1](https://github.com/intigraph/shantytown/commit/b167bd198c0268270aa46addc630d4c96c287a03))
+* **ephemeral:** record guarded merge gate decisions ([2efb304](https://github.com/intigraph/shantytown/commit/2efb304dfff5a98f94c49cdc1a1c818bc3a31ed8))
+* **ephemeral:** retain bounded native exit diagnostics ([#871](https://github.com/intigraph/shantytown/issues/871)) ([684137e](https://github.com/intigraph/shantytown/commit/684137e03926eb5b6a74eefade20908cdf36077a))
+* **ephemeral:** retry an unobserved Codex job start once when provably undelivered ([#886](https://github.com/intigraph/shantytown/issues/886)) ([96285ee](https://github.com/intigraph/shantytown/commit/96285eed624e8bc581bf850cb7014a8e54321e86))
+* **events:** admit bounded external thread drafting actions ([#901](https://github.com/intigraph/shantytown/issues/901)) ([858f9af](https://github.com/intigraph/shantytown/commit/858f9afbf631426ae9b847db3c0d99f3a053edfa))
+* **haul:** respect external blocker gates for active work ([#893](https://github.com/intigraph/shantytown/issues/893)) ([7478795](https://github.com/intigraph/shantytown/commit/74787950df815405bd98278ca8e16632696f451a))
+* **jobs:** validate committed source without projected kit ([#864](https://github.com/intigraph/shantytown/issues/864)) ([926163e](https://github.com/intigraph/shantytown/commit/926163e3f81a2b56205c04f101278f1cc2942176))
+* **plate:** revert directive rank tie-break that raised Quipu seeds timeouts ([#877](https://github.com/intigraph/shantytown/issues/877)) ([8b37d24](https://github.com/intigraph/shantytown/commit/8b37d24869ebd6c4bc8b442e898453177b5920ca))
+* **publication:** allow repairs from pinned PR branches ([#866](https://github.com/intigraph/shantytown/issues/866)) ([b65fe33](https://github.com/intigraph/shantytown/commit/b65fe33d1ccef0fe7acfd7ad0885ede8510a9117))
+* **retention:** admit bounded Codex SDK arg0 links ([#896](https://github.com/intigraph/shantytown/issues/896)) ([80e95c1](https://github.com/intigraph/shantytown/commit/80e95c170a7088eb32e1ce267aaf8d49eb43394c))
+* **retention:** classify protected user managers exactly ([#900](https://github.com/intigraph/shantytown/issues/900)) ([baad109](https://github.com/intigraph/shantytown/commit/baad10994865388315ec923b4a555bec1d675049))
+* **retention:** classify the protected user manager exactly ([baad109](https://github.com/intigraph/shantytown/commit/baad10994865388315ec923b4a555bec1d675049))
+* **stats:** report bounded audit window coverage ([#867](https://github.com/intigraph/shantytown/issues/867)) ([2bafeb1](https://github.com/intigraph/shantytown/commit/2bafeb15172f6c07b6dc85293e417b79402dc5ac))
+* **tend:** recover refused cycles and retry idle crew wakes ([#879](https://github.com/intigraph/shantytown/issues/879)) ([e4ba61f](https://github.com/intigraph/shantytown/commit/e4ba61f66ab6dae0691233fdfc280f0ff4724609))
+* **verdict:** reconcile operator-pinned signer registrations ([#865](https://github.com/intigraph/shantytown/issues/865)) ([a765a6d](https://github.com/intigraph/shantytown/commit/a765a6d5ccc9d3bf1b5375aacd5e10b4485bc52a))
+
 ## [0.23.0](https://github.com/intigraph/shantytown/compare/v0.22.0...v0.23.0) (2026-11-29)
 
 
