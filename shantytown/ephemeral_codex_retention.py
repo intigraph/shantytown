@@ -29,13 +29,18 @@ def sdk_arg0_link(path, entry, info):
     if not text.startswith('/') or any(part in ('.', '..') for part in text.split('/')):
         return False
     target = Path(text)
-    prefix = path.parent / 'worker/packages/standalone/releases'
-    try:
-        release = target.relative_to(prefix).parts
-    except ValueError:
-        return False
-    return (len(release) == 3 and release[1:] == ('bin', 'codex')
-            and text == str(prefix / release[0] / 'bin/codex'))
+    # Lead-spawned jobs can share the lead SDK; its dispatch leaves are equally
+    # disposable. Keep the same exact layout and never inspect either target.
+    for profile in ('worker', 'lead'):
+        prefix = path.parent / profile / 'packages/standalone/releases'
+        try:
+            release = target.relative_to(prefix).parts
+        except ValueError:
+            continue
+        if (len(release) == 3 and release[1:] == ('bin', 'codex')
+                and text == str(prefix / release[0] / 'bin/codex')):
+            return True
+    return False
 
 
 def snapshot(path):

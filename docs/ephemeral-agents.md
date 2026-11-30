@@ -1457,8 +1457,9 @@ its target is never read, archived, counted or removed, even if the link is brok
 Codex SDK dispatch symlinks are also removed as leaves, only at
 `tmp/arg0/codex-arg0<suffix>/` with the names `apply_patch`, `applypatch`,
 `codex-linux-sandbox` or `codex-execve-wrapper`. Their absolute link text must
-name `worker/packages/standalone/releases/<release>/bin/codex` under the same
-Codex settings root, with one release component and no `.` or `..` segments.
+name either `worker/packages/standalone/releases/<release>/bin/codex` or
+`lead/packages/standalone/releases/<release>/bin/codex` under the same Codex
+settings root, with one release component and no `.` or `..` segments.
 The inventory uses `lstat` and `readlink` without inspecting the destination;
 unknown names, locations and foreign targets still retain the home.
 After detach and the final holder scan, the complete home inventory must still
