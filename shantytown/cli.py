@@ -5175,14 +5175,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec['worktree_of'] = str(shared) if shared else None
             elif shared is not None:
                 from .workspace import ensure_worktree
-                rec["workspace"] = ensure_worktree(shared, rec["name"])
+                # Persist ownership before Git or settings provisioning can fail.
+                # This block already holds the spawn ledger lock.
+                rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
                 rec["worktree_of"] = str(shared)
+                rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
+                eph.write(a.root, rec)
+                rec["workspace"] = ensure_worktree(shared, rec["name"])
             else:
                 scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
                 scratch.mkdir(parents=True, exist_ok=True)
                 rec["workspace"] = str(scratch)
-            # Attended jobs get their exact per-job allowlist (aegis-e579 B)
-            # before the ledger: a refusal here leaves nothing to tear down.
+            # Attended jobs get their exact per-job allowlist (aegis-e579 B).
+            # Git destinations already have a receipt if this step fails.
             written = eph.write_attended_settings(rec, unattended=unattended)
             if rec.get("harness") == "codex":
                 # The Codex spelling of the same allowlist, in the job's own

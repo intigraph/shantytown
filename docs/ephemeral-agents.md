@@ -1854,3 +1854,19 @@ one-shot exact-main CI reads for commits they landed themselves in internal repo
 there is no CI watch loop or Quipu/seeds polling. Pending CI alone is not BLOCKED:
 report completed work with the outstanding handoff. Red CI that cannot be fixed,
 a required policy gate, or a human gate can justify BLOCKED.
+
+### Recovering missed job worktrees
+
+The launcher persists the initial Git worktree destination before creating it,
+so failed provisioning also leaves a cleanup receipt. Reap additionally scans
+configured worktree storage and the workspace roots for ephemeral job trees,
+including completed jobs with no checkout or teardown entries. `--reap --dry-run`
+reports these as orphan worktrees without removing them or changing the ledger.
+
+Removal requires a completed ledger record, absent pane and crew card, the
+expected job branch and registered Git source, no stash or source changes,
+verified projected kit bytes, and no process using the tree. A fresh fetch must
+prove HEAD reachable from origin's default branch, or every divergent patch
+already landed there (including cherry-picks). Unknown checks retain the tree;
+no ledger record also means retain. Reap records successful removals in the job's
+worktree teardown entries. It does not delete branches.

@@ -3458,7 +3458,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     `prompting(pane)` says whether the pane waits on an approval prompt (True),
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
-    out = []
+    from .ephemeral_worktrees import reap_worktrees
+    out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
     # Repair configurations left by older teardown versions. Keep the same
     # ledger lock as teardown/provisioning; never sweep arbitrary settings.
     with lock(root):
