@@ -1753,12 +1753,14 @@ existing admission rules.
 A Codex task job's tool shells get owner-only (0700) directories inside the job's own
 worktree scratch, `<worktree>/.work/job-env/`, which is excluded from the clean-tree
 check. `XDG_RUNTIME_DIR` is `run/`, `ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` are
-`ansible-local/` and `ansible-remote/`, and `UV_CACHE_DIR` is `uv-cache/`. Inside the
+`ansible-local/` and `ansible-remote/`, `UV_CACHE_DIR` is `uv-cache/`, `CARGO_HOME` is `cargo/`, `GOCACHE` is `go-cache/`,
+and `TMPDIR` is `tmp/`. Cargo fetches into its private registry using the existing sandbox
+network policy; it does not write the shared registry. Inside the
 workspace-write sandbox, `/run/user/<uid>`, `~/.ansible/tmp` and `~/.cache/uv` read as
 read-only, so tests needing a runtime dir, goldblum's pre-push ansible-lint and `uv` all
 failed before the work could be checked. The directories reach tool shells only, through
 `shell_environment_policy.set`; Codex's own process, `CODEX_HOME` and socket are unchanged,
-and no writable root is added. The daemon start line accepts exactly these four keys
+and no writable root is added. The daemon start line accepts exactly these seven keys
 with a path under `.work/job-env/`; any other value refuses the launch.
 
 The task briefing names `uv run --no-project --with-editable . --with '.[test]' python -m
@@ -1824,3 +1826,17 @@ Queue admission reports pending latency, and missing/future timestamps remain
 unknown. Source support does not enable an emitter, change a producer pin, or
 arm a drain schedule. Activation and natural event -> job -> verdict/latency
 acceptance require the separate operator deployment lane.
+
+
+Job briefs carry the newest three comments from the item's assignee, their lead,
+or the administrator, newest first, with at most 2400 UTF-8 bytes of text each.
+These comments supersede older item notes where they conflict; unreadable comments
+remain UNKNOWN. This bounded read happens once at spawn.
+
+Worker verdict guidance treats advisory stats/task-order UNKNOWN and Quipu NO CONTEXT
+as observations to record while continuing. A refused optional read is preserved and
+skipped. Required-action refusals remain gates. Tasks may use already authorized,
+one-shot exact-main CI reads for commits they landed themselves in internal repositories;
+there is no CI watch loop or Quipu/seeds polling. Pending CI alone is not BLOCKED:
+report completed work with the outstanding handoff. Red CI that cannot be fixed,
+a required policy gate, or a human gate can justify BLOCKED.
