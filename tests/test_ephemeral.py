@@ -3807,3 +3807,49 @@ def test_job_worktree_inventory_scans_configured_roots_and_avoids_symlinks(
         (root / 'project-wt' / 'persistent-worker').mkdir()
     (roots[0] / 'linked-wt').symlink_to(roots[2] / 'project-wt', target_is_directory=True)
     assert set(scanner()) == set(expected)
+
+
+@pytest.mark.parametrize('foreign_shadow', [False, True])
+def test_codex_spawn_with_repository_owned_mcp(codex_store, monkeypatch, foreign_shadow):
+    from shantytown import provision
+    root, panes, launched, cfg, seen = codex_store
+    src = cli._resolve_repo('o/n')
+    repository_mcp = '{"mcpServers": {"repository": {"command": "repo-tool"}}}\n'
+    (src / '.mcp.json').write_text(repository_mcp)
+    _git('add', '.mcp.json', cwd=src)
+    _git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'repository MCP', cwd=src)
+    if foreign_shadow:
+        (src / '.shantytown-mcp.json').write_text('{}')
+        _git('add', '.shantytown-mcp.json', cwd=src)
+        _git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'foreign shadow', cwd=src)
+    templates = root / 'provision'
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({
+        'mcpServers': {'bobbin': {'command': 'bobbin', 'args': ['serve']}}}))
+
+    def equipped_launch(a, card, panes_, runtime):
+        ws = Path(card.workspace)
+        assert not (ws / '.shantytown-mcp.json').exists()
+        provision.provision(card, root, settings_path=cfg)
+        rec = eph.read(root, card.name)
+        assert eph.trust_surface_refusal(rec, expected_servers=['bobbin']) == ''
+        assert (ws / '.mcp.json').read_text() == repository_mcp
+        assert json.loads((ws / '.shantytown-mcp.json').read_text())['mcpServers']
+        launched.append(card)
+        panes_.new_session(card.pane)
+        a._startup_delivered = True
+        return cli.OK
+
+    monkeypatch.setattr(cli, '_launch', equipped_launch)
+    result = _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1')
+    [rec] = eph.records(root)
+    if foreign_shadow:
+        assert result == cli.REFUSED
+        assert not launched
+        assert rec['state'] == eph.DONE
+        assert rec['result']['verdict'] == 'failed'
+        assert 'repository-owned' in rec['result']['summary']
+    else:
+        assert result == cli.OK
+        assert rec['state'] == eph.LIVE
+        assert len(launched) == 1
