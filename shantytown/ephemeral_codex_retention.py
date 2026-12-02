@@ -11,7 +11,61 @@ from pathlib import Path
 import shutil
 import stat
 
-from .codex_retention import Refused, owned, process_paths, process_read, referenced
+from .codex_retention import (Refused, exited, owned, process_paths, process_read,
+                              process_start, referenced)
+import subprocess
+
+# Boot time has whole-second resolution and birth time is read separately, so an
+# unreadable process must have started this long before the home was created.
+START_MARGIN = 2.0
+
+
+class Readers(set):
+    """Readable holder paths, plus the start time of each unreadable process."""
+
+    def __init__(self, paths=(), started=None, denied=None):
+        super().__init__(paths)
+        self.started = dict(started or {})
+        self.denied = dict(denied or {})
+
+
+def home_birth(path):
+    """Filesystem birth time of `path`, or None when the kernel cannot say.
+
+    Python exposes no statx birth time here; coreutils does. 0 or any failure
+    means UNKNOWN, which keeps the home.
+    """
+    try:
+        out = subprocess.run(['stat', '--format=%W', '--', str(path)], capture_output=True,
+                             text=True, timeout=10, check=True).stdout.strip()
+        birth = int(out)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return birth if birth > 0 else None
+
+
+def held(path, observed):
+    """A readable reference holds the home; so may an unreadable process.
+
+    aegis-6av (sattler ruling D): a process whose files cannot be read, but which
+    started before this home existed, did not inherit it and is not its job;
+    it cannot hold it. One that started after the home's birth, or any process
+    when birth time is unknown, keeps the home as custody-uncertain.
+    """
+    if referenced(path, observed):
+        return True
+    started = getattr(observed, 'started', {})
+    if not started:
+        return False
+    birth = home_birth(path)
+    late = sorted(pid for pid, start in started.items()
+                  if birth is None or start > birth - START_MARGIN)
+    if late:
+        operation, number = observed.denied.get(late[0], ('unknown', 0))
+        why = 'home birth time unknown' if birth is None else 'started after home creation'
+        raise Refused(f'live process inspection unavailable: operation={operation} '
+                      f'pid={late[0]} errno={number} ({why})')
+    return False
 
 
 def sdk_arg0_link(path, entry, info):
@@ -72,28 +126,47 @@ def snapshot(path):
 
 
 def readers(proc=Path('/proc')):
-    """An idle daemon may hold only CODEX_HOME, without an open session file."""
-    paths = process_paths(proc)
+    """An idle daemon may hold only CODEX_HOME, without an open session file.
+
+    Permission-denied processes are returned with their start times rather
+    than refused; `held` judges them per home. A start time that cannot be read
+    refuses here, exactly as the denial did before.
+    """
+    denied = {}
+    paths = process_paths(proc, unreadable=denied)
     for process in proc.iterdir():
         if not process.name.isdigit():
             continue
         try:
             if process.stat().st_uid != os.getuid():
                 continue
-            cwd = process_read(process, 'cwd-readlink', lambda: os.readlink(process / 'cwd'))
+            cwd = process_read(process, 'cwd-readlink', lambda: os.readlink(process / 'cwd'),
+                               denied)
             if cwd is not None:
                 paths.add(cwd)
-            environment = process_read(process, 'environ-read', lambda: (process / 'environ').read_bytes())
+            environment = process_read(process, 'environ-read',
+                                       lambda: (process / 'environ').read_bytes(), denied)
             for entry in (environment or b'').split(b'\0'):
                 if entry.startswith(b'CODEX_HOME='):
                     paths.add(os.fsdecode(entry.split(b'=', 1)[1]))
         except FileNotFoundError:
-            if process.exists():
+            if process.exists() and not exited(process):
                 raise Refused('live holder inspection incomplete') from None
         except OSError as error:
             raise Refused(f'live holder inspection unavailable: operation=stat '
                           f'pid={int(process.name)} errno={error.errno}') from None
-    return paths
+    started = {}
+    for pid, (operation, number) in denied.items():
+        try:
+            started[pid] = process_start(proc / str(pid))
+        except FileNotFoundError:
+            if (proc / str(pid)).exists():
+                raise Refused(f'live process inspection unavailable: operation={operation} '
+                              f'pid={pid} errno={number}') from None
+        except (OSError, ValueError, IndexError, StopIteration):
+            raise Refused(f'live process inspection unavailable: operation={operation} '
+                          f'pid={pid} errno={number}') from None
+    return Readers(paths, started, denied)
 
 
 def digest(path):
@@ -192,17 +265,17 @@ def retire(root, name, *, dry_run=False, observe=None):
         if not shutil.rmtree.avoids_symlink_attacks:
             raise Refused('safe directory removal unavailable')
         before = snapshot(path)
-        if referenced(path, observe()):
+        if held(path, observe()):
             raise Refused('live holder')
         if dry_run:
             return 'would retire'
         archive, hashes = archive_sessions(root, name, path, before)
-        if snapshot(path) != before or referenced(path, observe()):
+        if snapshot(path) != before or held(path, observe()):
             raise Refused('home or live holder changed')
         path.rename(detached)
         try:
             active = observe()
-            if referenced(path, active) or referenced(detached, active):
+            if referenced(path, active) or held(detached, active):
                 raise Refused('live holder after detach')
             # Rename changes only the root directory's ctime. Recheck every
             # entry after the final holder scan so newly created sessions cannot

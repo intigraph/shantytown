@@ -323,6 +323,11 @@ def test_uninspectable_process_keeps_home(tmp_path, codex_process_namespace, fau
         (process / 'exe').symlink_to('/test-python')
         (process / 'maps').write_text('')
         (process / 'maps').chmod(0)
+        # The denial, not a missing entry, is under test; its start time is
+        # unreadable too (no stat), so the home stays custody-uncertain.
+        (process / 'fd').mkdir()
+        (process / 'cwd').symlink_to('/fixture/cwd')
+        (process / 'environ').write_bytes(b'')
     expected = 'incomplete' if fault == 'missing' else 'unavailable'
     assert f'inspection {expected}' in eph.retire_settings(tmp_path, record())
     assert (path / 'auth.json').read_text() == 'private'
@@ -363,7 +368,7 @@ def test_protected_user_manager_identity_and_holder_paths(tmp_path, monkeypatch,
         return read_bytes(entry, *args, **kwargs)
     monkeypatch.setattr(os, "readlink", link)
     monkeypatch.setattr(Path, "read_bytes", read)
-    monkeypatch.setattr(retention, "process_paths", lambda _: shared.process_paths(proc))
+    monkeypatch.setattr(retention, "process_paths", lambda *_a, **k: shared.process_paths(proc, **k))
     if condition != "exact":
         with pytest.raises(retention.Refused, match="operation=exe-readlink") as error:
             retention.readers(proc)
@@ -387,7 +392,7 @@ def test_unknown_holder_permission_error_still_keeps_home(tmp_path, monkeypatch,
     process.mkdir(parents=True)
     (process / "cwd").symlink_to("/fixture/cwd")
     (process / "environ").write_bytes(b"")
-    monkeypatch.setattr(retention, "process_paths", lambda _: set())
+    monkeypatch.setattr(retention, "process_paths", lambda *_a, **_k: set())
     original_link, original_read = os.readlink, Path.read_bytes
     def link(entry, *args, **kwargs):
         if entry == process / "cwd" and operation == "cwd-readlink":
@@ -431,3 +436,123 @@ def test_unknown_home_entry_reports_type_without_private_path(tmp_path, monkeypa
         assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
     finally:
         sock.close()
+
+
+# aegis-6av (sattler ruling D): an unreadable process that started before an
+# ended job's home was created cannot hold that home.
+def _fake_process(proc, pid, start_ticks, state="S"):
+    import os
+    process = proc / str(pid)
+    (process / "fd").mkdir(parents=True)
+    (process / "stat").write_text(f"{pid} (proc) {state} 1 " + " ".join(["0"] * 17)
+                                  + f" {start_ticks} 0 0\n")
+    return process
+
+
+def _btime(proc, boot):
+    (proc / "stat").write_text(f"cpu 0 0 0\nbtime {boot}\n")
+
+
+@pytest.mark.parametrize("started_offset, kept", [(-3600, False), (-1, True), (60, True)])
+def test_unreadable_process_holds_only_homes_born_before_it_started(tmp_path, monkeypatch,
+                                                                     started_offset, kept):
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    birth = 1_800_000_000
+    hz = os.sysconf("SC_CLK_TCK")
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    _btime(proc, birth - 10_000)
+    _fake_process(proc, 4242, (10_000 + started_offset) * hz)
+    observed = retention.Readers(set(), {4242: retention.process_start(proc / "4242")},
+                                 {4242: ("exe-readlink", 13)})
+    monkeypatch.setattr(retention, "home_birth", lambda _path: birth)
+    result = retention.retire(tmp_path, record()["name"], observe=lambda: observed)
+    if kept:
+        assert result == ("kept (Codex home custody uncertain: live process inspection "
+                          "unavailable: operation=exe-readlink pid=4242 errno=13 "
+                          "(started after home creation))")
+        assert path.exists()
+    else:
+        assert result == "retired"
+        assert not path.exists()
+
+
+def test_unknown_home_birth_keeps_the_home_when_any_process_is_unreadable(tmp_path, monkeypatch):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    observed = retention.Readers(set(), {7: 1.0}, {7: ("maps-read", 13)})
+    monkeypatch.setattr(retention, "home_birth", lambda _path: None)
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: observed) == (
+        "kept (Codex home custody uncertain: live process inspection unavailable: "
+        "operation=maps-read pid=7 errno=13 (home birth time unknown))")
+    assert path.exists()
+
+
+def test_a_readable_reference_still_holds_regardless_of_start_times(tmp_path, monkeypatch):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    observed = retention.Readers({str(path / "sessions")}, {}, {})
+    monkeypatch.setattr(retention, "home_birth", lambda _path: 1)
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: observed).startswith("kept")
+    assert path.exists()
+
+
+def test_home_birth_reads_the_filesystem_and_treats_zero_as_unknown(tmp_path, monkeypatch):
+    import subprocess
+    from shantytown import ephemeral_codex_retention as retention
+    birth = retention.home_birth(tmp_path)
+    assert birth is None or birth > 0
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "0\n", ""))
+    assert retention.home_birth(tmp_path) is None
+    def fail(*a, **k):
+        raise subprocess.CalledProcessError(1, a)
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert retention.home_birth(tmp_path) is None
+
+
+def test_readers_records_denied_processes_with_their_start_time(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    _btime(proc, 1000)
+    hz = os.sysconf("SC_CLK_TCK")
+    me = _fake_process(proc, os.getpid(), 5 * hz)
+    (me / "exe").symlink_to("/fixture/executable")
+    (me / "maps").write_text("")
+    (me / "cwd").symlink_to("/fixture/cwd")
+    (me / "environ").write_bytes(b"")
+    other = _fake_process(proc, os.getpid() + 100000, 7 * hz)
+    for name in ("exe", "cwd"):
+        (other / name).symlink_to(f"/fixture/{name}")
+    (other / "maps").write_text("")
+    (other / "environ").write_bytes(b"")
+    original = os.readlink
+    def link(entry, *args, **kwargs):
+        if Path(entry).parent == other:
+            raise PermissionError(13, "PRIVATE payload")
+        return original(entry, *args, **kwargs)
+    monkeypatch.setattr(os, "readlink", link)
+    observed = retention.readers(proc)
+    assert observed.started == {int(other.name): 1007.0}
+    assert observed.denied[int(other.name)] == ("exe-readlink", 13)
+    assert "PRIVATE" not in repr(observed.denied)
+
+
+def test_a_zombie_holds_nothing_but_a_vanishing_live_process_still_refuses(tmp_path, monkeypatch):
+    import os
+    from shantytown import codex_retention
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    _btime(proc, 1000)
+    me = _fake_process(proc, os.getpid(), 1)
+    (me / "exe").symlink_to("/fixture/executable")
+    (me / "maps").write_text("")
+    zombie = _fake_process(proc, os.getpid() + 100000, 1, state="Z")  # no exe: ENOENT
+    assert codex_retention.process_paths(proc) == {"/fixture/executable"}
+    (zombie / "stat").write_text((zombie / "stat").read_text().replace(" Z ", " S "))
+    with pytest.raises(codex_retention.Refused, match="incomplete"):
+        codex_retention.process_paths(proc)
