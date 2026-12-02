@@ -76,6 +76,9 @@ the [repository share](repository-share.md) describe what a release publishes.
 
 ## Evidence records
 
+[Crew lane vocabulary and delivery](crew-lanes.md) records the P1 schema,
+stored query contract and governed installation gates.
+
 The directories `docs/demos/`, `docs/probes/` and `docs/pr-demos/` in the
 [repository](https://github.com/intigraph/shantytown/tree/main/docs) hold
 recorded runs that accompanied individual changes: a script, its output and
