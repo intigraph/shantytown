@@ -1112,8 +1112,7 @@ def test_a_spawn_never_rewrites_the_shared_role_settings(tmp_path):
 def _job_tree(root, name, label):
     repo = root / label
     repo.mkdir()
-    # A second origin/master ref masks the missing-base negative control.
-    _git('init', '-q', '-b', 'main', cwd=repo)
+    _git('init', '-q', cwd=repo)
     (repo / 'tracked.txt').write_text('base\n')
     _git('add', '.', cwd=repo)
     _git('-c', 'user.email=test@example.org', '-c', 'user.name=Test',
@@ -1182,7 +1181,9 @@ def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
     elif output == 'branch':
         _git('switch', '-qc', 'published-work', cwd=tree)
     else:
-        _git('update-ref', '-d', 'refs/remotes/origin/main', cwd=repo)
+        # Cleanup fetches before proving remote reachability, restoring a
+        # deleted tracking ref. An unavailable remote exercises UNKNOWN.
+        _git('remote', 'set-url', 'origin', str(tmp_path / 'missing.git'), cwd=repo)
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     assert tree.is_dir()
     assert done['worktree_teardowns'][0]['result'].startswith('kept (')
