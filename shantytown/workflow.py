@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
+from .ephemeral import is_ephemeral_name
 from .tmux import shell_foreground
 from .protocols import Agent, Panes, WorkItem
 
@@ -53,6 +54,12 @@ class AgentState(Enum):
                             # Down by intent, but UNLIKE retired it may come back —
                             # tend still respawns it. So it is reported as a fact,
                             # never demanded as a fix.
+    EPHEMERAL = "ephemeral" # an ephemeral job. Its work is the JOB, never a
+                            # tracker plate, so "no plate" says nothing about
+                            # whether it is busy. Its lifecycle belongs to the
+                            # job ledger (bounds, reap, ephemeral-result), not
+                            # to this list: never "assign work", never
+                            # "re-dispatch".
 
 
 @dataclass
@@ -174,6 +181,13 @@ def classify(
         ago = None
         if a.retired:
             state = AgentState.RETIRED
+        elif is_ephemeral_name(a.name):
+            # Measured 2026-11-26 and 2026-12-02: every live ephemeral read
+            # "IDLE, empty plate" while it was mid tool call, because a job never
+            # holds a plate. Two working jobs were --retry'd on that signal and
+            # lost their progress. A job's end arrives as ephemeral-result, and
+            # `st agent spawn --reap` owns dead or expired jobs.
+            state = AgentState.EPHEMERAL
         elif a.pane is None:
             state = AgentState.NO_PANE
         elif not panes.exists(a.pane) or shell_foreground(panes, a.pane):
@@ -256,7 +270,7 @@ def _tier(c: Candidate) -> int:
         return 1
     if c.state == AgentState.IDLE:
         return 2
-    return _OMIT            # WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR —
+    return _OMIT            # WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR / EPHEMERAL —
                             # nothing to DO about any of them right now
 
 
