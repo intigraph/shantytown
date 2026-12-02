@@ -76,14 +76,14 @@ class FeedAudit:
                worker: str = "", item: str = "", eligible: bool = False,
                attempted: bool = False, acted_on: bool = False,
                refused: bool = False, reason: str = "", serve_id: str = "",
-               state: str = "") -> None:
+               state: str = "", retry_of: str = "") -> None:
         row = {
             "at": time.time(), "window_id": window_id, "leg": leg,
             "backend": backend, "worker": worker, "item": item,
             "eligible": bool(eligible), "attempted": bool(attempted),
             "acted_on": bool(acted_on), "refused": bool(refused),
             "reason": reason,
-            "serve_id": serve_id, "state": state,
+            "serve_id": serve_id, "state": state, "retry_of": retry_of,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = (json.dumps(row, sort_keys=True) + "\n").encode()
@@ -137,12 +137,14 @@ class FeedAudit:
                             backend=row.get("backend", ""), worker=worker,
                             item=row.get("item", ""), acted_on=True,
                             serve_id=serve_id, state="turn_started",
+                            retry_of=row.get("retry_of", ""),
                             reason="Codex task_started + matching UserMessage marker")
             elif state == "input_sent" and now - float(row.get("at", now)) >= timeout_s:
                 self.record(row.get("window_id", ""), leg="receipt",
                             backend=row.get("backend", ""), worker=worker,
                             item=row.get("item", ""), refused=True,
                             serve_id=serve_id, state=START_UNACKNOWLEDGED,
+                            retry_of=row.get("retry_of", ""),
                             reason="no matching Codex task_started receipt before deadline")
                 unacked.append(serve_id)
             elif state == START_UNACKNOWLEDGED and (serve_id, worker) in receipts:
@@ -150,5 +152,70 @@ class FeedAudit:
                             backend=row.get("backend", ""), worker=worker,
                             item=row.get("item", ""), refused=True,
                             serve_id=serve_id, state="late_turn_started",
+                            retry_of=row.get("retry_of", ""),
                             reason="late receipt cannot revive a terminal serve")
         return unacked
+
+    def rows(self):
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        rows = []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+        return rows
+
+    def recoveries(self, window_id, *, page, threshold=2):
+        """Retain failures until a matching turn, independent of idle census resets.
+
+        A child delivery consumes its parent's retry exactly once. A failed child
+        becomes a new recovery request; late starts clear the worker's episode
+        without pretending the original terminal serve succeeded on time.
+        """
+        from .ephemeral import is_ephemeral_name
+        failures = {}
+        pending = {}
+        retried = set()
+        paged = set()
+        for row in self.rows():
+            worker = row.get("worker", "")
+            if not worker or is_ephemeral_name(worker):
+                continue
+            state = row.get("state")
+            if state == "input_sent" and row.get("retry_of"):
+                retried.add(row["retry_of"])
+            elif state in ("turn_started", "late_turn_started"):
+                failures.pop(worker, None)
+                pending.pop(worker, None)
+                paged.discard(worker)
+            elif state == START_UNACKNOWLEDGED:
+                failures.setdefault(worker, {})[row["serve_id"]] = row
+                pending[worker] = row
+            elif state == "unacked_paged":
+                paged.add(worker)
+        for worker, serves in failures.items():
+            if len(serves) >= threshold and worker not in paged:
+                item = next(reversed(serves.values())).get("item", "")
+                if page(f"START_UNACKNOWLEDGED: {worker}; item {item}; "
+                        f"serve_ids {', '.join(serves)}") is not None:
+                    self.record(window_id, leg="recovery", worker=worker,
+                                item=item, state="unacked_paged", acted_on=True,
+                                reason=", ".join(serves))
+        return {w: row for w, row in pending.items()
+                if row["serve_id"] not in retried}
+
+    def metrics(self):
+        counts = {}
+        for row in self.rows():
+            if row.get("state") == START_UNACKNOWLEDGED:
+                worker = row.get("worker", "")
+                counts.setdefault(worker, set()).add(row["serve_id"])
+        return ''.join('st_feed_start_unacknowledged_total{worker='
+                       + json.dumps(worker) + '} ' + str(len(serves)) + '\n'
+                       for worker, serves in sorted(counts.items()))

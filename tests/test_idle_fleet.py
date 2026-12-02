@@ -600,3 +600,30 @@ def test_claimed_claude_head_retries_after_failed_delivery(
         'billy': 'work-1'}
     assert retry.sweep([]) == ['billy'], 'successful delivery is not a started turn'
     assert claims == ['work-1']
+
+
+def test_unacked_serve_retries_same_active_work_next_tick(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr('shantytown.feed_audit.time.time', lambda: clock[0])
+    audit = FeedAudit(tmp_path)
+    alerter, panes = _hauling_world(tmp_path, monkeypatch, claims=[], audit=audit)
+    alerter._turn_receipts = lambda: set()
+    assert alerter.sweep([]) == ['billy']
+    first = [r for r in audit.rows() if r['state'] == 'input_sent'][0]
+    # A fresh supervisor must recover from durable receipts, even if its ordinary
+    # idle head ledger was lost and the claimed item is now an active anchor.
+    alerter.path.with_name('idle_fleet_work.json').unlink()
+    alerter._bd_in_progress = lambda _: [dict(id='aegis-9', assignee='billy')]
+    alerter._bd_ready = lambda: []
+    clock[0] = 140.0
+    assert alerter.sweep([]) == ['billy']
+    sent = [r for r in audit.rows() if r['state'] == 'input_sent']
+    assert len(sent) == 2
+    assert sent[-1]['retry_of'] == first['serve_id']
+    assert len([p for p, _ in panes.sent if p == 'p-billy']) == 2
+    # The child receipt keeps its original serve link on timeout and on start.
+    clock[0] = 180.0
+    audit.reconcile_turn_starts(set())
+    assert audit.rows()[-1]['retry_of'] == first['serve_id']
+    audit.reconcile_turn_starts({(sent[-1]['serve_id'], 'billy')})
+    assert audit.recoveries('w', page=lambda _: 'admin') == {}

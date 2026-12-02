@@ -274,6 +274,18 @@ retains the episode and count idle for more than 15 minutes. The duty metrics
 exporter publishes `shantytown_crew_idle_ready_over_15m` and its observation
 timestamp; continuously idle ready work also pages after 45 minutes (the 15
 minute threshold plus 30 minutes). Busy observations reset the episode.
+A Codex serve without a matching turn-start receipt after 30 seconds becomes
+`START_UNACKNOWLEDGED`. On the next tend tick, if that crew pane remains idle
+with the same admitted work, tend re-serves that item through the normal input
+and budget gates. Each failed serve gets at most one linked retry; a failed
+retry starts its own recovery. The audit's `retry_of` links re-served input,
+still-unacknowledged receipts, and turn-start receipts to the original serve.
+Two consecutive unacknowledged serves (the alerter's default threshold) page
+the administrator once with worker, item, and serve IDs; failed pages retry.
+A matching turn start, including a late start, clears the recovery episode and
+re-arms paging. Ephemeral jobs are excluded from recovery. The duty exporter
+publishes `st_feed_start_unacknowledged_total{worker}` alongside the existing
+`shantytown_crew_idle_ready_over_15m` gauge.
 This does not relax the waiter's busy-pane or background-task checks.
 The detached waiter uses an interpreter verified by the installed-hook resolver
 and starts from `/`, so a repository directory named `shantytown` in the caller's
