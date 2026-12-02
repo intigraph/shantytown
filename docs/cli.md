@@ -61,7 +61,7 @@ st work                       the item and the board
                               (--weekly DAY HH:MM | --every), Chaski fires it. Cron and
                               interval job files are refused; other <root>/jobs/*.toml
                               files are deprecated; see docs/jobs.md
-  directive [list|mark|dismiss|track|flush]
+  directive [list|mark|dismiss|track|flush|reclassify]
                               operator messages st captured verbatim; mark/track confirm a Directive
   grant [show|assign|clear|stats|replay]
                               unsigned observe-only job grants; see grants.md

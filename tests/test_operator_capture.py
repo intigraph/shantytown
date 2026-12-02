@@ -13,6 +13,11 @@ ONTO = "http://aegis.gastown.local/ontology/"
 SEED = "demo-seed.1"   # any seed id; a real-looking one trips the secret scanner
 
 
+@pytest.fixture(autouse=True)
+def _private_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
 class Writer:
     def __init__(self, fail=0):
         self.calls, self.fail = [], fail
@@ -167,7 +172,7 @@ def test_seed_link_writes_directive_and_tracked_by(tmp_path):
     linked = oc.track(tmp_path, f"{ONTO}{record.key}", SEED, writer=w)
     assert linked.directive and linked.tracked_by == [SEED]
     assert w.calls[1:] == [(record.key, "directive"), (record.key, f"tracked:{SEED}")]
-    assert f"a:trackedBy a:{SEED}" in oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    assert f"q:aboutWorkItem a:{SEED}" in oc.turtle(ONTO, linked, f"tracked:{SEED}")
     oc.track(tmp_path, record.key, SEED, writer=w)
     assert len(w.calls) == 3                               # relinking is not a second edge
 
@@ -186,6 +191,43 @@ def test_untracked_directive_raises_notice_only_after_window(tmp_path, monkeypat
     assert any(record.key in l for l in late)
     oc.track(tmp_path, record.key, "aegis-x1", writer=w)
     assert oc.notices(tmp_path, now=AT + timedelta(days=1)) == []
+
+
+@pytest.mark.parametrize("minutes", [7, 45])
+def test_directive_rdf_deadline_matches_notice_boundary(tmp_path, monkeypatch, minutes):
+    import rdflib
+    from shantytown import quipu
+
+    class Registry:
+        onto = ONTO
+
+        def __init__(self):
+            self.graph = rdflib.Graph()
+
+        def _query(self, query):
+            return [{str(k): str(v) for k, v in row.asdict().items()}
+                    for row in self.graph.query(query)]
+
+        def _knot(self, turtle):
+            self.graph.parse(data=turtle, format="turtle")
+
+    registry = Registry()
+    monkeypatch.setenv(oc.TRACK_MINUTES_KEY, str(minutes))
+    monkeypatch.setattr(quipu, "QuipuRegistry", lambda **kw: registry)
+    monkeypatch.setattr(oc, "_shape", lambda registry, name=None: {
+        "classes": [ONTO + "OperatorMessage", oc.QUECHUA + "Directive"],
+        "turtle": (f"@prefix q: <{oc.QUECHUA}> . "
+                   "q:Directive q:verbatimText q:traceabilityDueAt . q:aboutWorkItem ."),
+    })
+    record = capture(tmp_path, Writer())
+    oc.mark(tmp_path, record.key)
+    due = registry.graph.value(rdflib.URIRef(ONTO + record.key),
+                               rdflib.URIRef(oc.QUECHUA + "traceabilityDueAt")).toPython()
+    assert due == AT.replace(microsecond=0) + timedelta(minutes=minutes)
+    assert not any("UNTRACKED" in line for line in oc.notices(
+        tmp_path, now=due - timedelta(seconds=1)))
+    assert any("UNTRACKED DIRECTIVES (1)" in line
+               for line in oc.notices(tmp_path, now=due))
 
 
 def test_hook_captures_operator_and_skips_st_deliveries(tmp_path):
@@ -501,7 +543,7 @@ class DirectiveRegistry:
         self.fault, self.writes = fault, []
 
     def _query(self, query):
-        if "trackedBy" in query:
+        if "aboutWorkItem" in query:
             return [] if self.fault == "readback" else [{"directive": self.iri}]
         if self.fault == "absent": return []
         if self.fault == "ambiguous":
@@ -521,7 +563,7 @@ def test_track_existing_directive_iri_or_natural_key(tmp_path, ref):
     registry = DirectiveRegistry()
     result = oc.track(tmp_path, ref, SEED, registry=registry)
     assert result.key == registry.iri and result.tracked_by == [SEED] and not result.owed()
-    assert registry.writes == [f"<{registry.iri}> <{ONTO}trackedBy> <{ONTO}{SEED}> ."]
+    assert registry.writes == [f"<{registry.iri}> <{oc.QUECHUA}aboutWorkItem> <{ONTO}{SEED}> ."]
     assert not oc.records(tmp_path)  # no fabricated OperatorMessage or local capture
 
 
@@ -554,7 +596,7 @@ def test_existing_directive_track_queries_real_typed_graph_and_cli_readback(tmp_
     ref = DirectiveRegistry.iri.rsplit("/", 1)[0]
     assert cli.main(["--root", str(tmp_path), "work", "directive", "track", ref, SEED]) == cli.OK
     assert f"trackedBy {SEED}" in capsys.readouterr().out
-    assert (rdflib.URIRef(DirectiveRegistry.iri), rdflib.URIRef(ONTO + "trackedBy"),
+    assert (rdflib.URIRef(DirectiveRegistry.iri), rdflib.URIRef(oc.QUECHUA + "aboutWorkItem"),
             rdflib.URIRef(ONTO + SEED)) in registry.graph
     # An identically named untyped node must never gain trackedBy.
     registry.graph.remove((rdflib.URIRef(DirectiveRegistry.iri), rdflib.RDF.type, None))
@@ -630,3 +672,100 @@ def test_declared_plane_transport_error_never_falls_back_to_root_write(tmp_path)
     with pytest.raises(oc.CaptureRefused, match="unreadable"):
         oc.track(tmp_path, registry.iri, SEED, registry=registry)
     assert not registry.writes
+
+
+MACHINE_TEXTS = [
+    'GH CI state change. RECOVERED(1): example (gh-ci-watch: transitions only. Triage and delegate.)',
+    'NEW: example CVE-2026-12345 HIGH libcrypto3 vulnerable demo aegis-example',
+]
+
+
+@pytest.mark.parametrize('text', MACHINE_TEXTS)
+def test_machine_envelopes_are_retained_but_never_written(tmp_path, text):
+    writer = Writer()
+    record = oc.hook(tmp_path, json.dumps({'prompt': text}),
+                     env={'SHANTY_AGENT': 'sattler'}, now=AT, writer=writer)
+    assert record.text == text and record.source_kind == oc.MACHINE_KIND
+    assert record.received_at == '2026-11-27T04:45:12Z'
+    assert record.owed() == [] and writer.calls == []
+    assert oc.flush(tmp_path, writer=writer) == (0, [])
+    assert not any('TO REVIEW' in line for line in oc.notices(tmp_path, now=AT))
+    assert any('MACHINE NOTICES (1)' in line for line in oc.notices(tmp_path, now=AT))
+    for action in (lambda: oc.mark(tmp_path, record.key, writer=writer),
+                   lambda: oc.track(tmp_path, record.key, SEED, writer=writer)):
+        with pytest.raises(oc.CaptureRefused, match='machine notice'):
+            action()
+    with pytest.raises(oc.CaptureRefused):
+        oc.turtle(ONTO, record, 'message')
+
+
+@pytest.mark.parametrize('text', [TEXT, 'Please investigate CVE-2026-12345 HIGH',
+    'GH CI state change. please investigate',
+    'NEW: example CVE-2026-12345 HIGH libcrypto3 please investigate'])
+def test_classifier_requires_the_complete_known_envelope(tmp_path, text):
+    record = oc.hook(tmp_path, json.dumps({'prompt': text}),
+                     env={'SHANTY_AGENT': 'sattler'}, now=AT, writer=Writer())
+    assert record.source_kind == oc.SOURCE_KIND and record.text == text
+
+
+def test_reclassification_is_dry_run_and_preserves_confirmed_records(tmp_path, capsys):
+    from shantytown import cli
+    keys = []
+    for index, (directive, tracked) in enumerate([(False, False), (True, False), (False, True)]):
+        record = oc.capture(tmp_path, MACHINE_TEXTS[0], recipient='sattler', session='s',
+                            channel='inbox', received_at=AT + timedelta(minutes=index * 20), writer=Writer())
+        record.channel = 'pane-prompt'
+        record.directive = directive
+        record.tracked_by = [SEED] if tracked else []
+        oc._save(tmp_path, record)
+        keys.append(record.key)
+    before = {p.name: p.read_bytes() for p in oc.spool_dir(tmp_path).glob('*.json')}
+    assert cli.main(['--root', str(tmp_path), 'work', 'directive', 'reclassify']) == cli.OK
+    assert keys[0] in capsys.readouterr().out
+    assert {p.name: p.read_bytes() for p in oc.spool_dir(tmp_path).glob('*.json')} == before
+    assert cli.main(['--root', str(tmp_path), 'work', 'directive', 'reclassify', '--apply']) == cli.OK
+    assert oc.load(tmp_path, keys[0]).source_kind == oc.MACHINE_KIND
+    for key in keys[1:]:
+        assert oc._path(tmp_path, key).read_bytes() == before[key + '.json']
+    assert oc.load(tmp_path, keys[0]).written == ['message']  # no graph retraction
+    assert oc.reclassify(tmp_path, apply=True) == []
+
+
+def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, monkeypatch):
+    import rdflib
+    from shantytown import quipu
+    class Registry:
+        onto = ONTO
+        def __init__(self):
+            self.graph = rdflib.Graph()
+            self.writes = []
+        def _query(self, query):
+            return [{str(k): str(v) for k, v in row.asdict().items()}
+                    for row in self.graph.query(query)]
+        def _knot(self, turtle):
+            self.writes.append(turtle)
+            self.graph.parse(data=turtle, format='turtle')
+    registry = Registry()
+    monkeypatch.setattr(quipu, 'QuipuRegistry', lambda **kw: registry)
+    def shape(registry, name=None):
+        if name is None:
+            return {'classes': [ONTO + 'OperatorMessage', oc.QUECHUA + 'Directive']}
+        return {'turtle': f'@prefix q: <{oc.QUECHUA}> . q:Directive q:verbatimText q:traceabilityDueAt ; q:aboutWorkItem q:WorkItem .'}
+    monkeypatch.setattr(oc, '_shape', shape)
+    record = oc.capture(tmp_path, TEXT, recipient='sattler', session='s', channel='inbox', received_at=AT)
+    linked = oc.track(tmp_path, record.key, SEED)
+    assert not linked.owed(), oc.flush(tmp_path)
+    subject = rdflib.URIRef(ONTO + record.key)
+    assert (subject, rdflib.RDF.type, rdflib.URIRef(oc.QUECHUA + 'Directive')) in registry.graph
+    assert (subject, rdflib.URIRef(oc.QUECHUA + 'verbatimText'), rdflib.Literal(TEXT)) in registry.graph
+    assert (subject, rdflib.URIRef(oc.QUECHUA + 'aboutWorkItem'), rdflib.URIRef(ONTO + SEED)) in registry.graph
+    assert not list(registry.graph.triples((subject, rdflib.URIRef(ONTO + 'trackedBy'), None)))
+    # A lying write acknowledgement cannot clear the spool's debt.
+    registry._knot = lambda ttl: None
+    other = oc.capture(tmp_path, 'another instruction', recipient='sattler', session='s',
+                       channel='pane-prompt', received_at=AT)
+    assert other.owed() == ['message']
+    monkeypatch.setattr(oc, '_shape', lambda *a: {'classes': []})
+    pending = oc.mark(tmp_path, other.key)
+    assert pending.owed() == ['message', 'directive']
+    assert 'unserved' in oc.flush(tmp_path)[1][0]

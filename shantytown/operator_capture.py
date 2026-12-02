@@ -11,9 +11,9 @@ So st writes the record itself, at the moment it sees the message.
 Every operator message becomes ONE `a:OperatorMessage` node: the verbatim text
 (rdfs:comment), the exact receive UTC, the recipient agent, the session id and
 the source channel. Not every message is an instruction, so it is NOT typed
-`a:Directive` until the administrator confirms it (`st work directive mark`) or links
+`q:Directive` until the administrator confirms it (`st work directive mark`) or links
 a seed to it (`st work directive track`, `st task --directive`), which also writes
-`a:trackedBy` — the predicate the existing operator-verbatim directives use.
+`q:aboutWorkItem` in the admitted public capture vocabulary.
 
 The LOCAL SPOOL is written before any network call, so a Quipu failure never
 loses the text. Its file name is the record key (receive timestamp + content
@@ -55,8 +55,8 @@ An inbox resend folded into its prior copy is not dropped either: its receive
 instant is appended to that record's `redelivered_at`.
 
 KNOWN GAPS: the pane-prompt channel's provenance is the harness hook itself;
-nothing proves the module was run by the harness. A pane injection that st does not prefix with "[from ...]" is
-indistinguishable from the operator typing and IS captured; a Codex
+nothing proves the module was run by the harness. Known CI and vulnerability notice envelopes are retained locally as machine-notice.
+Unknown unattributed injections remain indistinguishable from operator typing; a Codex
 administrator has no UserPromptSubmit hook here, so only its `st inbox` path
 captures.
 """
@@ -79,7 +79,9 @@ TRACK_MINUTES = 30
 REDELIVERY_WINDOW = timedelta(minutes=10)
 SOURCE_KIND = "operator-verbatim"         # existing vocabulary on operator directives
 CLAIMED_KIND = "operator-claimed"         # the sender name was never authenticated
-SOURCE_KINDS = frozenset({SOURCE_KIND, CLAIMED_KIND})
+MACHINE_KIND = "machine-notice"
+QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
+SOURCE_KINDS = frozenset({SOURCE_KIND, CLAIMED_KIND, MACHINE_KIND})
 # Names land in Turtle as `a:<name>`. A trailing "." would close the statement
 # early ("a:x. .") and the write would stay owed forever, so a name must end on
 # a letter, digit or underscore.
@@ -94,6 +96,34 @@ _ATTRIBUTED = re.compile(r"\s*\[from [^\]\n]{1,80}\]")
 
 class CaptureRefused(ValueError):
     pass
+
+
+def machine_notice(text: str) -> bool:
+    """Only known producer envelopes; mentioning CI or a CVE is not enough."""
+    return ((text.startswith(("GH CI state change. ", "GH CI baseline. "))
+             and text.rstrip().endswith("(gh-ci-watch: transitions only. Triage and delegate.)"))
+            or bool(re.fullmatch(
+                r"NEW: [a-zA-Z0-9_.-]+ CVE-[0-9]{4}-[0-9]{4,} "
+                r"(?:CRITICAL|HIGH|MEDIUM|LOW) [^\n]+ \baegis-[a-z0-9.-]+", text)))
+
+
+def reclassify(root, *, apply=False) -> list[str]:
+    """Review old spool entries without retracting or rewriting graph history."""
+    moved = []
+    with _locked(root):
+        unreadable = []
+        found = records(root, unreadable)
+        if unreadable:
+            raise CaptureRefused("unreadable spool records; reclassification UNKNOWN")
+        for record in found:
+            if (record.channel != "pane-prompt" or record.directive or record.tracked_by
+                    or record.source_kind == MACHINE_KIND or not machine_notice(record.text)):
+                continue
+            moved.append(record.key)
+            if apply:
+                record.source_kind = MACHINE_KIND
+                _save(root, record)
+    return moved
 
 
 def spool_dir(root) -> Path:
@@ -130,6 +160,8 @@ class Record:
     written: list[str] = field(default_factory=list)
 
     def owed(self) -> list[str]:
+        if self.source_kind == MACHINE_KIND:
+            return []
         want = ["message"] + (["directive"] if self.directive else []) \
             + [f"tracked:{seed}" for seed in self.tracked_by]
         return [w for w in want if w not in self.written]
@@ -216,7 +248,9 @@ def screened(text: str) -> str:
     return mask_secrets(text)
 
 
-def turtle(onto: str, record: Record, statement: str) -> str:
+def turtle(onto: str, record: Record, statement: str, *, minutes: int = TRACK_MINUTES) -> str:
+    if record.source_kind == MACHINE_KIND:
+        raise CaptureRefused("machine notices are local records, never OperatorMessage")
     s = f"a:{record.key}"
     if statement == "message":
         if record.source_kind not in SOURCE_KINDS:
@@ -232,20 +266,95 @@ def turtle(onto: str, record: Record, statement: str) -> str:
                 + f"  a:sessionId {_literal(record.session)} ;\n"
                 f"  a:sourceChannel {_literal(record.channel)} .\n")
     elif statement == "directive":
-        body = f"{s} a a:Directive .\n"
+        shown = screened(record.text)
+        due = datetime.strptime(record.received_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc) + timedelta(minutes=minutes)
+        body = (f"{s} a q:Directive ; rdfs:label {_literal(record.key)} ;\n"
+                f"  q:verbatimText {_literal(shown)} ;\n"
+                f'  q:traceabilityDueAt "{due:%Y-%m-%dT%H:%M:%SZ}"^^xsd:dateTime .\n')
     elif statement.startswith("tracked:"):
-        body = f"{s} a:trackedBy a:{statement.split(':', 1)[1]} .\n"
+        body = f"{s} q:aboutWorkItem a:{statement.split(':', 1)[1]} .\n"
     else:
         raise CaptureRefused(f"unknown statement {statement!r}")
     return (f"@prefix a: <{onto}> .\n"
+            f"@prefix q: <{QUECHUA}> .\n"
             "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
             "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n" + body)
+
+
+def _shape(registry, name=None):
+    """Authenticated served profile, bounded and fail-closed."""
+    from urllib.request import Request, urlopen
+    from urllib.error import HTTPError
+    from .quipu_auth import write_headers, refuse
+    headers = write_headers(registry.server)
+    headers["X-Quipu-Client"] = "st-operator-capture"
+    body = {"action": "get", "name": name} if name else {"action": "vocabulary"}
+    req = Request(registry.server + "/shapes", data=json.dumps(body).encode(), headers=headers)
+    try:
+        with urlopen(req, timeout=registry.timeout) as response:
+            raw = response.read(1024 * 1024 + 1)
+    except HTTPError as error:
+        if error.code == 401:
+            raise refuse(registry.server, "rejected (HTTP 401)") from None
+        raise CaptureRefused(f"served capture profile unavailable: HTTP {error.code}") from None
+    if len(raw) > 1024 * 1024:
+        raise CaptureRefused("served capture profile exceeded byte limit")
+    result = json.loads(raw)
+    if not isinstance(result, dict) or result.get("error"):
+        raise CaptureRefused("served capture profile UNKNOWN")
+    return result
 
 
 def _default_writer(root):
     from .quipu import QuipuRegistry
     registry = QuipuRegistry(root=root, client_label="st-operator-capture")
-    return lambda record, statement: registry._knot(turtle(registry.onto, record, statement))
+    classes = _shape(registry).get("classes")
+    if not isinstance(classes, list):
+        raise CaptureRefused("served vocabulary UNKNOWN")
+    # The public capture profile is admitted independently of the legacy
+    # OperatorMessage profile. Never guess a public term from its legacy name.
+    for name, terms in (("quechua-capture-directive", ("Directive", "verbatimText", "traceabilityDueAt")),
+                        ("quechua-capture-workitem", ("aboutWorkItem",))):
+        profile = _shape(registry, name).get("turtle", "")
+        if (f"<{QUECHUA}>" not in profile
+                or any(not re.search(r"\bq:" + term + r"\b", profile) for term in terms)):
+            raise CaptureRefused(f"unserved capture terms in {name}; statements remain owed")
+    if QUECHUA + "Directive" not in classes:
+        raise CaptureRefused("unserved quechua:Directive; statements remain owed")
+
+    def write(record, statement):
+        if statement == "message" and registry.onto + "OperatorMessage" not in classes:
+            raise CaptureRefused("unserved OperatorMessage; statements remain owed")
+        ttl = turtle(registry.onto, record, statement, minutes=track_minutes(root))
+        # Check the exact emitted triples, including text and timestamp. A
+        # successful HTTP response alone never marks the spool delivered.
+        prefixes = []
+        body = []
+        for line in ttl.splitlines():
+            if line.startswith("@prefix "):
+                prefixes.append("PREFIX " + line[len("@prefix "):].removesuffix(" ."))
+            else:
+                body.append(line)
+        iri = registry.onto + record.key
+        pattern = "\n".join(body)
+        # RDF libraries may canonicalize Z to +00:00. Compare the typed value
+        # rather than rejecting the same UTC instant after normalization.
+        stamp = re.search(r'(?m)^(\s+(?:a:receivedAt|q:traceabilityDueAt) )("[^"]+"\^\^xsd:dateTime)', pattern)
+        if stamp:
+            pattern = pattern[:stamp.start(2)] + "?stamp" + pattern[stamp.end(2):]
+            pattern += f" FILTER(?stamp = {stamp.group(2)})"
+        query = ("\n".join(prefixes) + f"\nSELECT ?subject WHERE {{ VALUES ?subject {{ <{iri}> }} "
+                 + pattern + " } LIMIT 2")
+        def verified():
+            rows = registry._query(query)
+            return not getattr(registry, "_last_query_truncated", False) and rows == [{"subject": iri}]
+        if verified():
+            return
+        registry._knot(ttl)
+        if not verified():
+            raise CaptureRefused("capture write acknowledged; exact read-back unproved")
+    return write
 
 
 def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]:
@@ -341,6 +450,8 @@ def capture(root, text: str, *, recipient: str, session: str, channel: str,
         raise CaptureRefused(f"recipient is not an agent name: {recipient!r}")
     if source_kind not in SOURCE_KINDS:
         raise CaptureRefused(f"unknown source kind {source_kind!r}")
+    if channel == "pane-prompt" and machine_notice(text):
+        source_kind = MACHINE_KIND
     when = _utc(received_at or datetime.now(timezone.utc))
     base = key_for(text, when)
     record = Record(key=base, text=text,
@@ -377,6 +488,8 @@ def mark(root, ref: str, *, writer=None) -> Record:
     key = resolve(root, ref)
 
     def confirm(record):
+        if record.source_kind == MACHINE_KIND:
+            raise CaptureRefused("machine notice cannot be marked as an operator directive")
         record.directive, record.dismissed = True, False
     _update(root, key, confirm)
     flush(root, key, writer=writer)
@@ -423,7 +536,8 @@ def _track_existing(root, ref, seed, registry=None):
         dataset = f" FROM <{graph}>" if graph else ""
         return query(f"SELECT ?directive{dataset} WHERE {{ {body} }} LIMIT 2")
 
-    typed = f"?directive a <{registry.onto}Directive> . "
+    typed = (f"{{ ?directive a <{QUECHUA}Directive> }} UNION "
+             f"{{ ?directive a <{registry.onto}Directive> }} ")
     def resolve_at(suffix):
         matches = {}
         for graph in (None, declared):
@@ -445,13 +559,13 @@ def _track_existing(root, ref, seed, registry=None):
     iri, graph = next(iter(matches.items()))
     if not re.fullmatch(re.escape(value) + r"(?:/\d{8}T\d{6}Z)?", iri):
         raise CaptureRefused("directive resolution returned an unexpected IRI")
-    turtle = f"<{iri}> <{registry.onto}trackedBy> <{registry.onto}{seed}> ."
+    turtle = f"<{iri}> <{QUECHUA}aboutWorkItem> <{registry.onto}{seed}> ."
     if graph:
         registry._knot(turtle, graph=graph)
     else:
         registry._knot(turtle)
     verified = scoped_query(typed
-        + f"?directive <{registry.onto}trackedBy> <{registry.onto}{seed}> . "
+        + f"?directive <{QUECHUA}aboutWorkItem> <{registry.onto}{seed}> . "
         + f"FILTER(STR(?directive) = {_literal(iri)})", graph)
     if verified != [{"directive": iri}]:
         raise CaptureRefused("directive link write acknowledged; read-back unproved")
@@ -474,6 +588,8 @@ def track(root, ref: str, seed: str, *, writer=None, registry=None) -> Record | 
     key = resolve(root, ref)
 
     def link(record):
+        if record.source_kind == MACHINE_KIND:
+            raise CaptureRefused("machine notice cannot be tracked as an operator directive")
         record.directive, record.dismissed = True, False
         if seed not in record.tracked_by:
             record.tracked_by.append(seed)
@@ -541,7 +657,11 @@ def notices(root, *, now: datetime | None = None) -> list[str]:
         lines += [f"  UNTRACKED DIRECTIVES ({len(untracked)}): no seed after "
                   f"{int(limit.total_seconds() // 60)}m. `st work directive track <key> <seed>`.",
                   "    " + ", ".join(untracked[:8]) + (f" (+{len(untracked) - 8} more)" if len(untracked) > 8 else "")]
-    unreviewed = [r.key for r in found if not r.directive and not r.dismissed]
+    unreviewed = [r.key for r in found if not r.directive and not r.dismissed
+                  and r.source_kind != MACHINE_KIND]
+    machines = [r.key for r in found if r.source_kind == MACHINE_KIND]
+    if machines:
+        lines += [f"  MACHINE NOTICES ({len(machines)}): retained locally; not operator messages."]
     if unreviewed:
         lines += [f"  OPERATOR MESSAGES TO REVIEW ({len(unreviewed)}): "
                   "`st work directive mark <key>` if it gives an instruction, "

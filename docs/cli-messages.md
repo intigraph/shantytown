@@ -48,21 +48,54 @@ now records them itself:
   refusal, while a server or transport failure leaves the outcome unknown.
 - An off-host `st inbox` send is captured by the receiving host's own `st inbox`
   (the relay), not by the sender as well.
-- Known gaps: a pane injection st does not prefix with `[from ...]` reads as the
+- Known CI watcher envelopes (the `GH CI state change. ` or
+  `GH CI baseline. ` prefix plus the exact
+  `(gh-ci-watch: transitions only. Triage and delegate.)` suffix) and complete `NEW: <host>
+  CVE-<year>-<number> <severity> ... aegis-<item>` envelopes in pane prompts
+  are retained locally with `source_kind: machine-notice`. They have no graph
+  debt, cannot be marked or tracked as operator directives, and are listed as
+  `MachineNotice` separately from operator review. Mentioning CI or a CVE alone
+  does not qualify.
+- `st work directive reclassify` lists every eligible historical spool key
+  without changing records. `reclassify --apply` changes only the local source
+  kind of unmarked, untracked pane messages matching those envelopes. It keeps
+  the text, timestamps and write receipts. Existing graph nodes are retained;
+  graph retraction or migration requires separate review.
+- The writer checks the authenticated served vocabulary and public capture
+  profiles before writing, then verifies the emitted statements by read-back.
+  Missing terms, refused writes and unproved read-back stay owed in the spool.
+  OperatorMessage still uses the served legacy profile; no public equivalent
+  was served at inspection. A public profile needs a reviewed proposal before
+  that writer can change. Historical directives are not migrated.
+- The public OperatorMessage profile in
+  `docs/knowledge/operator-message.w3id-proposal.ttl` was submitted as Quipu
+  proposal **79** (pending review); exact proposal bytes were read back. This
+  does not load the profile or authorize a namespace switch.
+- External producer audit: `stiwi/aegis:scripts/gh-ci-watch.sh` delegates durable
+  delivery to `scripts/ci-inbox-outbox.py`; `scripts/cve-review/tick.py:deliver`
+  also uses `st inbox -d`. Neither requires direct pane injection. The CVE
+  subprocess currently inherits sender identity. Its producer-side follow-up
+  is to supply a registered, verified service identity for `cve-review` when
+  invoking `st inbox`, rather than inheriting an operator or administrator
+  identity. Keep its stable marker and verified receipt before committing the
+  delivery watermark. Make that change in the aegis source repository through
+  its reviewed path, not in the installed execution copy.
+  Attributed `[from <producer>]` deliveries are skipped by prompt capture.
+- Known gaps: an unknown pane injection st does not prefix with `[from ...]` reads as the
   operator typing and is captured; a Codex administrator has no prompt hook, so
   only its `st inbox` path captures.
 - Not every message is a directive. `st work directive mark <key>` confirms one (it
-  adds `a:Directive`); `st work directive dismiss <key>` records that it is not
+  adds `quechua:Directive`, `quechua:verbatimText` and a UTC traceability deadline); `st work directive dismiss <key>` records that it is not
   one, which clears it from the review notice and keeps the node in Quipu.
   Dismissing a confirmed Directive is refused. `st work directive track <key> <seed>` or
   `st task "..." --directive <key|IRI>` confirms it and writes
-  `a:trackedBy a:<seed>`. `--directive` takes only an st-captured `om-...` key
+  `quechua:aboutWorkItem a:<seed>`. `--directive` takes only an st-captured `om-...` key
   (or an IRI ending in one) and is refused before the seed is created
   otherwise. A Directive minted by hand in Quipu has no spool record and gets
   its `trackedBy` through `st work directive track <IRI-or-natural-key> <seed>`.
   That command resolves an existing typed Directive in the configured ontology
   namespace, accepting an exact IRI or a unique key without its timestamp suffix,
-  then writes `trackedBy` through the governed writer and verifies read-back.
+  then writes `quechua:aboutWorkItem` through the governed writer and verifies read-back.
   Resolution reads ROOT and Camayoc's trusted declared plane only; the link and
   its read-back use the graph containing the typed Directive. The plane follows
   `CAMAYOC_PLANE_NS` (deployment `[env]`, then environment; default
