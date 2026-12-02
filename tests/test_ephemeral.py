@@ -599,6 +599,15 @@ def store(tmp_path, monkeypatch):
     (root / "crew" / "boss.json").write_text(json.dumps(
         {"role": "administrator", "pane": "st-boss", "dangerous": True}))
     (root / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 1\nunattended = false\nrequire_verified_identity = true\n")
+    from shantytown import workspace
+    real_run = workspace.run_with_group_timeout
+
+    def fixture_run(argv, *args, **kwargs):
+        if argv[0] == "git" and "fetch" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "offline fixture")
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(workspace, "run_with_group_timeout", fixture_run)
     panes = NullPanes(live=set())
     monkeypatch.setattr(cli, "_panes", lambda a: panes)
     # No test reaches the real forge. A test that needs an answer stubs its own.
@@ -613,6 +622,8 @@ def store(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", "-b", "main", str(src)], check=True)
     subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
                     "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(src), "remote", "add", "origin",
+                    "https://github.com/o/n.git"], check=True)
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: src)
     from shantytown import actor_identity
     panes.verified_actor = 'boss'
@@ -3807,3 +3818,52 @@ def test_job_worktree_inventory_scans_configured_roots_and_avoids_symlinks(
         (root / 'project-wt' / 'persistent-worker').mkdir()
     (roots[0] / 'linked-wt').symlink_to(roots[2] / 'project-wt', target_is_directory=True)
     assert set(scanner()) == set(expected)
+
+@pytest.mark.parametrize('remote', [
+    'ssh://git@git.lan/stiwi/aegis.git',
+    'ssh://git@git.lan/stiwi/aegis',
+    'http://git.svc/stiwi/aegis.git',
+    'http://git.svc/stiwi/aegis',
+    'https://git.svc/stiwi/aegis.git',
+    'https://git.svc/stiwi/aegis',
+])
+def test_spawn_accepts_forgejo_checkout_remote(store, tmp_path, remote):
+    root, _, _ = store
+    checkout = _checkout_with_origin(tmp_path / 'forge-src', remote)
+    assert _task(root, 'it-1', '--repo', 'stiwi/aegis',
+                 '--checkout', str(checkout), '-n') == cli.OK
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_queue_pins_resolved_forgejo_checkout(store, monkeypatch, tmp_path, explicit):
+    root, _, launched = store
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda a, i: 'open')
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    assert _task(root, 'it-1') == cli.OK
+    first = eph.live(root)[0]
+    checkout = _checkout_with_origin(tmp_path / 'forge-src',
+                                     'ssh://git@git.lan/stiwi/aegis.git')
+    subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=t',
+                    '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty',
+                    '-m', 'fixture'], check=True)
+    monkeypatch.setattr(cli, '_resolve_repo', lambda name: checkout)
+    extra = ('--checkout', str(checkout)) if explicit else ()
+    assert _task(root, 'it-2', '--repo', 'stiwi/aegis', *extra) == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket['checkout'] == str(checkout.resolve())
+    monkeypatch.setattr(cli, '_resolve_repo', lambda name: tmp_path / 'unavailable')
+    assert _st(root, '--stop', first['name']) == cli.OK
+    assert _st(root, '--drain') == cli.OK
+    assert len(launched) == 2
+    live, = eph.live(root)
+    assert live['checkout'] == str(checkout.resolve())
+    assert eph.tickets(root) == []
+
+
+def test_queue_refuses_unresolved_source_checkout(store, monkeypatch, tmp_path, capsys):
+    root, _, _ = store
+    assert _task(root, 'it-1') == cli.OK
+    monkeypatch.setattr(cli, '_resolve_repo', lambda name: tmp_path / 'absent')
+    assert _task(root, 'it-2', '--repo', 'stiwi/aegis') == cli.REFUSED
+    assert 'pass --checkout' in capsys.readouterr().err
+    assert eph.tickets(root) == []

@@ -4401,7 +4401,8 @@ def _spawn_checkout_refusal(req) -> str:
         return ""
     path = Path(req.checkout).expanduser()
     remotes = None
-    if path.is_dir():
+    # Git otherwise inherits a parent repository for an ordinary directory.
+    if path.is_dir() and (path / ".git").exists():
         try:
             r = subprocess.run(["git", "-C", str(path), "remote", "-v"],
                                capture_output=True, text=True, timeout=10)
@@ -5444,6 +5445,17 @@ def _spawn_item_state(a, item) -> str:
 def _spawn_enqueue(a, req, policy, actor, over) -> int:
     """Over cap: queue a ticket instead of refusing. Caller holds the ledger lock."""
     from . import ephemeral as eph
+    if eph.source_job({"job": req.job, "pr": req.pr, "repo": req.repo}) and req.repo:
+        import dataclasses
+        shared = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+        if shared is None:
+            raise eph.Refused(f"--repo {req.repo} resolved no local checkout; "
+                              "pass --checkout <path> or clone it first. Nothing was queued.")
+        # A later drain may have a different cwd or repo-name resolution. Keep
+        # the checkout chosen by the requester rather than rediscovering it.
+        req = dataclasses.replace(req, checkout=str(shared.resolve()))
+        if refusal := _spawn_checkout_refusal(req):
+            raise eph.Refused(refusal)
     priority = a.priority
     if priority is None:
         try:
