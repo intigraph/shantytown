@@ -19,19 +19,23 @@ the executor default `ephemeral-codex` and unattended threshold default `8` hour
 SHACL defaults are annotations, not automatic insertion. Shares are decimals
 between zero and one. Bands are `milestone`, `normal` or `never-starved`;
 executors are `ephemeral-codex` or `crew`. Lead, epic and directive source are
-IRIs. Names and selector labels are nonempty strings; selectors start `lane:`.
+IRIs; leads must resolve to `CrewMember` and epics to `WorkItem` in the
+validation graph. Epic IRIs use the existing ontology namespace
+`http://aegis.gastown.local/ontology/`. Names and selector labels are nonempty
+strings; selectors start `lane:`.
 
-The proposed dataset in `knowledge/crew-lanes-proposed.ttl` records:
+The R5-ruled dataset in `knowledge/crew-lanes-proposed.ttl` records:
 
-| Name | Lead | Selector | Epic | Proposed band | Proposed share |
+| Name | Lead | Selector | Epic | Ruled R5 band | Ruled R5 floor |
 | --- | --- | --- | --- | --- | --- |
-| ops | harding | lane:ops | aegis-g68w | normal | 0.25 |
-| product | dearing | lane:product | aegis-a3v | milestone | 0.25 |
-| command-center | owen | lane:command-center | aegis-edu | milestone | 0.25 |
-| extras | ellie | lane:extras | aegis-1agh | never-starved | 0.25 |
+| ops | harding | lane:ops | aegis-g68w | normal | 0.20 |
+| product | dearing | lane:product | aegis-a3v | milestone | 0.30 |
+| command-center | owen | lane:command-center | aegis-edu | milestone | 0.15 |
+| extras | ellie | lane:extras | aegis-1agh | never-starved | 0.10 |
 
-The leads, labels and epics follow the parent specification. The equal shares
-and bands other than extras are proposals for review, not operator rulings.
+The leads, labels and epics follow the parent specification. Shares and bands
+follow sattler ruling R5. Shares are floors, not caps: idle
+capacity flows to ready work. The floors sum to 0.75, leaving 0.25 unallocated.
 All records link through `prov:wasDerivedFrom` to operator message
 `om-20261202T052808Z-d7db7a99ff9659e9`. This source reference does not substitute
 for the governed episode's session, work-item link and transaction provenance.

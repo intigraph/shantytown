@@ -13,7 +13,14 @@ SH = Namespace("http://www.w3.org/ns/shacl#")
 
 
 def lanes():
-    return Graph().parse(ROOT / "docs/knowledge/crew-lanes-proposed.ttl")
+    graph = Graph().parse(ROOT / "docs/knowledge/crew-lanes-proposed.ttl")
+    # Live Quipu supplies these existing reference types; keep them separate
+    # from the lane write fixture so it cannot assert its own referents valid.
+    for lead in (A.harding, A.dearing, A.owen, A.ellie):
+        graph.add((lead, RDF.type, A.CrewMember))
+    for epic in ('aegis-g68w', 'aegis-a3v', 'aegis-edu', 'aegis-1agh'):
+        graph.add((A[epic], RDF.type, A.WorkItem))
+    return graph
 
 
 def conforms(graph):
@@ -38,6 +45,13 @@ def test_four_lanes_with_all_fields_and_provenance():
     assert {str(row.name): str(row.lead).removeprefix(str(A)) for row in rows} == {
         "ops": "harding", "product": "dearing", "command-center": "owen", "extras": "ellie",
     }
+    assert {str(row.name): row.epic for row in rows} == {
+        "ops": A['aegis-g68w'], "product": A['aegis-a3v'],
+        "command-center": A['aegis-edu'], "extras": A['aegis-1agh'],
+    }
+    assert {str(row.name): str(row.min_capacity_share) for row in rows} == {
+        "ops": "0.20", "product": "0.30", "command-center": "0.15", "extras": "0.10",
+    }
     assert all(row.source == A['om-20261202T052808Z-d7db7a99ff9659e9'] for row in rows)
 
 
@@ -49,13 +63,16 @@ def test_duplicate_selector_is_refused():
 
 def test_combined_share_above_one_is_refused():
     graph = lanes()
-    graph.set((A['crew-lane-extras'], A.minCapacityShare, Literal("0.26", datatype=XSD.decimal)))
+    graph.set((A['crew-lane-extras'], A.minCapacityShare, Literal("0.36", datatype=XSD.decimal)))
     assert not conforms(graph)
 
 
 @pytest.mark.parametrize("predicate,value", [
     (A.laneLead, Literal("harding")),
     (A.laneEpic, Literal("aegis-g68w")),
+    (A.laneEpic, A.harding),
+    (A.laneEpic, A['unknown-epic']),
+    (A.laneLead, A['aegis-g68w']),
     (A.laneSelectorLabel, Literal("ops")),
     (A.priorityBand, Literal("extras")),
     (A.minCapacityShare, Literal("-0.1", datatype=XSD.decimal)),
