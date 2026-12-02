@@ -722,12 +722,8 @@ def triage(panes, target: str, new_work: str) -> Decision:
         return Decision(Action.REFUSE, "safeguard-blocked: administrator review required",
                         {"pane": target})
     lines = len(screen.splitlines())
-    # Recorded on EVERY screen-based verdict, including the ones it does not
-    # change (aegis-q73g ask 1). Whether a live background shell should block a
-    # dispatch is a judgement nobody has ruled; that it must be VISIBLE is not.
-    # A NUDGE that silently declined to look at a running build is the same class
-    # of answer as a check that cannot fail — it reads clean either way, so the
-    # operator cannot tell which happened. `shells=None` says "not reported".
+    # Shell count is evidence of custody, not pane busyness (aegis-gib7).
+    # The prompt/spinner/input checks decide whether dispatch is safe.
     shells = running_shells(screen)
 
     # Report each marker from the same window its predicate judged on.

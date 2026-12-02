@@ -388,3 +388,12 @@ def test_lead_stall_alerter_default_reads_are_the_tend_ones(tmp_path, monkeypatc
     assert seen == {"active": (tmp_path, ("lead",)),
                     "ready": (tmp_path, ["ellie"]), "live": tmp_path}
     assert len(pushed) == 1 and "aegis-r2" in pushed[0]
+
+
+def test_prompt_lead_with_background_shell_still_needs_continuation(tmp_path):
+    reg, clock, pushed, mk = _world(tmp_path, screen=IDLE + "\n · 1 shell ·")
+    agents = reg.all().exact()
+    assert mk().sweep(agents) == []
+    clock["t"] += 16 * 60
+    assert mk().sweep(agents) == ["ellie"]
+    assert len(pushed) == 1
