@@ -600,3 +600,76 @@ def test_claimed_claude_head_retries_after_failed_delivery(
         'billy': 'work-1'}
     assert retry.sweep([]) == ['billy'], 'successful delivery is not a started turn'
     assert claims == ['work-1']
+
+
+def test_unacked_serve_retries_same_active_work_next_tick(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr('shantytown.feed_audit.time.time', lambda: clock[0])
+    audit = FeedAudit(tmp_path)
+    alerter, panes = _hauling_world(tmp_path, monkeypatch, claims=[], audit=audit)
+    from dataclasses import replace
+    alerter._reg._a['billy'] = replace(alerter._reg.get('billy'), harness='codex')
+    alerter._turn_receipts = lambda: set()
+    assert alerter.sweep([]) == ['billy']
+    first = [r for r in audit.rows() if r['state'] == 'input_sent'][0]
+    # A fresh supervisor must recover from durable receipts, even if its ordinary
+    # idle head ledger was lost and the claimed item is now an active anchor.
+    alerter.path.with_name('idle_fleet_work.json').unlink()
+    alerter._bd_in_progress = lambda _: [dict(id='aegis-9', assignee='billy')]
+    alerter._bd_ready = lambda: []
+    clock[0] = 140.0
+    assert alerter.sweep([]) == ['billy']
+    sent = [r for r in audit.rows() if r['state'] == 'input_sent']
+    assert len(sent) == 2
+    assert sent[-1]['retry_of'] == first['serve_id']
+    assert len([p for p, _ in panes.sent if p == 'p-billy']) == 2
+    # The child receipt keeps its original serve link on timeout and on start.
+    clock[0] = 180.0
+    audit.reconcile_turn_starts(set())
+    assert audit.rows()[-1]['retry_of'] == first['serve_id']
+    audit.reconcile_turn_starts({(sent[-1]['serve_id'], 'billy')})
+    assert audit.recoveries('w', page=lambda _: 'admin') == {}
+
+
+@pytest.mark.parametrize("role", ["worker", "lead"])
+def test_claude_deliveries_never_enter_codex_recovery(tmp_path, monkeypatch, role):
+    from dataclasses import replace
+    clock = [100.0]
+    monkeypatch.setattr('shantytown.feed_audit.time.time', lambda: clock[0])
+    audit = FeedAudit(tmp_path)
+    alerter, panes = _hauling_world(tmp_path, monkeypatch, claims=[], audit=audit)
+    alerter._reg._a['billy'] = replace(
+        alerter._reg.get('billy'), role=role, harness='claude')
+    alerter._turn_receipts = lambda: set()
+    for now in (100.0, 140.0, 180.0, 220.0):
+        clock[0] = now
+        assert alerter.sweep([]) == ['billy']
+    assert not any('START_UNACKNOWLEDGED' in text for _, text in panes.sent)
+    assert not any(r['state'] == 'START_UNACKNOWLEDGED' for r in audit.rows())
+    # Legacy false failures must also be ignored, rather than paging forever.
+    for sid in ('old-1', 'old-2'):
+        audit.record('old', leg='receipt', worker='billy', item='aegis-9',
+                     serve_id=sid, state='START_UNACKNOWLEDGED')
+    alerter.sweep([])
+    assert not any('START_UNACKNOWLEDGED' in text for _, text in panes.sent)
+    assert not any(r['state'] == 'unacked_paged' for r in audit.rows())
+
+
+def test_ready_recovery_must_pass_operation_claim(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from shantytown.feed_check import OperationClaimRefused
+    audit = FeedAudit(tmp_path)
+    ready = [dict(id='other', assignee='billy'), dict(id='retry', assignee='billy')]
+    alerter, panes = _hauling_world(tmp_path, monkeypatch, ready=ready, audit=audit)
+    alerter._reg._a['billy'] = replace(alerter._reg.get('billy'), harness='codex')
+    audit.record('old', leg='receipt', worker='billy', item='retry',
+                 serve_id='failed', state='START_UNACKNOWLEDGED')
+    claims = []
+    def refuse(cwd, nid, **kw):
+        claims.append(nid)
+        raise OperationClaimRefused('test refusal')
+    monkeypatch.setattr('shantytown.feed_check.bd_claim', refuse)
+    assert alerter.sweep([]) == []
+    assert claims == ['retry']
+    assert panes.sent == []
+    assert any(r['leg'] == 'claim' and r['refused'] for r in audit.rows())

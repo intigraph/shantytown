@@ -19,12 +19,14 @@ def publish(root, *, now=None):
             return False
         from .item_orphan_metrics import metrics as item_metrics
         from .idle_work import metrics as idle_metrics
+        from .feed_audit import FeedAudit
         from .ephemeral_codex_retention import metrics as codex_metrics
         import time
         measured = time.time() if now is None else now
         _push(gateway, 'st_duties', instance,
               metrics(root, now=measured) + item_metrics(root, now=measured)
-              + idle_metrics(root, now=measured) + codex_metrics(root))
+              + idle_metrics(root, now=measured) + codex_metrics(root)
+              + FeedAudit(root).metrics())
         return True
     except Exception:
         # No credential-bearing URL, path, response body or private duty text

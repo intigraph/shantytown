@@ -826,7 +826,9 @@ class IdleFleetAlerter:
     def __init__(self, root, reg, panes, runtime, *, push=push_to_admin,
                  bd_ready=None, bd_in_progress=None, context_k=None,
                  handoff_k=None, log=None, audit=None, input_preflight=None,
-                 turn_receipts=None, balance=None, verdict_for=None):
+                 turn_receipts=None, balance=None, verdict_for=None,
+                 unacked_threshold=2):
+        self._unacked_threshold = unacked_threshold
         self._verdict_for = verdict_for
         # WHICH LANE to feed first (aegis-03cstj). A CALLABLE, so the cost is paid
         # only when there is something to feed, and OPTIONAL so every existing
@@ -971,8 +973,14 @@ class IdleFleetAlerter:
         from .stop_event import _stood_down
         window_id = self._audit.begin()
         backend = feed_check.backend_kind(self._root, self._reg)
+        # Only Codex supplies matching turn receipts. Other harnesses must not
+        # accumulate false failures or pages from their legitimate deliveries.
+        receipt_workers = set()
         try:
-            unacked = self._audit.reconcile_turn_starts(self._turn_receipts())
+            receipt_workers = {card.name for card in self._reg.all().exact()
+                               if harness_mod.name_for(card, root=self._shanty_root) == 'codex'}
+            unacked = self._audit.reconcile_turn_starts(
+                self._turn_receipts(), receipt_workers=receipt_workers)
             for serve_id in unacked:
                 self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
                           "input was sent but no matching Codex turn began")
@@ -981,6 +989,14 @@ class IdleFleetAlerter:
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
             return []
+        try:
+            recoveries = self._audit.recoveries(
+                window_id, threshold=self._unacked_threshold,
+                receipt_workers=receipt_workers,
+                page=lambda message: self._push(self._reg, self._panes, message))
+        except Exception as exc:
+            self._log(f"haul: recovery evidence unavailable ({exc!r})")
+            recoveries = {}
         from .idle_work import clear_panels
         clear_panels(self._root, self._reg, self._panes, self._log)
         try:
@@ -1025,7 +1041,9 @@ class IdleFleetAlerter:
                 self._reg, self._panes, self._runtime, root=self._shanty_root)
         except Exception:                 # noqa: BLE001 — fail-open like `free`
             lead_haulers = []
-        observed_idle = sorted(set(free) | set(resumable) | set(lead_haulers))
+        from .ephemeral import is_ephemeral_name
+        observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
+                               if not is_ephemeral_name(w))
         held = {w: reason for w in observed_idle
                 if (reason := feed_check.haul_hold_reason(self._shanty_root, w))}
         for worker, reason in held.items():
@@ -1103,6 +1121,15 @@ class IdleFleetAlerter:
             candidates = ([retry_active[worker]] if worker in retry_active else
                           own_active if worker in resumable and own_active else
                           [bid for bid in queues.get(worker, ()) if bid not in own_active])
+            recovery = recoveries.get(worker)
+            if recovery and recovery['item'] in queues.get(worker, ()):
+                # Preserve the failed serve's item when normal ordering changes;
+                # live admission and pane guards still apply to its retry.
+                if recovery['item'] in own_active:
+                    retry_active[worker] = recovery['item']
+                else:
+                    retry_active.pop(worker, None)
+                candidates = [recovery['item']]
             if candidates:
                 heads[worker] = candidates[0]
         already -= {w for w, item in heads.items() if previous.get(w) != item}
@@ -1182,15 +1209,14 @@ class IdleFleetAlerter:
             except Exception:
                 open_anchors = None            # could not tell -> feed nobody
         for worker in hauling_newly:
-            beads = ([retry_active[worker]] if worker in retry_active
-                     else queues[worker])
+            beads = ([heads[worker]] if worker in heads else queues[worker])
             if open_anchors is None:
                 self._log(f"haul: {worker} idle with {len(beads)} queued but "
                           f"anchor state unreadable — not fed this pass")
                 continue
             own_active = [b for b in active
                           if (b.get("assignee") or "").split("/")[-1] == worker]
-            if worker in resumable and own_active:
+            if worker in resumable and own_active and worker not in recoveries:
                 from .tracker_examples import for_deployment
                 examples = for_deployment(self._root, self._reg)
                 bead = next((b for b in own_active
@@ -1341,6 +1367,8 @@ class IdleFleetAlerter:
                 acted_on=True,
                 serve_id=(serve_id if delivery_item else ""),
                 state=("input_sent" if delivery_item else ""),
+                retry_of=(recoveries.get(worker, {}).get("serve_id", "")
+                          if delivery_item == recoveries.get(worker, {}).get("item") else ""),
                 reason=("natural tend feed delivered" if delivery_item
                         else "handoff instruction delivered; no item fed"))
             self._log(f"haul: fed {worker} its next item ({feedable[0]}; "
