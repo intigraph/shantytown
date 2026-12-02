@@ -2,6 +2,7 @@
 from copy import deepcopy
 import io
 import subprocess
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -71,6 +72,41 @@ def test_forgejo_transport_translates_pagination(monkeypatch):
     assert seen[0].get_header('Authorization') == 'token private-token'
 
 
+@pytest.mark.parametrize('cap', [1, 50])
+def test_forgejo_inventory_reads_server_capped_pages(monkeypatch, cap):
+    rows = [dict(number=n) for n in range(120)]
+    calls = []
+    def request(self, path):
+        page = int(parse_qs(urlsplit(path).query)['page'][0])
+        calls.append(page)
+        return rows[(page - 1) * cap:page * cap]
+    monkeypatch.setattr(p.ForgejoAPI, '__call__', request)
+    assert p.pages(p.ForgejoAPI('git.lan'), 'repos/a/b/pulls') == rows
+    assert calls == list(range(1, (len(rows) + cap - 1) // cap + 2))
+
+
+def test_forgejo_inventory_refuses_repeated_pages(monkeypatch):
+    calls = []
+    def request(self, path):
+        calls.append(path)
+        return [dict(number=1)]
+    monkeypatch.setattr(p.ForgejoAPI, '__call__', request)
+    with pytest.raises(p.Refused, match='repeat'):
+        p.pages(p.ForgejoAPI('git.lan'), 'repos/a/b/pulls')
+    assert len(calls) == 2
+
+
+def test_forgejo_inventory_refuses_bound_without_empty_page(monkeypatch):
+    calls = []
+    def request(self, path):
+        calls.append(path)
+        return [dict(number=len(calls))]
+    monkeypatch.setattr(p.ForgejoAPI, '__call__', request)
+    with pytest.raises(p.Refused, match='coverage bound'):
+        p.pages(p.ForgejoAPI('git.lan'), 'repos/a/b/pulls', maximum=3)
+    assert len(calls) == 3
+
+
 def test_forgejo_override_cannot_select_other_host(monkeypatch):
     monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://other.lan')
     with pytest.raises(p.Refused, match='origin host'):
@@ -115,3 +151,15 @@ def test_publication_record_retains_verified_sha_and_refuses_other_tree(tmp_path
     with pytest.raises(eph.Refused):
         eph.record_publication(tmp_path, rec['name'], dict(receipt, head=BASE), tmp_path / 'other')
     assert eph.read(tmp_path, rec['name'])['publication']['head'] == HEAD
+
+
+@pytest.mark.parametrize('override', [dict(job='merge'), dict(job='triage'),
+                                    dict(job='triage', repo='o/n', pr=7, uid_binding={'uid': 1}),
+                                    dict(state=eph.DONE)])
+def test_publication_receipt_refuses_unauthorized_jobs(tmp_path, override):
+    rec = dict(name='eph-task-abc123', job='task', state=eph.LIVE, workspace=str(tmp_path))
+    rec.update(override)
+    eph.write(tmp_path, rec)
+    with pytest.raises(eph.Refused):
+        eph.record_publication(tmp_path, rec['name'], dict(head=HEAD, verified=True), tmp_path)
+    assert 'publication' not in eph.read(tmp_path, rec['name'])

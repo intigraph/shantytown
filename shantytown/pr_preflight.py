@@ -147,15 +147,25 @@ def canonical_identity(api, repo):
 
 def pages(api, path, *, maximum=3200):
     rows = []
-    for page in range(1, maximum // 100 + 2):
+    forgejo = isinstance(api, ForgejoAPI)
+    seen = set()
+    # Forgejo may cap limit below 100; only an empty page proves exhaustion.
+    # Allow even one-row pages, but bound requests and refuse repeated pages.
+    page_bound = maximum + 1 if forgejo else maximum // 100 + 1
+    for page in range(1, page_bound + 1):
         join = "&" if "?" in path else "?"
         batch = api(f"{path}{join}per_page=100&page={page}")
         if not isinstance(batch, list) or len(batch) > 100:
             raise Refused("invalid or incomplete paginated inventory")
+        if forgejo and batch:
+            fingerprint = json.dumps(batch, sort_keys=True)
+            if fingerprint in seen:
+                raise Refused("inventory repeated a page; cannot prove completeness")
+            seen.add(fingerprint)
         rows.extend(batch)
         if len(rows) >= maximum:
             raise Refused("inventory reached its coverage bound; cannot prove completeness")
-        if len(batch) < 100:
+        if not batch or not forgejo and len(batch) < 100:
             return rows
     raise Refused("inventory pagination did not terminate")
 

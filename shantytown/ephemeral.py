@@ -3197,11 +3197,11 @@ def record_publication(root, name, receipt, workspace):
     """Diagnostic receipt, fenced to this live job's repository and checkout."""
     with lock(root):
         rec = read(root, name)
-        if (not rec or rec.get("job") != "task" or rec.get("state") not in (LIVE, LAUNCHING)
+        if (not rec or not source_job(rec) or rec.get("state") not in (LIVE, LAUNCHING)
                 or rec.get("workspace") != str(workspace)
                 or not _SHA.fullmatch(receipt.get("head") or "")
                 or receipt.get("verified") is not True):
-            raise Refused("publication receipt is not bound to a live task checkout")
+            raise Refused("publication receipt is not bound to a live source-job checkout")
         rec["publication"] = receipt
         write(root, rec)
 

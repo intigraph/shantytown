@@ -281,6 +281,29 @@ def test_attended_pr_triage_publishes_with_the_same_ff_guard(repair):
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
 
 
+@pytest.mark.parametrize('job', ['task', 'triage'])
+def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, job):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, head, info, run, calls, remote, _ = repair
+    rec.update(job=job, head=info['head']['sha'])
+    info.update(labels=[], draft=False)
+    root = Path(rec['workspace']).parent / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    eph.write(root, rec)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(cli, '_gh_json', lambda _: info)
+    publish = pub.publish
+    monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
+    assert _st(root, '--publish', '--head', head) == cli.OK
+    assert eph.read(root, rec['name'])['publication'] == dict(
+        repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+    assert len([c for c in calls if c[2] == 'push']) == 1
+
+
 @pytest.mark.parametrize('fault', ['hold', 'outside', 'head'])
 def test_pr_triage_publication_rechecks_ownership_hold_and_observed_head(repair, fault):
     rec, head, info, run, calls, remote, base = repair
