@@ -248,7 +248,7 @@ def screened(text: str) -> str:
     return mask_secrets(text)
 
 
-def turtle(onto: str, record: Record, statement: str) -> str:
+def turtle(onto: str, record: Record, statement: str, *, minutes: int = TRACK_MINUTES) -> str:
     if record.source_kind == MACHINE_KIND:
         raise CaptureRefused("machine notices are local records, never OperatorMessage")
     s = f"a:{record.key}"
@@ -268,7 +268,7 @@ def turtle(onto: str, record: Record, statement: str) -> str:
     elif statement == "directive":
         shown = screened(record.text)
         due = datetime.strptime(record.received_at, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc) + timedelta(minutes=TRACK_MINUTES)
+            tzinfo=timezone.utc) + timedelta(minutes=minutes)
         body = (f"{s} a q:Directive ; rdfs:label {_literal(record.key)} ;\n"
                 f"  q:verbatimText {_literal(shown)} ;\n"
                 f'  q:traceabilityDueAt "{due:%Y-%m-%dT%H:%M:%SZ}"^^xsd:dateTime .\n')
@@ -326,7 +326,7 @@ def _default_writer(root):
     def write(record, statement):
         if statement == "message" and registry.onto + "OperatorMessage" not in classes:
             raise CaptureRefused("unserved OperatorMessage; statements remain owed")
-        ttl = turtle(registry.onto, record, statement)
+        ttl = turtle(registry.onto, record, statement, minutes=track_minutes(root))
         # Check the exact emitted triples, including text and timestamp. A
         # successful HTTP response alone never marks the spool delivered.
         prefixes = []

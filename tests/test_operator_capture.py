@@ -193,6 +193,43 @@ def test_untracked_directive_raises_notice_only_after_window(tmp_path, monkeypat
     assert oc.notices(tmp_path, now=AT + timedelta(days=1)) == []
 
 
+@pytest.mark.parametrize("minutes", [7, 45])
+def test_directive_rdf_deadline_matches_notice_boundary(tmp_path, monkeypatch, minutes):
+    import rdflib
+    from shantytown import quipu
+
+    class Registry:
+        onto = ONTO
+
+        def __init__(self):
+            self.graph = rdflib.Graph()
+
+        def _query(self, query):
+            return [{str(k): str(v) for k, v in row.asdict().items()}
+                    for row in self.graph.query(query)]
+
+        def _knot(self, turtle):
+            self.graph.parse(data=turtle, format="turtle")
+
+    registry = Registry()
+    monkeypatch.setenv(oc.TRACK_MINUTES_KEY, str(minutes))
+    monkeypatch.setattr(quipu, "QuipuRegistry", lambda **kw: registry)
+    monkeypatch.setattr(oc, "_shape", lambda registry, name=None: {
+        "classes": [ONTO + "OperatorMessage", oc.QUECHUA + "Directive"],
+        "turtle": (f"@prefix q: <{oc.QUECHUA}> . "
+                   "q:Directive q:verbatimText q:traceabilityDueAt . q:aboutWorkItem ."),
+    })
+    record = capture(tmp_path, Writer())
+    oc.mark(tmp_path, record.key)
+    due = registry.graph.value(rdflib.URIRef(ONTO + record.key),
+                               rdflib.URIRef(oc.QUECHUA + "traceabilityDueAt")).toPython()
+    assert due == AT.replace(microsecond=0) + timedelta(minutes=minutes)
+    assert not any("UNTRACKED" in line for line in oc.notices(
+        tmp_path, now=due - timedelta(seconds=1)))
+    assert any("UNTRACKED DIRECTIVES (1)" in line
+               for line in oc.notices(tmp_path, now=due))
+
+
 def test_hook_captures_operator_and_skips_st_deliveries(tmp_path):
     w = Writer()
     env = {"SHANTY_AGENT": "sattler"}
