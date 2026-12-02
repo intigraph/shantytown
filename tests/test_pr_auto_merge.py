@@ -21,7 +21,9 @@ def no_open_prs(path):
 class Forge:
     def __init__(self):
         self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
-                         base={'ref': 'main'}, head={'sha': HEAD}, user={'login': 'author'})
+                         base={'ref': 'main', 'sha': 'c'*40}, head={'sha': HEAD}, user={'login': 'author'},
+                         changed_files=1)
+        self.changed = [{'filename': 'src/lib.rs', 'status': 'modified'}]
         self.settings = {"allow_auto_merge": True}
         self.rules = []
         self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
@@ -37,6 +39,9 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
+            page = int(path.rsplit('=', 1)[1])
+            return self.changed[(page - 1) * 100:page * 100]
         assert path == 'repos/o/n/pulls/7'  # no CI reads: pending is admissible
         return self.info
 
@@ -529,3 +534,83 @@ def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp
     else:
         assert arm()[0] == "auto-merge"
         assert len(f.calls) == 1
+
+
+# aegis-fmz8 (rule aegis-imr): workflow definitions are never auto-merged.
+@pytest.mark.parametrize('path', ['.github/workflows/ci.yml', '.forgejo/workflows/test.yaml',
+                                  '.gitea/workflows/x.yml', 'action.yml', 'tools/setup/action.yaml',
+                                  'sub/.github/workflows/release.yml', '.GitHub/Workflows/CI.yml'])
+def test_workflow_definition_pr_is_refused_and_never_armed(path):
+    f = Forge(); f.changed = [{'filename': 'src/lib.rs', 'status': 'modified'},
+                              {'filename': path, 'status': 'modified'}]
+    f.info['changed_files'] = 2
+    with pytest.raises(eph.Refused, match='never auto-merged'):
+        f.arm(verdict={'approved': True})
+    assert f.calls == []
+
+
+def test_renaming_a_workflow_away_is_still_a_workflow_change():
+    f = Forge(); f.changed = [{'filename': 'docs/old-ci.yml', 'status': 'renamed',
+                               'previous_filename': '.github/workflows/ci.yml'}]
+    with pytest.raises(eph.Refused, match='never auto-merged'):
+        f.arm(verdict={'approved': True})
+    assert f.calls == []
+
+
+@pytest.mark.parametrize('path', ['docs/workflows.md', 'src/github/workflows.rs', 'action.yml.bak',
+                                  'actions/build.yml', '.github/CODEOWNERS'])
+def test_ordinary_files_named_like_workflows_still_arm(path):
+    assert not auto.is_workflow_definition(path)
+    f = Forge(); f.changed = [{'filename': path, 'status': 'modified'}]
+    assert f.arm(verdict={'approved': True})[0] == 'auto-merge'
+
+
+@pytest.mark.parametrize('fault', ['missing-count', 'short-list', 'malformed', 'base-moved'])
+def test_unproved_file_coverage_refuses_rather_than_arming(fault):
+    f = Forge()
+    if fault == 'missing-count': f.info.pop('changed_files')
+    elif fault == 'short-list': f.info['changed_files'] = 2
+    elif fault == 'malformed': f.changed = [{}]
+    gh = f.gh
+    if fault == 'base-moved':
+        reads = []
+        def gh(path):
+            out = f.gh(path)
+            if path == 'repos/o/n/pulls/7':
+                reads.append(1)
+                if len(reads) > 1:
+                    return dict(out, base={'ref': 'main', 'sha': 'd'*40})
+            return out
+    with pytest.raises(eph.Refused, match='workflow-definition guard'):
+        auto.arm('o/n', 7, HEAD, gh=gh, run=f.run, verdict={'approved': True})
+    assert f.calls == []
+
+
+def test_more_than_one_page_of_files_is_read_completely():
+    f = Forge(); f.changed = [{'filename': f'src/f{i}.rs', 'status': 'added'} for i in range(150)]
+    f.changed.append({'filename': '.github/workflows/late.yml', 'status': 'added'})
+    f.info['changed_files'] = len(f.changed)
+    with pytest.raises(eph.Refused, match='late.yml'):
+        f.arm(verdict={'approved': True})
+
+
+def test_drain_records_a_workflow_refusal_and_never_arms(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
+                 repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
+                 reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    def refuse(*a, **k):
+        raise eph.Refused("workflow definition changes are never auto-merged (aegis-imr); "
+                          "land by hand at complete green: .github/workflows/ci.yml")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", refuse)
+    _st(root, "--drain-events", str(path))
+    _st(root, "--drain-events", str(path))
+    ledger = pe._ledger(root)
+    refused = [r for r in ledger if r["event_id"] == event["event_id"] and r["outcome"] == "refused"]
+    assert len(refused) == 1 and "never auto-merged" in refused[0]["detail"]
+    assert not [r for r in ledger if r["outcome"] == "admitted"]
+    assert launched == []
