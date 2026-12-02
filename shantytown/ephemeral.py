@@ -468,6 +468,10 @@ def lane_state(root, repo: str, spacing_minutes: int, now: float) -> tuple[str, 
     return "", None
 
 
+# Only runtime routing, never credentials or a copy of the controller environment.
+_CONTROLLER_RUNTIME_KEYS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+
+
 def plan(req: Request, *, root, policy, actor, administrator, host, now,
          role_of, name=None, attempt=1, retry_of=None, recruiter_scope=None) -> dict:
     """Admit or refuse, and build the ledger record. Writes nothing."""
@@ -515,6 +519,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "head": req.head, "request_id": req.request_id,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
+        "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
         "deadline": now + lifetime * 60,
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
@@ -901,14 +906,47 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     return None, lines
 
 
-def kick_drain(root) -> bool:
+def _drain_environment(root, source=None) -> dict | None:
+    env = dict(os.environ)
+    source = source or env.get("SHANTY_AGENT")
+    if is_ephemeral_name(source):
+        rec = read(root, source)
+        saved = (rec or {}).get("controller_runtime_env")
+        if saved is not None:
+            if (not isinstance(saved, dict) or set(saved) != set(_CONTROLLER_RUNTIME_KEYS)
+                    or any(value is not None and not isinstance(value, str)
+                           for value in saved.values())):
+                return None
+            for key, value in saved.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+        else:
+            scratch = codex_job_tool_env(rec or {}).get("XDG_RUNTIME_DIR")
+            if rec is None or scratch and env.get("XDG_RUNTIME_DIR") == scratch:
+                # Legacy jobs have no controller snapshot. Keep tickets queued
+                # for the existing controller drain; never guess a bus address.
+                return None
+    env.pop("SHANTY_AGENT", None)
+    return env
+
+
+def kick_drain(root, *, source=None) -> bool:
     """Start a drain in its own session if anything is queued. The end paths
     call this after a slot frees; it returns at once so an ending job (or a tend
     pass) never waits on the next launch. SHANTY_AGENT is dropped: the drain
     launches as each ticket's requester, never as the job that just ended."""
     if not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")):
         return False
-    env = {k: v for k, v in os.environ.items() if k != "SHANTY_AGENT"}
+    # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
+    # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
+    # next queued job fails containment before its runtime starts (za4f.12).
+    env = _drain_environment(root, source)
+    if env is None:
+        print("queue drain: controller runtime environment unavailable; tickets remain queued",
+              file=sys.stderr)
+        return False
     subprocess.Popen([sys.executable, "-c",
                       "import sys; from shantytown.cli import main; sys.exit(main(sys.argv[1:]))",
                       "--root", str(root), "agent", "spawn", "--drain"],
@@ -3472,7 +3510,7 @@ def main(argv: list[str] | None = None) -> int:
     panes = Tmux(socket=declared_socket(a.root))
     teardown(a.root, a.name, kill_session=panes.kill_session)
     # The report path's slot frees HERE, after the pane is gone (aegis-cui).
-    kick_drain(a.root)
+    kick_drain(a.root, source=a.name)
     return 0
 
 
