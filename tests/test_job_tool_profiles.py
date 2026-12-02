@@ -868,3 +868,15 @@ def test_the_override_reaches_the_opencode_job_config(tmp_path, monkeypatch):
         "quipu-read": {"type": "http", "url": "http://quipu.invalid/mcp"}}}))
     data = json.loads(Path(jobs.prepare_settings(tmp_path, card, str(base))).read_text())
     assert data["mcp"] == {}
+
+
+def test_bind_records_which_table_selected_the_spec(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    policy = config.load(tmp_path).ephemeral
+    assert jobs.bind(policy, "task", "opencode")["selected_by"] == "by_harness.opencode"
+    assert jobs.bind(policy, "task", "claude")["selected_by"] == "job"
+    assert jobs.bind(config.Ephemeral(), "task", "opencode")["selected_by"] == "default"
+    # the hash still covers only the resolved spec
+    bound = jobs.bind(policy, "task", "claude")
+    expected = json.dumps(bound["resolved"], sort_keys=True, separators=(",", ":")).encode()
+    assert bound["sha256"] == hashlib.sha256(expected).hexdigest()

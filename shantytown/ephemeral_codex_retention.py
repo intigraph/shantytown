@@ -29,13 +29,18 @@ def sdk_arg0_link(path, entry, info):
     if not text.startswith('/') or any(part in ('.', '..') for part in text.split('/')):
         return False
     target = Path(text)
-    prefix = path.parent / 'worker/packages/standalone/releases'
-    try:
-        release = target.relative_to(prefix).parts
-    except ValueError:
-        return False
-    return (len(release) == 3 and release[1:] == ('bin', 'codex')
-            and text == str(prefix / release[0] / 'bin/codex'))
+    # Lead-spawned jobs can share the lead SDK; its dispatch leaves are equally
+    # disposable. Keep the same exact layout and never inspect either target.
+    for profile in ('worker', 'lead'):
+        prefix = path.parent / profile / 'packages/standalone/releases'
+        try:
+            release = target.relative_to(prefix).parts
+        except ValueError:
+            continue
+        if (len(release) == 3 and release[1:] == ('bin', 'codex')
+                and text == str(prefix / release[0] / 'bin/codex')):
+            return True
+    return False
 
 
 def snapshot(path):
@@ -51,7 +56,10 @@ def snapshot(path):
         auth_link = entry == path / 'auth.json' and stat.S_ISLNK(info.st_mode)
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
                 or auth_link or sdk_arg0_link(path, entry, info)):
-            raise Refused('non-regular home entry')
+            kind = ('symlink' if stat.S_ISLNK(info.st_mode) else
+                    'socket' if stat.S_ISSOCK(info.st_mode) else
+                    'fifo' if stat.S_ISFIFO(info.st_mode) else 'device-or-unknown')
+            raise Refused(f'non-regular home entry: type={kind}')
         if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
             raise Refused('hard-linked home entry')
         rows.append((str(entry.relative_to(path)), info.st_dev, info.st_ino,

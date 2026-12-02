@@ -286,6 +286,92 @@ def test_field_from_other_graph_is_unknown(monkeypatch):
     assert not seeds_plate.owner_rows(PROOF, "worker").complete
 
 
+def test_external_gate_readiness_and_lapse_in_actual_rdf(monkeypatch, tmp_path, capsys):
+    from rdflib import Dataset, URIRef, Literal, RDF
+    from shantytown import feed_check, stop_event, stop_policy
+    from shantytown.answer import Answer
+    from shantytown.protocols import Agent
+    from types import SimpleNamespace
+
+    data = Dataset()
+    graph = data.graph(URIRef(G))
+    rows = []
+    for name, state in (("future", "2030-01-01T00:00:00Z"),
+                        ("lapsed", "2020-01-01T00:00:00Z"),
+                        ("bad", "not-json"), ("free", None)):
+        subject = URIRef(seeds_plate.SEEDS + "item/" + name)
+        graph.add((subject, RDF.type, URIRef(seeds_plate.SCHEMA + "Action")))
+        graph.add((subject, URIRef(seeds_plate.SCHEMA + "identifier"), Literal(name)))
+        graph.add((subject, URIRef(seeds_plate.SEEDS + "ontology/status"), Literal("in_progress")))
+        rows.append({"id": name, "status": "in_progress", "assignee": "worker",
+                     "priority": 1, "created_at": "2026-01-01T00:00:00Z"})
+        if state is not None:
+            ledger = state if name == "bad" else json.dumps({
+                "version": 1, "blockers": {}, "managed_status": False,
+                "generation": 0, "events": [], "gates": [{
+                    "who": "owner", "reason": "install custody", "recheck_at": state,
+                    "actor": "lead", "created_at": "2026-01-01T00:00:00Z"}]})
+            graph.add((subject, URIRef(seeds_plate.SEEDS + "ontology/externalBlockerState"), Literal(ledger)))
+
+    def query(proof, query, timeout):
+        return answer([{str(k): value.toPython() for k, value in row.asdict().items()}
+                       for row in data.query(query)])
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    assert seeds_plate.unblocked_ids(PROOF, rows) == {"free", "lapsed"}
+
+    tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
+    monkeypatch.setattr(tracker, "_use_remote_projection", lambda: True)
+    monkeypatch.setattr(tracker, "prove_store", lambda: PROOF)
+    selected = [rows[0]]
+    monkeypatch.setattr(seeds_plate, "owner_rows", lambda *a, **kw:
+                        Answer.complete_read(selected, how="isolated owner fixture"))
+    monkeypatch.setattr(feed_check, "_br_tracker", lambda *a: tracker)
+    monkeypatch.setattr(feed_check, "bd_cwd", lambda *a: None)
+    monkeypatch.setattr(feed_check, "haul_hold_reason", lambda *a: "")
+    monkeypatch.setattr(stop_policy, "stop_advice", lambda *a: None)
+    monkeypatch.setattr(stop_event, "_bd_json", lambda *a, **kw: [])
+    monkeypatch.setattr(stop_event, "_ceiling_took_the_stop", lambda *a: (False, None, None))
+    card = Agent(name="worker", role="worker", pane="p", harness="codex")
+    registry = SimpleNamespace(get=lambda name: card)
+    stop_event._haul(registry, None, "worker", tmp_path)
+    assert capsys.readouterr().out == "", "future-gated active work must not re-prompt"
+    # Only the persisted gate instant changes. Native projection and real stop
+    # hook must restore the same active anchor when that gate has lapsed.
+    subject = URIRef(seeds_plate.SEEDS + "item/future")
+    predicate = URIRef(seeds_plate.SEEDS + "ontology/externalBlockerState")
+    old = str(next(graph.objects(subject, predicate)))
+    graph.set((subject, predicate, Literal(old.replace("2030-01-01", "2020-01-01"))))
+    stop_event._haul(registry, None, "worker", tmp_path)
+    output = capsys.readouterr().out
+    assert "HAUL RESUME" in output and "future" in output
+
+
+@pytest.mark.parametrize("value", ["not-json", "[]", '{"version":2,"blockers":{}}',
+    '{"version":1,"blockers":{},"gates":[{"who":"owner","reason":"wait","recheck_at":"junk"}]}',
+    '{"version":1,"blockers":{"x":{"state":"unknown"}}}',
+    "x" * 65_537])
+def test_unreadable_external_state_never_proves_readiness(monkeypatch, value):
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a: answer([
+        {"id": "test-a", "graph": G, "evidence": "eligible", "externalState": value}]))
+    assert seeds_plate.unblocked_ids(PROOF, [{"id": "test-a", "status": "in_progress"}]) == set()
+
+
+def test_ambiguous_or_orphaned_external_state_stays_held(monkeypatch):
+    valid = {"version": 1, "blockers": {}, "managed_status": False,
+             "generation": 0, "events": []}
+    wire = [{"id": "test-a", "graph": G, "evidence": "eligible",
+             "externalState": json.dumps(valid)},
+            {"id": "test-a", "graph": G, "evidence": "eligible",
+             "externalState": json.dumps(dict(valid, generation=1))},
+            {"id": "test-b", "graph": G, "evidence": "eligible",
+             "externalEdge": "https://example.test/external"}]
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a: answer(wire))
+    assert seeds_plate.unblocked_ids(PROOF, [
+        {"id": "test-a", "status": "in_progress"},
+        {"id": "test-b", "status": "in_progress"}]) == set()
+
+
 def test_readiness_response_cannot_escape_its_batch(monkeypatch):
     rows = [{"id": f"test-{i}", "status": "open"} for i in range(251)]
     monkeypatch.setattr(seeds_plate, "_query", lambda *a: answer([{"id": "test-250"}]))
@@ -1018,3 +1104,153 @@ def test_refill_observation_ignores_unused_large_notes_but_keeps_park_gate(
     with pytest.raises(PartialAnswer, match='quiet-wait notes exceed'):
         seeds_plate.owner_rows(PROOF, None, feed_owners=('worker',),
                                active_only=True, include_waits=True).exact()
+
+
+@pytest.fixture
+def external_rdf(monkeypatch):
+    from rdflib import Dataset, URIRef, Literal, RDF
+    data = Dataset()
+    identifier = 'test-external'
+    subject = URIRef(seeds_plate.SEEDS + 'item/' + identifier)
+    def load(ledger, edges=(), graph=G, literal_edge=False):
+        target = data.graph(URIRef(graph))
+        target.add((subject, RDF.type, URIRef(seeds_plate.SCHEMA + 'Action')))
+        target.add((subject, URIRef(seeds_plate.SCHEMA + 'identifier'), Literal(identifier)))
+        target.add((subject, URIRef(seeds_plate.SEEDS + 'ontology/status'), Literal('in_progress')))
+        target.add((subject, URIRef(seeds_plate.SEEDS + 'ontology/externalBlockerState'), Literal(json.dumps(ledger))))
+        for edge in edges:
+            target.add((subject, URIRef(seeds_plate.SEEDS + 'ontology/externalBlockedOn'),
+                        Literal(edge) if literal_edge else URIRef(edge)))
+    def query(proof, query, timeout):
+        return answer([{str(k): v.toPython() for k, v in row.asdict().items()}
+                       for row in data.query(query)])
+    monkeypatch.setattr(seeds_plate, '_query', query)
+    def ready():
+        return seeds_plate.unblocked_ids(PROOF, [{'id': identifier, 'status': 'in_progress'}])
+    return load, ready
+
+
+def external_ledger():
+    return dict(version=1, blockers={}, managed_status=False, generation=0, events=[])
+
+
+def external_blocker(iri):
+    return dict(iri=iri, graph=None, ask='ASK {}', condition='ask', state='done',
+                observed_at=None, actor='owner', created_at='2026-01-01T00:00:00Z')
+
+
+@pytest.mark.parametrize('fault', ['edge-only', 'declaration-only', 'missing-second', 'literal-edge'])
+def test_external_edges_must_exactly_agree_with_declarations_in_rdf(external_rdf, fault):
+    load, ready = external_rdf
+    ledger = external_ledger()
+    iri = 'https://example.test/external'
+    edges = [iri]
+    if fault != 'edge-only':
+        ledger['blockers'][iri] = external_blocker(iri)
+    if fault == 'declaration-only':
+        edges = []
+    if fault == 'missing-second':
+        other = 'https://example.test/second'
+        ledger['blockers'][other] = external_blocker(other)
+    load(ledger, edges, literal_edge=fault == 'literal-edge')
+    assert ready() == set()
+
+
+def test_valid_multiple_external_edges_and_lapsed_generation_in_rdf(external_rdf):
+    load, ready = external_rdf
+    ledger = external_ledger()
+    ledger['generation'] = 2
+    ledger['gates'] = [dict(who='lead', reason='accept', actor='owner',
+                            created_at='2020-01-01T00:00:00Z',
+                            recheck_at='2020-01-01T00:00:00Z', lapse_generation=2)]
+    iris = ['https://example.test/one', 'https://example.test/two']
+    ledger['blockers'] = {iri: external_blocker(iri) for iri in iris}
+    load(ledger, iris)
+    assert ready() == {'test-external'}
+
+
+@pytest.mark.parametrize('generation', [1, -1, True, '0', 0.0, 2**64])
+def test_malformed_or_future_lapse_generation_stays_held_in_rdf(external_rdf, generation):
+    load, ready = external_rdf
+    ledger = external_ledger()
+    ledger['gates'] = [dict(who='lead', reason='accept', actor='owner',
+                            created_at='2020-01-01T00:00:00Z',
+                            recheck_at='2020-01-01T00:00:00Z', lapse_generation=generation)]
+    load(ledger)
+    assert ready() == set()
+
+
+@pytest.mark.parametrize('fault', ['blocker-extra', 'blocker-missing', 'blocker-key',
+                                   'event-extra', 'event-generation', 'event-id'])
+def test_partial_blocker_and_event_encodings_do_not_authorize(external_rdf, fault):
+    load, ready = external_rdf
+    ledger = external_ledger()
+    iri = 'https://example.test/external'
+    blocker = external_blocker(iri)
+    if fault.startswith('blocker'):
+        ledger['blockers'][iri] = blocker
+        if fault == 'blocker-extra':
+            blocker['unsupported'] = True
+        elif fault == 'blocker-missing':
+            blocker.pop('ask')
+        else:
+            blocker['iri'] = 'https://example.test/other'
+    else:
+        event = dict(event_id='seeds:unlock:test-external:0', issue_id='test-external',
+                     assignee=None, ready_generation=0, observed_at='2020-01-01T00:00:00Z', receipt=None)
+        ledger['events'] = [event]
+        if fault == 'event-extra':
+            event['unsupported'] = True
+        elif fault == 'event-generation':
+            event['ready_generation'] = True
+        else:
+            event['issue_id'] = 'another-item'
+    load(ledger, [iri] if fault.startswith('blocker') else [])
+    assert ready() == set()
+
+
+def test_external_edge_agreement_is_graph_local(external_rdf):
+    load, ready = external_rdf
+    iri = 'https://example.test/external'
+    declared = external_ledger()
+    declared['blockers'][iri] = external_blocker(iri)
+    # Neither graph is complete: declarations in main cannot borrow eph edges.
+    load(declared)
+    load(external_ledger(), [iri], graph=G + '#seeds-ephemeral')
+    assert ready() == set()
+
+
+@pytest.mark.parametrize('fault', [None, 'duplicate', 'future', 'receipt-type'])
+def test_supported_unlock_event_and_malformed_variants(external_rdf, fault):
+    load, ready = external_rdf
+    ledger = external_ledger()
+    ledger['generation'] = 1
+    event = dict(event_id='seeds:unlock:test-external:1', issue_id='test-external',
+                 ready_generation=1, observed_at='2020-01-01T00:00:00Z', assignee=None, receipt=None)
+    ledger['events'] = [event]
+    if fault == 'duplicate':
+        ledger['events'].append(dict(event))
+    elif fault == 'future':
+        event['ready_generation'] = 2
+        event['event_id'] = 'seeds:unlock:test-external:2'
+    elif fault == 'receipt-type':
+        event['receipt'] = 7
+    load(ledger)
+    assert ready() == ({'test-external'} if fault is None else set())
+
+
+def test_readiness_refuses_full_wire_bound_with_many_external_edges(monkeypatch):
+    ledger = json.dumps(external_ledger())
+    wire = [dict(id='test-many', graph=G, evidence='eligible', externalState=ledger,
+                 externalEdge=f'https://example.test/{i}', externalEdgeIsIri=True)
+            for i in range(1000)]
+    monkeypatch.setattr(seeds_plate, '_query', lambda *a: answer(wire))
+    with pytest.raises(ValueError, match='readiness'):
+        seeds_plate.unblocked_ids(PROOF, [dict(id='test-many', status='in_progress')])
+
+
+def test_duplicate_json_keys_do_not_authorize_readiness(monkeypatch):
+    wire = [dict(id='test-dup', graph=G, evidence='eligible', externalState=
+                 '{"version":1,"blockers":{},"managed_status":false,"generation":1,"generation":0,"events":[]}')]
+    monkeypatch.setattr(seeds_plate, '_query', lambda *a: answer(wire))
+    assert seeds_plate.unblocked_ids(PROOF, [dict(id='test-dup', status='in_progress')]) == set()

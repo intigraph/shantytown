@@ -198,11 +198,12 @@ def arg0_links(path, target):
     return directory
 
 
-def test_sdk_arg0_links_retire_without_touching_target(tmp_path):
+@pytest.mark.parametrize('profile', ['worker', 'lead'])
+def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile):
     from shantytown import ephemeral_codex_retention as retention
 
     path = home(tmp_path)
-    target = path.parent / 'worker/packages/standalone/releases/0.161.0-test/bin/codex'
+    target = path.parent / f'{profile}/packages/standalone/releases/0.161.0-test/bin/codex'
     target.parent.mkdir(parents=True)
     target.write_text('shared SDK executable')
     before = target.stat()
@@ -216,15 +217,16 @@ def test_sdk_arg0_links_retire_without_touching_target(tmp_path):
     assert (archive / 'sessions/2026/run.jsonl').is_file()
 
 
-@pytest.mark.parametrize('fault', ['unknown-name', 'outside-arg0', 'foreign-target',
+@pytest.mark.parametrize('profile', ['worker', 'lead'])
+@pytest.mark.parametrize('fault', ['unknown-name', 'outside-arg0', 'foreign-target', 'undeclared-profile',
                                  'relative', 'dot', 'parent', 'leaf', 'nested-release',
                                  'empty-release', 'empty-suffix', 'directory-link',
                                  'fifo', 'hardlink'])
-def test_unapproved_arg0_links_keep_home(tmp_path, fault):
+def test_unapproved_arg0_links_keep_home(tmp_path, fault, profile):
     from shantytown import ephemeral_codex_retention as retention
 
     path = home(tmp_path)
-    target = path.parent / 'worker/packages/standalone/releases/0.161.0-test/bin/codex'
+    target = path.parent / f'{profile}/packages/standalone/releases/0.161.0-test/bin/codex'
     directory = arg0_links(path, target)
     if fault == 'unknown-name':
         (directory / 'unknown').symlink_to(target)
@@ -245,6 +247,7 @@ def test_unapproved_arg0_links_keep_home(tmp_path, fault):
         (directory / 'apply_patch').unlink()
         targets = {
             'foreign-target': str(tmp_path / 'foreign/codex'),
+            'undeclared-profile': str(path.parent / 'unknown/packages/standalone/releases/v/bin/codex'),
             'relative': '../../worker/packages/standalone/releases/v/bin/codex',
             'dot': str(target.parent) + '/./codex',
             'parent': str(target.parent) + '/../bin/codex',
@@ -258,12 +261,13 @@ def test_unapproved_arg0_links_keep_home(tmp_path, fault):
     assert not (tmp_path / 'history').exists()
 
 
-def test_arg0_snapshot_never_inspects_even_missing_targets(tmp_path, monkeypatch):
+@pytest.mark.parametrize('profile', ['worker', 'lead'])
+def test_arg0_snapshot_never_inspects_even_missing_targets(tmp_path, monkeypatch, profile):
     from pathlib import Path
     from shantytown import ephemeral_codex_retention as retention
 
     path = home(tmp_path)
-    target = path.parent / 'worker/packages/standalone/releases/missing/bin/codex'
+    target = path.parent / f'{profile}/packages/standalone/releases/missing/bin/codex'
     arg0_links(path, target)
 
     def forbidden(*args, **kwargs):
@@ -402,3 +406,28 @@ def test_unknown_holder_permission_error_still_keeps_home(tmp_path, monkeypatch,
     path = home(tmp_path)
     assert retention.retire(tmp_path, record()["name"], observe=lambda: retention.readers(proc)).startswith("kept")
     assert path.exists()
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'socket', 'fifo'])
+def test_unknown_home_entry_reports_type_without_private_path(tmp_path, monkeypatch, kind):
+    import os
+    import socket
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    entry = path / 'PRIVATE-entry'
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        if kind == 'symlink':
+            entry.symlink_to(tmp_path / 'PRIVATE-target')
+        elif kind == 'socket':
+            monkeypatch.chdir(path)
+            sock.bind(entry.name)
+        else:
+            os.mkfifo(entry)
+        result = retention.retire(tmp_path, record()['name'], observe=lambda: set())
+        assert f'non-regular home entry: type={kind}' in result
+        assert 'PRIVATE' not in result
+        assert (path / 'auth.json').exists()
+        assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    finally:
+        sock.close()

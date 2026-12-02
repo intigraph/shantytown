@@ -1264,6 +1264,14 @@ never carries `by_harness`:
 mcp_servers = []
 skills = []
 ```
+
+A `task` job whose launch resolves no MCP servers is refused as a provisioning
+error (aegis-za4f D3). The one exception is a job bound to a `by_harness`
+override for its own harness that selects `mcp_servers = []`: the bound record's
+`selected_by` names that override and its hash still verifies, so the launcher
+admits the empty kit and says so. An empty job-wide table, the built-in opencode
+default, an override for another harness, or an override that lists servers which
+did not provision still refuse.
 Unknown job names and fields refuse configuration; budget/model/trigger and
 action fields are reserved for the JobSpec extension.
 
@@ -1444,13 +1452,19 @@ credentials. Other harnesses retain session history and credentials in the job h
 A live process holding the Codex home (open files, mappings, executable, working
 directory or `CODEX_HOME`) prevents removal; incomplete process inspection,
 unexpected symlinks, changed source files and conflicting archives retain it for a later
-reap pass. The provisioned top-level `auth.json` symlink is removed as a leaf;
+reap pass. Permission-denied entries are tolerated only for the exactly identified
+systemd user manager or its same-user `(sd-pam)` child (matching command and
+verified manager parent); readable holder paths still prevent removal. Other
+unreadable processes remain unknown and retain the home. Unexpected home entries
+report their type (symlink, socket, FIFO or device/unknown) without private paths.
+The provisioned top-level `auth.json` symlink is removed as a leaf;
 its target is never read, archived, counted or removed, even if the link is broken.
 Codex SDK dispatch symlinks are also removed as leaves, only at
 `tmp/arg0/codex-arg0<suffix>/` with the names `apply_patch`, `applypatch`,
 `codex-linux-sandbox` or `codex-execve-wrapper`. Their absolute link text must
-name `worker/packages/standalone/releases/<release>/bin/codex` under the same
-Codex settings root, with one release component and no `.` or `..` segments.
+name either `worker/packages/standalone/releases/<release>/bin/codex` or
+`lead/packages/standalone/releases/<release>/bin/codex` under the same Codex
+settings root, with one release component and no `.` or `..` segments.
 The inventory uses `lstat` and `readlink` without inspecting the destination;
 unknown names, locations and foreign targets still retain the home.
 After detach and the final holder scan, the complete home inventory must still
@@ -1771,7 +1785,9 @@ The event drain also accepts Chaski `main-red` actions: `pr` is explicitly null,
 `job` is `task`. The producer digest is SHA256 of `repo|branch|head|task`.
 The consumer verifies that digest and uses a separate ledger namespace, so a
 numeric branch cannot collide with a PR event. Supersession is per repository
-and branch, and missing work-item attribution stays pending.
+and branch, and missing work-item attribution stays pending. External-thread
+actions can share the same drain file; they retain their separate replay
+identity and draft-only prompt, and neither event family enters PR discovery.
 
 Before recruitment and again at queue/retry admission, a bounded forge read
 must confirm the same default head and a failed newest-per-name check. Recovered

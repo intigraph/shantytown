@@ -4874,6 +4874,25 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             import dataclasses
             req = dataclasses.replace(req, request_id=main_event["event_id"])
             a._validated_main_red = main_event
+        # Thread metadata survives queue/retry, and is revalidated at every
+        # normal spawn boundary. It does not grant authority or capabilities.
+        thread_bound = (hasattr(a, "_thread_action") or "external_thread" in (ticket or {})
+                        or a.retry and "external_thread" in old)
+        thread_action = (a._thread_action if hasattr(a, "_thread_action") else
+                         ticket["external_thread"] if "external_thread" in (ticket or {}) else
+                         old.get("external_thread") if a.retry else None)
+        if thread_bound:
+            from . import pr_events as pe
+            try:
+                thread_action = pe.parse(json.dumps(thread_action))
+                if (not pe.is_thread(thread_action) or req.pr is not None or req.head is not None
+                        or (req.repo, req.job, req.item) != (thread_action["repo"], thread_action["job"], thread_action["item"])):
+                    raise ValueError("thread action does not match spawn request")
+            except (ValueError, TypeError) as error:
+                raise eph.Refused("thread admission: " + str(error)) from None
+            import dataclasses
+            req = dataclasses.replace(req, request_id=thread_action["event_id"])
+            a._validated_thread = thread_action
         # Before superseding a retried original, reading context, taking the
         # ledger lock or cutting a worktree: a foreign forge costs nothing.
         if refusal := _spawn_forge_refusal(req):
@@ -5046,6 +5065,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
             rec["item_context"] = item_ctx
+            if thread_action is not None:
+                rec["external_thread"] = pe.thread_wire(thread_action)
             rec["quipu_context"] = graph_ctx
             known = {h.name for h in harness_mod.all_harnesses()}
             if rec["harness"] not in known:
@@ -5095,7 +5116,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                       f"reports to {rec['administrator']})")
                 # Preview the prompt the job would get: a real launch records
                 # the source checkout before the prompt is built (aegis-za4f).
-                print(_spawn_main_red_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
+                print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
                 return OK
             if uid_launch:
                 # Staged by the operator under the target UID. Never copy the
@@ -5244,6 +5265,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         return REFUSED
 
 
+def _spawn_job_prompt(rec):
+    from . import pr_events as pe
+    if not rec.get("external_thread"):
+        return _spawn_main_red_prompt(rec)
+    text = pe.thread_prompt(rec)
+    if rec.get("grant"):
+        from .grants import briefing
+        text += "\n\n" + briefing(rec["grant"])
+    return text
+
+
 def _spawn_main_red_prompt(rec):
     from . import ephemeral as eph
     text = eph.prompt(rec)
@@ -5328,6 +5360,10 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     if getattr(a, "_validated_main_red", None) is not None:
         from . import pr_events as pe
         ticket["main_red_event"] = pe.main_red_wire(a._validated_main_red)
+        ticket["request_id"] = req.request_id
+    if getattr(a, "_validated_thread", None) is not None:
+        from . import pr_events as pe
+        ticket["external_thread"] = pe.thread_wire(a._validated_thread)
         ticket["request_id"] = req.request_id
     ahead = sum(1 for t in eph.tickets(a.root) if eph._order(t) < eph._order(ticket))
     p = "?" if priority is None else priority
@@ -5442,12 +5478,12 @@ def _spawn_drain_events(a) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         from . import pr_triage
-        pr_only = [e for e in events if not pe.is_main_red(e)]
+        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
-        observed_heads = pe.current_heads(events + repairs)
+        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
         settled = pe.settled(a.root)
         active = [*eph.live(a.root), *eph.tickets(a.root)]
         triaged = {(r["repo"], r["pr"]) for r in settled.values()
@@ -5463,7 +5499,7 @@ def _spawn_drain_events(a) -> int:
         repairing |= {(j.get("repo"), j.get("pr")) for j in active
                       if j.get("job") == "triage" and j.get("pr")}
         # Repair before review or auto-merge; never launch both on the same PR.
-        events = repairs + [e for e in events if pe.is_main_red(e) or (e["repo"], e["pr"]) not in repairing]
+        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or (e["repo"], e["pr"]) not in repairing]
         done = pe.settled(a.root)
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
@@ -5476,9 +5512,11 @@ def _spawn_drain_events(a) -> int:
                 continue
             seen.add(eid)
             main_red = pe.is_main_red(ev)
+            thread = pe.is_thread(ev)
             label = (f"task {ev['repo']}@{ev['branch']}:{ev['head'][:12]}" if main_red else
+                     f"{ev['job']} {ev['repo']} {ev['thread']}#{ev['number']}" if thread else
                      f"{ev['job']} {ev['repo']}#{ev['pr']}@{ev['head'][:12]}")
-            if heads[pe.scope(ev)] != ev["head"]:
+            if not thread and heads[pe.scope(ev)] != ev["head"]:
                 # A push moved the PR on: reviewing or merging this head is
                 # the stale-approval failure quipu#1354 hit. The new head's
                 # own events re-arm it.
@@ -5538,7 +5576,7 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, "main-red state UNKNOWN: " + str(error)[:160])
                     continue
             else:
-                stale = _drain_event_pr_stale(ev)
+                stale = None if thread else _drain_event_pr_stale(ev)
             if stale:
                 # Re-read before every spawn (aegis-qi22): the emitter's last
                 # line is not the PR's state, and bobbin#259 had merged while
@@ -5548,8 +5586,8 @@ def _spawn_drain_events(a) -> int:
                 counts["superseded"] += 1
                 print(f"  superseded {label}: {stale}; no spawn")
                 continue
-            reviewed = rounds.setdefault((ev["repo"], ev["pr"]), set())
-            if not main_red and pe.capped(ev, reviewed):
+            reviewed = set() if thread else rounds.setdefault((ev["repo"], ev["pr"]), set())
+            if not thread and not main_red and pe.capped(ev, reviewed):
                 # Review of #792: capping only the review left round 3's fix
                 # job pushing a head nobody would review, so the PR sat with
                 # no APPROVE, no merge event and nothing raised. Past the cap
@@ -5572,6 +5610,8 @@ def _spawn_drain_events(a) -> int:
                 ns.repo = getattr(a, "repo", None)
                 if main_red:
                     ns._main_red_event = pe.main_red_wire(ev)
+                if thread:
+                    ns._thread_action = pe.thread_wire(ev)
                 out = _cmd_spawn(ns)
             except (Exception, SystemExit) as error:  # noqa: BLE001
                 # One event's crash must not end the drain, the lesson of
@@ -6651,7 +6691,12 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             # aegis-za4f D3: a task job with no MCP kit cannot query Quipu or
             # search code, and looks healthy on every surface. Refuse it.
             _job = (_eph.read(a.root, card.name) or {}).get("job")
-            if _job == "task":
+            from .job_tools import explicit_empty_kit
+            if _job == "task" and explicit_empty_kit(a.root, card.name):
+                # aegis-j550: the operator chose no MCP servers for this harness.
+                print("  provisioned 0 MCP server(s): the job's by_harness override "
+                      "selects none")
+            elif _job == "task":
                 return _launch_refused(
                     a, f"{card.name}: task job resolved NO MCP servers "
                     f"(template {prov_mod.provision_dir(a.root)}; check "
@@ -6895,7 +6940,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
         # AN EPHEMERAL AGENT'S FIRST TURN IS ITS JOB (aegis-c01c.2). It has no
         # plate and no mail: the job prompt replaces the anchor, and it rides the
         # same verified rail so "launched" still means "the job was delivered".
-        anchor = _spawn_main_red_prompt(job)
+        anchor = _spawn_job_prompt(job)
     elif (harness_mod.name_for(card, root=a.root) == "codex"
             or card.role == "administrator"):
         from . import session_anchor

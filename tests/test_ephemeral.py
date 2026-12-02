@@ -1112,7 +1112,8 @@ def test_a_spawn_never_rewrites_the_shared_role_settings(tmp_path):
 def _job_tree(root, name, label):
     repo = root / label
     repo.mkdir()
-    _git('init', '-q', cwd=repo)
+    # A second origin/master ref masks the missing-base negative control.
+    _git('init', '-q', '-b', 'main', cwd=repo)
     (repo / 'tracked.txt').write_text('base\n')
     _git('add', '.', cwd=repo)
     _git('-c', 'user.email=test@example.org', '-c', 'user.name=Test',
