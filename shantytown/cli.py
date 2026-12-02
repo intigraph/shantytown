@@ -5225,8 +5225,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     kit = expected_servers(a.root)
                 except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
                     kit = ()
-                if why := eph.trust_surface_refusal(
-                        rec, expected_servers=kit, before_provision=True):
+                if why := eph.trust_surface_refusal(rec, expected_servers=kit):
                     raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
             # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
             # report and a teardown, including a launch that is refused.
@@ -5338,12 +5337,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     except eph.Refused as e:
         if getattr(a, "_ticket", None) is not None:
             a._ticket_refused = str(e)
-        # Ownership was persisted before worktree creation. Even a refusal
-        # before card creation must settle that receipt and release its slot.
-        owned = locals().get("rec")
-        if owned and (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING:
-            _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
-                       detached=False, drain=False)
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
 
@@ -6873,13 +6866,6 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             linked = prov_mod.skills_linked(card.workspace)
             if linked:
                 print(f"  linked {len(linked)} skill(s): {', '.join(linked)}")
-    # Spawn preflight runs before the workspace kit exists. Check again after
-    # provisioning for every harness, before any session can execute the kit.
-    if guard := _job_trust_guard(a, card):
-        from . import ephemeral as _eph
-        rec = _eph.read(a.root, card.name)
-        if (not rec or rec.get("worktree_of")) and (why := guard()):
-            return _launch_refused(a, f"{why} (untrusted job worktree {card.workspace})")
     # Clobber guard: never replace a live agent (RAISES if the session exists).
     # cwd=card.workspace so the SESSION starts in the agent's own directory, not
     # the launcher's (GitHub #18) — the launch string also cd's, but a pane whose
