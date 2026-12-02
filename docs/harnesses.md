@@ -209,6 +209,13 @@ references, and removes MCP definitions retired from the manifest. Native Codex
 approval policy remains controlled by the existing deployment approval setting.
 The unrelated settings and hook trust ledger survive.
 
+Ephemeral source jobs check repository trust files before provisioning, then
+verify the complete kit before creating a runtime session. When a repository
+tracks `.mcp.json`, provisioning preserves it and writes the job kit to
+`.shantytown-mcp.json`. Only the initial check permits that shadow file to be
+absent; the final check requires its recorded digest and selected servers.
+A refused launch settles its ledger record and tears down its owned workspace.
+
 `st ops doctor` reads one fresh source snapshot per report and compares actual
 configuration values, skill destinations, and instruction content against it.
 Matching server names alone cannot pass a changed endpoint. Missing, rejected,
