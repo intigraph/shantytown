@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Features
+
+* Recruit the hosted `st:review` AgentType from a pinned WorkflowRun with focus-derived PR binding, persistent per-step idempotency and unsigned causal provenance. Package AgentType projection with an explicit governed adapter and read-back (aegis-za4f.22.3).
+
 ### Bug Fixes
 
 * `st ops hooks check` reports a harness with no evidence of use on the host (no running process, card pinned to the host, or recent session record, including the XDG codex rollout store) as `not-in-use` on the live and firing layers, distinct from `not-checked`, never ok and never holding exit 2 (aegis-9uq.2).

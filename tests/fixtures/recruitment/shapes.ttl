@@ -1,0 +1,45 @@
+# Proposal artifact only. Acceptance and served read-back are separate steps.
+@prefix q: <https://w3id.org/intigraph/quechua/ns#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+
+q:AgentTypeShape a sh:NodeShape ;
+    sh:targetClass q:AgentType ;
+    sh:nodeKind sh:IRI ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:datatype xsd:string ] ;
+    sh:property [ sh:path q:harness ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path q:turnBudget ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:positiveInteger ] ;
+    sh:property [ sh:path q:lifetimeSeconds ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:positiveInteger ] ;
+    sh:property [ sh:path q:capabilityProfile ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path q:verdictShape ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] .
+
+# Additive constraints: existing steps and firings need not acquire new fields.
+q:StepPerformerShape a sh:NodeShape ;
+    sh:targetSubjectsOf q:stepPerformer ;
+    sh:or ( [ sh:class q:Step ] [ sh:class q:Transition ] ) ;
+    sh:property [ sh:path q:stepPerformer ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; sh:class q:AgentType ] .
+
+q:WorkflowAssignmentShape a sh:NodeShape ;
+    sh:targetClass q:Reaction ;
+    sh:property [ sh:path q:assignsWorkflow ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; sh:class q:WorkflowDefinition ] .
+
+q:FiringRecruitmentShape a sh:NodeShape ;
+    sh:targetClass q:ReactionFiring ;
+    sh:property [ sh:path q:causalDepth ; sh:maxCount 1 ; sh:datatype xsd:nonNegativeInteger ] ;
+    sh:property [ sh:path q:focusVersion ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] .
+
+# Declarations retained with the admission artifact.
+<https://w3id.org/intigraph/quechua/ns#AgentType> a rdfs:Class ; rdfs:label "AgentType" ; rdfs:comment "A governed specification of an agent role, its execution bounds, capability profile and report vocabulary; not an agent instance." .
+<https://w3id.org/intigraph/quechua/ns#harness> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "harness" ; rdfs:comment "An allowed execution harness for an AgentType or WorkflowDefinition. Omission uses the deployment default." ; rdfs:domain <http://www.w3.org/ns/prov#Plan> ; rdfs:range <http://www.w3.org/2001/XMLSchema#string> .
+<https://w3id.org/intigraph/quechua/ns#turnBudget> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "turnBudget" ; rdfs:comment "Default maximum turns for an AgentType or WorkflowDefinition; deployments may tighten this bound." ; rdfs:domain <http://www.w3.org/ns/prov#Plan> ; rdfs:range <http://www.w3.org/2001/XMLSchema#positiveInteger> .
+<https://w3id.org/intigraph/quechua/ns#lifetimeSeconds> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "lifetimeSeconds" ; rdfs:comment "Default lifetime bound in seconds for an AgentType or WorkflowDefinition; deployments may tighten this bound." ; rdfs:domain <http://www.w3.org/ns/prov#Plan> ; rdfs:range <http://www.w3.org/2001/XMLSchema#positiveInteger> .
+<https://w3id.org/intigraph/quechua/ns#capabilityProfile> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "capabilityProfile" ; rdfs:comment "The SHACL profile describing capabilities admitted for this agent type. This reference grants no authority." ; rdfs:domain <https://w3id.org/intigraph/quechua/ns#AgentType> ; rdfs:range <http://www.w3.org/ns/shacl#NodeShape> .
+<https://w3id.org/intigraph/quechua/ns#verdictShape> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "verdictShape" ; rdfs:comment "The report shape, including allowed verdict words and required fields, for an AgentType or WorkflowDefinition." ; rdfs:domain <http://www.w3.org/ns/prov#Plan> ; rdfs:range <http://www.w3.org/ns/shacl#NodeShape> .
+<https://w3id.org/intigraph/quechua/ns#stepPerformer> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "stepPerformer" ; rdfs:comment "The agent type required by a workflow Step or Transition. Actual execution attribution uses prov:wasAssociatedWith." ; rdfs:domain <http://www.w3.org/ns/prov#Entity> ; rdfs:range <https://w3id.org/intigraph/quechua/ns#AgentType> .
+<https://w3id.org/intigraph/quechua/ns#causalDepth> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "causalDepth" ; rdfs:comment "Causal recruitment depth of a firing. The runtime computes and enforces its depth limit." ; rdfs:domain <https://w3id.org/intigraph/quechua/ns#ReactionFiring> ; rdfs:range <http://www.w3.org/2001/XMLSchema#nonNegativeInteger> .
+<https://w3id.org/intigraph/quechua/ns#focusVersion> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "focusVersion" ; rdfs:comment "Exact version of the focus observed by this firing, such as a pull request head commit hash; used with reaction and focus for deduplication." ; rdfs:domain <https://w3id.org/intigraph/quechua/ns#ReactionFiring> ; rdfs:range <http://www.w3.org/2001/XMLSchema#string> .
+<https://w3id.org/intigraph/quechua/ns#assignsWorkflow> a <http://www.w3.org/1999/02/22-rdf-syntax-ns#Property> ; rdfs:label "assignsWorkflow" ; rdfs:comment "The workflow assigned by a Policy or recruited by a Reaction. The shared Plan domain preserves Policy uses and includes Reaction; this link does not enable a reaction." ; rdfs:domain <http://www.w3.org/ns/prov#Plan> ; rdfs:range <https://w3id.org/intigraph/quechua/ns#WorkflowDefinition> .
+q:AgentType rdfs:subClassOf prov:Plan .
+q:stepPerformer <http://www.w3.org/2004/02/skos/core#closeMatch> prov:wasAssociatedWith .

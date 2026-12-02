@@ -1,0 +1,63 @@
+{
+  "name": "st-ephemeral-review-v1",
+  "initial": "spawned",
+  "terminal": [
+    "enqueued",
+    "reported",
+    "changes-requested",
+    "rejected",
+    "failed"
+  ],
+  "transitions": [
+    {
+      "step": "review",
+      "from": "spawned",
+      "to": "claimed",
+      "performer": "st:review"
+    },
+    {
+      "step": "approve",
+      "from": "claimed",
+      "to": "approved"
+    },
+    {
+      "step": "request-changes",
+      "from": "claimed",
+      "to": "changes-requested"
+    },
+    {
+      "step": "reject",
+      "from": "claimed",
+      "to": "rejected"
+    },
+    {
+      "step": "enqueue",
+      "from": "approved",
+      "to": "enqueued"
+    },
+    {
+      "step": "report",
+      "from": "approved",
+      "to": "reported"
+    },
+    {
+      "step": "fail",
+      "from": "spawned",
+      "to": "failed"
+    },
+    {
+      "step": "fail",
+      "from": "claimed",
+      "to": "failed"
+    },
+    {
+      "step": "fail",
+      "from": "approved",
+      "to": "failed"
+    }
+  ],
+  "version": "2",
+  "parameters": {
+    "focus": "http://www.w3.org/ns/prov#Entity"
+  }
+}

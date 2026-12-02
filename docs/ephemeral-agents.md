@@ -1878,3 +1878,31 @@ prove HEAD reachable from origin's default branch, or every divergent patch
 already landed there (including cherry-picks). Unknown checks retain the tree;
 no ledger record also means retain. Reap records successful removals in the job's
 worktree teardown entries. It does not delete branches.
+
+### Recruitment from a workflow run
+
+`st agent spawn --ephemeral --workflow-run <run IRI>` reads an exported,
+digest-pinned Shuttle start and folds its exported transition history. The next
+step must name the packaged `st:review` performer. The bound `focus` is a
+Camayoc GitHubPullRequest: its repository and number select the current GitHub
+PR, whose exact head must match the latest graph observation. The PR body must
+have exactly one `Bead: <item>` line, as in the existing PR binding contract.
+Explicit job/item/repo/PR/head flags must agree with this derivation.
+
+Admission uses the existing authority, cap and governor. Capacity refusal leaves
+the recruiting run waiting; it creates no queue ticket. A ledger claim on
+`(workflow_run, step)` persists after completion, and a duplicate names its
+holder. Records also carry `firing` when the recruiting run has `q:firedBy`.
+Jobs still start their own job-named run with the existing registered signer;
+that run receives an unsigned `prov:wasInformedBy` annotation to its recruiter.
+Annotation failures remain visible in the job run's error field.
+
+`st agent spawn --agent-types --dry-run` prints the exact packaged AgentType,
+review verdict NodeShape and review kit profile triples. Review budgets come
+from `[ephemeral.limits.review]`, falling back to global limits. Projection is
+operator-invoked with `--agent-types --project-via <command> [args...]`: supply
+the deployment's governed graph-extract/Camayoc adapter, which accepts Turtle on
+stdin. There is no direct-write fallback. The command must complete successfully
+and the AgentType's singleton fields must read back exactly. A failed read-back
+is an unknown write outcome: inspect before retrying. Publishing this data live
+is a separate operator action; a dry run writes nothing.

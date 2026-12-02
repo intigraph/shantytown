@@ -2133,6 +2133,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "with --report on a review the head that was reviewed")
     sp.add_argument("--evidence", default=None,
                     help="with --report on a review: link to the posted review comment")
+    sp.add_argument("--workflow-run", help="recruit the next hosted performer from a pinned run IRI")
+    sp_mode.add_argument("--agent-types", action="store_true", help="project packaged AgentTypes; --dry-run prints exact Turtle")
+    sp.add_argument("--project-via", nargs="+", help="governed graph-extract/Camayoc command accepting Turtle on stdin")
     sp.add_argument("--job", choices=("review", "merge", "triage", "task"))
     sp.add_argument("--item", help="the work item this job reports on")
     sp.add_argument("--priority", type=int, default=None,
@@ -4805,6 +4808,35 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if claimed and claimed != me:
                 raise eph.Refused(f"this process runs inside {me}; it cannot merge as {claimed}")
             return _spawn_merge(a, me)
+        if getattr(a, 'agent_types', False):
+            from . import agent_types
+            if a.dry_run:
+                print(agent_types.review_turtle(policy), end='')
+            else:
+                eph.authority(inside or actor, role_of,
+                              require_verified=policy.require_verified_identity,
+                              admit=eph.JOB_MANAGERS)
+                agent_types.project(policy, command=a.project_via, quipu=_spawn_quipu(a))
+                print('packaged AgentType projected and read back')
+            return OK
+        workflow = None
+        workflow_run = getattr(a, 'workflow_run', None)
+        if workflow_run:
+            if not a.ephemeral or a.retry or recruitment is not None:
+                raise eph.Refused('--workflow-run requires a fresh --ephemeral request')
+            from . import workflow_recruitment as wr
+            try:
+                workflow = wr.resolve(workflow_run, quipu=_spawn_quipu(a), gh=_gh_json)
+            except Exception as error:
+                raise eph.Refused('workflow recruitment unproved: ' + str(error)[:300]) from None
+            for flag, actual, derived in (
+                    ('--job', a.job, workflow.request.job), ('--item', a.item, workflow.request.item),
+                    ('--repo', a.pr_repo, workflow.request.repo), ('--pr', a.pr, workflow.request.pr),
+                    ('--head', a.head, workflow.request.head), ('--harness', a.harness, 'codex')):
+                if actual is not None and actual != derived:
+                    raise eph.Refused(f'{flag} conflicts with workflow focus')
+            a.job, a.item, a.pr_repo, a.pr, a.head = (workflow.request.job, workflow.request.item,
+                workflow.request.repo, workflow.request.pr, workflow.request.head)
         # An ephemeral process that unset $SHANTY_AGENT is still that job.
         recruiter_scope = None
         if getattr(a, 'recruiter', False):
@@ -4884,11 +4916,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
-                              head=head if a.job in ("merge", "triage") or recruiter_scope or recruitment or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
+                              head=head if a.job in ("merge", "triage") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             if req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
+        if workflow is not None:
+            import dataclasses
+            req = dataclasses.replace(req, harness='codex')
         main_bound = (hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {})
                       or a.retry and "main_red_event" in old)
         main_event = (a._main_red_event if hasattr(a, "_main_red_event") else
@@ -5040,6 +5075,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             lambda: _tracker(a), req.item,
             [assignee, getattr(lead, "reports_to", None), admin]))
         with eph.lock(a.root):
+            if workflow is not None:
+                wr.refuse_duplicate(a.root, workflow)
             # Under the ledger lock, before plan(): an over-cap spawn must not
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
@@ -5087,9 +5124,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     a._ticket_requeued = True
                     raise
                 if (not a.ephemeral or a.retry or recruiter_scope is not None
-                        or recruitment is not None):
+                        or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if workflow is not None:
+                rec.update(workflow.ledger())
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
             if despite:
@@ -5129,7 +5168,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if refusal := _spawn_governor_refusal(a, probe):
                 from .fleet_governor import CapacityWait
                 if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
-                        and recruiter_scope is None and recruitment is None):
+                        and recruiter_scope is None and recruitment is None and workflow is None):
                     if ticket is not None:
                         eph.release(a.root, ticket["id"])
                         a._ticket_requeued = True
@@ -5149,6 +5188,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or info.get('number') != rec['pr']
                         or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
                     raise eph.Refused('attended review launch PR/head binding unproved')
+                if workflow is not None and head != req.head:
+                    raise eph.Refused('workflow focus head moved during admission')
                 rec['head'] = head
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
