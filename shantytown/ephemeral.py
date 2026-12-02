@@ -1638,7 +1638,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
 #: check). Codex's own process environment, CODEX_HOME and socket are unchanged:
 #: shell_environment_policy reaches tool shells only.
 JOB_TOOL_ENV = {"XDG_RUNTIME_DIR": "run", "ANSIBLE_LOCAL_TEMP": "ansible-local",
-                "ANSIBLE_REMOTE_TEMP": "ansible-remote", "UV_CACHE_DIR": "uv-cache"}
+                "ANSIBLE_REMOTE_TEMP": "ansible-remote", "UV_CACHE_DIR": "uv-cache",
+                "CARGO_HOME": "cargo", "GOCACHE": "go-cache", "TMPDIR": "tmp"}
 
 
 def _private_dir_at(parent_fd: int, name: str) -> int:
@@ -1803,14 +1804,14 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           # codex_job_tool_env's exact shape: a fixed key, a path
                           # under the job's own .work/job-env scratch.
                           r'|shell_environment_policy\.set\.(?:XDG_RUNTIME_DIR|ANSIBLE_LOCAL_TEMP'
-                          r'|ANSIBLE_REMOTE_TEMP|UV_CACHE_DIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
-                          r'(?:run|ansible-local|ansible-remote|uv-cache)"')
+                          r'|ANSIBLE_REMOTE_TEMP|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
+                          r'(?:run|ansible-local|ansible-remote|uv-cache|cargo|go-cache|tmp)"')
 
 
 def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     """The job's recorded daemon overrides, or [] for every other card.
 
-    Only an ephemeral card reads the file, and only the four exact keys pass:
+    Only an ephemeral card reads the file, and only the declared tool keys pass:
     a tampered file can never select danger-full-access or an approval policy.
     """
     if not is_ephemeral_name(name):
@@ -1918,6 +1919,21 @@ pipe, shell script or bash -c: the attended Codex report permission matches the 
 If you cannot do the job, report --verdict blocked with what is missing. Do not keep trying past your bounds.
 """
 
+WORKER_READ_GUIDANCE = """Worker reads and verdict guidance:
+An UNKNOWN from an advisory read (st agent stats --task-order, stats, Quipu NO CONTEXT)
+is NEVER a stop: record it and continue the work. Missing hook pairing stays UNKNOWN.
+A refused OPTIONAL read (for example st agent spawn --read pr on a task without a PR)
+means continue without that read; preserve the refusal and never bypass its gate.
+A task job MAY read exact-main CI for the SHA it landed itself in a direct-to-main internal
+repository, using an already authorized read path: one-shot reads only, never a loop.
+Do not poll Quipu/seeds or watch CI. Pending or absent CI is not red and is not a reason
+by itself to report BLOCKED. Report completed work and the outstanding CI handoff.
+BLOCKED is for red CI you cannot fix, a policy refusal of a required action, or a human gate;
+advisory task-order UNKNOWN never maps to BLOCKED. Required publication binding and
+identity checks remain gates; this guidance grants no additional permissions.
+"""
+
+
 _JOBS = {
     "review": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
@@ -1984,7 +2000,7 @@ For an existing PR, read through `st agent spawn --read pr|pr-comments|review-co
 `st agent spawn --read commit --read-id <full-current-PR-head-SHA>` or
 `st agent spawn --read ci-runs --read-id <exact-full-PR-head-SHA>` discovers bounded run/job metadata (no logs). Then use\n`st agent spawn --read ci-run|ci-log --read-id <numeric-CI-run-or-job-id>`. The controller verifies
 the job's own repository, PR and CI run; direct `gh api` remains forbidden.
-A moved head, hook refusal, fork, missing permission or uncertain reply means blocked: inspect
+A moved PR head, fork, or refusal/uncertain reply for REQUIRED publication means blocked: inspect
 and report it, never force, bypass hooks, blindly retry or create a competing PR.
 For NEW work only, open a PR if code changed (`st repo pr`).
 If `st repo pr` refuses or fails, preserve the refusal; for a technical failure (not a policy refusal),
@@ -2155,10 +2171,10 @@ def prompt(rec: dict) -> str:
                                        "Report --verdict blocked.")
         return (first + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
-                + _SLIM_REPORT.format(**fields) + grant_line)
+                + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + grant_line)
     from .job_context import render as render_context
     return (first + (_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
-            + _item_block(rec) + render_context(rec.get("quipu_context")) + grant_line)
+            + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context")) + grant_line)
 
 
 # --- delivering the job: paste, SEE it, submit, SEE the turn start -----------

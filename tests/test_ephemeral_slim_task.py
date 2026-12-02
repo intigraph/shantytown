@@ -71,10 +71,14 @@ def test_slim_prompt_keeps_commit_and_pr_for_code_changes():
 
 
 @pytest.mark.parametrize('harness', ['opencode', 'codex', 'claude', 'agy'])
-def test_task_prompts_name_validation_runner_and_squash_title_rule(harness):
-    text = eph.prompt(dict(REC, harness=harness))
+@pytest.mark.parametrize('executable', ['/usr/bin/python3', '/opt/job/bin/python'])
+def test_task_prompts_name_validation_runner_and_squash_title_rule(harness, executable, monkeypatch):
     import shlex, sys
+    monkeypatch.setattr(sys, 'executable', executable)
+    text = eph.prompt(dict(REC, harness=harness))
     assert f'{shlex.quote(sys.executable)} -m shantytown.job_validation -- just check' in text
-    assert 'python3 -m shantytown.job_validation' not in text
+    # /usr/bin/python3 is a valid pinned interpreter, not the bare PATH command.
+    import re
+    assert not re.search(r'(?<![\w/])python3 -m shantytown\.job_validation', text)
     assert "uv run --no-project --with-editable . --with '.[test]'" in text
     assert '`type(scope): description` PR title with no tracker ID' in text

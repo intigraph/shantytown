@@ -5018,6 +5018,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
         graph_ctx["comments"] = current_comments(lambda: _tracker(a), req.item)
+        from .job_context import lead_comments, render_lead_comments
+        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        assignee = getattr(snapshot, "assignee", None)
+        try:
+            lead = files.get(assignee) if assignee else None
+        except (LookupError, OSError, ValueError):
+            lead = None
+        if not item_ctx:
+            item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
+        item_ctx += render_lead_comments(lead_comments(
+            lambda: _tracker(a), req.item,
+            [assignee, getattr(lead, "reports_to", None), admin]))
         with eph.lock(a.root):
             # Under the ledger lock, before plan(): an over-cap spawn must not
             # queue a duplicate ticket either, and two leads racing from the

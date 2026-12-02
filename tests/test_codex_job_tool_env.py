@@ -22,7 +22,10 @@ def test_tool_env_is_inside_the_job_worktree_scratch(tmp_path):
     assert env == {"XDG_RUNTIME_DIR": str(base / "run"),
                    "ANSIBLE_LOCAL_TEMP": str(base / "ansible-local"),
                    "ANSIBLE_REMOTE_TEMP": str(base / "ansible-remote"),
-                   "UV_CACHE_DIR": str(base / "uv-cache")}
+                   "UV_CACHE_DIR": str(base / "uv-cache"),
+                   "CARGO_HOME": str(base / "cargo"),
+                   "GOCACHE": str(base / "go-cache"),
+                   "TMPDIR": str(base / "tmp")}
 
 
 def test_no_workspace_or_a_quoting_path_gives_no_env(tmp_path):
@@ -37,7 +40,7 @@ def test_tool_env_args_pass_the_launch_allowlist(tmp_path):
     args = []
     for key, value in eph.codex_job_tool_env(rec).items():
         args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
-    assert len(args) == 8
+    assert len(args) == 14
     for i in range(1, len(args), 2):
         assert eph._SANDBOX_ARG.fullmatch(args[i]), args[i]
 

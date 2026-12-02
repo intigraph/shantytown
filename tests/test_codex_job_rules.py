@@ -266,11 +266,13 @@ def test_a_tampered_sandbox_file_refuses_rather_than_widens(tmp_path, bad):
         eph.codex_daemon_sandbox_args(TASK["name"], home)
 
 
-def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path):
+def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path, monkeypatch):
     """aegis-za4f. MEASURED 2026-11-25 (eph-task-450024): from inside a linked
     worktree Codex keeps <common>/worktrees/<name> read-only even under a
     writable common dir, so `git add` could not create index.lock. The gitdir
     must be named explicitly."""
+    # Operator scratch roots are independent of the linked-worktree gitdir contract.
+    monkeypatch.setattr(eph, "codex_task_scratch_roots", lambda: [])
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
