@@ -104,6 +104,7 @@ def _chunk_argvs(chunk: str) -> list[list[str]]:
 # stranded text then blocked every later send to that pane.
 _CODEX_TYPED_POLL_S = 0.25
 _CODEX_TYPED_POLLS = 20
+_CODEX_LAUNCH_STABLE_POLLS = 6
 _CODEX_POLL_S = 0.15
 _CODEX_POLLS = 8
 _CODEX_ATTEMPTS = 2
@@ -988,6 +989,9 @@ class Tmux:
             # of a submit. Read the settled chrome before choosing its key.
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
+            launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+            previous_composer = None
+            stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
                 if poll:
                     time.sleep(_CODEX_TYPED_POLL_S)
@@ -1002,7 +1006,21 @@ class Tmux:
                     raise PaneSubmissionUnverified(
                         "UNVERIFIED: typed Codex input not observed before initial submission")
                 if triage.input_state(current) == triage.INPUT_QUEUED:
-                    break
+                    if not launch:
+                        break
+                    # Large pastes can keep repainting after the composer
+                    # first becomes nonempty; Enter during ingestion is lost.
+                    # Compare only the composer, so unrelated chrome cannot
+                    # keep a settled paste waiting forever. This authorizes
+                    # the first key only, never a retry of clipped input.
+                    composer = triage.codex_composer(current) or current
+                    stable_polls = stable_polls + 1 if composer == previous_composer else 0
+                    previous_composer = composer
+                    if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
+                        break
+                else:
+                    previous_composer = None
+                    stable_polls = 0
             else:
                 raise PaneSubmissionUnverified(
                     "UNVERIFIED: typed Codex input not observed before initial submission")
@@ -1232,8 +1250,9 @@ class Tmux:
                                              "Tab" if busy else "Enter"), check=True)
                     retry_outcome = 'sent'
                 finally:
-                    if guarded_retry and trace:
-                        trace.capture('retry-enter-sent', self.capture, key='Enter',
+                    if trace:
+                        trace.capture('retry-enter-sent', self.capture,
+                                      key='Tab' if busy else 'Enter',
                                       outcome=retry_outcome)
                 was_busy = busy
             else:
