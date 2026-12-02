@@ -1776,3 +1776,11 @@ evidence. A busy Codex does not, because the startup turn can resume between the
 idle check and the send. Without that evidence, the original
 UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
 marker may be wrapped or out of the captured history), so st never resends it.
+
+Queue drains started after a job finishes use the controller runtime directory
+and session-bus address captured when the job was admitted. A Codex job keeps
+its scratch runtime directory for tool shells; it does not pass that directory
+to the next fleet launch. A legacy job without a captured controller environment
+leaves tickets queued when its runtime directory is job-local. The administrator
+can drain them from the controller with `st agent spawn --drain`. A containment
+preparation failure is retained in the job result before any runtime starts.
