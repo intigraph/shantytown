@@ -120,6 +120,7 @@
 - [Shared Seeds projection reads](seeds-read-cache.md)
 - [Read attribution at tracker boundaries](read-attribution.md)
 - [Stable vocabulary readers](stable-vocabulary-readers.md)
+- [Crew lane vocabulary and delivery](crew-lanes.md)
 - [Former-name contracts](compatibility/legacy-name-contracts.md)
 
 # Releases and repository knowledge

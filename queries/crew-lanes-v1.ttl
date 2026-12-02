@@ -1,0 +1,24 @@
+@prefix q: <https://quipu.dev/ontology/> .
+@prefix dct: <http://purl.org/dc/terms/> .
+
+<urn:quipu:query:crew_lanes> a q:StoredQuery ;
+  q:queryName "crew_lanes" ;
+  q:queryForm "SELECT" ;
+  dct:description "Crew lanes and directive provenance. Consumers must reject incomplete, failed or empty reads as UNKNOWN." ;
+  q:sparqlTemplate """PREFIX a: <http://aegis.gastown.local/ontology/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+SELECT ?lane ?name ?lead ?selector_label ?epic ?priority_band ?min_capacity_share ?executor ?unattended_after_hours ?source
+WHERE {
+  ?lane a a:CrewLane .
+  OPTIONAL { ?lane rdfs:label ?name }
+  OPTIONAL { ?lane a:laneLead ?lead }
+  OPTIONAL { ?lane a:laneSelectorLabel ?selector_label }
+  OPTIONAL { ?lane a:laneEpic ?epic }
+  OPTIONAL { ?lane a:priorityBand ?priority_band }
+  OPTIONAL { ?lane a:minCapacityShare ?min_capacity_share }
+  OPTIONAL { ?lane a:laneExecutor ?executor }
+  OPTIONAL { ?lane a:unattendedAfterHours ?unattended_after_hours }
+  OPTIONAL { ?lane prov:wasDerivedFrom ?source }
+}
+ORDER BY ?name ?lane""" .
