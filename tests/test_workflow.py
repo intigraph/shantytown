@@ -161,3 +161,33 @@ def test_stopped_complete_plate_retains_redispatch():
         text = wf.prioritize(wf.classify([a], _Panes(set()), lambda _: item)).render()
         assert "re-dispatch worker" in text
         assert "PLATE UNKNOWN" not in text
+
+
+def test_live_ephemeral_with_no_plate_is_not_idle_capacity():
+    """A job never holds a tracker plate, so a working ephemeral used to read
+    'IDLE, empty plate' and the admin was told to assign it work (2026-12-02)."""
+    agents = [Agent("eph-task-dd7ecf", "worker", "sattler", "st-eph-task-dd7ecf"),
+              Agent("bran", "worker", "lead", "p-bran")]
+    panes = _Panes({"st-eph-task-dd7ecf", "p-bran"})
+    by = {c.agent: c for c in wf.classify(agents, panes, lambda _n: None)}
+    assert by["eph-task-dd7ecf"].state == wf.AgentState.EPHEMERAL
+    assert by["bran"].state == wf.AgentState.IDLE          # control: crew still IDLE
+    text = wf.prioritize(list(by.values())).render()
+    assert "eph-task-dd7ecf" not in text
+    assert "assign work bran — IDLE, empty plate" in text
+
+
+def test_down_ephemeral_is_not_a_redispatch_step():
+    """A dead job is reaped by `st agent spawn --reap`; re-dispatching it by name
+    is not an action the admin can take."""
+    agents = [Agent("eph-review-abc123", "worker", "sattler", "st-eph-review-abc123")]
+    by = {c.agent: c for c in wf.classify(agents, _Panes(set()), lambda _n: None)}
+    assert by["eph-review-abc123"].state == wf.AgentState.EPHEMERAL
+    assert wf.prioritize(list(by.values())).render() == ""
+
+
+def test_ephemeral_escalation_still_surfaces():
+    cands = wf.classify([Agent("eph-task-abc123", "worker", "sattler", "st-x")],
+                        _Panes({"st-x"}), lambda _n: None)
+    cands[0].rose, cands[0].stop_reason = True, "needs-decision"
+    assert "1. decide eph-task-abc123" in wf.prioritize(cands).render()
