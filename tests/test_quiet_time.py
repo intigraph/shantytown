@@ -407,15 +407,16 @@ def test_builds_only_hold_refuses_heavy_builds_naming_the_hold(tmp_path, monkeyp
     assert 'aegis_quiet_time_build_hold_active 0' in quiet.metrics(lifted)
 
 
-def test_unknown_builds_only_detector_fails_builds_closed_not_launches(tmp_path, monkeypatch, capsys):
+def test_unknown_builds_only_detector_fails_open_with_diagnostics(tmp_path, monkeypatch, capsys):
     configure(tmp_path, BUILDS_ONLY)
     monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status('clear', observed=1000))
     status = quiet.read(tmp_path, now=1000)        # media never probed: UNKNOWN
     assert status.state == 'clear' and not status.held and not status.launch_unknown
-    assert status.builds_held and 'UNKNOWN' in status.build_refusal
-    assert 'aegis_quiet_time_build_hold_active 1' in quiet.metrics(status)
+    assert not status.builds_held and not status.build_refusal
+    assert 'UNKNOWN detectors: media' in status.render()
+    assert 'aegis_quiet_time_build_hold_active 0' in quiet.metrics(status)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
-    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 0
     from shantytown.feed_check import governor_admits
     gate = governor_admits(tmp_path)
     assert gate is None or not gate(None)
@@ -477,8 +478,7 @@ def test_builds_only_hold_and_its_lift_are_announced(tmp_path):
 
 
 def test_builds_only_unknown_has_its_own_notice_key_and_lift(tmp_path):
-    # builds:media -> media UNKNOWN renders HEAVY BUILDS HELD; recording it as
-    # "clear" would swallow the real lift that follows.
+    # UNKNOWN without a retained cooldown lifts the build hold immediately.
     from shantytown import quiet_notice
     class Reg:
         def all(self):
@@ -496,8 +496,9 @@ def test_builds_only_unknown_has_its_own_notice_key_and_lift(tmp_path):
     sweep(quiet.Status((gaming_clear, ('media', quiet.Observation('manual'))), effects), 1)
     sweep(quiet.Status((gaming_clear, ('media', quiet.Observation('unknown'))), effects), 2)
     data = json.loads(path.read_text())
-    assert data['key'] == 'builds-unknown:media'
-    assert data['message'].startswith('QUIET-TIME HEAVY BUILDS HELD')
+    assert data['key'] == 'clear'
+    assert data['message'].startswith('QUIET-TIME HOLD LIFTED')
+    assert 'UNKNOWN detectors: media' in data['message']
     sweep(quiet.Status((gaming_clear, ('media', quiet.Observation('clear'))), effects), 3)
     data = json.loads(path.read_text())
     assert data['key'] == 'clear' and data['message'].startswith('QUIET-TIME HOLD LIFTED')
@@ -531,3 +532,54 @@ def test_launch_hold_series_keeps_its_unlabelled_meaning(tmp_path):
         'aegis_quiet_time_hold_active 0']
     assert 'aegis_quiet_time_build_hold_active 1' in lines
     assert 'aegis_quiet_time_detector_active{reason="media"} 1' in lines
+
+
+@pytest.mark.parametrize('initial', [False, True])
+def test_failed_media_keeps_last_good_and_bounded_failure_history(tmp_path, monkeypatch, initial):
+    spec = http_spec(effect='no-heavy-builds', grace=0, lift_delay=120)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(initial))
+    first = quiet._probe(tmp_path, spec, tmp_path, 1000)
+    assert first.held == initial
+    def fail(*args):
+        raise TimeoutError('http://secret.invalid/token private body')
+    monkeypatch.setitem(detectors.READERS, 'http_json', fail)
+    for now in range(1001, 1021):
+        value = quiet._probe(tmp_path, spec, tmp_path, now)
+        status = quiet.Status((('media', value),), (('media', 'no-heavy-builds'),))
+        assert status.builds_held == initial
+        assert 'UNKNOWN detectors: media' in status.render()
+        assert 'aegis_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(status)
+    assert quiet._read(tmp_path, spec, 1119).held == initial
+    assert not quiet._read(tmp_path, spec, 1120).held
+    assert not quiet._probe(tmp_path, spec, tmp_path, 1300).held
+    path = quiet.folder(tmp_path, 'media') / 'state.json'
+    data = json.loads(path.read_text())
+    assert data['last_good'] == dict(state='active' if initial else 'clear', since=1000 if initial else 0, observed=1000)
+    assert len(data['failures']) == 16
+    assert data['failures'][-1] == dict(observed=1300, error='http_json observation failed (TimeoutError)')
+    assert 'secret' not in path.read_text() and 'private' not in path.read_text()
+
+
+def test_full_effect_unknown_still_fails_open_without_retained_media_hold(tmp_path, monkeypatch):
+    spec = http_spec(grace=0, lift_delay=120)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(True))
+    quiet._probe(tmp_path, spec, tmp_path, 1000)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(None, error='sample unavailable'))
+    value = quiet._probe(tmp_path, spec, tmp_path, 1001)
+    status = quiet.Status((('gaming', gaming.Status('unknown')), ('media', value)))
+    assert status.launch_unknown and not status.held and not status.builds_held
+
+
+def test_failed_media_after_ending_uses_last_good_observation(tmp_path, monkeypatch):
+    spec = http_spec(effect='no-heavy-builds', grace=0, lift_delay=120)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(True))
+    quiet._probe(tmp_path, spec, tmp_path, 1000)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(False))
+    assert quiet._probe(tmp_path, spec, tmp_path, 1010).state == 'ending'
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(None, error='sample unavailable'))
+    assert quiet._probe(tmp_path, spec, tmp_path, 1129).held
+    assert not quiet._probe(tmp_path, spec, tmp_path, 1130).held
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(False))
+    assert quiet._probe(tmp_path, spec, tmp_path, 1131).state == 'clear'
+    data = json.loads((quiet.folder(tmp_path, 'media') / 'state.json').read_text())
+    assert data['last_good']['state'] == 'clear' and len(data['failures']) == 2
