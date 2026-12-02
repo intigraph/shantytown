@@ -1448,7 +1448,8 @@ def _bound_job_servers(rec: dict) -> set:
     return set(spec["server_defs"]) & set(spec.get("mcp_servers") or ())
 
 
-def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None) -> str:
+def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
+                          before_provision=False) -> str:
     """Why the launcher must NOT accept Claude Code's folder-trust dialog for this
     job's worktree, or "" when it may (sattler ruling, aegis-e579, 11-21).
 
@@ -1495,14 +1496,14 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None) 
         try:
             servers = set(json.loads(path.read_text()).get("mcpServers", {}))
         except (OSError, ValueError, AttributeError):
-            return ".mcp.json is unreadable"
+            return f"{path.name} is unreadable"
         allowed = set(expected_servers if expected_servers is not None else ())
         # The job-only servers st bound into THIS job's hashed spec (za4f.2:
         # an anonymous quipu-read) are st's kit too; provisioning writes
         # them into .mcp.json before the trust dialog appears.
         allowed |= _bound_job_servers(rec)
         if not allowed or not servers <= allowed:
-            return ".mcp.json names servers outside the provisioned kit: " + \
+            return f"{path.name} names servers outside the provisioned kit: " + \
                    ", ".join(sorted(servers - allowed)[:5] or ["(no kit to compare)"])
         # Names alone prove nothing: a planted .mcp.json that reuses a kit
         # server's NAME with its own command passed this check (aegis-8et).
@@ -1510,18 +1511,21 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None) 
         # this job (provision._record_job_mcp); anything else is foreign.
         want = rec.get("kit_mcp_sha256")
         if not want or path.is_symlink():
-            return ".mcp.json was not written by st's provisioning for this job"
+            return f"{path.name} was not written by st's provisioning for this job"
         try:
             if hashlib.sha256(path.read_bytes()).hexdigest() != want:
-                return ".mcp.json differs from the kit st provisioned for this job"
+                return f"{path.name} differs from the kit st provisioned for this job"
         except OSError:
-            return ".mcp.json is unreadable"
+            return f"{path.name} is unreadable"
         return ""
 
     try:
         from .workspace_kit import mcp_path
         kit = mcp_path(ws, rec.get("name"))
-        if kit != ws / ".mcp.json":
+        # Only the pre-provision check may see an absent shadow. Existing
+        # files still need provenance; the launch check requires the kit.
+        pending = before_provision and not kit.exists() and not kit.is_symlink()
+        if kit != ws / ".mcp.json" and not pending:
             if why := mcp_refusal(kit):
                 return why
         changed = git("diff", "--name-only", base, *surface).stdout.split()
