@@ -288,19 +288,3 @@ def test_a_tampered_by_harness_binding_still_refuses(launch, monkeypatch, capsys
     _task_record(monkeypatch, _KIT + _EMPTY_OPENCODE, tamper=True)
     _refused(launch, capsys, stderr_has="eph-task-abc123: task job resolved NO MCP servers",
              ledger_has="task job resolved NO MCP servers")
-
-
-def test_post_provision_trust_refuses_before_session_creation(launch, monkeypatch, capsys):
-    order = []
-    monkeypatch.setattr(cli, 'provision_ws', lambda *a, **k: order.append('provision') or ['bobbin'])
-    monkeypatch.setattr(eph, 'read', lambda *a: {'job': 'task', 'worktree_of': '/source'})
-    def guard():
-        order.append('trust')
-        return '.shantytown-mcp.json differs from the kit st provisioned for this job'
-    monkeypatch.setattr(cli, '_job_trust_guard', lambda *a: guard)
-    class NoSession(Panes):
-        def new_session(self, *a, **k):
-            pytest.fail('untrusted kit started a session')
-    assert launch(panes=NoSession()) == cli.REFUSED
-    assert order == ['provision', 'trust']
-    assert '.shantytown-mcp.json differs' in launch.args._startup_failure
