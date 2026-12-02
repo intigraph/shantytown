@@ -432,6 +432,26 @@ Codex input already includes its cached subset. This makes
 `cache_read / usage_in` a provider-independent prompt-cache hit rate. The fields
 are omitted—not zeroed—when every matching transcript is unknown.
 
+`st agent stats --task-order [agent]` reports recorded task ordering. Ephemeral
+jobs read a controller-owned JSON projection instead of opening SQLite's live
+WAL. Trusted capture hooks publish only after commit; the projection contains
+one current job task/session and launch generation, at most 1,024 event rows and
+64 KiB. Source queries have a 250 ms progress deadline. Publication is atomic;
+duplicate cuts never renew their timestamp. Each job retains one generation
+file, removed on teardown. Missing, stale (over five seconds), future-dated
+(over one second), malformed or mismatched evidence returns `UNKNOWN`.
+
+The projection exposes the recorded verdicts **as of its source cut**. Its digest
+identifies those rows, not live-store equality or authenticity. Without an
+independently confirmed latest-hook cut, top-level status and freshness remain
+`UNKNOWN`, even when a recorded context passed. Environment session identity
+selects a report; it does not authenticate a caller. Job projections are always
+informational (`use_for_gates=false`); authoritative closure requires controller
+evidence. No sandbox write permission or privileged refresh operation is added.
+A capture/publication failure invalidates the old projection where possible;
+otherwise its five-second expiry applies. Rollback removes projection selection
+and publication, retaining the ordinary unreadable-store `UNKNOWN` fallback.
+
 `st agent stats --queue-order --since 24` reports queue refusal and override
 counts from complete records in the newest 8 MiB of the retained local feed
 audit, filtered by the requested hours and optional agent. Its `coverage` names
