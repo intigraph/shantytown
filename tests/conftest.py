@@ -467,3 +467,15 @@ def codex_process_namespace(tmp_path, monkeypatch):
     (proc / str(os.getpid())).symlink_to(Path('/proc') / str(os.getpid()))
     monkeypatch.setattr(retention, 'readers', functools.partial(retention.readers, proc))
     return proc
+
+
+@pytest.fixture(autouse=True)
+def _no_host_job_worktree_inventory(monkeypatch):
+    """A temporary job ledger must never sweep the operator's real job trees.
+
+    Inventory tests explicitly restore the scanner against fixture roots.
+    """
+    from shantytown import ephemeral_worktrees
+    scanner = ephemeral_worktrees.inventory
+    monkeypatch.setattr(ephemeral_worktrees, 'inventory', lambda: iter(()))
+    return scanner

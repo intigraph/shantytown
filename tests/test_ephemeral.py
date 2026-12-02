@@ -3714,3 +3714,96 @@ def test_only_proved_capacity_is_a_queueable_governor_result():
     assert isinstance(full, CapacityWait)
     assert not isinstance('account governor cannot establish admission', CapacityWait)
     assert launch_capacity_refusal('codex', None, [{'live': True}]) == ''
+
+
+@pytest.mark.parametrize('case', ['landed', 'cherry-pick', 'dirty', 'untracked', 'unlanded',
+                                  'live', 'no-ledger', 'busy', 'branch', 'fetch-failure', 'kit', 'changed-kit', 'scratch'])
+def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch, case):
+    from shantytown import ephemeral_worktrees as ew, event_cleanup
+    rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
+    repo, tree = _job_tree(tmp_path, rec['name'], 'project')
+    _git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main', cwd=repo)
+    if case in ('cherry-pick', 'unlanded'):
+        (tree / 'output.txt').write_text('completed\n')
+        _git('add', '.', cwd=tree)
+        _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'commit', '-qm', 'output', cwd=tree)
+        if case == 'cherry-pick':
+            # Distinct parent makes a genuine landed equivalent, not ancestry.
+            _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'commit', '-q', '--allow-empty',
+                 '-m', 'intervening', cwd=repo)
+            sha = subprocess.check_output(['git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True).strip()
+            _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'cherry-pick', sha, cwd=repo)
+            _git('push', 'origin', 'HEAD:refs/heads/main', cwd=repo)
+    if case in ('kit', 'changed-kit'):
+        import hashlib
+        kit = tree / '.agents' / 'hooks.json'
+        kit.parent.mkdir()
+        kit.write_text('{}')
+        rec['kit_files_sha256'] = {'.agents/hooks.json': hashlib.sha256(b'{}').hexdigest()}
+        if case == 'changed-kit':
+            kit.write_text('{"changed": true}')
+    if case == 'scratch':
+        (tree / '.work').mkdir()
+        (tree / '.work' / 'notes.txt').write_text('private output')
+    if case == 'dirty':
+        (tree / 'tracked.txt').write_text('uncommitted output\n')
+    if case == 'untracked':
+        (tree / 'notes.txt').write_text('local output\n')
+    if case == 'branch':
+        _git('switch', '-qc', 'someone-else', cwd=tree)
+    if case == 'fetch-failure':
+        _git('remote', 'set-url', 'origin', str(tmp_path / 'absent.git'), cwd=repo)
+    rec.update(state=eph.LIVE if case == 'live' else eph.DONE,
+               checkout=None, workspace=None, worktrees=[], worktree_teardowns=[])
+    eph.write(tmp_path, rec)
+    if case == 'no-ledger':
+        eph._path(tmp_path, rec['name']).unlink()
+    monkeypatch.setattr(ew, 'inventory', lambda: iter([tree]))
+    monkeypatch.setattr(event_cleanup, 'in_use', lambda p: case == 'busy')
+    def reap(dry):
+        return eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: None,
+                        now=NOW, dry_run=dry)
+    before = eph.read(tmp_path, rec['name'])
+    preview = reap(True)
+    assert tree.exists() and eph.read(tmp_path, rec['name']) == before
+    eligible = case in ('landed', 'cherry-pick', 'kit')
+    assert any('would remove' in line for line in preview) == eligible
+    if case != 'live':
+        assert any('orphan worktree' in line for line in preview)
+    result = reap(False)
+    assert tree.exists() != eligible
+    assert any(': removed' in line for line in result) == eligible
+    if eligible:
+        assert eph.read(tmp_path, rec['name'])['worktree_teardowns'][0]['result'] == 'removed orphan'
+
+
+def test_initial_spawn_records_destination_before_git_creation(store, monkeypatch):
+    root, _, _ = store
+    from shantytown import workspace
+    def interrupted(repo, name):
+        rec = eph.read(root, name)
+        assert rec['state'] == eph.LAUNCHING
+        assert rec['worktrees'] == [dict(workspace=rec['workspace'], worktree_of=str(repo))]
+        raise eph.Refused('provision interrupted')
+    monkeypatch.setattr(workspace, 'ensure_worktree', interrupted)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.REFUSED
+    [rec] = eph.records(root)
+    assert rec['workspace'] and len(rec['worktrees']) == 1
+
+
+def test_job_worktree_inventory_scans_configured_roots_and_avoids_symlinks(
+        tmp_path, monkeypatch, _no_host_job_worktree_inventory):
+    from shantytown import worktree_storage
+    scanner = _no_host_job_worktree_inventory
+    roots = [tmp_path / n for n in ('gt', 'workspace', 'storage')]
+    monkeypatch.setenv('GT_ROOT', str(roots[0]))
+    monkeypatch.setenv('WORKSPACE_ROOT', str(roots[1]))
+    monkeypatch.setattr(worktree_storage, 'configured_root', lambda: roots[2])
+    expected = []
+    for root in roots:
+        tree = root / 'project-wt' / 'eph-task-abcdef'
+        tree.mkdir(parents=True)
+        expected.append(tree)
+        (root / 'project-wt' / 'persistent-worker').mkdir()
+    (roots[0] / 'linked-wt').symlink_to(roots[2] / 'project-wt', target_is_directory=True)
+    assert set(scanner()) == set(expected)

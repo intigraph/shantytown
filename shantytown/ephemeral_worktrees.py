@@ -1,0 +1,136 @@
+"""Recover job trees missed by historical ledger registration, retaining doubt."""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+
+from . import event_cleanup, pr_preflight, worktree_storage
+
+
+def inventory():
+    roots = [Path(os.environ.get('GT_ROOT', Path.home() / 'gt')),
+             Path(os.environ.get('WORKSPACE_ROOT', Path.home() / 'workspace'))]
+    storage = worktree_storage.configured_root()
+    if storage is not None:
+        roots.append(storage)
+    for root in dict.fromkeys(roots):
+        if not root.exists():
+            continue
+        for container in sorted(root.iterdir()):
+            if not container.name.endswith('-wt') or not event_cleanup.real_directory(container):
+                continue
+            for tree in sorted(container.iterdir()):
+                from .ephemeral import is_ephemeral_name
+                if is_ephemeral_name(tree.name):
+                    yield tree
+
+
+def inspect_tree(tree, rec, run=event_cleanup.git):
+    """Return the registered primary checkout only after all retention checks."""
+    def git(*args):
+        result = run('-C', tree, *args)
+        if result.returncode:
+            raise ValueError('git proof unavailable: ' + args[0])
+        return result.stdout.strip()
+
+    if not event_cleanup.real_directory(tree) or not (tree / '.git').is_file():
+        raise ValueError('not a real linked worktree')
+    if git('symbolic-ref', '--quiet', '--short', 'HEAD') != 'wt/' + rec['name']:
+        raise ValueError('branch changed')
+    listing = git('worktree', 'list', '--porcelain').split('\n\n')
+    entry = next((e for e in listing if e.splitlines() and e.splitlines()[0] == f'worktree {tree}'), '')
+    if not entry or '\nlocked' in entry:
+        raise ValueError('unregistered or locked worktree')
+    primary = Path(listing[0].splitlines()[0].removeprefix('worktree '))
+    if primary == tree or not event_cleanup.real_directory(primary):
+        raise ValueError('primary checkout unavailable')
+    common = git('rev-parse', '--path-format=absolute', '--git-common-dir')
+    source = run('-C', primary, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    if source.returncode or source.stdout.strip() != common:
+        raise ValueError('source identity uncertain')
+    if git('stash', 'list'):
+        raise ValueError('stash present')
+    # Use the same source/kit distinction as publication and committed validation.
+    # Changes outside the projected tooling block always retain the worktree.
+    pr_preflight.require_clean_source(tree)
+    from . import ephemeral as eph
+    hashes = dict(rec.get('kit_files_sha256') or {})
+    hashes['.mcp.json'] = rec.get('kit_mcp_sha256')
+    hashes['.claude/settings.local.json'] = rec.get('kit_settings_sha256')
+    extra = git('ls-files', '--others', '--exclude-standard', '-z')
+    for rel in extra.split('\0'):
+        if not rel:
+            continue
+        path = tree / rel
+        if rel in eph.INSTRUCTION_FILES and eph._created_tooling_block(path):
+            continue
+        if (rel.startswith(('.agents/skills/', '.claude/skills/'))
+                and path.is_symlink() and not path.resolve().is_relative_to(tree.resolve())):
+            continue
+        want = hashes.get(rel)
+        if not want or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != want:
+            raise ValueError('untracked output or unproven projected kit')
+    ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
+    for rel in ignored.split('\0'):
+        if rel and Path(rel.rstrip('/')).name not in event_cleanup.DERIVED:
+            raise ValueError('ignored output is not known build debris')
+    head = git('rev-parse', 'HEAD')
+    git('fetch', 'origin')
+    default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
+    if not default.startswith('refs/remotes/origin/'):
+        raise ValueError('default branch uncertain')
+    landed = run('-C', tree, 'merge-base', '--is-ancestor', head, default)
+    if landed.returncode != 0:
+        if landed.returncode != 1:
+            raise ValueError('ancestry uncertain')
+        # Cherry-picks have different object IDs. Require every divergent patch
+        # to be represented upstream; an empty or partial answer proves nothing.
+        patches = git('cherry', default, head).splitlines()
+        if not patches or any(not p.startswith('- ') for p in patches):
+            raise ValueError('commits not landed on default branch')
+    return primary, head
+
+
+def reap_worktrees(root, *, pane_alive, dry_run=False):
+    from . import ephemeral as eph
+    out = []
+    try:
+        trees = list(dict.fromkeys(inventory()))
+    except (OSError, ValueError) as error:
+        return ['job worktree inventory unknown: ' + str(error)]
+    with eph.lock(root):
+        for tree in trees:
+            rec = eph.read(root, tree.name)
+            label = f'{tree.name}: orphan worktree {tree}'
+            if rec is None:
+                out.append(label + ': kept (no ledger termination proof)')
+                continue
+            if rec.get('state') != eph.DONE or rec.get('uid_binding'):
+                continue
+            try:
+                if pane_alive('st-' + tree.name) is not False:
+                    raise ValueError('pane termination uncertain')
+                if (Path(root) / 'crew' / (tree.name + '.json')).exists():
+                    raise ValueError('crew card present')
+                primary, head = inspect_tree(tree, rec)
+                if event_cleanup.in_use(tree) is not False:
+                    raise ValueError('worktree in use or process state unknown')
+                if dry_run:
+                    out.append(label + ': would remove (unchanged and landed)')
+                    continue
+                # Repeat source, commit and process observations before force:
+                # force is needed solely for the accepted projected job kit.
+                if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
+                    raise ValueError('worktree changed or in use')
+                result = event_cleanup.git('-C', primary, 'worktree', 'remove', '--force', tree)
+                if result.returncode or tree.exists():
+                    raise ValueError('git removal unproved')
+                rec.setdefault('worktree_teardowns', []).append(
+                    dict(workspace=str(tree), worktree_of=str(primary), result='removed orphan'))
+                eph.write(root, rec)
+                out.append(label + ': removed')
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                out.append(label + ': kept (' + str(error) + ')')
+    return out
