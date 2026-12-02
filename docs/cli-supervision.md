@@ -257,16 +257,20 @@ them: agents keep launching and working, and only heavy local builds (cargo
 build/test/clippy and the other heavy-work wrappers) are refused. A media session
 needs only the CPU kept free; under a full hold, 20 minutes of playback refused ~15
 drain jobs and stalled every PR lane. `st fleet hold all --status` exits 1 (defer
-heavy work) while any hold, throttle or builds-only hold is active, and also while a
-builds-only detector is UNKNOWN: builds fail closed, launches do not. The separate
+heavy work) while any hold, throttle or builds-only hold is active. An unreadable
+builds-only detector degrades to not watching. If its last good observation was
+active or ending, builds remain held until `lift_delay` has elapsed since that
+observation. UNKNOWN alone does not hold builds; full-effect gaming is unchanged. The separate
 gauge `aegis_quiet_time_build_hold_active` carries that same decision for an external
 build policy (Yupana). It is its own metric, not an `effect` label on
 `aegis_quiet_time_hold_active`, so existing rules on the launch-hold series do not
 start matching film playback. A builds-only hold does not CPU-throttle crew panes
 (`aegis_quiet_time_throttled` stays 0): the rule is "still do work, just refrain from
-heavy builds", and the heavy builds are refused outright instead. A builds-only hold,
-an UNKNOWN builds-only detector, and the lift of either are announced to crew panes
-like any other hold.
+heavy builds", and the heavy builds are refused outright instead. A builds-only hold
+and its lift are announced to crew panes like any other hold. Failed observations
+still render `UNKNOWN detectors: media` and export `probe_ok=0`. Each detector
+keeps its last good state and observation time in `state.json`, plus the last 16
+failures with timestamps and redacted error classes (no URLs, bodies or tokens).
 Changing `effect` does not discard a detector's current observation.
 
 With the default 120-second lift delay and minute probes, a continuously negative

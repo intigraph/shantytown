@@ -23,10 +23,11 @@ class Observation:
     since: float = 0
     observed: float = 0
     error: str = ''
+    retained_hold: bool = False
 
     @property
     def held(self):
-        return self.state in {'active', 'manual', 'ending'}
+        return self.retained_hold or self.state in {'active', 'manual', 'ending'}
 
 
 @dataclass(frozen=True)
@@ -54,9 +55,8 @@ class Status:
 
     @property
     def build_unknown(self):
-        """A builds-only detector whose state cannot be read. Builds fail CLOSED on
-        it, launches do not: unknown playback must not stall the fleet, but it must
-        not let a cargo build start over a film either."""
+        """Unreadable builds-only detectors, for diagnostics. UNKNOWN alone fails
+        open; a last good active/ending observation retains its lift delay."""
         return tuple(name for name, status in self.entries
                      if status.state == 'unknown' and self.effect(name) == NO_HEAVY_BUILDS)
 
@@ -68,7 +68,7 @@ class Status:
     @property
     def builds_held(self):
         """Heavy local builds must wait. A launch hold or throttle implies it."""
-        return bool(self.held or self.throttled or self.build_reasons or self.build_unknown)
+        return bool(self.held or self.throttled or self.build_reasons)
 
     @property
     def held(self):
@@ -94,9 +94,6 @@ class Status:
             return (f"QUIET-TIME HEAVY BUILDS HELD — {', '.join(self.build_reasons)}; heavy local "
                     'builds (cargo build/test/clippy) refused, launches, dispatch and respawns '
                     'continue. Retry after the hold lifts (lift_delay after the signal ends).')
-        if self.build_unknown:
-            return (f"QUIET-TIME HEAVY BUILDS HELD — {', '.join(self.build_unknown)} UNKNOWN; heavy "
-                    'local builds refused until a probe reads it. Launches continue.')
         return ''
 
     @property
@@ -176,7 +173,12 @@ def _read(root, spec, now):
             raise ValueError('stale observation or changed config')
         if data['state'] not in {'active', 'ending', 'clear', 'unknown'}:
             raise ValueError('invalid state')
-        return Observation(data['state'], data['since'], data['observed'], data.get('error', ''))
+        good = data.get('last_good', {})
+        retained = (spec.effect == NO_HEAVY_BUILDS and data['state'] == 'unknown'
+                    and good.get('state') in {'active', 'ending'}
+                    and 0 <= now - good.get('observed', 0) < spec.lift_delay)
+        return Observation(data['state'], data['since'], data['observed'],
+                           data.get('error', ''), retained)
     except (OSError, ValueError, KeyError, TypeError):
         return Observation('unknown', error='scheduled observation missing, stale or invalid')
 
@@ -190,9 +192,15 @@ def _probe(root, spec, proc, now):
             return _read(root, spec, now)
         try:
             previous = json.loads((path / 'state.json').read_text())
-            if previous['config'] != fingerprint(spec) or not 0 <= now - previous['observed'] <= gaming.MAX_AGE:
+            if previous['config'] != fingerprint(spec):
                 previous = {}
         except (OSError, ValueError, TypeError, KeyError):
+            previous = {}
+        last_good = previous.get('last_good', {})
+        if previous.get('state') in {'active', 'ending', 'clear'}:
+            last_good = {key: previous[key] for key in ('state', 'since', 'observed')}
+        failures = previous.get('failures', [])[-16:]
+        if not 0 <= now - previous.get('observed', 0) <= gaming.MAX_AGE:
             previous = {}
         data = dict(config=fingerprint(spec), observed=now, since=0, state='unknown')
         try:
@@ -222,6 +230,12 @@ def _probe(root, spec, proc, now):
         except Exception as exc:
             # Credentials, URLs and response bodies must never reach state or logs.
             data['error'] = f'{spec.kind} observation failed ({type(exc).__name__})'
+        if data['state'] != 'unknown':
+            last_good = {key: data[key] for key in ('state', 'since', 'observed')}
+        else:
+            # Readers' fixed diagnostics and exception class names exclude payloads.
+            failures.append(dict(observed=now, error=data['error']))
+        data.update(last_good=last_good, failures=failures[-16:])
         write_json_atomic(path / 'state.json', data)
         return _read(root, spec, now)
 
