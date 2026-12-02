@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from shantytown.feed_audit import (FeedAudit, START_UNACKNOWLEDGED,
                                     codex_turn_starts)
 
@@ -87,7 +89,7 @@ def test_recovery_links_once_pages_once_and_rearms_on_turn(tmp_path):
     assert audit.recoveries('w', page=page)['worker']['serve_id'] == 's2'
     audit.recoveries('w', page=page)
     assert len(pages) == 1
-    assert all(value in pages[0] for value in ['worker', 'work', 's1', 's2'])
+    assert all(value in pages[0] for value in ['worker', 'work', '2 serves', 's2'])
     assert 'st_feed_start_unacknowledged_total{worker="worker"} 2' in audit.metrics()
     audit.reconcile_turn_starts({('s2', 'worker')})
     assert audit.recoveries('w', page=page) == {}
@@ -105,3 +107,67 @@ def test_ephemeral_failures_never_recovered_or_paged(tmp_path):
     def page(_):
         raise AssertionError('ephemeral page')
     assert audit.recoveries('w', page=page) == {}
+
+
+def test_stopped_workers_do_not_timeout_recover_page_or_export(tmp_path):
+    from shantytown.stopped import FilesStops
+    audit = FeedAudit(tmp_path)
+    audit.record('w', leg='delivery', worker='worker', item='work',
+                 serve_id='sent', state='input_sent')
+    for sid in ('old-1', 'old-2'):
+        audit.record('w', leg='receipt', worker='worker', item='work',
+                     serve_id=sid, state=START_UNACKNOWLEDGED)
+    FilesStops(tmp_path / 'stopped').record('worker', 1)
+    before = audit.rows()
+    assert audit.reconcile_turn_starts(set(), now=10**12) == []
+    assert audit.recoveries('w', page=lambda _: pytest.fail('stopped page')) == {}
+    assert audit.metrics() == ''
+    assert audit.rows() == before
+
+
+def test_restart_discards_old_failures_and_old_input(tmp_path, monkeypatch):
+    import os
+    audit = FeedAudit(tmp_path)
+    clock = [10.0]
+    monkeypatch.setattr('shantytown.feed_audit.time.time', lambda: clock[0])
+    for sid in ('old-1', 'old-2'):
+        audit.record('w', leg='receipt', worker='worker', item='work',
+                     serve_id=sid, state=START_UNACKNOWLEDGED)
+    audit.record('w', leg='delivery', worker='worker', item='work',
+                 serve_id='old-input', state='input_sent')
+    stamp = tmp_path / 'launched/worker.json'
+    stamp.parent.mkdir()
+    stamp.write_text('{}')
+    os.utime(stamp, (20, 20))
+    assert audit.reconcile_turn_starts(set(), now=100) == []
+    pages = []
+    assert audit.recoveries('w', page=pages.append) == {}
+    clock[0] = 30
+    audit.record('w', leg='receipt', worker='worker', item='work',
+                 serve_id='new-1', state=START_UNACKNOWLEDGED)
+    assert audit.recoveries('w', page=pages.append)['worker']['serve_id'] == 'new-1'
+    assert pages == []
+    audit.record('w', leg='receipt', worker='worker', item='work',
+                 serve_id='new-2', state=START_UNACKNOWLEDGED)
+    audit.recoveries('w', page=pages.append)
+    assert len(pages) == 1 and '2 serves' in pages[0]
+    assert 'old-' not in pages[0]
+
+
+def test_obsolete_items_do_not_count_and_page_is_compact(tmp_path):
+    audit = FeedAudit(tmp_path)
+    for i in range(300):
+        audit.record('w', leg='receipt', worker='worker', item='closed',
+                     serve_id=f'closed-{i}', state=START_UNACKNOWLEDGED)
+    for i in range(37):
+        audit.record('w', leg='receipt', worker='worker', item='owned',
+                     serve_id=f'current-{i}', state=START_UNACKNOWLEDGED)
+    pages = []
+    result = audit.recoveries('w', page=pages.append,
+                              item_current=lambda w, item: item == 'owned')
+    assert result['worker']['item'] == 'owned'
+    assert len(pages) == 1
+    assert '37 serves since ' in pages[0]
+    assert 'latest item owned (serve current-36)' in pages[0]
+    assert 'current-0' not in pages[0] and 'closed-' not in pages[0]
+    assert len(pages[0]) < 200 and '\n' not in pages[0]

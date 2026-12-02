@@ -261,6 +261,11 @@ def _hauling_world(tmp_path, monkeypatch, in_progress=None, context_k=None,
         ready = [{"id": "aegis-9", "title": "queued work",
                   "assignee": "beads_aegis/crew/billy"}]
 
+    monkeypatch.setattr("shantytown.feed_check.bd_show",
+                        lambda cwd, nid, **kw: next(
+                            (dict(status="open", **row) for row in ready
+                             if row["id"] == nid), {}))
+
     def bd_in_progress(cwd):
         if isinstance(in_progress, Exception):
             raise in_progress
@@ -673,3 +678,31 @@ def test_ready_recovery_must_pass_operation_claim(tmp_path, monkeypatch):
     assert claims == ['retry']
     assert panes.sent == []
     assert any(r['leg'] == 'claim' and r['refused'] for r in audit.rows())
+
+
+@pytest.mark.parametrize("item_state", ["closed", "reassigned", "unknown", "owned"])
+def test_recovery_pages_unreadable_items_but_excludes_obsolete_work(tmp_path, monkeypatch, item_state):
+    from dataclasses import replace
+    audit = FeedAudit(tmp_path)
+    alerter, panes = _hauling_world(tmp_path, monkeypatch, audit=audit)
+    alerter._reg._a['billy'] = replace(alerter._reg.get('billy'), harness='codex')
+    alerter._turn_receipts = lambda: set()
+    # Paging must be filtered even if the worker is busy and cannot be re-fed.
+    monkeypatch.setattr('shantytown.feed_check.free_feedable_workers', lambda *a, **k: [])
+    for sid in ('s1', 's2'):
+        audit.record('old', leg='receipt', worker='billy', item='work',
+                     serve_id=sid, state='START_UNACKNOWLEDGED')
+    reads = []
+    def show(*args, **kwargs):
+        reads.append(args[1])
+        if item_state == 'unknown':
+            raise RuntimeError('unavailable')
+        return dict(status='closed' if item_state == 'closed' else 'in_progress',
+                    assignee='someone-else' if item_state == 'reassigned' else 'billy')
+    monkeypatch.setattr('shantytown.feed_check.bd_show', show)
+    alerter.sweep([])
+    pages = [text for _, text in panes.sent if 'START_UNACKNOWLEDGED' in text]
+    assert reads == ['work']
+    assert len(pages) == (1 if item_state in ('owned', 'unknown') else 0)
+    if item_state == 'unknown':
+        assert 'item work UNREADABLE' in pages[0]

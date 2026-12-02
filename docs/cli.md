@@ -281,7 +281,14 @@ and budget gates. Each failed serve gets at most one linked retry; a failed
 retry starts its own recovery. The audit's `retry_of` links re-served input,
 still-unacknowledged receipts, and turn-start receipts to the original serve.
 Two consecutive unacknowledged serves (the alerter's default threshold) page
-the administrator once with worker, item, and serve IDs; failed pages retry.
+the administrator once with worker, failure count, first failure time, and the
+latest item and serve ID; failed pages retry. Pages never list all serve IDs.
+Stopped workers are excluded from reconciliation, recovery, and the failure
+metric. Relaunching a worker resets its recovery window using the launch stamp.
+Items confirmed closed or assigned elsewhere are excluded from recovery and
+paging. Unavailable item reads retain failures and the page labels an affected
+item `UNREADABLE`; tracker outages must not silently suppress the alert. Item
+state is read once per distinct item per tend tick for workers with failures.
 A matching turn start, including a late start, clears the recovery episode and
 re-arms paging. Recovery and receipt reconciliation apply only to Codex crew;
 other harnesses have no matching turn receipt source. Ephemeral jobs are excluded.

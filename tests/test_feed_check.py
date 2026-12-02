@@ -529,21 +529,52 @@ def test_notify_threads_root_into_every_leg_it_calls():
     root, the helper cannot resolve the backend and silently falls back to the
     retired binary — wired, deployed, and doing nothing.
     """
-    import inspect, re
+    import inspect
     from shantytown import notify
 
-    legs = re.compile(r"\b(?:feed_check\.)?(bd_claim|bd_blocked|bd_show|_bd_ready|bd_in_progress)\(")
-    offenders = []
-    for line in inspect.getsource(notify).splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#") or stripped.startswith("def ") or "self._bd" in stripped:
-            continue                      # comment, definition, or the injection seam
-        # `root=root` inside __init__ and `root=self._root` inside a sweep are
-        # both correct threadings — the difference is only which scope holds it.
-        if legs.search(stripped) and not re.search(r"root=(root|self\._root)\b", stripped):
-            offenders.append(stripped)
+    offenders = _unthreaded_notify_calls(inspect.getsource(notify))
     assert not offenders, ("notify legs not threaded with root:\n  "
                            + "\n  ".join(offenders))
+
+
+def _unthreaded_notify_calls(source):
+    import ast
+
+    legs = {"bd_claim", "bd_blocked", "bd_show", "_bd_ready", "bd_in_progress"}
+    valid_roots = {"root", "self._root", "self._shanty_root"}
+    offenders = []
+    # Calls can span lines; scanning their first line hid valid root keywords.
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif (isinstance(func, ast.Attribute)
+              and isinstance(func.value, ast.Name)
+              and func.value.id == "feed_check"):
+            name = func.attr
+        else:
+            continue
+        if name not in legs:
+            continue
+        root = next((kw.value for kw in node.keywords if kw.arg == "root"), None)
+        if root is None or ast.unparse(root) not in valid_roots:
+            offenders.append(ast.get_source_segment(source, node))
+    return offenders
+
+
+@pytest.mark.parametrize("root", ["root", "self._root", "self._shanty_root"])
+def test_notify_root_guard_accepts_multiline_calls(root):
+    source = f"feed_check.bd_show(\n    cwd, item,\n    root={root}, reg=reg)"
+    assert _unthreaded_notify_calls(source) == []
+
+
+@pytest.mark.parametrize("keyword", ["", ", root=None", ", root=other"])
+@pytest.mark.parametrize("leg", ["bd_claim", "bd_blocked", "bd_show", "_bd_ready", "bd_in_progress"])
+def test_notify_root_guard_rejects_unthreaded_calls(keyword, leg):
+    source = f"feed_check.{leg}(\n    cwd{keyword})"
+    assert _unthreaded_notify_calls(source) == [source]
 
 
 def test_the_stop_hook_haul_path_reaches_br(monkeypatch, tmp_path):
