@@ -453,6 +453,17 @@ def _btime(proc, boot):
     (proc / "stat").write_text(f"cpu 0 0 0\nbtime {boot}\n")
 
 
+@pytest.mark.parametrize("state, dead", [("Z", True), ("X", True), ("S", False)])
+def test_process_stat_accepts_non_utf8_names(tmp_path, state, dead):
+    from shantytown import codex_retention
+    _btime(tmp_path, 1000)
+    process = _fake_process(tmp_path, 4242, 0, state=state)
+    status = process / "stat"
+    status.write_bytes(status.read_bytes().replace(b"(proc)", b"(private\xff ) name)"))
+    assert codex_retention.exited(process) is dead
+    assert codex_retention.process_start(process) == 1000.0
+
+
 @pytest.mark.parametrize("started_offset, kept", [
     (-3600, False), (-3, False), (-2, True), (-1, True), (60, True),
 ])

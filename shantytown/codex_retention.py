@@ -186,10 +186,11 @@ def exited(process: Path) -> bool:
     state), so it holds no path; its exe reads ENOENT (aegis-6av: a zombie
     steam client blocked every reap). Unreadable state is not exited."""
     try:
-        state = (process / "stat").read_text().rsplit(")", 1)[1].split()[0]
+        # Linux comm is arbitrary bytes; decoding it can abort an entire reap.
+        state = (process / "stat").read_bytes().rsplit(b")", 1)[1].split()[0]
     except (OSError, IndexError):
         return False
-    return state in ("Z", "X")
+    return state in (b"Z", b"X")
 
 
 def process_start(process: Path) -> float:
@@ -198,8 +199,8 @@ def process_start(process: Path) -> float:
     /proc/<pid>/stat and the boot time stay readable for a non-dumpable
     process. Boot time has whole-second resolution; callers keep a margin.
     """
-    raw = (process / "stat").read_text()
-    fields = raw.rsplit(")", 1)[1].split()
+    raw = (process / "stat").read_bytes()
+    fields = raw.rsplit(b")", 1)[1].split()
     ticks = int(fields[19])  # field 22, starttime, after pid and comm
     boot = next(int(line.split()[1]) for line in (process.parent / "stat").read_text().splitlines()
                 if line.startswith("btime "))
