@@ -4,6 +4,12 @@ import subprocess
 
 from . import ephemeral as eph
 
+CI_REQUEST_BYTES = 1024 * 1024
+CI_TOTAL_BYTES = 4 * CI_REQUEST_BYTES
+CI_REQUEST_SECONDS = 15
+CI_PAGE_SIZE = 100
+CI_MAX_PAGES = 3
+
 KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log')
 
 
@@ -36,8 +42,20 @@ def read(rec, kind, identifier=None, *, request=get):
         raise eph.Refused('this read takes no identifier')
     if rec.get('forge', 'github') != 'github':
         raise eph.Refused('job reads support GitHub only; foreign forge is not admitted')
-    if kind == 'ci-runs' and request is get:
-        request = bounded_get
+    if kind == 'ci-runs':
+        transport = bounded_get if request is get else request
+        budget = CI_TOTAL_BYTES
+
+        def request(path):
+            nonlocal budget
+            raw = transport(path)
+            size = len(raw.encode('utf-8'))
+            if size > CI_REQUEST_BYTES:
+                raise eph.Refused('CI discovery transport byte bound exhausted; response UNKNOWN')
+            budget -= size
+            if budget < 0:
+                raise eph.Refused('CI discovery byte bound exhausted; response UNKNOWN')
+            return raw
     repo, pr = rec['repo'], rec['pr']
     prefix = f'repos/{repo}'
     body = request(f'{prefix}/pulls/{pr}')
@@ -90,31 +108,43 @@ def read(rec, kind, identifier=None, *, request=get):
 
 
 def discover(prefix, repo, pr, head, request):
-    """One page per collection; exhausted bounds are UNKNOWN, never absence.
+    """Bounded pages per collection; exhausted bounds are UNKNOWN, never absence.
 
     Run metadata must prove own-PR binding before any job metadata is read.
     Only selected metadata is returned: logs and arbitrary URLs are not reads.
     """
     import json
-    limit = 20
-    budget = 256 * 1024
 
     def page(path, key):
-        nonlocal budget
-        raw = request(path)
-        budget -= len(raw.encode('utf-8'))
-        if budget < 0:
-            raise eph.Refused('CI discovery byte bound exhausted; response UNKNOWN')
-        try:
-            body = json.loads(raw)
-        except (ValueError, TypeError):
-            raise eph.Refused('CI discovery malformed; response UNKNOWN') from None
-        rows = body.get(key) if isinstance(body, dict) else None
-        total = body.get('total_count') if isinstance(body, dict) else None
-        if (not isinstance(rows, list) or type(total) is not int or total < 0
-                or total > limit or len(rows) != total):
-            raise eph.Refused('CI discovery pagination incomplete or bound exhausted; response UNKNOWN')
-        return rows
+        rows = []
+        total = None
+        identities = set()
+        cap = CI_PAGE_SIZE * CI_MAX_PAGES
+        for number in range(1, CI_MAX_PAGES + 1):
+            raw = request(f'{path}&per_page={CI_PAGE_SIZE}&page={number}')
+            try:
+                body = json.loads(raw)
+            except (ValueError, TypeError):
+                raise eph.Refused('CI discovery malformed; response UNKNOWN') from None
+            batch = body.get(key) if isinstance(body, dict) else None
+            observed = body.get('total_count') if isinstance(body, dict) else None
+            if type(observed) is int and observed > cap:
+                raise eph.Refused(f'CI discovery pagination cap {cap} exceeded: '
+                                  f'total_count {observed}; response UNKNOWN')
+            if (not isinstance(batch, list) or type(observed) is not int or observed < 0
+                    or (total is not None and observed != total)
+                    or len(batch) != min(CI_PAGE_SIZE, observed - len(rows))):
+                raise eph.Refused('CI discovery pagination incomplete; response UNKNOWN')
+            total = observed
+            for row in batch:
+                identity = numeric(row.get('id') if isinstance(row, dict) else None)
+                if identity in identities:
+                    raise eph.Refused('CI discovery pagination duplicate identity; response UNKNOWN')
+                identities.add(identity)
+            rows.extend(batch)
+            if len(rows) == total:
+                return rows
+        raise eph.Refused('CI discovery pagination incomplete; response UNKNOWN')
 
     def numeric(value):
         if type(value) is not int or value < 1:
@@ -126,7 +156,7 @@ def discover(prefix, repo, pr, head, request):
             raise eph.Refused('CI discovery metadata malformed; response UNKNOWN')
         return value
 
-    runs = page(f'{prefix}/actions/runs?head_sha={head}&per_page={limit}&page=1', 'workflow_runs')
+    runs = page(f'{prefix}/actions/runs?head_sha={head}', 'workflow_runs')
     output = []
     for run in runs:
         if (not isinstance(run, dict) or run.get('head_sha') != head
@@ -136,7 +166,7 @@ def discover(prefix, repo, pr, head, request):
                            for p in run.get('pull_requests', []))):
             raise eph.Refused('CI discovery run is not bound to this repository and PR head')
         run_id = numeric(run.get('id'))
-        jobs = page(f'{prefix}/actions/runs/{run_id}/jobs?per_page={limit}&page=1', 'jobs')
+        jobs = page(f'{prefix}/actions/runs/{run_id}/jobs?filter=latest', 'jobs')
         projected = []
         for job in jobs:
             if (not isinstance(job, dict) or job.get('run_id') != run_id
@@ -167,7 +197,7 @@ def bounded_get(path):
     except OSError:
         raise eph.Refused('CI discovery transport unavailable; response UNKNOWN') from None
     data = bytearray()
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + CI_REQUEST_SECONDS
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
@@ -175,11 +205,11 @@ def bounded_get(path):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
                     raise eph.Refused('CI discovery transport deadline exhausted; response UNKNOWN')
-                part = os.read(child.stdout.fileno(), min(8192, 65537 - len(data)))
+                part = os.read(child.stdout.fileno(), min(8192, CI_REQUEST_BYTES + 1 - len(data)))
                 if not part:
                     break
                 data.extend(part)
-                if len(data) > 65536:
+                if len(data) > CI_REQUEST_BYTES:
                     raise eph.Refused('CI discovery transport byte bound exhausted; response UNKNOWN')
         if child.wait(timeout=max(0.001, deadline - time.monotonic())):
             raise eph.Refused('CI discovery transport failed; response UNKNOWN')

@@ -712,9 +712,10 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
   This GitHub read requires the job's own PR and current head, returns metadata only,
-  and rechecks the head before returning. It reads one page of at most 20 runs and
-  one page of at most 20 jobs per run (23 requests including PR checks), with a
-  five-second deadline and 64 KiB per response, and 256 KiB total discovery metadata.
+  and rechecks the head before returning. It reads up to three pages of 100 runs and
+  up to three pages of 100 jobs per run, requiring complete, stable totals and unique IDs.
+  Each response has a 15-second deadline and a 1 MiB transport bound; all discovery
+  metadata, including both PR checks, shares a 4 MiB budget.
   Incomplete pages, exceeded bounds and unproved bindings yield UNKNOWN; no logs
   or general API access are granted. Foreign forge records are refused.
   For a CI job, use `st agent spawn --read ci-log --read-id <numeric-job-id>`.

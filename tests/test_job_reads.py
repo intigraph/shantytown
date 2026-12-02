@@ -195,9 +195,9 @@ def test_pr_triage_names_bound_reads_and_keeps_direct_api_forbidden():
 @pytest.fixture
 def discovery(bound):
     rec, responses, calls, request = bound
-    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=20&page=1'] = {
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100&page=1'] = {
         'total_count': 1, 'workflow_runs': [responses['repos/owner/repo/actions/runs/34']]}
-    responses['repos/owner/repo/actions/runs/34/jobs?per_page=20&page=1'] = {
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1'] = {
         'total_count': 1, 'jobs': [dict(id=12, run_id=34, head_sha=SHA,
                                       name='test', status='completed', conclusion='failure',
                                       logs='DO NOT RETURN', arbitrary='SECRET')]}
@@ -225,8 +225,8 @@ def test_discovery_foreign_requested_head(discovery):
 def test_discovery_pagination_bound(discovery, collection):
     rec, responses, calls, request = discovery
     key = next(k for k, v in responses.items() if isinstance(v, dict) and collection in v)
-    responses[key]['total_count'] = 21
-    with pytest.raises(eph.Refused, match='pagination'):
+    responses[key]['total_count'] = reads.CI_PAGE_SIZE * reads.CI_MAX_PAGES + 1
+    with pytest.raises(eph.Refused, match='cap 300 exceeded: total_count 301'):
         reads.read(rec, 'ci-runs', SHA, request=request)
     assert not any('&page=2' in p for p in calls)
 
@@ -243,7 +243,7 @@ def test_discovery_foreign_run_before_jobs(discovery, field, value):
 
 def test_discovery_foreign_job(discovery):
     rec, responses, _, request = discovery
-    responses['repos/owner/repo/actions/runs/34/jobs?per_page=20&page=1']['jobs'][0]['head_sha']='b'*40
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1']['jobs'][0]['head_sha']='b'*40
     with pytest.raises(eph.Refused):
         reads.read(rec, 'ci-runs', SHA, request=request)
 
@@ -265,13 +265,14 @@ def test_discovery_head_movement_invalidates_result(discovery):
         reads.read(rec, 'ci-runs', SHA, request=moving)
 
 
-@pytest.mark.parametrize('payload', ['{', 'x'*65537])
-def test_discovery_transport_bounds(monkeypatch, payload):
+@pytest.mark.parametrize('size', [1, 76_000, reads.CI_REQUEST_BYTES, reads.CI_REQUEST_BYTES + 1])
+def test_discovery_transport_bounds(monkeypatch, size):
+    payload = 'x' * size
     import sys
     original = subprocess.Popen
     monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kw:
-                        original([sys.executable, '-c', 'import sys;sys.stdout.write('+repr(payload)+')'], **kw))
-    if len(payload) > 65536:
+                        original([sys.executable, '-c', f'import sys;sys.stdout.write("x" * {size})'], **kw))
+    if len(payload) > reads.CI_REQUEST_BYTES:
         with pytest.raises(eph.Refused, match='byte bound'):
             reads.bounded_get('fixed')
     else:
@@ -297,3 +298,74 @@ def test_cli_discovery_kind(discovery, tmp_path, monkeypatch):
     original = reads.read
     monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
     assert _st(root, '--read', 'ci-runs', '--read-id', SHA) == cli.OK
+
+
+@pytest.mark.parametrize('collection,count,page_size', [
+    ('jobs', 39, 20), ('jobs', 201, 100), ('workflow_runs', 101, 100),
+])
+def test_discovery_complete_multiple_pages(discovery, monkeypatch, collection, count, page_size):
+    rec, responses, calls, request = discovery
+    monkeypatch.setattr(reads, 'CI_PAGE_SIZE', page_size)
+    run = responses['repos/owner/repo/actions/runs/34']
+    job = dict(id=12, run_id=34, head_sha=SHA, name='test')
+    if collection == 'workflow_runs':
+        rows = [dict(run, id=1000 + i) for i in range(count)]
+        for row in rows:
+            responses[f"repos/owner/repo/actions/runs/{row['id']}/jobs?filter=latest&per_page={page_size}&page=1"] = {
+                'total_count': 0, 'jobs': []}
+        path = f'repos/owner/repo/actions/runs?head_sha={SHA}'
+    else:
+        rows = [dict(job, id=1000 + i) for i in range(count)]
+        path = 'repos/owner/repo/actions/runs/34/jobs?filter=latest'
+        responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page={page_size}&page=1'] = {
+            'total_count': 1, 'workflow_runs': [run]}
+    for offset in range(0, count, page_size):
+        responses[f'{path}&per_page={page_size}&page={offset // page_size + 1}'] = {
+            'total_count': count, collection: rows[offset:offset + page_size]}
+    body = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    actual = body['runs'] if collection == 'workflow_runs' else body['runs'][0]['jobs']
+    assert body['complete'] and len(actual) == count
+    assert any('&page=2' in call for call in calls)
+
+
+def test_discovery_large_run_metadata(discovery):
+    rec, responses, _, request = discovery
+    responses['repos/owner/repo/actions/runs/34']['unused'] = 'x' * 76_000
+    assert json.loads(reads.read(rec, 'ci-runs', SHA, request=request))['complete']
+
+
+@pytest.mark.parametrize('fault', ['changed-total', 'duplicate', 'short-page'])
+def test_discovery_incomplete_pagination(discovery, monkeypatch, fault):
+    rec, responses, _, request = discovery
+    monkeypatch.setattr(reads, 'CI_PAGE_SIZE', 1)
+    path = 'repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=1'
+    job = dict(id=12, run_id=34, head_sha=SHA)
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=1&page=1'] = {
+        'total_count': 1, 'workflow_runs': [responses['repos/owner/repo/actions/runs/34']]}
+    responses[path + '&page=1'] = {'total_count': 2, 'jobs': [job]}
+    responses[path + '&page=2'] = {
+        'total_count': 3 if fault == 'changed-total' else 2,
+        'jobs': [] if fault == 'short-page' else [dict(job, id=12 if fault == 'duplicate' else 13)]}
+    with pytest.raises(eph.Refused, match='pagination'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+def test_discovery_total_budget_includes_pr_checks(discovery, monkeypatch):
+    rec, _, calls, request = discovery
+    # All individual responses fit; the final PR check exceeds the aggregate.
+    baseline = reads.read(rec, 'ci-runs', SHA, request=request)
+    assert json.loads(baseline)['complete']
+    total = sum(len(request(path).encode('utf-8')) for path in list(calls))
+    monkeypatch.setattr(reads, 'CI_TOTAL_BYTES', total - 1)
+    with pytest.raises(eph.Refused, match='byte bound'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+def test_discovery_transport_deadline(monkeypatch):
+    import sys
+    original = subprocess.Popen
+    monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.05)
+    monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kw:
+                        original([sys.executable, '-c', 'import time; time.sleep(10)'], **kw))
+    with pytest.raises(eph.Refused, match='deadline'):
+        reads.bounded_get('fixed')
