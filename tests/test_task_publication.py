@@ -245,7 +245,7 @@ def test_publish_cli_dispatches_only_its_bound_task(repair, monkeypatch):
     monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
     monkeypatch.setattr(eph, 'read', lambda *a: rec)
     published = []
-    monkeypatch.setattr(pub, 'publish', lambda record, sha, **k: published.append((record, sha)) or {'verified': True})
+    monkeypatch.setattr(pub, 'publish', lambda record, sha, **k: published.append((record, sha)) or {'verified': True, 'head': sha})
     assert _st(root, '--publish', '--head', head) == cli.OK
     assert published == [(rec, head)]
 

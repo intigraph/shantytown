@@ -1,4 +1,4 @@
-"""Advisory GitHub overlap inventory and guarded PR creation (aegis-26m).
+"""Advisory forge overlap inventory and guarded PR creation (aegis-26m).
 
 Explicit lineage trailers authorize predecessor retirement after verified publish.
 Overlap is information, never permission to create or merge. Optional dispositions
@@ -17,7 +17,9 @@ import shlex
 import stat
 import subprocess
 import sys
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, parse_qsl, urlencode
+import urllib.request
+import urllib.error
 
 from .forgejo import parse_remote
 
@@ -81,6 +83,52 @@ def github(path, body=None, *, method=None):
         return json.loads(result.stdout)
     except ValueError as error:
         raise Refused("GitHub returned invalid JSON") from error
+
+
+class ForgejoError(GitHubError):
+    def __str__(self):
+        return super().__str__().replace("GitHub", "Forgejo")
+
+    def detail(self):
+        return {"call": f"Forgejo {self.method} {self.path}",
+                "http_status": self.status, "stderr": self.stderr}
+
+
+class _NoForgeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Credentials and repository binding must not follow a redirect.
+        return None
+
+
+class ForgejoAPI:
+    """Bind requests to the checkout's forge, retaining exact-head create checks."""
+    def __init__(self, host):
+        self.host = host
+        self.base = (os.environ.get("SHANTY_FORGEJO_URL") or f"http://{host}").rstrip("/")
+        if urlsplit(self.base).hostname != host:
+            raise Refused("Forgejo API URL does not match origin host")
+
+    def __call__(self, path, body=None, *, method=None):
+        parsed = urlsplit(path)
+        params = [("limit" if k == "per_page" else k, v)
+                  for k, v in parse_qsl(parsed.query)]
+        url = self.base + "/api/v1/" + parsed.path
+        if params:
+            url += "?" + urlencode(params)
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        token = os.environ.get("SHANTY_FORGEJO_TOKEN")
+        if token:
+            headers["Authorization"] = "token " + token
+        request = urllib.request.Request(url, headers=headers,
+                    data=json.dumps(body).encode() if body is not None else None,
+                    method=method or ("POST" if body is not None else "GET"))
+        try:
+            with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=45) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            raise ForgejoError(request.method, path, 1, error.code, "Forgejo request rejected") from None
+        except (ValueError, OSError) as error:
+            raise Refused("Forgejo response unverified: " + type(error).__name__) from None
 
 
 def canonical_identity(api, repo):
@@ -223,6 +271,10 @@ def git(checkout, *args):
 def verify_origin(checkout, repo, api):
     """A mapped owner move still needs the forge's same-ID redirect proof."""
     parsed = parse_remote(git(checkout, "remote", "get-url", "origin"))
+    if isinstance(api, ForgejoAPI):
+        if parsed != (api.host, *repo.split("/")):
+            raise Refused("candidate origin does not match requested Forgejo repository")
+        return
     if parsed == ("github.com", *repo.split("/")):
         return
     fix = ("candidate origin does not match the requested GitHub repository; "
@@ -432,13 +484,14 @@ def dispositions(checkout, repo, candidate, review, decisions, api):
     return sorted(by_number.values(), key=lambda d: d["number"])
 
 
-def _created_matches(result, repo, candidate):
+def _created_matches(result, repo, candidate, api=None):
     return (isinstance(result, dict) and isinstance(result.get("head"), dict)
             and isinstance(result.get("base"), dict)
             and result["head"].get("sha") == candidate["head"]
             and result["base"].get("sha") == candidate["base"]
             and type(result.get("number")) is int and result["number"] > 0
-            and result.get("html_url") == f"https://github.com/{repo}/pull/{result['number']}")
+            and result.get("html_url") == (f"{api.base}/{repo}/pulls/{result['number']}" if isinstance(api, ForgejoAPI)
+                                               else f"https://github.com/{repo}/pull/{result['number']}"))
 
 
 def _read_back_created(api, repo, candidate):
@@ -451,14 +504,24 @@ def _read_back_created(api, repo, candidate):
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
     except (Refused, OSError, subprocess.SubprocessError):
         return None
-    return detail if _created_matches(detail, repo, candidate) else None
+    return detail if _created_matches(detail, repo, candidate, api) else None
 
 
 def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         create=False, draft=False, dry_run=False, api=None, patch_api=None):
     from . import pr_lineage
-    api = api or github
-    patch_api = patch_api or (lambda path, value: github(path, value, method="PATCH"))
+    if api is None:
+        origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
+        if origin is None:
+            raise Refused("candidate origin forge is unverified")
+        api = github if origin[0] in ("github.com", "www.github.com") else ForgejoAPI(origin[0])
+    patch_api = patch_api or (lambda path, value: api(path, value, method="PATCH"))
+    if isinstance(api, ForgejoAPI):
+        try:
+            if pr_lineage.declarations(body):
+                raise Refused("predecessor retirement is not supported on Forgejo")
+        except pr_lineage.LineageError as error:
+            raise Refused(str(error)) from error
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
@@ -518,6 +581,8 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                             for old in lineage]}
     if canonical_identity(api, repo) != repository_id:
         raise Refused("repository identity changed; no PR creation attempted")
+    if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
+        title = "WIP: " + title
     try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],
@@ -539,7 +604,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     # Every field is still untrusted JSON after a successful POST. A non-object
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
-    if not _created_matches(result, repo, first_candidate):
+    if not _created_matches(result, repo, first_candidate, api):
         raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying")
     try:
         lineage_receipts = pr_lineage.retire(api, patch_api, repo, lineage, result,
@@ -602,6 +667,17 @@ def command(args):
                      args.title or "", decisions, bead_families=args.bead_family,
                      create=args.create, draft=args.draft, dry_run=args.dry_run)
         if result.get("created"):
+            name = os.environ.get("SHANTY_AGENT", "")
+            if name.startswith("eph-"):
+                from . import ephemeral as eph
+                try:
+                    eph.record_publication(args.root, name,
+                        {"head": result["candidate"]["head"],
+                         "branch": result["candidate"]["head_ref"],
+                         "pr": result["number"], "url": result["created"], "verified": True},
+                        args.checkout)
+                except (eph.Refused, OSError, AttributeError) as error:
+                    result["publication_record"] = "UNKNOWN: " + str(error)
             note = record_authorship(result, root=getattr(args, "root", None))
             if note:
                 result["authorship"] = note
@@ -621,6 +697,8 @@ def command(args):
 def _github_detail(error):
     """The failing gh call, for a job to paste into its report (aegis-za4f.15)."""
     while error is not None:
+        if isinstance(error, ForgejoError):
+            return {"forgejo": error.detail()}
         if isinstance(error, GitHubError):
             return {"github": error.detail()}
         error = error.__cause__

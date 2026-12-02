@@ -2799,8 +2799,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "Use the feature branch for source publication; reviewed "
                          "main merges use the merge helper")
 
-    pr = leaf("pr", help="complete overlap preflight before creating a GitHub PR")
-    pr.add_argument("repository", help="explicit GitHub owner/name")
+    pr = leaf("pr", help="complete overlap preflight before creating a forge PR")
+    pr.add_argument("repository", help="explicit forge owner/name")
     pr.add_argument("--checkout", type=Path, default=Path.cwd())
     pr.add_argument("--base", default="main")
     pr.add_argument("--bead", required=True)
@@ -4728,8 +4728,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if posted:
                     summary = (summary.rstrip() + "\n\n" + posted).strip()
             if a.verdict in ("blocked", "failed"):
-                if pushed := eph.push_stranded_work({**job, "name": me}):
+                recovery = {**job, "name": me}
+                if pushed := eph.push_stranded_work(recovery):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
+                if recovery.get("publication"):
+                    try:
+                        eph.record_publication(a.root, me, recovery["publication"], job["workspace"])
+                    except (eph.Refused, OSError) as error:
+                        summary += "\npublication record UNKNOWN: " + str(error)
             note, problem = _spawn_write_verdict(a, job, a.verdict, a.head, evidence)
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
@@ -4785,6 +4791,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
             result = task_publication.publish(rec, a.head, gh=_gh_json)
+            eph.record_publication(a.root, me, result, rec["workspace"])
             print(json.dumps(result))
             return OK
         if a.merge:
