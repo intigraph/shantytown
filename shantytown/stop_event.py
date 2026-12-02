@@ -880,32 +880,27 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         claimed_by_rank = False
         # aegis-n1z9: the first automatic slice runs only AFTER the old anchor
         # ended and all session/context gates passed. It never preempts an
-        # active anchor, keeper scope, or a background process. Deployment
-        # enables it only after publishing the versioned stored query.
+        # active anchor or keeper scope. Background shells do not hold the turn.
+        # Deployment enables it only after publishing the versioned stored query.
         if (card.role == "worker"
                 and deployment_default(root, "SHANTY_BACKLOG_PICKUP") == "1"):
-            if _my_shells(reg, panes, me) == 0:
-                from .backlog_rank import next_after_anchor
-                from .feed_check import _br_tracker, startable_here
-                from .sd import SdTracker
-                tracker = _br_tracker(root, reg)
-                if not isinstance(tracker, SdTracker):
-                    raise RuntimeError("ranked pickup requires a proven Seeds adapter")
-                verdict = haul_governor_verdict(root, card)
-                def admit_ranked(rows):
-                    return admitted_haul(startable_here(root, reg, rows), card, verdict,
-                        lambda msg: print(msg, file=sys.stderr), root=root)
-                choice, claimed_by_rank = next_after_anchor(
-                    root, all_ready, mine, owner=me, board=tracker.prove_store().graph,
-                    read_current=tracker.stranded_read, claim=tracker.claim_ranked_pickup,
-                    admit=admit_ranked)
-                if choice is None:
-                    return 0
-                nxt = choice
-            else:
-                print("haul rank: background custody UNKNOWN/active; existing queue retained",
-                      file=sys.stderr)
+            from .backlog_rank import next_after_anchor
+            from .feed_check import _br_tracker, startable_here
+            from .sd import SdTracker
+            tracker = _br_tracker(root, reg)
+            if not isinstance(tracker, SdTracker):
+                raise RuntimeError("ranked pickup requires a proven Seeds adapter")
+            verdict = haul_governor_verdict(root, card)
+            def admit_ranked(rows):
+                return admitted_haul(startable_here(root, reg, rows), card, verdict,
+                    lambda msg: print(msg, file=sys.stderr), root=root)
+            choice, claimed_by_rank = next_after_anchor(
+                root, all_ready, mine, owner=me, board=tracker.prove_store().graph,
+                read_current=tracker.stranded_read, claim=tracker.claim_ranked_pickup,
+                admit=admit_ranked)
+            if choice is None:
                 return 0
+            nxt = choice
         from . import priority_advisory as pa
         try:
             advisory = pa.advice(all_ready, nxt, pa.down_agents(reg, panes))
@@ -1139,14 +1134,9 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     for name in sorted(latest):
         e = latest[name]
         tag = f" (ROSE: {e.reason})" if e.rose else (f" [{e.reason}]" if e.reason else "")
-        # The shell count is the difference between "its turn ended" and "it is
-        # finished" (aegis-q73g). Said in the destination's own words, because
-        # the destination is the one about to book the item as done. Taken from
-        # the LATEST event only: an earlier count is a fact about an earlier turn,
-        # and re-asserting it here would report a shell that has since exited.
+        # Shell custody is informational, never a reason to leave a prompt idle.
         if e.shells:
-            tag += (f" — STILL RUNNING {e.shells} background shell(s): its TURN "
-                    f"ended, its WORK may not have")
+            tag += f" — {e.shells} background shell(s) running"
         # PAST THE CYCLE THRESHOLD (aegis-h562), from the latest event's own
         # reading. The difference between "gennaro stopped" and "gennaro stopped as
         # a wall": a destination that hands the next item to a past-threshold agent
@@ -1273,7 +1263,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         # would put a working agent in the admin's free-to-dispatch column.
         extra = _compose_workflow(reg, panes, plate, rank,
                                   [e for e in got if not is_governance(e.reason)], me,
-                                  stood_down=stood_down, stopped=stopped, now=now)
+                                  stood_down=stood_down, stopped=stopped, now=now,
+                                  verdicts=verdicts)
         if extra:
             reason = reason + "\n\n" + extra
     payload = json.dumps({"decision": "block", "reason": reason})
@@ -1295,7 +1286,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
-                      now: float | None = None) -> str:
+                      now: float | None = None, verdicts: dict | None = None) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
     stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
@@ -1311,7 +1302,9 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
         agents = []                               # no crew dir -> events-only workflow
     candidates = workflow.classify(agents, panes, plate,
                                    stopped=stopped, now=now)
-    candidates = workflow.fold_events(candidates, events)
+    candidates = workflow.fold_events(
+        candidates, events, ready={name for name, state in (verdicts or {}).items()
+                                   if state == triage.IDLE})
     try:
         # `at_least()`, not `exact()`: a partial weighting is USABLE here — the
         # rule-based order still stands underneath it and an unweighed candidate

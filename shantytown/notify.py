@@ -1412,26 +1412,21 @@ def _idle_fleet_message(free: list[str], newly: list[str], ready,
 
 class StalledAlerter:
     """STALLED (aegis-e01l): an agent parked idle while HOLDING an in_progress
-    item, with no pane change, no item change and no running shell for the
+    item, with no pane change or item change for the
     whole threshold window — the weaver case: hours at a prompt holding
     aegis-u140 whose blocker had been resolved in a comment it never re-read.
     Every liveness check read fine because nothing measured PROGRESS.
 
     This is a PROGRESS-OVER-TIME reading, unlike NEGLECTED's point-in-time one:
     each pass snapshots (pane-text hash + sorted held-item ids) per worker and
-    compares against the stored episode. ANY change — pane text, held set, a
-    live background shell, or the pane simply not being idle — resets the
+    compares against the stored episode. ANY change — pane text, held set,
+    or the pane simply not being idle — resets the
     episode. Only a snapshot UNCHANGED at every observation for >= threshold
     minutes alerts, once per episode (re-armed by any progress).
 
-    THE DISCRIMINATOR (aegis-mt0r, both directions): a 30-min re-index with a
-    live shell reads NOT STALLED — the runtime chrome's shell count (a live
-    "· N shells ·") resets the clock. running_shells() returning None is NOT
-    treated as a shell: on an idle pane the indicator's absence means no
-    shells survive the turn, and treating cannot-see as progress would blind
-    the detector exactly like the turn-end-booked-as-task-end defect it
-    guards. Chrome that ticks (clocks etc.) makes the hash under-fire — the
-    safe direction — stated rather than hidden.
+    Background shells do not reset the idle clock (aegis-gib7): shell custody
+    survives a turn, but the agent at its prompt still needs to continue work.
+    Chrome that ticks can change the hash and delay detection.
 
     THRESHOLD, and why the number: default 15 minutes = ~30 consecutive
     unchanged 30s-pass observations. A working agent's pane changes on every
@@ -1552,10 +1547,9 @@ class StalledAlerter:
                     screen, self._runtime.shows_ready_ui(plain),
                     awaiting=asks_a_question(self._runtime, plain),
                     auth_dead=auth_expired(self._runtime, plain))
-                shells = triage_mod.running_shells(plain)
-                if state != triage_mod.IDLE or (shells is not None and shells > 0):
-                    store.pop(ag.name, None)   # busy/waiting/auth-dead, or a live
-                    continue                   # shell: that is progress, re-arm
+                if state != triage_mod.IDLE:
+                    store.pop(ag.name, None)
+                    continue
                 # Use this pass's per-card verdict, including floor exemptions;
                 # a base-lane reread could misclassify a mixed-provider fleet.
                 verdict = self._verdict_for(ag) if self._verdict_for else None
@@ -1781,8 +1775,7 @@ class LeadStallAlerter:
             screen, self._runtime.shows_ready_ui(plain),
             awaiting=asks_a_question(self._runtime, plain),
             auth_dead=auth_expired(self._runtime, plain))
-        shells = triage_mod.running_shells(plain)
-        if state != triage_mod.IDLE or (shells is not None and shells > 0):
+        if state != triage_mod.IDLE:
             store.pop(ag.name, None)
             return False
         key = hashlib.sha256((plain + "\n" + "|".join(anchors) + "\n"

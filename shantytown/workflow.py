@@ -46,6 +46,7 @@ class AgentState(Enum):
     STOPPED = "stopped"     # has a pane, pane is down
     PLATE_UNKNOWN = "plate-unknown"  # reader failed; never capacity
     IDLE = "idle"           # pane up, empty plate
+    TURN_ENDED = "turn-ended"  # fresh prompt verdict on a routed stop
     WORKING = "working"     # pane up, holding a plate item
     NO_PANE = "no-pane"     # no pane on the card — cannot tell
     RETIRED = "retired"     # the CARD says deliberately stopped — down BY INTENT
@@ -194,7 +195,8 @@ def classify(
     return out
 
 
-def fold_events(candidates: list[Candidate], events) -> list[Candidate]:
+def fold_events(candidates: list[Candidate], events, *,
+                ready: set[str] | None = None) -> list[Candidate]:
     """Attach each drained StopEvent's reason/rise to its candidate. A stop from
     an agent absent from the crew listing (no card) is added as a STOPPED
     candidate rather than dropped — the admin still sees it."""
@@ -206,6 +208,12 @@ def fold_events(candidates: list[Candidate], events) -> list[Candidate]:
             c = Candidate(agent=e.frm, role="worker", state=AgentState.STOPPED)
             by_name[e.frm] = c
             out.append(c)
+        # A held item is not evidence of an active turn (aegis-gib7).
+        # Only a fresh prompt verdict grants continuation; unknown/busy panes
+        # and deliberate stops retain their existing state.
+        if (e.frm in (ready or set())
+                and c.state in (AgentState.WORKING, AgentState.IDLE)):
+            c.state = AgentState.TURN_ENDED
         c.stop_reason = e.reason
         c.rose = e.rose or c.rose
     return out
@@ -254,7 +262,7 @@ def _tier(c: Candidate) -> int:
         return _OMIT        # pane down is a fact, but redispatch needs a complete plate
     if c.state == AgentState.STOPPED:
         return 1
-    if c.state == AgentState.IDLE:
+    if c.state in (AgentState.IDLE, AgentState.TURN_ENDED):
         return 2
     return _OMIT            # WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR —
                             # nothing to DO about any of them right now
@@ -265,6 +273,8 @@ def _action(c: Candidate) -> str:
         return "decide"
     if c.state == AgentState.STOPPED:
         return "re-dispatch"
+    if c.state == AgentState.TURN_ENDED:
+        return f"continue {c.item.id}" if c.item else "assign work"
     if c.state == AgentState.IDLE:
         return "assign work"
     return "review"
