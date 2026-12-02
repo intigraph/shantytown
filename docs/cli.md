@@ -285,8 +285,10 @@ the administrator once with worker, failure count, first failure time, and the
 latest item and serve ID; failed pages retry. Pages never list all serve IDs.
 Stopped workers are excluded from reconciliation, recovery, and the failure
 metric. Relaunching a worker resets its recovery window using the launch stamp.
-Only items still open or in progress and assigned to that worker count toward
-recovery or paging; unavailable item reads defer recovery until a later tick.
+Items confirmed closed or assigned elsewhere are excluded from recovery and
+paging. Unavailable item reads retain failures and the page labels an affected
+item `UNREADABLE`; tracker outages must not silently suppress the alert. Item
+state is read once per distinct item per tend tick for workers with failures.
 A matching turn start, including a late start, clears the recovery episode and
 re-arms paging. Recovery and receipt reconciliation apply only to Codex crew;
 other harnesses have no matching turn receipt source. Ephemeral jobs are excluded.

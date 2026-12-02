@@ -681,7 +681,7 @@ def test_ready_recovery_must_pass_operation_claim(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("item_state", ["closed", "reassigned", "unknown", "owned"])
-def test_recovery_pages_only_current_owned_items(tmp_path, monkeypatch, item_state):
+def test_recovery_pages_unreadable_items_but_excludes_obsolete_work(tmp_path, monkeypatch, item_state):
     from dataclasses import replace
     audit = FeedAudit(tmp_path)
     alerter, panes = _hauling_world(tmp_path, monkeypatch, audit=audit)
@@ -692,7 +692,9 @@ def test_recovery_pages_only_current_owned_items(tmp_path, monkeypatch, item_sta
     for sid in ('s1', 's2'):
         audit.record('old', leg='receipt', worker='billy', item='work',
                      serve_id=sid, state='START_UNACKNOWLEDGED')
+    reads = []
     def show(*args, **kwargs):
+        reads.append(args[1])
         if item_state == 'unknown':
             raise RuntimeError('unavailable')
         return dict(status='closed' if item_state == 'closed' else 'in_progress',
@@ -700,4 +702,7 @@ def test_recovery_pages_only_current_owned_items(tmp_path, monkeypatch, item_sta
     monkeypatch.setattr('shantytown.feed_check.bd_show', show)
     alerter.sweep([])
     pages = [text for _, text in panes.sent if 'START_UNACKNOWLEDGED' in text]
-    assert len(pages) == (1 if item_state == 'owned' else 0)
+    assert reads == ['work']
+    assert len(pages) == (1 if item_state in ('owned', 'unknown') else 0)
+    if item_state == 'unknown':
+        assert 'item work UNREADABLE' in pages[0]

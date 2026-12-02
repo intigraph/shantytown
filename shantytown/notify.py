@@ -992,6 +992,7 @@ class IdleFleetAlerter:
         current_items = {}
 
         def item_current(worker, item):
+            """Check ownership once per distinct item per tick; None means unreadable."""
             if item not in current_items:
                 try:
                     current_items[item] = feed_check.bd_show(
@@ -999,8 +1000,10 @@ class IdleFleetAlerter:
                         root=self._shanty_root, reg=self._reg)
                 except Exception as exc:
                     self._log(f"haul: recovery item {item} unavailable ({exc!r})")
-                    current_items[item] = {}
+                    current_items[item] = None
             row = current_items[item]
+            if row is None:
+                return None
             return (row.get("status") in ("open", "in_progress")
                     and (row.get("assignee") or "").split("/")[-1] == worker)
         try:

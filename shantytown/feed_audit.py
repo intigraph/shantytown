@@ -195,10 +195,13 @@ class FeedAudit:
         A child delivery consumes its parent's retry exactly once. A failed child
         becomes a new recovery request; late starts clear the worker's episode
         without pretending the original terminal serve succeeded on time.
+        item_current returns False for obsolete work, None for unreadable work;
+        unreadable work retains failures and is explicitly marked in the page.
         """
         from .ephemeral import is_ephemeral_name
         failures = {}
         pending = {}
+        unreadable = {}
         retried = set()
         paged = set()
         rows = self.rows()
@@ -222,8 +225,12 @@ class FeedAudit:
                 pending.pop(worker, None)
                 paged.discard(worker)
             elif state == START_UNACKNOWLEDGED:
-                if item_current is not None and not item_current(worker, row.get("item", "")):
-                    continue
+                if item_current is not None:
+                    current = item_current(worker, row.get("item", ""))
+                    if current is False:
+                        continue
+                    if current is None:
+                        unreadable[worker] = row.get("item", "")
                 failures.setdefault(worker, {})[row["serve_id"]] = row
                 pending[worker] = row
             elif state == "unacked_paged":
@@ -238,6 +245,8 @@ class FeedAudit:
                 summary = (f"START_UNACKNOWLEDGED: {worker}: {len(serves)} serves "
                            f"since {since}; latest item {item} "
                            f"(serve {latest['serve_id']})")
+                if worker in unreadable:
+                    summary += f"; item {unreadable[worker]} UNREADABLE"
                 if page(summary) is not None:
                     self.record(window_id, leg="recovery", worker=worker,
                                 item=item, state="unacked_paged", acted_on=True,
