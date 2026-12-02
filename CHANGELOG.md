@@ -8,6 +8,17 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.25.2](https://github.com/intigraph/shantytown/compare/v0.25.1...v0.25.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **capture:** preserve machine notices and use public directive terms ([#930](https://github.com/intigraph/shantytown/issues/930)) ([0de1059](https://github.com/intigraph/shantytown/commit/0de1059bc91f415d3984e1388af476d238e5d39e))
+* **ephemeral:** resolve and pin source checkouts at queue admission ([#933](https://github.com/intigraph/shantytown/issues/933)) ([59bb2a2](https://github.com/intigraph/shantytown/commit/59bb2a22660f2d757f9467fbae35a8546e035d76))
+* **feed:** recover unacknowledged crew serves ([#931](https://github.com/intigraph/shantytown/issues/931)) ([c35b54a](https://github.com/intigraph/shantytown/commit/c35b54a2ba22e5aefa8510ff43892efbaa85e4b8))
+* **publication:** route Forgejo PRs and retain task push receipts ([#929](https://github.com/intigraph/shantytown/issues/929)) ([89036ed](https://github.com/intigraph/shantytown/commit/89036ed065ab746cb79a05af884d9385d85bb931))
+* **spawn:** pin resolved source checkouts in queue tickets ([59bb2a2](https://github.com/intigraph/shantytown/commit/59bb2a22660f2d757f9467fbae35a8546e035d76))
+
 ## [0.25.1](https://github.com/intigraph/shantytown/compare/v0.25.0...v0.25.1) (2026-12-02)
 
 
