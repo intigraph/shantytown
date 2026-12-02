@@ -114,7 +114,7 @@ class FeedAudit:
         return uuid.uuid4().hex
 
     def reconcile_turn_starts(self, receipts: set[tuple[str, str]], *, now=None,
-                              timeout_s: float = 30.0) -> list[str]:
+                              timeout_s: float = 30.0, receipt_workers=None) -> list[str]:
         """Advance input_sent serves from Codex evidence; name timed-out serves."""
         now = time.time() if now is None else now
         latest: dict[str, dict] = {}
@@ -132,6 +132,8 @@ class FeedAudit:
         for serve_id, row in latest.items():
             state = row.get("state")
             worker = row.get("worker", "")
+            if receipt_workers is not None and worker not in receipt_workers:
+                continue
             if state == "input_sent" and (serve_id, worker) in receipts:
                 self.record(row.get("window_id", ""), leg="receipt",
                             backend=row.get("backend", ""), worker=worker,
@@ -171,7 +173,7 @@ class FeedAudit:
                 rows.append(row)
         return rows
 
-    def recoveries(self, window_id, *, page, threshold=2):
+    def recoveries(self, window_id, *, page, threshold=2, receipt_workers=None):
         """Retain failures until a matching turn, independent of idle census resets.
 
         A child delivery consumes its parent's retry exactly once. A failed child
@@ -185,7 +187,8 @@ class FeedAudit:
         paged = set()
         for row in self.rows():
             worker = row.get("worker", "")
-            if not worker or is_ephemeral_name(worker):
+            if (not worker or is_ephemeral_name(worker)
+                    or (receipt_workers is not None and worker not in receipt_workers)):
                 continue
             state = row.get("state")
             if state == "input_sent" and row.get("retry_of"):

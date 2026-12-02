@@ -973,8 +973,14 @@ class IdleFleetAlerter:
         from .stop_event import _stood_down
         window_id = self._audit.begin()
         backend = feed_check.backend_kind(self._root, self._reg)
+        # Only Codex supplies matching turn receipts. Other harnesses must not
+        # accumulate false failures or pages from their legitimate deliveries.
+        receipt_workers = set()
         try:
-            unacked = self._audit.reconcile_turn_starts(self._turn_receipts())
+            receipt_workers = {card.name for card in self._reg.all().exact()
+                               if harness_mod.name_for(card, root=self._shanty_root) == 'codex'}
+            unacked = self._audit.reconcile_turn_starts(
+                self._turn_receipts(), receipt_workers=receipt_workers)
             for serve_id in unacked:
                 self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
                           "input was sent but no matching Codex turn began")
@@ -986,6 +992,7 @@ class IdleFleetAlerter:
         try:
             recoveries = self._audit.recoveries(
                 window_id, threshold=self._unacked_threshold,
+                receipt_workers=receipt_workers,
                 page=lambda message: self._push(self._reg, self._panes, message))
         except Exception as exc:
             self._log(f"haul: recovery evidence unavailable ({exc!r})")
@@ -1118,7 +1125,10 @@ class IdleFleetAlerter:
             if recovery and recovery['item'] in queues.get(worker, ()):
                 # Preserve the failed serve's item when normal ordering changes;
                 # live admission and pane guards still apply to its retry.
-                retry_active[worker] = recovery['item']
+                if recovery['item'] in own_active:
+                    retry_active[worker] = recovery['item']
+                else:
+                    retry_active.pop(worker, None)
                 candidates = [recovery['item']]
             if candidates:
                 heads[worker] = candidates[0]
@@ -1199,8 +1209,7 @@ class IdleFleetAlerter:
             except Exception:
                 open_anchors = None            # could not tell -> feed nobody
         for worker in hauling_newly:
-            beads = ([retry_active[worker]] if worker in retry_active
-                     else queues[worker])
+            beads = ([heads[worker]] if worker in heads else queues[worker])
             if open_anchors is None:
                 self._log(f"haul: {worker} idle with {len(beads)} queued but "
                           f"anchor state unreadable — not fed this pass")

@@ -283,7 +283,10 @@ still-unacknowledged receipts, and turn-start receipts to the original serve.
 Two consecutive unacknowledged serves (the alerter's default threshold) page
 the administrator once with worker, item, and serve IDs; failed pages retry.
 A matching turn start, including a late start, clears the recovery episode and
-re-arms paging. Ephemeral jobs are excluded from recovery. The duty exporter
+re-arms paging. Recovery and receipt reconciliation apply only to Codex crew;
+other harnesses have no matching turn receipt source. Ephemeral jobs are excluded.
+Retries of ready items still pass through the normal claim gate; only confirmed
+owned active work skips a new claim. The duty exporter
 publishes `st_feed_start_unacknowledged_total{worker}` alongside the existing
 `shantytown_crew_idle_ready_over_15m` gauge.
 This does not relax the waiter's busy-pane or background-task checks.
