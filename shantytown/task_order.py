@@ -168,7 +168,20 @@ def report(root, since_epoch=0, agent=None):
     base.update(supplemental([], []))
     if not p.exists():
         return base
-    with sqlite3.connect(f'file:{p}?mode=ro', uri=True) as conn:
+    try:
+        return _report_store(p, since_epoch, agent, base)
+    except (sqlite3.Error, OSError):
+        # WAL readers may need sidecar access denied by a task sandbox. Never
+        # bypass that boundary or promote an incomplete read to OBSERVED.
+        unknown = {'scope': base['scope'], 'contexts': [], 'unbound_events': 0,
+                   'status': 'UNKNOWN', 'reason': 'task-order audit database was unreadable'}
+        unknown.update(supplemental([], []))
+        return unknown
+
+
+def _report_store(p, since_epoch, agent, base):
+    from .task_order_observation import supplemental
+    with sqlite3.connect(p.absolute().as_uri() + '?mode=ro', uri=True) as conn:
         conn.row_factory = sqlite3.Row
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'task_contexts', 'task_order_events'} <= tables:
