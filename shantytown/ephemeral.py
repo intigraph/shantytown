@@ -62,7 +62,7 @@ MAX_ATTEMPTS = 3
 #: Untracked paths provisioning writes into a workspace. They are the launcher's
 #: kit, not the agent's output, so they never make a worktree "hold work".
 KIT_PATHS = (".mcp.json", ".claude", ".agents", ".codex", "AGENTS.md", "CLAUDE.md",
-             ".shantytown-tooling.json")
+             ".shantytown-tooling.json", ".shantytown-mcp.json")
 LAUNCHING, LIVE, ENDING, DONE = "launching", "live", "ending", "done"
 #: How long a job may stay LAUNCHING before the reaper ends it (pane gone or not).
 #: Covers the whole launch (codex readiness waits included). Without it a tend
@@ -1468,10 +1468,10 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None) 
         (KIT_FILES) with the exact sha256 provisioning recorded, or an untracked
         .mcp.json naming only the provisioned servers AND holding the exact
         bytes provisioning recorded for this job (kit_mcp_sha256);
-      - a TRACKED .mcp.json is held to that same rule. Provisioning replaces
-        the whole file (render, then atomic replace: no merge), so a repository
-        that commits its own .mcp.json always differs from its base after
-        provisioning. What must hold is that the file now names only the kit.
+      - a repository-owned .mcp.json stays at its base bytes; its job MCP
+        projection lives in .shantytown-mcp.json and must match the recorded
+        digest and selected servers. Legacy in-place projections retain their
+        exact-byte check until their workspace is retired.
     Content arriving from a pull request is tracked, so it lands in the first
     check; the second catches anything else dropped into the worktree.
     """
@@ -1519,20 +1519,25 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None) 
         return ""
 
     try:
+        from .workspace_kit import mcp_path
+        kit = mcp_path(ws, rec.get("name"))
+        if kit != ws / ".mcp.json":
+            if why := mcp_refusal(kit):
+                return why
         changed = git("diff", "--name-only", base, *surface).stdout.split()
         # The ONE sanctioned edit to a tracked file: provisioning's tooling block
         # in the instruction files. Anything outside that block still refuses.
         changed = [rel for rel in changed
                    if not (rel in INSTRUCTION_FILES and _only_tooling_block(
                        git("show", f"{base}:{rel}").stdout, ws / rel))]
-        if ".mcp.json" in changed and not (ws / ".mcp.json").is_symlink():
+        if kit == ws / ".mcp.json" and ".mcp.json" in changed and not (ws / ".mcp.json").is_symlink():
             if why := mcp_refusal(ws / ".mcp.json"):
                 return why
             changed.remove(".mcp.json")
         if changed:
             return "tracked trust surface differs from the base commit: " + ", ".join(changed[:5])
         extra = git("ls-files", "--others", *surface).stdout.split()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         return f"could not read the worktree's trust surface ({str(e)[:80]})"
     for rel in extra:
         path = ws / rel

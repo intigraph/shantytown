@@ -449,8 +449,11 @@ class ClaudeHarness:
         flags = chrome
         from .job_tools import selected as job_profile
         profile = job_profile(root, card.name)
+        from .workspace_kit import mcp_path
+        kit = mcp_path(card.workspace, card.name) if card.workspace else None
+        if profile is not None or (kit is not None and kit.name != ".mcp.json"):
+            flags += " --strict-mcp-config --mcp-config " + shlex.quote(str(kit))
         if profile is not None:
-            flags += " --strict-mcp-config --mcp-config " + shlex.quote(str(Path(card.workspace) / ".mcp.json"))
             if not profile["skills"]:
                 flags += " --disable-slash-commands"
         if self._remote_control(root):

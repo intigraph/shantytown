@@ -256,7 +256,7 @@ def verify_origin(checkout, repo, api):
 # instruction files admit only a change confined to st's tooling block.
 SCRATCH_DIRS = {b".work", b".task-notes"}
 KIT_DIRS = {b".claude", b".agents", b".codex", b".bobbin"}
-KIT_FILES = {b".mcp.json", b".shantytown-tooling.json"}
+KIT_FILES = {b".mcp.json", b".shantytown-tooling.json", b".shantytown-mcp.json"}
 KIT_INSTRUCTIONS = {b"AGENTS.md", b"CLAUDE.md"}
 
 
