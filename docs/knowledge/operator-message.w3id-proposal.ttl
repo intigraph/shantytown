@@ -1,0 +1,24 @@
+# PROPOSAL ONLY: not served or loaded. Requires governed /propose review.
+@prefix a: <https://w3id.org/intigraph/quechua/ns#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Owned by shantytown/operator_capture.py. Persist this source in the server's
+# pinned shape set: a runtime-only proposal disappears on the next reload.
+# Keep the namespace aligned with the writer's configured ontology.
+a:OperatorMessageShape a sh:NodeShape ;
+    sh:targetClass a:OperatorMessage ;
+    sh:nodeKind sh:IRI ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; ] ;
+    sh:property [ sh:path rdfs:comment ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; ] ;
+    sh:property [ sh:path a:sourceKind ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:in ( "operator-verbatim" "operator-claimed" ) ; ] ;
+    sh:property [ sh:path a:receivedAt ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:dateTime ; ] ;
+    # A hook without an identified recipient still captures the message.
+    sh:property [ sh:path a:recipient ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] ;
+    sh:property [ sh:path a:sessionId ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; ] ;
+    sh:property [ sh:path a:sourceChannel ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:in ( "pane-prompt" "inbox" ) ; ] ;
+    sh:property [ sh:path a:textRedacted ; sh:maxCount 1 ; sh:datatype xsd:boolean ; ] ;
+    sh:property [ sh:path a:trackedBy ; sh:nodeKind sh:IRI ; ] .
