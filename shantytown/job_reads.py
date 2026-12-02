@@ -4,7 +4,7 @@ import subprocess
 
 from . import ephemeral as eph
 
-KINDS = ('pr', 'pr-comments', 'reviews', 'commit', 'ci-log')
+KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-run', 'ci-log')
 
 
 def get(path):
@@ -26,9 +26,9 @@ def read(rec, kind, identifier=None, *, request=get):
         raise eph.Refused('read requires a live attended source job bound to its own PR')
     if kind not in KINDS:
         raise eph.Refused('unknown job read kind')
-    if kind == 'ci-log':
+    if kind in ('ci-log', 'ci-run'):
         if not re.fullmatch(r'[1-9][0-9]*', identifier or ''):
-            raise eph.Refused('ci-log requires a numeric job id')
+            raise eph.Refused(f'{kind} requires a numeric id')
     elif kind == 'commit':
         if not eph._SHA.fullmatch(identifier or ''):
             raise eph.Refused('commit requires a full PR head SHA')
@@ -49,6 +49,16 @@ def read(rec, kind, identifier=None, *, request=get):
         if identifier != head['sha']:
             raise eph.Refused('commit is not the current job PR head')
         path = f'{prefix}/commits/{identifier}'
+    elif kind == 'ci-run':
+        # The run's job list (to find a job id for ci-log), only for a run of
+        # this repository at the current PR head.
+        run = json.loads(request(f'{prefix}/actions/runs/{identifier}'))
+        if (run.get('id') != int(identifier) or run.get('head_sha') != head['sha']
+                or (run.get('repository') or {}).get('full_name') != repo
+                or (run.get('head_repository') or {}).get('full_name') != repo
+                or not any(p.get('number') == pr for p in run.get('pull_requests', []))):
+            raise eph.Refused('CI run is not bound to this repository and PR head')
+        path = f'{prefix}/actions/runs/{identifier}/jobs'
     elif kind == 'ci-log':
         job = json.loads(request(f'{prefix}/actions/jobs/{identifier}'))
         run_id = job.get('run_id')
@@ -63,6 +73,9 @@ def read(rec, kind, identifier=None, *, request=get):
             raise eph.Refused('CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
     else:
-        path = (f'{prefix}/issues/{pr}/comments' if kind == 'pr-comments'
-                else f'{prefix}/pulls/{pr}/reviews')
+        # review-comments: the inline review comments on the job's OWN PR
+        # PR-triage jobs need it to answer standing inline review findings.
+        path = {'pr-comments': f'{prefix}/issues/{pr}/comments',
+                'review-comments': f'{prefix}/pulls/{pr}/comments',
+                'reviews': f'{prefix}/pulls/{pr}/reviews'}[kind]
     return request(path)

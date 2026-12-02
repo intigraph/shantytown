@@ -32,8 +32,10 @@ def bound():
 
 @pytest.mark.parametrize('kind,identifier,suffix', [
     ('pr', None, 'pulls/7'), ('pr-comments', None, 'issues/7/comments'),
+    ('review-comments', None, 'pulls/7/comments'),
     ('reviews', None, 'pulls/7/reviews'), ('commit', SHA, 'commits/' + SHA),
     ('ci-log', '12', 'actions/jobs/12/logs'),
+    ('ci-run', '34', 'actions/runs/34/jobs'),
 ])
 def test_own_pr_reads(bound, kind, identifier, suffix):
     rec, _, calls, request = bound
@@ -153,3 +155,38 @@ def test_cli_refuses_cross_repo_override(tmp_path):
     root = tmp_path / 'controller'
     (root / 'crew').mkdir(parents=True)
     assert _st(root, '--read', 'pr', '--repo', 'other/repo') == cli.REFUSED
+
+
+@pytest.mark.parametrize('part,field,value', [
+    ('actions/runs/34', 'id', 35), ('actions/runs/34', 'head_sha', 'b' * 40),
+    ('actions/runs/34', 'repository', dict(full_name='other/repo')),
+    ('actions/runs/34', 'head_repository', dict(full_name='other/repo')),
+    ('actions/runs/34', 'pull_requests', [dict(number=8)]),
+])
+def test_unbound_ci_run_jobs_never_requested(bound, part, field, value):
+    rec, responses, calls, request = bound
+    responses['repos/owner/repo/' + part][field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-run', '34', request=request)
+    assert not any(p.endswith('/jobs') for p in calls)
+
+
+@pytest.mark.parametrize('kind,identifier', [
+    ('review-comments', '7'), ('review-comments', '--method=POST'),
+    ('ci-run', '34?repo=other/repo'), ('ci-run', '--method=POST'), ('ci-run', None),
+])
+def test_new_kinds_take_no_path_or_method(bound, kind, identifier):
+    rec, _, calls, request = bound
+    with pytest.raises(eph.Refused):
+        reads.read(rec, kind, identifier, request=request)
+    assert calls == []
+
+
+def test_pr_triage_names_bound_reads_and_keeps_direct_api_forbidden():
+    """Triage jobs reached for raw `gh api` when the prompt named no read verb."""
+    rec = dict(name='eph-triage-abc123', job='triage', harness='codex',
+               state=eph.LIVE, repo='owner/repo', pr=7)
+    rules = eph.codex_job_rules(rec, unattended=False)
+    assert '["st", "agent", "spawn", "--read"], decision="allow"' in rules
+    assert 'pattern=["gh", "api"], decision="forbidden"' in rules
+    assert 'review-comments' in eph._PR_TRIAGE and 'ci-run' in eph._PR_TRIAGE
