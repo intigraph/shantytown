@@ -5076,7 +5076,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             [assignee, getattr(lead, "reports_to", None), admin]))
         with eph.lock(a.root):
             if workflow is not None:
-                wr.refuse_duplicate(a.root, workflow)
+                workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
             # Under the ledger lock, before plan(): an over-cap spawn must not
             # queue a duplicate ticket either, and two leads racing from the
             # ready list serialise here (aegis-bmu3).
@@ -5129,6 +5129,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return _spawn_enqueue(a, req, policy, actor, over)
             if workflow is not None:
                 rec.update(workflow.ledger())
+                if workflow_supersedes:
+                    rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
             if despite:

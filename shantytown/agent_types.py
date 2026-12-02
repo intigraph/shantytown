@@ -8,7 +8,8 @@ import subprocess
 
 from .ephemeral import Refused, VERDICTS
 
-Q = 'https://w3id.org/intigraph/quechua/ns#'
+Q = 'http://aegis.gastown.local/ontology/'
+HOSTED = frozenset({'st:review'})
 
 
 def review_turtle(policy):
@@ -20,7 +21,7 @@ def review_turtle(policy):
             '@prefix sh: <http://www.w3.org/ns/shacl#> .\n'
             '@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n'
             '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n'
-            '<st:review> a q:AgentType, <http://aegis.gastown.local/ontology/AgentType> ; rdfs:label "Shantytown review" ;\n'
+            '<st:review> a q:AgentType ; rdfs:label "Shantytown review" ;\n'
             f' q:harness "codex" ; q:turnBudget "{turns}"^^xsd:positiveInteger ;\n'
             f' q:lifetimeSeconds "{seconds}"^^xsd:positiveInteger ;\n'
             ' q:capabilityProfile <st:review-kit> ; q:verdictShape <st:review-verdict> .\n'

@@ -24,7 +24,7 @@ def fixture(performer='st:review', events=()):
                  definition_version='2', definition_digest=digest, state='spawned',
                  parameters={'focus': 'urn:github:pr:1'})
     replies = [[{'record': json.dumps(start)}], [{'record': json.dumps(definition)}], list(events),
-               [{'repo': 'intigraph/shantytown', 'pr': '1'}], [{'head': HEAD}],
+               [{'performer': performer}], [{'repo': 'intigraph/shantytown', 'pr': '1'}], [{'head': HEAD}],
                [{'firing': 'urn:firing:1'}]]
     class Quipu:
         def query(self, query):
@@ -40,7 +40,8 @@ def test_derives_focus_and_ledger():
     binding = wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
     assert binding.request == eph.Request(job='review', item='aegis-za4f.22.3',
         repo='intigraph/shantytown', pr=1, head=HEAD, harness='codex')
-    assert binding.ledger() == dict(workflow_run='urn:shuttle:run:recruit', step='review', firing='urn:firing:1')
+    assert binding.ledger() == dict(workflow_run='urn:shuttle:run:recruit', step='review', firing='urn:firing:1',
+                                    wasInformedBy='urn:shuttle:run:recruit')
 
 
 def test_unhosted_performer_refuses_before_github():
@@ -60,7 +61,7 @@ def test_moved_head_refuses():
 def test_completed_holder_keeps_idempotency(tmp_path):
     quipu, info, _ = fixture()
     binding = wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
-    eph.write(tmp_path, dict(name='eph-review-abcdef', state=eph.DONE, **binding.ledger()))
+    eph.write(tmp_path, dict(name='eph-review-abcdef', state=eph.DONE, result={'verdict': 'approve', 'cause': 'report'}, **binding.ledger()))
     with eph.lock(tmp_path), pytest.raises(eph.Refused, match='eph-review-abcdef'):
         wr.refuse_duplicate(tmp_path, binding)
     other = wr.Binding(binding.workflow_run, 'other', None, binding.request)
@@ -94,7 +95,7 @@ def test_job_keeps_own_run_and_signer(monkeypatch):
         def start(self, definition, run):
             assert run == 'eph-review-abcdef'
         def informed_by(self, run, parent):
-            assert (run, parent) == ('eph-review-abcdef', 'urn:shuttle:run:recruit')
+            pytest.fail('provenance must not make a separate write')
     entry = job_runs.begin(dict(name='eph-review-abcdef', job='review',
                                workflow_run='urn:shuttle:run:recruit'), Signer())
     assert entry['error'] is None
@@ -129,3 +130,58 @@ def test_projection_adapter_receives_exact_dry_run_bytes():
             return [dict(harness='codex', turns='40', seconds='3600',
                          profile='st:review-kit', verdict='st:review-verdict')]
     at.project(policy, command=['governed-writer'], quipu=Quipu(), runner=runner)
+
+
+@pytest.mark.parametrize('state,verdict,cause', [
+    (eph.LIVE, None, None), (eph.LAUNCHING, None, None),
+    (eph.ENDING, 'blocked', 'report'), (eph.DONE, 'request-changes', 'report'),
+])
+def test_live_or_reported_verdict_holds(tmp_path, state, verdict, cause):
+    binding = wr.Binding('urn:run:1', 'review', None, None)
+    eph.write(tmp_path, dict(name='eph-review-aaaaaa', state=state,
+        result={'verdict': verdict, 'cause': cause}, **binding.ledger()))
+    with eph.lock(tmp_path), pytest.raises(eph.Refused, match='aaaaaa'):
+        wr.refuse_duplicate(tmp_path, binding)
+
+
+@pytest.mark.parametrize('verdict,cause', [('blocked', 'report'), ('failed', 'report'),
+                                          ('failed', 'timeout'), (None, 'timeout')])
+def test_failed_holder_admits_one_replacement(tmp_path, verdict, cause):
+    binding = wr.Binding('urn:run:1', 'review', None, None)
+    eph.write(tmp_path, dict(name='eph-review-aaaaaa', state=eph.DONE,
+        result={'verdict': verdict, 'cause': cause}, **binding.ledger()))
+    with eph.lock(tmp_path):
+        previous = wr.refuse_duplicate(tmp_path, binding)
+        assert previous == 'eph-review-aaaaaa'
+        eph.write(tmp_path, dict(name='eph-review-bbbbbb', state=eph.LAUNCHING,
+            supersedes=previous, **binding.ledger()))
+    with eph.lock(tmp_path), pytest.raises(eph.Refused, match='bbbbbb'):
+        wr.refuse_duplicate(tmp_path, binding)
+
+
+def test_provenance_retained_without_signer():
+    entry = job_runs.begin(dict(name='eph-review-aaaaaa', workflow_run='urn:run:parent'), None)
+    assert entry['wasInformedBy'] == 'urn:run:parent'
+
+
+def test_hosted_set_controls_admission(monkeypatch):
+    monkeypatch.setattr(wr, 'HOSTED', {'urn:other:agent'})
+    quipu, info, _ = fixture('urn:other:agent')
+    assert wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info).step == 'review'
+
+
+def test_missing_served_agent_type_refuses():
+    quipu, info, replies = fixture()
+    replies[3] = []
+    with pytest.raises(eph.Refused, match='class read-back'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
+
+
+def test_projection_reads_served_class():
+    def query(text):
+        assert '<http://aegis.gastown.local/ontology/AgentType>' in text
+        assert 'https://w3id.org/intigraph/quechua/ns#' not in text
+        return [dict(harness='codex', turns='40', seconds='3600',
+                     profile='st:review-kit', verdict='st:review-verdict')]
+    at.project(Ephemeral(), command=['governed-writer'], quipu=SimpleNamespace(query=query),
+               runner=lambda *a, **kw: SimpleNamespace(returncode=0))

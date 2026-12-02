@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from . import ephemeral as eph
 from .pr_binding import primary
+from .agent_types import HOSTED
 
 RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
 CORE = 'https://w3id.org/intigraph/camayoc/core/ns#'
@@ -37,7 +38,8 @@ class Binding:
     request: eph.Request
 
     def ledger(self):
-        return dict(workflow_run=self.workflow_run, step=self.step, firing=self.firing)
+        return dict(workflow_run=self.workflow_run, step=self.step, firing=self.firing,
+                    wasInformedBy=self.workflow_run)
 
 
 def resolve(run, *, quipu, gh):
@@ -88,8 +90,13 @@ def resolve(run, *, quipu, gh):
     if state in definition['terminal']:
         raise eph.Refused('workflow run is terminal')
     next_steps = [t for t in definition['transitions'] if t['from'] == state and t.get('performer')]
-    if len(next_steps) != 1 or next_steps[0]['performer'] != 'st:review':
+    if len(next_steps) != 1 or next_steps[0]['performer'] not in HOSTED:
         raise eph.Refused('next workflow performer is not a hosted AgentType')
+    performer = next_steps[0]['performer']
+    rows = quipu.query(f'SELECT ?performer WHERE {{ VALUES ?performer {{ {iri(performer)} }} '
+                       f'?performer a <{A}AgentType> }} LIMIT 2')
+    if rows != [{'performer': performer}]:
+        raise eph.Refused('hosted AgentType class read-back unproved')
     focus = start.get('parameters', {}).get('focus')
     focus_term = iri(focus)
     rows = quipu.query(f'SELECT ?repo ?pr WHERE {{ GRAPH ?g {{ {focus_term} a <{A}GitHubPullRequest> ; '
@@ -125,9 +132,19 @@ def resolve(run, *, quipu, gh):
 
 
 def refuse_duplicate(root, binding):
-    """Caller holds the spawn ledger lock; completed jobs retain the claim."""
-    holders = [r['name'] for r in eph.records(root)
+    """Caller holds the ledger lock through storing the replacement claim."""
+    holders = [r for r in eph.records(root)
                if (r.get('workflow_run'), r.get('step')) == (binding.workflow_run, binding.step)]
-    if holders:
+    blocking = [r['name'] for r in holders
+                if r.get('state') in (eph.LAUNCHING, eph.LIVE, eph.ENDING)
+                or r.get('state') == eph.DONE and (r.get('result') or {}).get('verdict')
+                not in (None, 'blocked', 'failed')
+                and (r.get('result') or {}).get('cause') == 'report']
+    if blocking:
         raise eph.Refused(f'{binding.workflow_run} step {binding.step} already held by '
-                          + ', '.join(holders))
+                          + ', '.join(blocking))
+    superseded = {r.get('supersedes') for r in holders}
+    latest = [r['name'] for r in holders if r['name'] not in superseded]
+    if len(latest) > 1:
+        raise eph.Refused('workflow replacement history is ambiguous: ' + ', '.join(latest))
+    return latest[0] if latest else None

@@ -191,23 +191,6 @@ class RegisteredKeySigner:
             self.define(defn)
             self._call("start", defn["name"], run, "--agent", self.identity)
 
-    def informed_by(self, run: str, parent: str) -> None:
-        # This unsigned annotation leaves every signed start/transition unchanged.
-        from .gate_verdict import Quipu, VerdictError
-        from .quipu import resolve_server
-        from .workflow_recruitment import iri
-        subject = os.environ.get('SHUTTLE_ENTITY_NS', 'urn:shuttle:') + 'run:' + run
-        turtle = f'{iri(subject)} <http://www.w3.org/ns/prov#wasInformedBy> {iri(parent)} .'
-        try:
-            quipu = Quipu(resolve_server(None))
-            quipu.knot(turtle, None)
-            rows = quipu.query(f'SELECT ?parent WHERE {{ {iri(subject)} '
-                               '<http://www.w3.org/ns/prov#wasInformedBy> ?parent } LIMIT 3')
-            if rows != [{'parent': parent}]:
-                raise RunRefused('recruiting run provenance read-back UNKNOWN')
-        except VerdictError as error:
-            raise RunRefused('recruiting run provenance outcome UNKNOWN: ' + str(error)) from None
-
     def advance(self, run: str, step: str) -> None:
         self._call("advance", run, "--step", step, "--agent", self.identity)
 
@@ -256,6 +239,8 @@ def begin(rec: dict, signer: Signer | None) -> dict:
     kind = rec.get('job')
     entry = {"run": rec["name"], "definition": job_definitions.NAMES.get(kind, TASK['name']), "state": None,
              "signer": None, "steps": [], "error": None}
+    if rec.get("workflow_run"):
+        entry["wasInformedBy"] = rec["workflow_run"]
     if signer is None:
         entry["error"] = "no signer configured (SHANTY_JOB_RUNS=none or no shuttle/administrator)"
         return entry
@@ -268,9 +253,6 @@ def begin(rec: dict, signer: Signer | None) -> dict:
         else:
             defn = definition_for(kind)
         signer.start(defn, rec["name"])
-        if rec.get('workflow_run'):
-            entry['wasInformedBy'] = rec['workflow_run']
-            signer.informed_by(rec['name'], rec['workflow_run'])
     except (RunRefused, job_definitions.DefinitionUnavailable) as e:
         entry["error"] = f"start refused: {e}"
         return entry

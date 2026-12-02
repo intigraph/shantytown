@@ -385,12 +385,13 @@ def test_real_shuttle_run_verifies_for_the_registered_key_signer(tmp_path, monke
     subprocess.run(["shuttle", "keys", "init", "admin"], check=True,
                    capture_output=True, timeout=60)
     s = jr.RegisteredKeySigner(identity="admin", binary=shutil.which("shuttle"))
-    rec = dict(_rec(), administrator="admin")
+    rec = dict(_rec(), administrator="admin", workflow_run="urn:shuttle:run:recruit")
     rec["shuttle_run"] = jr.begin(rec, s)
     assert rec["shuttle_run"]["error"] is None
     jr.step(rec, "claim", s)
     assert jr.end(rec, "done", s)["state"] == "reported"
     log = next(state.glob("*.jsonl"))
+    assert rec["shuttle_run"]["wasInformedBy"] == rec["workflow_run"]
 
     def verify(tamper):
         out = subprocess.run([_shuttle_python(), "-I", "-c", _VERIFY, str(log), str(keys),

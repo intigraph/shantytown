@@ -1891,11 +1891,14 @@ Explicit job/item/repo/PR/head flags must agree with this derivation.
 
 Admission uses the existing authority, cap and governor. Capacity refusal leaves
 the recruiting run waiting; it creates no queue ticket. A ledger claim on
-`(workflow_run, step)` persists after completion, and a duplicate names its
-holder. Records also carry `firing` when the recruiting run has `q:firedBy`.
+`(workflow_run, step)` blocks while live or after a reported verdict. Failed,
+blocked or timed-out jobs admit one replacement, recorded as `supersedes`.
+A duplicate names its holder. Records also carry `firing` when the recruiting run has `q:firedBy`.
 Jobs still start their own job-named run with the existing registered signer;
-that run receives an unsigned `prov:wasInformedBy` annotation to its recruiter.
-Annotation failures remain visible in the job run's error field.
+both the ledger and its `shuttle_run` record retain `wasInformedBy`. The existing
+`--list --json` export includes that run record. It is unsigned provenance for
+`prov:wasInformedBy`; no additional graph write is made. A governed downstream
+exporter may project it. The job does not adopt the recruiting run or its signer.
 
 `st agent spawn --agent-types --dry-run` prints the exact packaged AgentType,
 review verdict NodeShape and review kit profile triples. Review budgets come
