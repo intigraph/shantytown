@@ -326,6 +326,13 @@ new review.
 
 ## The spawn queue
 
+Source jobs resolve their checkout before enqueueing and store its absolute path
+in the ticket. A later drain uses that path even if its working directory or
+repository-name resolution changes. If no local checkout can be resolved, the
+request refuses immediately with `--checkout` guidance and queues nothing.
+Explicit checkout remotes accept SSH URLs (including `ssh://git@host/owner/repo`
+with or without `.git`) and HTTP(S) URLs through the same remote parser.
+
 aegis-cui. Before it, a spawn over the cap was refused and the work was lost
 unless a human retried it. Now a fresh `st agent spawn --ephemeral` whose ONLY
 refusal is the cap writes a ticket and exits 0:
