@@ -331,7 +331,7 @@ unless a human retried it. Now a fresh `st agent spawn --ephemeral` whose ONLY
 refusal is the cap writes a ticket and exits 0:
 
 ```
-  QUEUED q-3f9a1c2b4d5e: task on aegis-x (P2), position 1; over cap: 2/2 ... It launches when a job ends
+  QUEUED q-3f9a1c2b4d5e: task on aegis-x (P2), queued #1; over cap: 2/2 ... It launches when a job ends
 ```
 
 `--dry-run` prints `would queue ...` and writes nothing. A ticket records the
@@ -347,7 +347,9 @@ is the next job end. Before this, both refusals dropped the ticket as failed
 (11 tickets at 00:04Z on 2026-11-28), and nothing queued behind a merge landed
 without a human respawn. Nothing is queued for a CLOSED item: the spawn refuses
 where the requester sees it, instead of leaving the drain to drop the ticket.
-Every other refusal (authority, no administrator, governor, `max_agents = 0`)
+Proved account-capacity refusals queue too, with `queued #N` and exit 0.
+Policy holds and unknown governor admission remain terminal.
+Every other refusal (authority, no administrator, governor policy, `max_agents = 0`)
 still refuses, as do `--retry` and scoped recruitment.
 
 Queue drains started after a job finishes use the controller runtime directory
@@ -372,6 +374,17 @@ or native exit facts stay explicitly UNKNOWN; exit code 137 is not promoted
 to a proven signal. Normal teardown removes retained dead panes without
 signalling their possibly reused process IDs. A killed tmux server or a lost
 observation can still leave UNKNOWN facts; historical deaths are not rebuilt.
+
+**Account slot releases.** Job end and explicit crew stop trigger drains locally
+and on configured peer hosts over the existing SSH transport. There is no timer
+or polling loop. Each launch rechecks account admission under its normal lock;
+a competing launch that takes the slot leaves the ticket queued. Transport
+failure leaves remote tickets for the next release event or explicit drain.
+A queued ticket expires after 24 hours at the next drain. The requester receives
+one durable start or drop event and one live notice attempt; uncertain notice
+submissions are never resent. An unverified startup submission is torn down and
+queued once in a fresh pane, ahead of its priority peers. A second unverified
+submission ends terminally. The original pane never receives a second body.
 
 **Drain on job end, no poller.** Every end path frees its slot and kicks the
 queue: `--stop` and the reaper after their synchronous teardown, `--report`

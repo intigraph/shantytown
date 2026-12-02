@@ -769,7 +769,7 @@ def test_governor_admission_fails_closed_for_ephemeral_work(store, monkeypatch, 
         raise OSError("usage reader gone")
     monkeypatch.setattr(cli, "_governors", blind)
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.REFUSED
-    assert "governor admission could not be established" in capsys.readouterr().err
+    assert "account governor cannot establish admission" in capsys.readouterr().err
     assert not launched and eph.records(root) == []
 
 
@@ -3602,3 +3602,115 @@ def test_spawn_binds_the_default_opencode_task_profile(store, harness, servers):
         assert bound is None
     else:
         assert bound["resolved"]["mcp_servers"] == servers
+
+# Account capacity is a wait condition; policy and unknown admission still refuse.
+def test_account_capacity_queues_and_release_starts_priority_once(store, monkeypatch, capsys):
+    from shantytown.fleet_governor import CapacityWait
+    root, panes, launched = store
+    full = [True]
+    monkeypatch.setattr(cli, '_spawn_governor_refusal',
+                        lambda *a: CapacityWait('account cap codex 4/4') if full[0] else '')
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    notices = []
+    monkeypatch.setattr(cli, '_spawn_result_route',
+                        lambda *a: (None, None, lambda to, text: notices.append((to, text))))
+    for item, priority in [('it-a', '1'), ('it-b', '0'), ('it-c', '1')]:
+        assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+                   '--item', item, '--priority', priority) == cli.OK
+    assert 'queued #1' in capsys.readouterr().out
+    assert not launched
+    assert [t['item'] for t in eph.tickets(root)] == ['it-b', 'it-a', 'it-c']
+    # A capacity wait during a drain preserves the ticket and terminates the pass.
+    assert _st(root, '--drain') == cli.OK
+    assert len(eph.tickets(root)) == 3 and not eph.dropped(root, NOW)
+    full[0] = False
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: _st(r, '--drain'))
+    eph.account_slot_released(root)
+    assert [c.name for c in launched] == [eph.live(root)[0]['name']]
+    assert eph.live(root)[0]['item'] == 'it-b'
+    assert len(notices) == 1 and 'started ' in notices[0][1]
+    assert _st(root, '--drain') == cli.OK
+    assert len(notices) == 1 and len(launched) == 1
+
+
+def test_queue_expiry_drops_even_without_pool_capacity(tmp_path):
+    t = _ticket(tmp_path, 'it-old', 0, NOW, '000000000001')
+    claimed, notes = eph.claim_next(tmp_path, cap=0, now=NOW + 86400,
+                                    item_state=lambda i: pytest.fail('expired first'))
+    assert claimed is None and eph.tickets(tmp_path) == []
+    assert 'expired after 24h' in notes[0]
+    assert eph.dropped(tmp_path, NOW + 86400)[0]['id'] == t['id']
+
+
+def test_queue_drop_notice_is_once(store, monkeypatch):
+    root, panes, launched = store
+    _ticket(root, 'it-closed', 0, NOW, '000000000001')
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW + 1)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'closed')
+    notices = []
+    monkeypatch.setattr(cli, '_spawn_result_route',
+                        lambda *a: (None, None, lambda to, text: notices.append(text)))
+    assert _st(root, '--drain') == cli.OK
+    assert _st(root, '--drain') == cli.OK
+    assert len(notices) == 1 and 'dropped ' in notices[0]
+    assert not launched
+
+
+def test_unverified_launch_requeues_once_in_a_fresh_pane(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    panes.behaviour.update(delivered=False,
+                           during=lambda a: setattr(a, '_startup_unverified', True))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.OK
+    first = launched[0].name
+    retry, = eph.tickets(root)
+    assert retry['submission_retry'] and eph.read(root, first)['state'] == eph.DONE
+    assert not panes.exists('st-' + first)
+    assert _st(root, '--drain') == cli.CANNOT_TELL
+    assert len(launched) == 2 and launched[1].name != first
+    assert eph.tickets(root) == [] and not eph.live(root)
+
+
+def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypatch):
+    from shantytown.fleet_governor import CapacityWait
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                           during=lambda a: setattr(a, '_capacity_wait', CapacityWait('full')))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    assert len(eph.tickets(root)) == 1 and not eph.live(root)
+    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+
+
+def test_submission_retry_leads_its_priority_but_never_p0(tmp_path):
+    old = _ticket(tmp_path, 'it-old', 1, NOW, '000000000001')
+    retry = _ticket(tmp_path, 'it-retry', 1, NOW + 5, '000000000002')
+    retry['submission_retry'] = True
+    eph.enqueue(tmp_path, retry)
+    _ticket(tmp_path, 'it-p0', 0, NOW + 10, '000000000003')
+    assert [t['item'] for t in eph.tickets(tmp_path)] == ['it-p0', 'it-retry', old['item']]
+
+
+def test_slot_release_notifies_each_configured_peer_once(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    monkeypatch.setattr(eph, 'kick_drain', lambda root: calls.append(('local', root)))
+    monkeypatch.setattr(config, 'load', lambda root: SimpleNamespace(
+        host_name='host-a', host_peers={'host-b': config.HostPeer('host-b', 'peer-b', '/srv/crew')}))
+    monkeypatch.setattr(eph.subprocess, 'Popen', lambda argv, **kw: calls.append((argv, kw)))
+    eph.account_slot_released(tmp_path)
+    assert calls[0] == ('local', tmp_path) and len(calls) == 2
+    argv, kwargs = calls[1]
+    assert argv[-2] == 'peer-b' and argv[-1].endswith('agent spawn --drain')
+    assert kwargs['start_new_session']
+
+
+def test_only_proved_capacity_is_a_queueable_governor_result():
+    from shantytown.fleet_governor import CapacityWait, launch_capacity_refusal
+    full = launch_capacity_refusal('codex', 1, [{'live': True}])
+    assert isinstance(full, CapacityWait)
+    assert not isinstance('account governor cannot establish admission', CapacityWait)
+    assert launch_capacity_refusal('codex', None, [{'live': True}]) == ''

@@ -760,6 +760,10 @@ class FleetGovernor:
             lane, verdict.max_agents, rows, administrators=administrators, target=target)
 
 
+class CapacityWait(str):
+    """A proved capacity limit, distinct from policy or unknown admission."""
+
+
 def launch_capacity_refusal(lane, cap, rows, *, administrators=(), target=None):
     """Preserve missing administrators' slots INSIDE the existing account cap.
 
@@ -772,7 +776,7 @@ def launch_capacity_refusal(lane, cap, rows, *, administrators=(), target=None):
     live = [row for row in rows if row['live']]
     count = len(live)
     if count >= cap:
-        return (f'account governor {lane}: {count} live across hosts; '
+        return CapacityWait(f'account governor {lane}: {count} live across hosts; '
                 f'launch would count {count + 1}/{cap} (max_agents cap). '
                 'No account-cap override; stop an agent in this account to free a slot. '
                 '--despite-hold covers the gaming/quiet-time hold only.')
@@ -780,7 +784,7 @@ def launch_capacity_refusal(lane, cap, rows, *, administrators=(), target=None):
     occupied = {(row['host'], row['name']) for row in live}
     vacant = administrators - occupied
     if target not in administrators and count + len(vacant) >= cap:
-        return (f'account governor {lane}: {count}/{cap} slots occupied; '
+        return CapacityWait(f'account governor {lane}: {count}/{cap} slots occupied; '
                 f'{len(vacant)} slot(s) reserved for offline administrators. '
                 'Launch an administrator or free a non-administrator slot; '
                 '--despite-hold does not override account capacity.')
