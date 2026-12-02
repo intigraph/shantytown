@@ -3,7 +3,7 @@
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
     work  → item · repool · defer · hold-feed [--until|--clear|--status] · cost [--sync] · dream [--run] · triage
-            · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush] · grant [show|assign|clear|stats|replay]
+            · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush|reclassify] · grant [show|assign|clear|stats|replay]
     agent → new · spawn [--ephemeral|--list|--stop|--retry|--report|--reap|--drain] · stop · harness · account · cycle [--self|--allow-loss] · advise [--related|--decision]
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
     fleet → start [--mode] · tend [--install|--status|--reauth|--target]
@@ -2389,8 +2389,9 @@ def build_parser() -> argparse.ArgumentParser:
     dv = leaf("directive", help="operator messages st captured verbatim: "
                                 "list | mark <key> | dismiss <key> | track <key> <seed> | flush")
     dv.add_argument("action", nargs="?", default="list",
-                    choices=["list", "mark", "dismiss", "track", "flush"])
+                    choices=["list", "mark", "dismiss", "track", "flush", "reclassify"])
     dv.add_argument("args", nargs="*")
+    dv.add_argument("--apply", action="store_true", help="apply reclassify (default: dry-run)")
 
     dm = leaf("dream", help="inspect or run one bounded spare-capacity reflection cycle")
     dm.add_argument("--run", action="store_true",
@@ -9777,16 +9778,26 @@ def _cmd_directive(a) -> int:
     from . import operator_capture as oc
     args = list(a.args)
     need = {"list": (0, 0), "mark": (1, 1), "dismiss": (1, 1), "track": (2, 2),
-            "flush": (0, 1)}[a.action]
+            "flush": (0, 1), "reclassify": (0, 0)}[a.action]
     if not need[0] <= len(args) <= need[1]:
         print(f"  refused: st work directive {a.action} takes {need[0]}..{need[1]} argument(s)",
               file=sys.stderr)
         return REFUSED
+    if getattr(a, "apply", False) and a.action != "reclassify":
+        print("  refused: --apply requires reclassify", file=sys.stderr)
+        return REFUSED
     try:
+        if a.action == "reclassify":
+            keys = oc.reclassify(a.root, apply=a.apply)
+            for key in keys:
+                print(f"  {key}: machine-notice ({'applied' if a.apply else 'dry-run'})")
+            print(f"  {len(keys)} record(s); graph history retained")
+            return OK
         if a.action == "list":
             found = oc.records(a.root) if oc.spool_dir(a.root).is_dir() else []
             for r in found:
-                kind = ("Directive" if r.directive
+                kind = ("MachineNotice" if r.source_kind == oc.MACHINE_KIND
+                        else "Directive" if r.directive
                         else "OperatorMessage(dismissed)" if r.dismissed else "OperatorMessage")
                 if r.source_kind != oc.SOURCE_KIND:
                     kind += f" {r.source_kind}"
