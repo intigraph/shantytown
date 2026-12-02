@@ -412,3 +412,42 @@ def test_empty_known_receipt_selection_never_lists_or_closes(tmp_path):
         raise AssertionError('must not enumerate')
     box = TrackerInbox(trk, forbidden)
     assert box.mark_read('sattler', ids=[]) == []
+
+
+# --- `st inbox <agent> -` reads the body from stdin (2026-12-02) ----------------
+
+import io
+
+from shantytown.cli import _inbox_stdin_body
+
+
+class _Pipe(io.StringIO):
+    def isatty(self):
+        return False
+
+
+class _Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_lone_dash_reads_the_body_from_stdin():
+    """`cat <<EOF | st inbox -d sattler -` used to deliver the literal '-'."""
+    msg, err = _inbox_stdin_body(["-"], _Pipe("harding status: 6av DONE\nline two\n"))
+    assert err is None
+    assert msg == ["harding status: 6av DONE\nline two"]
+
+
+def test_lone_dash_with_empty_stdin_refuses_instead_of_sending_a_dash():
+    msg, err = _inbox_stdin_body(["-"], _Pipe("   \n"))
+    assert msg is None and "empty" in err
+
+
+def test_lone_dash_on_a_terminal_refuses():
+    msg, err = _inbox_stdin_body(["-"], _Tty(""))
+    assert msg is None and "terminal" in err
+
+
+def test_ordinary_messages_pass_through_untouched():
+    for m in (["hello", "world"], ["-", "x"], ["a-b"], [], None):
+        assert _inbox_stdin_body(m, _Pipe("ignored")) == (m, None)

@@ -2332,7 +2332,8 @@ def build_parser() -> argparse.ArgumentParser:
     ib.add_argument("agent", nargs="?",
                     help="the recipient when sending; whose inbox when reading "
                          "(defaults to $SHANTY_AGENT)")
-    ib.add_argument("message", nargs="*")
+    ib.add_argument("message", nargs="*",
+                    help="the body; a lone - reads it from stdin")
     ib.add_argument("--to", action="append", default=[], dest="broadcast_to",
                     help="with inbox broadcast: exact recipient (repeat for up to 64)")
     ib.add_argument("--delivery-key", help="with broadcast: stable caller operation key for replay")
@@ -8711,6 +8712,28 @@ def _cmd_context(a) -> int:
     return 0
 
 
+def _inbox_stdin_body(message, stdin):
+    """Resolve `st inbox <agent> -`: a lone `-` means READ THE BODY FROM STDIN.
+
+    Measured 2026-12-02: crew routinely wrote `cat <<'EOF' | st inbox -d sattler -`,
+    and st delivered the literal one-character message "-" while the real report,
+    piped on stdin, was thrown away. The recipient saw a bare dash and the content
+    was lost. Every shell tool treats `-` as stdin, so st does too.
+
+    Returns (message_list, error). An interactive or empty stdin is an ERROR, never
+    a silent "-": a send whose body could not be read must not report delivered.
+    Any other message list passes through unchanged.
+    """
+    if list(message or []) != ["-"]:
+        return message, None
+    if stdin is None or stdin.isatty():
+        return None, "message '-' means read stdin, but stdin is a terminal; pipe the body in"
+    body = stdin.read().strip()
+    if not body:
+        return None, "message '-' means read stdin, but stdin was empty; nothing sent"
+    return [body], None
+
+
 def _cmd_inbox(a) -> int:
     """inbox — put a message in an agent's inbox, or read your own. THREE modes,
     and the positional shape tells them apart:
@@ -8777,6 +8800,11 @@ def _cmd_inbox(a) -> int:
     if getattr(a, 'until', None) or getattr(a, 'reason', None):
         print('  refused: --until/--reason require --ack-id or --defer-id', file=sys.stderr)
         return REFUSED
+    resolved, stdin_error = _inbox_stdin_body(getattr(a, "message", None), sys.stdin)
+    if stdin_error:
+        print(f"  refused: {stdin_error}", file=sys.stderr)
+        return REFUSED
+    a.message = resolved
     if getattr(a, "routine", False) and (not getattr(a, "durable", False) or not a.message):
         print("  refused: --routine requires -d and a message; no send or write", file=sys.stderr)
         return REFUSED
