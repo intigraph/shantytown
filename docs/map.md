@@ -83,3 +83,5 @@ its timing. They are evidence for the change they shipped with, not current
 reference, and are not part of this book. The
 [terminal preview recipe](https://github.com/intigraph/shantytown/blob/main/docs/demos/terminal.md)
 is the one the README embeds.
+
+For approved PR custody and serving barriers, read [Serial landing after approval](serial-landing.md).
