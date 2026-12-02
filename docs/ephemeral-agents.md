@@ -350,6 +350,14 @@ where the requester sees it, instead of leaving the drain to drop the ticket.
 Every other refusal (authority, no administrator, governor, `max_agents = 0`)
 still refuses, as do `--retry` and scoped recruitment.
 
+Queue drains started after a job finishes use the controller runtime directory
+and session-bus address captured when the job was admitted. A Codex job keeps
+its scratch runtime directory for tool shells; it does not pass that directory
+to the next fleet launch. A legacy job without a captured controller environment
+leaves tickets queued when its runtime directory is job-local. The administrator
+can drain them from the controller with `st agent spawn --drain`. A containment
+preparation failure is retained in the job result before any runtime starts.
+
 **Finite exit diagnostics.** Newly created ephemeral tmux panes retain their
 native death status until the existing reaper observes them. A retained dead
 pane counts as down for reaping but remains addressable for normal teardown.
@@ -1776,11 +1784,3 @@ evidence. A busy Codex does not, because the startup turn can resume between the
 idle check and the send. Without that evidence, the original
 UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
 marker may be wrapped or out of the captured history), so st never resends it.
-
-Queue drains started after a job finishes use the controller runtime directory
-and session-bus address captured when the job was admitted. A Codex job keeps
-its scratch runtime directory for tool shells; it does not pass that directory
-to the next fleet launch. A legacy job without a captured controller environment
-leaves tickets queued when its runtime directory is job-local. The administrator
-can drain them from the controller with `st agent spawn --drain`. A containment
-preparation failure is retained in the job result before any runtime starts.
