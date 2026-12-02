@@ -1460,7 +1460,8 @@ only. They retain the home if they started at or after its filesystem birth time
 minus a two-second margin. Unknown birth or process start time retains the home.
 An earlier unreadable process is allowed through; this accepts the possibility
 that a long-lived unreadable process opened the home after it was created.
-Readable references always prevent removal. Zombie and dead tasks hold no paths;
+Readable references always prevent removal, including mapped filenames containing
+non-UTF-8 filesystem bytes. Zombie and dead tasks hold no paths;
 a live task with incomplete inspection still retains the home. Role package
 retention continues to refuse other unreadable processes. Unexpected home entries
 report their type (symlink, socket, FIFO or device/unknown) without private paths.

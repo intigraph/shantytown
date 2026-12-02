@@ -156,8 +156,9 @@ def process_paths(proc: Path = Path("/proc"), unreadable=None):
             executable = process_read(process, "exe-readlink", lambda: os.readlink(process / "exe"), unreadable)
             if executable is not None:
                 paths.add(executable.removesuffix(" (deleted)"))
-            maps = process_read(process, "maps-read", lambda: (process / "maps").read_text(), unreadable)
-            for line in (maps or "").splitlines():
+            maps = process_read(process, "maps-read", lambda: (process / "maps").read_bytes(), unreadable)
+            # Mapped filenames are filesystem bytes, just like readlink results.
+            for line in os.fsdecode(maps or b"").splitlines():
                 columns = line.split(maxsplit=5)
                 if len(columns) == 6 and columns[5].startswith("/"):
                     paths.add(columns[5].removesuffix(" (deleted)"))

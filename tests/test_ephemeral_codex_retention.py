@@ -453,6 +453,29 @@ def _btime(proc, boot):
     (proc / "stat").write_text(f"cpu 0 0 0\nbtime {boot}\n")
 
 
+@pytest.mark.parametrize("references_home", [False, True])
+def test_non_utf8_mapped_path_preserves_home_custody(tmp_path, references_home):
+    import os
+
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    proc = tmp_path / "proc"
+    process = _fake_process(proc, os.getpid(), 0)
+    (process / "exe").symlink_to("/fixture/exe")
+    (process / "cwd").symlink_to("/fixture/cwd")
+    (process / "environ").write_bytes(b"")
+    prefix = os.fsencode(path) if references_home else b"/unrelated"
+    mapped = prefix + b"/library-\xff.so"
+    (process / "maps").write_bytes(b"1000-2000 r--p 00000000 00:00 1 " + mapped + b"\n")
+
+    observed = retention.readers(proc)
+    assert os.fsdecode(mapped) in observed
+    result = retention.retire(tmp_path, record()["name"], observe=lambda: observed)
+    assert path.exists() is references_home
+    assert result.startswith("kept" if references_home else "retired")
+
+
 @pytest.mark.parametrize("state, dead", [("Z", True), ("X", True), ("S", False)])
 def test_process_stat_accepts_non_utf8_names(tmp_path, state, dead):
     from shantytown import codex_retention
