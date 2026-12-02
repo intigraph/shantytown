@@ -6660,8 +6660,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         if not uid_launch:
             mcp_limits.prepare_launch(a.root, card.name, panes, session)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        print(f"  could not tell: pane created but MCP containment preparation failed: {exc}",
-              file=sys.stderr)
+        # Queue drains discard stderr. Preserve this pre-runtime cause for the
+        # job ledger instead of blaming an undelivered prompt (aegis-za4f.12).
+        detail = (exc.stderr or exc.stdout or str(exc)
+                  if isinstance(exc, subprocess.CalledProcessError) else str(exc))
+        a._startup_failure = _bounded_cause(
+            f"MCP containment preparation failed: {detail}", _LAUNCH_REFUSAL_LEDGER_MAX)
+        print(f"  could not tell: pane created but {a._startup_failure}", file=sys.stderr)
         return CANNOT_TELL
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     runtime.start(card, session)

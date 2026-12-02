@@ -6,6 +6,7 @@ names subprocess.SubprocessError, and Python evaluates that name only when the
 body raises, so the happy path never noticed the missing import. The crash
 happened after the pane existed, leaving a LAUNCHING job at a bare shell."""
 from types import SimpleNamespace
+import subprocess
 
 import pytest
 
@@ -13,7 +14,11 @@ from shantytown import cli, job_launch, mcp_limits
 from shantytown.protocols import Agent
 
 
-@pytest.mark.parametrize("error", [RuntimeError("parent not ready"), OSError("gone")])
+@pytest.mark.parametrize("error", [
+    RuntimeError("parent not ready"), OSError("gone"),
+    subprocess.CalledProcessError(1, ["systemctl", "--user", "show"],
+        stderr="Failed to connect to user scope bus via local transport: Argument list too long"),
+])
 def test_failed_preparation_is_reported_not_raised(tmp_path, monkeypatch, capsys, error):
     def fail(*_a, **_kw):
         raise error
@@ -31,6 +36,12 @@ def test_failed_preparation_is_reported_not_raised(tmp_path, monkeypatch, capsys
                               start=lambda *a: started.append(a))
     panes = SimpleNamespace(new_session=lambda *a, **kw: None, respawn=lambda *a, **kw: None)
     card = Agent("worker-1", role="worker", harness="claude")
-    assert cli._launch_admitted(SimpleNamespace(root=tmp_path), card, panes, runtime) == cli.CANNOT_TELL
+    args = SimpleNamespace(root=tmp_path)
+    assert cli._launch_admitted(args, card, panes, runtime) == cli.CANNOT_TELL
+    # A background queue drain discards stderr; the spawner needs the cause
+    # on its namespace to retain it in the job result (aegis-za4f.12).
+    assert "MCP containment preparation failed" in args._startup_failure
+    assert (error.stderr if isinstance(error, subprocess.CalledProcessError)
+            else str(error)) in args._startup_failure
     assert started == []
     assert "MCP containment preparation failed" in capsys.readouterr().err
