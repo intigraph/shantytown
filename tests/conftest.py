@@ -60,6 +60,14 @@ def _no_detached_self_cycle_waiter(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_host_verdict_signers(monkeypatch, tmp_path):
+    """A real /etc pin file must not turn pool unit tests into live registry reads.
+    Tests of signer custody install their own explicit fixture after this."""
+    from shantytown import gate_verdict
+    monkeypatch.setattr(gate_verdict, "TRUSTED_SIGNERS_PATH", tmp_path / "no-host-signers.json")
+
+
+@pytest.fixture(autouse=True)
 def _no_latched_push_refusal():
     """seeds_push_read latches a reader refusal for the process. One test's
     latch must not send a later test's reads straight to direct /query."""

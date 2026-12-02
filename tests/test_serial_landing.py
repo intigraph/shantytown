@@ -1,0 +1,301 @@
+"""Serial admission is driven by receipts, never by approval alone."""
+import json
+from subprocess import CompletedProcess
+
+import pytest
+
+from shantytown import pr_auto_merge as auto, serial_landing as serial
+from test_pr_auto_merge import Forge, HEAD
+from test_ephemeral import store  # noqa: F401
+
+MERGE = 'b' * 40
+REPO = 'intigraph/quipu'
+
+
+def snapshot(pr=7, head=HEAD):
+    return dict(repo=REPO, branch='main', complete=True, merge_sha=MERGE,
+                deployed_sha=MERGE, queued=[], armed=[],
+                stable=True, hold=False,
+                order=[dict(pr=pr, head=head, rank='1')])
+
+
+@pytest.mark.parametrize('fault', ['queued', 'armed', 'unserved', 'watch', 'hold',
+                                 'incomplete', 'missing-queue'])
+def test_second_or_unserved_or_unwatched_approval_never_arms(fault):
+    proof = snapshot()
+    if fault in ('queued', 'armed'):
+        proof[fault] = [dict(pr=8, head='c'*40)]
+    elif fault == 'unserved': proof['deployed_sha'] = 'c'*40
+    elif fault == 'watch': proof['stable'] = False
+    elif fault == 'hold': proof['hold'] = True
+    elif fault == 'incomplete': proof['complete'] = False
+    elif fault == 'missing-queue': proof.pop('queued')
+    assert serial.decision(REPO, 7, HEAD, proof)
+
+
+def test_phase_one_does_not_require_rank_or_structured_watch():
+    proof = snapshot()
+    proof.pop('order')
+    assert serial.decision(REPO, 7, HEAD, proof) is None
+
+
+@pytest.mark.parametrize('proof', [None, {}, [], {'queued': []}])
+def test_unknown_snapshot_is_not_an_empty_queue(proof):
+    assert serial.decision(REPO, 7, HEAD, proof)
+
+
+def test_retained_reservation_blocks_concurrent_empty_queue_observations(tmp_path):
+    calls = []
+    def effect():
+        calls.append(7)
+        raise TimeoutError('reply lost')
+    with pytest.raises(TimeoutError):
+        serial.admit(tmp_path, REPO, 7, HEAD, read=lambda _: snapshot(), perform=effect)
+    proof = snapshot(8, 'c'*40)
+    result = serial.admit(tmp_path, REPO, 8, 'c'*40, read=lambda _: proof,
+                          perform=lambda: calls.append(8))
+    assert result[0] == 'approved-waiting'
+    assert calls == [7]
+    assert serial.pending(tmp_path) == [dict(pr=7, head=HEAD), dict(pr=8, head='c'*40)]
+
+
+def test_watch_clear_releases_exact_previous_merge_and_advances_rank(tmp_path):
+    calls = []
+    serial.admit(tmp_path, REPO, 7, HEAD, read=lambda _: snapshot(),
+                 perform=lambda: calls.append(7) or ('auto-merge', 'armed'))
+    proof = snapshot(8, 'c'*40)
+    proof['merge_sha'] = proof['deployed_sha'] = 'd'*40
+    proof['previous'] = dict(pr=7, head=HEAD, state='merged', merge_sha='d'*40)
+    assert serial.admit(tmp_path, REPO, 8, 'c'*40, read=lambda _: proof,
+                        perform=lambda: calls.append(8) or ('auto-merge', 'armed'))[0] == 'auto-merge'
+    assert calls == [7, 8]
+
+
+def test_false_or_foreign_terminal_record_cannot_release_unknown_reservation(tmp_path):
+    serial.admit(tmp_path, REPO, 7, HEAD, read=lambda _: snapshot(),
+                 perform=lambda: ('auto-merge', 'armed'))
+    proof = snapshot(8, 'c'*40)
+    proof['repo'] = 'other/repo'
+    proof['previous'] = dict(pr=7, head=HEAD, state='closed-unmerged')
+    assert serial.admit(tmp_path, REPO, 8, 'c'*40, read=lambda _: proof,
+                        perform=lambda: pytest.fail('must not arm'))[0] == 'approved-waiting'
+
+
+def test_other_repositories_and_preview_do_not_create_reservations(tmp_path):
+    assert serial.admit(tmp_path, 'o/n', 7, HEAD, read=None,
+                        perform=lambda: ('auto-merge', 'normal'))[0] == 'auto-merge'
+    assert not list(tmp_path.iterdir())
+    assert serial.admit(tmp_path, REPO, 7, HEAD, read=lambda _: snapshot(),
+                        perform=lambda: pytest.fail('preview effect'), dry_run=True)[0] == 'dry-run'
+    assert serial.pending(tmp_path) == []
+    assert not list(tmp_path.iterdir())
+
+
+class QuipuForge(Forge):
+    def __init__(self):
+        super().__init__()
+        self.info.update(changed_files=1)
+        self.info['base']['sha'] = MERGE
+    def gh(self, path):
+        if path.endswith('/files?per_page=100'):
+            return [dict(filename='src/ordinary.rs', status='modified')]
+        return super().gh(path.replace('repos/'+REPO, 'repos/o/n'))
+    def run(self, argv, **kw):
+        answer = super().run(argv, **kw)
+        if argv[1:3] == ['api', 'graphql']:
+            data = json.loads(answer.stdout)
+            data['data']['repository']['nameWithOwner'] = REPO
+            return CompletedProcess(argv, 0, json.dumps(data), '')
+        return answer
+
+
+@pytest.mark.parametrize('fault', ['queued', 'unserved', 'watch', 'clear'])
+def test_real_shared_review_arm_checks_serial_proof_before_gh_merge(tmp_path, fault):
+    f = QuipuForge()
+    proof = snapshot()
+    if fault == 'queued': proof['queued'] = [dict(pr=8, head='c'*40)]
+    elif fault == 'unserved': proof['deployed_sha'] = 'c'*40
+    elif fault == 'watch': proof['stable'] = False
+    result = auto.arm(REPO, 7, HEAD, gh=f.gh, run=f.run, verdict={'approved': True},
+                      root=tmp_path, serial_read=lambda _: proof)
+    assert result[0] == ('auto-merge' if fault == 'clear' else 'approved-waiting')
+    assert len(f.calls) == (1 if fault == 'clear' else 0)
+
+
+def test_waiting_head_does_not_reenter_drain_without_manual_go(store, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, panes, launched = store
+    serial.admit(root, REPO, 7, HEAD, read=None, perform=lambda: pytest.fail('no proof'))
+    path = tmp_path / 'events.jsonl'
+    path.write_text('')
+    monkeypatch.setattr(cli, '_gh_json', lambda _: [])
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda _: '')
+    monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a: pytest.fail('manual go required'))
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert not launched
+
+
+@pytest.mark.parametrize('fault', ['clear', 'queued', 'unserved', 'young', 'stale',
+                                 'ambiguous', 'moved', 'hold', 'partial', 'credential', 'restart', 'rounding', 'future'])
+def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
+    home = tmp_path
+    credential = home / '.config/aegis/pushgateway_password'
+    credential.parent.mkdir(parents=True)
+    credential.write_text('fixture-only' if fault != 'credential' else '')
+    monkeypatch.setenv('QUIPU_SERVER', 'http://service.example')
+    monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL', 'http://metrics.example')
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE', str(credential))
+    monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE', str(home / '.local/state/quipu-merge-hold'))
+    if fault == 'hold':
+        hold = home / '.local/state/quipu-merge-hold'
+        hold.parent.mkdir(parents=True)
+        hold.write_text('operator hold')
+    clock = 10000
+    def gh(path):
+        if path.endswith('/commits/main'): return dict(sha=MERGE)
+        return [dict(number=6, merged_at='now', merge_commit_sha=MERGE,
+                     head=dict(sha='e'*40), base=dict(ref='main', repo=dict(full_name=REPO)))]
+    reads = []
+    metrics = []
+    def get(url, **kw):
+        if url.endswith('/metrics'):
+            return dict(process_start_time_seconds=clock-100 if fault=='young' else clock-3000)
+        if url.endswith('/version'):
+            reads.append(url)
+            return dict(git_sha='c'*40 if fault == 'unserved' or fault == 'moved' and len(reads)>1 else MERGE)
+        timestamp_query = 'timestamp%28' in url
+        if not timestamp_query:
+            metrics.append(url)
+        rows = [dict(metric=dict(job='quipu'), value=[clock+0.0005 if fault=='rounding' else clock+10 if fault=='future' else clock,
+                    str((clock-100 if fault=='stale' else clock) if timestamp_query else (clock-100 if fault=='young' or fault=='restart' and len(metrics)>1 else clock-3000))])]
+        if fault == 'ambiguous': rows *= 2
+        return dict(status='success', data=dict(resultType='vector', result=rows))
+    def run(argv, **kw):
+        nodes = [dict(pullRequest=dict(number=8, headRefOid='c'*40))] if fault=='queued' else []
+        return CompletedProcess(argv, 0, json.dumps(dict(data=dict(repository=dict(
+            nameWithOwner=REPO, mergeQueue=dict(entries=dict(nodes=nodes, totalCount=len(nodes),
+            pageInfo=dict(hasNextPage=fault=='partial'))))))), '')
+    if fault in ('stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart', 'future'):
+        with pytest.raises(ValueError):
+            serial.machine_read(gh=gh, run=run, get=get, now=lambda: clock, home=home,
+                                        witness=dict(git_sha=MERGE, since=clock-2500, start=clock-3000))
+    else:
+        proof = serial.machine_read(gh=gh, run=run, get=get, now=lambda: clock, home=home,
+                                        witness=dict(git_sha=MERGE, since=clock-2500, start=clock-3000))
+        assert (serial.decision(REPO, 7, HEAD, proof) is None) == (fault in ('clear', 'rounding'))
+
+
+def test_waiting_head_cannot_arm_later_without_manual_go(tmp_path):
+    assert serial.admit(tmp_path, REPO, 7, HEAD, read=None,
+                        perform=lambda: pytest.fail('unknown'))[0] == 'approved-waiting'
+    assert serial.admit(tmp_path, REPO, 7, HEAD, read=lambda _: snapshot(),
+                        perform=lambda: pytest.fail('manual go required'))[0] == 'approved-waiting'
+
+
+def test_waiting_event_is_settled_without_retry(store, tmp_path, monkeypatch):
+    from shantytown import cli, pr_events as pe
+    from test_ephemeral import _st
+    root, panes, launched = store
+    ev = dict(event_id=pe.event_id(REPO, 7, HEAD, 'auto-merge'), repo=REPO,
+              pr=7, head=HEAD, job='auto-merge', reason='review-satisfied', item=None)
+    path = tmp_path / 'events.jsonl'
+    path.write_text(json.dumps(ev)+'\n')
+    monkeypatch.setattr(cli, '_gh_json', lambda _: [])
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda _: '')
+    calls = []
+    monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a: calls.append(a) or
+                        ('approved-waiting', 'manual go required'))
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert len(calls) == 1
+    assert pe.settled(root)[ev['event_id']]['outcome'] == 'approved-waiting'
+    assert not launched
+
+
+def test_recent_restart_hidden_by_previous_scrape_must_not_arm(tmp_path, monkeypatch):
+    # Current serving process restarted at 9990 (age 10 seconds). Prometheus
+    # has not scraped it yet and still holds its previous process sample at9980.
+    clock, actual_start, last_scrape, old_start = 10000, 9990, 9980, 7000
+    merge='b'*40
+    password=tmp_path/'password';password.write_text('fixture-only')
+    monkeypatch.setenv('QUIPU_SERVER','http://service.example')
+    monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
+    def gh(path):
+        if path.endswith('/commits/main'):return {'sha':merge}
+        return [dict(number=6,merged_at='now',merge_commit_sha=merge,head={'sha':'e'*40},base={'ref':'main','repo':{'full_name':serial.REPO}})]
+    def get(url,**kwargs):
+        if url.endswith('/version'):return {'git_sha':merge}
+        return {'status':'success','data':{'resultType':'vector','result':[{'metric':{'job':'quipu'},'value':[clock,str(last_scrape if 'timestamp%28' in url else old_start)]}]}}
+    def run(*args,**kwargs):
+        return CompletedProcess([],0,json.dumps({'data':{'repository':{'nameWithOwner':serial.REPO,'mergeQueue':{'entries':{'nodes':[],'totalCount':0,'pageInfo':{'hasNextPage':False}}}}}}),'')
+    assert actual_start>last_scrape and clock-actual_start<35*60
+    proof=serial.machine_read(gh=gh,run=run,get=get,now=lambda:clock)
+    assert serial.decision(serial.REPO,7,'a'*40,proof) is not None, 'fresh process wrongly admitted from preceding scrape: '+repr(proof)
+
+
+def test_machine_witness_is_saved_before_waiting_and_reused_for_new_head(tmp_path):
+    calls = []
+    witness = dict(git_sha=MERGE, since=1000, start=100)
+    def first(prior):
+        assert prior is None
+        proof = snapshot()
+        proof.update(stable=False, witness=witness)
+        return proof
+    assert serial.admit(tmp_path, REPO, 7, HEAD, read=None, machine=first,
+                        perform=lambda: pytest.fail('initial observation cannot arm'))[0] == 'approved-waiting'
+    def later(prior):
+        assert prior == witness
+        proof = snapshot(8, 'c'*40)
+        proof['witness'] = prior
+        return proof
+    assert serial.admit(tmp_path, REPO, 8, 'c'*40, read=None, machine=later,
+                        perform=lambda: calls.append(8) or ('auto-merge', 'armed'))[0] == 'auto-merge'
+    assert calls == [8]
+
+
+@pytest.mark.parametrize('direct_start', [None, 9990])
+def test_same_sha_restart_with_existing_witness_must_not_arm(tmp_path, monkeypatch, direct_start):
+    # Current serving process restarted at 9990 (age 10 seconds). Prometheus
+    # has not scraped it yet and still holds its previous process sample at9980.
+    clock, actual_start, last_scrape, old_start = 10000, 9990, 9980, 7000
+    merge='b'*40
+    password=tmp_path/'password';password.write_text('fixture-only')
+    monkeypatch.setenv('QUIPU_SERVER','http://service.example')
+    monkeypatch.setenv('SHANTY_SERIAL_METRICS_URL','http://metrics.example')
+    monkeypatch.setenv('ST_GOVERNOR_PUSHGATEWAY_PASSWORD_FILE',str(password))
+    monkeypatch.setenv('SHANTY_SERIAL_HOLD_FILE',str(tmp_path/'no-hold'))
+    def gh(path):
+        if path.endswith('/commits/main'):return {'sha':merge}
+        return [dict(number=6,merged_at='now',merge_commit_sha=merge,head={'sha':'e'*40},base={'ref':'main','repo':{'full_name':serial.REPO}})]
+    def get(url,**kwargs):
+        if url.endswith('/version'):return {'git_sha':merge}
+        if url.endswith('/metrics'):return {'process_start_time_seconds':direct_start}
+        return {'status':'success','data':{'resultType':'vector','result':[{'metric':{'job':'quipu'},'value':[clock,str(last_scrape if 'timestamp%28' in url else old_start)]}]}}
+    def run(*args,**kwargs):
+        return CompletedProcess([],0,json.dumps({'data':{'repository':{'nameWithOwner':serial.REPO,'mergeQueue':{'entries':{'nodes':[],'totalCount':0,'pageInfo':{'hasNextPage':False}}}}}}),'')
+    assert actual_start>last_scrape and clock-actual_start<35*60
+    proof=serial.machine_read(gh=gh,run=run,get=get,now=lambda:clock, witness=dict(git_sha=merge,start=old_start,since=7500))
+    assert serial.decision(serial.REPO,7,'a'*40,proof) is not None, 'fresh process wrongly admitted from preceding scrape: '+repr(proof)
+
+
+@pytest.mark.parametrize('body, expected', [
+    (b'# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 7000\n', 7000),
+    (b'process_start_time_seconds 7000\nprocess_start_time_seconds 9990\n', None),
+    (b'# no current identity\n', None),
+    (b'x' * (1024*1024+1), None),
+])
+def test_direct_process_parser_is_bounded_and_unambiguous(monkeypatch, body, expected):
+    import io
+    def open_request(request, **kw):
+        assert request.get_header('Cache-control') == 'no-cache'
+        assert request.get_header('Authorization') is None
+        return io.BytesIO(body)
+    monkeypatch.setattr(serial.urllib.request, 'urlopen', open_request)
+    if expected is None:
+        with pytest.raises(ValueError):
+            serial._http_json('http://service.example/metrics')
+    else:
+        assert serial._http_json('http://service.example/metrics')['process_start_time_seconds'] == expected
