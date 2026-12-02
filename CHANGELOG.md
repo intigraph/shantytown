@@ -8,6 +8,14 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.25.1](https://github.com/intigraph/shantytown/compare/v0.25.0...v0.25.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **ephemeral:** register and recover orphaned job worktrees ([#927](https://github.com/intigraph/shantytown/issues/927)) ([56ba2da](https://github.com/intigraph/shantytown/commit/56ba2dae508856bf2a0f6952eb1ba24e4fc11f49))
+* **provision:** preserve tracked harness files in task worktrees ([#926](https://github.com/intigraph/shantytown/issues/926)) ([8a41030](https://github.com/intigraph/shantytown/commit/8a41030e8b2577716c036b0284516614ad621f14))
+
 ## [0.25.0](https://github.com/intigraph/shantytown/compare/v0.24.1...v0.25.0) (2026-12-02)
 
 
