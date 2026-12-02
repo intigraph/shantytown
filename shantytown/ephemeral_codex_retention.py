@@ -59,7 +59,7 @@ def held(path, observed):
         return False
     birth = home_birth(path)
     late = sorted(pid for pid, start in started.items()
-                  if birth is None or start > birth - START_MARGIN)
+                  if birth is None or start >= birth - START_MARGIN)
     if late:
         operation, number = observed.denied.get(late[0], ('unknown', 0))
         why = 'home birth time unknown' if birth is None else 'started after home creation'

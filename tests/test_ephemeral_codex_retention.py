@@ -453,7 +453,9 @@ def _btime(proc, boot):
     (proc / "stat").write_text(f"cpu 0 0 0\nbtime {boot}\n")
 
 
-@pytest.mark.parametrize("started_offset, kept", [(-3600, False), (-1, True), (60, True)])
+@pytest.mark.parametrize("started_offset, kept", [
+    (-3600, False), (-3, False), (-2, True), (-1, True), (60, True),
+])
 def test_unreadable_process_holds_only_homes_born_before_it_started(tmp_path, monkeypatch,
                                                                      started_offset, kept):
     import os
