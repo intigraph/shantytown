@@ -319,7 +319,8 @@ def prepare_settings(root, card, base):
         # compose runs before provisioning, so no kit yet means an empty kit;
         # the launch compose runs after it and must find every selected server.
         data["mcp"] = {}
-        kit = Path(card.workspace) / ".mcp.json" if card.workspace else None
+        from .workspace_kit import mcp_path
+        kit = mcp_path(card.workspace, card.name) if card.workspace else None
         if kit is not None and (kit.is_symlink() or kit.exists()):
             from .opencode import translate_servers
             from .provision import ProvisionError

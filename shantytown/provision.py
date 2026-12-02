@@ -36,6 +36,7 @@ THE RULES, and each is a refusal rather than a warning:
   established crew already keep it — and nowhere else.
 """
 from __future__ import annotations
+
 import json
 import os
 import re
@@ -47,6 +48,7 @@ from pathlib import Path
 from .protocols import Agent
 from .files import write_text_atomic
 from . import tooling
+from .workspace_kit import mcp_path, protected
 
 
 class ProvisionError(RuntimeError):
@@ -505,7 +507,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         return ["tooling-source(unresolved credentials)"]
     gaps = []
     try:
-        if json.loads((ws / ".mcp.json").read_text()) != rendered:
+        if json.loads(mcp_path(ws, card.name).read_text()) != rendered:
             gaps.append("mcp(Quipu drift)")
     except (OSError, ValueError):
         gaps.append("mcp(unreadable)")
@@ -518,7 +520,8 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
                 valid = False
             if not valid:
                 gaps.append(f"{runtime[0]}-skills({name})")
-    gaps.extend(tooling.instruction_gaps(ws, manifest))
+    if not any(protected(card, ws / name) for name in ("AGENTS.md", "CLAUDE.md")):
+        gaps.extend(tooling.instruction_gaps(ws, manifest))
     try:
         if tooling.retired_links(ws, manifest):
             gaps.append("skills(retired in Quipu)")
@@ -601,7 +604,7 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         return _manifest_gaps(card, root, manifest)
     gaps = []
     want = expected_servers(root)
-    have = servers_in(ws / ".mcp.json")
+    have = servers_in(mcp_path(ws, card.name))
     if want and sorted(have) != sorted(want):
         gaps.append(f"mcp({','.join(sorted(set(want) - set(have))) or 'mismatch'})")
     if card.harness not in ("codex", "opencode", "agy") and not (ws / ".claude" / CONSENT_TEMPLATE).is_file():
@@ -625,7 +628,12 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         have = codex_servers_in(config) if config else []
         if expected_servers(root) and have != expected_servers(root):
             gaps.append("codex-mcp(uniformity)")
-        if not (ws / "AGENTS.md").is_file() or not (ws / "CLAUDE.md").is_file() or (ws / "AGENTS.md").resolve() != (ws / "CLAUDE.md").resolve():
+        owns_instructions = any(protected(card, ws / name)
+                                for name in ("AGENTS.md", "CLAUDE.md"))
+        if not owns_instructions and (
+                not (ws / "AGENTS.md").is_file()
+                or not (ws / "CLAUDE.md").is_file()
+                or (ws / "AGENTS.md").resolve() != (ws / "CLAUDE.md").resolve()):
             gaps.append("instructions(AGENTS.md)")
     return gaps
 
@@ -1149,7 +1157,7 @@ def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
         if (not rec or not rec.get("workspace")
                 or Path(rec["workspace"]).resolve() != ws.resolve()):
             return
-        target = ws / ".mcp.json"
+        target = mcp_path(ws, card.name)
         if target.is_symlink() or target.read_bytes() != rendered.encode("utf-8"):
             return
         rec["kit_mcp_sha256"] = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
@@ -1227,6 +1235,11 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         raise ProvisionError(
             f"cannot provision {card.name}: workspace {ws} does not exist. "
             f"ensure_workspace runs first, and refuses before this is reached.")
+
+    for rel in (".claude/" + CONSENT_TEMPLATE, ".agents/hooks.json",
+                ".agents/mcp_config.json", tooling.RECEIPT):
+        if protected(card, ws / rel):
+            raise ProvisionError("repository-owned runtime kit destination; refusing to overwrite")
 
     # A role config is shared by all agents in that role. A named credential
     # must never be projected into it, including through a per-agent symlink.
@@ -1308,9 +1321,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 raise ProvisionError(f"canonical skill source unavailable: {name}")
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
+                if protected(card, link):
+                    raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
         for path, text in updates.items():
+            if protected(card, path):
+                continue
             if not path.is_file() or path.read_text() != text:
                 write_text_atomic(path, text)
         for name, src in manifest.sources(ws):
@@ -1323,7 +1340,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                     link.unlink()
                 link.symlink_to(src)
         for link in retired:
-            link.unlink()
+            if not protected(card, link):
+                link.unlink()
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")
 
@@ -1337,9 +1355,15 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     # and the skill links depend on nothing but the clone itself.
     if manifest is None:
         for path, text in updates.items():
-            write_text_atomic(path, text)
+            if not protected(card, path):
+                write_text_atomic(path, text)
+        for source in _skill_sources(ws):
+            for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
+                if protected(card, ws.joinpath(*runtime, source.name)):
+                    raise ProvisionError("repository-owned skill destination; refusing to overwrite")
         link_skills(ws)
-        link_instructions(ws, card.harness)
+        if not any(protected(card, ws / name) for name in ("AGENTS.md", "CLAUDE.md")):
+            link_instructions(ws, card.harness)
 
     if profile is not None:
         from .job_tools import prune_skills
@@ -1426,7 +1450,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"bearer, and this shape either 401s or carries the secret in the file. "
             f"Route through the homelab proxy, or add a headersHelper that prints "
             f"the header at connect time (aegis-g034ts, aegis-nvw6ye.1).")
-    target = ws / ".mcp.json"
+    target = mcp_path(ws, card.name)
     # Create privately BEFORE writing secret bytes, then atomically publish.
     # chmod after write leaves a newly created file readable for that window.
     with tempfile.NamedTemporaryFile(mode="w", dir=ws, delete=False) as tmp:
