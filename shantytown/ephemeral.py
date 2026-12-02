@@ -2907,7 +2907,26 @@ def wake_text(rec: dict) -> str:
 SPAWNER_ROLES = ("lead", "worker", "keeper")
 
 
-def result_recipient(rec: dict, *, card_of=None, is_up=None) -> tuple[str, str]:
+def _live_crew(name: str, card_of, is_up) -> str:
+    """"" when name is live crew (lead, worker or keeper with a live pane), else
+    why not. Any reader raising is UNKNOWN, which is a why, never a yes."""
+    try:
+        card = card_of(name)
+    except Exception:  # noqa: BLE001 -- an unreadable registry is UNKNOWN
+        card = None
+    if card is None:
+        return "unknown"
+    if getattr(card, "role", None) not in SPAWNER_ROLES or getattr(card, "retired", None):
+        return "not live crew"
+    try:
+        up = bool(is_up(card))
+    except Exception:  # noqa: BLE001
+        up = False
+    return "" if up else "down"
+
+
+def result_recipient(rec: dict, *, card_of=None, is_up=None,
+                     assignee_of=None) -> tuple[str, str]:
     """Who hears this job's result, and a note when that is a fallback.
 
     aegis-0dh5, measured 2026-11-27: lead ellie spawned eph-task-25723e and
@@ -2918,33 +2937,50 @@ def result_recipient(rec: dict, *, card_of=None, is_up=None) -> tuple[str, str]:
     spawner is unknown, not a crew role, retired or down: a result must
     always land somewhere live, never on a card nobody reads.
 
-    card_of(name) -> card or None; is_up(card) -> bool. Either missing (or
-    raising) means UNKNOWN, which routes to the administrator, never nowhere."""
+    aegis-0dh5, measured 2026-12-02: 1538 of 1648 result events still went to
+    the administrator, mostly from jobs automation started (spawned_by
+    "operator"). The administrator gets no live wake, so they waited for its
+    next stop: one batch drained ~35 h late. When no live crew spawner is
+    waiting, the item's assignee owns the outcome, so a live crew assignee
+    hears it (with the live wake) before the administrator does.
+
+    card_of(name) -> card or None; is_up(card) -> bool; assignee_of(item) ->
+    name or None. A missing or raising reader means UNKNOWN, which routes to
+    the administrator, never nowhere."""
     admin = rec["administrator"]
     spawner = rec.get("spawned_by")
-    if not spawner or spawner in (admin, "operator"):
-        return admin, ""
-    if card_of is None or is_up is None:
+    if spawner == admin:
+        return admin, ""          # the administrator is the one waiting
+    crew_spawner = bool(spawner) and spawner != "operator"
+    if crew_spawner and (card_of is None or is_up is None):
         return admin, f"spawner {spawner} unresolved; routed to the administrator"
-    try:
-        card = card_of(spawner)
-    except Exception:  # noqa: BLE001 -- an unreadable registry is UNKNOWN
-        card = None
-    if card is None:
+    why = ""
+    if crew_spawner:
+        why = _live_crew(spawner, card_of, is_up)
+        if not why:
+            return spawner, ""
+    owner = None
+    if assignee_of is not None and card_of is not None and is_up is not None:
+        try:
+            owner = assignee_of(rec.get("item"))
+        except Exception:  # noqa: BLE001 -- an unreadable tracker is UNKNOWN
+            owner = None
+    if owner and owner not in (admin, "operator", spawner) \
+            and not _live_crew(owner, card_of, is_up):
+        if not crew_spawner:
+            return owner, ""
+        return owner, f"spawner {spawner} is {why}; routed to item assignee {owner}"
+    if not crew_spawner:
+        return admin, ""
+    if why == "unknown":
         return admin, f"spawner {spawner} unknown; routed to the administrator"
-    if getattr(card, "role", None) not in SPAWNER_ROLES or getattr(card, "retired", None):
+    if why == "not live crew":
         return admin, f"spawner {spawner} is not live crew; routed to the administrator"
-    try:
-        up = bool(is_up(card))
-    except Exception:  # noqa: BLE001
-        up = False
-    if not up:
-        return admin, f"spawner {spawner} is down; routed to the administrator"
-    return spawner, ""
+    return admin, f"spawner {spawner} is down; routed to the administrator"
 
 
 def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
-           wake=None) -> list[str]:
+           wake=None, assignee_of=None) -> list[str]:
     """Tell whoever is waiting on the job (result_recipient) and the item. Each
     leg is best-effort and named when it fails: one lost leg must not hide the
     other, and none may block teardown (an agent that cannot report must still
@@ -2957,7 +2993,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     unconfirmed); the text it is given is wake_text, never the summary."""
     problems = []
     text = report_text(rec)
-    to, why = result_recipient(rec, card_of=card_of, is_up=is_up)
+    to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
+                               assignee_of=assignee_of)
     detail = (f"({why}) " if why else "") + text
     try:
         persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
@@ -3253,14 +3290,16 @@ def _wake_once(root, name: str, wake):
 
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
-           card_of=None, is_up=None, wake=None) -> tuple[dict, list[str]]:
+           card_of=None, is_up=None, wake=None,
+           assignee_of=None) -> tuple[dict, list[str]]:
     rec = record_result(root, name, verdict, summary, cause, now)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
     if wake is not None:
         wake = _wake_once(root, name, wake)
     problems = notify(rec, persist_event=persist_event, comment=comment,
-                      card_of=card_of, is_up=is_up, wake=wake)
+                      card_of=card_of, is_up=is_up, wake=wake,
+                      assignee_of=assignee_of)
     schedule_teardown(name)
     return rec, problems
 
