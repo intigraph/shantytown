@@ -1904,9 +1904,9 @@ Use a `type(scope): description` PR title with no tracker ID; put the item ID in
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
-For an existing PR, read through `st agent spawn --read pr|pr-comments|reviews`,
+For an existing PR, read through `st agent spawn --read pr|pr-comments|review-comments|reviews`,
 `st agent spawn --read commit --read-id <full-current-PR-head-SHA>` or
-`st agent spawn --read ci-log --read-id <numeric-CI-job-id>`. The controller verifies
+`st agent spawn --read ci-run|ci-log --read-id <numeric-CI-run-or-job-id>`. The controller verifies
 the job's own repository, PR and CI run; direct `gh api` remains forbidden.
 A moved head, hook refusal, fork, missing permission or uncertain reply means blocked: inspect
 and report it, never force, bypass hooks, blindly retry or create a competing PR.
@@ -1920,6 +1920,8 @@ Report --verdict done with what changed, the tested SHA and verified publication
 _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at head {head}.
 1. Read the PR, current head, CI and blocking reviews. Require an internal, non-draft,
    in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
+   Read through `st agent spawn --read pr|pr-comments|review-comments|reviews`, `--read commit|ci-run|ci-log --read-id <id>`
+   (inline review comments are `review-comments`); direct `gh api` is forbidden.
 2. Work ONLY in your own source worktree. Fetch the PR head and merge it into your own
    branch, then merge the current base branch to resolve conflicts; never rebase or force-push.
    Fix red checks and address standing change requests. Run focused tests before publishing.
