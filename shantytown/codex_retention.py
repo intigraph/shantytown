@@ -109,6 +109,40 @@ def systemd_pam_helper(process: Path):
         return False
 
 
+SSH_AGENT_UNIT = b"0::/user.slice/user-%d.slice/user@%d.service/app.slice/ssh-agent.service\n"
+
+
+def systemd_ssh_agent(process: Path):
+    """Recognize the stock OpenSSH agent user unit of an exact user manager.
+
+    ssh-agent marks itself non-dumpable, so its executable, mappings and
+    descriptors are unreadable even to its own user (aegis-6av: one such agent
+    held every ephemeral Codex home as custody-uncertain). Started as the
+    distribution unit, with no -P, its PKCS#11 provider allowlist is the system
+    library directories and its working directory is not a user tree, so it
+    cannot hold a Codex home. Require the exact command, unit cgroup and parent.
+    """
+    try:
+        uid = os.getuid()
+        if process.stat().st_uid != uid:
+            return False
+        if (process / "comm").read_bytes() != b"ssh-agent\n":
+            return False
+        if (process / "cmdline").read_bytes() != b"/usr/bin/ssh-agent\0-D\0":
+            return False
+        if (process / "cgroup").read_bytes() != SSH_AGENT_UNIT % (uid, uid):
+            return False
+        parents = [line.split(b":", 1)[1].strip()
+                   for line in (process / "status").read_bytes().splitlines()
+                   if line.startswith(b"PPid:")]
+        if len(parents) != 1 or not parents[0].isdigit():
+            return False
+        parent = process.parent / str(int(parents[0]))
+        return parent != process and systemd_user_manager(parent)
+    except OSError:
+        return False
+
+
 def process_read(process: Path, operation, read):
     """Retain UNKNOWN except for positively identified protected systemd helpers."""
     if operation not in {"exe-readlink", "maps-read", "fd-list", "fd-readlink",
@@ -120,7 +154,8 @@ def process_read(process: Path, operation, read):
         raise  # retain the caller's vanished-process/closed-descriptor handling
     except OSError as error:
         if error.errno in (errno.EACCES, errno.EPERM) and (
-                systemd_user_manager(process) or systemd_pam_helper(process)):
+                systemd_user_manager(process) or systemd_pam_helper(process)
+                or systemd_ssh_agent(process)):
             return None
         # No exception text or target paths: both can contain private payloads.
         raise Refused(f"live process inspection unavailable: operation={operation} "

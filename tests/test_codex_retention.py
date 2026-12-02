@@ -438,3 +438,63 @@ def test_pam_impostor_or_unknown_still_refuses(manager_proc, monkeypatch, fault)
     deny_process_operation(monkeypatch, helper, 'exe-readlink', 5 if fault == 'io' else 13)
     with pytest.raises(retention.Refused, match='operation=exe-readlink'):
         retention.process_read(helper, 'exe-readlink', lambda: os.readlink(helper / 'exe'))
+
+
+@pytest.fixture
+def agent_proc(manager_proc):
+    proc, current, manager = manager_proc
+    agent = proc / str(os.getpid() + 200000)
+    (agent / "fd").mkdir(parents=True)
+    (agent / "exe").symlink_to("/fixture/agent-executable")
+    (agent / "maps").write_text("")
+    uid = os.getuid()
+    (agent / "comm").write_bytes(b"ssh-agent\n")
+    (agent / "cmdline").write_bytes(b"/usr/bin/ssh-agent\0-D\0")
+    (agent / "cgroup").write_bytes(retention.SSH_AGENT_UNIT % (uid, uid))
+    (agent / "status").write_bytes(f"Name:\tssh-agent\nPPid:\t{manager.name}\n".encode())
+    return proc, current, agent
+
+
+@pytest.mark.parametrize("operation", ["exe-readlink", "maps-read", "fd-list", "fd-readlink"])
+def test_exact_ssh_agent_unit_denial_is_not_custody_unknown(agent_proc, monkeypatch, operation):
+    """aegis-6av: the non-dumpable stock agent unit must not hold every home."""
+    proc, current, agent = agent_proc
+    (agent / "fd/9").symlink_to("/fixture/denied-fd")
+    deny_process_operation(monkeypatch, agent, operation)
+    paths = retention.process_paths(proc)
+    assert "/fixture/executable" in paths  # self remains the positive control
+    if operation not in ("fd-list", "fd-readlink"):
+        assert "/fixture/denied-fd" in paths  # readable holders are still inspected
+
+
+@pytest.mark.parametrize("condition", ["uid", "comm", "cmdline", "socket-arg", "cgroup",
+                                       "parent", "manager", "missing", "duplicate-parent"])
+def test_ssh_agent_impostor_or_incomplete_identity_still_refuses(agent_proc, monkeypatch, condition):
+    proc, current, agent = agent_proc
+    manager = proc / str(os.getpid() + 100000)
+    if condition == "uid":
+        monkeypatch.setattr(retention.os, "getuid", lambda: agent.stat().st_uid + 1)
+    elif condition == "comm":
+        (agent / "comm").write_bytes(b"ssh-agentx\n")
+    elif condition == "cmdline":
+        (agent / "cmdline").write_bytes(b"/home/user/bin/ssh-agent\0-D\0")
+    elif condition == "socket-arg":
+        (agent / "cmdline").write_bytes(b"/usr/bin/ssh-agent\0-D\0-P\0/home/*\0")
+    elif condition == "cgroup":
+        (agent / "cgroup").write_bytes(b"0::/user.slice/user-1000.slice/session-3.scope\n")
+    elif condition == "parent":
+        (agent / "status").write_bytes(b"PPid:\t2\n")
+    elif condition == "manager":
+        (manager / "cmdline").write_bytes(b"/usr/lib/systemd/systemd\0--system\0")
+    elif condition == "missing":
+        (agent / "cgroup").unlink()
+    else:
+        (agent / "status").write_bytes(f"PPid:\t{manager.name}\nPPid:\t{manager.name}\n".encode())
+    deny_process_operation(monkeypatch, agent, "exe-readlink")
+    if condition == "uid":
+        # Another user's process is outside the same-UID contract: skipped, not trusted.
+        assert not retention.systemd_ssh_agent(agent)
+        return
+    with pytest.raises(retention.Refused) as error:
+        retention.process_paths(proc)
+    assert f"pid={agent.name}" in str(error.value)
