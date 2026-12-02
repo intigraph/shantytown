@@ -67,6 +67,20 @@ now records them itself:
   OperatorMessage still uses the served legacy profile; no public equivalent
   was served at inspection. A public profile needs a reviewed proposal before
   that writer can change. Historical directives are not migrated.
+- The public OperatorMessage profile in
+  `docs/knowledge/operator-message.w3id-proposal.ttl` was submitted as Quipu
+  proposal **79** (pending review); exact proposal bytes were read back. This
+  does not load the profile or authorize a namespace switch.
+- External producer audit: `stiwi/aegis:scripts/gh-ci-watch.sh` delegates durable
+  delivery to `scripts/ci-inbox-outbox.py`; `scripts/cve-review/tick.py:deliver`
+  also uses `st inbox -d`. Neither requires direct pane injection. The CVE
+  subprocess currently inherits sender identity. Its producer-side follow-up
+  is to supply a registered, verified service identity for `cve-review` when
+  invoking `st inbox`, rather than inheriting an operator or administrator
+  identity. Keep its stable marker and verified receipt before committing the
+  delivery watermark. Make that change in the aegis source repository through
+  its reviewed path, not in the installed execution copy.
+  Attributed `[from <producer>]` deliveries are skipped by prompt capture.
 - Known gaps: an unknown pane injection st does not prefix with `[from ...]` reads as the
   operator typing and is captured; a Codex administrator has no prompt hook, so
   only its `st inbox` path captures.
