@@ -109,8 +109,14 @@ def systemd_pam_helper(process: Path):
         return False
 
 
-def process_read(process: Path, operation, read):
-    """Retain UNKNOWN except for positively identified protected systemd helpers."""
+def process_read(process: Path, operation, read, unreadable=None):
+    """Retain UNKNOWN except for positively identified protected systemd helpers.
+
+    With an `unreadable` mapping, a permission-denied same-UID process is
+    recorded as pid -> (operation, errno) instead of refused, so a caller with a
+    narrower question (aegis-6av: can it hold a home created after it started?)
+    can still decide. Without one, the denial refuses as before.
+    """
     if operation not in {"exe-readlink", "maps-read", "fd-list", "fd-readlink",
                          "cwd-readlink", "environ-read"}:
         raise ValueError("unknown process inspection operation")
@@ -122,12 +128,15 @@ def process_read(process: Path, operation, read):
         if error.errno in (errno.EACCES, errno.EPERM) and (
                 systemd_user_manager(process) or systemd_pam_helper(process)):
             return None
+        if error.errno in (errno.EACCES, errno.EPERM) and unreadable is not None:
+            unreadable.setdefault(int(process.name), (operation, error.errno))
+            return None
         # No exception text or target paths: both can contain private payloads.
         raise Refused(f"live process inspection unavailable: operation={operation} "
                       f"pid={int(process.name)} errno={error.errno}") from None
 
 
-def process_paths(proc: Path = Path("/proc")):
+def process_paths(proc: Path = Path("/proc"), unreadable=None):
     """Same-UID readers; an unreadable live process is UNKNOWN, never absent.
 
     Inspect executable/mappings/open-file paths. On permission denial only,
@@ -144,24 +153,25 @@ def process_paths(proc: Path = Path("/proc")):
             if process.stat().st_uid != os.getuid():
                 continue
             saw_self = saw_self or process.name == str(os.getpid())
-            executable = process_read(process, "exe-readlink", lambda: os.readlink(process / "exe"))
+            executable = process_read(process, "exe-readlink", lambda: os.readlink(process / "exe"), unreadable)
             if executable is not None:
                 paths.add(executable.removesuffix(" (deleted)"))
-            maps = process_read(process, "maps-read", lambda: (process / "maps").read_text())
-            for line in (maps or "").splitlines():
+            maps = process_read(process, "maps-read", lambda: (process / "maps").read_bytes(), unreadable)
+            # Mapped filenames are filesystem bytes, just like readlink results.
+            for line in os.fsdecode(maps or b"").splitlines():
                 columns = line.split(maxsplit=5)
                 if len(columns) == 6 and columns[5].startswith("/"):
                     paths.add(columns[5].removesuffix(" (deleted)"))
-            descriptors = process_read(process, "fd-list", lambda: list((process / "fd").iterdir()))
+            descriptors = process_read(process, "fd-list", lambda: list((process / "fd").iterdir()), unreadable)
             for fd in descriptors or []:
                 try:
-                    value = process_read(process, "fd-readlink", lambda: os.readlink(fd))
+                    value = process_read(process, "fd-readlink", lambda: os.readlink(fd), unreadable)
                     if value is not None and value.startswith("/"):
                         paths.add(value.removesuffix(" (deleted)"))
                 except FileNotFoundError:
                     continue  # this particular descriptor closed
         except FileNotFoundError:
-            if process.exists():
+            if process.exists() and not exited(process):
                 raise Refused("live process inspection incomplete") from None
         except OSError as error:
             raise Refused(f"live process inspection unavailable: operation=stat "
@@ -169,6 +179,33 @@ def process_paths(proc: Path = Path("/proc")):
     if not saw_self:
         raise Refused("process inspection lacks its own positive control")
     return paths
+
+
+def exited(process: Path) -> bool:
+    """A zombie (Z) or dead (X) task has already released its files, mappings
+    and working directory (exit_files/exit_fs/exit_mm precede the zombie
+    state), so it holds no path; its exe reads ENOENT (aegis-6av: a zombie
+    steam client blocked every reap). Unreadable state is not exited."""
+    try:
+        # Linux comm is arbitrary bytes; decoding it can abort an entire reap.
+        state = (process / "stat").read_bytes().rsplit(b")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state in (b"Z", b"X")
+
+
+def process_start(process: Path) -> float:
+    """Epoch start time of a process, from fields every reader may see.
+
+    /proc/<pid>/stat and the boot time stay readable for a non-dumpable
+    process. Boot time has whole-second resolution; callers keep a margin.
+    """
+    raw = (process / "stat").read_bytes()
+    fields = raw.rsplit(b")", 1)[1].split()
+    ticks = int(fields[19])  # field 22, starttime, after pid and comm
+    boot = next(int(line.split()[1]) for line in (process.parent / "stat").read_text().splitlines()
+                if line.startswith("btime "))
+    return boot + ticks / os.sysconf("SC_CLK_TCK")
 
 
 def referenced(path: Path, readers):

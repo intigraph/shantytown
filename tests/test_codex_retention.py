@@ -267,7 +267,7 @@ def deny_process_operation(monkeypatch, process, operation, error_number=13):
     target = process / {"exe-readlink": "exe", "maps-read": "maps", "fd-list": "fd",
                         "fd-readlink": "fd/9", "cwd-readlink": "cwd",
                         "environ-read": "environ"}.get(operation, "")
-    method = {"stat": "stat", "maps-read": "read_text", "fd-list": "iterdir",
+    method = {"stat": "stat", "maps-read": "read_bytes", "fd-list": "iterdir",
               "environ-read": "read_bytes"}.get(operation)
     if method:
         original = getattr(Path, method)
