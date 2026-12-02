@@ -8,6 +8,36 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.25.0](https://github.com/intigraph/shantytown/compare/v0.24.1...v0.25.0) (2026-12-02)
+
+
+### Features
+
+* **job-reads:** discover bounded CI runs at the exact PR head ([c702b9f](https://github.com/intigraph/shantytown/commit/c702b9fcf0ccac09039d9e1eb3478c2d1adb22a4))
+* **job-reads:** discover CI runs for the exact PR head ([#918](https://github.com/intigraph/shantytown/issues/918)) ([c702b9f](https://github.com/intigraph/shantytown/commit/c702b9fcf0ccac09039d9e1eb3478c2d1adb22a4))
+* **jobs:** bound reads for own-PR inline review comments and CI run jobs ([#907](https://github.com/intigraph/shantytown/issues/907)) ([fdc9b08](https://github.com/intigraph/shantytown/commit/fdc9b082f4449942cd507fb4eef7d6700727da83))
+* **lanes:** define governed crew lane schema and query ([#919](https://github.com/intigraph/shantytown/issues/919)) ([99cfcf2](https://github.com/intigraph/shantytown/commit/99cfcf2c629ae8d55ede3c33a9443fd81b20e6ac))
+* **stats:** publish bounded task-order evidence for sandboxed jobs ([#920](https://github.com/intigraph/shantytown/issues/920)) ([edbc758](https://github.com/intigraph/shantytown/commit/edbc7582bf6fd009a068a79a4679b36f91c54576))
+
+
+### Bug Fixes
+
+* **auto-merge:** never arm a PR that changes workflow definitions ([#923](https://github.com/intigraph/shantytown/issues/923)) ([1b02f42](https://github.com/intigraph/shantytown/commit/1b02f42f33d0df19720a0a564b1787f31fed4df0))
+* **ephemeral:** send an automation job's result to the item's live assignee ([#908](https://github.com/intigraph/shantytown/issues/908)) ([b7d394b](https://github.com/intigraph/shantytown/commit/b7d394b0c5f10cf02fd225c435b1286a3026083c))
+* **events:** recruit bounded main-red triage tasks ([#902](https://github.com/intigraph/shantytown/issues/902)) ([a8337c5](https://github.com/intigraph/shantytown/commit/a8337c50436d72e10f270cc769fa26258f8535de))
+* feed prompt-ready agents despite background shells ([#910](https://github.com/intigraph/shantytown/issues/910)) ([e3c0bf1](https://github.com/intigraph/shantytown/commit/e3c0bf125c982b6dd24f8ac039666a47353f7681))
+* **inbox:** read the message body from stdin when it is a lone dash ([#913](https://github.com/intigraph/shantytown/issues/913)) ([a451619](https://github.com/intigraph/shantytown/commit/a45161972ab532eb21f2a970dcc1604adf121e7a))
+* **jobs:** continue advisory reads and isolate build caches ([#921](https://github.com/intigraph/shantytown/issues/921)) ([ddf1c1d](https://github.com/intigraph/shantytown/commit/ddf1c1d648b2996e5d011fb52e3c94020b26b8a8))
+* preserve controller runtime environment for queued jobs ([#911](https://github.com/intigraph/shantytown/issues/911)) ([1a70aed](https://github.com/intigraph/shantytown/commit/1a70aed6d16076c697dab109ba27d2614232b4a3))
+* **quiet-time:** release builds on unreadable media after cooldown ([#924](https://github.com/intigraph/shantytown/issues/924)) ([adb3374](https://github.com/intigraph/shantytown/commit/adb3374629d061b084b712565eada8d311ab02f3))
+* **retention:** judge unreadable processes by start time for ended job homes ([#914](https://github.com/intigraph/shantytown/issues/914)) ([15e7b55](https://github.com/intigraph/shantytown/commit/15e7b55210e9142a912290850a74955ce6fd9fbc))
+* **review:** gate Quipu auto-arm on serial serving evidence ([#916](https://github.com/intigraph/shantytown/issues/916)) ([38d7bb2](https://github.com/intigraph/shantytown/commit/38d7bb24da4b8b8c84cf63facdc86b12fcb7c5ae))
+* **spawn:** queue account capacity waits and drain on slot release ([#922](https://github.com/intigraph/shantytown/issues/922)) ([7eac0e1](https://github.com/intigraph/shantytown/commit/7eac0e125bc608881e1b04cbdf3d677e5d64d8a8))
+* **stats:** preserve unknown when task audit store is unreadable ([b91c8bc](https://github.com/intigraph/shantytown/commit/b91c8bcad1df0dd2af322996a5247115e837d75d))
+* **stats:** return UNKNOWN for unreadable task-order audits ([#917](https://github.com/intigraph/shantytown/issues/917)) ([b91c8bc](https://github.com/intigraph/shantytown/commit/b91c8bcad1df0dd2af322996a5247115e837d75d))
+* wait for Codex launch paste to settle before submission ([#915](https://github.com/intigraph/shantytown/issues/915)) ([eb1dbc0](https://github.com/intigraph/shantytown/commit/eb1dbc0b2988e31eb6e286dff7c9afe4c3b4b85e))
+* **workflow:** stop reporting live ephemeral jobs as idle capacity ([#909](https://github.com/intigraph/shantytown/issues/909)) ([c5eefe1](https://github.com/intigraph/shantytown/commit/c5eefe199d009f2a5a08beac8db320e0c075c3ca))
+
 ## [0.24.1](https://github.com/intigraph/shantytown/compare/v0.24.0...v0.24.1) (2026-11-30)
 
 
