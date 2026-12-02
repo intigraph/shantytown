@@ -239,6 +239,8 @@ def begin(rec: dict, signer: Signer | None) -> dict:
     kind = rec.get('job')
     entry = {"run": rec["name"], "definition": job_definitions.NAMES.get(kind, TASK['name']), "state": None,
              "signer": None, "steps": [], "error": None}
+    if rec.get("workflow_run"):
+        entry["wasInformedBy"] = rec["workflow_run"]
     if signer is None:
         entry["error"] = "no signer configured (SHANTY_JOB_RUNS=none or no shuttle/administrator)"
         return entry

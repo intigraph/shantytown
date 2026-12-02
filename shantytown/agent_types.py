@@ -1,0 +1,53 @@
+"""Packaged AgentTypes and an explicit governed projection adapter.
+
+The adapter consumes Turtle on stdin. Operators select their graph-extract or
+Camayoc publication command; st never substitutes a direct graph write.
+"""
+import json
+import subprocess
+
+from .ephemeral import Refused, VERDICTS
+
+Q = 'http://aegis.gastown.local/ontology/'
+HOSTED = frozenset({'st:review'})
+
+
+def review_turtle(policy):
+    limits = policy.limits.get('review', {})
+    turns = limits.get('max_turns', policy.max_turns)
+    seconds = 60 * limits.get('lifetime_minutes', policy.lifetime_minutes)
+    words = ' '.join(json.dumps(word) for word in VERDICTS)
+    return (f'@prefix q: <{Q}> .\n'
+            '@prefix sh: <http://www.w3.org/ns/shacl#> .\n'
+            '@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n'
+            '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n'
+            '<st:review> a q:AgentType ; rdfs:label "Shantytown review" ;\n'
+            f' q:harness "codex" ; q:turnBudget "{turns}"^^xsd:positiveInteger ;\n'
+            f' q:lifetimeSeconds "{seconds}"^^xsd:positiveInteger ;\n'
+            ' q:capabilityProfile <st:review-kit> ; q:verdictShape <st:review-verdict> .\n'
+            '<st:review-kit> a sh:NodeShape ; rdfs:label "Shantytown review kit" .\n'
+            '<st:review-verdict> a sh:NodeShape ; sh:nodeKind sh:Literal ;\n'
+            f' sh:datatype xsd:string ; sh:in ( {words} ) .\n')
+
+
+def project(policy, *, command, quipu, runner=subprocess.run):
+    """No live invocation at task time; deployment supplies a governed writer.
+
+    A successful child exit is insufficient: compare the AgentType's exact
+    singleton fields through the same reader used by recruitment.
+    """
+    if not command:
+        raise Refused('AgentType projection requires an explicit governed --project-via command')
+    result = runner(command, input=review_turtle(policy), text=True, capture_output=True, timeout=30)
+    if result.returncode:
+        raise Refused('governed AgentType projection refused; retain its outcome, read before retrying')
+    limits = policy.limits.get('review', {})
+    expected = dict(harness='codex', turns=str(limits.get('max_turns', policy.max_turns)),
+                    seconds=str(60 * limits.get('lifetime_minutes', policy.lifetime_minutes)),
+                    profile='st:review-kit', verdict='st:review-verdict')
+    rows = quipu.query(f'SELECT ?harness ?turns ?seconds ?profile ?verdict WHERE {{ '
+                       f'<st:review> a <{Q}AgentType> ; <{Q}harness> ?harness ; '
+                       f'<{Q}turnBudget> ?turns ; <{Q}lifetimeSeconds> ?seconds ; '
+                       f'<{Q}capabilityProfile> ?profile ; <{Q}verdictShape> ?verdict }} LIMIT 3')
+    if rows != [expected]:
+        raise Refused('AgentType projection write outcome UNKNOWN: exact read-back failed; do not retry blindly')
