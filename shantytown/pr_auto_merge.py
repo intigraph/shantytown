@@ -124,6 +124,56 @@ def quipu_ci_authority(repo, pr, head, info, gh):
         raise eph.Refused("Quipu CI classifier input head/base binding moved")
 
 
+_WORKFLOW_DIRS = (".github/workflows/", ".forgejo/workflows/", ".gitea/workflows/")
+_ACTION_FILES = ("action.yml", "action.yaml")
+
+
+def is_workflow_definition(path):
+    """True for a CI workflow or a composite/JS action definition, at any depth."""
+    name = path.casefold()
+    return (any(name.startswith(d) or f"/{d}" in name for d in _WORKFLOW_DIRS)
+            or name.rsplit("/", 1)[-1] in _ACTION_FILES)
+
+
+def workflow_definition_guard(repo, pr, head, info, gh):
+    """Workflow definitions are never auto-merged (aegis-imr), in any repository.
+
+    The changed-file list must be complete and bound to the head that is armed;
+    an incomplete or moving list refuses, since it could hide a workflow change."""
+    count = info.get("changed_files")
+    base = (info.get("base") or {}).get("sha")
+    if (type(count) is not int or not 1 <= count <= 3000
+            or not isinstance(base, str) or not re.fullmatch('[0-9a-f]{40}', base)):
+        raise eph.Refused("workflow-definition guard: changed-file coverage is unproved")
+    names = []
+    page = 1
+    while len(names) < count:
+        files = gh(f"repos/{repo}/pulls/{pr}/files?per_page=100&page={page}")
+        if not isinstance(files, list) or not files:
+            raise eph.Refused("workflow-definition guard: changed-file coverage is incomplete")
+        for file in files:
+            name = file.get("filename") if isinstance(file, dict) else None
+            previous = file.get("previous_filename") if isinstance(file, dict) else None
+            if not isinstance(name, str) or not name:
+                raise eph.Refused("workflow-definition guard: changed-file coverage is malformed")
+            names.append(name)
+            if isinstance(previous, str) and previous:
+                names.append(previous)
+        page += 1
+        if page > 31:
+            raise eph.Refused("workflow-definition guard: changed-file coverage is unproved")
+    current = gh(f"repos/{repo}/pulls/{pr}")
+    if (current.get("head") or {}).get("sha") != head:
+        raise eph.Refused("workflow-definition guard: the PR head moved while reading files")
+    if (current.get("base") or {}).get("sha") != base:
+        raise eph.Refused("workflow-definition guard: the PR base moved while reading files")
+    hits = sorted({n for n in names if is_workflow_definition(n)})
+    if hits:
+        raise eph.Refused(
+            "workflow definition changes are never auto-merged (aegis-imr); land by hand "
+            "at complete green: " + ", ".join(hits[:5]) + (" ..." if len(hits) > 5 else ""))
+
+
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None):
     info = gh(f"repos/{repo}/pulls/{pr}")
@@ -158,6 +208,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             raise eph.Refused("the PR head moved while reading release files")
         if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
             raise eph.Refused("the PR base moved while reading release files")
+    workflow_definition_guard(repo, pr, head, info, gh)
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
                                   repo=repo, release_files=release_files, release_bots=bots):
         raise eph.Refused(why)
