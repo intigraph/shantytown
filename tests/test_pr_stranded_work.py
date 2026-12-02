@@ -42,6 +42,7 @@ def test_unauthenticated_gh_reports_exit_without_http_status(monkeypatch):
 def test_command_json_carries_the_failing_call(monkeypatch, capsys, tmp_path):
     from shantytown.cli import build_parser
     gh_fails(monkeypatch, 4, "gh auth login")
+    monkeypatch.setattr(p, "git", lambda *a: "https://github.com/" + REPO + ".git")
     args = build_parser().parse_args(["repo", "pr", REPO, "--bead", "project-new",
                                       "--checkout", str(tmp_path)])
     assert p.command(args) == 2

@@ -6,10 +6,10 @@
 
 `st repo pr` earns a separate slot because it creates an external review object;
 `repo context` remains a read. Use the guarded creation path after committing and
-pushing the candidate branch. It requires the explicit GitHub repository to match
+pushing the candidate branch. It requires the explicit repository to match
 `origin`, with the mapped owner-move exception below. It does not push, merge,
 close another PR, or activate native auto-merge.
-Forgejo creation is not implemented by this command.
+GitHub and Forgejo origins use their respective APIs (see Forgejo publication below).
 
 Candidate source must be committed and published. Untracked files may remain
 only inside top-level `.work/` and `.task-notes/` directories. The preflight
@@ -104,6 +104,28 @@ GitHub has no atomic expected-head create endpoint, so a branch race after the
 last read is detected on the result, not prevented. This command provides the
 crew creation path; it does not intercept raw `gh` or other clients. Merge checks
 and independent review requirements remain on the merge path.
+
+## Forgejo publication
+
+`st repo pr` selects GitHub or Forgejo from the checkout's origin before any
+API lookup. Forgejo uses `/api/v1` on that host, with `SHANTY_FORGEJO_URL` and
+`SHANTY_FORGEJO_TOKEN` as in the existing Forgejo adapter. An override must
+name the same host. Repository identity, published head/base and duplicate PR
+checks still apply; create responses must name the candidate SHA and forge URL.
+Unknown overlap coverage opens a draft (`WIP:` title on Forgejo). Predecessor
+retirement trailers currently require GitHub and refuse on Forgejo.
+Forgejo inventories continue through server-capped pages until an empty page;
+repeated pages or the inventory bound leave coverage unproved.
+
+Task recovery and existing-PR publication pushes keep their hooks enabled and
+allow at least 600 seconds, matching `st repo push`. If
+`AEGIS_PREPUSH_LINT_TIMEOUT` declares a longer hook allowance, the push allows
+that value plus 60 seconds for transport (declared values: 1–3540 seconds).
+Recovery reports include the immutable pushed SHA only after remote read-back;
+a failed read-back stays UNKNOWN. The live Forgejo task probe remains a separate
+installed-path acceptance check.
+Existing-PR publication retains the verified receipt for both task jobs and
+attended PR triage jobs, bound to their live checkout.
 
 ## Explicit push destination
 

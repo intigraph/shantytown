@@ -8,7 +8,7 @@ from .forgejo import parse_remote
 
 
 def _git(*args):
-    return subprocess.run(['git', *args], capture_output=True, text=True, timeout=60)
+    return subprocess.run(['git', *args], capture_output=True, text=True, timeout=eph._push_timeout() if "push" in args else 60)
 
 
 def pr_binding(repo, pr, info):

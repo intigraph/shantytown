@@ -3127,7 +3127,18 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
 
 def _git(*args, cwd=None) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                          timeout=60)
+                          timeout=_push_timeout() if "push" in args else 60)
+
+
+def _push_timeout():
+    # Match repo push's hook allowance; a declared hook budget also needs time
+    # for transport. Never shorten a hook or disable it to fit the old 60s cap.
+    from .workspace import DEFAULT_PUSH_TIMEOUT
+    declared = os.environ.get("AEGIS_PREPUSH_LINT_TIMEOUT", "120")
+    value = int(declared)
+    if not 1 <= value <= 3540:
+        raise ValueError("pre-push lint timeout must be between 1 and 3540 seconds")
+    return max(DEFAULT_PUSH_TIMEOUT, value + 60)
 
 
 def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool:
@@ -3162,13 +3173,37 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git) -> str:
         ahead = git("-C", ws, "rev-list", "--count", f"{base}..HEAD")
         if ahead.returncode == 0 and ahead.stdout.strip() == "0":
             return ""
-        pushed = git("-C", ws, "push", "origin", f"HEAD:refs/heads/{branch}")
-    except (OSError, subprocess.SubprocessError) as exc:
+        head = git("-C", ws, "rev-parse", "HEAD")
+        if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
+            return f"branch {branch} NOT pushed: local HEAD unverified"
+        sha = head.stdout.strip()
+        pushed = git("-C", ws, "push", "origin", f"{sha}:refs/heads/{branch}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return f"branch {branch} NOT pushed ({type(exc).__name__}); work is local-only"
     if pushed.returncode:
         tail = " ".join((pushed.stderr or "").split())[-200:]
         return f"branch {branch} NOT pushed (git push exit {pushed.returncode}: {tail}); work is local-only"
-    return f"pushed {branch} to origin so the committed work is not local-only"
+    try:
+        remote = git("-C", ws, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+    except (OSError, subprocess.SubprocessError):
+        return f"branch {branch} publication UNKNOWN; read-back failed; inspect before retrying"
+    if remote.returncode or remote.stdout.split() != [sha, f"refs/heads/{branch}"]:
+        return f"branch {branch} publication UNKNOWN; remote SHA unverified; inspect before retrying"
+    rec["publication"] = {"branch": branch, "head": sha, "verified": True}
+    return f"pushed {branch} to origin at {sha}; remote SHA verified"
+
+
+def record_publication(root, name, receipt, workspace):
+    """Diagnostic receipt, fenced to this live job's repository and checkout."""
+    with lock(root):
+        rec = read(root, name)
+        if (not rec or not source_job(rec) or rec.get("state") not in (LIVE, LAUNCHING)
+                or rec.get("workspace") != str(workspace)
+                or not _SHA.fullmatch(receipt.get("head") or "")
+                or receipt.get("verified") is not True):
+            raise Refused("publication receipt is not bound to a live source-job checkout")
+        rec["publication"] = receipt
+        write(root, rec)
 
 
 def clear_ignored_cargo_targets(dest: Path, git=_git) -> list[str]:
