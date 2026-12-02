@@ -190,3 +190,110 @@ def test_pr_triage_names_bound_reads_and_keeps_direct_api_forbidden():
     assert '["st", "agent", "spawn", "--read"], decision="allow"' in rules
     assert 'pattern=["gh", "api"], decision="forbidden"' in rules
     assert 'review-comments' in eph._PR_TRIAGE and 'ci-run' in eph._PR_TRIAGE
+
+
+@pytest.fixture
+def discovery(bound):
+    rec, responses, calls, request = bound
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=20&page=1'] = {
+        'total_count': 1, 'workflow_runs': [responses['repos/owner/repo/actions/runs/34']]}
+    responses['repos/owner/repo/actions/runs/34/jobs?per_page=20&page=1'] = {
+        'total_count': 1, 'jobs': [dict(id=12, run_id=34, head_sha=SHA,
+                                      name='test', status='completed', conclusion='failure',
+                                      logs='DO NOT RETURN', arbitrary='SECRET')]}
+    return bound
+
+
+def test_exact_head_discovery_metadata_only(discovery):
+    rec, _, calls, request = discovery
+    body = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert body['complete'] and body['head_sha'] == SHA
+    assert body['runs'][0]['jobs'][0] == dict(id=12, name='test', status='completed', conclusion='failure')
+    assert not any(p.endswith('/logs') for p in calls)
+    assert 'SECRET' not in str(body)
+    assert calls[-1].endswith('/pulls/7')
+
+
+def test_discovery_foreign_requested_head(discovery):
+    rec, _, calls, request = discovery
+    with pytest.raises(eph.Refused, match='current job PR head'):
+        reads.read(rec, 'ci-runs', 'b'*40, request=request)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('collection', ['workflow_runs', 'jobs'])
+def test_discovery_pagination_bound(discovery, collection):
+    rec, responses, calls, request = discovery
+    key = next(k for k, v in responses.items() if isinstance(v, dict) and collection in v)
+    responses[key]['total_count'] = 21
+    with pytest.raises(eph.Refused, match='pagination'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+    assert not any('&page=2' in p for p in calls)
+
+
+@pytest.mark.parametrize('field,value', [('head_sha', 'b'*40),
+    ('repository', {'full_name':'foreign/repo'}), ('pull_requests', [])])
+def test_discovery_foreign_run_before_jobs(discovery, field, value):
+    rec, responses, calls, request = discovery
+    responses['repos/owner/repo/actions/runs/34'][field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+    assert not any('/jobs?' in p for p in calls)
+
+
+def test_discovery_foreign_job(discovery):
+    rec, responses, _, request = discovery
+    responses['repos/owner/repo/actions/runs/34/jobs?per_page=20&page=1']['jobs'][0]['head_sha']='b'*40
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+def test_discovery_forgejo_refused_before_github(discovery):
+    rec, _, calls, request = discovery
+    with pytest.raises(eph.Refused, match='foreign forge'):
+        reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request)
+    assert calls == []
+
+
+def test_discovery_head_movement_invalidates_result(discovery):
+    rec, responses, calls, request = discovery
+    def moving(path):
+        if path.endswith('/pulls/7') and calls:
+            return json.dumps({'head': {'sha':'b'*40}})
+        return request(path)
+    with pytest.raises(eph.Refused, match='head changed'):
+        reads.read(rec, 'ci-runs', SHA, request=moving)
+
+
+@pytest.mark.parametrize('payload', ['{', 'x'*65537])
+def test_discovery_transport_bounds(monkeypatch, payload):
+    import sys
+    original = subprocess.Popen
+    monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kw:
+                        original([sys.executable, '-c', 'import sys;sys.stdout.write('+repr(payload)+')'], **kw))
+    if len(payload) > 65536:
+        with pytest.raises(eph.Refused, match='byte bound'):
+            reads.bounded_get('fixed')
+    else:
+        assert reads.bounded_get('fixed') == payload
+
+
+def test_discovery_invalid_json_unknown(discovery):
+    rec, _, _, request = discovery
+    with pytest.raises(eph.Refused, match='malformed'):
+        reads.read(rec, 'ci-runs', SHA, request=lambda p: '{' if 'head_sha=' in p else request(p))
+
+
+def test_cli_discovery_kind(discovery, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, _, _, request = discovery
+    root = tmp_path / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(eph, 'read', lambda *a: rec)
+    original = reads.read
+    monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
+    assert _st(root, '--read', 'ci-runs', '--read-id', SHA) == cli.OK

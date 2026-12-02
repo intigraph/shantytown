@@ -697,6 +697,13 @@ A task job edits source, so it needs more than a review's sandbox:
 - **PR reads.** Attended source jobs bound to an existing PR may run
   `st agent spawn --read pr|pr-comments|reviews` or
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
+  Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
+  This GitHub read requires the job's own PR and current head, returns metadata only,
+  and rechecks the head before returning. It reads one page of at most 20 runs and
+  one page of at most 20 jobs per run (23 requests including PR checks), with a
+  five-second deadline and 64 KiB per response, and 256 KiB total discovery metadata.
+  Incomplete pages, exceeded bounds and unproved bindings yield UNKNOWN; no logs
+  or general API access are granted. Foreign forge records are refused.
   For a CI job, use `st agent spawn --read ci-log --read-id <numeric-job-id>`.
   The controller builds explicit GET requests from the live job record, with
   no caller-supplied repository, API path, method, body or transport flags.
