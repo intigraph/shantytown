@@ -3065,6 +3065,8 @@ def _launch_refused(a, why) -> int:
     unchanged; the recorded copy is one line, redacted and bounded.
     """
     print(f"  refused: {why}", file=sys.stderr)
+    from .fleet_governor import CapacityWait
+    a._capacity_wait = why if isinstance(why, CapacityWait) else None
     a._startup_failure = _bounded_cause(why, _LAUNCH_REFUSAL_LEDGER_MAX)
     return REFUSED
 
@@ -4341,6 +4343,8 @@ def _spawn_governor_refusal(a, card) -> str:
     crew relaunch: an ephemeral job is optional work, and launching one we
     cannot account for is exactly the unsupervised spend this feature forbids."""
     try:
+        if refusal := _account_launch_refusal(a, card):
+            return refusal
         cfg, governors = _governors(a)
         if not governors:
             return ""
@@ -4356,8 +4360,8 @@ def _spawn_governor_refusal(a, card) -> str:
                                      governors, a.root)
             key = lane if lane in governors else "base"
             if live.get(key, 0) >= cap:
-                return (f"governor lane {key} is at its cap ({live.get(key, 0)}/{cap} "
-                        "live); refused, not queued")
+                from .fleet_governor import CapacityWait
+                return CapacityWait(f"account cap {key} {live.get(key, 0)}/{cap}")
         return ""
     except Exception as exc:  # noqa: BLE001
         return f"governor admission could not be established ({type(exc).__name__})"
@@ -4509,7 +4513,7 @@ def _spawn_keep_pane(a, panes, session, name):
     return path
 
 
-def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
+def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
@@ -4554,12 +4558,12 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
                                persist_event=events.persist,
                                comment=_spawn_item_comment(a),
                                schedule_teardown=schedule, now=time.time(),
-                               card_of=card_of, is_up=is_up, wake=wake,
+                               card_of=card_of, is_up=is_up, wake=wake if wake_result else None,
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
     if drain and not detached:
-        eph.kick_drain(a.root)
+        eph.account_slot_released(a.root)
     # A synchronous teardown has rewritten the ledger; hand back what it says.
     return (rec if detached else eph.read(a.root, name) or rec), problems
 
@@ -5102,6 +5106,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             if refusal := _spawn_governor_refusal(a, probe):
+                from .fleet_governor import CapacityWait
+                if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
+                        and recruiter_scope is None and recruitment is None):
+                    if ticket is not None:
+                        eph.release(a.root, ticket["id"])
+                        a._ticket_requeued = True
+                        return OK
+                    return _spawn_enqueue(a, req, policy, actor, refusal)
                 raise eph.Refused(refusal)
             if policy.review_enqueue_enabled and eph.attended_review(rec):
                 from . import review_enqueue
@@ -5249,6 +5261,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 return REFUSED
         a._startup_delivered = False
         a._startup_failure = ""
+        a._startup_unverified = False
+        a._capacity_wait = None
         if recruitment is not None:
             try:
                 recruitment.recheck(req, uid_launch, existing=True)
@@ -5261,6 +5275,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                       type(error).__name__ + ')', file=sys.stderr)
                 return REFUSED
         rc = _launch(a, card, panes, _runtime(a, panes))
+        if rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         str(a._capacity_wait), unverified=False)
+        if (not a._startup_delivered and getattr(a, "_startup_unverified", False)
+                and not (ticket or {}).get("submission_retry")
+                and recruitment is None and recruiter_scope is None and not a.retry):
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         a._startup_failure, unverified=True)
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).
@@ -5278,6 +5300,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   "ended and reported", file=sys.stderr)
             return CANNOT_TELL
         eph.mark_live(a.root, rec["name"])
+        if ticket is not None:
+            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}")
         print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
               f"({rec['harness']}), reports to {rec['administrator']}, "
               f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}")
@@ -5289,6 +5313,42 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             a._ticket_refused = str(e)
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
+
+
+def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
+    from . import ephemeral as eph
+    _spawn_end(a, rec["name"], "failed", why, "launch requeued",
+               detached=False, drain=False, wake_result=False)
+    if ((eph.read(a.root, rec["name"]) or {}).get("state") != eph.DONE
+            or _panes(a).exists("st-" + rec["name"])):
+        raise eph.Refused("failed launch teardown is unproved; no replacement queued")
+    priority = a.priority
+    if priority is None:
+        try:
+            from .work_item import exact
+            priority = exact(_tracker(a), req.item).priority
+        except Exception:  # noqa: BLE001 — unreadable priority sorts last
+            priority = None
+    replacement = eph.ticket_for(req, harness=rec["harness"], priority=priority,
+                                 requester=actor, now=time.time())
+    if ticket is not None:
+        replacement.update({k: v for k, v in ticket.items()
+                            if k not in ("id", "state", "claimed_by", "claimed_at")})
+    for attr, key in (("_validated_main_red", "main_red_event"),
+                      ("_validated_thread", "external_thread")):
+        if getattr(a, attr, None) is not None:
+            replacement[key] = getattr(a, attr)
+            replacement["request_id"] = req.request_id
+    replacement["despite_live"] = (rec.get("despite_live") or {}).get("reason")
+    if unverified:
+        replacement["submission_retry"] = True
+    with eph.lock(a.root):
+        eph.enqueue(a.root, replacement)
+    a._ticket_requeued = True
+    position = next(n for n, t in enumerate(eph.tickets(a.root), 1) if t["id"] == replacement["id"])
+    print(f"  queued #{position} {replacement['id']}: {req.job} on {req.item} ({why})")
+    eph.account_slot_released(a.root)
+    return OK
 
 
 def _spawn_job_prompt(rec):
@@ -5399,7 +5459,7 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
         return OK
     eph.enqueue(a.root, ticket)
     print(f"  QUEUED {ticket['id']}: {req.job} on {req.item} (P{p}, {ticket['harness']}, "
-          f"{ticket['track']}), position {ahead + 1} by priority; "
+          f"{ticket['track']}), queued #{ahead + 1} by priority; "
           f"{over}. It launches when a job ends; `st agent spawn --list` shows the queue.")
     return OK
 
@@ -5819,6 +5879,20 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
     print(f"  pending {label}: {why}; offered again next drain", file=sys.stderr)
 
 
+def _spawn_queue_notice(a, ticket, message):
+    from . import ephemeral as eph
+    if not eph.claim_queue_notice(a.root, ticket["id"]):
+        return
+    from .events import FilesEvents
+    FilesEvents(Path(a.root) / "events").persist(
+        to=ticket["requester"], frm="spawn-queue", reason="spawn queue",
+        rose=False, item=ticket["item"], item_status=None, detail=message,
+        key=f"spawn-queue:{ticket['id']}")
+    _cards, _up, wake = _spawn_result_route(a, _panes(a))
+    if wake is not None and ticket.get("requester") != "operator":
+        wake(ticket["requester"], f"[st spawn queue] {message}")
+
+
 def _spawn_drain(a, policy) -> int:
     """Launch queued tickets while slots are free (aegis-cui). Run by the job
     end paths through eph.kick_drain; there is no poller. Each ticket goes
@@ -5864,6 +5938,8 @@ def _spawn_drain(a, policy) -> int:
                                            skip=frozenset(seen))
         for note in notes:
             print(f"  queue: {note}", file=sys.stderr)
+        for dropped in eph.dropped(a.root, time.time()):
+            _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if ticket is None or ticket["id"] in seen:
             return rc
         seen.add(ticket["id"])
@@ -5904,6 +5980,8 @@ def _spawn_drain(a, policy) -> int:
                                                      or f"spawn returned {out}")
                 print(f"  queue: {eph.drop(a.root, ticket['id'], why, time.time())}",
                       file=sys.stderr)
+        for dropped in eph.dropped(a.root, time.time()):
+            _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if out != OK:
             rc = out
 
@@ -7108,6 +7186,7 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 if marker in screen:
                     break
     except Exception as e:  # noqa: BLE001 -- keep the pointers as the recovery
+        a._startup_unverified = isinstance(e, PaneSubmissionUnverified)
         a._startup_failure = f"startup delivery failed ({type(e).__name__}: {str(e)[:120]})"
         print(f"  ⚠ startup inbox delivery failed for {card.name} "
               f"({type(e).__name__}: {str(e)[:100]}); {len(unread)} pointer(s) "
@@ -7874,6 +7953,8 @@ def _stop_locked(a) -> int:
     # let `st crew` report `current` for the settings of a process that no longer
     # exists — a clean bill of health for nobody.
     _launches(a).forget(a.agent)
+    from . import ephemeral as eph
+    eph.account_slot_released(a.root)
     # RECORD THE INTENT (GitHub #29). This is the only place st learns that a pane
     # went down BECAUSE SOMEBODY DECIDED SO. Without it the drain and the roster
     # read a deliberate shutdown and a crash identically, and the measured

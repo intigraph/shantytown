@@ -555,6 +555,7 @@ QUEUED, CLAIMED = "queued", "claimed"
 MAX_RECOVERIES = 1
 #: How long a dropped ticket stays on --list.
 DROPPED_VISIBLE_S = 24 * 3600
+QUEUE_TTL_S = 24 * 3600
 #: Priority a ticket sorts at when neither --priority nor the item gave one:
 #: after every real tracker priority (0 is the highest, bd's convention).
 UNRANKED = 99
@@ -602,7 +603,8 @@ def enqueue(root, ticket: dict) -> None:
 
 def _order(t: dict):
     p = t.get("priority")
-    return (p if isinstance(p, int) else UNRANKED, t.get("enqueued_at") or 0, t["id"])
+    return (p if isinstance(p, int) else UNRANKED,
+            0 if t.get("submission_retry") else 1, t.get("enqueued_at") or 0, t["id"])
 
 
 def tickets(root) -> list[dict]:
@@ -878,6 +880,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
             else:
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
+    for t in tickets(root):
+        if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:
+            lines.append(drop(root, t["id"], "expired after 24h", now))
     pool = pool_state(root)
     if pool["paused"] or pool["draining"]:
         return None, lines + [pool_refusal(pool) + "; nothing launched"]
@@ -953,6 +958,39 @@ def kick_drain(root, *, source=None) -> bool:
                      start_new_session=True, stdin=subprocess.DEVNULL, cwd=str(root),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     return True
+
+
+def claim_queue_notice(root, tid):
+    """Reserve delivery before sending; an uncertain send must never be resent."""
+    with lock(root):
+        path = ledger_dir(root) / "queue-notices" / tid
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x"):
+                pass
+        except FileExistsError:
+            return False
+    return True
+
+
+def account_slot_released(root, *, source=None):
+    """Fan out a release event to configured hosts, without a timer or retry loop."""
+    import shlex
+    from . import config
+    if source is None:
+        kick_drain(root)
+    else:
+        kick_drain(root, source=source)
+    cfg = config.load(root)
+    for peer in cfg.host_peers.values():
+        if peer.name == cfg.host_name:
+            continue
+        command = ('PATH="$HOME/.local/bin:$PATH" st --root '
+                   + shlex.quote(peer.root) + ' agent spawn --drain')
+        subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                          '--', peer.ssh, command], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
 
 
 def render_tickets(ts: list[dict], now: float) -> list[str]:
@@ -3515,7 +3553,7 @@ def main(argv: list[str] | None = None) -> int:
     panes = Tmux(socket=declared_socket(a.root))
     teardown(a.root, a.name, kill_session=panes.kill_session)
     # The report path's slot frees HERE, after the pane is gone (aegis-cui).
-    kick_drain(a.root, source=a.name)
+    account_slot_released(a.root, source=a.name)
     return 0
 
 
