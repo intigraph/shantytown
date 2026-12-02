@@ -209,6 +209,13 @@ def read(root, agent, session, *, now=None, expected_cut=None):
         digest = value.pop('payload_digest', None)
         if digest != _digest(value):
             return unknown('projection digest mismatch')
+        # A digest identifies bytes; it does not validate the report schema.
+        report = value.get('report')
+        if (not isinstance(report, dict)
+                or report.get('status') not in ('OBSERVED', 'UNKNOWN')
+                or not isinstance(report.get('contexts'), list)
+                or any(not isinstance(context, dict) for context in report['contexts'])):
+            return unknown('projection report malformed')
         captured = value['captured_at']
         age = (time.time() if now is None else now) - captured
         if not math.isfinite(age) or age < -1 or age > MAX_AGE:

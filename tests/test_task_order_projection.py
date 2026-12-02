@@ -201,3 +201,18 @@ def test_duplicate_fields_and_nested_malformed_json_are_unknown(job):
     for raw in ['{"schema":1,"schema":1}', '{"a":'+'['*1500+'0'+']'*1500+'}']:
         path.write_text(raw)
         assert p.read(job,AGENT,'s1')['contexts']==[]
+
+
+@pytest.mark.parametrize('report', [[], {'status': 'OBSERVED', 'contexts': 'PASS'},
+                                  {'status': 'OBSERVED', 'contexts': [None]}])
+def test_malformed_report_is_unknown_even_with_matching_digest(job, report):
+    evidence(job)
+    value = envelope(job)
+    value['report'] = report
+    value.pop('payload_digest')
+    value['payload_digest'] = p._digest(value)
+    path = job / 'task-order-projections' / f'{AGENT}.json'
+    path.write_text(json.dumps(value))
+    result = p.read(job, AGENT, 's1')
+    assert result['status'] == 'UNKNOWN'
+    assert result['contexts'] == []
