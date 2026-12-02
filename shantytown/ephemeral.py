@@ -3297,6 +3297,11 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         rec["settings_teardown"] = retire_settings(root, rec)
         rec["torn_down_at"] = time.time() if now is None else now
         write(root, rec)
+    from .task_order_projection import retire
+    try:
+        retire(root, name)
+    except (OSError, ValueError):
+        pass  # Terminal ledger already prevents reads; cleanup is best effort.
     # Review of #758: run locks were never removed and piled up in the ledger
     # dir. The run has ended by now; a late step would only recreate it.
     try:

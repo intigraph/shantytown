@@ -180,46 +180,50 @@ def report(root, since_epoch=0, agent=None):
 
 
 def _report_store(p, since_epoch, agent, base):
-    from .task_order_observation import supplemental
     with sqlite3.connect(p.absolute().as_uri() + '?mode=ro', uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {'task_contexts', 'task_order_events'} <= tables:
-            return base
-        contexts = conn.execute('SELECT * FROM task_contexts WHERE ts>=? ORDER BY ts',
-                                (since_epoch,)).fetchall()
-        base['unbound_events'] = conn.execute(
-            'SELECT count(*) FROM task_order_events WHERE ts>=? AND context_id IS NULL '
-            'AND kind!=? AND (? IS NULL OR agent=?)',
-            (since_epoch, 'boundary_start', agent, agent)).fetchone()[0]
-        evidence = []
-        for ctx in contexts:
-            if agent and ctx['agent'] != agent:
-                continue
-            rows = conn.execute('SELECT ts,kind FROM task_order_events WHERE context_id=? '
-                                'ORDER BY ts', (ctx['id'],)).fetchall()
-            reads = [r['ts'] for r in rows if r['kind'] == 'read_completed']
-            material = [r['ts'] for r in rows if r['kind'] == 'material_start']
-            ambiguous = [r['ts'] for r in rows if r['kind'] == 'ambiguous_start']
-            missing = any(r['kind'] in ('missing_start', 'capture_error') for r in rows)
-            verdict, reason = 'UNKNOWN', 'no definite material action observed'
-            if not ctx['paired_start'] or missing:
-                reason = 'capture incomplete or start unpaired'
-            elif not reads:
-                reason = 'no successful task-matched MCP read observed'
-            elif material:
-                if ambiguous and min(ambiguous) <= min(reads):
-                    reason = 'an earlier operation may have acted or read outside this instrument'
-                elif min(reads) < min(material):
-                    verdict, reason = 'PASS', 'read completed before first definite action start'
-                else:
-                    verdict, reason = 'FAIL', 'definite action started before first recorded read completed'
-            base['contexts'].append({**dict(ctx), 'verdict': verdict, 'reason': reason,
-                                     'reads': len(reads), 'first_read': min(reads) if reads else None,
-                                     'first_material_action': min(material) if material else None})
-            evidence.append(rows)
-        base.update(supplemental(base['contexts'], evidence))
-        base['status'] = 'OBSERVED' if base['contexts'] else 'UNKNOWN'
+        return report_connection(conn, since_epoch, agent, base)
+
+
+def report_connection(conn, since_epoch, agent, base):
+    from .task_order_observation import supplemental
+    conn.row_factory = sqlite3.Row
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {'task_contexts', 'task_order_events'} <= tables:
+        return base
+    contexts = conn.execute('SELECT * FROM task_contexts WHERE ts>=? ORDER BY ts',
+                            (since_epoch,)).fetchall()
+    base['unbound_events'] = conn.execute(
+        'SELECT count(*) FROM task_order_events WHERE ts>=? AND context_id IS NULL '
+        'AND kind!=? AND (? IS NULL OR agent=?)',
+        (since_epoch, 'boundary_start', agent, agent)).fetchone()[0]
+    evidence = []
+    for ctx in contexts:
+        if agent and ctx['agent'] != agent:
+            continue
+        rows = conn.execute('SELECT ts,kind FROM task_order_events WHERE context_id=? '
+                            'ORDER BY ts', (ctx['id'],)).fetchall()
+        reads = [r['ts'] for r in rows if r['kind'] == 'read_completed']
+        material = [r['ts'] for r in rows if r['kind'] == 'material_start']
+        ambiguous = [r['ts'] for r in rows if r['kind'] == 'ambiguous_start']
+        missing = any(r['kind'] in ('missing_start', 'capture_error') for r in rows)
+        verdict, reason = 'UNKNOWN', 'no definite material action observed'
+        if not ctx['paired_start'] or missing:
+            reason = 'capture incomplete or start unpaired'
+        elif not reads:
+            reason = 'no successful task-matched MCP read observed'
+        elif material:
+            if ambiguous and min(ambiguous) <= min(reads):
+                reason = 'an earlier operation may have acted or read outside this instrument'
+            elif min(reads) < min(material):
+                verdict, reason = 'PASS', 'read completed before first definite action start'
+            else:
+                verdict, reason = 'FAIL', 'definite action started before first recorded read completed'
+        base['contexts'].append({**dict(ctx), 'verdict': verdict, 'reason': reason,
+                                 'reads': len(reads), 'first_read': min(reads) if reads else None,
+                                 'first_material_action': min(material) if material else None})
+        evidence.append(rows)
+    base.update(supplemental(base['contexts'], evidence))
+    base['status'] = 'OBSERVED' if base['contexts'] else 'UNKNOWN'
     return base
 
 

@@ -549,9 +549,11 @@ def capture(root: Path, payload: dict) -> None:
     conn = _db(root)
     try:
         from . import task_order
+        capture_ok = True
         try:
             task_order.capture(conn, payload, now, agent)
         except Exception:
+            capture_ok = False
             # Optional ordering evidence must never suppress legacy statistics.
             # Do not print exception values: hook input may contain credentials.
             try:
@@ -576,6 +578,7 @@ def capture(root: Path, payload: dict) -> None:
                 pass
         if hook in ("PreToolUse", "PostToolUseFailure"):
             conn.commit()
+            _publish_task_order(root, conn, payload, agent, capture_ok)
             return
         if hook == "PostToolUse" or payload.get("tool_name"):
             # Inspect RESULT CONTENT, not command text. The five motivating
@@ -613,10 +616,28 @@ def capture(root: Path, payload: dict) -> None:
                     (session, agent, inp, out, now),
                 )
         conn.commit()
+        _publish_task_order(root, conn, payload, agent, capture_ok)
     finally:
         conn.close()
     _maybe_export(root, agent)
 
+
+
+def _publish_task_order(root, conn, payload, agent, capture_ok):
+    from .ephemeral import is_ephemeral_name
+    if not is_ephemeral_name(agent):
+        return
+    from . import task_order_projection as projection
+    try:
+        projection.publish(root, conn, payload, agent, capture_ok=capture_ok)
+    except Exception:
+        # A publication fault cannot undo committed evidence or expose payloads.
+        # Invalidate an older cut if possible; otherwise it expires in five seconds.
+        try:
+            projection.invalidate(root, agent)
+        except Exception:
+            pass
+        print("task-order projection UNKNOWN", file=sys.stderr)
 
 
 def last_activity(root: Path, *, kind: str | None = None) -> dict[str, float] | None:

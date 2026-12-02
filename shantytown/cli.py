@@ -3288,7 +3288,10 @@ def _run_command(a) -> int:
                 print(task_order.marker(a.begin_task))
                 print("The tool hook records this declaration; use --task-order to verify.")
                 return 0
-            data = task_order.report(a.root, time.time() - a.since * 3600, a.agent)
+            from .task_order_projection import for_job
+            data = for_job(a.root, a.agent)
+            if data is None:
+                data = task_order.report(a.root, time.time() - a.since * 3600, a.agent)
             print(json.dumps(data, indent=2))
             return 0
         if a.graph:
@@ -3579,6 +3582,13 @@ def _launched_now(a, card_name: str, settings_path=None) -> None:
     _stops(a).forget(card_name)
     from .owned_work import OwnedWork
     OwnedWork(a.root).launch(card_name)
+    from .ephemeral import is_ephemeral_name
+    if is_ephemeral_name(card_name):
+        from .task_order_projection import initialize
+        try:
+            initialize(a.root, card_name)
+        except (OSError, ValueError):
+            print("task-order projection initialization UNKNOWN", file=sys.stderr)
     _owned_work_publish(a, agents={card_name})
     agent_hold.clear(a.root, card_name)
 
