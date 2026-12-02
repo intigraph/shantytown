@@ -320,6 +320,85 @@ def test_no_route_readers_means_the_administrator(tmp_path):
     assert eph.result_recipient(rec, card_of=boom, is_up=lambda c: True)[0] == "boss"
 
 
+def test_an_automation_job_result_goes_to_the_items_live_assignee(tmp_path):
+    """aegis-0dh5, 2026-12-02: 1538/1648 results went to the administrator,
+    mostly spawned_by "operator", and drained ~35 h late at its next stop. The
+    item's live crew assignee owns the outcome: event AND live wake to it."""
+    rec = _rec(tmp_path, spawned_by="operator", item="it-7")
+    eph.record_result(tmp_path, rec["name"], "done", "", "report", NOW)
+    events = FilesEvents(tmp_path / "events")
+    card_of, is_up = _route({"owner": _Card("owner", "lead")}, {"owner"})
+    woke, asked = [], []
+    def assignee_of(item):
+        asked.append(item)
+        return "owner"
+    problems = eph.notify(eph.read(tmp_path, rec["name"]), persist_event=events.persist,
+                          comment=lambda *a: None, card_of=card_of, is_up=is_up,
+                          wake=lambda n, t: woke.append(n) or True, assignee_of=assignee_of)
+    assert problems == [] and asked == ["it-7"] and woke == ["owner"]
+    (ev,) = events.pending("owner")
+    assert not ev.rose
+    assert events.pending("boss") == []
+
+
+@pytest.mark.parametrize("spawner,assignee,cards,up", [
+    ("operator", "owner", {"owner": _Card("owner", "lead")}, set()),        # assignee down
+    ("operator", None, {}, set()),                                                # unassigned pool item
+    ("operator", "stiwi", {}, set()),                                             # not a crew card
+    ("operator", "boss", {"boss": _Card("boss", "lead")}, {"boss"}),              # assignee is the admin
+    ("operator", "gone", {"gone": _Card("gone", "lead", retired="x")}, {"gone"}), # retired
+    ("boss", "owner", {"owner": _Card("owner", "lead")}, {"owner"}),      # admin is waiting
+])
+def test_no_live_crew_assignee_keeps_the_administrator(tmp_path, spawner, assignee, cards, up):
+    rec = _rec(tmp_path, spawned_by=spawner)
+    card_of, is_up = _route(cards, up)
+    assert eph.result_recipient(rec, card_of=card_of, is_up=is_up,
+                                assignee_of=lambda i: assignee) == ("boss", "")
+
+
+def test_an_unreadable_tracker_keeps_the_administrator(tmp_path):
+    rec = _rec(tmp_path, spawned_by="operator")
+    card_of, is_up = _route({"owner": _Card("owner", "lead")}, {"owner"})
+    boom = lambda i: (_ for _ in ()).throw(OSError("tracker down"))
+    assert eph.result_recipient(rec, card_of=card_of, is_up=is_up, assignee_of=boom) == ("boss", "")
+
+
+def test_a_down_spawner_hands_off_to_the_live_assignee_and_says_so(tmp_path):
+    rec = _rec(tmp_path, spawned_by="ellie")
+    card_of, is_up = _route({"ellie": _Card("ellie", "lead"),
+                             "owner": _Card("owner", "lead")}, {"owner"})
+    to, why = eph.result_recipient(rec, card_of=card_of, is_up=is_up,
+                                   assignee_of=lambda i: "owner")
+    assert to == "owner" and "spawner ellie is down; routed to item assignee owner" in why
+
+
+def test_a_live_spawner_still_wins_over_the_assignee(tmp_path):
+    rec = _rec(tmp_path, spawned_by="ellie")
+    card_of, is_up = _route({"ellie": _Card("ellie", "lead"),
+                             "owner": _Card("owner", "lead")}, {"ellie", "owner"})
+    assert eph.result_recipient(rec, card_of=card_of, is_up=is_up,
+                                assignee_of=lambda i: "owner") == ("ellie", "")
+
+
+def test_cli_assignee_reader_reads_the_exact_item(monkeypatch):
+    from shantytown import cli
+
+    class _Item:
+        def __init__(self, id, assignee):
+            self.id, self.assignee = id, assignee
+
+    class _Tracker:
+        def get(self, item_id):
+            return _Item(item_id, "owner" if item_id == "aegis-1" else "")
+    monkeypatch.setattr(cli, "_tracker", lambda a: _Tracker())
+    assignee_of = cli._spawn_item_assignee(object())
+    assert assignee_of("aegis-1") == "owner"
+    assert assignee_of("aegis-2") is None
+    assert assignee_of(None) is None
+    with pytest.raises(ValueError):
+        assignee_of("../etc")
+
+
 def test_the_live_wake_never_carries_the_agents_summary(tmp_path):
     """eph-review-8dbf96: the wake is signed by st, so it must hold only what st
     wrote. A PR-shaped summary reaches the event, never the signed pane line."""

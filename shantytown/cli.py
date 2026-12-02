@@ -4421,6 +4421,19 @@ def _spawn_item_comment(a):
     return comment
 
 
+def _spawn_item_assignee(a):
+    """assignee_of for eph.notify (aegis-0dh5): the job's item owner, read by
+    exact ID when the result is routed. Built lazily so an unreachable tracker
+    costs only this leg; eph.result_recipient treats a raise as UNKNOWN."""
+    from .work_item import exact
+
+    def assignee_of(item_id):
+        if not item_id:
+            return None
+        return getattr(exact(_tracker(a), item_id), "assignee", None) or None
+    return assignee_of
+
+
 def _spawn_result_route(a, panes):
     """The readers eph.notify routes a job's result with (aegis-0dh5): the
     spawner's card, whether its pane is live, and a live wake into that pane.
@@ -4529,7 +4542,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
                                persist_event=events.persist,
                                comment=_spawn_item_comment(a),
                                schedule_teardown=schedule, now=time.time(),
-                               card_of=card_of, is_up=is_up, wake=wake)
+                               card_of=card_of, is_up=is_up, wake=wake,
+                               assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
     if drain and not detached:
