@@ -989,10 +989,24 @@ class IdleFleetAlerter:
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
             return []
+        current_items = {}
+
+        def item_current(worker, item):
+            if item not in current_items:
+                try:
+                    current_items[item] = feed_check.bd_show(
+                        feed_check.bd_cwd(self._reg), item,
+                        root=self._shanty_root, reg=self._reg)
+                except Exception as exc:
+                    self._log(f"haul: recovery item {item} unavailable ({exc!r})")
+                    current_items[item] = {}
+            row = current_items[item]
+            return (row.get("status") in ("open", "in_progress")
+                    and (row.get("assignee") or "").split("/")[-1] == worker)
         try:
             recoveries = self._audit.recoveries(
                 window_id, threshold=self._unacked_threshold,
-                receipt_workers=receipt_workers,
+                receipt_workers=receipt_workers, item_current=item_current,
                 page=lambda message: self._push(self._reg, self._panes, message))
         except Exception as exc:
             self._log(f"haul: recovery evidence unavailable ({exc!r})")

@@ -64,7 +64,8 @@ def codex_turn_starts(session_root: Path, *, max_age_s: float = 3600,
 
 class FeedAudit:
     def __init__(self, root: Path, *, window_id=None):
-        self.path = Path(root) / "logs" / "feed-audit.jsonl"
+        self.root = Path(root)
+        self.path = self.root / "logs" / "feed-audit.jsonl"
         self._window_id = window_id
 
     def begin(self) -> str:
@@ -113,6 +114,18 @@ class FeedAudit:
     def new_serve(self) -> str:
         return uuid.uuid4().hex
 
+    def _current_lifecycle(self, row):
+        from .stopped import FilesStops
+        worker = row.get("worker", "")
+        if FilesStops(self.root / "stopped").get(worker) is not None:
+            return False
+        # Launch stamps are rewritten atomically on every explicit relaunch.
+        stamp = self.root / "launched" / f"{worker}.json"
+        try:
+            return float(row.get("at", 0)) >= stamp.stat().st_mtime
+        except FileNotFoundError:
+            return True
+
     def reconcile_turn_starts(self, receipts: set[tuple[str, str]], *, now=None,
                               timeout_s: float = 30.0, receipt_workers=None) -> list[str]:
         """Advance input_sent serves from Codex evidence; name timed-out serves."""
@@ -132,6 +145,8 @@ class FeedAudit:
         for serve_id, row in latest.items():
             state = row.get("state")
             worker = row.get("worker", "")
+            if not self._current_lifecycle(row):
+                continue
             if receipt_workers is not None and worker not in receipt_workers:
                 continue
             if state == "input_sent" and (serve_id, worker) in receipts:
@@ -173,7 +188,8 @@ class FeedAudit:
                 rows.append(row)
         return rows
 
-    def recoveries(self, window_id, *, page, threshold=2, receipt_workers=None):
+    def recoveries(self, window_id, *, page, threshold=2, receipt_workers=None,
+                   item_current=None):
         """Retain failures until a matching turn, independent of idle census resets.
 
         A child delivery consumes its parent's retry exactly once. A failed child
@@ -185,9 +201,17 @@ class FeedAudit:
         pending = {}
         retried = set()
         paged = set()
-        for row in self.rows():
+        rows = self.rows()
+        last_turn = {}
+        for row in rows:
+            if row.get("state") in ("turn_started", "late_turn_started"):
+                worker = row.get("worker", "")
+                last_turn[worker] = max(last_turn.get(worker, 0), row["at"])
+        for row in rows:
             worker = row.get("worker", "")
             if (not worker or is_ephemeral_name(worker)
+                    or not self._current_lifecycle(row)
+                    or row.get("at", 0) < last_turn.get(worker, 0)
                     or (receipt_workers is not None and worker not in receipt_workers)):
                 continue
             state = row.get("state")
@@ -198,25 +222,36 @@ class FeedAudit:
                 pending.pop(worker, None)
                 paged.discard(worker)
             elif state == START_UNACKNOWLEDGED:
+                if item_current is not None and not item_current(worker, row.get("item", "")):
+                    continue
                 failures.setdefault(worker, {})[row["serve_id"]] = row
                 pending[worker] = row
             elif state == "unacked_paged":
                 paged.add(worker)
         for worker, serves in failures.items():
             if len(serves) >= threshold and worker not in paged:
-                item = next(reversed(serves.values())).get("item", "")
-                if page(f"START_UNACKNOWLEDGED: {worker}; item {item}; "
-                        f"serve_ids {', '.join(serves)}") is not None:
+                latest = next(reversed(serves.values()))
+                item = latest.get("item", "")
+                first = min(row["at"] for row in serves.values())
+                from datetime import datetime, timezone
+                since = datetime.fromtimestamp(first, timezone.utc).isoformat()
+                summary = (f"START_UNACKNOWLEDGED: {worker}: {len(serves)} serves "
+                           f"since {since}; latest item {item} "
+                           f"(serve {latest['serve_id']})")
+                if page(summary) is not None:
                     self.record(window_id, leg="recovery", worker=worker,
                                 item=item, state="unacked_paged", acted_on=True,
-                                reason=", ".join(serves))
+                                reason=summary)
         return {w: row for w, row in pending.items()
                 if row["serve_id"] not in retried}
 
     def metrics(self):
+        from .stopped import FilesStops
+        stops = FilesStops(self.root / "stopped")
         counts = {}
         for row in self.rows():
-            if row.get("state") == START_UNACKNOWLEDGED:
+            if (row.get("state") == START_UNACKNOWLEDGED
+                    and stops.get(row.get("worker", "")) is None):
                 worker = row.get("worker", "")
                 counts.setdefault(worker, set()).add(row["serve_id"])
         return ''.join('st_feed_start_unacknowledged_total{worker='
