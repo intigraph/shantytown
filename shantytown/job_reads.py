@@ -4,7 +4,7 @@ import subprocess
 
 from . import ephemeral as eph
 
-KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-run', 'ci-log')
+KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log')
 
 
 def get(path):
@@ -29,11 +29,15 @@ def read(rec, kind, identifier=None, *, request=get):
     if kind in ('ci-log', 'ci-run'):
         if not re.fullmatch(r'[1-9][0-9]*', identifier or ''):
             raise eph.Refused(f'{kind} requires a numeric id')
-    elif kind == 'commit':
+    elif kind in ('commit', 'ci-runs'):
         if not eph._SHA.fullmatch(identifier or ''):
-            raise eph.Refused('commit requires a full PR head SHA')
+            raise eph.Refused(f'{kind} requires a full PR head SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
+    if rec.get('forge', 'github') != 'github':
+        raise eph.Refused('job reads support GitHub only; foreign forge is not admitted')
+    if kind == 'ci-runs' and request is get:
+        request = bounded_get
     repo, pr = rec['repo'], rec['pr']
     prefix = f'repos/{repo}'
     body = request(f'{prefix}/pulls/{pr}')
@@ -43,6 +47,10 @@ def read(rec, kind, identifier=None, *, request=get):
             or (head.get('repo') or {}).get('full_name') != repo
             or not eph._SHA.fullmatch(head.get('sha') or '')):
         raise eph.Refused('PR repository/head binding is unproved; forks are not admitted')
+    if kind == 'ci-runs':
+        if identifier != head['sha']:
+            raise eph.Refused('CI discovery is not the current job PR head')
+        return discover(prefix, repo, pr, identifier, request)
     if kind == 'pr':
         return body
     if kind == 'commit':
@@ -79,3 +87,107 @@ def read(rec, kind, identifier=None, *, request=get):
                 'review-comments': f'{prefix}/pulls/{pr}/comments',
                 'reviews': f'{prefix}/pulls/{pr}/reviews'}[kind]
     return request(path)
+
+
+def discover(prefix, repo, pr, head, request):
+    """One page per collection; exhausted bounds are UNKNOWN, never absence.
+
+    Run metadata must prove own-PR binding before any job metadata is read.
+    Only selected metadata is returned: logs and arbitrary URLs are not reads.
+    """
+    import json
+    limit = 20
+    budget = 256 * 1024
+
+    def page(path, key):
+        nonlocal budget
+        raw = request(path)
+        budget -= len(raw.encode('utf-8'))
+        if budget < 0:
+            raise eph.Refused('CI discovery byte bound exhausted; response UNKNOWN')
+        try:
+            body = json.loads(raw)
+        except (ValueError, TypeError):
+            raise eph.Refused('CI discovery malformed; response UNKNOWN') from None
+        rows = body.get(key) if isinstance(body, dict) else None
+        total = body.get('total_count') if isinstance(body, dict) else None
+        if (not isinstance(rows, list) or type(total) is not int or total < 0
+                or total > limit or len(rows) != total):
+            raise eph.Refused('CI discovery pagination incomplete or bound exhausted; response UNKNOWN')
+        return rows
+
+    def numeric(value):
+        if type(value) is not int or value < 1:
+            raise eph.Refused('CI discovery identity unproved; response UNKNOWN')
+        return value
+
+    def label(value):
+        if value is not None and (not isinstance(value, str) or len(value) > 256):
+            raise eph.Refused('CI discovery metadata malformed; response UNKNOWN')
+        return value
+
+    runs = page(f'{prefix}/actions/runs?head_sha={head}&per_page={limit}&page=1', 'workflow_runs')
+    output = []
+    for run in runs:
+        if (not isinstance(run, dict) or run.get('head_sha') != head
+                or (run.get('repository') or {}).get('full_name') != repo
+                or (run.get('head_repository') or {}).get('full_name') != repo
+                or not any(isinstance(p, dict) and p.get('number') == pr
+                           for p in run.get('pull_requests', []))):
+            raise eph.Refused('CI discovery run is not bound to this repository and PR head')
+        run_id = numeric(run.get('id'))
+        jobs = page(f'{prefix}/actions/runs/{run_id}/jobs?per_page={limit}&page=1', 'jobs')
+        projected = []
+        for job in jobs:
+            if (not isinstance(job, dict) or job.get('run_id') != run_id
+                    or job.get('head_sha') != head):
+                raise eph.Refused('CI discovery job is not bound to this run and PR head')
+            projected.append({key: numeric(job.get(key)) if key == 'id' else label(job.get(key))
+                              for key in ('id', 'name', 'status', 'conclusion')})
+        output.append({'id': run_id, 'head_sha': head,
+                       'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
+                       'jobs': projected})
+    # A concurrent head change invalidates the entire result.
+    fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
+    if (fresh.get('number') != pr or (fresh.get('head') or {}).get('sha') != head
+            or ((fresh.get('head') or {}).get('repo') or {}).get('full_name') != repo
+            or ((fresh.get('base') or {}).get('repo') or {}).get('full_name') != repo):
+        raise eph.Refused('PR head changed during CI discovery; response UNKNOWN')
+    return json.dumps({'head_sha': head, 'complete': True, 'runs': output})
+
+
+def bounded_get(path):
+    """Bound transport bytes and wall time before JSON is admitted."""
+    import os
+    import selectors
+    import time
+    try:
+        child = subprocess.Popen(['gh', 'api', '--method', 'GET', path],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        raise eph.Refused('CI discovery transport unavailable; response UNKNOWN') from None
+    data = bytearray()
+    deadline = time.monotonic() + 5
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise eph.Refused('CI discovery transport deadline exhausted; response UNKNOWN')
+                part = os.read(child.stdout.fileno(), min(8192, 65537 - len(data)))
+                if not part:
+                    break
+                data.extend(part)
+                if len(data) > 65536:
+                    raise eph.Refused('CI discovery transport byte bound exhausted; response UNKNOWN')
+        if child.wait(timeout=max(0.001, deadline - time.monotonic())):
+            raise eph.Refused('CI discovery transport failed; response UNKNOWN')
+        return data.decode('utf-8')
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        raise eph.Refused('CI discovery transport failed; response UNKNOWN') from None
+    finally:
+        child.stdout.close()
+        if child.poll() is None:
+            child.kill()
+        child.wait()

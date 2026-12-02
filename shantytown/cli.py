@@ -2113,7 +2113,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="end dead or expired jobs (st fleet tend runs this)")
     sp_mode.add_argument("--publish", action="store_true",
                          help="run BY an attended task job after tests: publish --head to its existing PR head branch")
-    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-run', 'ci-log'),
+    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log'),
                          help="controller-built GET for this source job's own PR")
     sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA for --read")
     sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
