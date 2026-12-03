@@ -17,7 +17,7 @@ _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
 }"""
 
 
-def observe(repo, pr, head, *, run, node_id, branch):
+def observe(repo, pr, head, *, run, node_id, branch, allow_unmergeable=False):
     owner, name = repo.split("/", 1)
     r = run(["gh", "api", "graphql", "-f", f"query={_QUERY}",
              "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}"],
@@ -50,6 +50,9 @@ def observe(repo, pr, head, *, run, node_id, branch):
             or (not node["isInMergeQueue"] and entry is not None)):
         raise eph.Refused("auto-merge queue read-back is inconsistent")
     if node["isInMergeQueue"]:
+        if (entry.get("state") not in {"QUEUED", "AWAITING_CHECKS", "MERGEABLE", "LOCKED"}
+                and not (allow_unmergeable and entry.get("state") == "UNMERGEABLE")):
+            raise eph.Refused("auto-merge queue entry is unmergeable or unproved")
         return "enqueued", eph.merge_outcome(node, repo, pr, head)[1] + f"; entry {entry_id}"
     request = node.get("autoMergeRequest")
     if request is not None and (not isinstance(request, dict)
@@ -184,7 +187,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             or not isinstance(branch, str) or not branch):
         raise eph.Refused("auto-merge target node/number/base is unproved")
     def read_back():
-        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch,
+                       allow_unmergeable=held)
     labels = info.get("labels")
     held = isinstance(labels, list) and any(
         isinstance(label, dict) and isinstance(label.get("name"), str)

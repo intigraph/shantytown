@@ -22,12 +22,15 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith('linux'),
 def custody(tmp_path, monkeypatch, job):
     fstat = os.fstat
     outer = {(p.stat().st_dev, p.stat().st_ino) for p in tmp_path.parents
-             if p.stat().st_mode & 0o022}
+             if p.stat().st_mode & 0o022 or p.stat().st_uid not in (0, os.geteuid())}
     def ancestry(fd):
         meta = fstat(fd)
         if (meta.st_dev, meta.st_ino) in outer:
             fields = list(meta)
+            # Model trusted outer ancestry even in a rootless sandbox whose
+            # mount ancestors are owned by the unmapped nobody UID.
             fields[0] &= ~0o022
+            fields[4] = 0
             return os.stat_result(fields)
         return meta
     monkeypatch.setattr(requeue.os, 'fstat', ancestry)

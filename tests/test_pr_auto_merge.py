@@ -53,7 +53,7 @@ class Forge:
             assert '--admin' not in argv
             assert argv[argv.index('--match-head-commit') + 1] == HEAD
             if self.after == 'auto': self.node['autoMergeRequest'] = {'enabledAt': 'now'}
-            elif self.after == 'queue': self.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
+            elif self.after == 'queue': self.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1', 'state': 'QUEUED'})
             elif self.after == 'merged': self.node.update(state='MERGED', merged=True, mergeCommit={'oid': 'b'*40})
             elif self.after == 'moved': self.node['headRefOid'] = 'b'*40
             elif self.after == 'lost': raise TimeoutError('unknown remote outcome')
@@ -693,13 +693,14 @@ def test_hold_disarms_existing_auto_merge_before_other_admission_checks(label):
     assert not f.calls
 
 
-@pytest.mark.parametrize("state", ["auto-merge", "enqueued"])
+@pytest.mark.parametrize("state", ["auto-merge", "enqueued", "unmergeable"])
 @pytest.mark.parametrize("failure", [None, "unchanged", "moved", "dry-run"])
 def test_hold_disarm_requires_unarmed_exact_head_readback(state, failure):
     f = Forge(); f.info["labels"] = [{"name": "hold"}]
     f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
-    if state == "enqueued":
-        f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+    if state in {"enqueued", "unmergeable"}:
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={
+            "id": "MQ_1", "state": "UNMERGEABLE" if state == "unmergeable" else "QUEUED"})
     mutations = []
     def run(argv, **kwargs):
         if "--disable-auto" in argv or any("dequeuePullRequest(input:" in a for a in argv):
@@ -851,3 +852,24 @@ def test_reopened_admission_retains_pending_deadline(tmp_path):
     assert pe.first_refused(tmp_path)[ev["event_id"]] == 2
     pe.settle(tmp_path, ev, "expired", 2 + pe.PENDING_TTL_S)
     assert pe.settled(tmp_path)[ev["event_id"]]["outcome"] == "expired"
+
+
+@pytest.mark.parametrize("queue_state", ["QUEUED", "AWAITING_CHECKS", "MERGEABLE", "UNMERGEABLE"])
+def test_cli_accepts_only_live_merge_queue_receipts(monkeypatch, tmp_path, queue_state):
+    f = Forge(); f.after = "queue"
+    native = f.run
+    def run(argv, **kwargs):
+        result = native(argv, **kwargs)
+        if argv[1:3] == ["pr", "merge"]:
+            f.node["mergeQueueEntry"]["state"] = queue_state
+        return result
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    call = lambda: cli._spawn_auto_merge(
+        SimpleNamespace(root=tmp_path, dry_run=False), "o/n", 7, HEAD,
+        gh=f.gh, run=run, review_reader=lambda *a, **k: [{"mode": "none"}])
+    if queue_state == "UNMERGEABLE":
+        with pytest.raises(eph.Refused):
+            call()
+    else:
+        assert call()[0] == "enqueued"
+    assert len(f.calls) == 1

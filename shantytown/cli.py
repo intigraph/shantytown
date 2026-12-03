@@ -4241,7 +4241,10 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
                 or (current.get("head") or {}).get("sha") != head
                 or (current.get("base") or {}).get("ref") != (info.get("base") or {}).get("ref")):
             raise pr_auto_merge.eph.Refused("arm unverified: REST identity/head moved")
-        if current.get("merged") is not True and not isinstance(current.get("auto_merge"), dict):
+        # Queue admission has its own head-pinned GraphQL receipt; GitHub may
+        # clear the REST auto_merge field once the entry is enqueued.
+        if (state != "enqueued" and current.get("merged") is not True
+                and not isinstance(current.get("auto_merge"), dict)):
             raise pr_auto_merge.eph.Refused(f"arm unverified: auto_merge absent at {head}")
     return state, receipt
 

@@ -9,8 +9,9 @@ The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
 GitHub waits for required checks and uses the repository's merge queue when
 configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
 None of these states is inferred from exit zero alone. The shared CLI path
-also reads the REST PR back at the same head and requires `auto_merge` or a
-merged result before recording admission. An absent arm stays pending under
+also reads the REST PR back at the same head and requires `auto_merge`, a
+verified live merge-queue entry, or a merged result before recording admission.
+An `UNMERGEABLE` or unproved queue entry does not establish admission. An absent arm stays pending under
 the existing refusal TTL. When the emitter re-offers an admitted auto-merge
 event for an unchanged head, fresh open, ready, green, unheld and unarmed
 observations permit one guarded re-arm per drain, with the same read-back.
