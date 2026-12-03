@@ -5243,7 +5243,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["workspace"] = str(scratch)
             # Attended jobs get their exact per-job allowlist (aegis-e579 B).
             # Git destinations already have a receipt if this step fails.
-            written = eph.write_attended_settings(rec, unattended=unattended)
+            eph.write_attended_settings(rec, unattended=unattended)
             if rec.get("harness") == "codex":
                 # The Codex spelling of the same allowlist, in the job's own
                 # daemon home: without it every gh call waits on a prompt.
@@ -5256,7 +5256,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["codex_sandbox"] = str(sandbox) if sandbox else None
             # What the trust guard compares against (aegis-e579): the exact base
             # commit the worktree was cut from, and the settings st just wrote.
-            rec["kit_settings_sha256"] = eph.kit_settings_sha256(written)
+            rec.setdefault("kit_settings_sha256", None)
             if rec.get("worktree_of"):
                 import subprocess as _sp
                 head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],

@@ -1086,7 +1086,7 @@ def _drop_hooks_the_role_file_owns(cfg: dict, role_hooks: dict) -> None:
 
 
 def _record_task_consent(card: Agent, root, ws: Path, body: str) -> None:
-    """Bind task trust to consent bytes emitted by this provisioning call."""
+    """Bind job trust to consent bytes emitted by this provisioning call."""
     from . import ephemeral as eph
     # Every harness faces the post-provision trust guard, including Codex,
     # whose template may emit this file even though Codex does not read it.
@@ -1094,19 +1094,19 @@ def _record_task_consent(card: Agent, root, ws: Path, body: str) -> None:
         return
     with eph.lock(root):
         rec = eph.read(root, card.name)
-        if not rec or rec.get("job") != "task":
-            return  # review/merge/triage retain their exact allowlist rail
+        if not rec:
+            return
         if (rec.get("harness") != card.harness or not rec.get("workspace")
                 or Path(rec["workspace"]).resolve() != ws.resolve()
                 or rec.get("state") not in (eph.LAUNCHING, eph.LIVE)):
-            raise ProvisionError("task consent does not match the launching job")
+            raise ProvisionError("job consent does not match the launching job")
         path = ws / ".claude" / CONSENT_TEMPLATE
         emitted = body.encode("utf-8")
         if (path.is_symlink() or path.parent.is_symlink()
                 or path.read_bytes() != emitted):
-            raise ProvisionError("task consent differs from the bytes just provisioned")
-        # Task jobs have no per-PR allowlist to reapply. Previously their NULL
-        # kit hash made the trust guard reject st's own newly emitted file.
+            raise ProvisionError("job consent differs from the bytes just provisioned")
+        # Every job needs provenance, even when its harness has no per-PR
+        # allowlist to reapply. A NULL hash rejected clean triage launches.
         import hashlib
         rec["kit_settings_sha256"] = hashlib.sha256(emitted).hexdigest()
         eph.write(root, rec)
