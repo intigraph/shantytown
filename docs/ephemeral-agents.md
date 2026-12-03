@@ -1909,3 +1909,44 @@ stdin. There is no direct-write fallback. The command must complete successfully
 and the AgentType's singleton fields must read back exactly. A failed read-back
 is an unknown write outcome: inspect before retrying. Publishing this data live
 is a separate operator action; a dry run writes nothing.
+
+## Private job economics snapshot
+
+Generate a single standalone HTML page from an explicitly selected ephemeral
+ledger directory and a past UTC window of at most 31 days:
+
+```bash
+python3 -m shantytown.job_economics "$JOB_LEDGER" \
+  2026-11-25T00:00:00Z 2026-12-03T00:00:00Z > report.html
+```
+
+Keep the output private and outside the public book: it includes ledger cohort
+metadata. No network requests, refresh schedule or ledger writes are made.
+The page shows daily attempts by work type, nearest-rank median/p90 wall minutes,
+complete captured tokens per covered job, verdicts, launch failures, budget
+exhaustion share, retries, and coverage. It groups harness, model and stored
+budgets separately. Live attempts are censored; absent or partial usage is
+UNKNOWN, never zero. Governor utilization percentages are not token counts;
+tokens come from the existing per-job harness usage capture described above.
+A report verdict is not proof of delivered or installed work.
+
+Optional `--baseline crew-samples.json` accepts a JSON list of measured crew
+active-time observations, each with `job`, `active_minutes`, `source`, and
+`observed_at`. Select comparable work before supplying these samples; the reader
+cannot verify their provenance or comparability. For example, a sample's job
+must be `review` to apply to review jobs. The gross crew-minutes replaced estimate
+is the median measured baseline for that work type times reports with verdict
+`done`, `approve` or `merged`. All other outcomes remain visible but contribute
+no replaced minutes. Missing baselines stay UNKNOWN; no assumed baseline is
+embedded. Net savings remains UNKNOWN without human-intervention and retry-cost
+evidence. The page includes supplied samples for audit.
+
+Reads are bounded to 10,000 directory entries, 64 KiB per record, 32 MiB total
+and three seconds between records. Symlinks, invalid identities, corrupt files,
+concurrent replacements and exhausted bounds disclose coverage errors. The
+source digest identifies the observed read sequence, not an atomic ledger
+snapshot. Missing files and retention gaps cannot be distinguished from quiet
+days: empty days say only that no attempts were observed. Launch failures are
+a separate outcome, including the December 2 refused-launch cluster when its
+attempt records are retained; refusals before ledger creation are not observable
+from this source. Historical tokens and baselines are never backfilled.
