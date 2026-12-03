@@ -103,6 +103,11 @@ def _br(config, *args):
         config.update(_backend=backend,_tracker=tracker)
     tracker=config.get('_tracker')
     if tracker is not None:
+        from .sd import SdTracker
+        # Closure deduplication searches historical receipt digests. Seeds'
+        # default comment window can hide one and cause a duplicate write.
+        if isinstance(tracker, SdTracker) and args and args[0] == 'show':
+            args = (*args, '--all-comments')
         response=tracker._bd(*args)
     elif config.get('_backend') == 'seeds':
         raise RuntimeError('native cost authority missing; refusing retired tracker fallback')
