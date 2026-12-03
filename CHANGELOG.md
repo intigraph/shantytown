@@ -18,6 +18,15 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.26.2](https://github.com/intigraph/shantytown/compare/v0.26.1...v0.26.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **drain:** mint triage items for itemless main reds ([#946](https://github.com/intigraph/shantytown/issues/946)) ([fe16279](https://github.com/intigraph/shantytown/commit/fe16279df060f6a63bedb0d27f18d52a69a02aaf))
+* **spawn:** remove the post-provision trust guard re-added by [#940](https://github.com/intigraph/shantytown/issues/940) ([40f3f3d](https://github.com/intigraph/shantytown/commit/40f3f3da4b600058c12384fc47b552292b27b2bb))
+* **spawn:** remove the post-provision trust guard that refuses triage jobs ([#950](https://github.com/intigraph/shantytown/issues/950)) ([40f3f3d](https://github.com/intigraph/shantytown/commit/40f3f3da4b600058c12384fc47b552292b27b2bb))
+
 ## [0.26.1](https://github.com/intigraph/shantytown/compare/v0.26.0...v0.26.1) (2026-12-03)
 
 
