@@ -82,7 +82,7 @@ def world(tmp_path, monkeypatch, values):
     reg.set(Agent(name='worker',role='worker',pane='p'))
     panes=NullPanes(live={'p'},screen='> \n? for shortcuts')
     monkeypatch.setattr(feed_check,'st_launched_agents',lambda _:None)
-    monkeypatch.setattr(feed_check,'dark_agents',lambda:set())
+    monkeypatch.setattr(feed_check,'dark_agents',lambda root=None:set())
     monkeypatch.setattr(runtime,'live_wiring',lambda *a:SimpleNamespace(directions={'send'}))
     monkeypatch.setattr(session_budget,'at_ceiling',lambda *a:None)
     monkeypatch.setattr(busy_wait,'utc_now',lambda:NOW)

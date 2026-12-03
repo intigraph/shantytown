@@ -23,6 +23,7 @@ from shantytown import job_runs as jr
 def published_definitions(monkeypatch):
     """Registry fixture rather than production-embedded transition dictionaries."""
     monkeypatch.setenv('SHANTY_JOB_DEFINITIONS', 'quipu')
+    monkeypatch.setenv('SHANTY_ONTO_NS', 'http://aegis.gastown.local/ontology/')
     from rdflib import Dataset
     from shantytown.agent_types import JOBS_GRAPH
     from shantytown import gate_verdict

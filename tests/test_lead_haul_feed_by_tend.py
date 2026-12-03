@@ -74,7 +74,7 @@ def _roster():
 
 
 def _gate_world(monkeypatch):
-    monkeypatch.setattr(feed_check, "dark_agents", lambda: set())
+    monkeypatch.setattr(feed_check, "dark_agents", lambda root=None: set())
     monkeypatch.setattr(feed_check, "st_launched_agents", lambda root: None)
     monkeypatch.setattr("shantytown.tend.is_retired", lambda ag: False)
     monkeypatch.setattr("shantytown.runtime.asks_a_question", lambda rt, p: False)
