@@ -108,7 +108,13 @@ def test_scratch_root_must_be_directory_without_following_symlink(tmp_path, name
     before = (target.read_bytes(), target.stat().st_mode, (root / name).lstat())
     with pytest.raises(p.Refused, match='commit candidate'):
         world.create()
-    assert (target.read_bytes(), target.stat().st_mode, (root / name).lstat()) == before
+    after = (target.read_bytes(), target.stat().st_mode, (root / name).lstat())
+    assert after[:2] == before[:2]
+    # Git may read the symlink and update atime under relatime. Keep checking
+    # identity, permissions, size and mutation timestamps, including nanoseconds.
+    assert after[2][:7] == before[2][:7]
+    assert after[2].st_mtime_ns == before[2].st_mtime_ns
+    assert after[2].st_ctime_ns == before[2].st_ctime_ns
     assert not world.writes
 
 
