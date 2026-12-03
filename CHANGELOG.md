@@ -8,6 +8,8 @@
 
 ### Bug Fixes
 
+* Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
+
 * Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.
 
 * Ephemeral source jobs verify the kit after provisioning, record emitted task settings for every harness, and settle refused launch receipts. Repositories tracking `.mcp.json` retain their file while the job uses its verified shadow kit (aegis-j0g9).

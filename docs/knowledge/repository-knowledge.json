@@ -36,7 +36,7 @@
       "source": "shantytown/config.py",
       "subject": "http://aegis.gastown.local/ontology/code/shantytown/shantytown%2Fconfig.py",
       "summary": "Configuration resolves shantytown.toml and declared env settings; absent files keep defaults, invalid or unreadable files refuse. Scheduler, harness, inbox and escalation select adapters; inbox operators are not sender claims; jobs name a Quipu graph and gate timed files. Ephemeral profiles bind tools, skills, connectors and verdicts; anonymous readers stay isolated. Per-job-type and per-repository limits override lifetime/turn bounds; job-type limits cap concurrency; queue TTL flags stale tickets. Harness slot caps sit under the host cap; job cards carry models; opt-in per-track shares weight the spawn queue. Unknown jobs or tracks, reserved fields and malformed values refuse. Recruitment launch readiness is a default-false boolean. Review enqueue defaults OFF and needs an absolute controller-selected argv. Attended enqueue needs an explicit controller UID and private absolute custody directory; protected-job policy is separate. ephemeral.release_bots bounds release-author identities.",
-      "source_sha256": "df7ddcdf8822f9f8cd6c110c3e5992cf465a813f44039fa52f33c317fdd406d4",
+      "source_sha256": "ba4d18823f4d154aef9f9abd0d95a869c93bd2217e66131f8ece9905ef1d44a6",
       "properties": {
         "interfaceKind": "file-format",
         "publicName": "shantytown.toml and SHANTY_* settings"
@@ -84,7 +84,7 @@
       "source": "docs/configuration.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
       "summary": "Review root discovery, backend selection and declared settings before changing deployment configuration. The ranking advisory supports a named board-metrics query and preserves UNKNOWN for incomplete coverage.",
-      "source_sha256": "281d6faafaa65252295097932a6f34ec22a1b4875e9106adecb2c59fec4cd2ee",
+      "source_sha256": "3956459fa0de36b3fb450e3d5a2a00f720a99d55d54448e23a03635b32a67d1c",
       "properties": {
         "startHereOrder": 2
       }
