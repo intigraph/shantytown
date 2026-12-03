@@ -2048,6 +2048,15 @@ If you cannot do the job, report --verdict blocked with what is missing. Do not 
 """
 
 WORKER_READ_GUIDANCE = """Worker reads and verdict guidance:
+Deployment preflight is scoped to the action, not the job name. For source-only
+edit/test/PR work with no deploy/apply action, the per-job Shuttle key check is
+N/A: state "SKIPPED: per-job Shuttle key check (source-only work)" and continue.
+Do not run deployment preflight merely to edit, test or publish a PR. A missing
+per-job key or an advisory shuttle_run error does not block source-only work.
+For an actual deploy/apply action, keep the key requirement: a missing key is
+MISSING and the action stays refused. Ephemeral jobs cannot deploy/apply until
+the separate signing broker exists. Never generate, provision, inject or borrow
+a key to satisfy this check; source publication does not grant deployment authority.
 An UNKNOWN from an advisory read (st agent stats --task-order, stats, Quipu NO CONTEXT)
 is NEVER a stop: record it and continue the work. Missing hook pairing stays UNKNOWN.
 A refused OPTIONAL read (for example st agent spawn --read pr on a task without a PR)
