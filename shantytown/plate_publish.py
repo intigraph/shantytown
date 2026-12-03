@@ -97,6 +97,7 @@ def publish(
     item: Any | None,
     session: str | None = None,
     _now: float | None = None,
+    source: str | None = None,
 ) -> bool:
     """Write the agent's current work item. Returns True if it landed.
 
@@ -116,7 +117,10 @@ def publish(
     """
     item_id = getattr(item, "id", None) if item is not None else None
     title = getattr(item, "title", None) if item is not None else None
-    return publish_id(root, agent, item_id, session=session, _now=_now, title=title or None)
+    return publish_id(
+        root, agent, item_id, session=session, _now=_now, title=title or None,
+        source=source, revision=getattr(item, "revision", None),
+        tx=getattr(item, "tx", None))
 
 
 def publish_id(

@@ -10248,7 +10248,7 @@ def _cmd_anchor(a) -> int:
     # of the staleness window plate.rs documents. `st go` deliberately does NOT
     # do this: a dispatcher stamping its own session would name the wrong one.
     plate_publish.publish(
-        Path(a.root), me, p.item, session=plate_publish.own_session()
+        Path(a.root), me, p.item, session=plate_publish.own_session(), source="anchor"
     )
     if getattr(a, "json", False):
         # THE GENERIC TASK CONTEXT (aegis-68j0ys): what any hook needs to know
@@ -10943,7 +10943,12 @@ def _cmd_go(a) -> int:
     # Fail-silent by construction, so it cannot change what `st go` prints or
     # returns — the same contract the anchor-side publish holds, and for the
     # same reason.
-    plate_publish.publish_id(Path(a.root), a.agent, p.item_id)
+    # The plan already carries the seed read for dispatch; provenance must
+    # never add a tracker read to this bookkeeping path.
+    snapshot = getattr(p, "binding_item", None)
+    plate_publish.publish_id(
+        Path(a.root), a.agent, p.item_id, source="dispatch",
+        revision=getattr(snapshot, "revision", None), tx=getattr(snapshot, "tx", None))
     # THE ADOPTION ROW, on the success path only (aegis-rcyd.1). A dispatch that
     # was refused or could not be verified did not happen, and counting it would
     # put the denominator out of step with the fleet's actual work. Fail-silent
