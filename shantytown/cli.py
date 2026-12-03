@@ -5636,7 +5636,7 @@ def _spawn_drain_events(a) -> int:
         raise eph.Refused(f"cannot read {a.drain_events}: {e.strerror or e}") from None
     rc = OK
     counts = {"admitted": 0, "superseded": 0, "pending": 0, "expired": 0,
-              "launch-failed": 0, "capped": 0}
+              "launch-failed": 0, "capped": 0, "minted": 0, "mint-reused": 0, "mint-capped": 0}
     with pe.lock(a.root):
         reported = pe.malformed_seen(a.root)
         for lid, problem in problems:
@@ -5733,6 +5733,27 @@ def _spawn_drain_events(a) -> int:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
                 continue
+            if main_red and ev["item"] is None:
+                from . import main_red_items
+                try:
+                    item, disposition = main_red_items.mint(
+                        a.root, ev, _tracker(a), time.time(), dry_run=a.dry_run)
+                    if disposition == "capped":
+                        counts["mint-capped"] += 1
+                        rc = CANNOT_TELL
+                        _drain_event_pending(a, pe, ev, label, refused, counts,
+                            f"main-red mint cap 3/{ev['repo']}/day reached")
+                        continue
+                    if item is None:
+                        print(f"  would mint {disposition} (parent {main_red_items.PARENT})")
+                        continue
+                    counts["minted" if disposition == "minted" else "mint-reused"] += 1
+                    ev = {**ev, "item": item}
+                except Exception as error:
+                    rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts,
+                                         "main-red mint UNKNOWN: " + str(error)[:200])
+                    continue
             if ev["item"] is None:
                 rc = CANNOT_TELL
                 _drain_event_pending(a, pe, ev, label, refused, counts,
@@ -5818,7 +5839,9 @@ def _spawn_drain_events(a) -> int:
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
           f"pending {counts['pending']}, expired {counts['expired']}, "
           f"launch-failed {counts['launch-failed']}, capped {counts['capped']}, already settled "
-          f"{len({e['event_id'] for e in events} & set(done))}")
+          f"{len({e['event_id'] for e in events} & set(done))}, "
+          f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
+          f"mint-capped {counts['mint-capped']}")
     return rc
 
 
