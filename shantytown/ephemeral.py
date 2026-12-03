@@ -514,6 +514,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     return {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "checkout": req.checkout, "harness": harness,
+        "repo_internal": req.repo in getattr(policy, "internal_repos", ()),
         "model": model_for(harness, policy),
         "track": req.track or DEFAULT_TRACK,
         "head": req.head, "request_id": req.request_id,
@@ -1629,6 +1630,8 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     for extra in codex_task_scratch_roots():
         if extra not in roots:
             roots.append(extra)
+    if short := job_tmpdir(rec):
+        roots.append(str(short))
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
@@ -1647,8 +1650,54 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
 #: check). Codex's own process environment, CODEX_HOME and socket are unchanged:
 #: shell_environment_policy reaches tool shells only.
 JOB_TOOL_ENV = {"XDG_RUNTIME_DIR": "run", "ANSIBLE_LOCAL_TEMP": "ansible-local",
-                "ANSIBLE_REMOTE_TEMP": "ansible-remote", "UV_CACHE_DIR": "uv-cache",
+                "ANSIBLE_REMOTE_TEMP": "ansible-remote", "ANSIBLE_HOME": "ansible-home",
+                "npm_config_cache": "npm-cache", "UV_CACHE_DIR": "uv-cache",
                 "CARGO_HOME": "cargo", "GOCACHE": "go-cache", "TMPDIR": "tmp"}
+
+
+def job_tmpdir(rec: dict) -> Path | None:
+    """Keep socket paths short even when the checkout exceeds AF_UNIX's limit."""
+    if not rec.get("workspace") or not rec.get("name"):
+        return None
+    identity = rec["name"] + "\0" + str(Path(rec["workspace"]).absolute())
+    return Path("/tmp") / ("stj-" + hashlib.sha256(identity.encode()).hexdigest()[:16])
+
+
+def make_job_tmpdir(rec: dict) -> None:
+    path = job_tmpdir(rec)
+    if path is None:
+        return
+    parent = os.open("/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # Shared /tmp collisions must refuse rather than repair permissions.
+        try:
+            os.mkdir(path.name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            import stat
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise Refused("job TMPDIR has unexpected owner or mode; refusing to launch")
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise Refused("job TMPDIR is not a private directory: " + str(error)) from None
+    finally:
+        os.close(parent)
+
+
+def remove_job_tmpdir(rec: dict) -> str:
+    path = job_tmpdir(rec)
+    if path is None or not path.exists() and not path.is_symlink():
+        return "none"
+    try:
+        make_job_tmpdir(rec)
+        shutil.rmtree(path)
+        return "removed"
+    except (Refused, OSError):
+        return "kept (TMPDIR identity uncertain)"
 
 
 def _private_dir_at(parent_fd: int, name: str) -> int:
@@ -1704,7 +1753,10 @@ def codex_job_tool_env(rec: dict) -> dict:
     base = Path(workspace).absolute() / ".work" / "job-env"
     if not _SSH_CONFIG_PATH.fullmatch(str(base)):
         return {}
-    return {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
+    env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
+    if short := job_tmpdir(rec):
+        env["TMPDIR"] = str(short)
+    return env
 
 
 #: A path GIT_SSH_COMMAND can carry unquoted: git runs that value through a shell.
@@ -1787,7 +1839,8 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     (cache / "shantytown" / "read-budget-v1").mkdir(mode=0o700, parents=True, exist_ok=True)
     if env := codex_job_tool_env(rec):
-        make_job_tool_dirs(rec["workspace"], env.values())
+        make_job_tool_dirs(rec["workspace"], JOB_TOOL_ENV.values())
+        make_job_tmpdir(rec)
     path = Path(home) / CODEX_SANDBOX_FILE
     for p in (Path(home), path):
         if p.is_symlink():
@@ -1813,8 +1866,9 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           # codex_job_tool_env's exact shape: a fixed key, a path
                           # under the job's own .work/job-env scratch.
                           r'|shell_environment_policy\.set\.(?:XDG_RUNTIME_DIR|ANSIBLE_LOCAL_TEMP'
-                          r'|ANSIBLE_REMOTE_TEMP|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
-                          r'(?:run|ansible-local|ansible-remote|uv-cache|cargo|go-cache|tmp)"')
+                          r'|ANSIBLE_REMOTE_TEMP|ANSIBLE_HOME|npm_config_cache|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
+                          r'(?:run|ansible-local|ansible-remote|ansible-home|npm-cache|uv-cache|cargo|go-cache|tmp)"'
+                          r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"')
 
 
 def codex_daemon_sandbox_args(name: str, home: Path) -> list:
@@ -2001,7 +2055,7 @@ For repository-wide validation, run `{validate} -- just check`
 (or `{validate} -- pre-commit run --all-files`). Commit first:
 the runner checks that exact committed source without the projected job kit.
 {test_deps}
-Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
+Use a `type(scope): description` PR title with no tracker ID. {pr_body_guidance}
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
@@ -2157,7 +2211,11 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "Publication refuses if the PR branch or head has moved since launch.")
-    fields = dict(rec, target=target, target_short=target, source=source,
+    pr_body_guidance = ("Put the item ID in the PR body." if rec.get("repo_internal") is True else
+                        "This repository is not marked internal. Omit internal item IDs and tracker "
+                        "trailers from PR titles, bodies, comments and commit messages. "
+                        "PR body template: describe the problem, change and validation; omit tracker metadata.")
+    fields = dict(rec, pr_body_guidance=pr_body_guidance, target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
                   deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))
@@ -3372,6 +3430,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     # with the stale spawn record read at the beginning of teardown.
     with lock(root):
         rec = read(root, name)
+        rec["tmpdir_teardown"] = remove_job_tmpdir(rec)
         rec["workspace_teardown"] = _try_remove_workspace(rec, root, git=git)
         if rec.get("codex_trust_config"):
             rec["codex_trust_teardown"] = untrust_codex_workspace(rec)

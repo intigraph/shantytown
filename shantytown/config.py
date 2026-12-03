@@ -193,6 +193,7 @@ class Ephemeral:
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
     # stopped before publishing. A repo or job with no entry keeps `limits`.
     repo_limits: dict = field(default_factory=dict)
+    internal_repos: tuple = ()
     # aegis-za4f.3: a ticket queued longer than this is reported to the
     # administrator and on its item, once, by the tend reap sweep. It stays
     # queued: the TTL makes a stuck queue visible, it never discards work. 0 = off.
@@ -1279,7 +1280,7 @@ _EPHEMERAL_KEYS = {"max_agents", "lifetime_minutes", "max_turns", "max_context_k
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "release_bots"}
+                   "disk_floor_gb", "disk_path", "release_bots", "internal_repos"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 
 
@@ -1298,6 +1299,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    internal = tbl.get("internal_repos", [])
+    if (not isinstance(internal, list) or any(not isinstance(repo, str) or
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) for repo in internal)):
+        raise ConfigError(f"{path}: ephemeral.internal_repos must be a list of owner/name strings")
+    values["internal_repos"] = tuple(internal)
     bots = tbl.get("release_bots", list(Ephemeral.release_bots))
     if (not isinstance(bots, list) or len(bots) > 16
             or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):

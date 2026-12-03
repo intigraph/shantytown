@@ -285,7 +285,7 @@ def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path, monk
                        .split("=", 1)[1])
     common = str((repo / ".git").resolve())
     assert roots[1] == common
-    assert roots[2].startswith(common + "/worktrees/") and len(roots) == 3
+    assert roots[2].startswith(common + "/worktrees/") and len(roots) == 4
 
 
 OWN = dict(TASK, item="aegis-x1")

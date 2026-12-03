@@ -477,3 +477,21 @@ def test_generated_branch_or_title_alone_does_not_exclude(candidate, ref, title)
     row['head']['ref'] = ref
     forge = Forge([row]); result = create(forge)
     assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is True
+
+
+@pytest.mark.parametrize("internal", [True, False])
+def test_public_pr_omits_tracker_metadata(candidate, internal):
+    forge = Forge([pull(bead="aegis-secret")])
+    result = create(forge, internal=internal, dry_run=True)
+    assert ("Bead: project-new" in result["body"]) == internal
+    assert ("item families:" in result["body"]) == internal
+    assert "aegis-secret" not in result["body"]
+
+
+@pytest.mark.parametrize("body", ["Bead: aegis-secret", "Work item: secret", "Fix aegis-secret"])
+def test_public_pr_rejects_tracker_text_before_forge_reads(body):
+    forge = Forge()
+    with pytest.raises(p.Refused, match="internal tracker"):
+        p.run("unused", REPO, "main", "aegis-secret", body, "Fix", [],
+              create=True, internal=False, api=forge)
+    assert forge.list_calls == 0 and not forge.writes

@@ -1772,18 +1772,31 @@ existing admission rules.
 
 ## Job tool-shell environment (aegis-js1)
 
-A Codex task job's tool shells get owner-only (0700) directories inside the job's own
-worktree scratch, `<worktree>/.work/job-env/`, which is excluded from the clean-tree
-check. `XDG_RUNTIME_DIR` is `run/`, `ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` are
-`ansible-local/` and `ansible-remote/`, `UV_CACHE_DIR` is `uv-cache/`, `CARGO_HOME` is `cargo/`, `GOCACHE` is `go-cache/`,
-and `TMPDIR` is `tmp/`. Cargo fetches into its private registry using the existing sandbox
-network policy; it does not write the shared registry. Inside the
-workspace-write sandbox, `/run/user/<uid>`, `~/.ansible/tmp` and `~/.cache/uv` read as
-read-only, so tests needing a runtime dir, goldblum's pre-push ansible-lint and `uv` all
-failed before the work could be checked. The directories reach tool shells only, through
-`shell_environment_policy.set`; Codex's own process, `CODEX_HOME` and socket are unchanged,
-and no writable root is added. The daemon start line accepts exactly these seven keys
-with a path under `.work/job-env/`; any other value refuses the launch.
+A Codex task job's tool shells get owner-only (0700) directories in
+`<worktree>/.work/job-env/`: `XDG_RUNTIME_DIR` uses `run/`,
+`ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` use `ansible-local/` and
+`ansible-remote/`, `ANSIBLE_HOME` uses `ansible-home/`, `npm_config_cache` uses
+`npm-cache/`, `UV_CACHE_DIR` uses `uv-cache/`, `CARGO_HOME` uses `cargo/`, and
+`GOCACHE` uses `go-cache/`. Cargo fetches into its private registry using the
+existing sandbox network policy. These paths avoid read-only caches under HOME.
+
+`TMPDIR` uses `/tmp/stj-<16 hex digits>`, derived from the job name and workspace.
+Its 25-byte path leaves more than 40 bytes within the 108-byte Unix socket limit.
+The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symlink,
+foreign owner or unexpected mode refuses launch. It is an explicit writable root
+and teardown removes it even when the worktree is retained. Uncertain cleanup
+preserves the directory and records that result. The worktree scratch is excluded
+from the clean-tree check. These settings reach tool shells through
+`shell_environment_policy.set`; Codex's own process and socket are unchanged.
+The launch allowlist accepts only the declared environment keys and path shapes.
+
+Repositories default to public PR guidance. Set `[ephemeral] internal_repos =
+["owner/name"]` only for repositories whose PRs may carry internal tracker metadata.
+The controller captures this designation in each job; internal jobs retain the item-ID
+PR guidance. Other jobs receive a PR body template with problem, change and validation,
+and instructions to omit internal IDs and tracker trailers from public text.
+`st repo pr` uses the same designation to omit its automatic tracker trailer and
+item-family annotations, and rejects supplied public text containing tracker metadata.
 
 The task briefing names `uv run --no-project --with-editable . --with '.[test]' python -m
 pytest ...` for a Python repository that declares a `test` extra, so a repository's own

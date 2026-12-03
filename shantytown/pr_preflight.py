@@ -518,8 +518,10 @@ def _read_back_created(api, repo, candidate):
 
 
 def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
-        create=False, draft=False, dry_run=False, api=None, patch_api=None):
+        create=False, draft=False, dry_run=False, api=None, patch_api=None, internal=True):
     from . import pr_lineage
+    if not internal and re.search(r"(?i)\baegis-[\w.-]+|Work item:|Bead:", title + "\n" + body):
+        raise Refused("public PR text contains internal tracker metadata")
     if api is None:
         origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
         if origin is None:
@@ -572,17 +574,19 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
     if primary and primary != [bead]:
         raise Refused("body must identify exactly the requested primary item")
-    appendix = ("" if primary else "\n\nBead: " + bead)
+    appendix = ("" if primary or not internal else "\n\nBead: " + bead)
     appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
     for overlap in review["overlaps"]:
         appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
                      f"; files: {', '.join(overlap['files']) or '(none)'}"
-                     f"; item families: {', '.join(overlap['families']) or '(none)'}")
+                     + (f"; item families: {', '.join(overlap['families']) or '(none)'}" if internal else ""))
     for warning in dict.fromkeys(warnings):
         appendix += "\n- Advisory: " + warning
     review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft}
     for d in chosen:
         appendix += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    if not internal and re.search(r"(?i)\baegis-[\w.-]+|Work item:|Bead:", body + appendix):
+        raise Refused("public PR text contains internal tracker metadata")
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
     if dry_run:
@@ -671,11 +675,15 @@ def read_dispositions(path):
 
 def command(args):
     try:
+        from . import config
+        root = getattr(args, "root", None)
+        policy = config.load_or_default(root)[0] if root is not None else config.Config()
+        internal = args.repository in policy.ephemeral.internal_repos
         body = args.body_file.read_text() if args.body_file else ""
         decisions = read_dispositions(args.dispositions_file)
         result = run(args.checkout, args.repository, args.base, args.bead, body,
                      args.title or "", decisions, bead_families=args.bead_family,
-                     create=args.create, draft=args.draft, dry_run=args.dry_run)
+                     create=args.create, draft=args.draft, dry_run=args.dry_run, internal=internal)
         if result.get("created"):
             name = os.environ.get("SHANTY_AGENT", "")
             if name.startswith("eph-"):
