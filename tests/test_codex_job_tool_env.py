@@ -143,15 +143,3 @@ def test_short_tmpdir_collision_refuses_launch(tmp_path, monkeypatch, collision)
         else:
             path.rmdir()
 
-
-@pytest.mark.parametrize("value", ["o/n", True, ["bad repo"], [7]])
-def test_invalid_internal_repo_designations_refuse(tmp_path, value):
-    from shantytown import config
-    with pytest.raises(config.ConfigError):
-        config._ephemeral(tmp_path / "config.toml", {"internal_repos": value})
-
-
-def test_internal_repo_designations_are_explicit(tmp_path):
-    from shantytown import config
-    assert config._ephemeral(tmp_path, {}).internal_repos == ()
-    assert config._ephemeral(tmp_path, {"internal_repos": ["o/n"]}).internal_repos == ("o/n",)

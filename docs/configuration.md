@@ -402,11 +402,3 @@ at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
 configuration. An empty list disables the release-author exception. These
 identities still require the same-repository release branch and version-only
 content checks described in [Ephemeral agents](ephemeral-agents.md).
-
-### Internal repository PR metadata
-
-`[ephemeral] internal_repos = ["owner/name"]` explicitly permits internal tracker
-IDs in those repositories' job PR guidance and `st repo pr` bodies. The default
-is an empty list: other repositories omit tracker trailers and item-family
-annotations. Entries must be repository names, not URLs or patterns. This setting
-controls publication text only; it does not grant repository access.

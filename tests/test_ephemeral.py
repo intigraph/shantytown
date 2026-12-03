@@ -3912,23 +3912,3 @@ def test_codex_spawn_with_repository_owned_mcp(codex_store, monkeypatch, foreign
         assert result == cli.OK
         assert rec['state'] == eph.LIVE
         assert len(launched) == 1
-
-
-@pytest.mark.parametrize("internal", [True, False])
-def test_task_pr_body_guidance_respects_repository_scope(tmp_path, internal):
-    rec = _rec(tmp_path, job="task", repo="o/n", repo_internal=internal)
-    text = eph.prompt(rec)
-    if internal:
-        assert "Put the item ID in the PR body." in text
-    else:
-        assert "Omit internal item IDs and tracker trailers" in text
-        assert "Put the item ID in the PR body." not in text
-        template = text.split("PR body template:", 1)[1].split("\n", 1)[0]
-        assert rec["item"] not in template
-        assert "Bead:" not in template and "Work item:" not in template
-
-
-def test_job_captures_explicit_internal_repository_policy(tmp_path):
-    rec = _rec(tmp_path, repo="o/n", policy=_policy(max_agents=10, internal_repos=("o/n",)))
-    assert rec["repo_internal"] is True
-    assert _rec(tmp_path, repo="other/repo")["repo_internal"] is False

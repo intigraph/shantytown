@@ -8,7 +8,7 @@
 
 ### Bug Fixes
 
-* Ephemeral jobs isolate Ansible home and npm caches, use a short validated private TMPDIR with teardown cleanup, and omit internal tracker metadata from PR guidance and creation unless the repository is explicitly marked internal.
+* Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.
 
 * Ephemeral source jobs verify the kit after provisioning, record emitted task settings for every harness, and settle refused launch receipts. Repositories tracking `.mcp.json` retain their file while the job uses its verified shadow kit (aegis-j0g9).
 

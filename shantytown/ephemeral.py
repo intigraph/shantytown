@@ -514,7 +514,6 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     return {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "checkout": req.checkout, "harness": harness,
-        "repo_internal": req.repo in getattr(policy, "internal_repos", ()),
         "model": model_for(harness, policy),
         "track": req.track or DEFAULT_TRACK,
         "head": req.head, "request_id": req.request_id,
@@ -2055,7 +2054,7 @@ For repository-wide validation, run `{validate} -- just check`
 (or `{validate} -- pre-commit run --all-files`). Commit first:
 the runner checks that exact committed source without the projected job kit.
 {test_deps}
-Use a `type(scope): description` PR title with no tracker ID. {pr_body_guidance}
+Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
@@ -2211,11 +2210,7 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "Publication refuses if the PR branch or head has moved since launch.")
-    pr_body_guidance = ("Put the item ID in the PR body." if rec.get("repo_internal") is True else
-                        "This repository is not marked internal. Omit internal item IDs and tracker "
-                        "trailers from PR titles, bodies, comments and commit messages. "
-                        "PR body template: describe the problem, change and validation; omit tracker metadata.")
-    fields = dict(rec, pr_body_guidance=pr_body_guidance, target=target, target_short=target, source=source,
+    fields = dict(rec, target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
                   deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))

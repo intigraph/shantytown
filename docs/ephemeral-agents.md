@@ -1790,14 +1790,6 @@ from the clean-tree check. These settings reach tool shells through
 `shell_environment_policy.set`; Codex's own process and socket are unchanged.
 The launch allowlist accepts only the declared environment keys and path shapes.
 
-Repositories default to public PR guidance. Set `[ephemeral] internal_repos =
-["owner/name"]` only for repositories whose PRs may carry internal tracker metadata.
-The controller captures this designation in each job; internal jobs retain the item-ID
-PR guidance. Other jobs receive a PR body template with problem, change and validation,
-and instructions to omit internal IDs and tracker trailers from public text.
-`st repo pr` uses the same designation to omit its automatic tracker trailer and
-item-family annotations, and rejects supplied public text containing tracker metadata.
-
 The task briefing names `uv run --no-project --with-editable . --with '.[test]' python -m
 pytest ...` for a Python repository that declares a `test` extra, so a repository's own
 declared test dependencies (for shantytown, pyshacl) are present without changing the
