@@ -1,6 +1,7 @@
 """Exercise spawn's actual provisioning and final trust gate before any runtime."""
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,13 +15,19 @@ from test_ephemeral import store, _st, _git  # noqa: F401
 @pytest.mark.parametrize('tracked_mcp', [False, True])
 @pytest.mark.parametrize('tamper', [None, 'settings', 'mcp'])
 def test_spawn_provisions_and_checks_every_harness(store, monkeypatch, harness, tracked_mcp, tamper):
+    exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper)
+
+
+def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, repository=None):
     root, panes, launched = store
-    src = cli._resolve_repo('o/n')
+    src = repository or cli._resolve_repo('o/n')
     if tracked_mcp:
         (src / '.mcp.json').write_text('{"mcpServers":{"repository":{"command":"repo-tool"}}}')
         _git('add', '.mcp.json', cwd=src)
         _git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'repository MCP', cwd=src)
-    assert not (src / '.claude').exists()
+    if repository is None:
+        assert not (src / '.claude').exists()
+    base = subprocess.check_output(['git', '-C', str(src), 'rev-parse', 'HEAD'], text=True).strip()
     templates = root / 'provision'
     templates.mkdir()
     (templates / provision.MCP_TEMPLATE).write_text(json.dumps({
@@ -72,6 +79,11 @@ def test_spawn_provisions_and_checks_every_harness(store, monkeypatch, harness, 
     monkeypatch.setattr(cli, '_launch', launch)
     result = _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1', '--harness', harness)
     [rec] = eph.records(root)
+    ws = Path(rec['workspace'])
+    assert (ws / '.git').is_file()  # Exercise Git's linked-worktree layout.
+    assert rec['worktree_base_sha'] == base
+    if tracked_mcp:
+        assert subprocess.check_output(['git', '-C', str(ws), 'show', f'{base}:.mcp.json']) == (ws / '.mcp.json').read_bytes()
     if tamper:
         assert result == cli.REFUSED
         assert order == ['provision']
@@ -85,3 +97,19 @@ def test_spawn_provisions_and_checks_every_harness(store, monkeypatch, harness, 
         assert len(launched) == 1
         settings = Path(rec['workspace']) / '.claude/settings.local.json'
         assert rec['kit_settings_sha256'] == hashlib.sha256(settings.read_bytes()).hexdigest()
+
+
+def test_codex_preserves_repository_mcp_in_linked_worktree(store, monkeypatch):
+    src = cli._resolve_repo('o/n')
+    (src / '.claude').mkdir()
+    (src / '.claude/settings.json').write_text('{}')
+    (src / '.mcp.json').write_text(json.dumps({'mcpServers': {
+        'repository': {'command': 'uv', 'args': ['run', 'app', 'mcp']}}}))
+    _git('add', '.claude/settings.json', '.mcp.json', cwd=src)
+    _git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'repository harness files', cwd=src)
+    monkeypatch.setattr(cli, '_resolve_repo', lambda _: src)
+    exercise_spawn(store, monkeypatch, 'codex', False, None, repository=src)
+    [rec] = eph.records(store[0])
+    ws = Path(rec['workspace'])
+    assert (ws / '.mcp.json').read_bytes() == (src / '.mcp.json').read_bytes()
+    assert (ws / '.shantytown-mcp.json').is_file()
