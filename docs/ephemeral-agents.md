@@ -882,6 +882,15 @@ not only a refusal: a run operation that raises anything (an unwritable
 TMPDIR, a run lock it cannot open, a stale definition) records the error on
 `shuttle_run` and returns, so `--report` still notifies and tears down.
 
+The generated worker prompt scopes deployment preflight to the action. Source-only
+edit/test/PR work does not require a per-job Shuttle key: the worker states
+`SKIPPED: per-job Shuttle key check (source-only work)` and continues. An advisory
+`shuttle_run` error is recorded rather than becoming a source-publication gate.
+An actual deploy/apply action still requires its signing key; a missing key remains
+MISSING and the action is refused. Ephemeral jobs cannot perform those actions
+until the separate signing broker exists. This does not authorize key generation,
+injection, borrowing another identity, or bypassing a publication gate.
+
 **Signing is an interface.** `job_runs.Signer` is what the run needs
 (`define/start/advance/verify`). The only implementation today is
 `RegisteredKeySigner`: the `shuttle` CLI with `--require-existing-keys`,
