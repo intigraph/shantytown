@@ -209,7 +209,7 @@ def test_recovery_does_not_claim_mismatched_remote(tmp_path):
     def git(*args):
         operation = args[2]
         output = {'symbolic-ref': 'wt/eph-task-abc123', 'rev-list': '1',
-                  'rev-parse': HEAD, 'ls-remote': BASE + '\trefs/heads/wt/eph-task-abc123'}
+                  'rev-parse': HEAD, 'remote': 'https://forge.example/o/n.git', 'ls-remote': BASE + '\trefs/heads/wt/eph-task-abc123'}
         return subprocess.CompletedProcess(args, 0, output.get(operation, ''), '')
     rec = dict(job='task', name='eph-task-abc123', workspace=str(tmp_path))
     assert 'UNKNOWN' in eph.push_stranded_work(rec, git=git)

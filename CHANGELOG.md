@@ -11,6 +11,9 @@
 * Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.
 
 * Ephemeral source jobs verify the kit after provisioning, record emitted task settings for every harness, and settle refused launch receipts. Repositories tracking `.mcp.json` retain their file while the job uses its verified shadow kit (aegis-j0g9).
+* Require child suffixes or exact tracker proof for bare four-character item IDs, allowing ordinary technical terms while refusing unreadable tracker evidence; cache each lookup for the publication attempt.
+
+* Guard public GitHub publication against internal operational tokens in PR titles, bodies and commit messages; omit private preflight evidence from generated PR bodies and refuse unreadable target visibility.
 
 * Workflow recruitment permits a serialized replacement after failed or blocked jobs, retains provenance without a direct graph write, and projects the exact served AgentType namespace.
 
