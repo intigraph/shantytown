@@ -826,6 +826,13 @@ $ st inbox --count
 2
 ```
 
+Full `st anchor` publishes the resolved item to `crew/<agent>/plate.json` with
+`source="anchor"`; successful `st go` publishes `source="dispatch"`, and job
+spawn publishes `source="spawn"`. Each includes the seed `revision` and `tx`
+from its existing snapshot, or null when unknown, without another tracker read.
+Plate writes are fail-silent and do not affect command output or exit status.
+Legacy plates without provenance remain readable.
+
 The contract, because a program depends on it:
 
 - **One value on stdout, and nothing else** — no banner, no label, no colour, no trailing prose.
