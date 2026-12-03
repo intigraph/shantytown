@@ -374,6 +374,12 @@ def require_clean_source(checkout):
         # Porcelain paths are repository-relative, even for a subdirectory
         # checkout. --show-cdup contains only parent hops, never private names.
         checkout_root = Path(checkout) / git(checkout, "rev-parse", "--show-cdup")
+        from .kit_projection import RECEIPT, read as read_projection, fingerprint, RUNTIME_DIRS
+        has_projection = (checkout_root / RECEIPT).exists()
+        try:
+            projected = read_projection(checkout_root)
+        except (ValueError, TypeError, AttributeError):
+            raise refuse("invalid projection receipt") from None
         checked = set()
         for record in raw[:-1].split(b"\0"):
             if record.startswith(b" M ") and record[3:] in KIT_INSTRUCTIONS:
@@ -392,6 +398,17 @@ def require_clean_source(checkout):
                 parts.pop()
             if any(part in {b"", b".", b".."} for part in parts):
                 raise refuse("malformed untracked path")
+            name = path.decode()
+            if name in projected:
+                try:
+                    actual = fingerprint(checkout_root, name)
+                except ValueError:
+                    raise refuse("invalid projected kit path") from None
+                if actual != projected[name]:
+                    raise refuse("projected kit changed")
+                continue
+            if has_projection and parts[0] not in SCRATCH_DIRS | {s.encode() for s in RUNTIME_DIRS}:
+                raise refuse("untracked path outside st's projection")
             if path in KIT_FILES:
                 want = stat.S_ISREG
             elif b"/" in path and parts[0] in SCRATCH_DIRS | KIT_DIRS:
