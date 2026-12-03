@@ -3674,6 +3674,12 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
            assignee_of=None) -> tuple[dict, list[str]]:
+    from .publication_receipt import merge
+    try:
+        if note := merge(root, name):
+            summary = (summary + "\n" + note).strip()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        summary += "\npublication receipt retained: " + str(error)[:180]
     rec = record_result(root, name, verdict, summary, cause, now)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
@@ -3761,6 +3767,13 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             # warm target or output reused by another process (t8x).
     for rec in live(root):
         name = rec["name"]
+        if not dry_run and rec['state'] in (LIVE, LAUNCHING):
+            from .publication_receipt import merge
+            try:
+                if note := merge(root, name):
+                    out.append(f'{name}: {note}')
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                out.append(f'{name}: publication receipt retained: {str(error)[:180]}')
         if rec["state"] == ENDING:
             out.append(f"{name}: finishing interrupted teardown")
             if not dry_run:

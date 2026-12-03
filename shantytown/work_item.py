@@ -311,7 +311,7 @@ def command(args, tracker):
                 if old and old != value:
                     raise ValueError(f"non-empty {key} replacement requires --replace-text; "
                                      "read back and preserve evidence before replacing")
-    from .plate_capacity import active, ensure_room, assignment_lock
+    from .plate_capacity import active, ensure_room, update_lock
     owner = fields.get("assignee", item.assignee)
     prospective = asdict(item) | fields
     queue_comment = None
@@ -335,11 +335,13 @@ def command(args, tracker):
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')
         expected_revision = item.revision if expected_revision is None else expected_revision
-    with assignment_lock(tracker, owner, dry_run=args.dry_run):
+    with update_lock(tracker, item, fields, dry_run=args.dry_run):
         if owner and ("assignee" in fields or "status" in fields):
             current = exact(tracker, item.id)
             if "assignee" not in fields and current.assignee != item.assignee:
                 raise ValueError("item owner changed before admission; reread before updating")
+            if "assignee" not in fields and active(asdict(current), owner) != active(asdict(item), owner):
+                raise ValueError("slot membership changed before admission; reread before updating")
             item = current
             prospective = asdict(item) | fields
         from .ask_visibility import refuse_deferral

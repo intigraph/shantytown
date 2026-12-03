@@ -1,7 +1,7 @@
 """Bounded assignment admission; a partial plate is never spare capacity."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import date, datetime, timezone
 import fcntl
@@ -289,6 +289,20 @@ def observed_size(tracker, owner):
         return None
 
 
+def update_lock(tracker, current, fields, *, dry_run=False):
+    """Only admission needs the host lock; progress on held work adds no slot.
+
+    Job sandboxes cannot write the controller's runtime lock directory. Keep
+    assignments and every possible new slot on the serialized crew path.
+    """
+    owner = fields.get('assignee', current.assignee)
+    candidate = vars(current) | fields
+    if ('assignee' not in fields
+            and (not active(candidate, owner) or active(vars(current), owner))):
+        return nullcontext()
+    return assignment_lock(tracker, owner, dry_run=dry_run)
+
+
 def ensure_update_room(tracker, owner, current, candidate):
     """Admission follows slot membership, including delivery-to-work changes."""
     if active(candidate, owner) and not active(vars(current), owner):
@@ -385,10 +399,12 @@ def guard_producers(tracker, notify):
         owner = proposed.get('assignee', previous.assignee)
         if not owner:
             return update(item_id, **fields)
-        with assignment_lock(tracker, owner):
+        with update_lock(tracker, previous, proposed):
             current = read(item_id)
             if 'assignee' not in proposed and current.assignee != previous.assignee:
                 raise CapacityUnknown('owner changed before producer admission')
+            if 'assignee' not in proposed and active(vars(current), owner) != active(vars(previous), owner):
+                raise CapacityUnknown('slot membership changed before producer admission')
             if active(vars(current) | proposed, owner):
                 try:
                     ensure_update_room(tracker, owner, current, vars(current) | proposed)

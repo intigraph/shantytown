@@ -1742,6 +1742,19 @@ scratch), PR ownership/ref, ancestry and a fresh PR
 binding against the launch pin before the push, then reads back the exact remote SHA. Forks, base
 branches, moved bindings, failed hooks, divergence and unknown acknowledgements
 do not pass. Inspect the remote before retrying an uncertain write.
+After the remote head is verified, the job writes a bounded publication receipt
+under `.work/publication-receipt.json` in its own checkout. The command reports
+`publication receipt pending supervisor merge` with that path. It does not take
+the shared controller ledger lock. At report handling or the next tend pass, the
+supervisor checks the job, repository, PR, branch, local HEAD and fresh remote
+head against its ledger before recording the publication under the ledger lock.
+A mismatched receipt is retained for inspection without changing the ledger.
+Pending receipt delivery alone does not make a verified publication blocked.
+
+Progress updates on already held work and comments do not need the host plate
+admission lock. Assignments and updates that could consume a new slot still use
+the serialized capacity gate, including reactivation of deferred work.
+
 The job must report the verified publication and test evidence; new work keeps
 the existing own-branch/new-PR flow. The action does not run tests, change trust,
 force updates or grant protected UID jobs a publication capability.
