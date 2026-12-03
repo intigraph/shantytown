@@ -36,7 +36,7 @@
       "source": "shantytown/config.py",
       "subject": "http://aegis.gastown.local/ontology/code/shantytown/shantytown%2Fconfig.py",
       "summary": "Configuration resolves shantytown.toml and declared env settings; absent files keep defaults, invalid or unreadable files refuse. Scheduler, harness, inbox and escalation select adapters; inbox operators are not sender claims; jobs name a Quipu graph and gate timed files. Ephemeral profiles bind tools, skills, connectors and verdicts; anonymous readers stay isolated. Per-job-type and per-repository limits override lifetime/turn bounds; job-type limits cap concurrency; queue TTL flags stale tickets. Harness slot caps sit under the host cap; job cards carry models; opt-in per-track shares weight the spawn queue. Unknown jobs or tracks, reserved fields and malformed values refuse. Recruitment launch readiness is a default-false boolean. Review enqueue defaults OFF and needs an absolute controller-selected argv. Attended enqueue needs an explicit controller UID and private absolute custody directory; protected-job policy is separate. ephemeral.release_bots bounds release-author identities.",
-      "source_sha256": "1f3eeff7d48146d2340d856c71ecac55e86076144a8431af93153ed3a3dd764f",
+      "source_sha256": "0eef937334acc787df3f24f79defed200c04bd4fa79a254d3081ef6f9dc46e2d",
       "properties": {
         "interfaceKind": "file-format",
         "publicName": "shantytown.toml and SHANTY_* settings"
