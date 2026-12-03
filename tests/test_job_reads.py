@@ -369,3 +369,122 @@ def test_discovery_transport_deadline(monkeypatch):
                         original([sys.executable, '-c', 'import time; time.sleep(10)'], **kw))
     with pytest.raises(eph.Refused, match='deadline'):
         reads.bounded_get('fixed')
+
+
+@pytest.fixture
+def main_red(discovery):
+    from shantytown import pr_events as pe
+    rec, responses, calls, request = discovery
+    rec.update(pr=None, head=SHA, main_red_event=dict(
+        repo=rec['repo'], head=SHA, branch='main', pr=None, job='task',
+        reason='main-red', failing=['test'], red_at=None,
+        observed_at='2026-12-03T06:00:00Z',
+        event_id=pe.event_id(rec['repo'], 'main', SHA, 'task')))
+    responses['repos/owner/repo/actions/runs/34'].update(event='push', head_branch='main')
+    old = f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100&page=1'
+    responses[old.replace('&per_page', '&event=push&per_page')] = responses.pop(old)
+    return discovery
+
+
+@pytest.mark.parametrize('kind,identifier', [
+    ('ci-runs', SHA), ('commit', SHA), ('ci-run', '34'), ('ci-log', '12')])
+def test_main_red_reads(main_red, kind, identifier):
+    rec, _, calls, request = main_red
+    result = reads.read(rec, kind, identifier, request=request)
+    assert result
+    assert not any('/pulls/' in p for p in calls)
+    if kind == 'ci-runs':
+        assert json.loads(result)['runs'][0]['id'] == 34
+
+
+@pytest.mark.parametrize('kind', ['pr', 'pr-comments', 'review-comments', 'reviews'])
+def test_main_red_has_no_pr(main_red, kind):
+    rec, _, calls, request = main_red
+    with pytest.raises(eph.Refused, match='no PR on a main-red binding'):
+        reads.read(rec, kind, request=request)
+    assert calls == []
+
+
+@pytest.mark.parametrize('kind', ['commit', 'ci-runs'])
+def test_main_red_other_sha(main_red, kind):
+    rec, _, calls, request = main_red
+    with pytest.raises(eph.Refused, match='main-red head'):
+        reads.read(rec, kind, 'b' * 40, request=request)
+    assert calls == []
+
+
+@pytest.mark.parametrize('field,value', [('repo', 'other/repo'), ('head', 'b'*40),
+    ('event_id', '0'*64), ('reason', 'ci-red'), ('branch', '../main')])
+def test_main_red_invalid_event(main_red, field, value):
+    rec, _, calls, request = main_red
+    rec['main_red_event'][field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'commit', SHA, request=request)
+    assert calls == []
+
+
+@pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12'), ('ci-runs', SHA)])
+@pytest.mark.parametrize('field,value', [('head_branch', 'other'), ('event', 'pull_request'),
+    ('head_repository', {'full_name': 'fork/repo'}),
+    ('repository', {'full_name': 'other/repo'}), ('head_sha', 'b'*40)])
+def test_main_red_foreign_run(main_red, kind, identifier, field, value):
+    rec, responses, calls, request = main_red
+    responses['repos/owner/repo/actions/runs/34'][field] = value
+    if kind == 'ci-runs':
+        assert json.loads(reads.read(rec, kind, identifier, request=request))['runs'] == []
+    else:
+        with pytest.raises(eph.Refused, match='main-red head/branch'):
+            reads.read(rec, kind, identifier, request=request)
+    assert not any(p.endswith('/logs') or p.endswith('/jobs') or '/jobs?' in p for p in calls)
+
+
+def test_main_red_wrong_job_head(main_red):
+    rec, responses, calls, request = main_red
+    responses['repos/owner/repo/actions/jobs/12']['head_sha'] = 'b'*40
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-log', '12', request=request)
+    assert not any(p.endswith('/logs') for p in calls)
+
+
+def test_main_red_missing_event(main_red):
+    rec, _, calls, request = main_red
+    del rec['main_red_event']
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+    assert calls == []
+
+
+def test_main_red_codex_rules(main_red):
+    rec, _, _, _ = main_red
+    rules = eph.codex_job_rules(rec, unattended=False)
+    assert '["st", "agent", "spawn", "--read"], decision="allow"' in rules
+    assert '["gh", "api"], decision="forbidden"' in rules
+    assert '["st", "agent", "spawn", "--publish"], decision="allow"' not in rules
+    rec['main_red_event']['head'] = 'b'*40
+    assert '"--read"' not in eph.codex_job_rules(rec, unattended=False)
+
+
+@pytest.mark.parametrize('override', [dict(state=eph.DONE), dict(uid_binding={'uid': 1}),
+                                     dict(forge='forgejo'), dict(job='review')])
+def test_main_red_common_gates(main_red, override):
+    rec, _, calls, request = main_red
+    with pytest.raises(eph.Refused):
+        reads.read(dict(rec, **override), 'commit', SHA, request=request)
+    assert calls == []
+
+
+def test_main_red_discovery_bound(main_red):
+    rec, responses, _, request = main_red
+    key = next(k for k in responses if '&event=push' in k)
+    responses[key]['total_count'] = 301
+    with pytest.raises(eph.Refused, match='UNKNOWN'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+@pytest.mark.parametrize('field,value', [('repo', 'other/repo'), ('head', 'b'*40)])
+def test_main_red_valid_event_must_match_record(main_red, field, value):
+    rec, _, calls, request = main_red
+    rec[field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'commit', SHA, request=request)
+    assert calls == []

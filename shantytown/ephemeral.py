@@ -1264,6 +1264,10 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if rec.get("job") == "triage" and source_job(rec):
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--close-superseded\"], "
                      "decision=\"allow\", justification=\"st job: proved PR supersession\")")
+    from .job_reads import main_red_binding
+    if source_job(rec) and main_red_binding(rec):
+        lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--read\"], "
+                     "decision=\"allow\", justification=\"st job: controller-bound main-red reads\")")
     if source_job(rec) and rec.get("repo") and rec.get("pr"):
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--read\"], "
                      "decision=\"allow\", justification=\"st job: controller-bound PR reads\")")

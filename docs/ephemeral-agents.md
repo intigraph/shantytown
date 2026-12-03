@@ -739,6 +739,12 @@ A task job edits source, so it needs more than a review's sandbox:
   Log reads verify the CI job and run IDs, repository, PR association and
   current head SHA before requesting logs. Forks and unrelated commits/runs
   are refused. Comments and reviews return one API page per invocation.
+  Main-red task jobs with a validated producer event may read `ci-runs`, `ci-run`,
+  `ci-log` and `commit` for their recorded red head, even after the branch moves.
+  Discovery requests push runs and retains only runs proving the recorded repository,
+  head repository, head SHA, branch and push event, with the same bounds above.
+  Individual run and log reads require those proofs too; logs also require the job's
+  head SHA. PR reads are refused because a main-red binding has no PR.
   Direct `gh api` stays forbidden; these reads do not grant writes or pushes.
   Task jobs can fetch and show their own PR head with their existing git access.
 - **Own item.** The prompt tells the job to `st work item show <item>`, so the
