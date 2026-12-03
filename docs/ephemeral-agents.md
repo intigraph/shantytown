@@ -1845,7 +1845,21 @@ The event drain also accepts Chaski `main-red` actions: `pr` is explicitly null,
 `job` is `task`. The producer digest is SHA256 of `repo|branch|head|task`.
 The consumer verifies that digest and uses a separate ledger namespace, so a
 numeric branch cannot collide with a PR event. Supersession is per repository
-and branch, and missing work-item attribution stays pending. External-thread
+and branch. An itemless main-red event mints an unassigned triage item under
+`aegis-dja`, then follows normal main-red task admission. PR events without an
+item still stay pending. A durable `main-red-mints.json` beside `pr-events.jsonl`
+keys mints by repository and full head SHA, across ticks, restarts and replays.
+The item body retains the event evidence and recovery key. A crash after the
+tracker create is recovered by that key, including closed or deferred items;
+an uncertain write with no readable match stays pending for reconciliation.
+The mint path supports the Seeds and files trackers; other backends stay pending.
+
+At most three mint reservations per repository per UTC day are allowed. A
+reservation survives a crash or uncertain write and consumes a slot. Over-cap
+events stay pending with `main-red mint cap 3/<repo>/day reached`; the drain
+summary reports `minted`, `mint-reused` and `mint-capped`. Existing keyed items
+remain reusable after the cap. `--dry-run` prints the proposed title and parent
+without reserving a slot or creating an item. External-thread
 actions can share the same drain file; they retain their separate replay
 identity and draft-only prompt, and neither event family enters PR discovery.
 
