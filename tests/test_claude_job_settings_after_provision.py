@@ -43,8 +43,14 @@ def job(tmp_path):
     return root, ws, rec
 
 
-def provision(ws):
-    (ws / ".claude" / "settings.local.json").write_text(json.dumps(PROVISIONED, indent=2))
+def provision(ws, root=None, rec=None):
+    body = json.dumps(PROVISIONED, indent=2)
+    (ws / ".claude" / "settings.local.json").write_text(body)
+    if root is not None:
+        from shantytown.provision import _record_task_consent
+        from shantytown.protocols import Agent
+        _record_task_consent(Agent(name=rec["name"], harness="claude", workspace=str(ws)),
+                             root, ws, body)
 
 
 def test_provisioning_overwrite_used_to_refuse_the_trust_dialog(job):
@@ -52,11 +58,13 @@ def test_provisioning_overwrite_used_to_refuse_the_trust_dialog(job):
     provision(ws)
     assert "differs from the settings st wrote" in eph.trust_surface_refusal(
         eph.read(root, rec["name"]), expected_servers=KIT)
+    with pytest.raises(eph.Refused, match="differs"):
+        eph.reapply_attended_settings(root, rec["name"])
 
 
 def test_reapply_keeps_provisioning_and_restores_the_exact_allowlist(job):
     root, ws, rec = job
-    provision(ws)
+    provision(ws, root, rec)
     path = eph.reapply_attended_settings(root, rec["name"])
     cfg = json.loads(path.read_text())
     want = eph.attended_settings(rec, unattended=False)["permissions"]
@@ -71,7 +79,7 @@ def test_reapply_keeps_provisioning_and_restores_the_exact_allowlist(job):
 
 def test_a_later_edit_is_still_refused(job):
     root, ws, rec = job
-    provision(ws)
+    provision(ws, root, rec)
     path = eph.reapply_attended_settings(root, rec["name"])
     path.write_text(path.read_text().replace("Read(./**)", "Bash(*)"))
     assert "differs from the settings st wrote" in eph.trust_surface_refusal(
@@ -101,13 +109,14 @@ def test_never_writes_through_a_symlink(job, tmp_path):
     assert target.read_text() == "{}"
 
 
+@pytest.mark.parametrize("kind", ["task", "review", "merge", "triage"])
 @pytest.mark.parametrize("with_kit", [True, False])
-def test_task_provisioning_records_only_the_bytes_it_emitted(job, with_kit):
+def test_job_provisioning_records_only_the_bytes_it_emitted(job, with_kit, kind):
     from shantytown import provision as provisioning
     from shantytown.protocols import Agent
 
     root, ws, rec = job
-    rec.update(job="task", kit_settings_sha256=None)
+    rec.update(job=kind, kit_settings_sha256=None)
     eph.write(root, rec)
     templates = root / "provision"
     if with_kit:
