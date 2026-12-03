@@ -27,14 +27,6 @@ class Account:
     usage_account: str | None = None
 
 
-def validate_credential_ref(ref, label):
-    if (not isinstance(ref, str) or '\n' in ref or '\r' in ref or '\0' in ref
-            or not re.fullmatch(r'(?:infisical:[A-Za-z_][A-Za-z0-9_-]*|'
-                                r'env:[A-Za-z_][A-Za-z0-9_]*|file:/[^\n]+)', ref)):
-        raise AccountError(f'{label} must be an Infisical, environment or '
-                           'absolute-file reference, never a value')
-
-
 def parse(table: dict) -> dict[str, Account]:
     """Strict, non-secret configuration. Each named account has its own meter/cap."""
     if not isinstance(table, dict):
@@ -59,7 +51,11 @@ def parse(table: dict) -> dict[str, Account]:
         ref = raw.get('credential_ref')
         # File/env references let an operator's existing secret projection remain
         # authoritative. Infisical references are resolved only at actual launch.
-        validate_credential_ref(ref, f'account {name}: credential_ref')
+        if (not isinstance(ref, str) or '\n' in ref or '\r' in ref
+                or not re.fullmatch(r'(?:infisical:[A-Za-z_][A-Za-z0-9_-]*|'
+                                    r'env:[A-Za-z_][A-Za-z0-9_]*|file:/[^\n]+)', ref)):
+            raise AccountError(f'account {name}: credential_ref must be an Infisical, '
+                               'environment or absolute-file reference, never a value')
         default = raw.get('default', False)
         if type(default) is not bool:
             raise AccountError(f'account {name}: default must be boolean')

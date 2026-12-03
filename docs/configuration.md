@@ -198,8 +198,6 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_FORGEJO_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend forgejo` (issues as work items; pair with `SHANTY_FORGEJO_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
 | `SHANTY_FORGEJO_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured Forgejo API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGEJO_URL` | empty (same host only) |
 | `SHANTY_FORGEJO_TOKEN` | API token for `--backend forgejo` (issue read/write on the repo) | — |
-| `SHANTY_FORGEJO_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGEJO_TOKEN` takes precedence. | unset |
-| `SHANTY_FORGEJO_AUTH_ERROR` | Internal job-launch failure marker; Forgejo readers refuse the PR step when reference resolution failed. | unset |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
 | `SHANTY_CANONICAL_SOURCE` | the checkout a fleet deploy must be built from, for `st ops doctor`'s self-check. Unset and not in a git checkout → the check is `CANNOT_TELL`, never OK. | the MAIN working tree of the running package's checkout (a linked worktree resolves to its primary, never itself) |
 
@@ -397,20 +395,6 @@ and enqueue](attended-review-enqueue.md) for enrollment, the ordinary native
 adapter, refusal behavior and the separate protected-job policy contract.
 
 ### Release bot authors
-
-`[ephemeral] forgejo_token_ref` optionally names a credential reference such as
-`infisical:EXAMPLE_FORGEJO_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
-Literal credential values are rejected. Forgejo jobs resolve the reference at
-launch through the account credential resolver into that job's process environment.
-GitHub jobs and ordinary crew launches receive no projected credential. Resolution
-failure leaves the coding job running, but refuses Forgejo PR API operations with
-a non-secret error. Protected UID launches resolve as the admitted controller,
-using its private secret-manager configuration, never as root. Environment references
-must be available to the resolver; protected launches use a minimal environment.
-Codex ephemeral launches disable shell snapshots to prevent environment capture.
-Any job token is readable by the job: pair it with branch protection so it can open
-PRs without pushing the default branch. Configure and verify that protection before
-enabling the reference.
 
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts

@@ -496,27 +496,15 @@ def execute(spec):
     maximum = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     if maximum == resource.RLIM_INFINITY or maximum > 1048576:
         raise IdentityError('cannot bound inherited file descriptors')
-    from .job_forgejo_auth import protected_environment
-    credentials = protected_environment(spec)
-    argv = list(spec['argv'])
-    if spec.get('harness') == 'codex' and credentials.get('SHANTY_FORGEJO_TOKEN'):
-        if Path(argv[0]).name == 'codex':
-            argv[1:1] = ['-c', 'features.shell_snapshot=false',
-                         '-c', 'features.shell_snapshot_v2=false']
-        else:
-            # A custom executable may start its own capturing daemon. Refuse
-            # only PR authentication until its capture posture is verifiable.
-            credentials = {'SHANTY_FORGEJO_AUTH_ERROR': '1'}
     drop_identity(spec)
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
                LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],
                SEEDS_PRIORITY='background')
     from .actor_identity import config_environment
     env.update(config_environment())
-    env.update(credentials)
     os.chdir(spec['workspace'])
     os.closerange(3, maximum)
-    os.execve(argv[0], argv, env)
+    os.execve(spec['argv'][0], spec['argv'], env)
 
 
 def running_uid(uid):

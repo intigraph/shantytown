@@ -124,11 +124,7 @@ class ForgejoAPI:
         if params:
             url += "?" + urlencode(params)
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
-        from .forgejo_auth import token as read_token, CredentialError
-        try:
-            token = read_token()
-        except CredentialError as error:
-            raise Refused(str(error)) from None
+        token = os.environ.get("SHANTY_FORGEJO_TOKEN")
         if token:
             headers["Authorization"] = "token " + token
         request = urllib.request.Request(url, headers=headers,

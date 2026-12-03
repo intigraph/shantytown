@@ -109,8 +109,7 @@ def read_merged_prs(url, tip=None):
                 and not configured_url.username and not configured_url.password):
             base = configured
         headers = {"Accept": "application/json"}
-        from .forgejo_auth import token as read_token
-        token = read_token() if configured == base else ""
+        token = os.environ.get("SHANTY_FORGEJO_TOKEN", "")
         if token and configured == base:
             headers["Authorization"] = "token " + token
         request = urllib.request.Request(

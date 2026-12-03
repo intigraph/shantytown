@@ -1880,8 +1880,7 @@ class ClaudeRuntime:
             "compose produced a settings-less launch"
         from .account_auth import wrap
         from .isolated_launch import wrap as isolate
-        from .job_forgejo_auth import wrap as forgejo_wrap
-        return isolate(card, forgejo_wrap(card, wrap(card, launch, self._root), self._root))
+        return isolate(card, wrap(card, launch, self._root))
 
     def settings_path(self, card: Agent) -> str | None:
         """The graph-aware settings artifact resolved for this launch."""

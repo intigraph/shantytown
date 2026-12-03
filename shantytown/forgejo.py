@@ -65,8 +65,7 @@ class ForgejoTracker:
         self.repo = repo
         self.base = (base_url or os.environ.get("SHANTY_FORGEJO_URL")
                      or "http://localhost:3000").rstrip("/")
-        from .forgejo_auth import token as read_token
-        self._token = token or read_token()
+        self._token = token or os.environ.get("SHANTY_FORGEJO_TOKEN") or ""
         self.timeout = timeout
 
     # One tiny transport seam so tests inject a fake without patching urllib.
@@ -242,11 +241,7 @@ def open_pulls(remote_url: str, gh_run=None, http_get=None,
                 f"{' (draft)' if x.get('isDraft') else ''}" for x in rows], None
 
     base = (env.get("SHANTY_FORGEJO_URL") or f"http://{host}").rstrip("/")
-    from .forgejo_auth import token as read_token
-    try:
-        token = read_token(env)
-    except ValueError as error:
-        return None, str(error)
+    token = env.get("SHANTY_FORGEJO_TOKEN")
     url = f"{base}/api/v1/repos/{owner}/{name}/pulls?state=open&limit=20"
     get = http_get or _http_get_json
     try:
