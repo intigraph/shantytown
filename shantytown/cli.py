@@ -4735,7 +4735,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     summary = (summary.rstrip() + "\n\n" + posted).strip()
             if a.verdict in ("blocked", "failed"):
                 recovery = {**job, "name": me}
-                if pushed := eph.push_stranded_work(recovery):
+                if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
                 if recovery.get("publication"):
                     try:
