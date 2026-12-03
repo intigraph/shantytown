@@ -107,3 +107,33 @@ def test_future_end_is_not_a_duration():
     row = summarize([rec], 0, 86400, now=86400)['cohorts'][0]
     assert row['duration_n'] == 0
     assert row['invalid_duration'] == 1
+
+
+def test_retries_do_not_multiply_replaced_crew_time():
+    samples = [dict(job='task', active_minutes=12, source='crew-session',
+                    observed_at='2026-12-01T00:00:00Z')]
+    original = record('original', item='aegis-example', repo='owner/repo')
+    retry = record('retry', item='aegis-example', repo='owner/repo', retry_of='original')
+    invalid = record('future', item='different') | {'ended_at': 999999}
+    row = summarize([original, retry, invalid], 0, 86400, now=86400,
+                    baselines=samples)['cohorts'][0]
+    assert row['crew_minutes_replaced'] == 12
+    assert row['jobs'] == 3
+    assert row['retries'] == 1
+
+
+def test_exhaustion_bounds_and_per_job_observations():
+    rows = [record('budget', cause='timeout'), record('unknown', cause='gone'),
+            record('reported', usage={'state':'known', 'totals':{'total_tokens':42}}),
+            dict(name='live', job='task', spawned_at=100)]
+    snapshot = summarize(rows, 0, 86400, now=86400)
+    cohort = snapshot['cohorts'][0]
+    assert cohort['budget_share'] == pytest.approx(1/3)
+    assert cohort['budget_share_upper'] == pytest.approx(2/3)
+    reported = next(row for row in snapshot['attempts'] if row['name'] == 'reported')
+    assert reported['wall_minutes'] == 1
+    assert reported['tokens'] == 42
+    live = next(row for row in snapshot['attempts'] if row['name'] == 'live')
+    assert live['wall_minutes'] is None
+    assert live['tokens'] is None
+    assert 'Per-job observations' in render(snapshot)

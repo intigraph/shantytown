@@ -59,7 +59,7 @@ def read_ledger(directory):
                     raise ValueError('record identity mismatch')
                 digest.update(entry.name.encode() + b'\0' + data + b'\0')
                 records.append(rec)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 errors['unreadable or invalid record'] += 1
     return records, dict(errors), digest.hexdigest()
 
@@ -98,9 +98,11 @@ def summarize(records, start, end, *, now, baselines=()):
         else:
             raise ValueError('baseline needs job, active_minutes, source and observed_at')
     rows = []
+    attempts = []
     for key, jobs in sorted(groups.items()):
         durations, tokens, outcomes, verdicts = [], [], Counter(), Counter()
-        replaced_count = retries = invalid_duration = ended = 0
+        successful_work = set()
+        retries = invalid_duration = ended = 0
         for rec in jobs:
             retries += bool(rec.get('retry_of'))
             result = rec.get('result') if isinstance(rec.get('result'), dict) else {}
@@ -120,12 +122,22 @@ def summarize(records, start, end, *, now, baselines=()):
             outcomes[category] += 1
             if category == 'verdict':
                 verdicts[str(result.get('verdict') or 'UNKNOWN')] += 1
-                replaced_count += str(result.get('verdict')) in {'done', 'approve', 'merged'}
+                if str(result.get('verdict')) in {'done', 'approve', 'merged'} and is_ended:
+                    # A successful retry is another attempt at the same work.
+                    target = (rec.get('item'), rec.get('repo'), rec.get('pr'))
+                    identity = tuple(str(v) for v in target) if any(target) else (str(rec.get('retry_of') or rec['name']),)
+                    successful_work.add(identity)
             usage = rec.get('usage') or {}
             totals = (usage.get('totals') or {}) if isinstance(usage, dict) else {}
             value = totals.get('total_tokens') if isinstance(totals, dict) else None
             if isinstance(usage, dict) and usage.get('state') == 'known' and not usage.get('truncated') and number(value):
                 tokens.append(value)
+            else:
+                value = None
+            attempts.append(dict(name=rec['name'], job=key[0],
+                                 wall_minutes=(finish-rec['spawned_at'])/60 if is_ended else None,
+                                 tokens=value, outcome=category,
+                                 verdict=str(result.get('verdict') or 'UNKNOWN')))
         baseline = percentile(baseline_samples[key[0]], .5)
         terminal = sum(outcomes.values()) - outcomes['live']
         rows.append(dict(cohort=key, jobs=len(jobs), retries=retries, ended=ended,
@@ -134,17 +146,18 @@ def summarize(records, start, end, *, now, baselines=()):
                          token_n=len(tokens), tokens_per_job=sum(tokens)/len(tokens) if tokens else None,
                          outcomes=dict(outcomes), verdicts=dict(verdicts),
                          budget_share=outcomes['budget']/terminal if terminal else None,
+                         budget_share_upper=(outcomes['budget']+outcomes['other/unknown'])/terminal if terminal else None,
                          baseline_n=len(baseline_samples[key[0]]), baseline_minutes=baseline,
-                         crew_minutes_replaced=baseline*replaced_count if baseline is not None else None))
+                         crew_minutes_replaced=baseline*len(successful_work) if baseline is not None else None))
     return dict(start=start, end=end, observed_at=now, days={d:dict(c) for d,c in days.items()},
-                invalid_records=invalid, cohorts=rows)
+                invalid_records=invalid, cohorts=rows, attempts=attempts)
 
 
 def render(snapshot):
     def show(value):
         return 'UNKNOWN' if value is None else escape(json.dumps(value, ensure_ascii=False))
     columns = ('cohort', 'jobs', 'retries', 'median_minutes', 'p90_minutes', 'duration_n',
-               'tokens_per_job', 'token_n', 'outcomes', 'verdicts', 'budget_share',
+               'tokens_per_job', 'token_n', 'outcomes', 'verdicts', 'budget_share', 'budget_share_upper',
                'baseline_minutes', 'baseline_n', 'crew_minutes_replaced')
     types = sorted({kind for counts in snapshot['days'].values() for kind in counts})
     daily = '<table><tr><th>UTC day</th>' + ''.join('<th>'+escape(kind)+'</th>' for kind in types) + '</tr>'
@@ -152,20 +165,25 @@ def render(snapshot):
         daily += '<tr><th>'+escape(day)+'</th>' + ''.join('<td>'+show(counts.get(kind, 0))+'</td>' for kind in types) + '</tr>'
     daily += '</table>'
     rows = ''.join('<tr>' + ''.join('<td>'+show(r[k])+'</td>' for k in columns)+'</tr>' for r in snapshot['cohorts'])
+    attempt_columns = ('name', 'job', 'wall_minutes', 'tokens', 'outcome', 'verdict')
+    attempt_rows = ''.join('<tr>'+''.join('<td>'+show(row[k])+'</td>' for k in attempt_columns)+'</tr>'
+                           for row in snapshot['attempts'])
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
             '<title>Ephemeral job economics</title><style>body{font:16px system-ui;margin:2rem}td,th{padding:.5rem;border:1px solid #aaa;text-align:left}table{border-collapse:collapse}.scroll{overflow:auto}</style>'
             '<h1>Ephemeral job economics</h1><p>Private read-only ledger snapshot. UTC, spawn cohort [start,end). '
             'Nearest-rank median and p90; duration includes waiting. Fewer than 20 samples is low n. '
             'Tokens use only complete per-job harness captures; governor utilization percentages are not tokens. '
             'Budget share denominator: terminal attempts, including failed launches and unknown causes. '
-            'Live jobs are censored. Retries count as attempts, not extra delivered work.</p>'
-            '<h2>Coverage and provenance</h2><pre>'+show({k:v for k,v in snapshot.items() if k not in ('cohorts','days')})+'</pre>'
+            'The upper bound treats unknown causes as exhausted. Live jobs are censored. Retries count as attempts, not extra delivered work.</p>'
+            '<h2>Coverage and provenance</h2><pre>'+show({k:v for k,v in snapshot.items() if k not in ('cohorts','days','attempts')})+'</pre>'
             '<h2>Jobs per UTC day by type</h2><div class="scroll">'+daily+'</div>'
             '<p>Empty days mean no observed attempts; missing files/history cannot be distinguished from quiet days. '
             'Coverage errors make all counts partial.</p><h2>Job cohorts</h2><p>Cohort: work type, harness, model, lifetime seconds, turns, context k.</p>'
             '<div class="scroll"><table><tr>'+''.join('<th>'+escape(k)+'</th>' for k in columns)+'</tr>'+rows+'</table></div>'
+            '<h2>Per-job observations</h2><div class="scroll"><table><tr>'+
+            ''.join('<th>'+k+'</th>' for k in attempt_columns)+'</tr>'+attempt_rows+'</table></div>'
             '<p>Crew-minutes replaced is a gross estimate: median measured crew active minutes for the same work type '
-            'times report verdicts done/approve/merged. Reports do not prove delivery. Retry costs and human intervention '
+            'times ended reports with verdicts done/approve/merged, counted once per work target within each cohort. Reports do not prove delivery. Retry costs and human intervention '
             'are not deducted; net time savings is UNKNOWN without that evidence. Missing baselines remain UNKNOWN.</p></html>')
 
 

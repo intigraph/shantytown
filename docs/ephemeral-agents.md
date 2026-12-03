@@ -1932,7 +1932,9 @@ Keep the output private and outside the public book: it includes ledger cohort
 metadata. No network requests, refresh schedule or ledger writes are made.
 The page shows daily attempts by work type, nearest-rank median/p90 wall minutes,
 complete captured tokens per covered job, verdicts, launch failures, budget
-exhaustion share, retries, and coverage. It groups harness, model and stored
+exhaustion share (and an upper bound including unknown causes), retries, and
+coverage. Per-job rows show wall minutes, captured tokens, ending cause category
+and verdict. It groups harness, model and stored
 budgets separately. Live attempts are censored; absent or partial usage is
 UNKNOWN, never zero. Governor utilization percentages are not token counts;
 tokens come from the existing per-job harness usage capture described above.
@@ -1944,7 +1946,9 @@ active-time observations, each with `job`, `active_minutes`, `source`, and
 cannot verify their provenance or comparability. For example, a sample's job
 must be `review` to apply to review jobs. The gross crew-minutes replaced estimate
 is the median measured baseline for that work type times reports with verdict
-`done`, `approve` or `merged`. All other outcomes remain visible but contribute
+`done`, `approve` or `merged` with a valid end timestamp, counted once per work
+target (item, repository and PR) within each cohort. Attempts without a target
+use their stored retry parent or name. All other outcomes remain visible but contribute
 no replaced minutes. Missing baselines stay UNKNOWN; no assumed baseline is
 embedded. Net savings remains UNKNOWN without human-intervention and retry-cost
 evidence. The page includes supplied samples for audit.
