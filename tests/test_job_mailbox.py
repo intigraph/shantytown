@@ -53,7 +53,7 @@ def test_turn_tokens_count_once_and_cannot_rewrite_context(mailbox):
 
 @pytest.mark.parametrize('value', [
     {}, {'kind': 'stop'}, {'kind': 'report', 'verdict': 'done', 'summary': 'x', 'principal': 'boss'},
-    {'kind': 'report', 'verdict': 'admin', 'summary': 'x'},
+    {'kind': 'report', 'verdict': 'ADMIN', 'summary': 'x'},
     {'kind': 'report', 'verdict': 'done', 'summary': 'x' * 1501},
     {'kind': 'turn', 'token': '../other', 'context_k': 0},
     {'kind': 'turn', 'token': 'b' * 64, 'context_k': float('nan')},

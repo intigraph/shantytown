@@ -30,3 +30,36 @@ The broker consumer and phase-two signature binding must address that gap.
 Rollback selects compatibility mode only through the same owner-approved
 configuration path; retain pinned ledgers and refusal evidence. Do not rewrite
 pins or substitute a local definition to make a failed remote check pass.
+
+
+## Recruitment profiles
+
+The same opt-in selects AgentType recruitment defaults through `job_profiles.py`.
+The generalized `agent_types.read` query is shared by recruitment and projection
+read-back. Each of the four supported kinds must provide singleton harness,
+turnBudget, lifetimeSeconds, capabilityProfile and verdictShape fields. The
+recruitment query selects its exact `st:<kind>` identity inside the pack's
+`urn:camayoc:jobs-source` named graph; verdicts come from `sh:in` in that same
+graph. Records in the default graph or other named graphs cannot substitute
+for a missing pack. Projection read-back retains its existing scope.
+Missing, ambiguous, oversized or malformed replies refuse. Unknown kinds never
+default to task. Queries request at most 257 rows and refuse above 256.
+There is no offline pack reader or runtime RDF parsing dependency.
+
+Registry defaults apply below explicit request harness, operator harness settings,
+global bounds, per-kind limits and repository limits. An explicit global value
+equal to the class default still overrides registry defaults. The resolved profile
+is copied into the launch ledger; reports use that binding rather than a fresh
+registry read. Capability references grant no permissions. JobSpec verdicts
+narrow the bound verdict set without exceptions for triage.
+
+`diagnosed` is accepted only if the triage shape declares it. The ledger writer
+is `ephemeral.record_result` (`rec["result"] = {"verdict": verdict, ...}`), and
+`ephemeral.report_head` renders that stored word. Neither function infers a
+triage result from the job kind. Tests record a shape-declared `diagnosed`
+through that writer and verify the reported ledger word.
+
+Default local mode preserves existing harnesses, bounds, verdicts and routing.
+Reason bindings remain in `pr_events.JOB_REASONS` pending the separately owned
+Chaski vocabulary/configuration release. Lifecycle resolution still uses Shuttle.
+This change does not install a pack, publish AgentTypes or change production flags.

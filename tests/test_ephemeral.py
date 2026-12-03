@@ -3195,7 +3195,7 @@ def test_an_enqueued_result_is_a_valid_report_and_holds_the_lane(store):
     assert "enqueued" in eph.VERDICTS
     assert job_mailbox.payload({"kind": "report", "verdict": "enqueued", "summary": "q"})
     with pytest.raises(Exception):
-        job_mailbox.payload({"kind": "report", "verdict": "landed-probably", "summary": "q"})
+        job_mailbox.payload({"kind": "report", "verdict": "malformed verdict", "summary": "q"})
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.DONE)
     rec["result"] = {"verdict": "enqueued"}
     rec["ended_at"] = NOW

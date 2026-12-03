@@ -112,6 +112,26 @@ class Knowledge(unittest.TestCase):
     def render(self, lookup=lambda _: "actual-index-label-fixture"):
         return module.render(self.root, "1" * 40, lookup)
 
+    def test_explicit_source_refresh_preserves_review_and_refuses_unknown(self):
+        path = 'shantytown/config.py'
+        (self.root / path).write_text('reviewed config change\n')
+        with self.assertRaisesRegex(ValueError, 'source witness changed'):
+            self.render()
+        module.refresh_source(self.root, path)
+        refreshed = json.loads((self.root / 'docs/knowledge/repository-knowledge.json').read_text())
+        self.assertEqual(refreshed['reviewed_at'], self.registry['reviewed_at'])
+        self.assertEqual(refreshed['source_revision'], self.registry['source_revision'])
+        for old, new in zip(self.registry['records'], refreshed['records']):
+            if old['source'] == path:
+                self.assertNotEqual(old['source_sha256'], new['source_sha256'])
+                self.assertEqual(old['summary'], new['summary'])
+            else:
+                self.assertEqual(old, new)
+        self.render()
+        for refused in ('unknown.py', 'shantytown/cli.py', '../escaped'):
+            with self.assertRaises(ValueError):
+                module.refresh_source(self.root, refused)
+
     def test_source_bound_nonempty_content(self):
         text = self.render()
         self.assertIn("2592000", text)

@@ -23,6 +23,16 @@ from shantytown import job_runs as jr
 def published_definitions(monkeypatch):
     """Registry fixture rather than production-embedded transition dictionaries."""
     monkeypatch.setenv('SHANTY_JOB_DEFINITIONS', 'quipu')
+    from rdflib import Dataset
+    from shantytown.agent_types import JOBS_GRAPH
+    from shantytown import gate_verdict
+    graph = Dataset()
+    graph.graph(JOBS_GRAPH).parse(Path(__file__).parent / 'fixtures/job-definitions/agent-types.ttl',
+                                 format='turtle')
+    def query(self, sparql):
+        return [{str(k):str(v) for k,v in row.asdict().items()}
+                for row in graph.query(sparql)]
+    monkeypatch.setattr(gate_verdict.Quipu, 'query', query)
     def resolve(kind, *, expected=None):
         name = jr.job_definitions.NAMES.get(kind, jr.job_definitions.NAMES['task'])
         raw = json.loads((Path(__file__).parent / 'fixtures/job-definitions' / (name + '.json')).read_text())

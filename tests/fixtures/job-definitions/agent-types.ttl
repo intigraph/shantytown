@@ -1,0 +1,43 @@
+@prefix aegis: <http://aegis.gastown.local/ontology/> .
+@prefix st: <st:> .
+@prefix jobs: <https://w3id.org/intigraph/camayoc/id/jobs/> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix schema: <https://schema.org/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Default codex recruitment snapshot; installing these records enables nothing.
+jobs:capabilities a sh:NodeShape ;
+    rdfs:comment "Descriptive profile reference only; grants no capabilities. Runtime admission remains external." .
+jobs:verdict a sh:NodeShape ;
+    sh:nodeKind sh:Literal ; sh:datatype xsd:string ;
+    sh:in ( "approve" "request-changes" "merged" "blocked" "done" "failed" "enqueued" ) .
+st:review-kit a sh:NodeShape ; rdfs:label "Shantytown review kit" .
+st:review-verdict a sh:NodeShape ;
+    sh:nodeKind sh:Literal ; sh:datatype xsd:string ;
+    sh:in ( "approve" "request-changes" "merged" "blocked" "done" "failed" "enqueued" ) .
+
+st:task a aegis:AgentType, prov:Plan ;
+    schema:identifier "task" ; rdfs:label "Ephemeral task" ;
+    aegis:harness "codex" ; aegis:turnBudget "40"^^xsd:positiveInteger ;
+    aegis:lifetimeSeconds "5400"^^xsd:positiveInteger ;
+    aegis:capabilityProfile jobs:capabilities ; aegis:verdictShape jobs:verdict .
+
+st:review a aegis:AgentType, prov:Plan ;
+    schema:identifier "review" ; rdfs:label "Ephemeral review" ;
+    aegis:harness "codex" ; aegis:turnBudget "40"^^xsd:positiveInteger ;
+    aegis:lifetimeSeconds "3600"^^xsd:positiveInteger ;
+    aegis:capabilityProfile st:review-kit ; aegis:verdictShape st:review-verdict .
+
+st:merge a aegis:AgentType, prov:Plan ;
+    schema:identifier "merge" ; rdfs:label "Ephemeral merge" ;
+    aegis:harness "codex" ; aegis:turnBudget "2"^^xsd:positiveInteger ;
+    aegis:lifetimeSeconds "2400"^^xsd:positiveInteger ;
+    aegis:capabilityProfile jobs:capabilities ; aegis:verdictShape jobs:verdict .
+
+st:triage a aegis:AgentType, prov:Plan ;
+    schema:identifier "triage" ; rdfs:label "Ephemeral triage" ;
+    aegis:harness "codex" ; aegis:turnBudget "40"^^xsd:positiveInteger ;
+    aegis:lifetimeSeconds "3600"^^xsd:positiveInteger ;
+    aegis:capabilityProfile jobs:capabilities ; aegis:verdictShape jobs:verdict .

@@ -4603,9 +4603,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raise IdentityError('report root differs from protected job binding')
                 if not a.verdict:
                     raise IdentityError('job report requires a verdict')
-                if a.verdict not in eph.VERDICTS:
-                    # The protected rail refuses JobSpec profiles; legacy enum only.
-                    raise IdentityError('job report verdict is not a protected-rail verdict')
+                if not re.fullmatch(r'[a-z][a-z-]{0,63}', a.verdict):
+                    raise IdentityError('job report verdict is malformed')
+                # The controller validates against its own launch-bound profile;
+                # the job UID cannot read or select that ledger contract.
                 if a.dry_run:
                     print(f"would queue report for {spec['principal']}")
                     return OK

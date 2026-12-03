@@ -58,6 +58,8 @@ def quipu_definitions_enabled():
 
 def definition_for(job: str | None) -> dict:
     """Review jobs end on a verdict; every other job kind is the task shape."""
+    if job not in ('task', 'review', 'merge', 'triage'):
+        raise RunRefused(f'unknown job kind {job!r}')
     if not quipu_definitions_enabled():
         return REVIEW if job == 'review' else TASK
     try:
