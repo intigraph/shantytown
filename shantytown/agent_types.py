@@ -16,15 +16,21 @@ def review_turtle(policy):
     limits = policy.limits.get('review', {})
     turns = limits.get('max_turns', policy.max_turns)
     seconds = 60 * limits.get('lifetime_minutes', policy.lifetime_minutes)
-    words = ' '.join(json.dumps(word) for word in VERDICTS)
     return (f'@prefix q: <{Q}> .\n'
-            '@prefix sh: <http://www.w3.org/ns/shacl#> .\n'
             '@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n'
             '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n'
             '<st:review> a q:AgentType ; rdfs:label "Shantytown review" ;\n'
             f' q:harness "codex" ; q:turnBudget "{turns}"^^xsd:positiveInteger ;\n'
             f' q:lifetimeSeconds "{seconds}"^^xsd:positiveInteger ;\n'
-            ' q:capabilityProfile <st:review-kit> ; q:verdictShape <st:review-verdict> .\n'
+            ' q:capabilityProfile <st:review-kit> ; q:verdictShape <st:review-verdict> .\n')
+
+
+def review_contract_turtle():
+    """Local contracts belong in a shapes registry, outside projected data."""
+    words = ' '.join(json.dumps(word) for word in VERDICTS)
+    return ('@prefix sh: <http://www.w3.org/ns/shacl#> .\n'
+            '@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n'
+            '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n'
             '<st:review-kit> a sh:NodeShape ; rdfs:label "Shantytown review kit" .\n'
             '<st:review-verdict> a sh:NodeShape ; sh:nodeKind sh:Literal ;\n'
             f' sh:datatype xsd:string ; sh:in ( {words} ) .\n')

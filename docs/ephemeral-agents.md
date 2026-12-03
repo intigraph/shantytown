@@ -1908,12 +1908,17 @@ both the ledger and its `shuttle_run` record retain `wasInformedBy`. The existin
 `prov:wasInformedBy`; no additional graph write is made. A governed downstream
 exporter may project it. The job does not adopt the recruiting run or its signer.
 
-`st agent spawn --agent-types --dry-run` prints the exact packaged AgentType,
-review verdict NodeShape and review kit profile triples. Review budgets come
-from `[ephemeral.limits.review]`, falling back to global limits. Projection is
+`st agent spawn --agent-types --dry-run` prints two labelled parts: the projected
+AgentType data, then the local review verdict NodeShape and review kit contract
+shapes (not projected). Review budgets come from `[ephemeral.limits.review]`,
+falling back to global limits. Projection is
 operator-invoked with `--agent-types --project-via <command> [args...]`: supply
-the deployment's governed graph-extract/Camayoc adapter, which accepts Turtle on
-stdin. There is no direct-write fallback. The command must complete successfully
-and the AgentType's singleton fields must read back exactly. A failed read-back
-is an unknown write outcome: inspect before retrying. Publishing this data live
+the deployment's governed adapter,
+`python3 <skills>/graph-extract/scripts/ingest-episode.py --turtle - --task <id>`
+(stiwi/aegis #807), which accepts Turtle on stdin. Only the AgentType subject's
+triples are sent; its capability profile and verdict shape remain IRI references.
+The local NodeShapes belong in the shapes registry through a `/shapes` proposal,
+not in the data graph. There is no direct-write fallback. The command must
+complete successfully and the AgentType's singleton fields must read back exactly.
+A failed read-back is an unknown write outcome: inspect before retrying. Publishing this data live
 is a separate operator action; a dry run writes nothing.

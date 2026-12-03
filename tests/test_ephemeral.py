@@ -3912,3 +3912,17 @@ def test_codex_spawn_with_repository_owned_mcp(codex_store, monkeypatch, foreign
         assert result == cli.OK
         assert rec['state'] == eph.LIVE
         assert len(launched) == 1
+
+
+def test_agent_types_dry_run_labels_data_and_local_shapes(store, capsys):
+    root, _, launched = store
+    assert _st(root, '--agent-types', '--dry-run') == cli.OK
+    output = capsys.readouterr().out
+    data, shapes = output.split('# Local contract shapes (not projected)\n')
+    assert data.startswith('# Projected data\n')
+    assert '<st:review> a q:AgentType' in data
+    assert 'sh:NodeShape' not in data
+    assert '<st:review-kit> a sh:NodeShape' in shapes
+    assert '<st:review-verdict> a sh:NodeShape' in shapes
+    assert all(json.dumps(word) in shapes for word in eph.VERDICTS)
+    assert not launched

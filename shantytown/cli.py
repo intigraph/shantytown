@@ -4811,7 +4811,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if getattr(a, 'agent_types', False):
             from . import agent_types
             if a.dry_run:
+                print('# Projected data')
                 print(agent_types.review_turtle(policy), end='')
+                print('\n# Local contract shapes (not projected)')
+                print(agent_types.review_contract_turtle(), end='')
             else:
                 eph.authority(inside or actor, role_of,
                               require_verified=policy.require_verified_identity,

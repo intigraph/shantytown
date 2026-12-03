@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rdflib import Graph
+from rdflib import Graph, RDF, URIRef
+from rdflib.namespace import SH
 from pyshacl import validate
 
 from shantytown import agent_types as at, ephemeral as eph, workflow_recruitment as wr
@@ -74,7 +75,11 @@ def test_projection_conforms_and_negative_control():
     turtle = at.review_turtle(policy)
     assert '"12"^^xsd:positiveInteger' in turtle
     assert '"420"^^xsd:positiveInteger' in turtle
-    shapes = Graph().parse(FIXTURES / 'shapes.ttl')
+    # Exact served workflow-recruitment bytes, verified 2026-12-03.
+    served = (FIXTURES / 'shapes.ttl').read_bytes()
+    assert hashlib.sha256(served).hexdigest() == (
+        '726d261f43142ed9db709c62d7cd29f9837460c6b94782ab36fd106b451f8bca')
+    shapes = Graph().parse(data=served, format='turtle')
     assert validate(Graph().parse(data=turtle, format='turtle'), shacl_graph=shapes)[0]
     bad = turtle.replace('"12"^^xsd:positiveInteger', '"0"^^xsd:integer')
     assert not validate(Graph().parse(data=bad, format='turtle'), shacl_graph=shapes)[0]
@@ -119,11 +124,14 @@ def test_mutated_definition_refuses_before_focus():
         wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
 
 
-def test_projection_adapter_receives_exact_dry_run_bytes():
+def test_projection_adapter_receives_only_agent_type_data():
     policy = Ephemeral()
     def runner(argv, **kw):
         assert argv == ['governed-writer']
         assert kw['input'] == at.review_turtle(policy)
+        graph = Graph().parse(data=kw['input'], format='turtle')
+        assert set(graph.subjects()) == {URIRef('st:review')}
+        assert not list(graph.triples((None, RDF.type, SH.NodeShape)))
         return SimpleNamespace(returncode=0)
     class Quipu:
         def query(self, query):
