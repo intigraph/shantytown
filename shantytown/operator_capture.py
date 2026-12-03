@@ -98,13 +98,27 @@ class CaptureRefused(ValueError):
     pass
 
 
+def machine_notice_reason(text: str) -> str | None:
+    """Recognize producer envelopes at the start, never quoted tags in prose."""
+    if (text.startswith(("GH CI state change. ", "GH CI baseline. "))
+            and "gh-ci-watch:" in text.rstrip().split("\n")[-1]):
+        return "gh-ci-watch"
+    if re.match(r"<(?:task-notification|system-reminder|local-command-[a-z-]+)(?:>|\s)", text):
+        return "harness-envelope"
+    if text.startswith(("[from st ephemeral result]", "[st spawn queue]")):
+        return "agent-relay"
+    if re.fullmatch(
+            r"NEW: [a-zA-Z0-9_.-]+ CVE-[0-9]{4}-[0-9]{4,} "
+            r"(?:CRITICAL|HIGH|MEDIUM|LOW) [^\n]+ \baegis-[a-z0-9.-]+"
+            r"(?:: fixes/CVSS in [a-z]+\. [0-9]+ UNKNOWN coverage checks; "
+            r"raw [0-9]+ candidates\.)?(?: \[cve:[0-9a-f]+\])?", text):
+        return "cve-notice"
+    return None
+
+
 def machine_notice(text: str) -> bool:
     """Only known producer envelopes; mentioning CI or a CVE is not enough."""
-    return ((text.startswith(("GH CI state change. ", "GH CI baseline. "))
-             and text.rstrip().endswith("(gh-ci-watch: transitions only. Triage and delegate.)"))
-            or bool(re.fullmatch(
-                r"NEW: [a-zA-Z0-9_.-]+ CVE-[0-9]{4}-[0-9]{4,} "
-                r"(?:CRITICAL|HIGH|MEDIUM|LOW) [^\n]+ \baegis-[a-z0-9.-]+", text)))
+    return machine_notice_reason(text) is not None
 
 
 def reclassify(root, *, apply=False) -> list[str]:
