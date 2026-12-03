@@ -725,6 +725,14 @@ def read_dispositions(path):
 def command(args):
     try:
         body = args.body_file.read_text() if args.body_file else ""
+        from . import ephemeral as eph
+        name = os.environ.get("SHANTY_AGENT", "")
+        if eph.is_ephemeral_name(name) and getattr(args, "root", None):
+            rec = eph.read(args.root, name)
+            if rec and rec.get("display_name") and rec["display_name"] != name:
+                attribution = f"Agent: {rec['display_name']}"
+                if attribution not in body.splitlines():
+                    body = body.rstrip() + "\n\n" + attribution + "\n"
         decisions = read_dispositions(args.dispositions_file)
         result = run(args.checkout, args.repository, args.base, args.bead, body,
                      args.title or "", decisions, bead_families=args.bead_family,

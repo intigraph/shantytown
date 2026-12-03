@@ -3964,3 +3964,94 @@ def test_task_prompt_missing_workspace_uses_safe_metadata(tmp_path, monkeypatch)
     text = eph.prompt(rec)
     assert "put the item ID in the PR body" not in text
     assert "private job record carries the item binding" in text
+
+
+# Display names never replace the stable routing ID.
+@pytest.mark.parametrize("value", ['"amber"', '["Amber"]', '[""]', '["../x"]',
+                                  '["amber", "amber"]', '[1]', '["eph-task-abc123"]',
+                                  '[["amber"]]', '["a b"]', '["' + 'a' * 33 + '"]'])
+def test_name_pool_refuses_invalid_configuration(tmp_path, value):
+    (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\nname_pool = {value}\n")
+    with pytest.raises(config.ConfigError, match="name_pool"):
+        config.load(tmp_path)
+
+
+def test_ten_launches_reserve_unique_display_names_and_release_only_done(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(
+        '[ephemeral]\nmax_agents = 20\nname_pool = ["amber", "birch"]\n')
+    policy = config.load(tmp_path).ephemeral
+    recs = []
+    for i in range(10):
+        with eph.lock(tmp_path):
+            recs.append(_rec(tmp_path, policy=policy, name=f"eph-task-{i:06x}"))
+    assert [r["display_name"] for r in recs] == [
+        "amber", "birch", "amber-2", "birch-2", "amber-3", "birch-3",
+        "amber-4", "birch-4", "amber-5", "birch-5"]
+    for rec, state in zip(recs[:3], (eph.LIVE, eph.ENDING, eph.DONE)):
+        rec["state"] = state
+        eph.write(tmp_path, rec)
+    with eph.lock(tmp_path):
+        replacement = _rec(tmp_path, policy=policy)
+    assert replacement["display_name"] == "amber-2"
+    assert all(eph.is_ephemeral_name(r["name"]) for r in recs)
+    assert eph.read(tmp_path, recs[0]["name"])["display_name"] == "amber"
+    assert eph.card_for(recs[0], unattended=False)["pane"] == "st-" + recs[0]["name"]
+    lines = eph.render(recs, NOW)
+    assert "amber (eph-task-000000)" in lines[0]
+    eph.record_result(tmp_path, recs[0]["name"], "done", "Finished", "report", NOW)
+    reported = eph.read(tmp_path, recs[0]["name"])
+    assert "amber (eph-task-000000)" in eph.report_text(reported)
+    assert "Agent: amber" in eph.prompt(recs[0])
+
+
+def test_empty_pool_and_legacy_records_keep_id_display(tmp_path):
+    rec = _rec(tmp_path)
+    assert rec["display_name"] == rec["name"]
+    assert eph.display_label(rec) == rec["name"]
+    rec.pop("display_name")
+    assert eph.display_label(rec) == rec["name"]
+
+
+def test_pool_entries_with_suffixes_cannot_collide(tmp_path):
+    policy = _policy(max_agents=10, name_pool=("amber", "amber-2"))
+    recs = [_rec(tmp_path, policy=policy) for _ in range(4)]
+    assert len({r["display_name"] for r in recs}) == 4
+    assert [r["display_name"] for r in recs] == ["amber", "amber-2", "amber-2-2", "amber-3"]
+
+
+def test_tmux_display_title_uses_stable_session(monkeypatch):
+    from shantytown.tmux import Tmux
+    commands = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: commands.append(argv))
+    Tmux(socket="example").set_title("st-eph-task-abc123", "amber (eph-task-abc123)")
+    assert commands == [["tmux", "-L", "example", "select-pane", "-t",
+                         "st-eph-task-abc123", "-T", "amber (eph-task-abc123)"]]
+
+
+def test_parallel_reservations_share_the_spawn_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    policy = _policy(max_agents=20, name_pool=("amber",))
+
+    def launch(i):
+        with eph.lock(tmp_path):
+            return _rec(tmp_path, policy=policy, name=f"eph-task-{i:06x}")
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        recs = list(workers.map(launch, range(10)))
+    assert len({r["display_name"] for r in recs}) == 10
+    assert {r["display_name"] for r in recs} == {"amber"} | {
+        f"amber-{i}" for i in range(2, 11)}
+
+
+def test_spawn_keeps_id_card_and_shows_pool_name(store, capsys):
+    root, panes, launched = store
+    config_path = root / "shantytown.toml"
+    config_path.write_text(config_path.read_text() + 'name_pool = ["amber"]\n')
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (rec,) = eph.records(root)
+    assert rec["display_name"] == "amber"
+    assert launched[0].name == rec["name"]
+    assert Path(rec["workspace"]).name == rec["name"]
+    assert "spawned amber (" + rec["name"] + ")" in capsys.readouterr().out
+    assert _st(root, "--list") == cli.OK
+    assert "amber (" + rec["name"] + ")" in capsys.readouterr().out

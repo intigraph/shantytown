@@ -1365,6 +1365,9 @@ class Tmux:
         subprocess.run(self._cmd("send-keys", "-t", pane, "-l", "--", key),
                        check=True)
 
+    def set_title(self, pane: str, title: str) -> None:
+        subprocess.run(self._cmd("select-pane", "-t", pane, "-T", title), check=True)
+
     def new_session(self, name: str, cwd: str | None = None) -> str:
         """Create a DETACHED, EMPTY session; return its address (the name).
 
@@ -1833,6 +1836,10 @@ class NullPanes:
             if p == pane:
                 return text
         return None
+
+    def set_title(self, pane: str, title: str) -> None:
+        self.titles = getattr(self, "titles", {})
+        self.titles[pane] = title
 
     def new_session(self, name: str, cwd: str | None = None) -> str:
         """RAISES if the name is live; else creates an empty session. Requires

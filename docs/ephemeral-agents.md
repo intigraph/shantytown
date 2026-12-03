@@ -53,6 +53,21 @@ administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
 
+## Display names
+
+Set `[ephemeral] name_pool = ["amber", "birch"]` to give jobs human display names.
+The shipped default is `[]`, which displays the existing `eph-<job>-<hex>` ID.
+Names must be unique lowercase strings of 1–32 letters, digits or hyphens,
+starting with a letter and without the reserved `eph-` prefix (up to 256 entries).
+
+The spawn lock reserves a name in the ledger's `display_name` field. All pool
+names are used before adding the next free suffix (`amber-2`, `birch-2`, etc.).
+Launching, live and ending jobs hold their names; completed jobs release them.
+The pane title, spawn list and result comments show the display name alongside
+the stable ID. `st repo pr` adds display-name attribution to PR bodies; job prompts also request it.
+The ledger key, assignee, worktree, queue and report routing continue to use the
+stable ID. Existing ledger records without `display_name` display their ID.
+
 ## Why polecats were retired, and what is different here
 
 Gas Town had ephemeral workers ("polecats"). They were retired under the
@@ -653,6 +668,7 @@ before this landed. The edits and commits are the work; a cargo cache of up to
 
 ```toml
 [ephemeral]
+name_pool = []             # optional deployment-defined display names
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
 lifetime_minutes = 60       # hard deadline per job
 max_turns = 40              # Stop-hook turns before the budget ends the job

@@ -477,3 +477,22 @@ def test_generated_branch_or_title_alone_does_not_exclude(candidate, ref, title)
     row['head']['ref'] = ref
     forge = Forge([row]); result = create(forge)
     assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is True
+
+
+def test_cli_pr_attributes_display_name_without_stable_id(candidate, monkeypatch, tmp_path, capsys):
+    import json
+    from shantytown.cli import main
+    from shantytown import ephemeral as eph
+    forge = Forge()
+    monkeypatch.setattr(p, "github", forge)
+    name = "eph-task-abc123"
+    eph.write(tmp_path, {"name": name, "display_name": "amber"})
+    monkeypatch.setenv("SHANTY_AGENT", name)
+    body = tmp_path / "body.md"
+    body.write_text("Concrete change")
+    rc = main(["--root", str(tmp_path), "--backend", "files", "repo", "pr",
+               REPO, "--bead", "project-new", "--create", "--title", "New work",
+               "--body-file", str(body)])
+    assert rc == 0, capsys.readouterr().out
+    assert "Agent: amber" in forge.writes[0]["body"]
+    assert name not in forge.writes[0]["body"]

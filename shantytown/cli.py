@@ -5217,7 +5217,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                       'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
                                       'head': req.head, 'item': req.item, 'job': req.job}))
                     return OK
-                print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
+                print(f"would spawn {eph.display_label(rec)} ({rec['job']} on {rec['item']}, "
                       f"{rec['harness']}, worktree of {shared or 'scratch'}, "
                       f"reports to {rec['administrator']})")
                 # Preview the prompt the job would get: a real launch records
@@ -5378,8 +5378,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return CANNOT_TELL
         eph.mark_live(a.root, rec["name"])
         if ticket is not None:
-            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}")
-        print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
+            _spawn_queue_notice(a, ticket, f"started {eph.display_label(rec)}: {rec['job']} on {rec['item']}")
+        print(f"  spawned {eph.display_label(rec)}: {rec['job']} on {rec['item']} "
               f"({rec['harness']}), reports to {rec['administrator']}, "
               f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}")
         # Delivered is what spawn promises. Unverifiable hooks (every macOS
@@ -7031,6 +7031,15 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             panes.new_session(session, cwd=card.workspace)
     except RuntimeError as e:
         return _launch_refused(a, e)
+    import subprocess
+    from . import ephemeral as eph
+    if eph.is_ephemeral_name(card.name):
+        job = eph.read(a.root, card.name)
+        if job and job.get("display_name") and job["display_name"] != card.name:
+            try:
+                panes.set_title(session, eph.display_label(job))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                return _launch_refused(a, f"pane title could not be set ({type(error).__name__})")
     if getattr(a, '_account_card', None) is not None:
         # The old TUI is gone and the target has not started. Per-card remote
         # daemons outlive pane replacement and must not keep spending the old

@@ -153,6 +153,7 @@ class Ephemeral:
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    name_pool: tuple = ()
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
@@ -1283,7 +1284,7 @@ class TomlRegistry:
 _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots"}
 
 
-_EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"name_pool", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1320,6 +1321,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    names = tbl.get("name_pool", [])
+    if (not isinstance(names, list) or len(names) > 256
+            or any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", n)
+                   or n.startswith("eph-") for n in names)
+            or len(set(names)) != len(names)):
+        raise ConfigError(f"{path}: ephemeral.name_pool must be a unique list of up to 256 "
+                          "lowercase names (1-32 letters, digits or hyphens; no eph- prefix)")
+    values["name_pool"] = tuple(names)
     bots = tbl.get("release_bots", list(Ephemeral.release_bots))
     if (not isinstance(bots, list) or len(bots) > 16
             or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
