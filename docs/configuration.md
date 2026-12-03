@@ -196,6 +196,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_JOB_DEFINITIONS` | Job workflow source: `local` retains compatibility definitions; `quipu` requires published digest-pinned definitions and refuses failed registry reads without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGEJO_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend forgejo` (issues as work items; pair with `SHANTY_FORGEJO_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_FORGEJO_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured Forgejo API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGEJO_URL` | empty (same host only) |
 | `SHANTY_FORGEJO_TOKEN` | API token for `--backend forgejo` (issue read/write on the repo) | — |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
 | `SHANTY_CANONICAL_SOURCE` | the checkout a fleet deploy must be built from, for `st ops doctor`'s self-check. Unset and not in a git checkout → the check is `CANNOT_TELL`, never OK. | the MAIN working tree of the running package's checkout (a linked worktree resolves to its primary, never itself) |

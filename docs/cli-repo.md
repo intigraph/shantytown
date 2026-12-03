@@ -109,8 +109,13 @@ and independent review requirements remain on the merge path.
 
 `st repo pr` selects GitHub or Forgejo from the checkout's origin before any
 API lookup. Forgejo uses `/api/v1` on that host, with `SHANTY_FORGEJO_URL` and
-`SHANTY_FORGEJO_TOKEN` as in the existing Forgejo adapter. An override must
-name the same host. Repository identity, published head/base and duplicate PR
+`SHANTY_FORGEJO_TOKEN` as in the existing Forgejo adapter.
+`SHANTY_FORGEJO_HOST_ALIASES` optionally lists comma-separated exact origin
+hostnames allowed alongside the configured API hostname. Matches ignore case;
+wildcards, ports, URLs and empty entries are refused. An unset or empty list
+requires the origin and API host to match. Aliases never become request targets:
+API calls and credentials go only to `SHANTY_FORGEJO_URL`, and redirects are refused.
+Repository identity, published head/base and duplicate PR
 checks still apply; create responses must name the candidate SHA and forge URL.
 Unknown overlap coverage opens a draft (`WIP:` title on Forgejo). Predecessor
 retirement trailers currently require GitHub and refuse on Forgejo.
