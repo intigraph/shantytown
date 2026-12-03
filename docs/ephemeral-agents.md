@@ -17,6 +17,14 @@ hold labels and GitHub admission requirements still apply. A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
+Add the `hold` label when you post blocking review comments, including reviews
+from the shared GitHub login. Remove it only after the blocking findings are
+resolved. `hold` and `do-not-merge` prevent admission even in review-mode-none
+repositories. The auto-merge path, including the PR-events drain, disarms an
+existing auto-merge request and removes queue membership when it sees either
+label, then verifies the PR is unarmed. The event remains pending until the hold
+is removed; a dry run only reports the required disarm.
+
 Read-back must bind the repository, PR node, number, base branch and exact head
 to the admitted target, with no partial GraphQL errors. Queue membership needs
 both the queue flag and a nonempty queue-entry ID; merged state needs a full
