@@ -231,3 +231,20 @@ def test_tracker_ambiguous_miss_or_wrong_identity_refuses(monkeypatch, outcome):
     monkeypatch.setattr(cli, '_raw_tracker', lambda args: SimpleNamespace(get=get))
     with pytest.raises(guard.Refused, match='tracker unreadable'):
         guard.scan([('PR body', 'utf8')])
+
+
+@pytest.mark.parametrize("visibility", ["public", "private", "internal"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_preflight_primary_item_appendix_by_visibility(candidate, monkeypatch, visibility, dry_run):
+    forge = Forge()
+    def api(path, body=None):
+        if path == f"repos/{REPO}":
+            return {"id": 123, "full_name": REPO, "visibility": visibility}
+        return forge(path, body)
+    monkeypatch.setattr(p, "git", lambda *args: "safe commit\0")
+    result = p.run("unused", REPO, "main", "project-new", "Concrete change", "fix: publish", [],
+                   create=True, dry_run=dry_run, api=api)
+    body = result["body"] if dry_run else forge.writes[0]["body"]
+    assert ("Bead: project-new" in body) == (visibility != "public")
+    if visibility == "public":
+        assert body == "Concrete change"

@@ -1689,8 +1689,12 @@ an automatic merge. Operator holds and deployment safeguards still apply.
 
 ### Publishing an existing-PR task repair
 
-Task PR titles use `type(scope): description` without a tracker ID; put the item
-ID in the PR body. After committing, run repository-wide checks from the job
+Task PR titles use `type(scope): description` without a tracker ID. For public
+GitHub repositories, the private job record carries the item binding: omit the
+item ID from the PR body. Preflight omits the generated `Bead:` appendix there.
+Private repositories and other forges keep the item ID in the PR body. Unknown
+visibility receives the public-safe briefing; publication still requires a verified
+visibility read. After committing, run repository-wide checks from the job
 worktree with `<st's own interpreter> -m shantytown.job_validation -- just check`
 (the briefing names the exact interpreter, because a job's system `python3` need not
 have shantytown installed; or replace

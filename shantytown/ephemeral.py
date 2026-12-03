@@ -2094,7 +2094,7 @@ For repository-wide validation, run `{validate} -- just check`
 (or `{validate} -- pre-commit run --all-files`). Commit first:
 the runner checks that exact committed source without the projected job kit.
 {test_deps}
-Use a `type(scope): description` PR title with no tracker ID; put the item ID in the PR body.
+{pr_metadata}
 If this job already names a PR, repair that PR: after tests pass, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
@@ -2226,6 +2226,38 @@ def validation_command() -> str:
     return f"{shlex.quote(sys.executable)} -m shantytown.job_validation"
 
 
+def task_pr_metadata(rec: dict) -> str:
+    from . import publication_text
+    from .forgejo import parse_remote
+    from .pr_preflight import github
+
+    public = False
+    if rec.get("repo"):
+        # Unknown visibility must not teach a job to publish private identifiers.
+        public = True
+        try:
+            if not rec.get("workspace"):
+                raise OSError("job workspace unavailable")
+            result = _git("remote", "get-url", "origin", cwd=rec["workspace"])
+        except (OSError, subprocess.SubprocessError):
+            remote = None
+        else:
+            remote = parse_remote(result.stdout.strip()) if result.returncode == 0 else None
+        if remote and remote[0].lower() not in _GITHUB_HOSTS:
+            public = False
+        elif remote:
+            try:
+                public = publication_text.public_target(github, rec["repo"])
+            except publication_text.Refused:
+                pass
+    if public:
+        return ("Use a `type(scope): description` PR title with no tracker ID. "
+                "The private job record carries the item binding; the PR body must not "
+                "contain the item ID or other private operational details.")
+    return ("Use a `type(scope): description` PR title with no tracker ID; "
+            "put the item ID in the PR body.")
+
+
 def prompt(rec: dict) -> str:
     # The first work read used to precede the real hook-paired task declaration
     # (aegis-ssx5.6.12). A plate is not a session context: request the ordinary
@@ -2250,7 +2282,8 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "Publication refuses if the PR branch or head has moved since launch.")
-    fields = dict(rec, target=target, target_short=target, source=source,
+    fields = dict(rec, pr_metadata=task_pr_metadata(rec) if rec["job"] == "task" and not slim_task(rec) else "",
+                  target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
                   deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))
