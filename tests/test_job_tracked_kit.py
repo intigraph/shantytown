@@ -1,4 +1,5 @@
 """A repository's harness files remain source, even in an ephemeral workspace."""
+import hashlib
 import json
 import subprocess
 import sys
@@ -131,10 +132,27 @@ def test_shadow_is_optional_only_during_preflight(root, ws):
     rec = dict(name='eph-task-abcdef', workspace=str(ws),
                worktree_base_sha=git(ws, 'rev-parse', 'HEAD'))
     assert eph.trust_surface_refusal(rec, before_provision=True) == ''
-    assert eph.trust_surface_refusal(rec) == '.shantytown-mcp.json is unreadable'
+    assert eph.trust_surface_refusal(rec) == f'FileNotFoundError (errno 2): {ws / ".shantytown-mcp.json"}'
     # A pre-existing foreign shadow is never excused by preflight.
     (ws / '.shantytown-mcp.json').write_text('{}')
     assert eph.trust_surface_refusal(rec, before_provision=True)
     (ws / '.mcp.json').write_text('{"changed": true}')
     (ws / '.shantytown-mcp.json').unlink()
     assert 'tracked trust surface differs' in eph.trust_surface_refusal(rec, before_provision=True)
+
+
+def test_mcp_refusal_distinguishes_content_errors(root, ws):
+    git(ws, 'init', '-q')
+    git(ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'base')
+    rec = dict(name='eph-task-abcdef', workspace=str(ws),
+               worktree_base_sha=git(ws, 'rev-parse', 'HEAD'))
+    path = ws / '.mcp.json'
+    for body, reason in [
+        (b'{', 'invalid JSON (JSONDecodeError)'),
+        (b'\xff', 'invalid JSON (UnicodeDecodeError)'),
+        (b'[]', 'MCP document must be a JSON object'),
+        (b'{"mcpServers": []}', 'mcpServers must be a JSON object'),
+        (b'{"mcpServers": null}', 'mcpServers must be a JSON object'),
+    ]:
+        path.write_bytes(body)
+        assert eph.trust_surface_refusal(rec) == f'{reason}: {path} (sha256 {hashlib.sha256(body).hexdigest()})'

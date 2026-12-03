@@ -214,6 +214,11 @@ verify the complete kit before creating a runtime session. When a repository
 tracks `.mcp.json`, provisioning preserves it and writes the job kit to
 `.shantytown-mcp.json`. Only the initial check permits that shadow file to be
 absent; the final check requires its recorded digest and selected servers.
+MCP refusals name the full selected path and distinguish filesystem errors (with
+errno), invalid JSON, and invalid document or server-map types. Content refusals
+include the SHA256 of the exact bytes parsed. Provisioning attests consent settings
+for task, review, merge and triage jobs across harnesses; allowlist reapplication
+verifies that attestation before replacing permissions and recording its own bytes.
 A refused launch settles its ledger record and tears down its owned workspace.
 
 `st ops doctor` reads one fresh source snapshot per report and compares actual

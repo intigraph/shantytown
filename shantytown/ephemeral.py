@@ -1341,11 +1341,14 @@ def write_attended_settings(rec: dict, *, unattended: bool) -> Path | None:
     if path.is_symlink() or path.parent.is_symlink():
         raise Refused(f"{path} is a symlink; refusing to write job permissions through it")
     if path.exists():
-        if path.read_text() == body:
+        if path.read_bytes() == body.encode("utf-8"):
+            rec["kit_settings_sha256"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
             return path
         raise Refused(f"{path} already exists with other settings; not widening a job's permissions")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body)
+    emitted = body.encode("utf-8")
+    path.write_bytes(emitted)
+    rec["kit_settings_sha256"] = hashlib.sha256(emitted).hexdigest()
     return path
 
 
@@ -1370,7 +1373,10 @@ def reapply_attended_settings(root, name) -> Path | None:
     if path.is_symlink() or path.parent.is_symlink():
         raise Refused(f"{path} is a symlink; refusing to write job permissions through it")
     try:
-        cfg = json.loads(path.read_text()) if path.exists() else {}
+        emitted = path.read_bytes()
+        if hashlib.sha256(emitted).hexdigest() != rec["kit_settings_sha256"]:
+            raise Refused(f"settings differs from the bytes st wrote for this job: {path}")
+        cfg = json.loads(emitted)
     except (OSError, ValueError) as e:
         raise Refused(f"{path} is unreadable after provisioning ({type(e).__name__})") from None
     if not isinstance(cfg, dict):
@@ -1381,9 +1387,10 @@ def reapply_attended_settings(root, name) -> Path | None:
                           "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
     body = json.dumps(cfg, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(body)
+    emitted = body.encode("utf-8")
+    tmp.write_bytes(emitted)
     os.replace(tmp, path)
-    rec["kit_settings_sha256"] = kit_settings_sha256(path)
+    rec["kit_settings_sha256"] = hashlib.sha256(emitted).hexdigest()
     write(root, rec)
     return path
 
@@ -1503,16 +1510,28 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
 
     def mcp_refusal(path):
         try:
-            servers = set(json.loads(path.read_text()).get("mcpServers", {}))
-        except (OSError, ValueError, AttributeError):
-            return f"{path.name} is unreadable"
+            body = path.read_bytes()
+        except OSError as error:
+            return f"{type(error).__name__} (errno {error.errno}): {path}"
+        observed = hashlib.sha256(body).hexdigest()
+        diagnostic = f"{path} (sha256 {observed})"
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeError) as error:
+            return f"invalid JSON ({type(error).__name__}): {diagnostic}"
+        if not isinstance(data, dict):
+            return f"MCP document must be a JSON object: {diagnostic}"
+        servers = data.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            return f"mcpServers must be a JSON object: {diagnostic}"
+        servers = set(servers)
         allowed = set(expected_servers if expected_servers is not None else ())
         # The job-only servers st bound into THIS job's hashed spec (za4f.2:
         # an anonymous quipu-read) are st's kit too; provisioning writes
         # them into .mcp.json before the trust dialog appears.
         allowed |= _bound_job_servers(rec)
         if not allowed or not servers <= allowed:
-            return f"{path.name} names servers outside the provisioned kit: " + \
+            return f"{diagnostic} names servers outside the provisioned kit: " + \
                    ", ".join(sorted(servers - allowed)[:5] or ["(no kit to compare)"])
         # Names alone prove nothing: a planted .mcp.json that reuses a kit
         # server's NAME with its own command passed this check (aegis-8et).
@@ -1520,12 +1539,9 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
         # this job (provision._record_job_mcp); anything else is foreign.
         want = rec.get("kit_mcp_sha256")
         if not want or path.is_symlink():
-            return f"{path.name} was not written by st's provisioning for this job"
-        try:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != want:
-                return f"{path.name} differs from the kit st provisioned for this job"
-        except OSError:
-            return f"{path.name} is unreadable"
+            return f"{diagnostic} was not written by st's provisioning for this job"
+        if hashlib.sha256(body).hexdigest() != want:
+            return f"MCP differs from the kit st provisioned for this job: {diagnostic}"
         return ""
 
     try:
