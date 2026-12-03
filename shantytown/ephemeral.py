@@ -2851,7 +2851,7 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
 MERGE_STATE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     state merged mergedAt headRefOid mergeCommit { oid }
-    isInMergeQueue mergeQueueEntry { position enqueuedAt state }
+    isInMergeQueue mergeQueueEntry { position enqueuedAt state jump }
   } }
 }"""
 
@@ -2875,7 +2875,8 @@ def merge_outcome(node, repo: str, pr: int, head: str) -> tuple[str, str]:
     entry = node.get("mergeQueueEntry")
     if node.get("isInMergeQueue") is True or isinstance(entry, dict):
         entry = entry if isinstance(entry, dict) else {}
-        return "enqueued", (f"enqueued {repo}#{pr} at head {head} in the merge queue, NOT "
+        placement = "enqueued at front (jump)" if entry.get("jump") is True else "enqueued"
+        return "enqueued", (f"{placement} {repo}#{pr} at head {head} in the merge queue, NOT "
                             f"merged: position {entry.get('position', 'UNKNOWN')}, "
                             f"enqueuedAt {entry.get('enqueuedAt') or 'UNKNOWN'}, "
                             f"queue state {entry.get('state') or 'UNKNOWN'}")

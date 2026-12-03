@@ -158,6 +158,8 @@ class Ephemeral:
     lifetime_minutes: int = 60
     max_turns: int = 40
     max_context_k: int = 300
+    queue_jump_label: str | None = "critical-path"
+    queue_jump_priority: int | None = 0
     merge_spacing_minutes: int = 10
     release_bots: tuple = ("github-actions[bot]", "release-please[bot]", "release-plz[bot]")
     # None = inherit the administrator card's `dangerous` posture.
@@ -1305,7 +1307,7 @@ _EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifeti
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "release_bots"}
+                   "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 
 
@@ -1359,6 +1361,17 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     recruitment_ready = tbl.get("recruitment_launch_ready", False)
     if type(recruitment_ready) is not bool:
         raise ConfigError(f"{path}: ephemeral.recruitment_launch_ready must be true or false")
+    jump_label = tbl.get('queue_jump_label', 'critical-path')
+    jump_priority = tbl.get('queue_jump_priority', 0)
+    if jump_priority == '':
+        jump_priority = None
+    if (jump_label is not None and (not isinstance(jump_label, str)
+            or len(jump_label) > 100 or any(c in jump_label for c in '\r\n\0'))):
+        raise ConfigError(f"{path}: ephemeral.queue_jump_label must be a label or empty")
+    if jump_priority is not None and (type(jump_priority) is not int or not 0 <= jump_priority <= 4):
+        raise ConfigError(f"{path}: ephemeral.queue_jump_priority must be 0..4 or empty")
+    values['queue_jump_label'] = jump_label
+    values['queue_jump_priority'] = jump_priority
     enqueue_enabled = tbl.get("review_enqueue_enabled", False)
     enqueue_command = tbl.get("review_enqueue_command", [])
     if type(enqueue_enabled) is not bool:
