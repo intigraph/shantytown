@@ -27,7 +27,8 @@ def forge(pr, *, status='success', conclusion='success'):
         if '/status' in path:
             return dict(state=status)
         if '/check-runs' in path:
-            return dict(total_count=1, check_runs=[dict(conclusion=conclusion)])
+            return dict(total_count=1, check_runs=[dict(name='test', head_sha=pr['head']['sha'],
+                status='completed' if conclusion else 'in_progress', conclusion=conclusion)])
         raise RuntimeError('unexpected fixture endpoint: ' + path)
     return gh
 
@@ -199,3 +200,104 @@ def test_protected_triage_cannot_close_any_pr():
         pt.close_superseded(dict(job='triage', repo='o/n', pr=7, state=eph.LIVE,
                                 uid_binding={'uid': 123}), HEAD, 8, 'reason',
                             gh=lambda *a: pytest.fail('protected job reached forge'))
+
+
+@pytest.mark.parametrize('conclusion', ['cancelled', 'startup_failure', 'neutral', None])
+def test_latest_nonfailure_never_recruits(conclusion):
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    calls = []
+    def gh(path):
+        calls.append(path)
+        if '/check-runs?' in path and 'filter=latest' not in path:
+            return dict(total_count=2, check_runs=[
+                dict(name='test', head_sha=HEAD, status='completed', conclusion='cancelled'),
+                dict(name='test', head_sha=HEAD, status='in_progress', conclusion=None)])
+        return forge(pr, conclusion=conclusion)(path)
+    assert pt.discover([_ev()], gh=gh, now=NOW) == ([], [])
+    assert any('filter=latest' in path for path in calls)
+
+
+@pytest.mark.parametrize('conclusion', ['failure', 'timed_out', 'action_required'])
+def test_latest_failure_attempted_once_even_after_refusal(store, tmp_path, monkeypatch, conclusion):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion=conclusion))
+    path = _write(tmp_path / 'events', _ev())
+    original = cli._cmd_spawn
+    attempts = []
+    def refuse(ns):
+        if not ns.drain_events:
+            attempts.append(ns.head)
+            return cli.CANNOT_TELL
+        return original(ns)
+    monkeypatch.setattr(cli, '_cmd_spawn', refuse)
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert attempts == [HEAD]
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert attempts == [HEAD]
+    pr['head']['sha'] = NEWER
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert attempts == [HEAD, NEWER]
+
+
+def test_failing_set_identity_is_stable_and_rearms_for_different_checks():
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    names = ['test', 'lint']
+    def gh(path):
+        if '/check-runs?' in path:
+            return dict(total_count=len(names), check_runs=[dict(
+                name=name, head_sha=HEAD, status='completed', conclusion='failure') for name in names])
+        return forge(pr)(path)
+    def event():
+        return pt.discover([_ev()], gh=gh, now=NOW)[0][0]
+    first = event()
+    names.reverse()
+    assert event()['event_id'] == first['event_id']
+    names.pop()
+    assert event()['event_id'] != first['event_id']
+
+
+def test_cancelled_rerun_and_stale_red_event_launch_nothing(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion=None))
+    path = _write(tmp_path / 'events', _ev(job='triage', reason='ci-red'))
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert launched == []
+    assert eph.records(root) == []
+
+
+@pytest.mark.parametrize('failed_launch', [False, True])
+def test_latest_failure_launches_once(store, tmp_path, monkeypatch, failed_launch):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion='failure'))
+    path = _write(tmp_path / 'events', _ev())
+    original = cli._cmd_spawn
+    attempts = []
+    def spawn(ns):
+        if not ns.drain_events:
+            attempts.append(ns.head)
+            out = original(ns)
+            return cli.CANNOT_TELL if failed_launch else out
+        return original(ns)
+    monkeypatch.setattr(cli, '_cmd_spawn', spawn)
+    assert _st(root, '--drain-events', str(path)) == (cli.CANNOT_TELL if failed_launch else cli.OK)
+    assert len(launched) == 1
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert attempts == [HEAD]
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('change', [dict(head_sha=NEWER), dict(status='in_progress')])
+def test_failure_requires_completed_current_head(change):
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    def gh(path):
+        data = forge(pr, conclusion='failure')(path)
+        if '/check-runs?' in path:
+            data['check_runs'][0].update(change)
+        return data
+    assert pt.discover([_ev()], gh=gh, now=NOW) == ([], [])

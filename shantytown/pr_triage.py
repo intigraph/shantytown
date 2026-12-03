@@ -10,7 +10,7 @@ from .pr_preflight import Refused
 MAX_PAGES = 10
 PAGE_SIZE = 100
 OLD_AFTER_S = 24 * 3600
-RED = {"failure", "error", "timed_out", "cancelled", "action_required", "startup_failure"}
+RED = {"failure", "timed_out", "action_required"}
 
 
 def eligible(info, repo):
@@ -65,14 +65,26 @@ def discover(events, *, gh, now):
                     if not eph._SHA.fullmatch(head or ""):
                         raise ValueError(f"PR #{pr} head is unproved")
                     why = reason(info, now)
+                    failing = []
                     if why in (None, "pr-old"):
                         status = gh(f"repos/{repo}/commits/{head}/status")
-                        checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
-                        if (status.get("state") in RED or any(
-                                c.get("conclusion") in RED for c in checks.get("check_runs", []))):
+                        checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
+                        runs = checks.get("check_runs")
+                        if (not isinstance(runs, list) or type(checks.get("total_count")) is not int
+                                or checks['total_count'] != len(runs) or len(runs) > 100):
+                            raise ValueError(f"PR #{pr} latest-check coverage is incomplete")
+                        if any(not isinstance(c, dict) for c in runs):
+                            raise ValueError(f"PR #{pr} latest checks are malformed")
+                        failing = sorted({"check:" + c['name'] for c in runs
+                                          if c.get('head_sha') == head and c.get('status') == 'completed'
+                                          and c.get('conclusion') in RED and isinstance(c.get('name'), str)
+                                          and c['name']})
+                        if status.get("state") in {"failure", "error"}:
+                            failing.extend(sorted({"status:" + s['context'] for s in status.get('statuses', [])
+                                                   if s.get('state') in {'failure', 'error'} and s.get('context')})
+                                           or ['status:combined'])
+                        if failing:
                             why = "ci-red"
-                        elif checks.get("total_count", 0) > 100:
-                            problems.append(f"{repo}#{pr}: check coverage UNKNOWN (over 100 checks)")
                     if why is None:
                         continue
                     try:
@@ -82,6 +94,8 @@ def discover(events, *, gh, now):
                     ev = dict(event_id=pe.event_id(repo, pr, head, "triage"), repo=repo,
                               pr=pr, head=head, job="triage", item=item, reason=why,
                               observed_at=datetime.fromtimestamp(now, timezone.utc).isoformat())
+                    if why == "ci-red":
+                        ev.update(failing=failing, event_id=pe.triage_id(repo, pr, head, failing))
                     found.append(pe.parse(json.dumps(ev)))
                 if len(rows) < PAGE_SIZE:
                     break

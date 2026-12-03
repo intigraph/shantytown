@@ -5675,7 +5675,11 @@ def _spawn_drain_events(a) -> int:
         repairing |= {(j.get("repo"), j.get("pr")) for j in active
                       if j.get("job") == "triage" and j.get("pr")}
         # Repair before review or auto-merge; never launch both on the same PR.
-        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or (e["repo"], e["pr"]) not in repairing]
+        # Recorded red observations can outlive a rerun. Only fresh discovery
+        # may recruit CI triage; the stream still supplies repository coverage.
+        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
+                            ((e["repo"], e["pr"]) not in repairing and
+                             not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = pe.settled(a.root)
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
@@ -5687,6 +5691,11 @@ def _spawn_drain_events(a) -> int:
             if eid in done or eid in seen:
                 continue
             seen.add(eid)
+            # CI repair is once per observed failing set, including refusals
+            # and crashes. Reoffering the same red head caused triage storms.
+            if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried:
+                print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
+                continue
             main_red = pe.is_main_red(ev)
             thread = pe.is_thread(ev)
             label = (f"task {ev['repo']}@{ev['branch']}:{ev['head'][:12]}" if main_red else
@@ -5850,6 +5859,12 @@ def _spawn_drain_events(a) -> int:
                 rc = CANNOT_TELL
                 why = detail or "spawn refused (reason above)"
                 made = pe.new_jobs(ev, before, eph.records(a.root))
+                if ev['job'] == 'triage' and ev['reason'] == 'ci-red':
+                    pe.settle(a.root, ev, "launch-failure" if made else "refused", time.time(), why)
+                    counts['pending'] += 1
+                    print(f"  triage attempt failed {label}: {why}; "
+                          "same failing state will not be offered again", file=sys.stderr)
+                    continue
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
