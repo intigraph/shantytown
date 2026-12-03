@@ -424,6 +424,12 @@ refuse. Live activation and measured acceptance require the upstream admission
 packet and normal deployment; enabling this flag alone cannot establish either.
 
 Item display and exact work context require expanded, typed wire cells. They
+accept all native Seeds lanes: `now`, `next`, `later`, `triage` and `icebox`.
+An unknown lane value or unsupported lane datatype emits one stderr warning
+naming the item and value, and displays the lane as `null` (UNKNOWN). Other
+fields retain their validation. Reading a lane does not add it to the live-lane
+candidate query, which selects only `now` and `next`.
+These reads
 declare a bounded verbose primary read under `QUIPU_AGENT=st-typed-cells` before
 dispatch, whether push reads are enabled or disabled. Episode and ruling
 context reads are outside the Seeds projection and declare their primary route
