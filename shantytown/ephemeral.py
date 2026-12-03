@@ -3232,6 +3232,7 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git) -> str:
     ws, name = rec.get("workspace"), rec.get("name")
     if rec.get("job") != "task" or not ws or not name or not Path(ws).is_dir():
         return ""
+    from . import publication_text
     branch = f"wt/{name}"
     try:
         current = git("-C", ws, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -3244,7 +3245,16 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git) -> str:
         if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
             return f"branch {branch} NOT pushed: local HEAD unverified"
         sha = head.stdout.strip()
+        def run(checkout, *args):
+            result = git("-C", str(checkout), *args)
+            return result.returncode, result.stdout
+        rc, urls = run(ws, "remote", "get-url", "--push", "--all", "origin")
+        if rc or not urls.strip():
+            raise publication_text.Refused("publication push URLs unreadable")
+        publication_text.check_push(ws, urls.splitlines(), sha, branch, run=run)
         pushed = git("-C", ws, "push", "origin", f"{sha}:refs/heads/{branch}")
+    except publication_text.Refused as exc:
+        return "branch NOT pushed: " + str(exc) + "; work is local-only"
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return f"branch {branch} NOT pushed ({type(exc).__name__}); work is local-only"
     if pushed.returncode:

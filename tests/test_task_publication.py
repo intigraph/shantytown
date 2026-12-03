@@ -35,7 +35,7 @@ def repair(tmp_path):
     file.write_text('tested fix')
     assert git('-C', ws, 'commit', '-am', 'tested fix').returncode == 0
     head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
-    info = dict(number=7, state='open', merged=False, author_association='MEMBER',
+    info = dict(visibility='private', number=7, state='open', merged=False, author_association='MEMBER',
                 head=dict(ref='feature/fix', sha=tip, repo=dict(full_name='o/n')),
                 base=dict(ref='main', repo=dict(full_name='o/n')))
     rec = dict(name='eph-task-abc123', job='task', state=eph.LIVE, workspace=str(ws), repo='o/n', pr=7)

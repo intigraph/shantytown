@@ -577,6 +577,16 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         chosen = []
         warnings.append("Overlap dispositions absent, stale or invalid; resolve integration before merge.")
     draft = draft or bool(review["overlaps"] or warnings)
+    from . import publication_text
+    item_exists = publication_text.item_checker()
+    try:
+        public = not isinstance(api, ForgejoAPI) and publication_text.public_target(api, repo)
+        if public:
+            publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists)
+            publication_text.commits(lambda *args: git(checkout, *args),
+                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists)
+    except publication_text.Refused as error:
+        raise Refused(str(error)) from None
     primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
     if primary and primary != [bead]:
         raise Refused("body must identify exactly the requested primary item")
@@ -591,6 +601,9 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft}
     for d in chosen:
         appendix += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    if public:
+        # Generated inventory evidence belongs in the private result, not the PR.
+        appendix = ""
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
     if dry_run:
@@ -599,6 +612,14 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                             for old in lineage]}
     if canonical_identity(api, repo) != repository_id:
         raise Refused("repository identity changed; no PR creation attempted")
+    if not isinstance(api, ForgejoAPI):
+        try:
+            if publication_text.public_target(api, repo):
+                publication_text.scan([("PR title", title), ("PR body", body + appendix)], item_exists=item_exists)
+                publication_text.commits(lambda *args: git(checkout, *args),
+                                         final_candidate["base"], final_candidate["head"], item_exists=item_exists)
+        except publication_text.Refused as error:
+            raise Refused(str(error)) from None
     if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
         title = "WIP: " + title
     try:
