@@ -570,12 +570,13 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         warnings.append("Overlap dispositions absent, stale or invalid; resolve integration before merge.")
     draft = draft or bool(review["overlaps"] or warnings)
     from . import publication_text
+    item_exists = publication_text.item_checker()
     try:
         public = not isinstance(api, ForgejoAPI) and publication_text.public_target(api, repo)
         if public:
-            publication_text.scan([("PR title", title), ("PR body", body)])
+            publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists)
             publication_text.commits(lambda *args: git(checkout, *args),
-                                     final_candidate["base"], final_candidate["head"])
+                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
@@ -606,9 +607,9 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     if not isinstance(api, ForgejoAPI):
         try:
             if publication_text.public_target(api, repo):
-                publication_text.scan([("PR title", title), ("PR body", body + appendix)])
+                publication_text.scan([("PR title", title), ("PR body", body + appendix)], item_exists=item_exists)
                 publication_text.commits(lambda *args: git(checkout, *args),
-                                         final_candidate["base"], final_candidate["head"])
+                                         final_candidate["base"], final_candidate["head"], item_exists=item_exists)
         except publication_text.Refused as error:
             raise Refused(str(error)) from None
     if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):

@@ -13,7 +13,13 @@ For public targets, PR titles, caller-supplied bodies and every commit message
 in the publication range are checked for internal tracker IDs, internal service
 or LAN hostnames, fleet or operator checkout paths, and 64-character hexadecimal
 digests. Refusals identify each token's class and line/column without printing
-its value. Rewrite the text and retry; commit messages are never silently edited.
+its value. Prefixed tracker IDs and bare IDs with numeric child suffixes are
+refused directly. A bare four-character mixed letter/digit word requires an
+exact read of the corresponding prefixed ID from the selected tracker: a proven
+item refuses, a proven absence allows ordinary terms such as `utf8`, and an
+unreadable or ambiguous result refuses. Each candidate is read at most once per
+publication attempt, shared across metadata and commit messages.
+Rewrite the text and retry; commit messages are never silently edited.
 Ordinary public commit SHAs remain allowed. The generated PR appendix containing
 internal item and inventory evidence is omitted for public targets; that evidence
 remains in the local preflight result. Raw Git and other clients are outside

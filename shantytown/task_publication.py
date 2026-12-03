@@ -105,11 +105,12 @@ def publish(rec, head, *, gh, git=_git):
     if binding(info) != (branch, tip):
         raise eph.Refused('PR publication binding moved; inspect and re-test before publishing')
     from . import publication_text
+    item_exists = publication_text.item_checker()
     try:
         if publication_text.public_target(gh, repo):
             publication_text.scan([("PR title", info.get('title', '')),
-                                   ("PR body", info.get('body') or '')])
-            publication_text.commits(read, tip, head)
+                                   ("PR body", info.get('body') or '')], item_exists=item_exists)
+            publication_text.commits(read, tip, head, item_exists=item_exists)
     except publication_text.Refused as error:
         raise eph.Refused(str(error)) from None
     # Ancestry forbids rewriting history; the explicit old-SHA lease atomically
