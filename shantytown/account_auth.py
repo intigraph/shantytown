@@ -71,6 +71,30 @@ def _profile_lock(path):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def resolve_reference(ref, *, run=subprocess.run, environ=None):
+    """Read a reference without persisting it or exposing resolver diagnostics."""
+    from .accounts import validate_credential_ref
+    validate_credential_ref(ref, 'credential reference')
+    env = os.environ if environ is None else environ
+    kind, reference = ref.split(':', 1)
+    try:
+        if kind == 'file':
+            payload = Path(reference).read_text()
+        elif kind == 'env':
+            payload = env.get(reference, '')
+        else:
+            result = run(['infisical', 'secrets', 'get', reference, '--plain'],
+                         capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode != 0:
+                raise AccountError('account credential resolver refused the reference')
+            payload = result.stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise AccountError('account credential resolver is unavailable') from None
+    if not payload or len(payload.encode()) > 1024 * 1024:
+        raise AccountError('account credential payload is missing or too large')
+    return payload
+
+
 def initialize(root, account, *, run=subprocess.run, environ=None):
     """Resolve once, under a lock. Fail closed without printing resolver output."""
     env = os.environ if environ is None else environ
@@ -96,19 +120,7 @@ def initialize(root, account, *, run=subprocess.run, environ=None):
             return home
         if destination.is_symlink():
             raise AccountError('account credential projection is an unexpected symlink')
-        if kind == 'env':
-            payload = env.get(reference, '')
-        elif kind == 'infisical':
-            try:
-                result = run(['infisical', 'secrets', 'get', reference, '--plain'],
-                             capture_output=True, text=True, timeout=15, check=False)
-            except (OSError, subprocess.SubprocessError):
-                raise AccountError('account credential resolver is unavailable') from None
-            if result.returncode != 0:
-                raise AccountError('account credential resolver refused the reference')
-            payload = result.stdout
-        else:
-            raise AccountError('unsupported account credential reference')
+        payload = resolve_reference(account.credential_ref, run=run, environ=env)
         # Native files are JSON objects, not API-key command-line arguments.
         if not payload or len(payload.encode()) > 1024 * 1024:
             raise AccountError('account credential payload is missing or too large')
