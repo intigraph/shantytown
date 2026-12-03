@@ -1406,13 +1406,14 @@ class SdTracker(BrTracker):
         from .tracker_result import active
         if active() and "--json" not in translated:
             translated.append("--json")
+        verb = translated[0] if translated else ""
+        read_only = verb in _READ_VERBS or (
+            verb in ("msg", "comments") and len(translated) > 1
+            and translated[1] in ("list", "show"))
         cmd = [self._bin, *self._location(), *identity, *translated]
         options = dict(cwd=repo, capture_output=True, text=True,
                               timeout=self.timeout, **sdk_subprocess_options(
-                                  read_operation=args[0] if args and args[0] in {
-                                      "show", "list", "ready", "where", "search", "count", "info", "stats",
-                                      "spec-state", "spec-events", "spec-receipt", "spec-changes"
-                                  } else None))
+                                  read_operation=verb if read_only else None))
         from .actor_identity import config_environment
         pinned_config = config_environment()
         if pinned_config:
@@ -1421,10 +1422,6 @@ class SdTracker(BrTracker):
         # host for at most stale_ttl() seconds; any non-read through st bumps
         # the generation so no earlier answer is served again.
         from . import seeds_read_cache
-        verb = translated[0] if translated else ""
-        read_only = verb in _READ_VERBS or (
-            verb in ("msg", "comments") and len(translated) > 1
-            and translated[1] in ("list", "show"))
         hit = publish = None
         if verb in ("list", "ready"):
             def _valid(value):
