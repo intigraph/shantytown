@@ -1,4 +1,4 @@
-"""Controller-built reads for an attended task's own PR; never accept API paths."""
+"""Controller-built PR and main-red reads; never accept API paths."""
 import re
 import subprocess
 
@@ -22,22 +22,49 @@ def get(path):
     return result.stdout
 
 
+def main_red_binding(rec):
+    """Validate the producer wire event, rather than trusting a reason label."""
+    import json
+    from . import pr_events as pe
+    if not rec or 'pr' not in rec or rec['pr'] is not None or 'main_red_event' not in rec:
+        return None
+    try:
+        event = pe.parse(json.dumps(rec['main_red_event']))
+    except (ValueError, TypeError):
+        return None
+    if (not pe.is_main_red(event) or event['repo'] != rec.get('repo')
+            or event['head'] != rec.get('head')):
+        return None
+    return event
+
+
+def main_red_run(run, repo, head, branch):
+    return (run.get('head_sha') == head
+            and (run.get('repository') or {}).get('full_name') == repo
+            and (run.get('head_repository') or {}).get('full_name') == repo
+            and run.get('event') == 'push' and run.get('head_branch') == branch)
+
+
 def read(rec, kind, identifier=None, *, request=get):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
+    event = main_red_binding(rec)
     if (not rec or not eph.source_job(rec) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
-            or type(rec.get('pr')) is not int or rec['pr'] < 1):
+            or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
         raise eph.Refused('read requires a live attended source job bound to its own PR')
     if kind not in KINDS:
         raise eph.Refused('unknown job read kind')
+    if event and kind not in ('ci-runs', 'ci-run', 'ci-log', 'commit'):
+        raise eph.Refused('no PR on a main-red binding')
     if kind in ('ci-log', 'ci-run'):
         if not re.fullmatch(r'[1-9][0-9]*', identifier or ''):
             raise eph.Refused(f'{kind} requires a numeric id')
     elif kind in ('commit', 'ci-runs'):
         if not eph._SHA.fullmatch(identifier or ''):
-            raise eph.Refused(f'{kind} requires a full PR head SHA')
+            raise eph.Refused(f'{kind} requires a full main-red head SHA' if event else
+                              f'{kind} requires a full PR head SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
     if rec.get('forge', 'github') != 'github':
@@ -58,32 +85,39 @@ def read(rec, kind, identifier=None, *, request=get):
             return raw
     repo, pr = rec['repo'], rec['pr']
     prefix = f'repos/{repo}'
-    body = request(f'{prefix}/pulls/{pr}')
-    info = json.loads(body)
-    head = info.get('head') or {}
-    if (info.get('number') != pr or (info.get('base', {}).get('repo') or {}).get('full_name') != repo
-            or (head.get('repo') or {}).get('full_name') != repo
-            or not eph._SHA.fullmatch(head.get('sha') or '')):
-        raise eph.Refused('PR repository/head binding is unproved; forks are not admitted')
+    if event:
+        head = {'sha': rec['head']}
+    else:
+        body = request(f'{prefix}/pulls/{pr}')
+        info = json.loads(body)
+        head = info.get('head') or {}
+        if (info.get('number') != pr or (info.get('base', {}).get('repo') or {}).get('full_name') != repo
+                or (head.get('repo') or {}).get('full_name') != repo
+                or not eph._SHA.fullmatch(head.get('sha') or '')):
+            raise eph.Refused('PR repository/head binding is unproved; forks are not admitted')
     if kind == 'ci-runs':
         if identifier != head['sha']:
-            raise eph.Refused('CI discovery is not the current job PR head')
-        return discover(prefix, repo, pr, identifier, request)
+            raise eph.Refused('CI discovery is not the main-red head' if event else
+                              'CI discovery is not the current job PR head')
+        return discover(prefix, repo, pr, identifier, request, branch=event['branch'] if event else None)
     if kind == 'pr':
         return body
     if kind == 'commit':
         if identifier != head['sha']:
-            raise eph.Refused('commit is not the current job PR head')
+            raise eph.Refused('commit is not the main-red head' if event else
+                              'commit is not the current job PR head')
         path = f'{prefix}/commits/{identifier}'
     elif kind == 'ci-run':
         # The run's job list (to find a job id for ci-log), only for a run of
-        # this repository at the current PR head.
+        # this repository at the bound head.
         run = json.loads(request(f'{prefix}/actions/runs/{identifier}'))
         if (run.get('id') != int(identifier) or run.get('head_sha') != head['sha']
                 or (run.get('repository') or {}).get('full_name') != repo
                 or (run.get('head_repository') or {}).get('full_name') != repo
-                or not any(p.get('number') == pr for p in run.get('pull_requests', []))):
-            raise eph.Refused('CI run is not bound to this repository and PR head')
+                or (not main_red_run(run, repo, head['sha'], event['branch']) if event else
+                    not any(p.get('number') == pr for p in run.get('pull_requests', [])))):
+            raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
+                              'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/runs/{identifier}/jobs'
     elif kind == 'ci-log':
         job = json.loads(request(f'{prefix}/actions/jobs/{identifier}'))
@@ -95,8 +129,10 @@ def read(rec, kind, identifier=None, *, request=get):
                 or job.get('head_sha') != head['sha']
                 or (run.get('repository') or {}).get('full_name') != repo
                 or (run.get('head_repository') or {}).get('full_name') != repo
-                or not any(p.get('number') == pr for p in run.get('pull_requests', []))):
-            raise eph.Refused('CI run is not bound to this repository and PR head')
+                or (not main_red_run(run, repo, head['sha'], event['branch']) if event else
+                    not any(p.get('number') == pr for p in run.get('pull_requests', [])))):
+            raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
+                              'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
     else:
         # review-comments: the inline review comments on the job's OWN PR
@@ -107,10 +143,10 @@ def read(rec, kind, identifier=None, *, request=get):
     return request(path)
 
 
-def discover(prefix, repo, pr, head, request):
+def discover(prefix, repo, pr, head, request, *, branch=None):
     """Bounded pages per collection; exhausted bounds are UNKNOWN, never absence.
 
-    Run metadata must prove own-PR binding before any job metadata is read.
+    Run metadata must prove the PR or main-red binding before job metadata is read.
     Only selected metadata is returned: logs and arbitrary URLs are not reads.
     """
     import json
@@ -156,10 +192,16 @@ def discover(prefix, repo, pr, head, request):
             raise eph.Refused('CI discovery metadata malformed; response UNKNOWN')
         return value
 
-    runs = page(f'{prefix}/actions/runs?head_sha={head}', 'workflow_runs')
+    query = f'{prefix}/actions/runs?head_sha={head}'
+    if branch is not None:
+        query += '&event=push'
+    runs = page(query, 'workflow_runs')
     output = []
     for run in runs:
-        if (not isinstance(run, dict) or run.get('head_sha') != head
+        if branch is not None:
+            if not isinstance(run, dict) or not main_red_run(run, repo, head, branch):
+                continue
+        elif (not isinstance(run, dict) or run.get('head_sha') != head
                 or (run.get('repository') or {}).get('full_name') != repo
                 or (run.get('head_repository') or {}).get('full_name') != repo
                 or not any(isinstance(p, dict) and p.get('number') == pr
@@ -177,6 +219,8 @@ def discover(prefix, repo, pr, head, request):
         output.append({'id': run_id, 'head_sha': head,
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
+    if branch is not None:
+        return json.dumps({'head_sha': head, 'complete': True, 'runs': output})
     # A concurrent head change invalidates the entire result.
     fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
     if (fresh.get('number') != pr or (fresh.get('head') or {}).get('sha') != head
