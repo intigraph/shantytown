@@ -50,14 +50,20 @@ def test_stranded_triage_names_exact_refusal(repair, fault, reason):
 
 
 @pytest.mark.parametrize('position', ['equal', 'behind', 'unrelated'])
-def test_no_commit_ahead_of_lease_is_silent(repair, position):
+def test_recovery_reports_commits_outside_lease_history(repair, position):
     rec, head, info, run, calls, remote, base = triage(repair)
     if position != 'unrelated':
         target = info['head']['sha'] if position == 'equal' else base
         assert git('-C', rec['workspace'], 'checkout', '--detach', target).returncode == 0
     else:
         rec['publication_binding']['head'] = 'f' * 40
-    assert eph.push_stranded_work(rec, git=run, gh=lambda _: pytest.fail('must not publish')) == ''
+    note = eph.push_stranded_work(rec, git=run, gh=lambda _: pytest.fail('must not publish'))
+    if position == 'equal':
+        assert note == ''
+    else:
+        candidate = base if position == 'behind' else head
+        assert note == (f'triage commit {candidate} NOT published: '
+                        'not a descendant of the leased PR head; work is local-only')
     assert not [c for c in calls if c[2] == 'push']
 
 
@@ -114,3 +120,33 @@ def test_triage_is_not_skipped_by_task_only_recovery_gate(repair, monkeypatch):
     monkeypatch.setattr(task_publication, 'publish', publish)
     assert 'remote SHA verified' in eph.push_stranded_work(rec, git=run)
     assert seen == [(rec, head)] and rec['publication'] == receipt
+
+
+def test_verified_self_publication_is_not_repeated(repair, monkeypatch):
+    from shantytown import task_publication
+    rec, head, info, run, calls, remote, base = triage(repair)
+    receipt = task_publication.publish(rec, head, git=run, gh=lambda _: info)
+    rec['publication'] = receipt
+    info['head']['sha'] = head
+    calls.clear()
+    monkeypatch.setattr(task_publication, 'publish',
+                        lambda *a, **kw: pytest.fail('must not publish twice'))
+    assert eph.push_stranded_work(rec, git=run, gh=lambda _: info) == ''
+    assert rec['publication'] == receipt
+    assert not [c for c in calls if c[2] == 'push']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('kind', ['unverified', 'different-head', 'malformed'])
+def test_only_verified_current_receipt_skips_publication(repair, kind):
+    rec, head, info, run, calls, remote, base = triage(repair)
+    receipt = dict(head=head, verified=True)
+    if kind == 'unverified':
+        receipt['verified'] = False
+    elif kind == 'different-head':
+        receipt['head'] = base
+    else:
+        receipt = 'invalid'
+    rec['publication'] = receipt
+    assert 'remote SHA verified' in eph.push_stranded_work(rec, git=run, gh=lambda _: info)
+    assert len([c for c in calls if c[2] == 'push']) == 1
