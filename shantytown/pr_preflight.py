@@ -105,7 +105,15 @@ class ForgejoAPI:
     def __init__(self, host):
         self.host = host
         self.base = (os.environ.get("SHANTY_FORGEJO_URL") or f"http://{host}").rstrip("/")
-        if urlsplit(self.base).hostname != host:
+        raw_aliases = os.environ.get("SHANTY_FORGEJO_HOST_ALIASES", "").strip()
+        aliases = [alias.strip().lower() for alias in raw_aliases.split(",")] if raw_aliases else []
+        for alias in aliases:
+            if (len(alias) > 253 or not all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in alias.split("."))):
+                raise Refused("SHANTY_FORGEJO_HOST_ALIASES requires exact hostnames without ports or wildcards")
+        # Aliases authorize origin identity only; requests retain the configured base.
+        if host.lower() not in [urlsplit(self.base).hostname, *aliases]:
             raise Refused("Forgejo API URL does not match origin host")
 
     def __call__(self, path, body=None, *, method=None):
