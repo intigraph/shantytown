@@ -3728,13 +3728,15 @@ def test_only_proved_capacity_is_a_queueable_governor_result():
 
 
 @pytest.mark.parametrize('case', ['landed', 'cherry-pick', 'dirty', 'untracked', 'unlanded',
-                                  'live', 'no-ledger', 'busy', 'branch', 'fetch-failure', 'kit', 'changed-kit', 'scratch'])
-def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch, case):
+                                  'live', 'no-ledger', 'busy', 'branch', 'fetch-failure', 'kit', 'changed-kit', 'scratch', 'runtime', 'projection', 'changed-projection',
+                                  'pushed', 'stash', 'pane', 'unknown-process', 'tooling', 'source-instruction'])
+@pytest.mark.parametrize('orphan', [False, True])
+def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch, case, orphan):
     from shantytown import ephemeral_worktrees as ew, event_cleanup
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     repo, tree = _job_tree(tmp_path, rec['name'], 'project')
     _git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main', cwd=repo)
-    if case in ('cherry-pick', 'unlanded'):
+    if case in ('cherry-pick', 'unlanded', 'pushed'):
         (tree / 'output.txt').write_text('completed\n')
         _git('add', '.', cwd=tree)
         _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'commit', '-qm', 'output', cwd=tree)
@@ -3745,6 +3747,34 @@ def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch,
             sha = subprocess.check_output(['git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True).strip()
             _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'cherry-pick', sha, cwd=repo)
             _git('push', 'origin', 'HEAD:refs/heads/main', cwd=repo)
+    if case == 'pushed':
+        _git('push', 'origin', 'HEAD:refs/heads/topic', cwd=tree)
+    if case == 'stash':
+        (tree / 'tracked.txt').write_text('saved work')
+        _git('stash', cwd=tree)
+    if case in ('tooling', 'source-instruction'):
+        from shantytown.tooling import BEGIN, END
+        (tree / 'AGENTS.md').write_text('Repository instructions\n')
+        _git('add', 'AGENTS.md', cwd=tree)
+        _git('-c', 'user.email=t@t', '-c', 'user.name=T', 'commit', '-qm', 'instructions', cwd=tree)
+        _git('push', 'origin', 'HEAD:refs/heads/topic', cwd=tree)
+        (tree / 'AGENTS.md').write_text('Repository instructions\n' + BEGIN + '\nkit\n' + END + '\n')
+        if case == 'source-instruction':
+            (tree / 'AGENTS.md').write_text('Changed source instructions\n')
+    if case in ('projection', 'changed-projection'):
+        import json
+        from shantytown.kit_projection import fingerprint, RECEIPT
+        kit = tree / '.agents' / 'hooks.json'
+        kit.parent.mkdir()
+        kit.write_text('{}')
+        receipt = tree / RECEIPT
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps({'version': 1, 'files': {'.agents/hooks.json': fingerprint(tree, '.agents/hooks.json')}}))
+        if case == 'changed-projection':
+            kit.write_text('changed')
+    if case == 'runtime':
+        (tree / '.bobbin').mkdir()
+        (tree / '.bobbin' / 'runtime.json').write_text('{}')
     if case in ('kit', 'changed-kit'):
         import hashlib
         kit = tree / '.agents' / 'hooks.json'
@@ -3767,24 +3797,26 @@ def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch,
     rec.update(state=eph.LIVE if case == 'live' else eph.DONE,
                checkout=None, workspace=None, worktrees=[], worktree_teardowns=[])
     eph.write(tmp_path, rec)
-    if case == 'no-ledger':
+    if case == 'no-ledger' or orphan:
         eph._path(tmp_path, rec['name']).unlink()
     monkeypatch.setattr(ew, 'inventory', lambda: iter([tree]))
-    monkeypatch.setattr(event_cleanup, 'in_use', lambda p: case == 'busy')
+    monkeypatch.setattr(event_cleanup, 'in_use', lambda p: None if case == 'unknown-process' else case == 'busy')
     def reap(dry):
-        return eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: None,
+        return eph.reap(tmp_path, pane_alive=lambda _: case == 'pane', end=lambda *a: None,
                         now=NOW, dry_run=dry)
     before = eph.read(tmp_path, rec['name'])
     preview = reap(True)
     assert tree.exists() and eph.read(tmp_path, rec['name']) == before
-    eligible = case in ('landed', 'cherry-pick', 'kit')
+    eligible = case in ('landed', 'cherry-pick', 'kit', 'no-ledger', 'scratch',
+                        'runtime', 'projection', 'pushed', 'tooling')
+    eligible = (eligible or (orphan and case == 'live')) and not (orphan and case == 'kit')
     assert any('would remove' in line for line in preview) == eligible
     if case != 'live':
         assert any('orphan worktree' in line for line in preview)
     result = reap(False)
     assert tree.exists() != eligible
     assert any(': removed' in line for line in result) == eligible
-    if eligible:
+    if eligible and case != 'no-ledger' and not orphan:
         assert eph.read(tmp_path, rec['name'])['worktree_teardowns'][0]['result'] == 'removed orphan'
 
 

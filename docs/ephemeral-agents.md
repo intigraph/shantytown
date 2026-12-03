@@ -649,6 +649,16 @@ tracked directory); the reap sweep does the same, once, for jobs that ended
 before this landed. The edits and commits are the work; a cargo cache of up to
 8G per tree is not. This runs whether or not a floor is set.
 
+The reap sweep also inventories job worktree directories under configured storage
+roots, including orphans with no ledger record. It retains live jobs, panes,
+processes, stashes, source edits, unknown files and uncertain Git or process state.
+Provisioning receipts and legacy kit digests prove projected files; instruction
+edits must stay inside the tooling block, and `.bobbin/` and `.work/` are accepted
+runtime kit. Commits must be reachable from a fetched origin ref or have every
+patch represented on the default branch. Eligible trees are removed through
+`git worktree remove`, followed by prune. Each candidate reports removal or its
+retention reason; `--reap -n` previews without removing trees.
+
 ## Configuration
 
 ```toml

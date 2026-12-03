@@ -56,6 +56,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     # Changes outside the projected tooling block always retain the worktree.
     pr_preflight.require_clean_source(tree)
     from . import ephemeral as eph
+    from .kit_projection import read, fingerprint, RUNTIME_DIRS
+    projected = read(tree)
     hashes = dict(rec.get('kit_files_sha256') or {})
     hashes['.mcp.json'] = rec.get('kit_mcp_sha256')
     hashes['.claude/settings.local.json'] = rec.get('kit_settings_sha256')
@@ -64,6 +66,12 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         if not rel:
             continue
         path = tree / rel
+        if rel.split('/')[0] in {'.work'} | RUNTIME_DIRS:
+            continue  # Mutable provisioning receipts and runtime hook ledgers.
+        if rel in projected:
+            if fingerprint(tree, rel) != projected[rel]:
+                raise ValueError('projected kit changed')
+            continue
         if rel in eph.INSTRUCTION_FILES and eph._created_tooling_block(path):
             continue
         if (rel.startswith(('.agents/skills/', '.claude/skills/'))
@@ -77,7 +85,11 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         if rel and Path(rel.rstrip('/')).name not in event_cleanup.DERIVED:
             raise ValueError('ignored output is not known build debris')
     head = git('rev-parse', 'HEAD')
-    git('fetch', 'origin')
+    git('fetch', '--prune', 'origin')
+    pushed = git('for-each-ref', '--contains=' + head, '--format=%(refname)',
+                 'refs/remotes/origin/')
+    if pushed:
+        return primary, head
     default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
     if not default.startswith('refs/remotes/origin/'):
         raise ValueError('default branch uncertain')
@@ -104,10 +116,11 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
         for tree in trees:
             rec = eph.read(root, tree.name)
             label = f'{tree.name}: orphan worktree {tree}'
-            if rec is None:
-                out.append(label + ': kept (no ledger termination proof)')
-                continue
-            if rec.get('state') != eph.DONE or rec.get('uid_binding'):
+            orphan = rec is None
+            if orphan:
+                rec = {'name': tree.name}
+            if not orphan and (rec.get('state') != eph.DONE or rec.get('uid_binding')):
+                out.append(label + ': kept (live or bound job)')
                 continue
             try:
                 if pane_alive('st-' + tree.name) is not False:
@@ -127,9 +140,14 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                 result = event_cleanup.git('-C', primary, 'worktree', 'remove', '--force', tree)
                 if result.returncode or tree.exists():
                     raise ValueError('git removal unproved')
+                pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
+                if pruned.returncode:
+                    out.append(label + ': removed; prune unproved')
+                    continue
                 rec.setdefault('worktree_teardowns', []).append(
                     dict(workspace=str(tree), worktree_of=str(primary), result='removed orphan'))
-                eph.write(root, rec)
+                if not orphan:
+                    eph.write(root, rec)
                 out.append(label + ': removed')
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 out.append(label + ': kept (' + str(error) + ')')
