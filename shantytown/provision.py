@@ -49,6 +49,7 @@ from .protocols import Agent
 from .files import write_text_atomic
 from . import tooling
 from .workspace_kit import mcp_path, protected
+from .kit_projection import record as record_projection
 
 
 class ProvisionError(RuntimeError):
@@ -1216,6 +1217,7 @@ def _refresh_opencode_bridge(card, root, settings_path):
         raise ProvisionError(f"cannot refresh OpenCode bridge: {exc}") from None
 
 
+@record_projection
 def provision(card: Agent, root, *, secrets=None, settings_path=None,
               require_manifest=False) -> list[str]:
     """Equip the agent's workspace. Returns the server names it can now reach.

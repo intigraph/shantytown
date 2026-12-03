@@ -1412,6 +1412,8 @@ def reapply_attended_settings(root, name) -> Path | None:
     emitted = body.encode("utf-8")
     tmp.write_bytes(emitted)
     os.replace(tmp, path)
+    from .kit_projection import update as update_projection
+    update_projection(Path(rec["workspace"]), ".claude/settings.local.json")
     rec["kit_settings_sha256"] = hashlib.sha256(emitted).hexdigest()
     write(root, rec)
     return path
@@ -3307,12 +3309,22 @@ def _push_timeout():
 def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool:
     """Any tracked change, any untracked path that is not the launcher's kit,
     or any commit past base is the agent's output: keep it. Uncertain = keep."""
-    status = git("-C", str(dest), "status", "--porcelain")
+    from .kit_projection import RECEIPT, read as read_projection
+
+    # Inspect individual files so the projection receipt cannot hide real work
+    # beside it under a collapsed `.work/` directory entry.
+    status = git("-C", str(dest), "status", "--porcelain", "--untracked-files=all")
     if status.returncode != 0:
         return True
     for line in status.stdout.splitlines():
         if not line.startswith("?? "):
             return True
+        if line[3:] == RECEIPT:
+            try:
+                read_projection(dest)
+            except (OSError, ValueError, TypeError, AttributeError):
+                return True
+            continue
         top = line[3:].strip().strip('"').split("/", 1)[0]
         if top not in KIT_PATHS:
             return True

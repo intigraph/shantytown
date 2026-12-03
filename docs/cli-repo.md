@@ -42,8 +42,16 @@ symlink replacing either root refuses, as do unrelated untracked paths and every
 tracked, staged, deleted, renamed or conflicted change, including under those
 roots. No ignore/configuration change or force option is needed.
 
-st's own job-worktree provisioning is also admitted (aegis-za4f.15): untracked
-content under `.claude/`, `.agents/`, `.codex/` and `.bobbin/`, the untracked
+Provisioning records the untracked files and symlinks it emits in
+`.work/kit-projection.json`. Preflight and committed-source validation admit
+those exact artifacts, including instruction files in repositories that do not
+track them. Changed artifacts and unrelated untracked files still refuse;
+`.bobbin/` hook ledgers remain runtime scratch. The receipt classifies local
+artifacts; it is not an authorization or authenticity proof. Validation runs
+against the committed source without copying these artifacts.
+
+For older workspaces without a projection receipt, the compatibility rules admit
+untracked content under `.claude/`, `.agents/`, `.codex/` and `.bobbin/`, the untracked
 regular files `.mcp.json` and `.shantytown-tooling.json`, and an unstaged
 `AGENTS.md`/`CLAUDE.md` change confined to the `shantytown:tooling` block. An
 edit outside that block, a staged instruction file, or any other path still
