@@ -8,7 +8,7 @@ import subprocess
 
 from .ephemeral import Refused, VERDICTS
 
-Q = 'http://aegis.gastown.local/ontology/'
+from .deployment_values import ontology_base
 JOBS_GRAPH = 'urn:camayoc:jobs-source'
 HOSTED = frozenset({'st:review'})
 
@@ -17,7 +17,7 @@ def review_turtle(policy):
     limits = policy.limits.get('review', {})
     turns = limits.get('max_turns', policy.max_turns)
     seconds = 60 * limits.get('lifetime_minutes', policy.lifetime_minutes)
-    return (f'@prefix q: <{Q}> .\n'
+    return (f'@prefix q: <{ontology_base()}> .\n'
             '@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n'
             '@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n'
             '<st:review> a q:AgentType ; rdfs:label "Shantytown review" ;\n'
@@ -44,14 +44,14 @@ def read(kind, quipu, *, verdict_words=False, graph=None):
     fields = dict(harness='harness', turns='turnBudget', seconds='lifetimeSeconds',
                   profile='capabilityProfile', verdict='verdictShape')
     projection = ' '.join('?' + key for key in fields)
-    patterns = ' '.join(f'<st:{kind}> <{Q}{pred}> ?{key} .'
+    patterns = ' '.join(f'<st:{kind}> <{ontology_base()}{pred}> ?{key} .'
                         for key, pred in fields.items())
     if verdict_words:
         projection += ' ?word'
         patterns += (' ?verdict <http://www.w3.org/ns/shacl#in>/'
                      '<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>*/'
                      '<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?word .')
-    patterns = f'<st:{kind}> a <{Q}AgentType> . {patterns}'
+    patterns = f'<st:{kind}> a <{ontology_base()}AgentType> . {patterns}'
     if graph is not None:
         patterns = f'GRAPH <{graph}> {{ {patterns} }}'
     return quipu.query(f'SELECT {projection} WHERE {{ {patterns} }} '

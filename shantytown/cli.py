@@ -11714,7 +11714,7 @@ def _cmd_crew(a) -> int:
     # knew the name of, so a fleet running under a RETIRED naming scheme is
     # invisible here by construction — and was. Six aegis-crew-* agents ran
     # beside this roster for hours while it reported 19 agents and zero faults.
-    # Not merely silent: WRONG. goldblum, maldoon and sentinel each printed
+    # Not merely silent: WRONG. three deployment agents each printed
     # `down` while their twin was live under the old name, and three agents had
     # two sessions on one workspace — the shared-index clobber hazard, arrived at
     # by a route no amount of care inside the roster loop could have seen.
@@ -13100,7 +13100,7 @@ def _cmd_project(a) -> int:
 
     # HOST SCOPING (aegis-5du1bz). A fleet is now two hosts sharing one graph, and
     # "the graph's crew" is no longer "this host's crew". Measured on the MacBook
-    # before this existed: a dry-run there would have minted 13 cards for vati's
+    # before this existed: a dry-run there would have minted 13 cards for the worker host's
     # entire crew, demoted the Mac's administrator to worker and orphaned it.
     #
     # Engages only when the GRAPH places members on hosts. A graph that names no
@@ -15239,7 +15239,7 @@ def _cmd_worktree(a) -> int:
     """worktree <repo> [<agent>] [--gc] — st PROVISIONS the isolated worktree so
     the agent never runs `git worktree add` by hand (aegis-h2rr).
 
-    A shared project checkout (~/gt/shantytown, quipu, yupana, goldblum) is
+    A shared project checkout (~/gt/shantytown, quipu, yupana, deployment) is
     multi-writer: index and HEAD belong to the working copy, so two agents
     committing there corrupt each other silently (aegis-repg/iaef). Each agent
     gets its own worktree off the shared repo instead — <repo>-wt/<agent> on
@@ -18707,7 +18707,7 @@ def _actor() -> str:
     A crew session carries $SHANTY_AGENT (the launcher sets it), so that name
     is the good answer. A human at a shell does not, and their unix login is a
     DIFFERENT kind of identity — the two namespaces are not guaranteed
-    disjoint, so `braino` alone would be ambiguous between the crew member and
+    disjoint, so `operator` alone would be ambiguous between the crew member and
     the account. The `unix:` prefix costs five characters and removes the
     ambiguity permanently. `unknown` when neither is readable: this is an audit
     line, so it must be able to say it does not know rather than guess.

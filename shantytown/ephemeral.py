@@ -307,7 +307,7 @@ def validate(req: Request) -> None:
 
 # Review and merge jobs read and act on the PR through `gh` only. Spawned at a
 # Forgejo repo, a review job spent a whole slot and then ended BLOCKED on a 404
-# (sattler, 2026-11-23: stiwi/goldblum#1218). The forge is knowable before
+# (a deployment repository). The forge is knowable before
 # anything is cut, so the refusal belongs at admission (aegis-maw).
 GITHUB_ONLY_JOBS = ("review", "merge")
 _GITHUB_HOSTS = ("github.com", "www.github.com")
@@ -1692,7 +1692,7 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
 
 #: aegis-js1 causes 1-3. Inside the workspace-write sandbox, /run/user/<uid>
 #: and ~/.ansible/tmp read as read-only and ~/.cache/uv is not writable, so
-#: tests needing a runtime dir, goldblum's pre-push ansible-lint and uv all
+#: tests needing a runtime dir, the deployment's pre-push ansible-lint and uv all
 #: failed before the work was checked. Tool shells get owner-only directories
 #: inside the job's own worktree scratch (.work is excluded from the clean-tree
 #: check). Codex's own process environment, CODEX_HOME and socket are unchanged:
@@ -2170,7 +2170,7 @@ permissions, mutation, or another item, report --verdict blocked instead of expa
 
 
 #: The task prompt for an opencode job on a local model (aegis-j550, sattler ruling A).
-#: Measured on vati 2026-11-28: gemma4:12b-32k under opencode, given the full job
+#: Measured on the worker host 2026-11-28: gemma4:12b-32k under opencode, given the full job
 #: prompt (common card, task card, item context, Quipu context), made real tool calls
 #: but spent its whole 95-minute deadline writing its own SPARQL to read crew process
 #: rules, and never ran the two commands its item asked for (eph-task-693fd9). A small
@@ -2368,7 +2368,7 @@ LOOK_S = 0.4
 SHOW_LOOKS = 20      # ~8s for the box to show the typed job
 START_LOOKS = 15     # ~6s per Enter for the turn to start
 # A box that is still FILLING with our text is waited on past SHOW_LOOKS
-# (aegis-j550): opencode 1.18.35 on vati renders a typed ~4KB job over 10-20s,
+# (historical incident): opencode 1.18.35 on the worker host renders a typed ~4KB job over 10-20s,
 # measured with a throwaway pane, and nothing is lost (the last line and a later
 # key both arrive). The wait continues only while the box rows keep changing,
 # ends after STALL_LOOKS unchanged looks, and never runs past GROW_LOOKS.
@@ -2407,7 +2407,7 @@ def _composer(screen: str):
 
 #: opencode's composer (aegis-j550): a column of `┃` rows closed by a `╹▀▀▀` row.
 #: Measured on 1.18.35 at st's 80x24: the last `┃` row inside the box is the
-#: agent/model line ("Build · Gemma 4 12B (local) Ollama (vati local)"), not
+#: agent/model line ("Build · Gemma 4 12B (local) Ollama (host.example local)"), not
 #: input. An empty box shows a gray "Ask anything… …" suggestion. Typed text is
 #: literal: newlines stay lines, long lines wrap at spaces, and the box scrolls
 #: to its last rows. Transcript echoes of a sent message use `┃` too, but no
@@ -3394,7 +3394,7 @@ def record_publication(root, name, receipt, workspace):
 def clear_ignored_cargo_targets(dest: Path, git=_git) -> list[str]:
     """Delete gitignored cargo target/ dirs in a worktree kept for its work.
 
-    aegis-g68w.32: ~30 of a 36 GB /srv/fleet loss was target/ dirs left in ended
+    historical incident: ~30 GB of a 36 GB storage loss was target/ dirs left in ended
     eph-job worktrees that were kept because they held a dirty file, so their
     rebuildable debris outlived the job. Only a directory git itself reports as
     wholly ignored (never one holding a tracked or merely-untracked path), named

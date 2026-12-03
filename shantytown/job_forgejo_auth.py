@@ -11,9 +11,10 @@ import sys
 
 from . import account_auth, config
 from .forgejo import parse_remote
+from .deployment_values import FORGE_KEYS
 
 
-AUTH_KEYS = ('SHANTY_FORGEJO_TOKEN', 'SHANTY_FORGEJO_AUTH_ERROR')
+AUTH_KEYS = ('SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_AUTH_ERROR')
 
 
 def protected_environment(spec):
@@ -36,16 +37,18 @@ def protected_environment(spec):
             raise ValueError('invalid resolver response')
         return env
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
-        return {'SHANTY_FORGEJO_AUTH_ERROR': '1'}
+        return {'SHANTY_FORGE_AUTH_ERROR': '1'}
 
 
 def environment(root, rec, *, environ=None, run=subprocess.run):
     env = dict(os.environ if environ is None else environ)
     # A job cannot borrow a controller's credential or a previous job's failure.
-    for key in ('SHANTY_FORGEJO_TOKEN', 'SHANTY_FORGEJO_TOKEN_FILE', 'SHANTY_FORGEJO_AUTH_ERROR'):
-        env.pop(key, None)
+    for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR'):
+        for key in FORGE_KEYS[suffix]:
+            env.pop(key, None)
     try:
-        ref = config.load(root).ephemeral.forgejo_token_ref
+        cfg = config.load(root)
+        ref = cfg.ephemeral.forge_token_ref
         if not ref or not rec.get('repo'):
             return env
         result = run(['git', '-C', rec['workspace'], 'remote', 'get-url', 'origin'],
@@ -57,14 +60,14 @@ def environment(root, rec, *, environ=None, run=subprocess.run):
             return env
         # The PR transport owns origin-host/alias validation, including redirects.
         from .pr_preflight import ForgejoAPI
-        ForgejoAPI(remote[0])
-        value = account_auth.resolve_reference(ref, run=run, environ=environ).rstrip('\r\n')
+        ForgejoAPI(remote[0], environ={**env, **cfg.env})
+        value = account_auth.resolve_reference(ref, run=run, environ=environ, root=root).rstrip('\r\n')
         if not value or any(c in value for c in '\r\n\0'):
             raise ValueError('invalid token')
-        env['SHANTY_FORGEJO_TOKEN'] = value
+        env['SHANTY_FORGE_TOKEN'] = value
     except (OSError, ValueError, subprocess.SubprocessError):
         # Keep the coding job available, but every PR reader refuses explicitly.
-        env['SHANTY_FORGEJO_AUTH_ERROR'] = '1'
+        env['SHANTY_FORGE_AUTH_ERROR'] = '1'
     return env
 
 

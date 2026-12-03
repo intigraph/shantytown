@@ -7,9 +7,9 @@ the REST API: no `tea` CLI dependency, no SDK, and `gh` does not speak
 Forgejo — the API is the stable surface.
 
 Config, same source order as everything else here:
-    SHANTY_FORGEJO_URL    the forge base (already in the README table; the
+    SHANTY_FORGE_URL    the forge base (already in the README table; the
                           doctor uses it too). e.g. http://forge.example
-    SHANTY_FORGEJO_TOKEN  an API token with issue read/write on the repo.
+    SHANTY_FORGE_TOKEN  an API token with issue read/write on the repo.
     repo                  "owner/name" — constructor arg; there is no sane
                           default for someone else's forge.
 
@@ -26,6 +26,8 @@ Forgejo issues have exactly open/closed. WorkItem's richer states map:
                              assignment recorded, and it is.
 """
 from __future__ import annotations
+
+from .deployment_values import forge_value
 import json
 import os
 import re
@@ -63,7 +65,7 @@ class ForgejoTracker:
         if not repo or "/" not in repo:
             raise ValueError("ForgejoTracker needs repo='owner/name'")
         self.repo = repo
-        self.base = (base_url or os.environ.get("SHANTY_FORGEJO_URL")
+        self.base = (base_url or forge_value("URL", os.environ)
                      or "http://localhost:3000").rstrip("/")
         from .forgejo_auth import token as read_token
         self._token = token or read_token()
@@ -241,7 +243,7 @@ def open_pulls(remote_url: str, gh_run=None, http_get=None,
         return [f"#{x['number']} {x.get('title','')}"
                 f"{' (draft)' if x.get('isDraft') else ''}" for x in rows], None
 
-    base = (env.get("SHANTY_FORGEJO_URL") or f"http://{host}").rstrip("/")
+    base = (forge_value("URL", env) or f"http://{host}").rstrip("/")
     from .forgejo_auth import token as read_token
     try:
         token = read_token(env)
@@ -257,7 +259,7 @@ def open_pulls(remote_url: str, gh_run=None, http_get=None,
         # configuration gap and not an outage — an operator reading "could not
         # reach" would go looking for a dead server.
         return None, (f"could not list PRs for {owner}/{name} at {base}: {e}"
-                      f"{'' if token else ' (no SHANTY_FORGEJO_TOKEN set — the Forgejo API refuses anonymous callers)'}")
+                      f"{'' if token else ' (no SHANTY_FORGE_TOKEN set — the Forgejo API refuses anonymous callers)'}")
     if not isinstance(rows, list):
         return None, f"unexpected PR payload from {base}"
     return [f"#{x.get('number')} {x.get('title','')}"

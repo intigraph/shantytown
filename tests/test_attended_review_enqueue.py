@@ -63,7 +63,7 @@ def test_attended_signed_approval_uses_one_durable_attempt(custody, monkeypatch)
             quipu=q, gh=lambda _: forge(), action=action)
         assert result['state'] == 'queued'
     assert len(calls) == 1
-    assert calls[0]['candidate']['record'].startswith(gv.AEGIS)
+    assert calls[0]['candidate']['record'].startswith(gv.ontology_base())
     assert len(list(directory.glob('*.json'))) == 1
     print('two attended signed approvals, different timestamps -> one adapter call; queued')
 

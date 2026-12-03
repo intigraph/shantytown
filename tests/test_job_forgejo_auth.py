@@ -14,9 +14,9 @@ from shantytown.protocols import Agent
 SENTINEL = 'synthetic-job-token-never-persist'
 
 
-def setup(root, ref='infisical:EXAMPLE_FORGEJO_TOKEN'):
+def setup(root, ref='secret:EXAMPLE_TOKEN'):
     root.joinpath('shantytown.toml').write_text(
-        '[ephemeral]\n' + (f'forgejo_token_ref = "{ref}"\n' if ref else ''))
+        '[env]\nSHANTY_SECRET_COMMAND = \"example-secret read {reference}\"\n[ephemeral]\n' + (f'forge_token_ref = "{ref}"\n' if ref else ''))
     return dict(name='eph-task-123abc', repo='example/project', workspace=str(root))
 
 
@@ -24,20 +24,20 @@ def resolver(host='forge.example', fail=False):
     def run(argv, **kwargs):
         if argv[0] == 'git':
             return SimpleNamespace(returncode=0, stdout=f'git@{host}:example/project.git')
-        assert argv == ['infisical', 'secrets', 'get', 'EXAMPLE_FORGEJO_TOKEN', '--plain']
+        assert argv == ['example-secret', 'read', 'EXAMPLE_TOKEN']
         return SimpleNamespace(returncode=1 if fail else 0, stdout=SENTINEL + '\n', stderr=SENTINEL)
     return run
 
 
-@pytest.mark.parametrize('ref', ['literal-token', '', 'infisical:', 'env:bad name', 'file:relative', 'env:X\n'])
+@pytest.mark.parametrize('ref', ['literal-token', '', 'secret:', 'env:bad name', 'file:relative', 'env:X\n'])
 def test_configuration_rejects_values(tmp_path, ref):
     with pytest.raises(config.ConfigError, match='reference, never a value'):
-        config._ephemeral(tmp_path, {'forgejo_token_ref': ref})
+        config._ephemeral(tmp_path, {'forge_token_ref': ref})
 
 
-@pytest.mark.parametrize('ref', ['infisical:EXAMPLE_FORGEJO_TOKEN', 'env:EXAMPLE_TOKEN', 'file:/example/token'])
+@pytest.mark.parametrize('ref', ['secret:EXAMPLE_TOKEN', 'env:EXAMPLE_TOKEN', 'file:/example/token'])
 def test_configuration_accepts_references(tmp_path, ref):
-    assert config._ephemeral(tmp_path, {'forgejo_token_ref': ref}).forgejo_token_ref == ref
+    assert config._ephemeral(tmp_path, {'forge_token_ref': ref}).forge_token_ref == ref
 
 
 def test_no_reference_is_anonymous(tmp_path):
@@ -48,7 +48,7 @@ def test_no_reference_is_anonymous(tmp_path):
 
 def test_concurrent_jobs_and_capture_boundaries(tmp_path, monkeypatch):
     rec = setup(tmp_path)
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'https://forge.example')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
     captured = []
     original = dict(os.environ)
     def launch(host):
@@ -60,8 +60,8 @@ def test_concurrent_jobs_and_capture_boundaries(tmp_path, monkeypatch):
         return env
     with ThreadPoolExecutor() as pool:
         first, second = list(pool.map(launch, ['forge.example', 'github.com']))
-    assert first['SHANTY_FORGEJO_TOKEN'] == SENTINEL
-    assert 'SHANTY_FORGEJO_TOKEN' not in second
+    assert first['SHANTY_FORGE_TOKEN'] == SENTINEL
+    assert 'SHANTY_FORGE_TOKEN' not in second
     assert dict(os.environ) == original
     assert all(SENTINEL not in text for text in captured)
     assert all(SENTINEL not in p.read_text() for p in tmp_path.rglob('*') if p.is_file())
@@ -70,20 +70,20 @@ def test_concurrent_jobs_and_capture_boundaries(tmp_path, monkeypatch):
 
 def test_resolution_failure_only_refuses_api(tmp_path, monkeypatch):
     rec = setup(tmp_path)
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'https://forge.example')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
     env = auth.environment(tmp_path, rec, environ={}, run=resolver(fail=True))
-    assert env == {'SHANTY_FORGEJO_AUTH_ERROR': '1'}
-    monkeypatch.setenv('SHANTY_FORGEJO_AUTH_ERROR', '1')
-    with pytest.raises(Refused, match='forgejo_token_ref resolution failed') as error:
+    assert env == {'SHANTY_FORGE_AUTH_ERROR': '1'}
+    monkeypatch.setenv('SHANTY_FORGE_AUTH_ERROR', '1')
+    with pytest.raises(Refused, match='forge_token_ref resolution failed') as error:
         ForgejoAPI('forge.example')('repos/example/project')
     assert SENTINEL not in str(error.value)
 
 
 def test_get_and_post_use_resolved_token(tmp_path, monkeypatch):
     rec = setup(tmp_path)
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'https://forge.example')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
     env = auth.environment(tmp_path, rec, environ={}, run=resolver())
-    monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', env['SHANTY_FORGEJO_TOKEN'])
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', env['SHANTY_FORGE_TOKEN'])
     requests = []
     class Response:
         def __enter__(self): return self
@@ -104,11 +104,11 @@ def test_file_fallback_and_precedence(tmp_path):
     path = tmp_path / 'token'
     path.write_text(SENTINEL + '\n')
     path.chmod(0o600)
-    assert forgejo_auth.token({'SHANTY_FORGEJO_TOKEN_FILE': str(path)}) == SENTINEL
+    assert forgejo_auth.token({'SHANTY_FORGE_TOKEN_FILE': str(path)}) == SENTINEL
     path.unlink()
-    assert forgejo_auth.token({'SHANTY_FORGEJO_TOKEN': 'value', 'SHANTY_FORGEJO_TOKEN_FILE': str(path)}) == 'value'
-    with pytest.raises(forgejo_auth.CredentialError, match='SHANTY_FORGEJO_TOKEN_FILE') as error:
-        forgejo_auth.token({'SHANTY_FORGEJO_TOKEN_FILE': str(path)})
+    assert forgejo_auth.token({'SHANTY_FORGE_TOKEN': 'value', 'SHANTY_FORGE_TOKEN_FILE': str(path)}) == 'value'
+    with pytest.raises(forgejo_auth.CredentialError, match='SHANTY_FORGE_TOKEN_FILE') as error:
+        forgejo_auth.token({'SHANTY_FORGE_TOKEN_FILE': str(path)})
     assert SENTINEL not in str(error.value)
 
 
@@ -117,27 +117,27 @@ def test_file_requires_private_regular_file(tmp_path):
     path.write_text(SENTINEL)
     path.chmod(0o644)
     with pytest.raises(forgejo_auth.CredentialError):
-        forgejo_auth.token({'SHANTY_FORGEJO_TOKEN_FILE': str(path)})
+        forgejo_auth.token({'SHANTY_FORGE_TOKEN_FILE': str(path)})
 
 
 def test_reference_resolver_keeps_diagnostics_private():
     with pytest.raises(ValueError) as error:
-        account_auth.resolve_reference('infisical:EXAMPLE_FORGEJO_TOKEN', run=resolver(fail=True))
+        account_auth.resolve_reference('secret:EXAMPLE_TOKEN', run=resolver(fail=True), environ={'SHANTY_SECRET_COMMAND': 'example-secret read {reference}'})
     assert SENTINEL not in str(error.value)
 
 
 def test_wrapper_executes_with_environment_only(tmp_path, monkeypatch):
     from shantytown import ephemeral
     rec = setup(tmp_path)
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'https://forge.example')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
     monkeypatch.setattr(ephemeral, 'read', lambda *a: rec)
-    monkeypatch.setattr(auth, 'environment', lambda *a: {'SHANTY_FORGEJO_TOKEN': SENTINEL})
+    monkeypatch.setattr(auth, 'environment', lambda *a: {'SHANTY_FORGE_TOKEN': SENTINEL})
     executions = []
     monkeypatch.setattr(auth.os, 'execve', lambda *args: executions.append(args))
     auth.main(['--root', str(tmp_path), '--name', rec['name'], '--command', 'example-harness'])
     path, argv, env = executions[0]
     assert SENTINEL not in json.dumps(argv)
-    assert env == {'SHANTY_FORGEJO_TOKEN': SENTINEL}
+    assert env == {'SHANTY_FORGE_TOKEN': SENTINEL}
     assert path == '/bin/sh'
 
 
@@ -148,10 +148,10 @@ def test_protected_resolution_uses_controller_identity(monkeypatch):
         assert kw['user'] == 20000 and kw['group'] == 20001 and kw['extra_groups'] == []
         assert SENTINEL not in json.dumps(argv)
         assert SENTINEL not in json.dumps(kw)
-        return SimpleNamespace(returncode=0, stdout=json.dumps({'SHANTY_FORGEJO_TOKEN': SENTINEL}))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'SHANTY_FORGE_TOKEN': SENTINEL}))
     monkeypatch.setattr(auth.subprocess, 'run', run)
     spec = dict(controller_uid=20000, controller_root='/example/store', workspace='/example/work', request={'repo': 'example/project'})
-    assert auth.protected_environment(spec) == {'SHANTY_FORGEJO_TOKEN': SENTINEL}
+    assert auth.protected_environment(spec) == {'SHANTY_FORGE_TOKEN': SENTINEL}
 
 
 def test_codex_jobs_disable_environment_snapshots(tmp_path):

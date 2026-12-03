@@ -9,6 +9,12 @@ from shantytown import config, ephemeral as eph, job_profiles as jp, pr_events a
 FIXTURE = Path(__file__).parent / 'fixtures/job-definitions/agent-types.ttl'
 
 
+@pytest.fixture(autouse=True)
+def fixture_namespace(monkeypatch):
+    # The published fixture uses this namespace; production has no instance default.
+    monkeypatch.setenv("SHANTY_ONTO_NS", "http://aegis.gastown.local/ontology/")
+
+
 def plan(tmp_path, kind='task', policy=None):
     req = eph.Request(kind, 'test-1', repo='owner/repo', pr=1, head='a'*40)
     return eph.plan(req, root=tmp_path, policy=policy or config.Ephemeral(max_agents=10),

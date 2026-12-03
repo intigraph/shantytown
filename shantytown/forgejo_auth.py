@@ -1,6 +1,8 @@
 """Forge credentials stay in process environments, never launch command strings."""
 from __future__ import annotations
 
+from .deployment_values import forge_value
+
 import os
 from pathlib import Path
 import stat
@@ -12,11 +14,11 @@ class CredentialError(ValueError):
 
 def token(environ=None):
     env = os.environ if environ is None else environ
-    if env.get('SHANTY_FORGEJO_AUTH_ERROR'):
-        raise CredentialError('Forgejo PR authentication unavailable: forgejo_token_ref resolution failed')
-    if value := env.get('SHANTY_FORGEJO_TOKEN'):
+    if forge_value('AUTH_ERROR', env):
+        raise CredentialError('Forgejo PR authentication unavailable: forge_token_ref resolution failed')
+    if value := forge_value('TOKEN', env):
         return value
-    if path := env.get('SHANTY_FORGEJO_TOKEN_FILE'):
+    if path := forge_value('TOKEN_FILE', env):
         try:
             fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd) as stream:
@@ -28,5 +30,5 @@ def token(environ=None):
                     raise ValueError('too large')
                 return value.rstrip('\r\n')
         except (OSError, ValueError, UnicodeError):
-            raise CredentialError('SHANTY_FORGEJO_TOKEN_FILE must be a readable 0600 regular file') from None
+            raise CredentialError('SHANTY_FORGE_TOKEN_FILE must be a readable 0600 regular file') from None
     return ''

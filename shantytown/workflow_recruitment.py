@@ -13,7 +13,7 @@ from .agent_types import HOSTED
 RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
 CORE = 'https://w3id.org/intigraph/camayoc/core/ns#'
 Q = 'https://w3id.org/intigraph/quechua/ns#'
-A = 'http://aegis.gastown.local/ontology/'
+from .deployment_values import ontology_base
 IRI = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|^`\\]+')
 
 
@@ -94,14 +94,14 @@ def resolve(run, *, quipu, gh):
         raise eph.Refused('next workflow performer is not a hosted AgentType')
     performer = next_steps[0]['performer']
     rows = quipu.query(f'SELECT ?performer WHERE {{ VALUES ?performer {{ {iri(performer)} }} '
-                       f'?performer a <{A}AgentType> }} LIMIT 2')
+                       f'?performer a <{ontology_base()}AgentType> }} LIMIT 2')
     if rows != [{'performer': performer}]:
         raise eph.Refused('hosted AgentType class read-back unproved')
     focus = start.get('parameters', {}).get('focus')
     focus_term = iri(focus)
-    rows = quipu.query(f'SELECT ?repo ?pr WHERE {{ GRAPH ?g {{ {focus_term} a <{A}GitHubPullRequest> ; '
-                       f'<{A}inGitHubRepository> ?repository ; <{A}githubNumber> ?pr . '
-                       f'?repository <{A}githubFullName> ?repo }} }} LIMIT 3')
+    rows = quipu.query(f'SELECT ?repo ?pr WHERE {{ GRAPH ?g {{ {focus_term} a <{ontology_base()}GitHubPullRequest> ; '
+                       f'<{ontology_base()}inGitHubRepository> ?repository ; <{ontology_base()}githubNumber> ?pr . '
+                       f'?repository <{ontology_base()}githubFullName> ?repo }} }} LIMIT 3')
     repo, pr = one(rows, 'repo'), int(one(rows, 'pr'))
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or pr < 1:
         raise eph.Refused('workflow focus PR malformed')
@@ -112,13 +112,13 @@ def resolve(run, *, quipu, gh):
             or info.get('head', {}).get('repo', {}).get('full_name') != repo
             or not eph._SHA.fullmatch(head or '')):
         raise eph.Refused('workflow focus is not a current open in-repository PR')
-    rows = quipu.query(f'SELECT ?head ?at WHERE {{ GRAPH ?g {{ ?activity <{A}aboutGitHubEntity> {focus_term} ; '
-                       f'<{A}commitSha> ?head ; <{A}occurredAt> ?at ; <{A}githubEventKind> ?kind . '
+    rows = quipu.query(f'SELECT ?head ?at WHERE {{ GRAPH ?g {{ ?activity <{ontology_base()}aboutGitHubEntity> {focus_term} ; '
+                       f'<{ontology_base()}commitSha> ?head ; <{ontology_base()}occurredAt> ?at ; <{ontology_base()}githubEventKind> ?kind . '
                        'FILTER(STRSTARTS(?kind, "pull_request.")) } } ORDER BY DESC(?at) LIMIT 2')
     latest = [r for r in rows if r.get('at') == rows[0].get('at')] if rows else []
     if one(latest, 'head') != head:
         raise eph.Refused('workflow focus head moved or is unproved')
-    rows = quipu.query(f'SELECT DISTINCT ?firing WHERE {{ VALUES ?predicate {{ <{Q}firedBy> <{A}firedBy> }} '
+    rows = quipu.query(f'SELECT DISTINCT ?firing WHERE {{ VALUES ?predicate {{ <{Q}firedBy> <{ontology_base()}firedBy> }} '
                        f'{{ {subject} ?predicate ?firing }} UNION {{ GRAPH ?g {{ {subject} ?predicate ?firing }} }} }} LIMIT 3')
     firing = one(rows, 'firing') if rows else None
     if firing:

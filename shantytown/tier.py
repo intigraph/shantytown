@@ -72,7 +72,7 @@ def strays(sessions, known_panes, agent_names) -> list[tuple[str, str | None]]:
     """Live sessions no card claims, paired with the agent each one impersonates.
 
     Returns [(session, agent_or_None)], sorted. `agent` is set when the session's
-    LAST hyphen-segment is a roster name — `aegis-crew-goldblum` -> `goldblum` —
+    LAST hyphen-segment is a roster name — `historical incident-deployment` -> `deployment` —
     which is the shape a renaming leaves behind: same agents, same workspaces, a
     prefix nobody updated.
 

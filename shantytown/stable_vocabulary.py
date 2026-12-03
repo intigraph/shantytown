@@ -1,5 +1,5 @@
 """Exact published vocabulary for dual readers; never an instance allocator."""
-LEGACY = "http://aegis.gastown.local/ontology/"
+from .deployment_values import ontology_base
 # ownership.json SHA256 a389be53b74259d0c515ff6db16d602474dc5fe38dc6cc47f0f54a2d1347d34e.
 TERMS = {'Decision': 'https://w3id.org/intigraph/quipu/ns#Decision',
  # GateApproval: intigraph.ai ids/quipu/ns.ttl @5b41d6ce owl:equivalentClass row.
@@ -17,7 +17,7 @@ TERMS = {'Decision': 'https://w3id.org/intigraph/quipu/ns#Decision',
 
 
 def aliases(name):
-    return (LEGACY + name, TERMS[name])
+    return (ontology_base() + name, TERMS[name])
 
 
 def pattern(subject, name, value):

@@ -464,7 +464,7 @@ def _lane_rows(out: _Out, lane: str, *, verdict, utilization, readings,
         #
         #   * it contradicts this module's own rule, three commits old here (`a
         #     counter that appears only on failure is a panel that reads green`);
-        #   * goldblum's check-alert-metrics REFUSES an alert whose metric has no
+        #   * the deployment's check-alert-metrics REFUSES an alert whose metric has no
         #     series, because a rule referencing a metric nobody publishes cannot
         #     fire and is indistinguishable from a healthy one.  A fault-only
         #     series has no series in the steady state BY DESIGN, so the alerts
@@ -490,7 +490,7 @@ def _lane_rows(out: _Out, lane: str, *, verdict, utilization, readings,
         # ...and therefore it needs the companion beside it, for the same reason
         # `recommendation` has `recommendation_known`: a family that is absent in
         # the HEALTHY case leaves a panel reading "No data", which on a capacity
-        # dashboard reads as headroom (goldblum's check-dashboard-metrics states
+        # dashboard reads as headroom (the deployment's check-dashboard-metrics states
         # exactly this, and refused this panel until the companion existed). The
         # companion is always emitted, so "no floor" is a measured 0 rather than
         # a silence a reader has to interpret.
@@ -546,7 +546,7 @@ def _lane_rows(out: _Out, lane: str, *, verdict, utilization, readings,
     # `increase()` over a quiet direction or a quiet window is 0 instead of
     # no-data — and "no data" keeps its one meaning, that the producer is gone.
     # The event counters need the same treatment as the decision one, which is
-    # the inconsistency goldblum's check-dashboard-metrics found: a relaxation
+    # the inconsistency the deployment's check-dashboard-metrics found: a relaxation
     # counter that does not exist until the first relaxation leaves its panel
     # empty for exactly as long as everything is fine.
     for direction in DIRECTIONS:
@@ -608,11 +608,11 @@ def render(lanes, *, agents=None, now: float, totals: Totals = EMPTY) -> str:
     #
     # `stopped` is keyed only by harnesses that HAVE a deliberately-stopped agent, so
     # in the steady state — nobody stopped — it is empty and the series did not exist
-    # at all. That is not a cosmetic gap: goldblum's "Alert invariants" gate FAILS the
+    # at all. That is not a cosmetic gap: the deployment's "Alert invariants" gate FAILS the
     # build on a dashboard panel selecting a metric with no series, precisely because
     # "a panel with no series renders 'No data' or a flat zero, and on a capacity or
     # budget dashboard that reads as HEADROOM". So the steady state broke a shared CI
-    # gate for every agent touching goldblum, and read as "no agents stopped" being
+    # gate for every agent touching deployment, and read as "no agents stopped" being
     # indistinguishable from "this is not measured".
     _stopped = (agents or {}).get("stopped", {})
     _harnesses = ({h for h, _ in (agents or {}).get("state", {})}

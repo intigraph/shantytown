@@ -80,6 +80,8 @@ def test_projection_conforms_and_negative_control():
     assert hashlib.sha256(served).hexdigest() == (
         '726d261f43142ed9db709c62d7cd29f9837460c6b94782ab36fd106b451f8bca')
     shapes = Graph().parse(data=served, format='turtle')
+    source_base = next(str(term)[:-len('AgentType')] for term in shapes.objects(None, SH.targetClass) if str(term).endswith('AgentType'))
+    shapes = Graph().parse(data=served.decode().replace(source_base, at.ontology_base()), format='turtle')
     assert validate(Graph().parse(data=turtle, format='turtle'), shacl_graph=shapes)[0]
     bad = turtle.replace('"12"^^xsd:positiveInteger', '"0"^^xsd:integer')
     assert not validate(Graph().parse(data=bad, format='turtle'), shacl_graph=shapes)[0]
@@ -187,7 +189,7 @@ def test_missing_served_agent_type_refuses():
 
 def test_projection_reads_served_class():
     def query(text):
-        assert '<http://aegis.gastown.local/ontology/AgentType>' in text
+        assert f'<{at.ontology_base()}AgentType>' in text
         assert 'https://w3id.org/intigraph/quechua/ns#' not in text
         return [dict(harness='codex', turns='40', seconds='3600',
                      profile='st:review-kit', verdict='st:review-verdict')]

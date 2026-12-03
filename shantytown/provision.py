@@ -560,7 +560,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         # own job config gets that kit at launch compose, which refuses any
         # selected server that is missing (job_tools.prepare_settings). The
         # SHARED role file holds no kit by design (#802), so comparing it here
-        # refused every profiled opencode job (aegis-j550, measured on vati).
+        # refused every profiled opencode job (historical incident, measured on the worker host).
         pass
     elif card.harness == "opencode":
         from .opencode import config_path, translate_servers
@@ -1185,7 +1185,7 @@ def headerless_quipu(servers: dict) -> list[str]:
     written into any config. A direct entry without one either 401s on its first
     write (the aegis-nvw6ye Mac failure) or carries the token in the file.
 
-    Measured 2026-09-30: 0 such entries across 115 emitted kit files on vati.
+    Measured 2026-09-30: 0 such entries across 115 emitted kit files on the worker host.
     This is a regression guard. An entry is direct when its URL host is a quipu
     host OR its server NAME is quipu* (aegis-w35nwd): a quipu at an IP or at
     localhost:3030, which is where a Mac's local quipu serves, has no quipu in

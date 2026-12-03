@@ -64,13 +64,13 @@ def _root(argv: list[str]) -> Path:
     return resolve_root()[0]
 
 
-_DEFAULT_DARK = "arnold dearing ellie goldblum ian malcolm maldoon sentinel"
+_DEFAULT_DARK = ""
 
 
-def dark_agents() -> set[str]:
+def dark_agents(root=None) -> set[str]:
     """The gastown-dark crew: agents that route NO stop event to this coordinator
     and strand any bead dispatched to them. Override via SHANTY_DARK_AGENTS (space-
-    or comma-separated); the default mirrors the crew operating file.
+    or comma-separated); deployments must explicitly declare exclusions.
 
     WHY A NAME DENYLIST AND NOT THE `send`-WIRING GATE (measured 2026-07-23, sattler).
     The wiring gate below excludes an agent that carries no `send` direction — but a
@@ -82,7 +82,8 @@ def dark_agents() -> set[str]:
     They rendered `idle`, tripped Rule Zero on every coordinator stop, and a dispatch
     to one stranded the bead in_progress on a pane with no live consumer (8 beads
     stranded before this fix). A name denylist is the only respawn-proof exclusion."""
-    raw = os.environ.get("SHANTY_DARK_AGENTS", _DEFAULT_DARK)
+    from .deployment import deployment_default
+    raw = deployment_default(root, "SHANTY_DARK_AGENTS") or _DEFAULT_DARK
     return {n for n in raw.replace(",", " ").split() if n}
 
 
@@ -171,7 +172,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",)) -> 
     from .tend import is_retired
     from .ephemeral import is_ephemeral_name
 
-    dark = dark_agents()
+    dark = dark_agents(root)
     stamped = st_launched_agents(root) if root is not None else None
     out = []
     for ag in reg.all().exact():

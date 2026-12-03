@@ -735,7 +735,7 @@ def read_hook_payload() -> dict:
     """Read this hook's stdin payload ONCE; {} for a terminal or unreadable input.
 
     Hook stdin is a single stream. A second reader in the same process gets an
-    empty stream: on vati the spec-boundary read drained it before stop_advice,
+    empty stream: on the worker host the spec-boundary read drained it before stop_advice,
     so every such Stop wrote a NULL session identity (aegis-zxor). Read here and
     pass the dict down instead of reading again.
     """

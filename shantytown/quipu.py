@@ -134,7 +134,7 @@ CREW_CLASS = os.environ.get("SHANTY_ONTO_CREW_CLASS") or "CrewMember"
 REPORTS_PRED = os.environ.get("SHANTY_ONTO_REPORTS_PRED") or "reports_to"
 STATUS_PRED = os.environ.get("SHANTY_ONTO_STATUS_PRED") or "crewStatus"
 # WHICH RIG HOST a member runs on (aegis-5du1bz). A local name resolved under
-# ONTO like every other predicate here; the object is the host entity (a:vati),
+# ONTO like every other predicate here; the object is the host entity (a:host-example),
 # and its LOCAL NAME is what cards and `[host] name` carry.
 HOST_PRED = os.environ.get("SHANTY_ONTO_HOST_PRED") or "runsOn"
 # The composable-role vocabulary (GitHub #37). Same seam and the same reason as the

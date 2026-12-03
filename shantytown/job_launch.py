@@ -499,14 +499,14 @@ def execute(spec):
     from .job_forgejo_auth import protected_environment
     credentials = protected_environment(spec)
     argv = list(spec['argv'])
-    if spec.get('harness') == 'codex' and credentials.get('SHANTY_FORGEJO_TOKEN'):
+    if spec.get('harness') == 'codex' and credentials.get('SHANTY_FORGE_TOKEN'):
         if Path(argv[0]).name == 'codex':
             argv[1:1] = ['-c', 'features.shell_snapshot=false',
                          '-c', 'features.shell_snapshot_v2=false']
         else:
             # A custom executable may start its own capturing daemon. Refuse
             # only PR authentication until its capture posture is verifiable.
-            credentials = {'SHANTY_FORGEJO_AUTH_ERROR': '1'}
+            credentials = {'SHANTY_FORGE_AUTH_ERROR': '1'}
     drop_identity(spec)
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
                LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],

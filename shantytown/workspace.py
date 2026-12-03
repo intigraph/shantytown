@@ -358,7 +358,7 @@ def ensure_workspace(card: Agent, clone: Cloner = git_clone,
 #
 # ensure_workspace above owns the agent's OWN clone (crew/<name>): one writer,
 # one tree. This owns the other case: a SHARED project repo — ~/gt/shantytown,
-# ~/gt/quipu, ~/gt/yupana, ~/gt/goldblum — that many agents touch at once. A shared
+# ~/gt/quipu, ~/gt/yupana, ~/gt/deployment — that many agents touch at once. A shared
 # checkout shares its index and HEAD with every process in it, so one agent's
 # `git add`/`commit`/`reset` reaches into another's staging area and BOTH SIDES
 # report success (measured: aegis-repg/iaef — a commit left `git log` entirely and

@@ -29,9 +29,9 @@ class Account:
 
 def validate_credential_ref(ref, label):
     if (not isinstance(ref, str) or '\n' in ref or '\r' in ref or '\0' in ref
-            or not re.fullmatch(r'(?:infisical:[A-Za-z_][A-Za-z0-9_-]*|'
+            or not re.fullmatch(r'(?:(?:secret|infisical):[A-Za-z_][A-Za-z0-9_-]*|'
                                 r'env:[A-Za-z_][A-Za-z0-9_]*|file:/[^\n]+)', ref)):
-        raise AccountError(f'{label} must be an Infisical, environment or '
+        raise AccountError(f'{label} must be a secret, environment or '
                            'absolute-file reference, never a value')
 
 

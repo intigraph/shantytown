@@ -381,7 +381,7 @@ class ClaudeHarness:
     clear_command = "/clear"
     # Can this harness PROVE, from a captured pane, that bypass survived a clear?
     #
-    # MEASURED, 2026-09-21, off sattler's live pane on vati (claude 2.1.x,
+    # MEASURED, 2026-09-21, from a live pane on the worker host (claude 2.1.x,
     # launched --dangerously-skip-permissions): the footer renders
     #
     #     ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
