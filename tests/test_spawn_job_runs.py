@@ -15,13 +15,13 @@ def test_spawn_retains_run_through_claim_and_report(
     signer = FakeSigner()
     monkeypatch.setattr(jr, 'signer_for', lambda rec: signer)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
-               '--item', 'it-1') == cli.OK
+               '--item', 'it-1', '--harness', harness) == cli.OK
     (rec,) = eph.records(root)
     if route == 'queued':
         monkeypatch.setattr(cli, '_spawn_item_state', lambda a, item: 'open')
         monkeypatch.setattr(eph, 'kick_drain', lambda root: _st(root, '--drain'))
         assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
-                   '--item', 'it-2') == cli.OK
+                   '--item', 'it-2', '--harness', harness) == cli.OK
         assert eph.tickets(root)
         assert _st(root, '--stop', rec['name']) == cli.OK
         (rec,) = eph.live(root)
