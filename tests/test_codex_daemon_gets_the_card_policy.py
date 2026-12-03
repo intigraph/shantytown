@@ -100,7 +100,10 @@ def test_an_attended_TASK_JOB_daemon_gets_its_narrow_profile(tmp_path, monkeypat
     managed.write_text("")
     launch = CODEX.launch(Agent(name=name, role="worker", workspace=str(tmp_path / "w")),
                           str(cfg), root=root)
-    assert "remote-control start -c 'sandbox_mode=\"workspace-write\"'" in launch
+    assert "remote-control start" in launch
+    assert "-c 'sandbox_mode=\"workspace-write\"'" in launch
+    assert 'shell_environment_policy.set.CARGO_PROFILE_DEV_DEBUG="0"' in launch
+    assert 'shell_environment_policy.set.CARGO_PROFILE_TEST_DEBUG="0"' in launch
     assert "sandbox_workspace_write.network_access=true" in launch
     assert "read-budget-v1" in launch
     assert "danger-full-access" not in launch and "approval_policy" not in launch

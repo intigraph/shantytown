@@ -143,3 +143,28 @@ def test_short_tmpdir_collision_refuses_launch(tmp_path, monkeypatch, collision)
         else:
             path.rmdir()
 
+
+@pytest.mark.parametrize("job", ["task", "review"])
+@pytest.mark.parametrize("operator", [None, "2", "line-tables-only"])
+@pytest.mark.parametrize("override_key", ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"])
+def test_rust_build_defaults_reach_job_shells_and_operator_wins(tmp_path, monkeypatch, job, operator, override_key):
+    keys = ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG")
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    if operator is not None:
+        monkeypatch.setenv(override_key, operator)
+    args = eph.codex_daemon_sandbox_args(f"eph-{job}-abc123", tmp_path)
+    settings = dict(arg.split("=", 1) for arg in args[1::2])
+    for key in keys:
+        assert json.loads(settings[f"shell_environment_policy.set.{key}"]) == (
+            operator if key == override_key and operator is not None else "0")
+    assert not list(tmp_path.iterdir())  # Scalar settings must never create directories.
+
+
+def test_rust_defaults_do_not_affect_regular_crew(tmp_path):
+    assert eph.codex_daemon_sandbox_args("regular-worker", tmp_path) == []
+
+
+def test_rust_job_brief_requests_focused_targets():
+    assert "cargo test -p <crate> --test <name>" in eph._COMMON
+    assert "unless the item asks\nfor the full suite" in eph._COMMON

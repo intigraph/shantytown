@@ -1874,17 +1874,28 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"')
 
 
+def codex_job_build_args() -> list:
+    """Keep regenerable Rust test artifacts small; explicit operator values win."""
+    args = []
+    # Full debuginfo let one ephemeral test build exhaust the shared disk.
+    for key in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"):
+        args += ["-c", f"shell_environment_policy.set.{key}="
+                 + json.dumps(os.environ.get(key, "0"))]
+    return args
+
+
 def codex_daemon_sandbox_args(name: str, home: Path) -> list:
-    """The job's recorded daemon overrides, or [] for every other card.
+    """The job's build defaults and recorded overrides; [] for other cards.
 
     Only an ephemeral card reads the file, and only the declared tool keys pass:
     a tampered file can never select danger-full-access or an approval policy.
     """
     if not is_ephemeral_name(name):
         return []
+    build_args = codex_job_build_args()
     path = Path(home) / CODEX_SANDBOX_FILE
     if not path.is_file() or path.is_symlink():
-        return []
+        return build_args
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -1894,7 +1905,7 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
             or any(args[i] != "-c" or not isinstance(args[i + 1], str)
                    or not _SANDBOX_ARG.fullmatch(args[i + 1]) for i in range(0, len(args), 2))):
         raise Refused(f"{path} is not an st job sandbox; refusing to launch with it")
-    return args
+    return build_args + args
 
 
 def _codex_config(settings_path) -> Path:
@@ -1975,6 +1986,10 @@ def card_for(rec: dict, *, unattended: bool) -> dict:
 
 _COMMON = """You are {name}, an EPHEMERAL {job} agent. You do this one job, report, and are torn down.
 Work item: {item}{target}. Your working directory is your own worktree; touch nothing outside it.
+For Rust builds, build only the needed test targets (`cargo test -p <crate> --test <name>`
+or a test filter); avoid whole-workspace `cargo test --no-run` unless the item asks
+for the full suite. Ephemeral Codex tool shells default CARGO_PROFILE_DEV_DEBUG=0
+and CARGO_PROFILE_TEST_DEBUG=0; explicit operator environment values win.
 Bounds: you end at {deadline} UTC or after {max_turns} turns, whichever comes first. You report to {administrator}.
 You never spawn agents, never take other board work, and never change items other than {item}.
 
