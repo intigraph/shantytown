@@ -76,7 +76,7 @@ def check_push(checkout, urls, src, dst, *, run):
         try:
             remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")
         except GitHubError as error:
-            if error.status != 404:
+            if error.status not in (404, 422):
                 raise Refused("publication refused: destination history unreadable") from None
             info = github(f"repos/{repo}")
             default = info.get("default_branch")

@@ -118,3 +118,21 @@ def test_peer_push_refuses_before_dispatch(two_remotes, monkeypatch):
                     push_run=lambda *a: pytest.fail('unsafe push dispatched'))
     assert len(result) == 1 and not result[0].ok
     assert 'internal-host' in result[0].reason
+
+
+@pytest.mark.parametrize('status', [404, 422])
+def test_new_branch_uses_target_default_history(monkeypatch, status):
+    def api(path):
+        if path == 'repos/example/project':
+            return {'visibility': 'public', 'default_branch': 'main'}
+        if path.endswith('/topic'):
+            raise p.GitHubError('GET', path, 1, status, 'no such commit')
+        assert path.endswith('/main')
+        return {'sha': 'b' * 40}
+    monkeypatch.setattr(p, 'github', api)
+    calls = []
+    def run(checkout, *args):
+        calls.append(args)
+        return 0, 'a' * 40 if args[0] == 'rev-parse' else 'safe\0'
+    guard.check_push('unused', ['https://github.com/example/project.git'], 'HEAD', 'topic', run=run)
+    assert ('log', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
