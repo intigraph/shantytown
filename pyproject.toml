@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Steve Brown", email = "scbrown3@gmail.com" }]
-dependencies = ["cryptography>=46,<47"]
+dependencies = ["cryptography>=46,<47", "rdflib>=7.1,<8"]
 
 # Declared for TWO reasons, both of which broke a deploy tonight:
 #  1. A top-level assets/ dir gives setuptools' flat-layout auto-discovery two

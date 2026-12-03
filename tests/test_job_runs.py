@@ -23,6 +23,8 @@ from shantytown import job_runs as jr
 def published_definitions(monkeypatch):
     """Registry fixture rather than production-embedded transition dictionaries."""
     monkeypatch.setenv('SHANTY_JOB_DEFINITIONS', 'quipu')
+    monkeypatch.setenv('SHANTY_JOB_DEFINITIONS_FILE', str(
+        Path(__file__).parent / 'fixtures/job-definitions/agent-types.ttl'))
     def resolve(kind, *, expected=None):
         name = jr.job_definitions.NAMES.get(kind, jr.job_definitions.NAMES['task'])
         raw = json.loads((Path(__file__).parent / 'fixtures/job-definitions' / (name + '.json')).read_text())

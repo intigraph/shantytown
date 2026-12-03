@@ -37,15 +37,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import job_profiles
+
 PREFIX = "eph-"
-JOBS = ("review", "merge", "triage", "task")
+JOBS = job_profiles.KINDS
 #: "enqueued" (aegis-1jtb): the guarded merge ADDED the PR to the forge's merge
 #: queue and it has not landed. Appended, so the legacy prefix stays stable.
-VERDICTS = ("approve", "request-changes", "merged", "blocked", "done", "failed", "enqueued")
+VERDICTS = job_profiles.VERDICTS
 
 
 def job_verdicts(rec: dict, spec: dict | None = None) -> tuple[str, ...]:
-    """The verdicts this job may report: its JobSpec list, else the legacy enum.
+    """The launch-bound verdict shape, narrowed by JobSpec, or legacy verdicts.
 
     `spec` is a hash-verified profile (job_tools.selected); without one the
     record's own binding is used, which st wrote at spawn.
@@ -54,10 +56,16 @@ def job_verdicts(rec: dict, spec: dict | None = None) -> tuple[str, ...]:
         bound = rec.get("jobspec") if isinstance(rec, dict) else None
         spec = bound.get("resolved") if isinstance(bound, dict) else None
     verdicts = spec.get("verdicts") if isinstance(spec, dict) else None
+    profile = rec.get("agent_type") if isinstance(rec, dict) else None
+    if isinstance(profile, dict):
+        allowed = tuple(profile["verdicts"])
+        if verdicts:
+            allowed = tuple(v for v in allowed if v in verdicts or
+                            (rec.get("job") == "triage" and v == "diagnosed"))
+        return allowed
     return tuple(verdicts) if verdicts else VERDICTS
 #: Fleet directive 10/21: ALL reviews on codex; important work on Claude.
-DEFAULT_HARNESS = {"review": "codex", "merge": "claude", "triage": "claude",
-                   "task": "claude"}
+DEFAULT_HARNESS = job_profiles.HARNESS
 MAX_ATTEMPTS = 3
 #: Untracked paths provisioning writes into a workspace. They are the launcher's
 #: kit, not the agent's output, so they never make a worktree "hold work".
@@ -343,11 +351,13 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
             f"(st go <item> <agent>) instead")
 
 
-def harness_for(req: Request, policy) -> str:
-    if req.harness:
-        return req.harness
-    return (getattr(policy, "harness_by_job", {}) or {}).get(
-        req.job, DEFAULT_HARNESS[req.job])
+def harness_for(req: Request, policy, *, profile=None) -> str:
+    try:
+        profile = profile or job_profiles.resolve(req.job)
+    except job_profiles.ProfileUnavailable as error:
+        raise Refused(str(error)) from error
+    return req.harness or (getattr(policy, "harness_by_job", {}) or {}).get(
+        req.job, profile["harness"])
 
 
 def model_for(harness: str, policy) -> str | None:
@@ -487,7 +497,11 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     if not administrator:
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
-    harness = harness_for(req, policy)
+    try:
+        profile = job_profiles.resolve(req.job) if job_profiles.enabled() else None
+    except job_profiles.ProfileUnavailable as error:
+        raise Refused(str(error)) from error
+    harness = harness_for(req, policy, profile=profile)
     pool = pool_state(root)
     if refusal := pool_refusal(pool):
         # Paused holds launches but keeps taking work, so it is over-cap (a
@@ -514,9 +528,14 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     # aegis-js1 cause 4: a repository may raise (or lower) its own job bounds.
     bounds.update(((getattr(policy, "repo_limits", {}) or {}).get(req.repo or "", {}) or {})
                   .get(req.job, {}))
-    lifetime = bounds.get("lifetime_minutes", policy.lifetime_minutes)
-    max_turns = bounds.get("max_turns", policy.max_turns)
-    return {
+    declared = getattr(policy, "declared_bounds", ())
+    seconds = (profile["seconds"] if profile and "lifetime_minutes" not in declared
+               and policy.lifetime_minutes == 60 else policy.lifetime_minutes * 60)
+    turns = (profile["turns"] if profile and "max_turns" not in declared
+             and policy.max_turns == 40 else policy.max_turns)
+    seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
+    max_turns = bounds.get("max_turns", turns)
+    record = {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "checkout": req.checkout, "harness": harness,
         "model": model_for(harness, policy),
@@ -525,11 +544,15 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
-        "deadline": now + lifetime * 60,
+        "deadline": now + seconds,
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
     }
+
+    if profile is not None:
+        record["agent_type"] = profile
+    return record
 
 
 # --- the spawn queue (aegis-cui) ----------------------------------------------
@@ -2907,7 +2930,10 @@ def apply_mailbox(root, name, state, now):
         cause = ('timeout' if now >= rec['deadline'] else
                  'turn budget' if rec['turns'] >= rec['max_turns'] else
                  'context budget' if context >= rec['max_context_k'] else '')
-        return state['result'], cause
+        result = state['result']
+        if result is not None and result['verdict'] not in job_verdicts(rec):
+            raise Refused('job mailbox verdict is not in the bound AgentType verdictShape')
+        return result, cause
 
 
 def mark_live(root, name: str) -> None:

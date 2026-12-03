@@ -30,3 +30,38 @@ The broker consumer and phase-two signature binding must address that gap.
 Rollback selects compatibility mode only through the same owner-approved
 configuration path; retain pinned ledgers and refusal evidence. Do not rewrite
 pins or substitute a local definition to make a failed remote check pass.
+
+
+## Recruitment profiles
+
+The same opt-in selects AgentType recruitment defaults through `job_profiles.py`.
+With `SHANTY_JOB_DEFINITIONS=quipu`, set `SHANTY_JOB_DEFINITIONS_FILE` to the
+Camayoc jobs pack's `jobs.ttl`, or leave it unset to query Quipu using the
+configured Quipu client. All four `st:task`, `st:review`, `st:merge` and
+`st:triage` records must supply singleton identifier, harness, turnBudget,
+lifetimeSeconds, capabilityProfile and verdictShape fields. Verdicts come from
+the shape's `sh:in` list. Missing, ambiguous, oversized or malformed profiles
+refuse; unknown kinds never default to task. File input is bounded to 256 KiB;
+Quipu queries request at most 257 rows and refuse above 256.
+
+Pack defaults apply below explicit operator settings: request harness,
+`ephemeral.harness_by_job`, global lifetime/turn bounds, per-kind limits and
+repository limits retain their authority. A global bound explicitly set to its
+class default still overrides the pack. The resolved AgentType is copied into
+the launch ledger; report validation uses that binding, not a fresh pack read.
+The capability profile is a descriptive reference and grants no permissions.
+Operator JobSpec verdicts can narrow the bound verdict set. The shared pack
+shape predates triage's `diagnosed` result, so triage explicitly adds that word,
+including when the operator narrows its verdicts. Protected UID mailboxes carry
+bounded verdict words; the controller validates them against the launch ledger.
+
+Default `local` mode reads neither a file nor Quipu for recruitment and retains
+the existing harnesses, bounds and verdict behavior. Reason-to-kind bindings
+remain in `pr_events.JOB_REASONS`; moving them requires the separate Chaski
+config release and recruitment vocabulary. This reader neither publishes a
+second AgentType projection nor parses lifecycle states or transitions.
+
+`rdflib` is a runtime dependency for parsing the producer's Turtle pack and RDF
+lists. Lifecycle definitions continue through the existing Shuttle reader,
+including when recruitment defaults come from a file. No production flag or
+pack installation is changed by adding the reader.

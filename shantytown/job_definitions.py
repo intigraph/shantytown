@@ -57,7 +57,9 @@ def _bounded_run(args, *, stdout, stderr, timeout):
 
 
 def resolve(kind, *, expected=None, runner=None):
-    name = NAMES.get(kind, NAMES['task'])
+    if kind not in (*NAMES, 'merge', 'triage'):
+        raise DefinitionUnavailable(f'unknown job kind {kind!r}')
+    name = NAMES['task'] if kind in ('merge', 'triage') else NAMES[kind]
     if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
         raise DefinitionUnavailable('invalid pinned definition digest')
     binary = shutil.which('shuttle')

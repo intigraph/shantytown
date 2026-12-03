@@ -151,6 +151,8 @@ class Ephemeral:
     small; `max_agents = 0` turns spawning off. docs/ephemeral-agents.md.
     """
     max_agents: int = 2
+    # An explicitly configured class-default value must still beat a pack default.
+    declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
     max_turns: int = 40
     max_context_k: int = 300
@@ -1285,7 +1287,7 @@ EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
-    values = {}
+    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
