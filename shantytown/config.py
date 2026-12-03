@@ -275,6 +275,8 @@ class Config:
     jobs_timed_files: str = "refuse"
     # Activation belongs to the producer's declared config, never ambient env.
     escalation_poller_carrier_enabled: bool = False
+    publication_denylist: dict[str, str] = field(default_factory=dict)
+    publication_item_prefix: str = ""
     mode: str = DEFAULT_MODE
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
@@ -483,7 +485,7 @@ _TOP_KEYS = {"startup", "modes", "hibernate", "admin_wake_budget", "fleet", "cre
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller"}
+             "ephemeral", "inbox", "escalation_poller", "publication"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -562,7 +564,21 @@ def _resolve(data: dict, path: Path) -> Config:
     spec_changes = overdue.get("spec_changes",False)
     if type(spec_changes) is not bool:
         raise ConfigError(f"{path}: overdue.spec_changes must be boolean")
-    return Config(mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
+    publication = _table(path, data, "publication")
+    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix"})
+    denylist = _table(path, publication, "denylist")
+    for kind, pattern in denylist.items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", kind) or not isinstance(pattern, str) or not pattern:
+            raise ConfigError("publication.denylist requires safe class names and nonempty regex strings")
+        try:
+            re.compile(pattern)
+        except re.error:
+            raise ConfigError("publication.denylist contains an invalid regex") from None
+    prefix = publication.get("item_prefix", "")
+    if not isinstance(prefix, str) or (prefix and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*-", prefix)):
+        raise ConfigError("publication.item_prefix must be empty or an identifier prefix ending in a hyphen")
+    return Config(publication_denylist=denylist, publication_item_prefix=prefix,
+                  mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),
                   jobs_timed_files=_jobs_timed_files(path, _table(path, data, "jobs")),

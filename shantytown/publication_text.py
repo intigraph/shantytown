@@ -12,13 +12,19 @@ class Refused(ValueError):
     pass
 
 
-# Bare mixed letter/digit words need tracker proof: technical terms share this shape.
+# Deployment names belong in configuration; only generic shapes are built in.
 _PATTERNS = {
-    "item-id": re.compile(r"\b(?:aegis-[a-z0-9]+(?:\.[a-z0-9]+)*|(?=[a-z0-9]{4}\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]{4}(?:\.[0-9]+)+)\b", re.I),
-    "internal-host": re.compile(r"\b[a-z0-9_](?:[a-z0-9_.-]*[a-z0-9])?\.(?:svc|lan)\b", re.I),
-    "internal-path": re.compile(r"/(?:srv/fleet|home/[^/\s]+/gt)(?=/|\b)"),
     "digest": re.compile(r"(?<![a-z0-9])[a-f0-9]{64}(?![a-z0-9])", re.I),
 }
+
+
+def policy():
+    from . import config
+    from .cli import _default_root
+    try:
+        return config.load(_default_root())
+    except (config.ConfigError, OSError):
+        raise Refused("publication refused: configuration unreadable") from None
 
 
 _BARE_ITEM = re.compile(r"(?<![\w-])(?=[a-z0-9]{4}\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]{4}(?!\w|\.[0-9])", re.I)
@@ -28,11 +34,14 @@ def item_checker():
     """One exact selected-tracker read per candidate per publication attempt."""
     @cache
     def exists(token):
+        prefix = policy().publication_item_prefix
+        if not prefix:
+            return False
         from types import SimpleNamespace
         from .cli import _raw_tracker
         from .tracker_result import ItemNotFound
         tracker = _raw_tracker(SimpleNamespace(root=None))
-        identifier = "aegis-" + token
+        identifier = prefix + token
         try:
             # Native Seeds has a typed absence; legacy ambiguous misses refuse.
             read = getattr(tracker, "defer_read", tracker.get)
@@ -59,6 +68,10 @@ def public_target(api, repo):
 
 def scan(fields, *, item_exists=None):
     item_exists = item_exists or item_checker()
+    patterns = dict(_PATTERNS)
+    for kind, pattern in policy().publication_denylist.items():
+        # Reusing a class must not weaken the built-in digest check.
+        patterns["configured-" + kind] = re.compile(pattern)
     findings = []
     for field, text in fields:
         if not isinstance(text, str):
@@ -74,7 +87,7 @@ def scan(fields, *, item_exists=None):
                 raise Refused(f"publication refused: item-id at {field} {line}:{column}: tracker unreadable") from None
             if exists:
                 findings.append(f"{field}: item-id at {line}:{column}")
-        for kind, pattern in _PATTERNS.items():
+        for kind, pattern in patterns.items():
             for match in pattern.finditer(text):
                 line = text.count("\n", 0, match.start()) + 1
                 column = match.start() - text.rfind("\n", 0, match.start())

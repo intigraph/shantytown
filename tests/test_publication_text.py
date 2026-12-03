@@ -9,10 +9,25 @@ from test_task_publication import repair, git  # noqa: F401
 from test_push_every_remote import two_remotes  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def publication_policy(tmp_path, monkeypatch):
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(r"""[publication]
+item_prefix = "example-"
+[publication.denylist]
+item-id = '\b(?:example-[a-z0-9]+(?:\.[a-z0-9]+)*|[a-z0-9]{4}(?:\.[0-9]+)+)\b'
+internal-host = '\b[a-z0-9.-]+\.example\.test\b'
+internal-path = '/example/(?:private|work)(?=/|\b)'
+""")
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+    return root
+
+
 @pytest.mark.parametrize('text,kind', [
-    ('aegis-private123.2', 'item-id'), ('za4f.3', 'item-id'),
-    ('node.lan', 'internal-host'), ('router.svc', 'internal-host'),
-    ('/srv/fleet/private', 'internal-path'), ('/home/' + 'operator/gt/repo', 'internal-path'),
+    ('example-private123.2', 'item-id'), ('r1ab.3', 'item-id'),
+    ('node.example.test', 'internal-host'), ('router.example.test', 'internal-host'),
+    ('/example/private/private', 'internal-path'), ('/example/work/repo', 'internal-path'),
     ('a1' * 32, 'digest'),
 ])
 def test_token_classes_have_positions_without_values(text, kind):
@@ -34,14 +49,14 @@ def test_pr_body_internal_item_refused_only_on_public(candidate, monkeypatch, vi
             return {'id': 123, 'full_name': REPO, 'visibility': visibility}
         return forge(path, body)
     monkeypatch.setattr(p, 'git', lambda *a: 'safe commit\0')
-    args = ('unused', REPO, 'main', 'aegis-private123', 'Fix aegis-private123', 'fix: publish', [])
+    args = ('unused', REPO, 'main', 'example-private123', 'Fix example-private123', 'fix: publish', [])
     if visibility == 'public':
         with pytest.raises(p.Refused, match='item-id at'):
             p.run(*args, create=True, api=api)
         assert not forge.writes
     else:
         assert p.run(*args, create=True, api=api)['created']
-        assert 'aegis-private123' in forge.writes[0]['body']
+        assert 'example-private123' in forge.writes[0]['body']
 
 
 def test_public_pr_template_omits_internal_evidence(candidate, monkeypatch):
@@ -51,7 +66,7 @@ def test_public_pr_template_omits_internal_evidence(candidate, monkeypatch):
             return {'id': 123, 'full_name': REPO, 'visibility': 'public'}
         return forge(path, body)
     monkeypatch.setattr(p, 'git', lambda *a: 'safe commit\0')
-    p.run('unused', REPO, 'main', 'aegis-private123', 'Concrete change', 'fix: publish', [],
+    p.run('unused', REPO, 'main', 'example-private123', 'Concrete change', 'fix: publish', [],
           create=True, api=api)
     assert forge.writes[0]['body'] == 'Concrete change'
 
@@ -71,19 +86,19 @@ def test_unreadable_visibility_refuses(candidate, visibility):
 def test_existing_pr_commit_host_refused_before_push(repair):
     from shantytown import ephemeral as eph, task_publication as pub
     rec, head, info, run, calls, remote, _ = repair
-    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m', 'fix: node.lan').returncode == 0
+    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m', 'fix: node.example.test').returncode == 0
     head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
     def gh(path):
         return {'visibility': 'public'} if path == 'repos/o/n' else info
     with pytest.raises(eph.Refused, match='internal-host') as error:
         pub.publish(rec, head, gh=gh, git=run)
-    assert 'node.lan' not in str(error.value)
+    assert 'node.example.test' not in str(error.value)
     assert not any(c[2] == 'push' for c in calls)
 
 
 def test_every_commit_body_is_scanned_including_merges():
-    with pytest.raises(guard.Refused, match='commit 2: internal-host'):
-        guard.commits(lambda *a: 'safe\0merge\n\nnode.lan\0safe\0', 'b' * 40, 'a' * 40)
+    with pytest.raises(guard.Refused, match='commit 2: configured-internal-host'):
+        guard.commits(lambda *a: 'safe\0merge\n\nnode.example.test\0safe\0', 'b' * 40, 'a' * 40)
 
 
 def test_push_checks_target_visibility_and_range(monkeypatch):
@@ -94,7 +109,7 @@ def test_push_checks_target_visibility_and_range(monkeypatch):
     monkeypatch.setattr(p, 'github', api)
     def run(checkout, *args):
         calls.append(args)
-        return 0, ('a' * 40 if args[0] == 'rev-parse' else 'fix: node.lan\0' if args[0] == 'log' else '')
+        return 0, ('a' * 40 if args[0] == 'rev-parse' else 'fix: node.example.test\0' if args[0] == 'log' else '')
     with pytest.raises(guard.Refused, match='internal-host'):
         guard.check_push('unused', ['https://github.com/example/project.git'], 'topic', 'topic', run=run)
     assert ('log', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
@@ -108,7 +123,7 @@ def test_peer_push_refuses_before_dispatch(two_remotes, monkeypatch):
         if args[:2] == ('remote', 'get-url'):
             return 0, 'https://github.com/example/project.git'
         if args[0] == 'log':
-            return 0, 'fix: node.lan\0'
+            return 0, 'fix: node.example.test\0'
         if args[0] == 'fetch':
             return 0, ''
         return real(checkout, *args)
@@ -146,7 +161,7 @@ def token_tracker(monkeypatch):
     calls = []
     def get(identifier):
         calls.append(identifier)
-        if identifier == 'aegis-n0wc':
+        if identifier == 'example-r2cd':
             return SimpleNamespace(id=identifier)
         raise ItemNotFound('exact item absent')
     monkeypatch.setattr(cli, '_raw_tracker', lambda args: SimpleNamespace(get=get))
@@ -155,8 +170,8 @@ def token_tracker(monkeypatch):
 
 @pytest.mark.parametrize('body,refused', [
     ('Support utf8, ipv4, ipv6, sha1, md5s, h264, arm7 and x509', False),
-    ('Fix za4f.21 and n0wc.5.6', True),
-    ('Fix n0wc', True),
+    ('Fix r1ab.21 and r2cd.5.6', True),
+    ('Fix r2cd', True),
 ])
 def test_public_body_requires_item_proof(candidate, monkeypatch, token_tracker, body, refused):
     forge = Forge()
@@ -180,12 +195,12 @@ def test_item_lookup_cached_across_metadata_and_commits(token_tracker):
     checker = guard.item_checker()
     guard.scan([('PR title', 'utf8 UTF8'), ('PR body', 'utf8')], item_exists=checker)
     guard.commits(lambda *a: 'utf8\0utf8\0', 'b' * 40, 'a' * 40, item_exists=checker)
-    assert token_tracker == ['aegis-utf8']
+    assert token_tracker == ['example-utf8']
 
 
 def test_child_item_needs_no_tracker():
     with pytest.raises(guard.Refused, match='item-id at'):
-        guard.scan([('PR body', 'za4f.21')], item_exists=lambda token: pytest.fail('unnecessary read'))
+        guard.scan([('PR body', 'r1ab.21')], item_exists=lambda token: pytest.fail('unnecessary read'))
 
 
 @pytest.mark.parametrize('result', ['error', None, 'false'])
@@ -201,11 +216,11 @@ def test_unreadable_item_proof_refuses_without_value(result):
     assert 'private tracker' not in str(error.value)
 
 
-@pytest.mark.parametrize('text', ['n0wc.', '(n0wc)', 'N0WC', 'n0wc,'])
+@pytest.mark.parametrize('text', ['r2cd.', '(r2cd)', 'R2CD', 'r2cd,'])
 def test_bare_item_punctuation_and_case(token_tracker, text):
     with pytest.raises(guard.Refused, match='item-id at'):
         guard.scan([('PR body', text)])
-    assert token_tracker == ['aegis-n0wc']
+    assert token_tracker == ['example-r2cd']
 
 
 def test_native_tracker_read_used_instead_of_legacy_get(monkeypatch):
@@ -213,7 +228,7 @@ def test_native_tracker_read_used_instead_of_legacy_get(monkeypatch):
     from shantytown import cli
     from shantytown.tracker_result import ItemNotFound
     def read(identifier):
-        assert identifier == 'aegis-utf8'
+        assert identifier == 'example-utf8'
         raise ItemNotFound('proven absence')
     monkeypatch.setattr(cli, '_raw_tracker', lambda args: SimpleNamespace(
         get=lambda item: pytest.fail('legacy get cannot prove native absence'), defer_read=read))
@@ -248,3 +263,54 @@ def test_preflight_primary_item_appendix_by_visibility(candidate, monkeypatch, v
     assert ("Bead: project-new" in body) == (visibility != "public")
     if visibility == "public":
         assert body == "Concrete change"
+
+
+def test_no_configuration_only_checks_generic_shapes(publication_policy):
+    (publication_policy / "shantytown.toml").unlink()
+    guard.scan([("PR body", "example-private123 node.example.test /example/private r2cd utf8")])
+    with pytest.raises(guard.Refused, match="digest at"):
+        guard.scan([("PR body", "ab" * 32)])
+
+
+@pytest.mark.parametrize("declaration", [
+    "denylist = []", "denylist = { host = 42 }", "denylist = { host = '[' }",
+    "denylist = { 'unsafe class' = 'secret' }", "item_prefix = 42",
+    "unknown = true",
+])
+def test_invalid_policy_refuses_without_values(publication_policy, declaration):
+    (publication_policy / "shantytown.toml").write_text("[publication]\n" + declaration)
+    with pytest.raises(guard.Refused, match="configuration unreadable") as error:
+        guard.scan([("PR body", "safe")])
+    assert declaration not in str(error.value)
+
+
+def test_deployment_cannot_override_digest(publication_policy):
+    with (publication_policy / "shantytown.toml").open("a") as stream:
+        stream.write("digest = 'example-only'\n")
+    with pytest.raises(guard.Refused, match="digest at"):
+        guard.scan([("PR body", "ab" * 32)])
+
+
+def test_policy_reloaded_between_publications(publication_policy):
+    guard.scan([("PR body", "new.example.invalid")])
+    (publication_policy / "shantytown.toml").write_text(
+        "[publication.denylist]\nhost = 'example'\n")
+    with pytest.raises(guard.Refused, match="configured-host at"):
+        guard.scan([("PR body", "new.example.invalid")])
+
+
+def test_private_target_ignores_invalid_policy(candidate, monkeypatch, publication_policy):
+    (publication_policy / "shantytown.toml").write_text("[publication]\ndenylist = []\n")
+    forge = Forge()
+    def api(path, body=None):
+        if path == f"repos/{REPO}":
+            return {"id": 123, "full_name": REPO, "visibility": "private"}
+        return forge(path, body)
+    assert p.run("unused", REPO, "main", "example-new", "body", "title", [],
+                 create=True, api=api)["created"]
+
+
+def test_missing_prefix_does_not_contact_tracker(publication_policy, monkeypatch):
+    (publication_policy / "shantytown.toml").write_text("[publication.denylist]\nhost = 'example'\n")
+    monkeypatch.setattr("shantytown.cli._raw_tracker", lambda args: pytest.fail("unconfigured tracker read"))
+    guard.scan([("PR body", "utf8 r2cd")])

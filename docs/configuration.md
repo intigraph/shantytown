@@ -419,3 +419,35 @@ at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
 configuration. An empty list disables the release-author exception. These
 identities still require the same-repository release branch and version-only
 content checks described in [Ephemeral agents](ephemeral-agents.md).
+
+
+### Public publication text policy
+
+Before publishing to a public GitHub target, PR titles, bodies and all outgoing
+commit messages are checked. Target visibility is read live; unreadable visibility
+refuses publication. Private and internal repositories are exempt.
+
+Configure deployment-specific names in `.shanty/shantytown.toml`:
+
+```toml
+[publication]
+# Optional: prove bare mixed letter/digit four-character tokens with exact tracker reads.
+item_prefix = "example-"
+
+[publication.denylist]
+item-id = '\bexample-[a-z0-9]+(?:\.[a-z0-9]+)*\b'
+internal-host = '\b[a-z0-9.-]+\.example\.test\b'
+internal-path = '/example/private(?:/|\b)'
+```
+
+The denylist maps class names (lowercase letters, digits and hyphens, starting
+with a letter) to Python regular expressions. Patterns are case sensitive unless
+they include `(?i)`. Configure child identifier shapes as needed. An optional
+`item_prefix` enables exact tracker proof for bare four-character candidates;
+unreadable proof refuses publication and lookups are cached per attempt.
+
+Without a denylist or item prefix, only the built-in generic 64-hex digest check
+runs. Short commit SHAs remain allowed. Deployment names have no built-in defaults.
+Invalid or unreadable policy refuses public publication. Refusals report token
+classes and line/column positions without echoing matched values. Configured
+classes appear with a `configured-` prefix; they cannot replace the digest check.
