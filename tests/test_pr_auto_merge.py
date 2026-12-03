@@ -669,3 +669,80 @@ def test_drain_keeps_hold_pending_then_retries_after_removal(
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert len(f.calls) == 1
     assert pe.settled(root)[event["event_id"]]["outcome"] == "admitted"
+
+
+@pytest.mark.parametrize("label", ["hold", "HOLD", "do-not-merge"])
+def test_hold_disarms_existing_auto_merge_before_other_admission_checks(label):
+    f = Forge()
+    f.info["labels"] = [{"name": label}]
+    f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
+    f.info["changed_files"] = None
+    calls = []
+    def run(argv, **kwargs):
+        if "--disable-auto" in argv:
+            calls.append(argv)
+            f.node["autoMergeRequest"] = None
+            return CompletedProcess(argv, 0, "", "")
+        return f.run(argv, **kwargs)
+    with pytest.raises(eph.Refused, match="merge hold"):
+        auto.arm("o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none")
+    assert len(calls) == 1
+    assert f.node["autoMergeRequest"] is None
+    assert not f.calls
+
+
+@pytest.mark.parametrize("state", ["auto-merge", "enqueued"])
+@pytest.mark.parametrize("failure", [None, "unchanged", "moved", "dry-run"])
+def test_hold_disarm_requires_unarmed_exact_head_readback(state, failure):
+    f = Forge(); f.info["labels"] = [{"name": "hold"}]
+    f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
+    if state == "enqueued":
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+    mutations = []
+    def run(argv, **kwargs):
+        if "--disable-auto" in argv or any("dequeuePullRequest(input:" in a for a in argv):
+            mutations.append(argv)
+            if failure != "unchanged":
+                f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+                if "--disable-auto" in argv:
+                    f.node["autoMergeRequest"] = None
+            if failure == "moved":
+                f.node["headRefOid"] = "b" * 40
+            return CompletedProcess(argv, 0, "{}", "")
+        return f.run(argv, **kwargs)
+    match = {None: "merge hold", "unchanged": "disarm is unproved",
+             "moved": "head moved", "dry-run": "would disarm"}[failure]
+    with pytest.raises(eph.Refused, match=match):
+        auto.arm("o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none",
+                 dry_run=failure == "dry-run")
+    assert not f.calls
+    assert bool(mutations) == (failure != "dry-run")
+    if failure is None:
+        assert not f.node["autoMergeRequest"] and not f.node["isInMergeQueue"]
+
+
+def test_drain_disarms_held_pr_on_two_cycles(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    f = Forge(); f.info["labels"] = [{"name": "hold"}]
+    f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
+    disarmed = []
+    def run(argv, **kwargs):
+        if "--disable-auto" in argv:
+            disarmed.append(argv)
+            f.node["autoMergeRequest"] = None
+            return CompletedProcess(argv, 0, "", "")
+        return f.run(argv, **kwargs)
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: auto.arm(
+        "o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none"))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+        assert f.node["autoMergeRequest"] is None
+        assert event["event_id"] not in pe.settled(root)
+    assert len(disarmed) == 1
+    assert not f.calls and not launched
