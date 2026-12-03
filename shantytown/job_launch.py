@@ -498,7 +498,8 @@ def execute(spec):
         raise IdentityError('cannot bound inherited file descriptors')
     drop_identity(spec)
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
-               LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'])
+               LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],
+               SEEDS_PRIORITY='background')
     from .actor_identity import config_environment
     env.update(config_environment())
     os.chdir(spec['workspace'])

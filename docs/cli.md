@@ -860,6 +860,13 @@ The contract, because a program depends on it:
   Retry-After expires (`quipu_busy`). The header has no effect until the server enables
   `read_admission_wait_ms`.
 
+The same background context sets `SEEDS_PRIORITY=background` for `sd` read
+children, including store proofs and message/comment listings. Mutation children
+have this variable removed even when inherited. Protected ephemeral jobs declare
+it in their launch environment; Seeds applies it only to reads, with bounded
+backoff and UNKNOWN on exhaustion. Interactive crew sessions keep their default
+priority; no setting is added to crew panes or shell profiles.
+
 ## What's deliberately absent
 
 - **`st inbox` is thin, not a bus.** The default send is still one line — a tmux send-keys to an

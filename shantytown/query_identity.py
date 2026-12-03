@@ -151,6 +151,8 @@ def sdk_subprocess_options(*, read_operation=None):
     if read_operation is not None:
         with declared_query_identity(current_query_identity(), operation=read_operation):
             env = dict(os.environ, **read_context())
+            if read_priority() == "background":
+                env["SEEDS_PRIORITY"] = "background"
             if "SEEDS_TASK" in os.environ and "QUIPU_TASK" not in env:
                 # An invalid explicit declaration must not become absent in a
                 # child whose SDK now has an absent-only command fallback.
@@ -168,6 +170,11 @@ def sdk_subprocess_options(*, read_operation=None):
             env["QUIPU_TASK"] = command_task()
         elif "QUIPU_TASK" not in os.environ and "SEEDS_TASK" in os.environ:
             env["QUIPU_TASK"] = _key(os.environ["SEEDS_TASK"]) or ""
+    # Jobs inherit background priority, but mutations must keep the SDK's
+    # default scheduling even inside a background invocation.
+    if "SEEDS_PRIORITY" in os.environ:
+        env = dict(env or os.environ)
+        env.pop("SEEDS_PRIORITY", None)
     return {"env": env} if env is not None else {}
 
 
