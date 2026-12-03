@@ -18,6 +18,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.26.3](https://github.com/intigraph/shantytown/compare/v0.26.2...v0.26.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **job-reads:** admit validated main-red CI bindings ([#959](https://github.com/intigraph/shantytown/issues/959)) ([fe55176](https://github.com/intigraph/shantytown/commit/fe55176c896ffaecbeff8ec1877576eb131201ff))
+* **plates:** record anchor and dispatch provenance ([#957](https://github.com/intigraph/shantytown/issues/957)) ([cdd8e86](https://github.com/intigraph/shantytown/commit/cdd8e86693d0e84a8a71db1d353e6b646abf912d))
+* **release:** serialize release-please branch updates ([#958](https://github.com/intigraph/shantytown/issues/958)) ([4d8d548](https://github.com/intigraph/shantytown/commit/4d8d5487aa20505c0efa12d9a60fafdb111a1286))
+* **spawn:** remove the post-provision trust guard from launch (completes [#950](https://github.com/intigraph/shantytown/issues/950)) ([#956](https://github.com/intigraph/shantytown/issues/956)) ([36460ae](https://github.com/intigraph/shantytown/commit/36460ae443af83c82680e88111c9d361b086ec5c))
+* **triage:** deduplicate recruitment from latest failing checks ([#955](https://github.com/intigraph/shantytown/issues/955)) ([c6a9ce7](https://github.com/intigraph/shantytown/commit/c6a9ce760a4263fa48946d56cafa992486541552))
+* **triage:** recruit once for latest failing head state ([c6a9ce7](https://github.com/intigraph/shantytown/commit/c6a9ce760a4263fa48946d56cafa992486541552))
+
 ## [0.26.2](https://github.com/intigraph/shantytown/compare/v0.26.1...v0.26.2) (2026-12-03)
 
 
