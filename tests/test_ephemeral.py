@@ -3926,3 +3926,41 @@ def test_agent_types_dry_run_labels_data_and_local_shapes(store, capsys):
     assert '<st:review-verdict> a sh:NodeShape' in shapes
     assert all(json.dumps(word) in shapes for word in eph.VERDICTS)
     assert not launched
+
+
+@pytest.mark.parametrize("visibility", ["public", "private", "internal", None])
+def test_task_prompt_metadata_follows_publication_guard(tmp_path, monkeypatch, visibility):
+    from shantytown import pr_preflight
+    rec = _rec(tmp_path, repo="example/project", workspace=str(tmp_path))
+    monkeypatch.setattr(eph, "_git", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, 0, "https://github.com/example/project.git\n", ""))
+    calls = []
+    def api(path):
+        calls.append(path)
+        return {"visibility": visibility}
+    monkeypatch.setattr(pr_preflight, "github", api)
+    text = eph.prompt(rec)
+    if visibility in ("public", None):
+        assert "put the item ID in the PR body" not in text
+        assert "private job record carries the item binding" in text
+        assert "PR body must not contain the item ID" in text
+    else:
+        assert "put the item ID in the PR body" in text
+    assert calls == ["repos/example/project"]
+
+
+def test_task_prompt_keeps_foreign_forge_metadata(tmp_path, monkeypatch):
+    from shantytown import pr_preflight
+    rec = _rec(tmp_path, repo="example/project", workspace=str(tmp_path))
+    monkeypatch.setattr(eph, "_git", lambda *args, **kwargs: subprocess.CompletedProcess(
+        args, 0, "https://forge.example/example/project.git\n", ""))
+    monkeypatch.setattr(pr_preflight, "github", lambda path: pytest.fail("foreign forge"))
+    assert "put the item ID in the PR body" in eph.prompt(rec)
+
+
+def test_task_prompt_missing_workspace_uses_safe_metadata(tmp_path, monkeypatch):
+    rec = _rec(tmp_path, repo="example/project")
+    monkeypatch.setattr(eph, "_git", lambda *args, **kwargs: pytest.fail("no job checkout"))
+    text = eph.prompt(rec)
+    assert "put the item ID in the PR body" not in text
+    assert "private job record carries the item binding" in text

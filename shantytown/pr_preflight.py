@@ -590,7 +590,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
     if primary and primary != [bead]:
         raise Refused("body must identify exactly the requested primary item")
-    appendix = ("" if primary else "\n\nBead: " + bead)
+    appendix = ("" if public or primary else "\n\nBead: " + bead)
     appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
     for overlap in review["overlaps"]:
         appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"

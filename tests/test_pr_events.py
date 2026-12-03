@@ -183,7 +183,8 @@ def test_private_job_item_fallback(store, tmp_path, monkeypatch, item, record_it
     root, _panes, launched = store
     if record_item is not None:
         eph.write(root, dict(name="eph-task-123abc", item=record_item, state=eph.DONE))
-    info = dict(state="open", head=dict(ref=branch, sha=HEAD))
+    info = dict(state="open", body="Public change without a tracker marker",
+                head=dict(ref=branch, sha=HEAD))
     monkeypatch.setattr(cli, "_gh_json", lambda path: info)
     events = _write(tmp_path / "ev.jsonl", _ev(item=item))
     assert _st(root, "--drain-events", str(events)) == (cli.OK if want else cli.CANNOT_TELL)
