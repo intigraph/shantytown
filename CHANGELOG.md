@@ -21,6 +21,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.26.4](https://github.com/intigraph/shantytown/compare/v0.26.3...v0.26.4) (2026-12-03)
+
+
+### Bug Fixes
+
+* **ephemeral:** bound Rust build debug artifacts (rebased [#945](https://github.com/intigraph/shantytown/issues/945)) ([#962](https://github.com/intigraph/shantytown/issues/962)) ([d773a56](https://github.com/intigraph/shantytown/commit/d773a5698ff71f10a85f600b7c9d5445f961a06c))
+* **ephemeral:** preserve Shuttle runs across ledger updates ([#961](https://github.com/intigraph/shantytown/issues/961)) ([4f53bb3](https://github.com/intigraph/shantytown/commit/4f53bb329d58fd6cab7f3d943af09666260b77e9))
+* **publication:** refuse internal tokens on public GitHub targets ([#942](https://github.com/intigraph/shantytown/issues/942)) ([36bcd2d](https://github.com/intigraph/shantytown/commit/36bcd2d9d2d7e9258624d0cd9e97b96af0b94744))
+* **spawn:** attest settings for every job kind ([#951](https://github.com/intigraph/shantytown/issues/951)) ([ac40bab](https://github.com/intigraph/shantytown/commit/ac40bab18ca49c15dccd3bb56d93561a8dc91322))
+* **spawn:** remove the post-provision trust guard re-added by [#940](https://github.com/intigraph/shantytown/issues/940) ([36bcd2d](https://github.com/intigraph/shantytown/commit/36bcd2d9d2d7e9258624d0cd9e97b96af0b94744))
+* **triage:** recruit once for latest failing head state ([36bcd2d](https://github.com/intigraph/shantytown/commit/36bcd2d9d2d7e9258624d0cd9e97b96af0b94744))
+
 ## [0.26.3](https://github.com/intigraph/shantytown/compare/v0.26.2...v0.26.3) (2026-12-03)
 
 
