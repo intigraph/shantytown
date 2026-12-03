@@ -49,18 +49,30 @@ now records them itself:
 - An off-host `st inbox` send is captured by the receiving host's own `st inbox`
   (the relay), not by the sender as well.
 - Known CI watcher envelopes (the `GH CI state change. ` or
-  `GH CI baseline. ` prefix plus the exact
-  `(gh-ci-watch: transitions only. Triage and delegate.)` suffix) and complete `NEW: <host>
+  `GH CI baseline. ` prefix plus a `gh-ci-watch:` marker on the final line, allowing trailing
+  suffixes such as `[ci:<hash>]`) and complete `NEW: <host>
   CVE-<year>-<number> <severity> ... aegis-<item>` envelopes in pane prompts
   are retained locally with `source_kind: machine-notice`. They have no graph
   debt, cannot be marked or tracked as operator directives, and are listed as
   `MachineNotice` separately from operator review. Mentioning CI or a CVE alone
-  does not qualify.
+  does not qualify. Harness envelopes starting with `<task-notification>`,
+  `<system-reminder>` or `<local-command-*>`, and relay prefixes
+  `[from st ephemeral result]` / `[st spawn queue]`, also qualify. Tags quoted
+  within operator prose remain operator text.
 - `st work directive reclassify` lists every eligible historical spool key
   without changing records. `reclassify --apply` changes only the local source
   kind of unmarked, untracked pane messages matching those envelopes. It keeps
   the text, timestamps and write receipts. Existing graph nodes are retained;
   graph retraction or migration requires separate review.
+- `python -m shantytown.operator_capture_audit --root <spool-root>
+  --ontology <namespace-IRI> --graph <graph-IRI-or-ROOT>` reads the spool without changing
+  files or contacting the graph. Its JSON lists record IDs, old/new source kinds,
+  reasons, write receipts and counts, plus an exact conditional SPARQL correction
+  proposal. Confirmed directives and tracked records are excluded. The proposal
+  removes only `OperatorMessage` typing and replaces the operator source kind;
+  text and provenance remain. The administrator must review it through the
+  governed graph-extract path, confirm the target graph and vocabulary, and
+  verify read-back. This command never applies the proposal.
 - The writer checks the authenticated served vocabulary and public capture
   profiles before writing, then verifies the emitted statements by read-back.
   Missing terms, refused writes and unproved read-back stay owed in the spool.

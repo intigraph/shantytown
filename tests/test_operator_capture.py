@@ -675,6 +675,14 @@ def test_declared_plane_transport_error_never_falls_back_to_root_write(tmp_path)
 
 
 MACHINE_TEXTS = [
+    'GH CI state change. FAILED(1): example\n(gh-ci-watch: transitions only. Triage and delegate.) ... [ci:0123456789abcdef]',
+    '<task-notification>\n<status>completed</status>\n</task-notification>',
+    '<system-reminder>result</system-reminder>',
+    '<local-command-stdout>result</local-command-stdout>',
+    '<local-command-stderr>result</local-command-stderr>',
+    '[st spawn queue] completed',
+    'NEW: example CVE-2026-12345 HIGH libcrypto3; example CVE-2026-12346 HIGH busybox. aegis-example: fixes/CVSS in bead. 33 UNKNOWN coverage checks; raw 117549 candidates. [cve:0123456789abcdef]',
+
     'GH CI state change. RECOVERED(1): example (gh-ci-watch: transitions only. Triage and delegate.)',
     'NEW: example CVE-2026-12345 HIGH libcrypto3 vulnerable demo aegis-example',
 ]
@@ -701,6 +709,9 @@ def test_machine_envelopes_are_retained_but_never_written(tmp_path, text):
 
 @pytest.mark.parametrize('text', [TEXT, 'Please investigate CVE-2026-12345 HIGH',
     'GH CI state change. please investigate',
+    'Please inspect <task-notification> and <system-reminder> tags',
+    'Quote: <local-command-stdout>result</local-command-stdout>',
+    'GH CI state change. gh-ci-watch: quoted\nplease investigate',
     'NEW: example CVE-2026-12345 HIGH libcrypto3 please investigate'])
 def test_classifier_requires_the_complete_known_envelope(tmp_path, text):
     record = oc.hook(tmp_path, json.dumps({'prompt': text}),
@@ -769,3 +780,53 @@ def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, 
     pending = oc.mark(tmp_path, other.key)
     assert pending.owed() == ['message', 'directive']
     assert 'unserved' in oc.flush(tmp_path)[1][0]
+
+
+@pytest.mark.parametrize('target', ['ROOT', 'https://example.org/capture'])
+def test_capture_audit_proposes_exact_corrections_without_writes(tmp_path, target):
+    import rdflib
+    from shantytown.operator_capture_audit import audit
+    record = oc.capture(tmp_path, MACHINE_TEXTS[0], recipient='admin', session='test',
+                        channel='inbox', received_at=AT, writer=Writer())
+    record.channel = 'pane-prompt'
+    oc._save(tmp_path, record)
+    before = oc._path(tmp_path, record.key).read_bytes()
+    result = audit(tmp_path, ontology=ONTO, graph=target)
+    assert result['counts_by_reason'] == {'gh-ci-watch': 1}
+    assert result['records'][0]['current_type'] == 'OperatorMessage'
+    assert result['records'][0]['current_source_kind'] == oc.SOURCE_KIND
+    dataset = rdflib.Dataset()
+    graph = dataset.default_graph if target == 'ROOT' else dataset.graph(rdflib.URIRef(target))
+    graph.parse(data=oc.turtle(ONTO, record, 'message'), format='turtle')
+    subject = rdflib.URIRef(ONTO + record.key)
+    dataset.update(result['governed_write_proposal']['payload'])
+    assert (subject, rdflib.RDF.type, rdflib.URIRef(ONTO + 'OperatorMessage')) not in graph
+    assert (subject, rdflib.URIRef(ONTO + 'sourceKind'), rdflib.Literal(oc.MACHINE_KIND)) in graph
+    assert list(graph.objects(subject, rdflib.RDFS.comment))
+    after = set(graph)
+    dataset.update(result['governed_write_proposal']['payload'])
+    assert set(graph) == after
+    assert oc._path(tmp_path, record.key).read_bytes() == before
+    record.directive = True
+    oc._save(tmp_path, record)
+    assert audit(tmp_path, ontology=ONTO, graph='https://example.org/capture')['records'] == []
+
+
+def test_capture_audit_refuses_missing_or_corrupt_spool(tmp_path):
+    from shantytown.operator_capture_audit import audit
+    with pytest.raises(oc.CaptureRefused, match='unavailable'):
+        audit(tmp_path, ontology=ONTO, graph='https://example.org/capture')
+    oc.spool_dir(tmp_path).mkdir()
+    (oc.spool_dir(tmp_path) / 'om-broken.json').write_text('{')
+    with pytest.raises(oc.CaptureRefused, match='unreadable'):
+        audit(tmp_path, ontology=ONTO, graph='https://example.org/capture')
+
+
+def test_ephemeral_relay_is_machine_and_hook_already_excludes_attribution(tmp_path):
+    text = '[from st ephemeral result] completed'
+    assert oc.machine_notice(text)
+    assert oc.hook(tmp_path, json.dumps({'prompt': text}), now=AT, writer=Writer()) is None
+    record = oc.capture(tmp_path, text, recipient='admin', session='test',
+                        channel='pane-prompt', received_at=AT, writer=Writer())
+    assert record.source_kind == oc.MACHINE_KIND
+    assert record.owed() == []
