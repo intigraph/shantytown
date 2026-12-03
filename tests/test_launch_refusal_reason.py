@@ -288,3 +288,28 @@ def test_a_tampered_by_harness_binding_still_refuses(launch, monkeypatch, capsys
     _task_record(monkeypatch, _KIT + _EMPTY_OPENCODE, tamper=True)
     _refused(launch, capsys, stderr_has="eph-task-abc123: task job resolved NO MCP servers",
              ledger_has="task job resolved NO MCP servers")
+
+
+def test_display_name_sets_title_without_renaming_session(launch, monkeypatch):
+    panes = Panes()
+    titles = []
+    panes.set_title = lambda session, title: titles.append((session, title))
+    monkeypatch.setattr(eph, "read", lambda *a: {
+        "name": "eph-task-abc123", "display_name": "amber", "job": "task"})
+    from shantytown import mcp_limits
+    def stop(*args):
+        raise OSError("stop after title")
+    monkeypatch.setattr(mcp_limits, "prepare_launch", stop)
+    assert launch(panes=panes) == cli.CANNOT_TELL
+    assert titles == [("sess", "amber (eph-task-abc123)")]
+
+
+def test_display_title_failure_is_a_recorded_launch_refusal(launch, monkeypatch):
+    panes = Panes()
+    def fail(*args):
+        raise OSError("unavailable")
+    panes.set_title = fail
+    monkeypatch.setattr(eph, "read", lambda *a: {
+        "name": "eph-task-abc123", "display_name": "amber", "job": "task"})
+    assert launch(panes=panes) == cli.REFUSED
+    assert "pane title could not be set (OSError)" in launch.args._startup_failure

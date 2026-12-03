@@ -117,6 +117,27 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3)) 
     return f"{PREFIX}{job}-{token()}"
 
 
+def display_label(rec: dict) -> str:
+    """Keep the routing key visible beside an optional human name."""
+    display = rec.get("display_name") or rec["name"]
+    return display if display == rec["name"] else f"{display} ({rec['name']})"
+
+
+def allocate_display_name(root, pool, identifier: str) -> str:
+    """Called under the spawn ledger lock, before its reservation is written."""
+    if not pool:
+        return identifier
+    used = {r.get("display_name") or r["name"] for r in live(root)}
+    # Use every base before adding suffixes, including pools containing suffixes.
+    suffix = 1
+    while True:
+        for base in pool:
+            candidate = base if suffix == 1 else f"{base}-{suffix}"
+            if candidate not in used:
+                return candidate
+        suffix += 1
+
+
 def ledger_dir(root) -> Path:
     return Path(root) / "ephemeral"
 
@@ -535,7 +556,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
     max_turns = bounds.get("max_turns", turns)
     record = {
-        "name": name, "job": req.job, "item": req.item, "repo": req.repo,
+        "name": name, "display_name": allocate_display_name(
+            root, getattr(policy, "name_pool", ()), name), "job": req.job, "item": req.item, "repo": req.repo,
         "pr": req.pr, "checkout": req.checkout, "harness": harness,
         "model": model_for(harness, policy),
         "track": req.track or DEFAULT_TRACK,
@@ -2297,6 +2319,10 @@ def prompt(rec: dict) -> str:
              "remain UNKNOWN; never invent pairing or relabel earlier calls. "
              "If the command is refused or unavailable, report blocked through the "
              "existing report path without expanding permissions.\n\n")
+    if rec.get("display_name") and rec["display_name"] != rec["name"]:
+        first += (f"Display name: {rec['display_name']}. Your stable agent ID is {rec['name']}; "
+                  "use that ID for routing and lifecycle commands. "
+                  f"Include `Agent: {rec['display_name']}` as attribution in any PR body.\n\n")
     target = f" — {rec['repo']}#{rec['pr']}" if rec.get("repo") and rec.get("pr") else (
         f" — {rec['repo']}" if rec.get("repo") else "")
     source = (f"Your worktree is a checkout of {rec['repo'] or rec.get('worktree_of')}; edit source there."
@@ -3140,7 +3166,7 @@ def report_head(rec: dict) -> str:
     agent-authored text, which is what lets st sign it (wake_text)."""
     r = rec["result"]
     target = f" {rec['repo']}#{rec['pr']}" if rec.get("pr") else ""
-    head = (f"[ephemeral {rec['job']}{target}] {rec['name']} ({rec['harness']}, "
+    head = (f"[ephemeral {rec['job']}{target}] {display_label(rec)} ({rec['harness']}, "
             f"attempt {rec.get('attempt', 1)}): {r['verdict'].upper()}")
     if r["cause"] != "report":
         head += f" — ended by {r['cause']}"
@@ -3754,13 +3780,13 @@ def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     running = [r for r in recs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
     for r in running:
         target = f" {r['repo']}#{r['pr']}" if r.get("pr") else ""
-        lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
+        lines.append(f"{display_label(r):<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
                      f"{track_of(r)} · {r['state']} · turn {r.get('turns', 0)}/{r['max_turns']} · {_left(r, now)}")
     done = sorted((r for r in recs if r.get("state") == DONE),
                   key=lambda r: r.get("ended_at") or 0, reverse=True)[:recent]
     for r in done:
         res = r.get("result") or {}
-        lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']} · ended {res.get('verdict', '?')}"
+        lines.append(f"{display_label(r):<20} {r['job']:<7} {r['item']} · ended {res.get('verdict', '?')}"
                      f" ({res.get('cause', '?')}) · worktree {r.get('workspace_teardown', '?')}")
     return lines
 
