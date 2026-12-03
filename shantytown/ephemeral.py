@@ -1913,7 +1913,9 @@ def codex_daemon_sandbox_args(name: str, home: Path) -> list:
     """
     if not is_ephemeral_name(name):
         return []
-    build_args = codex_job_build_args()
+    # Exported job credentials must never enter Codex shell snapshot files.
+    build_args = codex_job_build_args() + ["-c", "features.shell_snapshot=false",
+                                         "-c", "features.shell_snapshot_v2=false"]
     path = Path(home) / CODEX_SANDBOX_FILE
     if not path.is_file() or path.is_symlink():
         return build_args
