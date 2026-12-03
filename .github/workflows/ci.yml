@@ -171,6 +171,10 @@ jobs:
           python-version: '3.12'
       - name: Install pinned RDF test parser
         run: python3 -m pip install rdflib==7.6.0
+      # Run on PR, main and merge_group trees. Byte hashes are build output;
+      # stable reviewed summaries still refuse unreviewed anchor drift.
+      - name: Regenerate repository knowledge digests
+        run: python3 scripts/build-repository-knowledge.py --generate-digests docs/knowledge/source-digests.json
       - name: Test copied pointer and publication boundaries
         run: |
           python3 scripts/test-repository-share-query.py
