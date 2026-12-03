@@ -4239,6 +4239,21 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
 
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
                  sleep=None) -> int:
+    from . import ephemeral as eph, queue_jump
+    cfg, error = config.load_or_default(Path(a.root))
+    if error:
+        raise eph.Refused("merge retirement configuration unproved")
+    if cfg.ephemeral.review_enqueue_enabled:
+        raise eph.Refused("merge jobs are retired while review enqueue is enabled; "
+                          "use the verified review report Action")
+    rec = eph.read(a.root, me) or {}
+    with queue_jump.lock(a.root, rec.get('repo') or ''):
+        return _spawn_merge_locked(a, me, gh=gh, run=run, quipu=quipu,
+                                   review_reader=review_reader, sleep=sleep)
+
+
+def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
+                        sleep=None) -> int:
     """The ONLY merge path a merge job is given. Every condition the prompt
     states is re-checked here, in code, against fresh forge reads."""
     from . import ephemeral as eph
@@ -4295,18 +4310,41 @@ def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None
         print(f"  {line}; already {verdict} before this job merged; "
               f"now report --verdict {verdict}")
         return OK
-    r = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
-             "--match-head-commit", head], capture_output=True, text=True, timeout=120)
-    if r.returncode != 0:
-        raise eph.Refused(f"gh refused the merge: {(r.stderr or r.stdout).strip()[:200]}")
-    verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep)
+    from . import queue_jump
+    from .work_item import exact
+    jumped, note = False, ''
+    if queue_jump.eligible(info, cfg.ephemeral,
+                           lambda: exact(_tracker(a), rec['item']).priority):
+        status = gh(f'repos/{repo}/commits/{head}/status')
+        if not isinstance(status, dict) or status.get('state') != 'success':
+            raise eph.Refused('combined status not green on the admitted head')
+        jumped, note = queue_jump.attempt(repo, head, info, run=run)
+        if note == 'jump refused; normal enqueue':
+            # A GraphQL error may follow a committed mutation. Read before
+            # falling back so a partially accepted jump is never re-enqueued.
+            state, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep,
+                                               attempts=1, require_open=True)
+            if state in ('merged', 'enqueued'):
+                print(f"  {line}; {note}; now report --verdict {state}")
+                return OK
+            if state != 'unarmed':
+                raise eph.Refused('jump refusal reconciliation UNKNOWN; normal enqueue not attempted')
+    if not jumped:
+        r = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--squash",
+                 "--match-head-commit", head], capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise eph.Refused(f"gh refused the merge: {(r.stderr or r.stdout).strip()[:200]}")
+    verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, strict_head=jumped)
     if verdict == "blocked":
         raise eph.Refused(line + "; report --verdict blocked with this state")
+    if note:
+        line += '; ' + note
     print(f"  {line}; now report --verdict {verdict}")
     return OK
 
 
-def _spawn_merge_outcome(repo, pr, head, *, run, sleep=None, attempts=3) -> tuple[str, str]:
+def _spawn_merge_outcome(repo, pr, head, *, run, sleep=None, attempts=3, require_open=False,
+                         strict_head=False) -> tuple[str, str]:
     """Read back what `gh pr merge` did (aegis-1jtb): exit 0 means merged OR only
     enqueued. A state that is neither is re-read briefly, since the forge can lag
     its own answer, then reported blocked rather than guessed."""
@@ -4326,6 +4364,12 @@ def _spawn_merge_outcome(repo, pr, head, *, run, sleep=None, attempts=3) -> tupl
                     .get("repository") or {}).get("pullRequest") if r.returncode == 0 else None
         except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
             node = None
+        if (require_open or strict_head) and (not isinstance(node, dict) or node.get('headRefOid') != head):
+            node = None
+        if require_open and isinstance(node, dict):
+            if (node.get('state') == 'OPEN' and node.get('merged') is False
+                  and node.get('isInMergeQueue') is False and node.get('mergeQueueEntry') is None):
+                return 'unarmed', 'PR is open and not queued'
         verdict, line = eph.merge_outcome(node, repo, pr, head)
         if verdict != "blocked":
             break

@@ -1003,7 +1003,7 @@ def test_review_mode_rows_fail_closed():
         assert f(rows) == "non-author", rows
 
 
-OPEN_PR = {"state": "OPEN", "merged": False, "mergedAt": None, "mergeCommit": None,
+OPEN_PR = {"headRefOid": HEAD, "state": "OPEN", "merged": False, "mergedAt": None, "mergeCommit": None,
            "isInMergeQueue": False, "mergeQueueEntry": None}
 
 
@@ -3138,7 +3138,7 @@ def _guarded(root):
     return a, rec, reads
 
 
-QUEUED = {"state": "OPEN", "merged": False, "mergedAt": None, "mergeCommit": None,
+QUEUED = {"headRefOid": HEAD, "state": "OPEN", "merged": False, "mergedAt": None, "mergeCommit": None,
           "isInMergeQueue": True,
           "mergeQueueEntry": {"position": 1, "enqueuedAt": "2026-11-27T22:52:39Z",
                               "state": "AWAITING_CHECKS"}}
@@ -3964,3 +3964,79 @@ def test_task_prompt_missing_workspace_uses_safe_metadata(tmp_path, monkeypatch)
     text = eph.prompt(rec)
     assert "put the item ID in the PR body" not in text
     assert "private job record carries the item binding" in text
+
+
+@pytest.mark.parametrize('label,priority,jumped,refused,want_jump', [
+    ('critical-path', 2, False, False, True),
+    ('', 0, False, False, True),
+    ('', 2, False, False, False),
+    ('critical-path', 2, True, False, False),
+    ('critical-path', 2, False, True, False),
+])
+def test_guarded_queue_jump(store, monkeypatch, capsys, label, priority, jumped, refused, want_jump):
+    from types import SimpleNamespace
+    import json
+    root, _, _ = store
+    a, rec, reads = _guarded(root)
+    reads['repos/o/n/pulls/5'].update(
+        node_id='PR_test', base={'ref': 'main'}, labels=[{'name': label}] if label else [])
+    monkeypatch.setattr(cli, '_tracker', lambda a: SimpleNamespace(
+        get=lambda item: SimpleNamespace(id=item, priority=priority)))
+    reads[f'repos/o/n/commits/{HEAD}/status'] = {'state': 'success'}
+    calls = []
+    admitted = False
+
+    def run(argv, **kwargs):
+        nonlocal admitted
+        calls.append(argv)
+        query = next((x[6:] for x in argv if x.startswith('query=')), '')
+        answer = {}
+        if 'pullRequests(' in query:
+            answer = {'data': {'repository': {'nameWithOwner': 'o/n', 'mergeQueue': {'id': 'Q'},
+                'pullRequests': {'nodes': [{'mergeQueueEntry': {'jump': jumped}}],
+                                 'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}
+        elif 'enqueuePullRequest' in query:
+            if refused:
+                answer = {'errors': [{'message': 'jump permission denied'}]}
+            else:
+                admitted = True
+                answer = {'data': {'enqueuePullRequest': {'mergeQueueEntry': {'jump': True}}}}
+        elif argv[:3] == ['gh', 'pr', 'merge']:
+            admitted = True
+        else:
+            node = dict(QUEUED, mergeQueueEntry=dict(QUEUED['mergeQueueEntry'], jump=want_jump))
+            answer = {'data': {'repository': {'pullRequest': node if admitted else OPEN_PR}}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(answer), stderr='')
+
+    assert cli._spawn_merge(a, rec['name'], gh=reads.__getitem__, run=run) == cli.OK
+    mutations = [c for c in calls if any('enqueuePullRequest' in x for x in c)]
+    assert bool(mutations) == (bool(label or priority == 0) and not jumped)
+    assert any(c[:3] == ['gh', 'pr', 'merge'] for c in calls) != want_jump
+    if mutations:
+        assert 'head=' + HEAD in mutations[0]
+        assert any('jump:true' in x for x in mutations[0])
+    out = capsys.readouterr().out
+    assert ('enqueued at front (jump)' in out) == want_jump
+    assert 'position 1' in out and 'queue state AWAITING_CHECKS' in out
+    if refused:
+        assert 'jump refused; normal enqueue' in out
+
+
+def test_queue_jump_hold_never_admits(store):
+    root, _, _ = store
+    a, rec, reads = _guarded(root)
+    reads['repos/o/n/pulls/5']['labels'] = [{'name': 'hold'}, {'name': 'critical-path'}]
+    with pytest.raises(eph.Refused, match='hold'):
+        cli._spawn_merge(a, rec['name'], gh=reads.__getitem__, run=lambda *a, **k: pytest.fail('mutation'))
+
+
+
+def test_queue_jump_combined_red_never_admits(store):
+    root, _, _ = store
+    a, rec, reads = _guarded(root)
+    reads['repos/o/n/pulls/5']['labels'] = [{'name': 'critical-path'}]
+    reads[f'repos/o/n/commits/{HEAD}/status'] = {'state': 'failure'}
+    calls = []
+    with pytest.raises(eph.Refused, match='combined status not green'):
+        cli._spawn_merge(a, rec['name'], gh=reads.__getitem__, run=_merge_run(calls))
+    assert all(c[:3] != ['gh', 'pr', 'merge'] for c in calls)

@@ -658,6 +658,8 @@ lifetime_minutes = 60       # hard deadline per job
 max_turns = 40              # Stop-hook turns before the budget ends the job
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
+queue_jump_label = "critical-path"  # empty disables label eligibility
+queue_jump_priority = 0             # empty string disables priority eligibility
 unattended = false          # keep approval prompts; omission inherits the administrator card
 require_verified_identity = false # opt in after protected UID migration
 unattended_uid_ready = false # unattended gate: OFF until distinct job UID isolation is verified
@@ -2041,3 +2043,29 @@ days: empty days say only that no attempts were observed. Launch failures are
 a separate outcome, including the December 2 refused-launch cluster when its
 attempt records are retained; refusals before ledger creation are not observable
 from this source. Historical tokens and baselines are never backfilled.
+
+
+### Critical queue placement
+
+After the guarded merge command passes its existing review, hold, draft,
+head and green-check gates, it reads the PR's labels and the bound primary work
+item's priority at admission. A matching `[ephemeral].queue_jump_label` (default
+`"critical-path"`) or `queue_jump_priority` (default `0`, P0) makes the PR eligible
+for front placement. Either setting can be disabled independently with an empty
+string; the priority setting accepts integers 0 through 4. Programmatic `None`
+also disables the corresponding criterion.
+
+On a merge-queue branch, eligible PRs use `enqueuePullRequest` with `jump:true`
+and `expectedHeadOid` pinned to the admitted head. This changes queue position,
+never protection or merge authority. Other PRs keep the normal merge command.
+The controller serializes admissions for each repository and scans open PRs
+across all base branches, with pagination, before jumping. An existing jumped
+entry prevents another jump. Incomplete queue coverage also keeps normal
+placement. This serialization covers controllers sharing the same ledger;
+independent controllers must share admission custody to enforce a global bound.
+
+The receipt reads back queue position and state and says `enqueued at front
+(jump)` only when the observed entry has its jump flag set. A refused jump is
+reconciled before normal enqueue and explicitly noted. An uncertain mutation or
+unreadable reconciliation refuses further admission rather than repeating a
+possibly committed request. Queue admission remains distinct from a merge.
