@@ -2655,7 +2655,13 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
                and version_only(pr, release_files))
     if pr.get("author_association") not in INSIDE and not release:
         return "outside contribution: agents never merge these; report blocked for a human"
-    labels = {str(x.get("name", "")).lower() for x in pr.get("labels", []) if isinstance(x, dict)}
+    # An omitted or malformed label set cannot prove an operator hold absent.
+    raw_labels = pr.get("labels")
+    if (not isinstance(raw_labels, list) or any(
+            not isinstance(label, dict) or not isinstance(label.get("name"), str)
+            or not label["name"].strip() for label in raw_labels)):
+        return "the PR labels are unproved; cannot exclude a merge hold"
+    labels = {label["name"].casefold() for label in raw_labels}
     if labels & {"hold", "do-not-merge"}:
         return "the PR has a merge hold"
     author = (pr.get("user") or {}).get("login")

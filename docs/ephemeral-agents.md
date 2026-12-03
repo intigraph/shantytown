@@ -429,6 +429,14 @@ An `auto-merge` event (`review-satisfied`) is handled directly by code before
 the review-round cap, under administrator/lead authority. Old append-only
 `merge` events take that same path and can never construct spawn arguments.
 A mode-none repository's old review event also takes the direct path.
+Auto-merge and queue admission refuse a PR with the `hold` label or an
+unreadable label set. The existing merge gate also retains `do-not-merge`.
+A refused event remains pending for the next drain (within the normal pending
+TTL); removing the label lets that pass retry at the same pinned head. Internal
+mode-none PRs still need no review. Every arm uses `--match-head-commit`.
+After GitHub has admitted a PR, adding a label requires an explicit dequeue or
+auto-merge cancellation by the operator; this consumer does not automate removal.
+
 Only review/task/triage events recruit an agent. Deployment order: install this
 consumer before the Chaski producer emits the new event kind.
 

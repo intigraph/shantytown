@@ -900,7 +900,7 @@ HEAD = "a" * 40
 
 def _pr(**kw):
     pr = {"head": {"sha": HEAD}, "state": "open", "merged": False, "draft": False,
-          "author_association": "MEMBER", "user": {"login": "author"}}
+          "author_association": "MEMBER", "user": {"login": "author"}, "labels": []}
     pr.update(kw)
     return pr
 
