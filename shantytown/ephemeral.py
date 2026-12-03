@@ -3410,10 +3410,17 @@ def _publish_stranded_triage(rec, *, git, gh):
         if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
             return ""
         sha = head.stdout.strip()
+        publication = rec.get("publication")
+        # Self-publication advances the PR beyond the launch lease; repeating
+        # it would refuse the changed head and falsely report local-only work.
+        if (isinstance(publication, dict) and publication.get("verified") is True
+                and publication.get("head") == sha):
+            return ""
         if sha == lease["head"]:
             return ""
         if git("-C", ws, "merge-base", "--is-ancestor", lease["head"], sha).returncode:
-            return ""
+            return (f"triage commit {sha} NOT published: "
+                    "not a descendant of the leased PR head; work is local-only")
         from . import task_publication
         receipt = task_publication.publish(rec, sha, gh=gh, git=git)
     except Refused as exc:
