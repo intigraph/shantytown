@@ -76,6 +76,12 @@ def event_id(repo: str, pr: int, head: str, job: str) -> str:
     return hashlib.sha256(f"{repo}|{pr}|{head}|{job}".encode()).hexdigest()
 
 
+def triage_id(repo: str, pr: int, head: str, failing: list[str]) -> str:
+    """A rerun changing only run IDs must not recruit the same repair again."""
+    key = json.dumps([repo, pr, head, sorted(set(failing))], separators=(",", ":"))
+    return hashlib.sha256(("st.ci-triage/v1\n" + key).encode()).hexdigest()
+
+
 def is_main_red(ev: dict) -> bool:
     return ev.get("reason") == "main-red"
 
@@ -244,11 +250,22 @@ def parse(line: str) -> dict:
     eid = ev.get("event_id")
     if not isinstance(eid, str) or not _ID.fullmatch(eid):
         raise ValueError("event_id is not a sha256 hex digest")
-    if eid != event_id(repo, pr, head, job):
+    failing = ev.get("failing")
+    if failing is not None and (job != "triage" or reason != "ci-red"
+            or not isinstance(failing, list) or not 1 <= len(failing) <= 101
+            or any(not isinstance(x, str) or not x or len(x) > 512
+                   or any(ord(c) < 32 for c in x) for x in failing)):
+        raise ValueError("triage failing checks are invalid")
+    want = (triage_id(repo, pr, head, failing) if failing is not None
+            else event_id(repo, pr, head, job))
+    if eid != want:
         # A mismatched id would let one line defeat idempotency for another.
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
-    return {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
-            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
+    out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
+           "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
+    if failing is not None:
+        out["failing"] = sorted(set(failing))
+    return out
 
 
 def line_id(line: str) -> str:
@@ -441,6 +458,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
            "outcome": outcome, "at": now}
     if is_main_red(ev):
         rec["branch"] = ev["branch"]
+    if ev.get("failing"):
+        rec["failing"] = ev["failing"]
     if detail:
         rec["detail"] = detail[:300]
     with open(p, "a") as fh:

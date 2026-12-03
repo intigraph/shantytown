@@ -147,6 +147,15 @@ st ops                        the installation
 st <launch cmd> --despite-hold  launch THROUGH a gaming hold, for that one command
 ```
 
+PR event draining discovers CI triage from `filter=latest` check runs for the
+current head. Only completed `failure`, `timed_out` or `action_required` checks
+recruit CI repair; cancelled and pending reruns do not. Commit status failures
+also remain eligible. A CI triage launch is attempted once per repository, PR,
+head and failing check set, including a refused or failed launch. A new head or
+changed failing set is eligible again. Old `ci-red` triage events in the stream
+cannot override the current check state. Age and conflict triage keep their
+separate discovery rules.
+
 Cycling leaves the existing clone and worktrees on disk. Clean unpublished
 commits are reported without blocking when the push authority guard refuses
 publication, just as during a measured remote outage. The authority check is
