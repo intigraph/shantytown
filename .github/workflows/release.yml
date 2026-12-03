@@ -24,6 +24,11 @@ permissions:
 jobs:
   release-please:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Back-to-back main pushes race on the release branch ("Error updating ref").
+    # Let each running update finish before the next release-please job starts.
+    concurrency:
+      group: release-please-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     permissions:
       contents: write
