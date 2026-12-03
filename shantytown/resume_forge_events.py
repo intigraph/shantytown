@@ -63,7 +63,10 @@ class Reader:
             raise ValueError('Forgejo server is not configured')
         if urlsplit(base).username or urlsplit(base).password:
             raise ValueError('Forgejo URL must not contain credentials')
-        token = os.environ.get('SHANTY_FORGEJO_TOKEN', '')
+        from .forgejo_auth import token as read_token
+        token = read_token()
+        if not token and os.environ.get('SHANTY_FORGEJO_TOKEN_FILE'):
+            raise ValueError('SHANTY_FORGEJO_TOKEN_FILE contains no credential')
         if not token:
             token = Path(os.environ.get('FORGEJO_TOKEN_FILE', '~/.forgejo_token')).expanduser().read_text().strip()
         if not token:

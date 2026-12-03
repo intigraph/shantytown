@@ -150,6 +150,7 @@ class Ephemeral:
     job, spend without limit and fan out unseen. Defaults are deliberately
     small; `max_agents = 0` turns spawning off. docs/ephemeral-agents.md.
     """
+    forgejo_token_ref: str | None = None
     max_agents: int = 2
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
@@ -1275,7 +1276,7 @@ class TomlRegistry:
 _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots"}
 
 
-_EPHEMERAL_KEYS = {"max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1288,6 +1289,14 @@ EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
     values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    ref = tbl.get('forgejo_token_ref')
+    if ref is not None:
+        from .accounts import validate_credential_ref, AccountError
+        try:
+            validate_credential_ref(ref, 'ephemeral.forgejo_token_ref')
+        except AccountError as error:
+            raise ConfigError(f'{path}: {error}') from None
+    values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))

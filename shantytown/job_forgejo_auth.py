@@ -1,0 +1,102 @@
+"""Resolve job credentials after tmux has delivered the non-secret launch line."""
+from __future__ import annotations
+
+import argparse
+import os
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+from . import account_auth, config
+from .forgejo import parse_remote
+
+
+AUTH_KEYS = ('SHANTY_FORGEJO_TOKEN', 'SHANTY_FORGEJO_AUTH_ERROR')
+
+
+def protected_environment(spec):
+    """Resolve as the admitted controller, never with the launcher's root authority."""
+    import pwd
+    try:
+        controller = pwd.getpwuid(spec['controller_uid'])
+        result = subprocess.run(
+            [sys.executable, '-m', 'shantytown.job_forgejo_auth', '--resolve',
+             '--root', spec['controller_root'], '--workspace',
+             spec['request'].get('checkout') or spec['workspace'],
+             '--repo', spec['request'].get('repo') or ''],
+            user=controller.pw_uid, group=controller.pw_gid, extra_groups=[],
+            env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': controller.pw_dir},
+            cwd=controller.pw_dir, capture_output=True, text=True, timeout=40, check=False)
+        if result.returncode or len(result.stdout) > 2 * 1024 * 1024:
+            raise ValueError('resolver unavailable')
+        env = json.loads(result.stdout)
+        if not isinstance(env, dict) or set(env) - set(AUTH_KEYS):
+            raise ValueError('invalid resolver response')
+        return env
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        return {'SHANTY_FORGEJO_AUTH_ERROR': '1'}
+
+
+def environment(root, rec, *, environ=None, run=subprocess.run):
+    env = dict(os.environ if environ is None else environ)
+    # A job cannot borrow a controller's credential or a previous job's failure.
+    for key in ('SHANTY_FORGEJO_TOKEN', 'SHANTY_FORGEJO_TOKEN_FILE', 'SHANTY_FORGEJO_AUTH_ERROR'):
+        env.pop(key, None)
+    try:
+        ref = config.load(root).ephemeral.forgejo_token_ref
+        if not ref or not rec.get('repo'):
+            return env
+        result = run(['git', '-C', rec['workspace'], 'remote', 'get-url', 'origin'],
+                     capture_output=True, text=True, timeout=15, check=False)
+        remote = parse_remote(result.stdout) if result.returncode == 0 else None
+        if remote is None or remote[0].lower() == 'github.com':
+            return env
+        if '/'.join(remote[1:]) != rec['repo']:
+            return env
+        # The PR transport owns origin-host/alias validation, including redirects.
+        from .pr_preflight import ForgejoAPI
+        ForgejoAPI(remote[0])
+        value = account_auth.resolve_reference(ref, run=run, environ=environ).rstrip('\r\n')
+        if not value or any(c in value for c in '\r\n\0'):
+            raise ValueError('invalid token')
+        env['SHANTY_FORGEJO_TOKEN'] = value
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Keep the coding job available, but every PR reader refuses explicitly.
+        env['SHANTY_FORGEJO_AUTH_ERROR'] = '1'
+    return env
+
+
+def wrap(card, launch, root):
+    from .ephemeral import is_ephemeral_name
+    if root is None or not is_ephemeral_name(card.name):
+        return launch
+    return shlex.join([sys.executable, '-m', 'shantytown.job_forgejo_auth',
+                       '--root', str(Path(root).resolve()), '--name', card.name,
+                       '--command', launch])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', required=True)
+    parser.add_argument('--name')
+    parser.add_argument('--resolve', action='store_true')
+    parser.add_argument('--workspace')
+    parser.add_argument('--repo')
+    parser.add_argument('--command')
+    args = parser.parse_args(argv)
+    if args.resolve:
+        env = environment(args.root, dict(workspace=args.workspace, repo=args.repo))
+        print(json.dumps({k: v for k, v in env.items() if k in AUTH_KEYS}))
+        return
+    from .ephemeral import read
+    rec = read(args.root, args.name)
+    if not rec or rec.get('name') != args.name:
+        parser.error('job launch record unavailable')
+    env = environment(args.root, rec)
+    os.execve('/bin/sh', ['/bin/sh', '-c', args.command], env)
+
+
+if __name__ == '__main__':
+    main()
