@@ -6,6 +6,8 @@ Missing, malformed, capped or failed reads remain UNKNOWN and retain the wait.
 """
 from __future__ import annotations
 
+from .deployment_values import forge_value
+
 import json
 import os
 from pathlib import Path
@@ -58,15 +60,15 @@ class Reader:
                 raise ValueError('GitHub event read failed or exceeded its bound')
             return json.loads(out.stdout)
         # Deployment configuration selects the server; item text cannot select it.
-        base = os.environ.get('SHANTY_FORGEJO_URL') or os.environ.get('FORGEJO_URL')
+        base = forge_value('URL', os.environ) or os.environ.get('FORGEJO_URL')
         if not base or urlsplit(base).scheme not in ('http', 'https'):
             raise ValueError('Forgejo server is not configured')
         if urlsplit(base).username or urlsplit(base).password:
             raise ValueError('Forgejo URL must not contain credentials')
         from .forgejo_auth import token as read_token
         token = read_token()
-        if not token and os.environ.get('SHANTY_FORGEJO_TOKEN_FILE'):
-            raise ValueError('SHANTY_FORGEJO_TOKEN_FILE contains no credential')
+        if not token and forge_value('TOKEN_FILE', os.environ):
+            raise ValueError('SHANTY_FORGE_TOKEN_FILE contains no credential')
         if not token:
             token = Path(os.environ.get('FORGEJO_TOKEN_FILE', '~/.forgejo_token')).expanduser().read_text().strip()
         if not token:

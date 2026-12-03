@@ -150,7 +150,8 @@ class Ephemeral:
     job, spend without limit and fan out unseen. Defaults are deliberately
     small; `max_agents = 0` turns spawning off. docs/ephemeral-agents.md.
     """
-    forgejo_token_ref: str | None = None
+    forge_token_ref: str | None = None
+    forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
@@ -214,6 +215,12 @@ class Ephemeral:
     # chaski-github-work prefix for `lane release` when a merge job ends unmerged;
     # empty = leave it to chaski's lease.
     lane_release: tuple = ()
+
+    def __post_init__(self):
+        if self.forgejo_token_ref is not None and self.forge_token_ref is None:
+            from .deployment_values import deprecated
+            deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')
+            object.__setattr__(self, 'forge_token_ref', self.forgejo_token_ref)
 
 
 @dataclass(frozen=True)
@@ -297,7 +304,7 @@ class Config:
     tmux_socket: str | None = None
     # [host] — WHICH RIG HOST this deployment is, and how to reach its peers
     # (aegis-5du1bz). `name` is the deployment's own host name as the graph and
-    # the cards spell it (vati, macbookair-stiwi); DECLARED, never hostname(1),
+    # the cards spell it (the worker host, another host); DECLARED, never hostname(1),
     # for the same reason as the tmux socket: an inferred identity changes
     # meaning with the machine you happen to run on, and this one decides which
     # cards `roles sync` is allowed to write. None = single-host deployment,
@@ -1063,8 +1070,8 @@ def _host_census_max_age(path: Path, tbl: dict) -> int:
 def _host_peers(path: Path, tbl: dict) -> dict:
     """[host.peers.<name>] — how to reach each OTHER host's st (aegis-5du1bz).
 
-        [host.peers.macbookair-stiwi]
-        ssh  = "stiwi@mac.example"
+        [host.peers.example]
+        ssh  = "operator@host.example"
         root = "/opt/st/.shanty"
 
     Both keys are required: the relay is `ssh <ssh> st --root <root> inbox …`,
@@ -1276,7 +1283,7 @@ class TomlRegistry:
 _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots"}
 
 
-_EPHEMERAL_KEYS = {"forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1289,13 +1296,17 @@ EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
     values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
-    ref = tbl.get('forgejo_token_ref')
+    if 'forgejo_token_ref' in tbl:
+        from .deployment_values import deprecated
+        deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')
+    ref = tbl.get('forge_token_ref', tbl.get('forgejo_token_ref'))
     if ref is not None:
         from .accounts import validate_credential_ref, AccountError
         try:
-            validate_credential_ref(ref, 'ephemeral.forgejo_token_ref')
+            validate_credential_ref(ref, 'ephemeral.forge_token_ref')
         except AccountError as error:
             raise ConfigError(f'{path}: {error}') from None
+    values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):

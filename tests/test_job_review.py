@@ -133,7 +133,7 @@ def test_scoped_signature_cannot_manufacture_missing_authority(job):
                             by=spec['principal'], recorded_at=gv.now_stamp(NOW), author_agent='lex')
     gv.write(record, quipu=q, graph=GRAPH, seed=seed, verifier=spec['review']['signer'])
     q.ds.graph(rdflib.URIRef(GRAPH)).remove((rdflib.URIRef(gv.pr_iri(NODE)),
-        rdflib.URIRef(gv.AEGIS + 'authoredByAgent'), None))
+        rdflib.URIRef(gv.ontology_base() + 'authoredByAgent'), None))
     result = gv.approval(q, repo='o/n', pr=5, node_id=NODE, head=HEAD, graph=GRAPH,
                          signers={spec['review']['signer']: pin})
     assert not result['approved']

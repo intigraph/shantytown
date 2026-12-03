@@ -7,6 +7,8 @@ Missing, partial or stale evidence leaves the candidate commits protected.
 """
 from __future__ import annotations
 
+from .deployment_values import forge_value
+
 import hashlib
 import json
 import os
@@ -103,7 +105,7 @@ def read_merged_prs(url, tip=None):
         return RepositoryRows(verified, name)
     else:
         # Existing Forgejo credential belongs ONLY to its configured origin.
-        configured = os.environ.get("SHANTY_FORGEJO_URL", "").rstrip("/")
+        configured = forge_value("URL", os.environ).rstrip("/")
         configured_url = urlsplit(configured)
         if (configured_url.scheme in ("http", "https") and configured_url.hostname == host
                 and not configured_url.username and not configured_url.password):

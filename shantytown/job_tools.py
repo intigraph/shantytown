@@ -315,7 +315,7 @@ def prepare_settings(root, card, base):
         # The kit comes from the workspace .mcp.json that provisioning wrote for
         # THIS job (already narrowed to the profile, credentials projected), never
         # from the shared role file, which holds no kit (aegis-j550, measured on
-        # vati: every opencode job refused "not provisioned"). The pre-flight
+        # the worker host: every opencode job refused "not provisioned"). The pre-flight
         # compose runs before provisioning, so no kit yet means an empty kit;
         # the launch compose runs after it and must find every selected server.
         data["mcp"] = {}

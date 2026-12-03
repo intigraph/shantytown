@@ -1,6 +1,6 @@
 """Disk space as a governed resource (aegis-xa6w).
 
-2026-11-27 /srv/fleet held 55G free of 2.2T (98%) while worktrees drained up to
+2026-11-27 the storage volume held 55G free of 2.2T (98%) while worktrees drained up to
 -44 GB/h, and the only brake was a human pausing the ephemeral pool by hand.
 Every job provisions a worktree on that filesystem, so free space is a capacity
 the spawn gate must read, exactly like an account's usage budget.

@@ -195,11 +195,12 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_ESCALATE_COMMAND` | the human-escalation command `st fleet watch` runs when a peer administrator stays down past `--escalate-after` or a repair fails (aegis-az0a40). Invoked as `<command> -s <severity> "<description>"`; its exit code is the verdict (0 paged, 1 fallback attempted, 2 nobody paged). Usually set in `[env]`. Unset = the watch alerts and repairs but says `escalation NOT CONFIGURED` and pages nobody. | — |
 | `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
-| `SHANTY_FORGEJO_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend forgejo` (issues as work items; pair with `SHANTY_FORGEJO_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
-| `SHANTY_FORGEJO_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured Forgejo API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGEJO_URL` | empty (same host only) |
-| `SHANTY_FORGEJO_TOKEN` | API token for `--backend forgejo` (issue read/write on the repo) | — |
-| `SHANTY_FORGEJO_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGEJO_TOKEN` takes precedence. | unset |
-| `SHANTY_FORGEJO_AUTH_ERROR` | Internal job-launch failure marker; Forgejo readers refuse the PR step when reference resolution failed. | unset |
+| `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend forgejo` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured Forgejo API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
+| `SHANTY_FORGE_TOKEN` | API token for `--backend forgejo` (issue read/write on the repo) | — |
+| `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
+| `SHANTY_SECRET_COMMAND` | Secret resolver command template containing `{reference}`; no shell is used. | unset |
+| `SHANTY_FORGE_AUTH_ERROR` | Internal job-launch failure marker; Forgejo readers refuse the PR step when reference resolution failed. | unset |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
 | `SHANTY_CANONICAL_SOURCE` | the checkout a fleet deploy must be built from, for `st ops doctor`'s self-check. Unset and not in a git checkout → the check is `CANNOT_TELL`, never OK. | the MAIN working tree of the running package's checkout (a linked worktree resolves to its primary, never itself) |
 
@@ -249,7 +250,7 @@ provider model or carry the previous provider's explicit model across.
 [accounts.primary]
 harness = "claude"
 model = "operator-selected-model"
-credential_ref = "infisical:PRIMARY_NATIVE_AUTH"
+credential_ref = "secret:PRIMARY_NATIVE_AUTH"
 default = true
 [accounts.primary.governor]
 source = "textfile"
@@ -299,9 +300,12 @@ stop an agent in that account before relaunching. `--despite-hold` overrides onl
 the gaming/quiet-time hold. It does not override account capacity, FULL STOP,
 a frozen account or unknown fleet admission. No spend override is provided.
 
-Credential references support `infisical:KEY`, `env:VARIABLE`, and an absolute
-`file:` path. Infisical must be installed and authenticated by the operator; its
-output is captured and never logged. Infisical/environment values contain the
+Credential references support `secret:KEY`, `env:VARIABLE`, and an absolute
+`file:` path. Configure `[env] SHANTY_SECRET_COMMAND` as a command template,
+for example `"example-secret get {reference}"`. It is split into arguments without
+a shell; each `{reference}` is replaced by the reference key. An absent command
+or missing placeholder refuses resolution. Output is captured and never logged.
+Secret/environment values contain the
 harness's native credential JSON object. They bootstrap a private profile once,
 then preserve native refreshes. To rotate the reference, change its key or path;
 the profile identity includes the reference. A file reference links to the
@@ -396,10 +400,28 @@ absolute `review_enqueue_command` when enabled. See [attended review reports
 and enqueue](attended-review-enqueue.md) for enrollment, the ordinary native
 adapter, refusal behavior and the separate protected-job policy contract.
 
+### Deployment credential names
+
+Use `[ephemeral] forge_token_ref` and `[env] SHANTY_FORGE_URL`,
+`SHANTY_FORGE_HOST_ALIASES`, `SHANTY_FORGE_TOKEN`, `SHANTY_FORGE_TOKEN_FILE`,
+and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
+reference scheme remain read aliases for one release and log a one-line
+deprecation naming their replacement. Neutral names take precedence.
+The aliases are `SHANTY_FORGEJO_URL`, `SHANTY_FORGEJO_HOST_ALIASES`,
+`SHANTY_FORGEJO_TOKEN`, `SHANTY_FORGEJO_TOKEN_FILE`, `SHANTY_FORGEJO_AUTH_ERROR`,
+`ephemeral.forgejo_token_ref`, and `infisical:`. The old secret scheme also uses
+the configured command; deployments must declare that command when upgrading.
+
+`[env] SHANTY_ONTO_NS` supplies the exact instance ontology base, including its
+final slash or hash. Gate verdicts, recruitment and compatibility readers use
+that same base. The default is `http://shantytown.example/ontology/` on these paths.
+`[env] SHANTY_DARK_AGENTS` supplies excluded agent names separated by spaces or
+commas; the default excludes nobody. Declare deployment exclusions explicitly.
+
 ### Release bot authors
 
-`[ephemeral] forgejo_token_ref` optionally names a credential reference such as
-`infisical:EXAMPLE_FORGEJO_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
+`[ephemeral] forge_token_ref` optionally names a credential reference such as
+`secret:EXAMPLE_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
 Literal credential values are rejected. Forgejo jobs resolve the reference at
 launch through the account credential resolver into that job's process environment.
 GitHub jobs and ordinary crew launches receive no projected credential. Resolution

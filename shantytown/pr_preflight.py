@@ -8,6 +8,8 @@ are checked as annotations, and cannot block opening a draft.
 """
 from __future__ import annotations
 
+from .deployment_values import forge_value
+
 import hashlib
 import json
 import os
@@ -102,16 +104,17 @@ class _NoForgeRedirect(urllib.request.HTTPRedirectHandler):
 
 class ForgejoAPI:
     """Bind requests to the checkout's forge, retaining exact-head create checks."""
-    def __init__(self, host):
+    def __init__(self, host, *, environ=None):
         self.host = host
-        self.base = (os.environ.get("SHANTY_FORGEJO_URL") or f"http://{host}").rstrip("/")
-        raw_aliases = os.environ.get("SHANTY_FORGEJO_HOST_ALIASES", "").strip()
+        self.environ = os.environ if environ is None else environ
+        self.base = (forge_value("URL", self.environ) or f"http://{host}").rstrip("/")
+        raw_aliases = forge_value("HOST_ALIASES", self.environ).strip()
         aliases = [alias.strip().lower() for alias in raw_aliases.split(",")] if raw_aliases else []
         for alias in aliases:
             if (len(alias) > 253 or not all(
                     re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
                     for label in alias.split("."))):
-                raise Refused("SHANTY_FORGEJO_HOST_ALIASES requires exact hostnames without ports or wildcards")
+                raise Refused("SHANTY_FORGE_HOST_ALIASES requires exact hostnames without ports or wildcards")
         # Aliases authorize origin identity only; requests retain the configured base.
         if host.lower() not in [urlsplit(self.base).hostname, *aliases]:
             raise Refused("Forgejo API URL does not match origin host")
@@ -126,7 +129,7 @@ class ForgejoAPI:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         from .forgejo_auth import token as read_token, CredentialError
         try:
-            token = read_token()
+            token = read_token(self.environ)
         except CredentialError as error:
             raise Refused(str(error)) from None
         if token:

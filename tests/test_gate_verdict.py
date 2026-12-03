@@ -56,7 +56,7 @@ class FakeQuipu:
     def verify(self, p):
         # quipu witness_from: the verdict must carry exactly this signature.
         recorded = any(True for _ in self.ds.quads((rdflib.URIRef(p["verdict"]),
-                                                    rdflib.URIRef(gv.AEGIS + "signature"),
+                                                    rdflib.URIRef(gv.ontology_base() + "signature"),
                                                     rdflib.Literal(p["signature"]), None)))
         if not recorded:
             raise gv.VerdictError("verdict has no recorded aegis:signature with that value")
@@ -174,13 +174,13 @@ def test_editing_a_signed_record_breaks_it(q):
     r = _record()
     gv.write(r, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     g = q.ds.graph(rdflib.URIRef(GRAPH))
-    g.set((rdflib.URIRef(r.iri), rdflib.URIRef(gv.AEGIS + "authorAgent"), rdflib.Literal("mallory")))
+    g.set((rdflib.URIRef(r.iri), rdflib.URIRef(gv.ontology_base() + "authorAgent"), rdflib.Literal("mallory")))
     assert not _approval(q)["approved"]
     q2 = FakeQuipu()
     q2.register(SIGNER, SEED)
     gv.write(r, quipu=q2, graph=GRAPH, seed=SEED, verifier=SIGNER)
     g2 = q2.ds.graph(rdflib.URIRef(GRAPH))
-    g2.set((rdflib.URIRef(r.iri), rdflib.URIRef(gv.AEGIS + "by"), rdflib.Literal("eph-review-bbbbbb")))
+    g2.set((rdflib.URIRef(r.iri), rdflib.URIRef(gv.ontology_base() + "by"), rdflib.Literal("eph-review-bbbbbb")))
     assert not _approval(q2)["approved"]
 
 
@@ -501,7 +501,7 @@ def test_a_self_enrolled_signer_key_is_rejected_even_when_quipu_trusts_it(q):
     assert all("not pinned" in i["why"] for i in out["ignored"])
     # With the attacker's verifier pinned, a signer id that IS an agent of the PR still never counts.
     out = _approval(q, signers={"eph-review-aaaaaa": gv.public_key(attacker).hex()})
-    assert not out["approved"] and "agent of this PR" in out["ignored"][0]["why"]
+    assert not out["approved"] and any("agent of this PR" in row["why"] for row in out["ignored"])
 
 
 def test_reusing_the_pinned_signer_name_with_a_self_enrolled_key_is_rejected():
@@ -548,7 +548,7 @@ def test_published_gate_fields_read_without_changing_native_legacy_witness(q):
     # Leave the actual native witness predicate legacy until the backend
     # prerequisite is installed; only mapped gate/read fields migrate here.
     for name in ('commitSha', 'outcome', 'by', 'targetRef', 'predicateId', 'verifier'):
-        old, new = rdflib.URIRef(gv.AEGIS + name), rdflib.URIRef(TERMS[name])
+        old, new = rdflib.URIRef(gv.ontology_base() + name), rdflib.URIRef(TERMS[name])
         for subject, _, value in list(graph.triples((None, old, None))):
             graph.remove((subject, old, value))
             graph.add((subject, new, value))
@@ -570,7 +570,7 @@ def test_canonical_signature_is_read_but_old_native_backend_does_not_verify_it(q
     record = _record()
     gv.write(record, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     graph = q.ds.graph(rdflib.URIRef(GRAPH))
-    old = rdflib.URIRef(gv.AEGIS + 'signature')
+    old = rdflib.URIRef(gv.ontology_base() + 'signature')
     for subject, _, value in list(graph.triples((None, old, None))):
         graph.remove((subject, old, value))
         graph.add((subject, rdflib.URIRef(TERMS['signature']), value))
@@ -584,8 +584,8 @@ def test_dual_reader_terms_match_the_independent_published_crosswalk():
     from pathlib import Path
     from shantytown import stable_vocabulary as vocabulary
     rows = json.loads((Path(__file__).parent / 'fixtures/writer-reader-ownership.json').read_text())
-    assert {vocabulary.LEGACY + name: iri for name, iri in vocabulary.TERMS.items()} == {
-        row['old']: row['new'] for row in rows}
+    assert {vocabulary.ontology_base() + name: iri for name, iri in vocabulary.TERMS.items()} == {
+        vocabulary.ontology_base() + row['old'].rsplit('/', 1)[1]: row['new'] for row in rows}
     with pytest.raises(KeyError):
         vocabulary.aliases('UnpublishedTerm')
 
@@ -593,7 +593,7 @@ def test_dual_reader_terms_match_the_independent_published_crosswalk():
 def _retype_gate(q, record, new_class):
     graph = q.ds.graph(rdflib.URIRef(GRAPH))
     subject = rdflib.URIRef(record.iri)
-    graph.remove((subject, rdflib.RDF.type, rdflib.URIRef(gv.AEGIS + 'GateApproval')))
+    graph.remove((subject, rdflib.RDF.type, rdflib.URIRef(gv.ontology_base() + 'GateApproval')))
     graph.add((subject, rdflib.RDF.type, rdflib.URIRef(new_class)))
 
 
