@@ -2,7 +2,7 @@
 
 Explicit lineage trailers authorize predecessor retirement after verified publish.
 Overlap is information, never permission to create or merge. Optional dispositions
-are checked as annotations, and cannot block opening a draft.
+are checked as annotations, and cannot block opening a ready PR.
 
 # arming: agent-invoked -- st repo pr is the explicit foreground creation path.
 """
@@ -549,6 +549,38 @@ def _read_back_created(api, repo, candidate):
     return detail if _created_matches(detail, repo, candidate, api) else None
 
 
+def record_overlap(api, repo, number, review, *, item_exists):
+    """Keep advisory failures separate from the already verified PR creation."""
+    if not review["overlaps"] and not review["warnings"]:
+        return []
+    from . import publication_text
+    warnings = []
+    text = "Overlap preflight (advisory):"
+    for overlap in review["overlaps"]:
+        text += (f"\n- PR #{overlap['number']} @ {overlap['head']}; files: "
+                 + (", ".join(overlap["files"]) or "(none)"))
+    for warning in review["warnings"]:
+        text += "\n- " + warning
+    try:
+        # Comments are a separate publication surface, including file names.
+        publication_text.scan([("PR overlap comment", text)], item_exists=item_exists)
+        api(f"repos/{repo}/issues/{number}/comments", {"body": text})
+    except Exception as error:
+        warnings.append("Overlap comment not recorded: " + str(error))
+    if review["overlaps"]:
+        try:
+            labels = pages(api, f"repos/{repo}/labels")
+            label = next((row for row in labels if row.get("name") == "overlap"), None)
+            if label is None:
+                warnings.append("Overlap label absent; skipped (no label created).")
+            else:
+                value = label["id"] if isinstance(api, ForgejoAPI) else "overlap"
+                api(f"repos/{repo}/issues/{number}/labels", {"labels": [value]})
+        except Exception as error:
+            warnings.append("Overlap label not applied: " + str(error))
+    return warnings
+
+
 def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         create=False, draft=False, dry_run=False, api=None, patch_api=None):
     from . import pr_lineage
@@ -600,7 +632,6 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     except (Refused, OSError, subprocess.SubprocessError):
         chosen = []
         warnings.append("Overlap dispositions absent, stale or invalid; resolve integration before merge.")
-    draft = draft or bool(review["overlaps"] or warnings)
     from . import publication_text
     item_exists = publication_text.item_checker()
     try:
@@ -675,6 +706,8 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
                             "unverified; inspect lineage before retrying") from error
+    review["warnings"].extend(record_overlap(api, repo, result["number"], review,
+                                             item_exists=item_exists))
     return {**review, "created": result["html_url"], "number": result["number"],
             "lineage": lineage_receipts,
             "node_id": result.get("node_id") if isinstance(result.get("node_id"), str) else None}
