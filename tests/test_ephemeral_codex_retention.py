@@ -19,18 +19,22 @@ def record():
     return dict(name='eph-task-abcdef', state=eph.DONE, harness='codex')
 
 
-def test_terminal_retirement_removes_credentials_and_preserves_history(codex_process_namespace, tmp_path):
-    path = home(tmp_path)
+@pytest.mark.parametrize('name', ['eph-task-abcdef', 'eph-task-raptor', 'eph-task-raptor-2'])
+def test_terminal_retirement_removes_credentials_and_preserves_history(codex_process_namespace, tmp_path, name):
+    original = home(tmp_path)
+    path = original.with_name(f'agent-{name}')
+    original.rename(path)
+    rec = dict(record(), name=name)
     data = (path / 'sessions/2026/run.jsonl').read_bytes()
-    assert eph.retire_settings(tmp_path, record()) == 'retired'
+    assert eph.retire_settings(tmp_path, rec) == 'retired'
     assert not path.exists()
-    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    archive = tmp_path / f'history/codex/{name}'
     assert (archive / 'sessions/2026/run.jsonl').read_bytes() == data
     assert not (archive / 'auth.json').exists()
     import json
     manifest = json.loads((archive / 'manifest.json').read_text())
     assert manifest['sessions']['sessions/2026/run.jsonl'] == hashlib.sha256(data).hexdigest()
-    assert eph.retire_settings(tmp_path, record()) == 'none'
+    assert eph.retire_settings(tmp_path, rec) == 'none'
 
 
 @pytest.mark.parametrize('state', [eph.LIVE, eph.ENDING, eph.LAUNCHING])

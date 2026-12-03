@@ -79,7 +79,7 @@ LAUNCH_GRACE_S = 600
 #: The stop-event reason a job RESULT carries. It is a finished job, never a
 #: stopped crew member to re-dispatch (tier.GOVERNANCE_REASONS renders it apart).
 RESULT_REASON = "ephemeral-result"
-_NAME = re.compile(r"eph-[a-z]+-[0-9a-f]{6}")
+_NAME = re.compile(r"eph-[a-z]+-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]+)?)")
 _ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -113,8 +113,23 @@ def is_ephemeral_name(name: str | None) -> bool:
     return bool(name) and bool(_NAME.fullmatch(name))
 
 
-def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3)) -> str:
-    return f"{PREFIX}{job}-{token()}"
+def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
+             *, root=None, names: tuple = ()) -> str:
+    """Choose under the spawn lock; the caller writes the ledger before unlocking."""
+    if not names:
+        return f"{PREFIX}{job}-{token()}"
+    if root is None:
+        raise ValueError("named allocation requires a ledger root")
+    # Even a finished or unreadable receipt reserves its identity until retention
+    # removes it. Reading only live jobs would make old receipts ambiguous.
+    used = {p.stem for p in ledger_dir(root).glob("*.json")}
+    suffix = 1
+    while True:
+        for short in names:
+            name = f"{PREFIX}{job}-{short}" + (f"-{suffix}" if suffix > 1 else "")
+            if name not in used:
+                return name
+        suffix += 1
 
 
 def ledger_dir(root) -> Path:
@@ -522,7 +537,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         if refusal:
             # Queue, never drop (aegis-1jtb): a busy lane is a wait, not a defect.
             raise LaneWait(refusal, not_before)
-    name = name or new_name(req.job)
+    name = name or new_name(req.job, root=root, names=policy.names)
     bounds = dict((getattr(policy, "limits", {}) or {}).get(req.job, {}))
     # aegis-js1 cause 4: a repository may raise (or lower) its own job bounds.
     bounds.update(((getattr(policy, "repo_limits", {}) or {}).get(req.repo or "", {}) or {})
