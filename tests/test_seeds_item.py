@@ -83,6 +83,30 @@ def test_ephemeral_item_and_cross_graph_blocker(monkeypatch):
     assert seeds_item.read_item(value, "test-one").open_blockers == ("test-blocker",)
 
 
+@pytest.mark.parametrize("lane", ["now", "next", "later", "triage", "icebox"])
+def test_native_lanes_read_without_warning(monkeypatch, capsys, lane):
+    value, _ = tracker(monkeypatch, rows(**{seeds_item.SEEDS + "ontology/lane": lane}))
+    assert seeds_item.read_item(value, "test-one").lane == lane
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("lane,kind", [
+    ("future-lane", seeds_item.XSD + "string"),
+    ("now", seeds_item.XSD + "integer"),
+    ("icebox", seeds_item.UNREPORTED),
+])
+def test_unreadable_lane_warns_once_and_preserves_item(monkeypatch, capsys, lane, kind):
+    payload = rows(**{seeds_item.SEEDS + "ontology/lane": lane})
+    payload[-1]["kind"] = kind
+    value, _ = tracker(monkeypatch, payload + [payload[-1]])
+    item = seeds_item.read_item(value, "test-one")
+    assert item.lane is None
+    assert item.title == "positive item" and item.status == "open"
+    warning = capsys.readouterr().err
+    assert len(warning.splitlines()) == 1
+    assert "test-one" in warning and repr(lane) in warning and "UNKNOWN" in warning
+
+
 @pytest.mark.parametrize("mutation", [
     lambda r: [],
     lambda r: r + rows(graph=GRAPH + "#seeds-ephemeral"),

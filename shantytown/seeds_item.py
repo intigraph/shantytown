@@ -7,6 +7,7 @@ and outgoing dependency classification in one bounded observation instead.
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote
 
@@ -82,6 +83,9 @@ def _value(row):
     predicate, value, kind = row["p"], row["o"], row["kind"]
     if predicate not in WIRE_FIELDS:
         raise ValueError("unexpected item predicate")
+    if predicate == SEEDS + "ontology/lane":
+        return value if kind == XSD + "string" and value in (
+            'now', 'next', 'later', 'triage', 'icebox') else None
     if kind == UNREPORTED:
         raise ValueError(f"item field {predicate} has a type the store did not report")
     if predicate == TYPE or predicate in WIRE_EDGES or predicate == SEEDS + "ontology/unblocks":
@@ -111,9 +115,6 @@ def _value(row):
         if kind != XSD + "string":
             raise ValueError("item rank type unsupported")
         rank_order(value)
-    elif predicate == SEEDS + "ontology/lane":
-        if kind != XSD + "string" or value not in ('now', 'next', 'later'):
-            raise ValueError("item lane unreadable")
     elif predicate in (SCHEMA + "dateModified", SCHEMA + "scheduledTime",
                        SCHEMA + "dateCreated", "http://www.w3.org/2002/12/cal/ical#due"):
         if kind not in (XSD + "string", XSD + "dateTime", XSD + "date"):
@@ -140,6 +141,7 @@ ROW_KEYS = frozenset({"graph", "s", "p", "o", "kind"})
 
 def _subject_facts(rows, graphs, subject):
     found = {}
+    unreadable_lanes = set()
     for row in rows:
         if not isinstance(row, dict) or set(row) != ROW_KEYS:
             # Name the field: refusing a whole item anonymously sent the reader
@@ -155,9 +157,17 @@ def _subject_facts(rows, graphs, subject):
         if row["s"] == subject:
             facts = found.setdefault(row["graph"], {})
             predicate = BLOCKS if row["p"] in BLOCKED_ON else row["p"]
-            facts.setdefault(predicate, set()).add(_value(row))
+            value = _value(row)
+            if predicate == SEEDS + "ontology/lane" and value is None:
+                unreadable_lanes.add((row["o"], row["kind"]))
+            facts.setdefault(predicate, set()).add(value)
     if len(found) > 1:
         raise ValueError("item appears in both project graphs")
+    if unreadable_lanes:
+        # A display-only lane must not hide the rest of an otherwise readable item.
+        detail = ", ".join(f"{value!r} ({kind})" for value, kind in sorted(unreadable_lanes))
+        print(f"st: item {_target_id(subject)} lane unreadable: {detail}; lane UNKNOWN",
+              file=sys.stderr)
     return next(iter(found.values()), {})
 
 
