@@ -455,7 +455,12 @@ ordinary review/auto-merge path. `hold` and `do-not-merge` labels
 prevent admission. Discovery reads at most ten pages of 100 open PRs per repo;
 a failed read or exhausted bound is reported as UNKNOWN (exit 2). Repositories
 absent from the event stream are outside this discovery scope. Missing item
-bindings remain pending; the drain does not create competing work items.
+bindings fall back to the private job record when the PR head branch is
+`wt/<job-name>` and `<root>/ephemeral/<job-name>.json` contains a nonempty item.
+Existing item references from the title, body or branch retain precedence. The
+fallback never writes the item to the PR. Without a match, the event stays pending;
+the drain does not create competing work items. Task jobs retain the event head
+in their job record, and a newer observed head supersedes the old event.
 
 PR triage takes precedence over review and auto-merge while its job is live or
 queued. It repairs the existing PR in its own worktree, merges the current base
