@@ -110,7 +110,7 @@ def machine_notice_reason(text: str) -> str | None:
     if re.fullmatch(
             r"NEW: [a-zA-Z0-9_.-]+ CVE-[0-9]{4}-[0-9]{4,} "
             r"(?:CRITICAL|HIGH|MEDIUM|LOW) [^\n]+ \baegis-[a-z0-9.-]+"
-            r"(?:: fixes/CVSS in bead\. [0-9]+ UNKNOWN coverage checks; "
+            r"(?:: fixes/CVSS in [a-z]+\. [0-9]+ UNKNOWN coverage checks; "
             r"raw [0-9]+ candidates\.)?(?: \[cve:[0-9a-f]+\])?", text):
         return "cve-notice"
     return None
