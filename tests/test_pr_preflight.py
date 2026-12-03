@@ -38,7 +38,7 @@ class Forge:
             return {"number": 99, "html_url": "https://github.com/example/project/pull/99",
                     "head": {"sha": HEAD}, "base": {"sha": BASE}}
         if path == f"repos/{REPO}":
-            return {"id": 123, "full_name": REPO}
+            return {"id": 123, "full_name": REPO, "visibility": "private"}
         parsed = urlsplit(path)
         tail = parsed.path.removeprefix(f"repos/{REPO}/")
         query = parse_qs(parsed.query)
@@ -123,7 +123,7 @@ def test_repository_identity_race_refuses_before_post(candidate, changed):
         nonlocal reads
         if path == f"repos/{REPO}":
             reads += 1
-            return {"id": 123, "full_name": REPO} if reads == 1 else changed
+            return {"id": 123, "full_name": REPO, "visibility": "private"} if reads == 1 else changed
         return forge(path, body)
     with pytest.raises(p.Refused):
         p.run("unused", REPO, "main", "project-new", "body", "title", [],

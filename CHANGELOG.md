@@ -8,6 +8,8 @@
 
 ### Bug Fixes
 
+* Guard public GitHub publication against internal operational tokens in PR titles, bodies and commit messages; omit private preflight evidence from generated PR bodies and refuse unreadable target visibility.
+
 * Workflow recruitment permits a serialized replacement after failed or blocked jobs, retains provenance without a direct graph write, and projects the exact served AgentType namespace.
 
 * `st ops hooks check` reports a harness with no evidence of use on the host (no running process, card pinned to the host, or recent session record, including the XDG codex rollout store) as `not-in-use` on the live and firing layers, distinct from `not-checked`, never ok and never holding exit 2 (aegis-9uq.2).

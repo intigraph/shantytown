@@ -2046,6 +2046,17 @@ def push_every_remote(dest: Path | str, src: str, dst: str = "main",
     refusal = push_freeze_refusal(dest, peers, run)
     if refusal:
         return [PushOutcome(remote="preflight", ok=False, reason=refusal)]
+    from . import publication_text
+    try:
+        urls = []
+        for remote in peers:
+            rc, out = run(dest, "remote", "get-url", "--push", "--all", remote)
+            if rc or not out.strip():
+                raise publication_text.Refused("publication refused: push URLs unreadable")
+            urls.extend(out.splitlines())
+        publication_text.check_push(dest, urls, src, dst, run=run)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        return [PushOutcome(remote="preflight", ok=False, reason=str(error))]
     for remote in peers:
         # Recheck immediately before each push as well as the whole-set check.
         # A new hold after an earlier publication is reported, never unwound.
