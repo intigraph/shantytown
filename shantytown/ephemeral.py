@@ -127,7 +127,12 @@ def read(root, name: str) -> dict | None:
         return None
 
 
-def write(root, rec: dict) -> None:
+def write(root, rec: dict, *, _run_update: bool = False) -> None:
+    # Run helpers own this field. Codex trust setup used to erase it with a
+    # pre-start snapshot; later stale snapshots can also regress signed steps.
+    current = read(root, rec["name"])
+    if not _run_update and current is not None and "shuttle_run" in current:
+        rec = dict(rec, shuttle_run=current["shuttle_run"])
     p = _path(root, rec["name"])
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
@@ -2913,7 +2918,7 @@ def _store_run(root, name: str, entry: dict) -> None:
         rec = read(root, name)
         if rec is not None:
             rec["shuttle_run"] = entry
-            write(root, rec)
+            write(root, rec, _run_update=True)
 
 
 def _run_guarded(root, name: str, op: str, fn) -> dict | None:
@@ -2936,7 +2941,7 @@ def _run_guarded(root, name: str, op: str, fn) -> dict | None:
                     entry = dict(rec.get("shuttle_run") or {})
                     entry["error"] = why
                     rec["shuttle_run"] = entry
-                    write(root, rec)
+                    write(root, rec, _run_update=True)
         except Exception:  # noqa: BLE001 - nowhere left to record it
             pass
         return None

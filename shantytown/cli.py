@@ -5324,8 +5324,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 settings = _runtime(a, panes).settings_path(card)
                 if not settings:
                     raise eph.Refused("no codex settings resolved for the job card")
-                rec["codex_trust_config"] = eph.trust_codex_workspace(rec, settings)
-                eph.write(a.root, rec)
+                trust_config = eph.trust_codex_workspace(rec, settings)
+                with eph.lock(a.root):
+                    rec = eph.read(a.root, rec["name"])
+                    rec["codex_trust_config"] = trust_config
+                    eph.write(a.root, rec)
             except (eph.Refused, OSError) as e:
                 _spawn_end(a, rec["name"], "failed", f"codex trust not recorded: {e}",
                            "launch refused", detached=False)

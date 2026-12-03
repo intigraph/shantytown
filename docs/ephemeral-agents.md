@@ -859,7 +859,10 @@ Every job is one Shuttle workflow run, named after the job (`eph-task-…`).
 
 Illegal steps are refused in st before any signer is asked, and again by
 shuttle. The run is recorded on the ledger as `shuttle_run` (definition,
-state, steps, signer, last error). Recording never blocks a job: a host with no
+state, steps, signer, last error). Ordinary ledger updates preserve the persisted
+run; only the serialized run helpers replace it, so stale spawn or teardown
+snapshots cannot erase a run or regress its signed steps.
+Recording never blocks a job: a host with no
 `shuttle`, no administrator, or a refused step still launches, reports and
 tears down, and the entry says why it has no run. That holds for ANY failure,
 not only a refusal: a run operation that raises anything (an unwritable
