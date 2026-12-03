@@ -75,9 +75,23 @@ def wrap(card, launch, root):
     from .ephemeral import is_ephemeral_name
     if root is None or not is_ephemeral_name(card.name):
         return launch
-    return shlex.join([sys.executable, '-m', 'shantytown.job_forgejo_auth',
-                       '--root', str(Path(root).resolve()), '--name', card.name,
-                       '--command', launch])
+    resolver = shlex.join([sys.executable, '-m', 'shantytown.job_forgejo_auth',
+                           '--root', str(Path(root).resolve()), '--name', card.name,
+                           '--token-only'])
+    # The isolated identity may not read the controller's ledger, package or
+    # interpreter. Keep the final exec in sh so even Python startup can fail.
+    # Capture only a token, never executable shell text or secret argv.
+    cleared = shlex.join(['unset', *(key for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR')
+                                      for key in FORGE_KEYS[suffix])])
+    return (
+        cleared + '; '
+        'export SHANTY_FORGE_AUTH_ERROR=1; '
+        f'if shanty_job_token=$({resolver} 2>/dev/null); then '
+        'unset SHANTY_FORGE_AUTH_ERROR; '
+        'if [ -n "$shanty_job_token" ]; then '
+        'export SHANTY_FORGE_TOKEN="$shanty_job_token"; fi; fi; '
+        'unset shanty_job_token; '
+        + shlex.join(['exec', '/bin/sh', '-c', launch]))
 
 
 def main(argv=None):
@@ -88,18 +102,33 @@ def main(argv=None):
     parser.add_argument('--workspace')
     parser.add_argument('--repo')
     parser.add_argument('--command')
+    parser.add_argument('--token-only', action='store_true')
     args = parser.parse_args(argv)
     if args.resolve:
         env = environment(args.root, dict(workspace=args.workspace, repo=args.repo))
         print(json.dumps({k: v for k, v in env.items() if k in AUTH_KEYS}))
         return
-    from .ephemeral import read
-    rec = read(args.root, args.name)
-    if not rec or rec.get('name') != args.name:
-        parser.error('job launch record unavailable')
-    env = environment(args.root, rec)
+    try:
+        from .ephemeral import read
+        rec = read(args.root, args.name)
+        if not isinstance(rec, dict) or rec.get('name') != args.name:
+            raise ValueError('job launch record unavailable')
+        env = environment(args.root, rec)
+    except Exception:
+        # Credential discovery is optional; never let its diagnostics expose a
+        # credential or turn an unavailable ledger into a failed agent launch.
+        env = dict(os.environ)
+        for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR'):
+            for key in FORGE_KEYS[suffix]:
+                env.pop(key, None)
+        env['SHANTY_FORGE_AUTH_ERROR'] = '1'
+    if args.token_only:
+        if env.get('SHANTY_FORGE_AUTH_ERROR'):
+            return 1
+        print(env.get('SHANTY_FORGE_TOKEN', ''), end='')
+        return 0
     os.execve('/bin/sh', ['/bin/sh', '-c', args.command], env)
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

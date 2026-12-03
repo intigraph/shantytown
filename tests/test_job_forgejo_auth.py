@@ -160,3 +160,91 @@ def test_codex_jobs_disable_environment_snapshots(tmp_path):
     assert 'features.shell_snapshot=false' in args
     assert 'features.shell_snapshot_v2=false' in args
     assert codex_daemon_sandbox_args('worker', tmp_path) == []
+
+
+@pytest.mark.parametrize('state', ['missing', 'unreadable', 'mismatch', 'malformed', 'config', 'github', 'no-reference', 'interpreter', 'import'])
+def test_real_shell_wrapper_always_launches(tmp_path, monkeypatch, state):
+    import shlex
+    import subprocess
+    import sys
+    rec = setup(tmp_path, None if state == 'no-reference' else 'env:EXAMPLE_TOKEN')
+    ledger = tmp_path / 'ephemeral'
+    ledger.mkdir()
+    record = ledger / (rec['name'] + '.json')
+    if state != 'missing':
+        stored = dict(rec, name='eph-task-ffffff') if state == 'mismatch' else rec
+        record.write_text('[]' if state == 'malformed' else json.dumps(stored))
+    if state == 'unreadable':
+        # A directory deterministically fails read_text even when tests run as root.
+        record.unlink()
+        record.mkdir()
+    if state == 'github':
+        subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+        subprocess.run(['git', '-C', str(tmp_path), 'remote', 'add', 'origin',
+                        'https://github.com/example/project.git'], check=True)
+    if state == 'interpreter':
+        monkeypatch.setattr(sys, 'executable', str(tmp_path / 'missing-python'))
+    if state == 'import':
+        monkeypatch.setattr(sys, 'executable', '/bin/false')
+    marker = tmp_path / 'marker.json'
+    inner = shlex.join(['/usr/bin/env', 'python3', '-c',
+        'import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps('
+        '{k: v for k, v in os.environ.items() if k.startswith("SHANTY_FORGE")})); sys.exit(7)',
+        str(marker)])
+    card = Agent(name=rec['name'], workspace=rec['workspace'])
+    # Match runtime composition, with no isolation policy for this fixture identity.
+    from shantytown.isolated_launch import wrap as isolate
+    from shantytown import actor_identity
+    monkeypatch.setattr(actor_identity, '_policy', lambda *a, **k: None)
+    command = isolate(card, auth.wrap(card, account_auth.wrap(card, inner, tmp_path), tmp_path))
+    if state == 'config':
+        (tmp_path / 'shantytown.toml').write_text('[ephemeral\n')
+    env = dict(os.environ, SHANTY_FORGE_TOKEN=SENTINEL,
+               SHANTY_FORGE_TOKEN_FILE='/example/inherited-token',
+               SHANTY_FORGEJO_TOKEN=SENTINEL, SHANTY_FORGEJO_TOKEN_FILE='/example/legacy',
+               SHANTY_FORGEJO_AUTH_ERROR='inherited')
+    result = subprocess.run(['/bin/sh', '-c', command], env=env, capture_output=True, text=True)
+    assert marker.exists(), result.stderr
+    assert result.returncode == 7
+    captured = json.loads(marker.read_text())
+    assert 'SHANTY_FORGE_TOKEN' not in captured
+    assert 'SHANTY_FORGE_TOKEN_FILE' not in captured
+    assert not any(k.startswith('SHANTY_FORGEJO_') for k in captured)
+    if state not in ('github', 'no-reference'):
+        assert captured['SHANTY_FORGE_AUTH_ERROR'] == '1'
+    else:
+        assert 'SHANTY_FORGE_AUTH_ERROR' not in captured
+    assert SENTINEL not in result.stdout + result.stderr + command
+
+
+@pytest.mark.parametrize('repo,host,projected', [
+    ('example/project', 'forge.example', True),
+    ('example/other', 'forge.example', False),
+    ('example/project', 'github.com', False),
+])
+def test_shell_wrapper_projects_only_matching_forge(tmp_path, repo, host, projected):
+    import shlex
+    import subprocess
+    import sys
+
+    rec = setup(tmp_path, 'env:EXAMPLE_TOKEN')
+    rec['repo'] = repo
+    ledger = tmp_path / 'ephemeral'
+    ledger.mkdir()
+    (ledger / (rec['name'] + '.json')).write_text(json.dumps(rec))
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'remote', 'add', 'origin',
+                    f'https://{host}/example/project.git'], check=True)
+    # Shell metacharacters must remain data, including through command substitution.
+    token = "' $(exit 99); *"
+    inner = shlex.join([sys.executable, '-c',
+        'import os; assert os.environ.get("SHANTY_FORGE_TOKEN", "") == '
+        '(os.environ["EXAMPLE_TOKEN"] if ' + repr(projected) + ' else ""); '
+        'assert "SHANTY_FORGE_AUTH_ERROR" not in os.environ; '
+        'assert "SHANTY_FORGE_TOKEN_FILE" not in os.environ'])
+    command = auth.wrap(Agent(name=rec['name']), inner, tmp_path)
+    result = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True,
+        env=dict(os.environ, EXAMPLE_TOKEN=token, SHANTY_FORGE_URL='https://forge.example',  # gitleaks:allow
+                 SHANTY_FORGE_TOKEN='inherited', SHANTY_FORGE_TOKEN_FILE='/example/token'))
+    assert result.returncode == 0, result.stderr
+    assert token not in command + result.stdout + result.stderr
