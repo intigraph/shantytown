@@ -6972,6 +6972,13 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             linked = prov_mod.skills_linked(card.workspace)
             if linked:
                 print(f"  linked {len(linked)} skill(s): {', '.join(linked)}")
+    # Spawn preflight runs before the workspace kit exists. Check again after
+    # provisioning for every harness, before any session can execute the kit.
+    if guard := _job_trust_guard(a, card):
+        from . import ephemeral as _eph
+        rec = _eph.read(a.root, card.name)
+        if (not rec or rec.get("worktree_of")) and (why := guard()):
+            return _launch_refused(a, f"{why} (untrusted job worktree {card.workspace})")
     # Clobber guard: never replace a live agent (RAISES if the session exists).
     # cwd=card.workspace so the SESSION starts in the agent's own directory, not
     # the launcher's (GitHub #18) — the launch string also cd's, but a pane whose
