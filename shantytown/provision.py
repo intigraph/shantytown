@@ -1088,9 +1088,9 @@ def _drop_hooks_the_role_file_owns(cfg: dict, role_hooks: dict) -> None:
 def _record_task_consent(card: Agent, root, ws: Path, body: str) -> None:
     """Bind task trust to consent bytes emitted by this provisioning call."""
     from . import ephemeral as eph
-    # agy jobs get this file too and also face a folder-trust dialog whose guard
-    # needs its digest (aegis-j550, eph-task-ed2827 had kit_settings_sha256 None).
-    if card.harness not in ("claude", "agy") or not eph.is_ephemeral_name(card.name):
+    # Every harness faces the post-provision trust guard, including Codex,
+    # whose template may emit this file even though Codex does not read it.
+    if not eph.is_ephemeral_name(card.name):
         return
     with eph.lock(root):
         rec = eph.read(root, card.name)
