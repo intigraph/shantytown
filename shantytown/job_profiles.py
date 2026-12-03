@@ -58,7 +58,8 @@ def from_quipu(reader=None):
         client = SimpleNamespace(query=reader) if reader else Quipu(resolve_server(None))
         result = {}
         for kind in KINDS:
-            rows = agent_types.read(kind, client, verdict_words=True)
+            # The pack is published here; default-scope lookalikes are not its data.
+            rows = agent_types.read(kind, client, verdict_words=True, graph=agent_types.JOBS_GRAPH)
             if len(rows) > 256:
                 raise ProfileUnavailable('AgentType reply exceeds bound')
             fields = {key: [r[source] for r in rows if r.get(source) is not None]

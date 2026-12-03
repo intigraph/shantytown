@@ -9,6 +9,7 @@ import subprocess
 from .ephemeral import Refused, VERDICTS
 
 Q = 'http://aegis.gastown.local/ontology/'
+JOBS_GRAPH = 'urn:camayoc:jobs-source'
 HOSTED = frozenset({'st:review'})
 
 
@@ -36,7 +37,7 @@ def review_contract_turtle():
             f' sh:datatype xsd:string ; sh:in ( {words} ) .\n')
 
 
-def read(kind, quipu, *, verdict_words=False):
+def read(kind, quipu, *, verdict_words=False, graph=None):
     """Read recruitment fields for one exact supported AgentType."""
     if kind not in ('task', 'review', 'merge', 'triage'):
         raise Refused(f'unknown job kind {kind!r}')
@@ -50,8 +51,11 @@ def read(kind, quipu, *, verdict_words=False):
         patterns += (' ?verdict <http://www.w3.org/ns/shacl#in>/'
                      '<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>*/'
                      '<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?word .')
-    return quipu.query(f'SELECT {projection} WHERE {{ <st:{kind}> a <{Q}AgentType> . '
-                       f'{patterns} }} LIMIT {257 if verdict_words else 3}')
+    patterns = f'<st:{kind}> a <{Q}AgentType> . {patterns}'
+    if graph is not None:
+        patterns = f'GRAPH <{graph}> {{ {patterns} }}'
+    return quipu.query(f'SELECT {projection} WHERE {{ {patterns} }} '
+                       f'LIMIT {257 if verdict_words else 3}')
 
 
 def project(policy, *, command, quipu, runner=subprocess.run):

@@ -40,8 +40,10 @@ def test_local_bootstrap_golden(tmp_path, monkeypatch, kind, harness):
 
 
 def rdf_reader(text=None):
-    from rdflib import Graph
-    graph = Graph().parse(data=text or FIXTURE.read_text(), format='turtle')
+    from rdflib import Dataset
+    from shantytown.agent_types import JOBS_GRAPH
+    graph = Dataset()
+    graph.graph(JOBS_GRAPH).parse(data=text or FIXTURE.read_text(), format='turtle')
     def read(query):
         return [{str(k):str(v) for k,v in row.asdict().items()} for row in graph.query(query)]
     return read
@@ -134,6 +136,28 @@ def test_quipu_uses_the_same_contract():
     profiles = jp.from_quipu(read)
     assert set(profiles) == set(jp.KINDS)
     assert len(calls) == 4 and all('LIMIT 257' in q for q in calls)
+    assert all('GRAPH <urn:camayoc:jobs-source>' in q for q in calls)
+
+
+def test_quipu_reads_only_jobs_source_graph():
+    from rdflib import Dataset
+    from shantytown.agent_types import JOBS_GRAPH
+    dataset = Dataset(default_union=True)
+    text = FIXTURE.read_text()
+    dataset.graph(JOBS_GRAPH).parse(data=text, format='turtle')
+    decoy = text.replace('aegis:turnBudget "40"', 'aegis:turnBudget "99"')
+    dataset.graph('urn:other:jobs').parse(data=decoy, format='turtle')
+    dataset.default_context.parse(data=decoy, format='turtle')
+
+    def read(query):
+        return [{str(k): str(v) for k, v in row.asdict().items()}
+                for row in dataset.query(query)]
+
+    assert jp.from_quipu(read)['task']['turns'] == 40
+    # The same valid records elsewhere cannot substitute for a missing pack.
+    dataset.graph(JOBS_GRAPH).remove((None, None, None))
+    with pytest.raises(jp.ProfileUnavailable, match='AgentType'):
+        jp.from_quipu(read)
 
 
 @pytest.mark.parametrize('fault', ['empty','ambiguous','missing','oversize','error'])
