@@ -119,3 +119,22 @@ def test_shadow_path_cannot_be_tracked_or_redirected(root, ws):
     git(ws, 'add', '.shantytown-mcp.json')
     with pytest.raises(ValueError, match='repository-owned'):
         mcp_path(ws, 'eph-task-abcdef')
+
+
+def test_shadow_is_optional_only_during_preflight(root, ws):
+    git(ws, 'init', '-q')
+    git(ws, 'config', 'user.name', 'Test')
+    git(ws, 'config', 'user.email', 'test@example.com')
+    (ws / '.mcp.json').write_text('{}')
+    git(ws, 'add', '.mcp.json')
+    git(ws, 'commit', '-qm', 'repository MCP')
+    rec = dict(name='eph-task-abcdef', workspace=str(ws),
+               worktree_base_sha=git(ws, 'rev-parse', 'HEAD'))
+    assert eph.trust_surface_refusal(rec, before_provision=True) == ''
+    assert eph.trust_surface_refusal(rec) == '.shantytown-mcp.json is unreadable'
+    # A pre-existing foreign shadow is never excused by preflight.
+    (ws / '.shantytown-mcp.json').write_text('{}')
+    assert eph.trust_surface_refusal(rec, before_provision=True)
+    (ws / '.mcp.json').write_text('{"changed": true}')
+    (ws / '.shantytown-mcp.json').unlink()
+    assert 'tracked trust surface differs' in eph.trust_surface_refusal(rec, before_provision=True)
