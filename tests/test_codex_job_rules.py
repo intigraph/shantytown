@@ -242,7 +242,8 @@ def test_sandbox_file_round_trips_and_is_never_widened(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert (tmp_path / "c" / "shantytown" / "read-budget-v1").is_dir()
     args = eph.codex_daemon_sandbox_args(TASK["name"], home)
-    assert args == eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / "c")
+    assert args == eph.codex_job_build_args() + eph.codex_job_sandbox(
+        TASK, unattended=False, cache_home=tmp_path / "c")
     # Another card never reads it, and a crew name never reads anything.
     with pytest.raises(eph.Refused):
         eph.codex_daemon_sandbox_args("eph-task-ffffff", home)  # the file names another job

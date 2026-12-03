@@ -1807,6 +1807,13 @@ from the clean-tree check. These settings reach tool shells through
 `shell_environment_policy.set`; Codex's own process and socket are unchanged.
 The launch allowlist accepts only the declared environment keys and path shapes.
 
+Ephemeral Codex jobs (including reviews) also receive `CARGO_PROFILE_DEV_DEBUG=0`
+and `CARGO_PROFILE_TEST_DEBUG=0` in their tool shells. An existing operator value
+for either variable wins. These scalar build settings are separate from the
+scratch directories and add no writable roots. Rust job briefs request only the
+needed crate, test target or filter, avoiding whole-workspace `cargo test --no-run`
+unless the item explicitly asks for the full suite.
+
 The task briefing names `uv run --no-project --with-editable . --with '.[test]' python -m
 pytest ...` for a Python repository that declares a `test` extra, so a repository's own
 declared test dependencies (for shantytown, pyshacl) are present without changing the

@@ -27,7 +27,14 @@ def test_bound_codex_job_never_prompts_without_widening_sandbox(tmp_path, monkey
     assert 'sandbox_mode="danger-full-access"' not in line
     assert '--dangerously-bypass-approvals-and-sandbox' not in line
     if remote:
-        assert 'codex remote-control start -c approval_policy="never" --json' in line
+        # The approval policy leads the daemon start and is never replaced; the
+        # ephemeral Rust build defaults follow it (aegis: #945), then --json.
+        start=line[line.index('codex remote-control start '):]
+        start=start[:start.index('--json')+len('--json')]
+        assert start.startswith('codex remote-control start -c approval_policy="never" ')
+        assert "shell_environment_policy.set.CARGO_PROFILE_DEV_DEBUG=" in start
+        assert "shell_environment_policy.set.CARGO_PROFILE_TEST_DEBUG=" in start
+        assert start.count('approval_policy=') == 1
 
 
 def test_unbound_ordinary_card_keeps_its_operator_policy(tmp_path):

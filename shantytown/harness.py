@@ -1261,7 +1261,7 @@ class CodexHarness:
                 from .ephemeral import codex_daemon_sandbox_args
                 job_args = codex_daemon_sandbox_args(card.name, daemon_home)
                 if job_args:
-                    daemon_sandbox = " ".join(shlex.quote(x) for x in job_args) + " "
+                    daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
 
             # Start is idempotent for THIS card, then attach its TUI to its Unix
             # socket. The per-card identity prefix is load-bearing: it is the
