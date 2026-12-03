@@ -22,7 +22,7 @@ class Forge:
     def __init__(self):
         self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
                          base={'ref': 'main', 'sha': 'c'*40}, head={'sha': HEAD}, user={'login': 'author'},
-                         changed_files=1)
+                         changed_files=1, labels=[])
         self.changed = [{'filename': 'src/lib.rs', 'status': 'modified'}]
         self.settings = {"allow_auto_merge": True}
         self.rules = []
@@ -614,3 +614,58 @@ def test_drain_records_a_workflow_refusal_and_never_arms(store, tmp_path, monkey
     assert len(refused) == 1 and "never auto-merged" in refused[0]["detail"]
     assert not [r for r in ledger if r["outcome"] == "admitted"]
     assert launched == []
+
+
+@pytest.mark.parametrize("labels", [None, {}, "hold", [None], [{}], [{"name": None}], [{"name": ""}]])
+@pytest.mark.parametrize("after", ["auto", "queue"])
+def test_unreadable_labels_never_arm_or_enqueue(labels, after):
+    f = Forge(); f.after = after
+    f.info["labels"] = labels
+    with pytest.raises(eph.Refused, match="labels.*unproved"):
+        f.arm(review_mode="none")
+    assert not f.calls
+
+
+def test_missing_labels_never_arm():
+    f = Forge(); f.info.pop("labels")
+    with pytest.raises(eph.Refused, match="labels.*unproved"):
+        f.arm(review_mode="none")
+    assert not f.calls
+
+
+@pytest.mark.parametrize("after", ["auto", "queue"])
+def test_hold_removal_allows_pinned_admission_without_review(after):
+    f = Forge(); f.after = after
+    f.info["labels"] = [{"name": "hold"}]
+    with pytest.raises(eph.Refused, match="merge hold"):
+        f.arm(review_mode="none")
+    assert not f.calls
+    f.info["labels"] = []
+    assert f.arm(review_mode="none")[0] == ("enqueued" if after == "queue" else "auto-merge")
+    assert f.calls[0][f.calls[0].index("--match-head-commit") + 1] == HEAD
+
+
+@pytest.mark.parametrize("job,reason", [("auto-merge", "review-satisfied"),
+                                        ("merge", "green-and-approved"),
+                                        ("review", "new-head-unreviewed")])
+@pytest.mark.parametrize("labels", [[{"name": "hold"}], None])
+def test_drain_keeps_hold_pending_then_retries_after_removal(
+        store, tmp_path, monkeypatch, job, reason, labels):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    f = Forge(); f.info["labels"] = labels
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a: "none")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: f.arm(review_mode="none"))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, job), repo="o/n", pr=7,
+                 head=HEAD, job=job, item="it-1", reason=reason)
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert not f.calls and not launched and not eph.tickets(root)
+    assert event["event_id"] not in pe.settled(root)
+    f.info["labels"] = []
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(f.calls) == 1
+    assert pe.settled(root)[event["event_id"]]["outcome"] == "admitted"
