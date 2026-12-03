@@ -734,8 +734,9 @@ def command(args):
             if name.startswith("eph-"):
                 from . import ephemeral as eph
                 try:
-                    eph.record_publication(args.root, name,
-                        {"head": result["candidate"]["head"],
+                    from .publication_receipt import submit
+                    result["publication_record"] = submit(args.root, name,
+                        {"repo": args.repository, "head": result["candidate"]["head"],
                          "branch": result["candidate"]["head_ref"],
                          "pr": result["number"], "url": result["created"], "verified": True},
                         args.checkout)

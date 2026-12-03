@@ -208,3 +208,20 @@ def test_close_admits_terminal_or_absent_admission(tmp_path, context):
     body = tmp_path / "reason.txt"; body.write_text("done")
     work_item.command(args(item.id, "close", reason_file=body), tracker)
     assert tracker.get(item.id).status == "closed"
+
+
+def test_progress_and_comment_need_no_controller_capacity_lock(tmp_path, monkeypatch):
+    from shantytown import plate_capacity
+    tracker = FilesTracker(tmp_path / 'items')
+    item = tracker.create('held work', assignee='worker')
+    plate_capacity.guard_producers(tracker, lambda *args: None)
+    def readonly(*args, **kwargs):
+        raise OSError(30, 'Read-only file system')
+    monkeypatch.setattr(plate_capacity, 'assignment_lock', readonly)
+    work_item.command(args(item.id, 'update', status='in_progress'), tracker)
+    body = tmp_path / 'comment.txt'
+    body.write_text('progress observed')
+    work_item.command(args(item.id, 'comment', file=body), tracker)
+    assert tracker.get(item.id).status == 'in_progress'
+    with pytest.raises(OSError):
+        work_item.command(args(item.id, 'update', assignee='another'), tracker)

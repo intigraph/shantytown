@@ -1,4 +1,5 @@
 """Real disposable Git refs/hooks; only forge metadata and URL identity are fake."""
+import json
 import subprocess
 from pathlib import Path
 
@@ -245,7 +246,7 @@ def test_publish_cli_dispatches_only_its_bound_task(repair, monkeypatch):
     monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
     monkeypatch.setattr(eph, 'read', lambda *a: rec)
     published = []
-    monkeypatch.setattr(pub, 'publish', lambda record, sha, **k: published.append((record, sha)) or {'verified': True, 'head': sha})
+    monkeypatch.setattr(pub, 'publish', lambda record, sha, **k: published.append((record, sha)) or dict(verified=True, head=sha, repo=rec['repo'], pr=rec['pr'], branch=rec['publication_binding']['branch']))
     assert _st(root, '--publish', '--head', head) == cli.OK
     assert published == [(rec, head)]
 
@@ -298,7 +299,10 @@ def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, j
     publish = pub.publish
     monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
     assert _st(root, '--publish', '--head', head) == cli.OK
-    assert eph.read(root, rec['name'])['publication'] == dict(
+    from shantytown import publication_receipt
+    receipt = json.loads((Path(rec['workspace']) / publication_receipt.FILE).read_text())
+    assert 'publication' not in eph.read(root, rec['name'])
+    assert receipt['publication'] == dict(
         repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
     assert len([c for c in calls if c[2] == 'push']) == 1
