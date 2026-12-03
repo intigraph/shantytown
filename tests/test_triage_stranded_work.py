@@ -79,7 +79,7 @@ def test_lost_push_reply_is_unknown_and_never_retried(repair):
 @pytest.mark.parametrize('verdict', ['blocked', 'failed'])
 def test_report_appends_one_publication_line_and_persists_receipt(repair, monkeypatch, verdict):
     from pathlib import Path
-    from shantytown import cli
+    from shantytown import cli, publication_receipt, pr_preflight
     from test_ephemeral import _st
     rec, head, info, run, calls, remote, base = triage(repair)
     root = Path(rec['workspace']).parent / 'controller'
@@ -99,6 +99,14 @@ def test_report_appends_one_publication_line_and_persists_receipt(repair, monkey
     monkeypatch.setattr(cli, '_spawn_end', end)
     assert _st(root, '--report', '--verdict', verdict, '--summary', 'Tests passed; dependency remains') == cli.OK
     assert summaries[0].count('remote SHA verified') == 1
+    assert 'publication receipt pending supervisor merge' in summaries[0]
+    # The job defers controller writes; the mocked supervisor above has not run.
+    assert 'publication' not in eph.read(root, rec['name'])
+    assert (Path(rec['workspace']) / publication_receipt.FILE).is_file()
+    monkeypatch.setattr(pr_preflight, 'git', lambda workspace, *args:
+                        run('-C', workspace, *args).stdout.strip())
+    published = {**info, 'head': {**info['head'], 'sha': head}}
+    assert publication_receipt.merge(root, rec['name'], api=lambda _: published) == 'publication recorded'
     assert eph.read(root, rec['name'])['publication'] == dict(
         repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
 
