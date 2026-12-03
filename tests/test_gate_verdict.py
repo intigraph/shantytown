@@ -222,7 +222,8 @@ def test_a_later_changes_verdict_blocks_and_the_latest_word_per_reviewer_counts(
 
 def _pr(**kw):
     pr = {"head": {"sha": HEAD}, "state": "open", "merged": False, "draft": False,
-          "author_association": "MEMBER", "user": {"login": "scbrown"}, "node_id": NODE}
+          "author_association": "MEMBER", "user": {"login": "scbrown"}, "node_id": NODE,
+          "labels": []}
     pr.update(kw)
     return pr
 
