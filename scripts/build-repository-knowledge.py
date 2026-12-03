@@ -139,3 +139,26 @@ def render(source, revision, lookup):
         for term in record.get("see_also", []):
             fact(subject, RDFS + "seeAlso", term, iri=True)
     return "\n".join(sorted(set(lines))) + "\n"
+
+
+def refresh_source(source, path):
+    """Explicitly renew one reviewed strict source witness, never its summary/date."""
+    source = Path(source)
+    registry_path = source / 'docs/knowledge/repository-knowledge.json'
+    registry = json.loads(registry_path.read_text())
+    records = [r for r in registry['records'] if r['source'] == path]
+    if not records or any('source_hash_mode' in r for r in records):
+        raise ValueError('refresh requires an existing strict source witness')
+    digest = hashlib.sha256(witness_bytes(source, path)).hexdigest()
+    for record in records:
+        record['source_sha256'] = digest
+    registry_path.write_text(json.dumps(registry, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--refresh-source', required=True,
+                        help='explicit reviewed source path; preserves summary and review date')
+    args = parser.parse_args()
+    refresh_source(Path.cwd(), args.refresh_source)

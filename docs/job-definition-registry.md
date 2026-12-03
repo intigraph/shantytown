@@ -35,33 +35,28 @@ pins or substitute a local definition to make a failed remote check pass.
 ## Recruitment profiles
 
 The same opt-in selects AgentType recruitment defaults through `job_profiles.py`.
-With `SHANTY_JOB_DEFINITIONS=quipu`, set `SHANTY_JOB_DEFINITIONS_FILE` to the
-Camayoc jobs pack's `jobs.ttl`, or leave it unset to query Quipu using the
-configured Quipu client. All four `st:task`, `st:review`, `st:merge` and
-`st:triage` records must supply singleton identifier, harness, turnBudget,
-lifetimeSeconds, capabilityProfile and verdictShape fields. Verdicts come from
-the shape's `sh:in` list. Missing, ambiguous, oversized or malformed profiles
-refuse; unknown kinds never default to task. File input is bounded to 256 KiB;
-Quipu queries request at most 257 rows and refuse above 256.
+The generalized `agent_types.read` query is shared by recruitment and projection
+read-back. Each of the four supported kinds must provide singleton harness,
+turnBudget, lifetimeSeconds, capabilityProfile and verdictShape fields. The
+query selects its exact `st:<kind>` identity; verdicts come from `sh:in`.
+Missing, ambiguous, oversized or malformed replies refuse. Unknown kinds never
+default to task. Queries request at most 257 rows and refuse above 256.
+There is no offline pack reader or runtime RDF parsing dependency.
 
-Pack defaults apply below explicit operator settings: request harness,
-`ephemeral.harness_by_job`, global lifetime/turn bounds, per-kind limits and
-repository limits retain their authority. A global bound explicitly set to its
-class default still overrides the pack. The resolved AgentType is copied into
-the launch ledger; report validation uses that binding, not a fresh pack read.
-The capability profile is a descriptive reference and grants no permissions.
-Operator JobSpec verdicts can narrow the bound verdict set. The shared pack
-shape predates triage's `diagnosed` result, so triage explicitly adds that word,
-including when the operator narrows its verdicts. Protected UID mailboxes carry
-bounded verdict words; the controller validates them against the launch ledger.
+Registry defaults apply below explicit request harness, operator harness settings,
+global bounds, per-kind limits and repository limits. An explicit global value
+equal to the class default still overrides registry defaults. The resolved profile
+is copied into the launch ledger; reports use that binding rather than a fresh
+registry read. Capability references grant no permissions. JobSpec verdicts
+narrow the bound verdict set without exceptions for triage.
 
-Default `local` mode reads neither a file nor Quipu for recruitment and retains
-the existing harnesses, bounds and verdict behavior. Reason-to-kind bindings
-remain in `pr_events.JOB_REASONS`; moving them requires the separate Chaski
-config release and recruitment vocabulary. This reader neither publishes a
-second AgentType projection nor parses lifecycle states or transitions.
+`diagnosed` is accepted only if the triage shape declares it. The ledger writer
+is `ephemeral.record_result` (`rec["result"] = {"verdict": verdict, ...}`), and
+`ephemeral.report_head` renders that stored word. Neither function infers a
+triage result from the job kind. Tests record a shape-declared `diagnosed`
+through that writer and verify the reported ledger word.
 
-`rdflib` is a runtime dependency for parsing the producer's Turtle pack and RDF
-lists. Lifecycle definitions continue through the existing Shuttle reader,
-including when recruitment defaults come from a file. No production flag or
-pack installation is changed by adding the reader.
+Default local mode preserves existing harnesses, bounds, verdicts and routing.
+Reason bindings remain in `pr_events.JOB_REASONS` pending the separately owned
+Chaski vocabulary/configuration release. Lifecycle resolution still uses Shuttle.
+This change does not install a pack, publish AgentTypes or change production flags.

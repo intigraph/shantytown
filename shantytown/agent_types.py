@@ -36,6 +36,24 @@ def review_contract_turtle():
             f' sh:datatype xsd:string ; sh:in ( {words} ) .\n')
 
 
+def read(kind, quipu, *, verdict_words=False):
+    """Read recruitment fields for one exact supported AgentType."""
+    if kind not in ('task', 'review', 'merge', 'triage'):
+        raise Refused(f'unknown job kind {kind!r}')
+    fields = dict(harness='harness', turns='turnBudget', seconds='lifetimeSeconds',
+                  profile='capabilityProfile', verdict='verdictShape')
+    projection = ' '.join('?' + key for key in fields)
+    patterns = ' '.join(f'<st:{kind}> <{Q}{pred}> ?{key} .'
+                        for key, pred in fields.items())
+    if verdict_words:
+        projection += ' ?word'
+        patterns += (' ?verdict <http://www.w3.org/ns/shacl#in>/'
+                     '<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>*/'
+                     '<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?word .')
+    return quipu.query(f'SELECT {projection} WHERE {{ <st:{kind}> a <{Q}AgentType> . '
+                       f'{patterns} }} LIMIT {257 if verdict_words else 3}')
+
+
 def project(policy, *, command, quipu, runner=subprocess.run):
     """No live invocation at task time; deployment supplies a governed writer.
 
@@ -51,9 +69,6 @@ def project(policy, *, command, quipu, runner=subprocess.run):
     expected = dict(harness='codex', turns=str(limits.get('max_turns', policy.max_turns)),
                     seconds=str(60 * limits.get('lifetime_minutes', policy.lifetime_minutes)),
                     profile='st:review-kit', verdict='st:review-verdict')
-    rows = quipu.query(f'SELECT ?harness ?turns ?seconds ?profile ?verdict WHERE {{ '
-                       f'<st:review> a <{Q}AgentType> ; <{Q}harness> ?harness ; '
-                       f'<{Q}turnBudget> ?turns ; <{Q}lifetimeSeconds> ?seconds ; '
-                       f'<{Q}capabilityProfile> ?profile ; <{Q}verdictShape> ?verdict }} LIMIT 3')
+    rows = read('review', quipu)
     if rows != [expected]:
         raise Refused('AgentType projection write outcome UNKNOWN: exact read-back failed; do not retry blindly')

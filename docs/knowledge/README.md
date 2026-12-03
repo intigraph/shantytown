@@ -5,7 +5,10 @@ The renderer refuses absent or ambiguous pointers, source paths outside the
 materialized release, invalid content and missing freshness metadata.
 
 Eight entries retain strict `source_sha256` witnesses: changing their source
-requires an explicit registry update. Unknown modes and mixed declarations fail.
+requires an explicit registry update. After reviewing a strict source change, run
+`python3 scripts/build-repository-knowledge.py --refresh-source <source-path>`.
+This updates only matching source witnesses, preserving summaries and review dates;
+it refuses unknown paths and the separately governed CLI witness. Unknown modes and mixed declarations fail.
 
 The CLI interface alone uses explicit `source_hash_mode: release-bytes`.
 Its emitted `sourceHash` is computed from the exact published `shantytown/cli.py`

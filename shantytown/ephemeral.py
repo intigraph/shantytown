@@ -60,8 +60,7 @@ def job_verdicts(rec: dict, spec: dict | None = None) -> tuple[str, ...]:
     if isinstance(profile, dict):
         allowed = tuple(profile["verdicts"])
         if verdicts:
-            allowed = tuple(v for v in allowed if v in verdicts or
-                            (rec.get("job") == "triage" and v == "diagnosed"))
+            allowed = tuple(v for v in allowed if v in verdicts)
         return allowed
     return tuple(verdicts) if verdicts else VERDICTS
 #: Fleet directive 10/21: ALL reviews on codex; important work on Claude.
