@@ -93,6 +93,7 @@ def test_an_event_spawns_once_and_never_again(store, tmp_path, capsys):
     assert _st(root, "--drain-events", str(events)) == cli.OK
     (rec,) = eph.records(root)
     assert (rec["job"], rec["item"], rec["repo"], rec["pr"]) == ("task", "it-1", "o/n", 7)
+    assert rec["head"] == HEAD
     assert rec["track"] == "roadmap" and len(launched) == 1
     assert "admitted 1" in capsys.readouterr().out
     # The same line read again (chaski appends; the file is re-read whole).
@@ -109,6 +110,7 @@ def test_over_cap_the_event_queues_a_ticket_and_is_settled(store, tmp_path, monk
     assert len(launched) == 1
     (ticket,) = eph.tickets(root)
     assert ticket["item"] == "it-2" and ticket["pr"] == 8
+    assert ticket["head"] == HEAD
     assert "QUEUED" in capsys.readouterr().out
     # Queued is the cap doing its job: the ticket carries it, not the events.
     assert _st(root, "--drain-events", str(events)) == cli.OK
@@ -128,14 +130,15 @@ def test_a_refused_spawn_stays_pending_and_runs_when_the_refusal_clears(store, t
     assert len(launched) == 1
 
 
-def test_a_stale_head_is_superseded_not_spawned(store, tmp_path, capsys):
+@pytest.mark.parametrize("old_job", ["review", "task"])
+def test_a_stale_head_is_superseded_not_spawned(store, tmp_path, capsys, old_job):
     # quipu#1354: an approval and a merge for a head the PR had moved past.
     root, _panes, launched = store
     events = _write(tmp_path / "ev.jsonl",
-                    _ev(job="review", head=HEAD), _ev(job="task", head=NEWER, item="it-1"))
+                    _ev(job=old_job, head=HEAD), _ev(job="task", head=NEWER, item="it-1"))
     assert _st(root, "--drain-events", str(events)) == cli.OK
     out = capsys.readouterr().out
-    assert "superseded review o/n#7" in out
+    assert f"superseded {old_job} o/n#7" in out
     assert [r["job"] for r in eph.records(root)] == ["task"]
     outcomes = {r["head"]: r["outcome"] for r in pe.settled(root).values()}
     assert outcomes == {HEAD: "superseded", NEWER: "admitted"}
@@ -166,6 +169,27 @@ def test_no_item_stays_pending_and_says_why(store, tmp_path, capsys):
     assert _st(root, "--drain-events", str(events)) == cli.CANNOT_TELL
     assert "no work item" in capsys.readouterr().err
     assert launched == [] and pe.settled(root) == {}
+
+
+@pytest.mark.parametrize("item,record_item,branch,want", [
+    (None, "it-1", "wt/eph-task-123abc", "it-1"),
+    ("it-1", "it-2", "wt/eph-task-123abc", "it-1"),
+    (None, None, "wt/eph-task-123abc", None),
+    (None, "", "wt/eph-task-123abc", None),
+    (None, "it-1", "feature/eph-task-123abc", None),
+    (None, "it-1", "wt/../eph-task-123abc", None),
+])
+def test_private_job_item_fallback(store, tmp_path, monkeypatch, item, record_item, branch, want):
+    root, _panes, launched = store
+    if record_item is not None:
+        eph.write(root, dict(name="eph-task-123abc", item=record_item, state=eph.DONE))
+    info = dict(state="open", head=dict(ref=branch, sha=HEAD))
+    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    events = _write(tmp_path / "ev.jsonl", _ev(item=item))
+    assert _st(root, "--drain-events", str(events)) == (cli.OK if want else cli.CANNOT_TELL)
+    jobs = [r for r in eph.records(root) if r.get("state") != eph.DONE]
+    assert [r["item"] for r in jobs] == ([want] if want else [])
+    assert len(launched) == bool(want)
 
 
 def test_a_bad_line_is_reported_and_the_good_one_still_spawns(store, tmp_path, capsys):

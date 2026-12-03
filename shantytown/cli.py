@@ -4919,7 +4919,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
-                              head=head if a.job in ("merge", "triage") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
+                              head=head if a.job in ("task", "merge", "triage") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             if req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
@@ -5784,6 +5784,10 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts,
                                          "main-red mint UNKNOWN: " + str(error)[:200])
                     continue
+            if ev["item"] is None and not main_red and not thread:
+                item = _drain_event_job_item(a.root, ev)
+                if item:
+                    ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
                 _drain_event_pending(a, pe, ev, label, refused, counts,
@@ -5923,6 +5927,25 @@ def _drain_main_red_stale(ev):
     if states <= {"SUCCESS", "NEUTRAL", "SKIPPED"}:
         return "default head recovered green"
     raise ValueError("latest checks not terminal green or red")
+
+
+def _drain_event_job_item(root, ev):
+    """Resolve public PRs through private job records, never publishing the item."""
+    from . import ephemeral as eph, pr_events as pe
+    try:
+        info = _gh_json(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
+        branch = info.get("head", {}).get("ref", "")
+        if not isinstance(branch, str) or not branch.startswith("wt/"):
+            return None
+        name = branch[3:]
+        if not eph.is_ephemeral_name(name):
+            return None
+        rec = eph.read(root, name)
+        item = rec.get("item") if isinstance(rec, dict) else None
+        return item if isinstance(item, str) and pe._ITEM.fullmatch(item) else None
+    except (RuntimeError, ValueError, OSError, TypeError, AttributeError) as error:
+        print(f"  note: private PR item lookup UNKNOWN ({error})", file=sys.stderr)
+        return None
 
 
 def _drain_event_pr_stale(ev) -> str:
