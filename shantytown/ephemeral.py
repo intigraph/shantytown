@@ -2145,6 +2145,8 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    Fix red checks and address standing change requests. Run focused tests before publishing.
 3. Publish the tested commit to the EXISTING PR with:
      st agent spawn --publish --head <full tested commit SHA>
+   A tested commit MUST be published with --publish before any report. A blocked report
+   must quote the publish refusal; a blocked report with an unpublished tested commit is wrong.
    This verifies a normal fast-forward to the actual PR head branch. A refusal or uncertain
    acknowledgement is blocked: inspect it, never bypass hooks or create a competing PR.
 4. The new head returns to the existing lifecycle review/auto-merge path. Never merge yourself.
@@ -3320,11 +3322,15 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     return ahead.returncode != 0 or ahead.stdout.strip() not in ("0", "")
 
 
-def push_stranded_work(rec: dict, base: str = "origin/main", git=_git) -> str:
-    """A task job ending blocked/failed pushes its own branch first, so committed
+def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None) -> str:
+    """Source jobs ending blocked/failed recover committed work before reporting.
+
+    PR triage uses its existing publication lease. A task pushes its own branch so
     work is never local-only (aegis-za4f.15: two jobs ended BLOCKED with their
     commits unpushed behind a failed `st repo pr`). Returns a one-line note for
     the report, or "" when there is nothing to push. Never force, never main."""
+    if rec.get("job") == "triage":
+        return _publish_stranded_triage(rec, git=git, gh=gh)
     ws, name = rec.get("workspace"), rec.get("name")
     if rec.get("job") != "task" or not ws or not name or not Path(ws).is_dir():
         return ""
@@ -3364,6 +3370,41 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git) -> str:
         return f"branch {branch} publication UNKNOWN; remote SHA unverified; inspect before retrying"
     rec["publication"] = {"branch": branch, "head": sha, "verified": True}
     return f"pushed {branch} to origin at {sha}; remote SHA verified"
+
+
+def _publish_stranded_triage(rec, *, git, gh):
+    """Recover PR repairs through their lease, never a substitute job branch.
+
+    Publication owns the write guards; uncertain replies survive teardown
+    without a retry so a lost acknowledgement cannot cause a second push.
+    """
+    lease, ws = rec.get("publication_binding"), rec.get("workspace")
+    if (not source_job(rec) or not rec.get("repo") or not rec.get("pr")
+            or not isinstance(lease, dict) or not _SHA.fullmatch(lease.get("head") or "")
+            or not ws or not Path(ws).is_dir()):
+        return ""
+    sha = "local HEAD"
+    try:
+        head = git("-C", ws, "rev-parse", "HEAD")
+        if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
+            return ""
+        sha = head.stdout.strip()
+        if sha == lease["head"]:
+            return ""
+        if git("-C", ws, "merge-base", "--is-ancestor", lease["head"], sha).returncode:
+            return ""
+        from . import task_publication
+        receipt = task_publication.publish(rec, sha, gh=gh, git=git)
+    except Refused as exc:
+        reason = str(exc)
+        if "UNKNOWN" in reason or "unacknowledged" in reason:
+            return f"publication UNKNOWN for {sha}: {reason}; inspect before retrying"
+        return f"triage commit {sha} NOT published: {reason}; work is local-only"
+    except Exception as exc:  # Report and teardown remain mandatory after a lost reply.
+        return f"publication UNKNOWN for {sha}: {type(exc).__name__}: {exc}; inspect before retrying"
+    rec["publication"] = receipt
+    return (f"published {sha} to {receipt['repo']}#{receipt['pr']} head {receipt['branch']}; "
+            "remote SHA verified")
 
 
 def record_publication(root, name, receipt, workspace):

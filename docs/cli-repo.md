@@ -72,6 +72,14 @@ in the refusal and in the JSON `github` field (call, exit, HTTP status, redacted
 stderr). A branch GitHub does not have (404/422 on its commit) refuses as "push
 the exact candidate branch", not as an unverified outcome. A task job that reports
 `blocked` or `failed` pushes its `wt/<job>` branch first and says so in the report.
+For a PR triage repair ahead of its launch lease, these reports instead use the same
+existing-PR publication guard as `st agent spawn --publish --head`: clean source,
+fast-forward ancestry, an unchanged lease and remote SHA verification. The report
+names the verified publication, the exact refusal with “work is local-only”, or an
+UNKNOWN acknowledgement requiring inspection before retrying. A non-GitHub origin
+still refuses; recovery never creates another PR or substitutes a job branch.
+Triage jobs must publish tested commits before reporting and quote any publication
+refusal in a blocked report.
 
 ```sh
 st repo pr example/project --checkout /path/to/own/worktree --bead project-abc
