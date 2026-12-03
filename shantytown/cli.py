@@ -4737,9 +4737,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 recovery = {**job, "name": me}
                 if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
-                if recovery.get("publication"):
+                if recovery.get("publication", {}).get("pr"):
                     try:
-                        eph.record_publication(a.root, me, recovery["publication"], job["workspace"])
+                        from .publication_receipt import submit
+                        summary += "\n" + submit(a.root, me, recovery["publication"], job["workspace"])
                     except (eph.Refused, OSError) as error:
                         summary += "\npublication record UNKNOWN: " + str(error)
             note, problem = _spawn_write_verdict(a, job, a.verdict, a.head, evidence)
@@ -4797,7 +4798,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
             result = task_publication.publish(rec, a.head, gh=_gh_json)
-            eph.record_publication(a.root, me, result, rec["workspace"])
+            from .publication_receipt import submit
+            result["publication_record"] = submit(a.root, me, result, rec["workspace"])
             print(json.dumps(result))
             return OK
         if a.merge:
