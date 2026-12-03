@@ -22,8 +22,11 @@ def _find(tracker, key):
                              "--all", "--deferred", "--limit=2", "--json")
         if result.returncode:
             raise RuntimeError("main-red keyed recovery read UNKNOWN")
-        rows = json.loads(result.stdout)
-        if not isinstance(rows, list) or len(rows) >= 2:
+        page = json.loads(result.stdout)
+        # sd search --json answers {"issues": [...], "has_more": bool, ...}.
+        rows = page.get("issues") if isinstance(page, dict) else None
+        if (not isinstance(rows, list) or page.get("has_more") is not False
+                or page.get("truncated") or len(rows) >= 2):
             raise RuntimeError("main-red keyed recovery completeness UNKNOWN")
     else:
         raise RuntimeError("main-red mint recovery unsupported by selected tracker")

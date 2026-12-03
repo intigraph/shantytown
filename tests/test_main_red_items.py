@@ -108,14 +108,34 @@ def test_seeds_keyed_recovery_is_scoped_and_refuses_partial(monkeypatch):
     calls = []
     def answer(*args):
         calls.append(args)
-        return CompletedProcess(args, 0, json.dumps([
-            {'id': 'test-1', 'description': 'event\nidempotency-key: key'}]), '')
+        return CompletedProcess(args, 0, json.dumps({'issues': [
+            {'id': 'test-1', 'description': 'event\nidempotency-key: key'}], 'has_more': False}), '')
     monkeypatch.setattr(tracker, '_bd', answer)
     assert mint._find(tracker, 'key') == 'test-1'
     assert calls == [('search', 'main red:', '--desc-contains=idempotency-key: key',
                       '--all', '--deferred', '--limit=2', '--json')]
-    for payload in ({'issues': [], 'truncated': True}, [{}, {}]):
+    for payload in ({'issues': [], 'has_more': False, 'truncated': True},
+                    {'issues': [], 'has_more': True}, {'issues': [{}, {}], 'has_more': False},
+                    [{'id': 'test-1', 'description': 'idempotency-key: key'}]):
         monkeypatch.setattr(tracker, '_bd', lambda *args:
                             CompletedProcess(args, 0, json.dumps(payload), ''))
         with pytest.raises(RuntimeError):
             mint._find(tracker, 'key')
+
+
+def test_seeds_empty_page_is_no_match(monkeypatch):
+    from subprocess import CompletedProcess
+    tracker = mint.SdTracker(quipu='http://example.invalid', prefix='test')
+    monkeypatch.setattr(tracker, '_bd', lambda *args: CompletedProcess(args, 0, json.dumps(
+        {'issues': [], 'has_more': False, 'total': 0}), ''))
+    assert mint._find(tracker, 'key') is None
+
+
+def test_stale_itemless_red_mints_nothing(store, board, tmp_path, monkeypatch, capsys):
+    root, _, launched = store
+    monkeypatch.setattr(cli, '_drain_main_red_stale', lambda ev: 'default branch/head superseded')
+    path = _write(tmp_path / 'red.jsonl', _main_red(item=None))
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert 'no mint' in capsys.readouterr().out
+    assert not board.root.exists() and not launched
+    assert not pe.ledger_path(root).with_name('main-red-mints.json').exists()

@@ -5734,6 +5734,21 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
                 continue
             if main_red and ev["item"] is None:
+                # A red that is already green or superseded must not take a daily
+                # mint slot or leave an item no triage job will ever work.
+                try:
+                    stale = _drain_main_red_stale(ev)
+                except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+                    rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts,
+                                         "main-red state UNKNOWN: " + str(error)[:160])
+                    continue
+                if stale:
+                    if not a.dry_run:
+                        pe.settle(a.root, ev, "superseded", time.time(), stale)
+                    counts["superseded"] += 1
+                    print(f"  superseded {label}: {stale}; no mint")
+                    continue
                 from . import main_red_items
                 try:
                     item, disposition = main_red_items.mint(
