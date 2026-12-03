@@ -170,7 +170,10 @@ class SdTracker(BrTracker):
 
     def stranded_read(self, item_id):
         """Exact SDK revision, never the revision-less plate projection."""
-        result = self._bd_for(item_id, 'show', item_id, '--json')
+        # Release reconciliation, dispatch and reviewer reservations use old
+        # transition comments as witnesses. The SDK's last-five default can
+        # hide a landed write; an incomplete window cannot prove absence.
+        result = self._bd_for(item_id, 'show', item_id, '--json', '--all-comments')
         if result.returncode != 0:
             # Keep the store's own reason (bounded): a bare refusal hid why the
             # read failed, and the same read often succeeds a moment later

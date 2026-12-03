@@ -228,7 +228,7 @@ def test_sdk_release_has_revision_and_atomic_comment_and_exact_readback(monkeypa
     assert tracker.release_stranded(row, 'audit') == 'released'
     assert '--if-revision=7' in calls[0] and '--transition-comment=audit' in calls[0]
     assert '--assignee=' in calls[0] and not any(x.startswith('--status') for x in calls[0])
-    assert calls[1] == ('show', 'work-1', '--json')
+    assert calls[1] == ('show', 'work-1', '--json', '--all-comments')
 
 
 @pytest.mark.parametrize('rc,expected', [(4, 'conflict'), (1, None)])

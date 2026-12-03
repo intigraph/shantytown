@@ -38,7 +38,7 @@ def test_exact_native_cas_and_receipt_readback_replay_once(tmp_path):
     assert '--if-revision=4' in calls[0][1]
     assert '--transition-comment=' + assignment_comment(receipt) in calls[0][1]
     assert '--json' in calls[0][1]
-    assert calls[1] == ('work-1', ('show', 'work-1', '--json'))
+    assert calls[1] == ('work-1', ('show', 'work-1', '--json', '--all-comments'))
     assert store.assign(receipt['id'], scope, claim) == assigned
     assert len(calls) == 2
 
@@ -97,7 +97,7 @@ def test_native_supersession_reads_exact_revision_and_never_claims(tmp_path):
     proof = SeedsAssignments(tracker).supersession(store.read(receipt['id']))
     assert proof == dict(receipt=receipt['id'], item='work-1', revision=5,
                          status='open', assignee=None)
-    assert calls == [('work-1', ('show', 'work-1', '--json'))]
+    assert calls == [('work-1', ('show', 'work-1', '--json', '--all-comments'))]
     current['revision'] = receipt['revision']
     with pytest.raises(ReceiptConflict):
         SeedsAssignments(tracker).supersession(store.read(receipt['id']))
@@ -112,4 +112,4 @@ def test_native_prepared_retirement_reads_open_same_revision_without_write(tmp_p
     proof = SeedsAssignments(tracker).supersession(prepared)
     assert proof == prepared_supersession(prepared, current)
     assert proof['kind'] == 'prepared-no-claim'
-    assert calls == [('work-1', ('show', 'work-1', '--json'))]
+    assert calls == [('work-1', ('show', 'work-1', '--json', '--all-comments'))]

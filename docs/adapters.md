@@ -355,6 +355,13 @@ without this method retain `get(id)`. Each observation must be fresh, and an
 incomplete or failed field read propagates before any write. Render caches and
 owner-wide plate projections do not satisfy this mutation-read contract.
 
+Seeds reads that verify transition comments (stranded release reconciliation,
+dispatch receipts and reviewer reservations) explicitly request
+`sd show --all-comments`. Cost receipt reads also request all comments so an older
+digest cannot be hidden by the default comment window and posted again. Routine
+item field reads retain their bounded projection; exact comment receipt reads
+retain their position lookup.
+
 ## Quipu request provenance
 
 The Quipu adapters derive `X-Quipu-Agent`, `-Harness`, `-Model`, `-Session` and
