@@ -1412,6 +1412,8 @@ def reapply_attended_settings(root, name) -> Path | None:
     emitted = body.encode("utf-8")
     tmp.write_bytes(emitted)
     os.replace(tmp, path)
+    from .kit_projection import update as update_projection
+    update_projection(Path(rec["workspace"]), ".claude/settings.local.json")
     rec["kit_settings_sha256"] = hashlib.sha256(emitted).hexdigest()
     write(root, rec)
     return path

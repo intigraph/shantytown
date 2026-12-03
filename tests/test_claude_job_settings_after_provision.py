@@ -64,8 +64,14 @@ def test_provisioning_overwrite_used_to_refuse_the_trust_dialog(job):
 
 def test_reapply_keeps_provisioning_and_restores_the_exact_allowlist(job):
     root, ws, rec = job
-    provision(ws, root, rec)
+    from shantytown.kit_projection import record, read, fingerprint
+    @record
+    def project(card):
+        provision(ws, root, rec)
+    from shantytown.protocols import Agent
+    project(Agent(name=rec["name"], workspace=str(ws)))
     path = eph.reapply_attended_settings(root, rec["name"])
+    assert read(ws)['.claude/settings.local.json'] == fingerprint(ws, '.claude/settings.local.json')
     cfg = json.loads(path.read_text())
     want = eph.attended_settings(rec, unattended=False)["permissions"]
     assert cfg["permissions"]["allow"] == want["allow"]          # provisioning's Bash(*) is gone
