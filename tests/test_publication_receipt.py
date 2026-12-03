@@ -56,3 +56,21 @@ def test_supervisor_verifies_receipt(tmp_path, monkeypatch, forgery):
     else:
         assert receipts.merge(tmp_path, rec['name'], api=api) == 'publication recorded'
         assert eph.read(tmp_path, rec['name'])['publication'] == receipt
+
+
+def test_supervisor_finish_merges_before_reporting(tmp_path, monkeypatch):
+    from shantytown import pr_preflight as preflight
+    rec, receipt, workspace = fixture(tmp_path)
+    receipts.submit(tmp_path, rec['name'], receipt, workspace)
+    monkeypatch.setattr(preflight, 'git', lambda ws, *args:
+                        'https://github.com/owner/repo.git' if args[0] == 'remote' else HEAD)
+    monkeypatch.setattr(preflight, 'github', lambda path: {
+        'number': 7, 'head': {'sha': HEAD, 'ref': receipt['branch'],
+                            'repo': {'full_name': 'owner/repo'}}})
+    monkeypatch.setattr(eph, 'run_end', lambda *args: None)
+    seen = []
+    monkeypatch.setattr(eph, 'notify', lambda record, **kwargs: seen.append(record) or [])
+    eph.finish(tmp_path, rec['name'], 'done', 'verified publication', 'report',
+               persist_event=None, comment=None, schedule_teardown=lambda name: None, now=1)
+    assert seen[0]['publication'] == receipt
+    assert 'publication recorded' in seen[0]['result']['summary']
