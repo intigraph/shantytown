@@ -449,8 +449,10 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 
 ### Public publication text policy
 
-Before publishing to a public GitHub target, PR titles, bodies and all outgoing
-commit messages are checked. Target visibility is read live; unreadable visibility
+Before publishing to a public GitHub target, job-authored PR titles, bodies and
+all outgoing commit messages are checked. Repairs to existing PRs check new commits
+and report pre-existing title/body hits as `WARNING` entries in the publication
+record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
 refuses publication. Private and internal repositories are exempt.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:

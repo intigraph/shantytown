@@ -314,3 +314,55 @@ def test_missing_prefix_does_not_contact_tracker(publication_policy, monkeypatch
     (publication_policy / "shantytown.toml").write_text("[publication.denylist]\nhost = 'example'\n")
     monkeypatch.setattr("shantytown.cli._raw_tracker", lambda args: pytest.fail("unconfigured tracker read"))
     guard.scan([("PR body", "utf8 r2cd")])
+
+
+@pytest.mark.parametrize('visibility', ['public', 'private', 'internal'])
+def test_existing_metadata_warns_without_blocking_clean_commits(repair, visibility):
+    from shantytown import task_publication as pub
+    rec, head, info, run, calls, remote, _ = repair
+    info.update(title='Fix example-private123', body='example-private123\n' + 'a1' * 32)
+    original = dict(info)
+    def gh(path):
+        return {'visibility': visibility} if path == 'repos/o/n' else info
+    result = pub.publish(rec, head, gh=gh, git=run)
+    assert result['verified']
+    assert info == original
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    if visibility == 'public':
+        assert result['warnings'] == [
+            {'level': 'WARNING', 'field': 'PR title', 'class': 'configured-item-id'},
+            {'level': 'WARNING', 'field': 'PR body', 'class': 'configured-item-id'},
+            {'level': 'WARNING', 'field': 'PR body', 'class': 'digest'},
+        ]
+        assert 'example-private123' not in str(result)
+        assert 'a1' * 32 not in str(result)
+    else:
+        assert 'warnings' not in result
+
+
+def test_new_commit_item_still_refused_with_existing_metadata_hits(repair):
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, run, calls, _, _ = repair
+    info['body'] = 'example-old123'
+    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m', 'fix: example-new123').returncode == 0
+    head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
+    def gh(path):
+        return {'visibility': 'public'} if path == 'repos/o/n' else info
+    with pytest.raises(eph.Refused, match='commit .*configured-item-id'):
+        pub.publish(rec, head, gh=gh, git=run)
+    assert not any(c[2] == 'push' for c in calls)
+
+
+@pytest.mark.parametrize('field', ['title', 'body'])
+def test_job_authored_metadata_still_refused(candidate, monkeypatch, field):
+    forge = Forge()
+    def api(path, body=None):
+        if path == f'repos/{REPO}':
+            return {'id': 123, 'full_name': REPO, 'visibility': 'public'}
+        return forge(path, body)
+    monkeypatch.setattr(p, 'git', lambda *args: 'safe commit\0')
+    title, body = ('fix: example-private123', 'Concrete change') if field == 'title' else (
+        'fix: publish', 'example-private123')
+    with pytest.raises(p.Refused, match='PR ' + field + ': configured-item-id'):
+        p.run('unused', REPO, 'main', 'project-new', body, title, [], create=True, api=api)
+    assert not forge.writes

@@ -106,11 +106,22 @@ def publish(rec, head, *, gh, git=_git):
         raise eph.Refused('PR publication binding moved; inspect and re-test before publishing')
     from . import publication_text
     item_exists = publication_text.item_checker()
+    warnings = []
     try:
         if publication_text.public_target(gh, repo):
-            publication_text.scan([("PR title", info.get('title', '')),
-                                   ("PR body", info.get('body') or '')], item_exists=item_exists)
             publication_text.commits(read, tip, head, item_exists=item_exists)
+            # Existing metadata is already public and this repair does not edit it.
+            # Keep cleanup visible without stranding a clean commit-only repair.
+            for field in ("PR title", "PR body"):
+                key = "title" if field == "PR title" else "body"
+                try:
+                    hits = publication_text.findings([(field, info.get(key) or '')],
+                                                     item_exists=item_exists)
+                    kinds = sorted({kind for _, kind, _, _ in hits})
+                except publication_text.Refused:
+                    kinds = ["unreadable"]
+                warnings.extend(dict(level="WARNING", field=field, **{"class": kind})
+                                for kind in kinds)
     except publication_text.Refused as error:
         raise eph.Refused(str(error)) from None
     # Ancestry forbids rewriting history; the explicit old-SHA lease atomically
@@ -132,4 +143,7 @@ def publish(rec, head, *, gh, git=_git):
         raise eph.Refused('publication read-back UNKNOWN; inspect remote before any retry') from None
     if remote.split() != [head, f'refs/heads/{branch}']:
         raise eph.Refused('publication read-back UNKNOWN; inspect remote, never blindly repeat the push')
-    return dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)
+    result = dict(repo=repo, pr=pr, branch=branch, head=head, verified=True)
+    if warnings:
+        result["warnings"] = warnings
+    return result
