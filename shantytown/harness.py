@@ -539,8 +539,10 @@ class ClaudeHarness:
         st_roles = f"ST_ROLES={','.join(card.effective_roles())} "
         st_domain = f"ST_ROLE_DOMAIN={card.domain} " if card.domain else ""
         st_reports = f"ST_REPORTS_TO={card.reports_to} " if card.reports_to else ""
+        # Isolation introduces a noninteractive shell: replace it after setup so
+        # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
@@ -1362,7 +1364,7 @@ class CodexHarness:
         # the role set OPAQUELY (GitHub #37). None of that is Claude Code's; it
         # is how a shantytown agent knows who it is, whatever program it runs.
         launch = (
-            f"{daemon_start}env -u SHANTY_MODEL {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
+            f"{daemon_start}exec env -u SHANTY_MODEL {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
         )
         # NO SECRET REACHES THE SESSION ENVIRONMENT (aegis-6qau3t). This used to
         # read `set -a; . <root>/provision/secrets.env; set +a;` so that codex

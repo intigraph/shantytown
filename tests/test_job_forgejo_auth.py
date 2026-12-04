@@ -423,3 +423,89 @@ def test_non_ephemeral_isolation_preserves_configuration_root(tmp_path, monkeypa
     monkeypatch.setattr(isolated_launch, 'wrap', wrap)
     assert auth.wrap(Agent(name='worker'), 'true', tmp_path, isolate=True) == 'true'
     assert seen == [tmp_path]
+
+
+@pytest.mark.parametrize('program', ['claude', 'codex'])
+@pytest.mark.parametrize('mode', ['plain', 'account', 'forge', 'isolated', 'policy'])
+def test_real_launch_chain_foregrounds_agent(tmp_path, monkeypatch, program, mode):
+    """A live harness hidden behind sh must fail the same check as startup delivery."""
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    from shantytown import harness
+
+    if not shutil.which('tmux') or not shutil.which('bash'):
+        pytest.skip('tmux and bash are required for foreground-process evidence')
+    setup(tmp_path, None)
+    if mode in ('account', 'isolated', 'policy'):
+        with (tmp_path / 'shantytown.toml').open('a') as stream:
+            stream.write('\n[accounts.team]\nharness = "' + program + '"\n'
+                         'model = "model-claude"\ncredential_ref = "env:TEST_ACCOUNT_AUTH"\ndefault = true\n'
+                         '[accounts.team.governor]\nsource = "stub"\nstub_pct = 20\nmax_agents = 2\n'
+                         '[[accounts.team.governor.tier]]\nat = 95\naction = "drain"\n')
+    card = Agent(name='eph-task-123abc', harness=program, workspace=str(tmp_path))
+    marker = tmp_path / 'ready'
+    # A native executable has its own comm, unlike a shebang script. Keep the
+    # harness's real setup/cd/env/exec syntax and substitute only the agent CLI.
+    stub = tmp_path / 'stubagent'
+    shutil.copyfile(sys.executable, stub)
+    stub.chmod(0o700)
+    launch = harness.get(program).launch(card, str(tmp_path / 'settings.json'), root=tmp_path)
+    prefix, separator, _ = launch.partition(' ' + program + ' ')
+    assert separator, launch
+    launch = prefix + ' ' + shlex.join(['PYTHONHOME=' + sys.base_prefix, str(stub), '-c',
+        'import pathlib, time; pathlib.Path(' + repr(str(marker)) + ').touch(); time.sleep(30)'])
+    if mode != 'plain':
+        # Native credential preparation is unrelated to process ownership. The
+        # compound account wrapper itself and both forge entrypoints stay real.
+        prepare = tmp_path / 'prepare'
+        prepare.write_text('#!/bin/sh\nexit 0\n')
+        prepare.chmod(0o700)
+        with monkeypatch.context() as context:
+            context.setattr(sys, 'executable', str(prepare))
+            launch = account_auth.wrap(card, launch, tmp_path)
+    if mode in ('forge', 'isolated', 'policy'):
+        launch = auth.wrap(card, launch, tmp_path, isolate=mode != 'forge')
+    if mode in ('isolated', 'policy'):
+        # Supply only the policy lookup in the child interpreter. Execute the
+        # real CLI, resolver, environment restriction and execve in the pane;
+        # the policy case represents introduction under the already-bound UID.
+        row = (dict(uid=os.geteuid(), home=str(tmp_path), principal=card.name)
+               if mode == 'policy' else None)
+        bootstrap = tmp_path / 'introduce.py'
+        bootstrap.write_text('import runpy\nfrom shantytown import actor_identity\n'
+            + 'actor_identity._policy = lambda *a, **k: ' + repr(row) + '\n'
+            + 'runpy.run_module("shantytown.job_forgejo_auth", run_name="__main__")\n')
+        launch = launch.replace('-m shantytown.job_forgejo_auth', shlex.quote(str(bootstrap)), 1)
+    launch_file = tmp_path / 'launch.sh'
+    launch_file.write_text(launch)
+    with tempfile.TemporaryDirectory(prefix='st-tmux-', dir='/tmp') as socket_dir:
+        base = ['tmux', '-S', socket_dir + '/sock', '-f', '/dev/null']
+        def tmux(*args, **kwargs):
+            return subprocess.run(base + list(args), capture_output=True, text=True,
+                                  timeout=10, **kwargs)
+        try:
+            tmux('new-session', '-d', '-s', 'fixture', 'bash --noprofile --norc -i', check=True)
+            tmux('send-keys', '-t', 'fixture', '-l',
+                 'source ' + shlex.quote(str(launch_file)), check=True)
+            tmux('send-keys', '-t', 'fixture', 'Enter', check=True)
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert marker.exists(), tmux('capture-pane', '-p', '-t', 'fixture').stdout
+            current = tmux('display-message', '-p', '-t', 'fixture', '#{pane_current_command}', check=True)
+            assert current.stdout.strip() == 'stubagent', current.stdout
+            tmux('send-keys', '-t', 'fixture', 'C-c', check=True)
+            # Delivery must still distinguish a terminated agent from a live one.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                current = tmux('display-message', '-p', '-t', 'fixture', '#{pane_current_command}')
+                if current.stdout.strip() != 'stubagent':
+                    break
+                time.sleep(0.05)
+            assert current.stdout.strip() != 'stubagent'
+        finally:
+            tmux('kill-server')

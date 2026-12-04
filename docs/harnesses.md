@@ -786,3 +786,8 @@ composer hides `Working` but the current model footer still advertises
 `tab to queue message`. Idle composers use Enter. A quoted hint in message
 text does not authorize Tab. Queue observation preserves pending custody;
 it is not a delivered-message receipt.
+
+Claude and Codex launch commands replace the launch shell with the agent after
+workspace, account and daemon preparation. This keeps the agent visible as the
+pane foreground process through credential and identity-isolation wrappers;
+resolved forge credentials still travel only in the execution environment.
