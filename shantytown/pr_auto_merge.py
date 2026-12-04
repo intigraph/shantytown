@@ -50,6 +50,8 @@ def observe(repo, pr, head, *, run, node_id, branch):
             or (not node["isInMergeQueue"] and entry is not None)):
         raise eph.Refused("auto-merge queue read-back is inconsistent")
     if node["isInMergeQueue"]:
+        if entry.get("state") == "UNMERGEABLE":
+            raise eph.Refused("auto-merge queue entry is UNMERGEABLE")
         return "enqueued", eph.merge_outcome(node, repo, pr, head)[1] + f"; entry {entry_id}"
     request = node.get("autoMergeRequest")
     if request is not None and (not isinstance(request, dict)
@@ -304,3 +306,31 @@ def _enable(repo, pr, head, *, read_back, run, dry_run):
     if state == "unarmed":
         raise eph.Refused(line + "; exit 0 alone does not prove admission")
     return state, line
+
+
+def dropped_arm(repo, pr, head, *, gh):
+    """Require fresh ready/green evidence before reopening a settled admission.
+
+    The ordinary arm path still rechecks every gate and pins the mutation.
+    """
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    labels = info.get("labels")
+    if (info.get("number") != pr or (info.get("head") or {}).get("sha") != head
+            or info.get("state") != "open" or info.get("draft") is not False
+            or info.get("merged") is True or "auto_merge" not in info
+            or info["auto_merge"] is not None or info.get("mergeable_state") != "clean"
+            or not isinstance(labels, list)
+            or any(not isinstance(x, dict) or not isinstance(x.get("name"), str)
+                   or x["name"].casefold() in {"hold", "do-not-merge"} for x in labels)):
+        return False
+    status = gh(f"repos/{repo}/commits/{head}/status")
+    checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
+    runs = checks.get("check_runs")
+    return (status.get("sha") == head
+            and (status.get("state") == "success" or status.get("total_count") == 0)
+            and isinstance(runs, list) and type(checks.get("total_count")) is int
+            and checks["total_count"] == len(runs) and len(runs) < 100
+            and bool(runs or status.get("total_count"))
+            and all(isinstance(c, dict) and c.get("head_sha") == head
+                    and c.get("status") == "completed"
+                    and c.get("conclusion") in {"success", "neutral", "skipped"} for c in runs))

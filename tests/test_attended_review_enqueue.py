@@ -142,7 +142,7 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     path.write_text(text + '\n')
     monkeypatch.setattr(cli, '_gh_json', lambda path: (native.gh(path) if '/pulls/' not in path else native.reviews if '/reviews?' in path
                                                        else native.changed if path.endswith('/files?per_page=100&page=1')
-                                                       else [] if '/files?per_page=100&page=' in path else native.info))
+                                                       else [] if '/files?per_page=100&page=' in path else {**native.info, 'auto_merge': native.node['autoMergeRequest']}))
     if fault == 'command-unset':
         assert _st(root, '--ephemeral', '--job', 'review', '--item', 'it-1',
                    '--repo', 'o/n', '--pr', '3') == cli.REFUSED
