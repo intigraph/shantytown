@@ -562,3 +562,46 @@ def test_unsafe_overlap_path_is_not_published(candidate, tmp_path, monkeypatch):
     assert result["created"] and result["draft"] is False
     assert forge.comments == []
     assert any("Overlap comment not recorded" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("forgejo", [False, True])
+@pytest.mark.parametrize("status", [None, 404, 422, 403])
+@pytest.mark.parametrize("failed_ref", ["topic/fix", "main"])
+def test_candidate_branch_resolution(monkeypatch, tmp_path, forgejo, status, failed_ref):
+    calls = []
+    class FakeForgejo(p.ForgejoAPI):
+        def __init__(self):
+            pass
+        def __call__(self, path):
+            return request(path)
+    def request(path):
+        calls.append(path)
+        endpoint = "branches" if forgejo else "commits"
+        assert path.startswith(f"repos/{REPO}/{endpoint}/")
+        if path.endswith("topic%2Ffix" if failed_ref == "topic/fix" else "/main") and status:
+            error = p.ForgejoError if forgejo else p.GitHubError
+            raise error("GET", path, 1, status, "rejected")
+        sha = HEAD if path.endswith("topic%2Ffix") else BASE
+        return {"commit": {"id": sha}} if forgejo else {"sha": sha}
+    monkeypatch.setattr(p, "verify_origin", lambda *a: None)
+    monkeypatch.setattr(p, "require_clean_source", lambda *a: None)
+    def git(checkout, *args):
+        return {"symbolic-ref": "topic/fix", "rev-parse": HEAD,
+                "diff": "file.py\0"}.get(args[0], "")
+    monkeypatch.setattr(p, "git", git)
+    api = FakeForgejo() if forgejo else request
+    if status:
+        absent = status == 404 or (not forgejo and status == 422)
+        if absent:
+            name = "Forgejo" if forgejo else "GitHub"
+            with pytest.raises(p.Refused, match=f"{name} has no branch {failed_ref}"):
+                p.candidate(tmp_path, REPO, "main", api)
+        else:
+            with pytest.raises(p.GitHubError) as error:
+                p.candidate(tmp_path, REPO, "main", api)
+            assert error.value.status == status
+    else:
+        result = p.candidate(tmp_path, REPO, "main", api)
+        assert result["head"] == HEAD and result["base"] == BASE
+        assert result["files"] == ["file.py"]
+        assert calls[-1].endswith("/main")
