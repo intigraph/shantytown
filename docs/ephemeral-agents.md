@@ -516,6 +516,8 @@ one repair of the job’s own unpublished commit, followed by focused tests and
 one publication retry; it never permits rewriting an existing PR commit.
 Provisioning adds local Git exclusions for injected kit paths so clean-tree
 validation ignores those files while tracked source changes remain visible.
+Teardown separately inspects ignored `.work/` files and preserves unfinished
+work beside the projection receipt.
 
 Protected alert-triage jobs retain read-only permissions.
 

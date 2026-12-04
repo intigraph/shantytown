@@ -3480,6 +3480,22 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     or any commit past base is the agent's output: keep it. Uncertain = keep."""
     from .kit_projection import RECEIPT, read as read_projection
 
+    # Clean-tree validation excludes launcher scratch, but teardown must still
+    # preserve unfinished work beside the projection receipt in that directory.
+    ignored = git("-C", str(dest), "ls-files", "--others", "--ignored",
+                  "--exclude-standard", "-z", "--", ".work/")
+    if ignored.returncode != 0:
+        return True
+    for name in ignored.stdout.split("\0"):
+        if not name:
+            continue
+        if name != RECEIPT:
+            return True
+        try:
+            read_projection(dest)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return True
+
     # Inspect individual files so the projection receipt cannot hide real work
     # beside it under a collapsed `.work/` directory entry.
     status = git("-C", str(dest), "status", "--porcelain", "--untracked-files=all")
