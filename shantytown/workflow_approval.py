@@ -53,8 +53,10 @@ def workflow_files(repo, pr, info, gh):
 
 
 def approve(root, value, head, *, actor, role_of, gh, verdict,
-            run=subprocess.run, dry_run=False):
-    """Only a verified caller supplied by the CLI can reach this attended lane."""
+            run=subprocess.run, dry_run=False, identity_mode="verified"):
+    """The CLI resolves identity; this lane always requires a named manager."""
+    if identity_mode not in {"verified", "compat-unverified"}:
+        raise eph.Refused("workflow approval identity mode is unproved")
     eph.authority(actor, role_of, require_verified=True, admit=eph.JOB_MANAGERS)
     repo, pr = target(value, head)
     path = f'repos/{repo}/pulls/{pr}'
@@ -116,16 +118,18 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
         def record(outcome, **fields):
             with ledger.open('a') as stream:
                 stream.write(json.dumps(dict(repo=repo, pr=pr, head=head, actor=actor,
-                                            at=time.time(), outcome=outcome, **fields)) + '\n')
+                                            at=time.time(), outcome=outcome, identity_mode=identity_mode, **fields)) + '\n')
                 stream.flush()
                 os.fsync(stream.fileno())
         def observe():
             return auto.observe(repo, pr, head, run=run, node_id=node, branch=branch)
         state, receipt = observe()
+        # Keep caller assurance visible in both the returned and lifecycle receipts.
+        receipt = f'{receipt}; identity_mode={identity_mode}'
         if prior and state not in {'enqueued', 'auto-merge', 'merged'}:
             raise eph.Refused('previous approval exists; admission is now unproved; no retry')
         if dry_run:
-            return 'dry-run', f'would approve workflow change at {head}'
+            return 'dry-run', f'would approve workflow change at {head}; identity_mode={identity_mode}'
         if any(r['outcome'] == 'commented' for r in prior):
             return state, receipt
         if any(r['outcome'] == 'commenting' for r in prior):
@@ -134,14 +138,17 @@ def approve(root, value, head, *, actor, role_of, gh, verdict,
             # Persist intent before the effect; an uncertain reply never grants a retry.
             record('approving')
             state, receipt = auto._enable(repo, pr, head, read_back=observe, run=run, dry_run=False)
+            receipt = f'{receipt}; identity_mode={identity_mode}'
         if not any(r['outcome'] == 'armed' for r in prior):
             record('armed', state=state, receipt=receipt)
         event = dict(event_id=pr_events.event_id(repo, pr, head, 'auto-merge'),
                      repo=repo, pr=pr, head=head, job='auto-merge', item=None)
         pr_events.settle(root, event, 'admitted', time.time(), receipt)
         record('commenting')
+        approval = ('approved (unverified caller identity)' if identity_mode == 'compat-unverified'
+                    else 'approved')
         comment = run(['gh', 'api', f'repos/{repo}/issues/{pr}/comments', '-f',
-                       f'body=workflow change approved for the merge queue at {head}'],
+                       f'body=workflow change {approval} for the merge queue at {head}'],
                       capture_output=True, text=True, timeout=60)
         if comment.returncode:
             raise eph.Refused('approval armed and recorded; public comment delivery unproved')

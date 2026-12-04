@@ -4757,10 +4757,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_drain_events(a)
         if getattr(a, "approve_workflow", None):
             from . import workflow_approval
-            actor = _spawn_actor(require_verified=True)
+            from .actor_identity import authenticated_actor, IdentityError
+            try:
+                verified = authenticated_actor()
+            except IdentityError:
+                raise eph.Refused("workflow approval requires a verified protected UID identity") from None
+            actor = verified or os.environ.get("SHANTY_AGENT") or None
+            identity_mode = "verified" if verified else "compat-unverified"
             state, receipt = workflow_approval.approve(
                 a.root, a.approve_workflow, a.head, actor=actor, role_of=role_of,
-                gh=_gh_json, verdict=lambda repo, pr, node, head:
+                identity_mode=identity_mode, gh=_gh_json, verdict=lambda repo, pr, node, head:
                     _spawn_verdict_approval(a, repo, pr, node, head), dry_run=a.dry_run)
             print("  " + receipt)
             return OK
