@@ -49,7 +49,7 @@ def validate(kind: str, arg: str) -> None:
     elif kind == "release":
         repo, sep, tag = arg.rpartition("@")
         if not sep or not _REPO.fullmatch(repo) or not _TAG.fullmatch(tag):
-            raise ValueError("release:<owner>/<repo>@<tag> needs a GitHub repository and a tag")
+            raise ValueError("release:<owner>/<repo>@<tag> needs a forge repository and a tag")
     elif kind == "installed":
         version = _INSTALLED.fullmatch(arg)
         # Long bare hex/digit strings must not become enormous semver majors.

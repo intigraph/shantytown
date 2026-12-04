@@ -1,4 +1,4 @@
-"""Review completion hands the CI wait to GitHub, without a merge agent."""
+"""Review completion hands the CI wait to forge, without a merge agent."""
 from __future__ import annotations
 
 import json
@@ -58,7 +58,7 @@ def observe(repo, pr, head, *, run, node_id, branch):
             or not isinstance(request.get("enabledAt"), str) or not request["enabledAt"]):
         raise eph.Refused("auto-merge enabled read-back is incomplete")
     if request is not None:
-        return "auto-merge", f"auto-merge enabled for {repo}#{pr}@{head}; waiting on GitHub requirements"
+        return "auto-merge", f"auto-merge enabled for {repo}#{pr}@{head}; waiting on forge requirements"
     return "unarmed", f"{repo}#{pr}@{head}: auto-merge is not enabled"
 
 
@@ -301,7 +301,7 @@ def _enable(repo, pr, head, *, read_back, run, dry_run):
         state, line = read_back()
         if state != "unarmed":
             return state, line + "; reconciled after nonzero command result"
-        raise eph.Refused("GitHub refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
+        raise eph.Refused("forge refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
     state, line = read_back()
     if state == "unarmed":
         raise eph.Refused(line + "; exit 0 alone does not prove admission")

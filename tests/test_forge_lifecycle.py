@@ -101,3 +101,18 @@ def test_drain_routes_forgejo_landing_without_github(store, monkeypatch, tmp_pat
 
 
 from test_ephemeral import store  # noqa: E402, F401
+
+
+def test_lifecycle_uses_neutral_url_and_refuses_missing_configuration(monkeypatch):
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'https://legacy.example')
+    assert lifecycle.api({'forge': 'forgejo'}, None).host == 'forge.example'
+    monkeypatch.delenv('SHANTY_FORGE_URL')
+    monkeypatch.delenv('SHANTY_FORGEJO_URL')
+    with pytest.raises(eph.Refused, match='forge lifecycle requires SHANTY_FORGE_URL'):
+        lifecycle.api({'forge': 'forgejo'}, None)
+
+
+def test_request_forge_retains_configured_kind_without_checkout(monkeypatch):
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    assert cli._request_forge(eph.Request('task', 'item-1', forge='forgejo')) == 'forgejo'

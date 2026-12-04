@@ -37,14 +37,14 @@ class Indeterminate(Refused):
 class GitHubError(Refused):
     """A failed `gh api` call, with the call, exit status, HTTP status and a
     redacted stderr tail. aegis-za4f.15: two jobs stranded committed work behind
-    an opaque "GitHub API failed; outcome unverified" that named no call and no
+    an opaque "forge API failed; outcome unverified" that named no call and no
     status, so nobody could tell an unpushed branch (commits/<ref> 404/422) from
     missing job credentials (gh exits 4) from a real outage."""
 
     def __init__(self, method, path, returncode, status, stderr):
         self.method, self.path, self.returncode = method, path, returncode
         self.status, self.stderr = status, stderr
-        super().__init__(f"GitHub API failed: {method} {path} -> exit {returncode}, "
+        super().__init__(f"forge API failed: {method} {path} -> exit {returncode}, "
                          f"HTTP {status if status is not None else 'none'}"
                          + (f"; stderr: {stderr}" if stderr else "")
                          + "; outcome unverified")
@@ -84,15 +84,12 @@ def github(path, body=None, *, method=None):
     try:
         return json.loads(result.stdout)
     except ValueError as error:
-        raise Refused("GitHub returned invalid JSON") from error
+        raise Refused("forge returned invalid JSON") from error
 
 
 class ForgejoError(GitHubError):
-    def __str__(self):
-        return super().__str__().replace("GitHub", "Forgejo")
-
     def detail(self):
-        return {"call": f"Forgejo {self.method} {self.path}",
+        return {"call": f"forge {self.method} {self.path}",
                 "http_status": self.status, "stderr": self.stderr}
 
 
@@ -117,7 +114,7 @@ class ForgejoAPI:
                 raise Refused("SHANTY_FORGE_HOST_ALIASES requires exact hostnames without ports or wildcards")
         # Aliases authorize origin identity only; requests retain the configured base.
         if host.lower() not in [urlsplit(self.base).hostname, *aliases]:
-            raise Refused("Forgejo API URL does not match origin host")
+            raise Refused("forge API URL does not match origin host")
 
     def __call__(self, path, body=None, *, method=None, raw=False):
         parsed = urlsplit(path)
@@ -142,13 +139,13 @@ class ForgejoAPI:
                 if raw:
                     data = response.read(4 * 1024 * 1024 + 1)
                     if len(data) > 4 * 1024 * 1024:
-                        raise Refused("Forgejo diff exceeds read bound; response UNKNOWN")
+                        raise Refused("forge diff exceeds read bound; response UNKNOWN")
                     return data.decode('utf-8')
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            raise ForgejoError(request.method, path, 1, error.code, "Forgejo request rejected") from None
+            raise ForgejoError(request.method, path, 1, error.code, "forge request rejected") from None
         except (ValueError, OSError) as error:
-            raise Refused("Forgejo response unverified: " + type(error).__name__) from None
+            raise Refused("forge response unverified: " + type(error).__name__) from None
 
 
 def canonical_identity(api, repo):
@@ -303,11 +300,11 @@ def verify_origin(checkout, repo, api):
     parsed = parse_remote(git(checkout, "remote", "get-url", "origin"))
     if isinstance(api, ForgejoAPI):
         if parsed != (api.host, *repo.split("/")):
-            raise Refused("candidate origin does not match requested Forgejo repository")
+            raise Refused("candidate origin does not match requested forge repository")
         return
     if parsed == ("github.com", *repo.split("/")):
         return
-    fix = ("candidate origin does not match the requested GitHub repository; "
+    fix = ("candidate origin does not match the requested forge repository; "
            "stack mapping and redirect must both be verified; use: git -C "
            + shlex.quote(str(checkout)) + " remote set-url origin "
            + shlex.quote(f"https://github.com/{repo}.git"))
@@ -455,7 +452,7 @@ def candidate(checkout, repo, base, api):
         # definite answer: the branch is not on the remote.
         if error.status in (404, 422):
             raise Refused("push the exact candidate branch and fetch its base before "
-                          f"preflight (GitHub has no branch {head_ref})") from error
+                          f"preflight (forge has no branch {head_ref})") from error
         raise
     base_sha = api(f"repos/{repo}/commits/{quote(base, safe='')}").get("sha")
     if head != remote_head or not isinstance(base_sha, str):
@@ -598,7 +595,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     if isinstance(api, ForgejoAPI):
         try:
             if pr_lineage.declarations(body):
-                raise Refused("predecessor retirement is not supported on Forgejo")
+                raise Refused("predecessor retirement is not supported by this forge adapter")
         except pr_lineage.LineageError as error:
             raise Refused(str(error)) from error
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
@@ -721,7 +718,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
 def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None):
     """aegis-c01c.7: `<PR> aegis:authoredByAgent "<agent>"` in Quipu right after a
     crew PR is created, so chaski and the guarded merge can tell the author
-    agent from a reviewer when every PR comes from one GitHub account.
+    agent from a reviewer when every PR comes from one forge account.
 
     Best-effort and never fatal: the PR exists either way. Without the fact a
     verdict's own authorAgent is the only source, and an unknown author agent

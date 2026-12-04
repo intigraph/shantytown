@@ -2153,7 +2153,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="work track for queue shares ([ephemeral.track_shares]; default roadmap)")
     # dest is NOT `repo`: the top-level --repo is the tracker store directory.
     sp.add_argument("--repo", dest="pr_repo", default=None, metavar="OWNER/NAME",
-                    help="GitHub repository the job works on")
+                    help="forge repository the job works on")
     sp.add_argument("--pr", type=int, default=None, help="pull request number")
     sp.add_argument("--checkout", type=Path, default=None,
                     help="local shared checkout to cut the worktree from "
@@ -2259,7 +2259,7 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument('--resume-at', default=None, metavar='ISO8601',
                     help='dated stopped-owner ownership exemption (timezone required)')
     st.add_argument("--reason", default="", metavar="TEXT",
-                    help="why, recorded with the stop (GitHub #29). A deliberate "
+                    help="why, recorded with the stop. A deliberate "
                          "stop is INTENT, not a fault: `st crew` and the "
                          "administrator's drain report it as such instead of "
                          "demanding a re-dispatch. It also removes the launch "
@@ -4033,9 +4033,9 @@ def _request_forge(req):
     if remote and remote[0].lower() not in ("github.com", "www.github.com"):
         if "/".join(remote[1:]).lower() != (req.repo or "").lower():
             from .ephemeral import Refused
-            raise Refused("Forgejo checkout repository mismatch")
+            raise Refused("forge checkout repository mismatch")
         return "forgejo"
-    return "github"
+    return "github" if remote else req.forge
 
 
 def _spawn_task_publication_binding(rec):
@@ -4140,9 +4140,9 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     if rec.get("forge") == "forgejo":
         try:
             result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
-            return result.get("html_url", ""), "Forgejo verdict comment posted"
+            return result.get("html_url", ""), "forge verdict comment posted"
         except (ValueError, OSError) as error:
-            return "", "Forgejo verdict comment acknowledgement UNKNOWN: " + type(error).__name__
+            return "", "forge verdict comment acknowledgement UNKNOWN: " + type(error).__name__
     try:
         r = run(["gh", "pr", "comment", str(int(rec["pr"])), "--repo", str(rec["repo"]),
                  "--body-file", "-"], input=body, capture_output=True, text=True, timeout=60)
@@ -4479,7 +4479,7 @@ def _spawn_checkout(rec) -> Path | None:
 
 
 def _spawn_forge_refusal(req) -> str:
-    """Refuse a GitHub-only job (review/merge) whose --repo lives on another
+    """Refuse an adapter-specific job (review/merge) whose --repo lives on another
     forge, before anything is cut or launched (aegis-maw). The forge is read
     from the origin of the checkout the job would be cut from; no checkout or
     no origin is CANNOT TELL and admits, as before this check existed."""
@@ -4516,7 +4516,7 @@ def _spawn_checkout_refusal(req) -> str:
 
 
 def _forge_full_name(slug: str) -> str | None:
-    """The forge's canonical owner/name for a GitHub slug, or None when it
+    """The forge's canonical owner/name for a forge slug, or None when it
     cannot tell. Quiet: the checkout check's refusal already says when the
     forge could not answer, so a note per remote would only repeat it."""
     try:
@@ -5092,7 +5092,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if refusal := _spawn_forge_refusal(req):
             raise eph.Refused(refusal)
         if req.job == "merge":
-            raise eph.Refused("merge jobs are retired; a successful review enables GitHub auto-merge")
+            raise eph.Refused("merge jobs are retired; a successful review enables forge auto-merge")
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
             info = _gh_json(f"repos/{req.repo}/pulls/{req.pr}")
@@ -6229,7 +6229,7 @@ def _spawn_drain(a, policy) -> int:
         with eph.lock(a.root):
             for ticket in eph.tickets(a.root):
                 if ticket.get("job") == "merge":
-                    eph.drop(a.root, ticket["id"], "merge jobs retired; GitHub auto-merge owns CI wait", time.time())
+                    eph.drop(a.root, ticket["id"], "merge jobs retired; forge auto-merge owns CI wait", time.time())
     if a.dry_run:
         free = max(0, policy.max_agents - len(eph.live(a.root)))
         queued = eph.tickets(a.root)
