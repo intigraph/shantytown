@@ -73,7 +73,7 @@ repository identity change during preflight also refuses before POST. A lost or
 malformed response after POST is first read back: one open PR for the candidate
 head with the exact head and base SHAs is reported as created. Otherwise it
 remains UNKNOWN (exit 2, `created: null`) and is reported on stderr as well as
-JSON stdout. A 4xx rejection of the create (other than 408/429) is a definite
+JSON stdout. On GitHub, a 4xx rejection of the create (other than 408/429) is a definite
 refusal. Inspect the canonical repository for the exact PR before retrying; the
 command never automatically repeats a create. Every failed `gh api` call is named
 in the refusal and in the JSON `github` field (call, exit, HTTP status, redacted
@@ -167,7 +167,12 @@ wildcards, ports, URLs and empty entries are refused. An unset or empty list
 requires the origin and API host to match. Aliases never become request targets:
 API calls and credentials go only to `SHANTY_FORGE_URL`, and redirects are refused.
 Repository identity, published head/base and duplicate PR
-checks still apply; create responses must name the candidate SHA and forge URL.
+checks still apply. After every self-hosted forge create attempt, the command lists
+open PRs and reads matching branch details back. Exactly one PR must match the
+candidate repository, branch, head SHA, base branch and SHA, and forge URL.
+This read-back supplies the PR number and URL for the job publication receipt,
+even when the create response is malformed. Missing or ambiguous evidence stays
+UNKNOWN; the command never retries the create automatically.
 Unknown overlap coverage remains advisory. Only explicit `--draft` adds the
 self-hosted forge `WIP:` title prefix. Predecessor
 retirement trailers currently require GitHub and refuse on self-hosted forge.

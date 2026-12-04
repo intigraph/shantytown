@@ -224,7 +224,10 @@ def automation(pull):
 
 def candidate_prs(api, repo, head_ref):
     """Separate duplicate-write check; no file/overlap coverage required."""
-    rows = pages(api, f"repos/{repo}/pulls?state=open&head={quote(repo.split('/')[0] + ':' + head_ref, safe='')}")
+    path = f"repos/{repo}/pulls?state=open"
+    if not isinstance(api, ForgejoAPI):
+        path += "&head=" + quote(repo.split("/")[0] + ":" + head_ref, safe="")
+    rows = pages(api, path)
     found = []
     for row in rows:
         try:
@@ -549,6 +552,19 @@ def _read_back_created(api, repo, candidate):
     None. Any read-back failure or ambiguity is None: the caller stays UNKNOWN."""
     try:
         numbers = candidate_prs(api, repo, candidate["head_ref"])
+        if isinstance(api, ForgejoAPI):
+            matches = []
+            for number in numbers:
+                detail = api(f"repos/{repo}/pulls/{number}")
+                if (_created_matches(detail, repo, candidate, api)
+                        and detail.get("state") == "open"
+                        and detail["head"].get("ref") == candidate["head_ref"]
+                        and isinstance(detail["head"].get("repo"), dict)
+                        and detail["head"]["repo"].get("full_name") == repo
+                        and detail["base"].get("ref") == candidate["base_ref"]
+                        and detail["number"] == number):
+                    matches.append(detail)
+            return matches[0] if len(matches) == 1 else None
         if len(numbers) != 1:
             return None
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
@@ -690,7 +706,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                                             "head": first_candidate["head_ref"],
                                             "base": base, "draft": draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
-        if isinstance(error, GitHubError) and error.status is not None \
+        if not isinstance(api, ForgejoAPI) and isinstance(error, GitHubError) and error.status is not None \
                 and 400 <= error.status < 500 and error.status not in (408, 429):
             # GitHub rejected the request itself (validation, permission): nothing
             # was created, and the call/status/stderr say why.
@@ -703,6 +719,11 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             raise Indeterminate(f"create outcome unknown ({error}); read-back found no "
                                 "verified PR for this head; inspect remote PR before "
                                 "retrying") from error
+    else:
+        if isinstance(api, ForgejoAPI):
+            # A committed create can have an unusable response. Bind success
+            # and its publication receipt to remote evidence even after a 201.
+            result = _read_back_created(api, repo, first_candidate)
     # Every field is still untrusted JSON after a successful POST. A non-object
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
