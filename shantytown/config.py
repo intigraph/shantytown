@@ -199,6 +199,7 @@ class Ephemeral:
     # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
     # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
     # stopped before publishing. A repo or job with no entry keeps `limits`.
+    # Each repo may also opt in to committed skill files with writable_tracked.
     repo_limits: dict = field(default_factory=dict)
     # aegis-za4f.3: a ticket queued longer than this is reported to the
     # administrator and on its item, once, by the tend reap sweep. It stays
@@ -1497,9 +1498,18 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     for repo, jobs in repo_limits.items():
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not isinstance(jobs, dict):
             raise ConfigError(f"{path}: [ephemeral.repo_limits] keys are \"owner/name\" tables, got {repo!r}")
-        _refuse_unknown(path, f"ephemeral.repo_limits.{repo}", jobs, set(EPHEMERAL_JOBS))
+        _refuse_unknown(path, f"ephemeral.repo_limits.{repo}", jobs,
+                        set(EPHEMERAL_JOBS) | {"writable_tracked"})
         parsed_repo_limits[repo] = {}
+        if "writable_tracked" in jobs:
+            from .job_writable_tracked import validate_prefixes
+            try:
+                parsed_repo_limits[repo]["writable_tracked"] = validate_prefixes(jobs["writable_tracked"])
+            except ValueError as exc:
+                raise ConfigError(f"{path}: ephemeral.repo_limits.{repo}.writable_tracked: {exc}") from exc
         for job, bounds in jobs.items():
+            if job == "writable_tracked":
+                continue
             if not isinstance(bounds, dict):
                 raise ConfigError(f"{path}: [ephemeral.repo_limits.\"{repo}\".{job}] must be a table")
             _refuse_unknown(path, f"ephemeral.repo_limits.{repo}.{job}", bounds,

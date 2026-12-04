@@ -569,6 +569,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
 
     if profile is not None:
         record["agent_type"] = profile
+    if prefixes := (getattr(policy, "repo_limits", {}).get(req.repo or "", {})
+                    .get("writable_tracked", [])):
+        record["writable_tracked"] = list(prefixes)
     return record
 
 
@@ -1704,6 +1707,11 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
             roots.append(extra)
     if short := job_tmpdir(rec):
         roots.append(str(short))
+    from .job_writable_tracked import writable_files
+    try:
+        roots.extend(writable_files(rec.get("workspace"), rec.get("writable_tracked", [])))
+    except (ValueError, OSError) as exc:
+        raise Refused(str(exc)) from exc
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]

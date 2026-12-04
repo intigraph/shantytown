@@ -1931,6 +1931,28 @@ max_turns = 80
 Keys must be `owner/name`, job types must be known, and values must be integers >= 1;
 anything else refuses at load.
 
+### Tracked skill generator output
+
+Repositories whose generators update committed skills can opt in to individual
+file write access for attended Codex source jobs:
+
+```toml
+[ephemeral.repo_limits."owner/repository"]
+writable_tracked = [".agents/skills/"]
+```
+
+`writable_tracked` defaults to an empty list. Entries must be directory prefixes
+under `.agents/skills/`, with a trailing slash; a narrower skill directory is
+also accepted. The controller binds the declaration to the repository's job
+record and expands it in that job's own worktree when creating its sandbox.
+Only existing regular files committed in `HEAD` become individual writable
+roots. Symlinks, symlinked parents, hard links, directories, newly staged files,
+untracked files and new paths receive no allowance. Hooks, settings and other
+paths outside `.agents/skills/` retain their existing protection. No directory
+is opened for file creation, so generators must update existing files in place
+rather than replace them by renaming a temporary file. A changed declaration
+requires a new job; an existing job's sandbox is never widened.
+
 ## Unobserved Codex job start (aegis-js1)
 
 A Codex job launch whose first submission ends "not observed; ... body was not
