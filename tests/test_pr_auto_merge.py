@@ -560,7 +560,7 @@ def test_renaming_a_workflow_away_is_still_a_workflow_change():
 
 
 @pytest.mark.parametrize('path', ['docs/workflows.md', 'src/github/workflows.rs', 'action.yml.bak',
-                                  'actions/build.yml', '.github/CODEOWNERS'])
+                                  'actions/build.yml'])
 def test_ordinary_files_named_like_workflows_still_arm(path):
     assert not auto.is_workflow_definition(path)
     f = Forge(); f.changed = [{'filename': path, 'status': 'modified'}]

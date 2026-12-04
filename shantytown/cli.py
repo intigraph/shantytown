@@ -5911,9 +5911,9 @@ def _spawn_drain_events(a) -> int:
                     else:
                         _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
                     print("  " + receipt)
-                    if _state == "approved-waiting":
+                    if _state in {"approved-waiting", "awaiting-lead-approval"}:
                         if not a.dry_run:
-                            pe.settle(a.root, ev, "approved-waiting", time.time(), receipt)
+                            pe.settle(a.root, ev, _state, time.time(), receipt)
                         counts["pending"] += 1
                         continue  # neither admitted nor a TTL-expiring refusal
                     if _state not in {"auto-merge", "enqueued", "merged", "dry-run"}:

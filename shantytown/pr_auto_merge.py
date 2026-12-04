@@ -237,6 +237,17 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             raise eph.Refused("the PR head moved while reading release files")
         if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
             raise eph.Refused("the PR base moved while reading release files")
+    from . import workflow_approval
+    try:
+        workflow_change = workflow_approval.workflow_files(repo, pr, info, gh, require=False)
+    except eph.Refused as error:
+        raise eph.Refused('workflow-definition guard: ' + str(error)) from error
+    if workflow_change:
+        if root is None:
+            workflow_definition_guard(repo, pr, head, info, gh)
+        return workflow_approval.awaiting(
+            root, repo, pr, head, gh=gh, verdict=lambda *args: verdict,
+            run=run, dry_run=dry_run)
     workflow_definition_guard(repo, pr, head, info, gh)
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
                                   repo=repo, release_files=release_files, release_bots=bots):
