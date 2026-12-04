@@ -2132,8 +2132,14 @@ A lead or administrator can approve one PR that touches `.github/` with:
 st agent spawn --approve-workflow owner/repository#123 --head <full-40-hex-sha>
 ```
 
-The command requires a protected, verified caller identity with the lead or
-administrator role. Anonymous shells, workers and ephemeral jobs are refused.
+With a protected identity policy installed, the command requires a verified caller
+identity with the lead or administrator role; authentication failure always refuses.
+On hosts without an identity policy, compatibility resolution admits a named caller
+whose crew card has the lead or administrator role. Receipts and private ledger
+records mark this as `identity_mode=compat-unverified` (compat-mode, unverified),
+while authenticated approvals carry `identity_mode=verified`. Compatibility approval
+comments say `approved (unverified caller identity)` without naming the caller.
+Anonymous shells, workers and ephemeral jobs are refused in both modes.
 It independently verifies the open, internal, non-draft PR, its complete changed
 files (including rename sources), exact head, absence of `hold` or `do-not-merge`,
 and a satisfied non-author signed review verdict for that head. Review policy

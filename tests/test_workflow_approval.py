@@ -51,6 +51,7 @@ def test_approval_enqueues_once_and_audits_private_identity_public_head(tmp_path
     records = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert [r['outcome'] for r in records] == ['approving', 'armed', 'commenting', 'commented']
     assert records[1]['actor'] == 'manager' and records[1]['head'] == HEAD
+    assert all(r['identity_mode'] == 'verified' for r in records)
     assert 'manager' not in str(f.comments)
     assert f.comments[0][-1] == f'body=workflow change approved for the merge queue at {HEAD}'
     assert 'admitted' in (eph.ledger_dir(tmp_path) / 'pr-events.jsonl').read_text()
@@ -156,9 +157,11 @@ def test_cli_routes_explicit_approval_with_protected_identity(store, monkeypatch
     from shantytown import cli
     root, panes, _ = store
     calls = []
+    real_approve = workflow.approve
     def approve(root_arg, target, head, **kwargs):
         assert root_arg == root and target == 'o/n#7' and head == HEAD
         assert kwargs['actor'] == 'boss' and kwargs['role_of']('boss') == 'administrator'
+        assert kwargs['identity_mode'] == 'verified'
         calls.append(target)
         return 'enqueued', 'verified receipt'
     monkeypatch.setattr(workflow, 'approve', approve)
@@ -166,6 +169,7 @@ def test_cli_routes_explicit_approval_with_protected_identity(store, monkeypatch
                      'o/n#7', '--head', HEAD]) == cli.OK
     assert calls == ['o/n#7']
     panes.verified_actor = None
+    monkeypatch.setattr(workflow, 'approve', real_approve)
     assert cli.main(['--root', str(root), 'agent', 'spawn', '--approve-workflow',
                      'o/n#7', '--head', HEAD]) == cli.REFUSED
     assert len(calls) == 1
@@ -183,3 +187,65 @@ def test_lost_comment_is_not_posted_twice(tmp_path):
                          gh=f.gh, run=run, verdict=lambda *args: f.proof)
     with pytest.raises(eph.Refused, match='public comment delivery unproved'): f.approve(tmp_path)
     assert len(f.calls) == len(f.comments) == 1
+
+
+@pytest.mark.parametrize('role', ['lead', 'administrator'])
+def test_compat_approval_labels_every_receipt(tmp_path, role):
+    f = WorkflowForge()
+    state, receipt = workflow.approve(
+        tmp_path, 'o/n#7', HEAD, actor='manager', role_of=lambda _: role,
+        gh=f.gh, run=f.run, verdict=lambda *args: f.proof,
+        identity_mode='compat-unverified')
+    assert state == 'enqueued' and 'identity_mode=compat-unverified' in receipt
+    records = [json.loads(line) for line in
+               (eph.ledger_dir(tmp_path) / 'workflow-approvals.jsonl').read_text().splitlines()]
+    assert all(r['identity_mode'] == 'compat-unverified' for r in records)
+    events = [json.loads(line) for line in
+              (eph.ledger_dir(tmp_path) / 'pr-events.jsonl').read_text().splitlines()]
+    assert 'identity_mode=compat-unverified' in events[-1]['detail']
+    assert 'approved (unverified caller identity)' in f.comments[0][-1]
+    assert 'manager' not in str(f.comments)
+
+
+@pytest.mark.parametrize('actor,role,admitted', [
+    ('lea', 'lead', True), ('boss', 'administrator', True),
+    ('lex', 'worker', False), ('eph-task-abcdef', 'lead', False),
+    (None, 'administrator', False)])
+def test_cli_without_policy_uses_card_role(store, monkeypatch, actor, role, admitted):
+    from shantytown import actor_identity, cli
+    root, _, _ = store
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', lambda: None)
+    if actor in {'lea', 'lex'}:
+        (root / 'crew' / f'{actor}.json').write_text(json.dumps({'role': role}))
+    if actor:
+        monkeypatch.setenv('SHANTY_AGENT', actor)
+    else:
+        monkeypatch.delenv('SHANTY_AGENT', raising=False)
+    f = WorkflowForge()
+    real_approve = workflow.approve
+    def approve(root_arg, target, head, **kwargs):
+        assert kwargs['actor'] == actor
+        assert kwargs['identity_mode'] == 'compat-unverified'
+        # Use the actual CLI card lookup for ordinary callers. Ephemeral and
+        # anonymous callers must refuse even if their role lookup were privileged.
+        lookup = kwargs['role_of'] if actor in {'lea', 'boss', 'lex'} else lambda _: role
+        return real_approve(root_arg, target, head, actor=actor, role_of=lookup,
+                                identity_mode=kwargs['identity_mode'], gh=f.gh,
+                                run=f.run, verdict=lambda *args: f.proof)
+    monkeypatch.setattr(workflow, 'approve', approve)
+    result = cli.main(['--root', str(root), 'agent', 'spawn', '--approve-workflow',
+                       'o/n#7', '--head', HEAD])
+    assert result == (cli.OK if admitted else cli.REFUSED)
+    assert bool(f.calls) == admitted
+
+
+def test_cli_failed_auth_never_falls_back(store, monkeypatch):
+    from shantytown import actor_identity, cli
+    root, _, _ = store
+    monkeypatch.setenv('SHANTY_AGENT', 'boss')
+    def failed():
+        raise actor_identity.IdentityError('installed policy authentication failed')
+    monkeypatch.setattr(actor_identity, 'authenticated_actor', failed)
+    monkeypatch.setattr(workflow, 'approve', lambda *a, **kw: pytest.fail('no fallback'))
+    assert cli.main(['--root', str(root), 'agent', 'spawn', '--approve-workflow',
+                     'o/n#7', '--head', HEAD]) == cli.REFUSED
