@@ -85,19 +85,3 @@
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
       "summary": "Review root discovery, backend selection and declared settings before changing deployment configuration. The ranking advisory supports a named board-metrics query and preserves UNKNOWN for incomplete coverage.",
       "source_sha256": "cb47a92310de3e0f297626294ff3800076308cf3813bf74973dba5f12274b4e4",
-      "properties": {
-        "startHereOrder": 2
-      }
-    },
-    {
-      "kind": "start-here",
-      "source": "CONTRIBUTING.md",
-      "subject": "http://aegis.gastown.local/ontology/doc/shantytown/CONTRIBUTING.md",
-      "summary": "Use the contribution guide for supported Python versions, the dependency guidance, test conventions and console-entry checks.",
-      "source_sha256": "187578721f912a54b40daf21bd580da5d00f2d30ce3cc3e4a0ff45e3b6967fb0",
-      "properties": {
-        "startHereOrder": 3
-      }
-    }
-  ]
-}
