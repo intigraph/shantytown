@@ -4231,10 +4231,25 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     cfg, config_error = config.load_or_default(Path(a.root))
     if config_error:
         raise pr_auto_merge.eph.Refused("auto-merge release configuration unproved")
+    def priority():
+        from . import ephemeral as eph
+        from .work_item import exact
+        branch = (info.get("head") or {}).get("ref", "")
+        if not isinstance(branch, str) or not branch.startswith("wt/"):
+            return None
+        name = branch[3:]
+        if not eph.is_ephemeral_name(name):
+            return None
+        record = eph.read(a.root, name) or {}
+        if record.get("repo") != repo or record.get("pr") != pr or not record.get("item"):
+            return None
+        return exact(_tracker(a), record["item"]).priority
+
     return pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
                               release_bots=cfg.ephemeral.release_bots, root=a.root,
-                              serial_read=serial_read)
+                              serial_read=serial_read, queue_policy=cfg.ephemeral,
+                              priority=priority)
 
 
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
