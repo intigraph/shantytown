@@ -66,13 +66,14 @@ def public_target(api, repo):
     return visibility == "public"
 
 
-def scan(fields, *, item_exists=None):
+def findings(fields, *, item_exists=None):
+    """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
     for kind, pattern in policy().publication_denylist.items():
         # Reusing a class must not weaken the built-in digest check.
         patterns["configured-" + kind] = re.compile(pattern)
-    findings = []
+    hits = []
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
@@ -86,14 +87,20 @@ def scan(fields, *, item_exists=None):
             except Exception:
                 raise Refused(f"publication refused: item-id at {field} {line}:{column}: tracker unreadable") from None
             if exists:
-                findings.append(f"{field}: item-id at {line}:{column}")
+                hits.append((field, "item-id", line, column))
         for kind, pattern in patterns.items():
             for match in pattern.finditer(text):
                 line = text.count("\n", 0, match.start()) + 1
                 column = match.start() - text.rfind("\n", 0, match.start())
-                findings.append(f"{field}: {kind} at {line}:{column}")
-    if findings:
-        raise Refused("public publication refused: " + "; ".join(findings))
+                hits.append((field, kind, line, column))
+    return hits
+
+
+def scan(fields, *, item_exists=None):
+    hits = findings(fields, item_exists=item_exists)
+    if hits:
+        raise Refused("public publication refused: " + "; ".join(
+            f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
 
 
 def commits(read, base, head, *, item_exists=None):

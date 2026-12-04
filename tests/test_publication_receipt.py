@@ -28,10 +28,13 @@ def test_job_receipt_does_not_take_controller_lock(tmp_path, monkeypatch):
     assert 'publication' not in eph.read(tmp_path, rec['name'])
 
 
+@pytest.mark.parametrize('warnings', [False, True])
 @pytest.mark.parametrize('forgery', [None, 'job', 'repo', 'pr', 'head', 'branch'])
-def test_supervisor_verifies_receipt(tmp_path, monkeypatch, forgery):
+def test_supervisor_verifies_receipt(tmp_path, monkeypatch, forgery, warnings):
     from shantytown import pr_preflight as preflight
     rec, receipt, workspace = fixture(tmp_path)
+    if warnings:
+        receipt['warnings'] = [{'level': 'WARNING', 'field': 'PR body', 'class': 'digest'}]
     rec['pr'] = 7
     rec['publication_binding'] = {'branch': receipt['branch']}
     eph.write(tmp_path, rec)
