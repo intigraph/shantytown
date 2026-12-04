@@ -186,7 +186,7 @@ def test_codex_settings_projection_is_account_specific_and_explicit(tmp_path, mo
     command = account_auth.wrap(card, 'codex fixture', tmp_path / 'store')
     assert 'SHANTY_ACCOUNT=backup' in command
     assert 'ACCOUNT_AUTH' not in command
-    assert '-u OPENAI_API_KEY' in command
+    assert 'unset OPENAI_API_KEY' in command
 
 
 def test_account_cli_one_command_default_model_and_dryrun(tmp_path, monkeypatch):
