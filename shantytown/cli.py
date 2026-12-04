@@ -791,7 +791,7 @@ def _governors(a):
         host = local_host(a.root) or 'local'
         snapshot = fg.snapshot(host, local, _governor_agents(a),
                                hosts=[host, *cfg.host_peers],
-                               admission_owner=cfg.host_admission_owner)
+                               admission_owner=cfg.host_admission_owner, root=a.root)
         fleet = fg.FleetGovernor(snapshot, fg.collect(cfg.host_peers), a.root,
                                  peer_config=cfg.host_peers,
                                  census_max_age=cfg.host_peer_census_max_age)
@@ -870,6 +870,12 @@ def _held_admission(a, lock):
             a._admission = previous
 
 
+def _check_admission(a):
+    admission = getattr(a, '_admission', None)
+    if admission is not None:
+        admission.check()
+
+
 def _say_degraded_admission(a, fleet):
     """Print the one degraded-admission line, once per census."""
     from . import fleet_governor as fg
@@ -889,6 +895,7 @@ def _launch_admission_lock(a, card, cfg):
         return fg.admission_lock(a.root, None, {}, local_required=True)
     return fg.admission_lock(a.root, cfg.host_name, cfg.host_peers,
                              owner=cfg.host_admission_owner,
+                             hold_seconds=cfg.host_admission_hold_seconds,
                              **({'local_required': True} if cfg.accounts else {}))
 
 
@@ -993,7 +1000,7 @@ def _crew_account_governor(a):
         host = local_host(a.root) or 'local'
         print(json.dumps(fg.snapshot(host, governors, _governor_agents(a),
                                      hosts=[host, *_cfg.host_peers],
-                                     admission_owner=_cfg.host_admission_owner)))
+                                     admission_owner=_cfg.host_admission_owner, root=a.root)))
         return OK
     cfg, governors = _governors(a)
     fleet = getattr(a, '_account_governor', None)
@@ -7030,6 +7037,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     guard, the equipped-or-not-created refusal and the hooks verification are each
     load-bearing, and a second launcher would have to re-earn all four.
     """
+    _check_admission(a)
     administrator = _administrator_launch(a, card)
     if administrator:
         print(f"  administrator {card.name}: routine governor launch restrictions "
@@ -7187,6 +7195,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # containment prepare, the launch stamp and the hooks verification. A cycle
     # that reached for a cheaper launcher would have to re-earn all six, and the
     # docstring's "ONE launcher" promise would quietly stop being true.
+    _check_admission(a)
     try:
         if reuse_session:
             panes.respawn(session, cwd=card.workspace)
@@ -7227,6 +7236,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
         print(f"  could not tell: pane created but {a._startup_failure}", file=sys.stderr)
         return CANNOT_TELL
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
+    _check_admission(a)
     runtime.start(card, session)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
@@ -15160,6 +15170,7 @@ def _restart_cycle(a, card, agent_name, session, panes, runtime, chosen, verdict
     stop_args.agent = agent_name
     stop_args._cycle_internal_stop = True
     stop_args.reason = f"{cycle_mod.CYCLE_REASON}: {verdict.checkpoint}"
+    _check_admission(a)
     if (rc := _cmd_stop(stop_args)) != OK:
         print(f"  refused: {agent_name} was not stopped — NOT relaunching. "
               f"A cycle that launches over a session it could not stop is how "
@@ -18063,6 +18074,7 @@ def _tend_once(a, quiet: bool = False) -> int:
     try:
         with _held_admission(a, fg.admission_lock(
                 a.root, cfg.host_name, cfg.host_peers, owner=cfg.host_admission_owner,
+                hold_seconds=cfg.host_admission_hold_seconds,
                 **({"local_required": True} if cfg.accounts else {}))) as tend_admission:
             if cfg.host_peers:
                 if hasattr(a, '_account_governor'):
