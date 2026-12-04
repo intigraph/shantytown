@@ -321,7 +321,13 @@ def _ledger(root) -> list[dict]:
 def settled(root) -> dict[str, dict]:
     """event_id -> its settling record. Unreadable lines are skipped: at worst an
     event is offered again, and in_flight() then finds the job it launched."""
-    return {r["event_id"]: r for r in _ledger(root) if r.get("outcome") in SETTLING}
+    out = {}
+    for r in _ledger(root):
+        if r.get("outcome") in SETTLING:
+            out[r["event_id"]] = r
+        elif r.get("outcome") == "arm-unverified":
+            out.pop(r["event_id"], None)
+    return out
 
 
 def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
@@ -371,7 +377,7 @@ def first_refused(root) -> dict[str, float]:
     """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on."""
     out: dict[str, float] = {}
     for r in _ledger(root):
-        if r.get("outcome") == "refused" and isinstance(r.get("at"), (int, float)):
+        if r.get("outcome") in {"refused", "arm-unverified"} and isinstance(r.get("at"), (int, float)):
             out.setdefault(r["event_id"], r["at"])
     return out
 

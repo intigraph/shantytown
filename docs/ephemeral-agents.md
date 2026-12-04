@@ -8,7 +8,14 @@ use the same path for each ready head without recruiting a reviewer.
 The controller runs `gh pr merge --auto --squash --match-head-commit SHA`;
 GitHub waits for required checks and uses the repository's merge queue when
 configured. Read-back distinguishes auto-merge enabled, enqueued, and merged.
-None of these states is inferred from exit zero alone.
+None of these states is inferred from exit zero alone. The shared CLI path
+also reads the REST PR back at the same head and requires `auto_merge` or a
+merged result before recording admission, or accepts the verified GraphQL queue
+entry at that head. An `UNMERGEABLE` queue entry cannot settle admission. An absent arm stays pending under
+the existing refusal TTL. When the emitter re-offers an admitted auto-merge
+event for an unchanged head, fresh open, ready, green, unheld and unarmed
+observations permit one guarded re-arm per drain, with the same read-back.
+Duplicate lines in one drain cannot cause repeated arm attempts.
 An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report; they do not gate this handoff. The author agent must still be proved,

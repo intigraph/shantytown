@@ -20,14 +20,17 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith('linux'),
 
 @pytest.fixture
 def custody(tmp_path, monkeypatch, job):
+    # Harness-owned outer ancestors do not model controller custody; created
+    # directories and files still undergo the real ownership and mode checks.
     fstat = os.fstat
     outer = {(p.stat().st_dev, p.stat().st_ino) for p in tmp_path.parents
-             if p.stat().st_mode & 0o022}
+             if p.stat().st_mode & 0o022 or p.stat().st_uid not in (0, os.geteuid())}
     def ancestry(fd):
         meta = fstat(fd)
         if (meta.st_dev, meta.st_ino) in outer:
             fields = list(meta)
             fields[0] &= ~0o022
+            fields[4] = os.geteuid()
             return os.stat_result(fields)
         return meta
     monkeypatch.setattr(requeue.os, 'fstat', ancestry)
