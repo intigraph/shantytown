@@ -136,7 +136,7 @@ st repo                       a shared project repo
   worktree <repo> [agent]     provision an agent's isolated worktree off a SHARED project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
-  pr <owner/repo> --bead <id>  complete overlap inventory; --create records decisions then creates
+  pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
 st ops                        the installation
   doctor [--install]          what's installed, stale, missing (out-of-box)
   provision [agent]           register Quipu tooling for local crew without launching

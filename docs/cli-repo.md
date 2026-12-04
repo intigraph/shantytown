@@ -108,8 +108,15 @@ release-plz branch paired with a release title, or a ledger branch paired with a
 `chore(ledger):` title. A title or branch alone does not exclude human work.
 These metadata classifications only suppress overlap advice, never authorize merge.
 
-Overlaps are advisory: creation proceeds as a **draft**, with the overlapping PR
-numbers, exact heads, shared files and item families in its body. No dispositions
+Overlaps are advisory: creation proceeds **ready**, unless the caller explicitly
+asks for `--draft`. After verified creation, one comment records overlapping PR
+numbers, exact head SHAs, shared files and warnings. The comment passes through
+the publication text scan and omits item families and inventory digests. The
+command reads repository labels and applies `overlap` only when already present;
+it never creates labels. An absent label is skipped and noted in the result.
+Comment or label failures become result warnings and preserve verified creation.
+Hold labels remain the signal to prevent landing. Private PR bodies also retain
+the overlapping PR numbers, heads, files and item families. No dispositions
 file is required. Optional exact-head `stack`, `absorb` or `independent` annotations
 are validated and appended when valid; missing, stale, invalid or unreadable
 annotations produce advice rather than refusing creation. This command never
@@ -132,7 +139,7 @@ atomic expected-head close, so a raced close remains unverified.
 
 Overlap file coverage is bounded at 3,200 open PRs and fewer than 3,000 changed
 files per PR. Missing metadata, failed reads or bound exhaustion produce an
-explicit UNKNOWN warning and a draft, never a claimed disjoint result. Duplicate
+explicit UNKNOWN warning, without changing draft status or claiming disjointness. Duplicate
 creation is checked separately without depending on other PRs' file inventories.
 
 Candidate identity, committed/published source, body primary marker and duplicate
@@ -158,7 +165,8 @@ requires the origin and API host to match. Aliases never become request targets:
 API calls and credentials go only to `SHANTY_FORGE_URL`, and redirects are refused.
 Repository identity, published head/base and duplicate PR
 checks still apply; create responses must name the candidate SHA and forge URL.
-Unknown overlap coverage opens a draft (`WIP:` title on self-hosted forge). Predecessor
+Unknown overlap coverage remains advisory. Only explicit `--draft` adds the
+self-hosted forge `WIP:` title prefix. Predecessor
 retirement trailers currently require GitHub and refuse on self-hosted forge.
 Self-hosted forge inventories continue through server-capped pages until an empty page;
 repeated pages or the inventory bound leave coverage unproved.

@@ -237,3 +237,15 @@ def test_publication_receipt_refuses_unauthorized_jobs(tmp_path, override):
     with pytest.raises(eph.Refused):
         eph.record_publication(tmp_path, rec['name'], dict(head=HEAD, verified=True), tmp_path)
     assert 'publication' not in eph.read(tmp_path, rec['name'])
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_overlap_only_explicit_draft_adds_wip(candidate, draft):
+    from test_pr_preflight import pull
+    api = Forgejo()
+    api.world.rows = [pull()]
+    result = p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [],
+                   create=True, draft=draft, api=api)
+    assert result['draft'] is draft
+    assert api.world.writes[0]['draft'] is draft
+    assert api.world.writes[0]['title'] == ('WIP: Title' if draft else 'Title')
