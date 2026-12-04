@@ -956,7 +956,7 @@ def stop_capture_command(root=None) -> str | None:
     return deployment_default(root, "SHANTY_STOP_CAPTURE")
 
 
-def settings_for_role(role: str, root=None, harness_name: str | None = None) -> dict:
+def settings_for_role(role: str, root=None, harness_name: str | None = None, agent: str | None = None) -> dict:
     """The settings file a role needs, IN ITS HARNESS'S FORMAT — the CONTENT
     `role set` emits and `st agent new`'s launch reads via --settings (#6, arnold
     gt-wisp-w4j2af).
@@ -969,7 +969,10 @@ def settings_for_role(role: str, root=None, harness_name: str | None = None) -> 
     what it got before.
     """
     from . import harness as harness_mod
-    return harness_mod.get(harness_name).settings(role, root=root)
+    program = harness_mod.get(harness_name)
+    if agent is not None and program.name in ("claude", "codex"):
+        return program.settings(role, root=root, agent=agent)
+    return program.settings(role, root=root)
 
 
 def role_stop_hooks(role: str, root=None) -> list[dict]:
@@ -1272,13 +1275,17 @@ def admin_budget_prompt_hooks(role: str, root=None) -> list:
     return [{"hooks": [{"type": "command", "command": cmd, "timeout": 3}]}]
 
 
-def operator_capture_hooks(role: str, root=None) -> list:
-    """The administrator's pane is where the operator types (aegis-za4f.20).
+def operator_capture_hooks(role: str, root=None, agent: str | None = None) -> list:
+    """Per-agent capture, defaulting to the administrator role.
 
     The hook spools the prompt verbatim before any network call and never
     blocks; st's own attributed deliveries ("[from x] ...") are not captured.
     """
-    if role != "administrator" or root is None:
+    if root is None:
+        return []
+    from .config import load
+    enabled = load(root).operator_capture_by_agent.get(agent, role == "administrator")
+    if not enabled:
         return []
     cmd = (f"{shlex.quote(_hook_interpreter())} -m shantytown.operator_capture --root "
            + shlex.quote(str(Path(root).resolve())))
@@ -1294,7 +1301,7 @@ def stop_failure_hooks(root=None) -> list[dict]:
     }]}]
 
 
-def claude_settings_for_role(role: str, root=None) -> dict:
+def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     """The Claude Code settings.json a role needs. CLAUDE-CODE-SPECIFIC (this
     container and its keys) — owned by ClaudeHarness, which is the only thing
     that should call it. The hook EVENTS inside it are shantytown's and come
@@ -1317,7 +1324,7 @@ def claude_settings_for_role(role: str, root=None) -> dict:
             # QUERY-FIRST at session start (aegis-rcyd). See session_start_hooks.
             "SessionStart": session_start_hooks(root) + memory_hooks(root, 'start'),
             "UserPromptSubmit": (incident_recall_hooks() + admin_budget_prompt_hooks(role, root)
-                                 + operator_capture_hooks(role, root)),
+                                 + operator_capture_hooks(role, root, agent)),
             "Stop": [{"hooks": role_stop_hooks(role, root=root)},
                      {"hooks": [capture]}] + memory_hooks(root, 'stop'),
             # API errors bypass Stop. This handler is notification-only and

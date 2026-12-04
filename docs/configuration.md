@@ -211,6 +211,14 @@ CLI graph clients refuse before sending a request when the namespace is missing
 or is the documentation example. Local commands still work without a namespace.
 Library clients outside a CLI invocation retain the warned example fallback.
 
+Operator prompt capture defaults to administrators. Set `operator_capture = true`
+under `[agents.<name>]` to capture prompts typed into another agent’s pane, or
+`false` to disable capture for an administrator. Explicit values override the role
+default. Claude and Codex launches materialize per-agent settings from the local
+store configuration, including on peer hosts; configure the receiving store and
+relaunch the pane after changing this setting. Prompts spool locally before the
+existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
+
 ## Scheduled jobs (`[jobs]`)
 
 Job config lives in Quipu (see [scheduled jobs](jobs.md)). The `[jobs]`
