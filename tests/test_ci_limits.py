@@ -68,3 +68,13 @@ def test_timeout_names_hung_test_and_fails(tmp_path):
     assert result.returncode != 0
     assert 'Timeout' in result.stdout
     assert 'test_hang_control' in result.stdout
+
+
+def test_aborted_whole_run_preserves_timeout_test_name(tmp_path):
+    fake = tmp_path / 'fake.py'
+    fake.write_text('print("Timeout in test_slow_control")\n'
+                    'print("stack frame\\n" * 30)\n'
+                    'raise SystemExit(1)\n')
+    result = detector(tmp_path, pytest_command=f'{sys.executable} {fake}')
+    assert result.returncode == 2
+    assert 'Timeout in test_slow_control' in result.stdout

@@ -146,7 +146,7 @@ $PYTEST -q --tb=short -rfE "$TESTS" > "$outdir/whole.log" 2>&1
 rc=$?
 if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$outdir/whole.log"; then
     echo "CANNOT TELL: the whole-suite run produced no result line." >&2
-    tail -20 "$outdir/whole.log" >&2; exit 2
+    cat "$outdir/whole.log" >&2; exit 2
 fi
 failure_trace "$outdir/whole.log" "whole suite"
 ids_from "$outdir/whole.log" > "$outdir/whole.ids"
@@ -167,7 +167,7 @@ run_file() {
     local rc=$?
     if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$log"; then
         echo "CANNOT TELL: $f produced no usable result (exit $rc)." >&2
-        tail -20 "$log" >&2
+        cat "$log" >&2
         return 2
     fi
 }
@@ -215,6 +215,7 @@ if [ -n "$disagree" ]; then
     rc=$?
     if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$outdir/whole2.log"; then
         echo "CANNOT TELL: the confirming whole-suite run produced no result line." >&2
+        cat "$outdir/whole2.log" >&2
         exit 2
     fi
     failure_trace "$outdir/whole2.log" "confirming whole suite"
@@ -228,7 +229,7 @@ if [ -n "$disagree" ]; then
             rc=$?
             if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; } || ! usable "$outdir/c.log"; then
                 echo "CANNOT TELL: $id confirmation produced no usable result." >&2
-                tail -20 "$outdir/c.log" >&2
+                cat "$outdir/c.log" >&2
                 exit 2
             fi
             if [ "$rc" -eq 0 ]; then seen="${seen}P"; else seen="${seen}F"; fi

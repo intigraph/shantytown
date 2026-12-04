@@ -160,4 +160,6 @@ with four concurrent processes (`ORDERCHECK_JOBS` overrides the limit). It retai
 the serial whole-suite confirmation and per-test narrowing for disagreements.
 Tests time out after 120 seconds using pytest-timeout's thread method; a test that
 intentionally needs longer must declare `@pytest.mark.timeout(seconds)` explicitly.
+The two-peer slow push-hook control uses 180 seconds because each peer runs a
+61-second hook.
 Every workflow job has a wall-clock limit, so a hung child cannot hold CI forever.
