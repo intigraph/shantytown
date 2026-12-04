@@ -969,6 +969,15 @@ class Tmux:
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
         trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
+        bracketed = codex and submit and bool(
+            re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+        if bracketed:
+            # Unframed startup writes can still be draining after the composer
+            # looks stable: Enter then joins Codex's heuristic paste burst and
+            # becomes a newline. Explicit framing makes the complete body one
+            # paste event, with the submission key outside that event.
+            subprocess.run(self._cmd("send-keys", "-t", pane, "-H",
+                                     "1b", "5b", "32", "30", "30", "7e"), check=True)
         for n, chunk in enumerate(chunks):
             if n:
                 self._refuse_in_mode(pane, sent=n)
@@ -977,6 +986,10 @@ class Tmux:
                                check=True)
             if n + 1 < len(chunks):
                 time.sleep(_SEND_CHUNK_GAP_S)
+        if bracketed:
+            self._refuse_in_mode(pane, sent=len(chunks))
+            subprocess.run(self._cmd("send-keys", "-t", pane, "-H",
+                                     "1b", "5b", "32", "30", "31", "7e"), check=True)
         if trace is not None:
             trace.capture('paste-end', self.capture)
         # Refuse copy-mode before settling or returning an unsubmitted body.

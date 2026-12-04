@@ -53,7 +53,11 @@ def transport(monkeypatch, frames, foreground='codex', typed_frame=None):
 
 
 def keys(calls):
-    return [c for c in calls if 'send-keys' in c]
+    # Logical body/submit operations; framing is asserted separately by the
+    # launch transport tests against the raw command stream.
+    return [c for c in calls if 'send-keys' in c and c[-7:] not in (
+        ['-H', '1b', '5b', '32', '30', '30', '7e'],
+        ['-H', '1b', '5b', '32', '30', '31', '7e'])]
 
 
 def test_live_turn_is_observed_after_a_separate_settle(monkeypatch):

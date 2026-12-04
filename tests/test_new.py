@@ -1015,3 +1015,23 @@ def test_codex_ephemeral_waits_for_anchor_idle_before_job(
     assert pane.looks <= 121
     if not delivered:
         assert 'startup' in args._startup_failure
+
+
+def test_unverified_ephemeral_startup_records_failure_before_return(codex_startup, monkeypatch):
+    from dataclasses import replace
+    from shantytown import ephemeral
+    from shantytown.tmux import PaneSubmissionUnverified
+    from test_codex_submission import READY as codex_ready
+    args, original, _ = codex_startup
+    name = 'eph-task-abc123'
+    card = replace(original, name=name, pane='st-' + name)
+    ephemeral.write(args.root, {'name': name, 'spawned_at': 1, 'state': 'running'})
+    monkeypatch.setattr(cli, '_spawn_job_prompt', lambda rec: 'assigned work')
+    class Panes:
+        def capture(self, *args, **kwargs):
+            return codex_ready
+        def send(self, *args, **kwargs):
+            raise PaneSubmissionUnverified('UNVERIFIED: typed input not observed')
+    assert cli._deliver_startup_inbox(args, card, Panes(), card.pane) is None
+    assert args._startup_unverified is True
+    assert ephemeral.read(args.root, name)['submission_unverified']['pane_tail'] is not None

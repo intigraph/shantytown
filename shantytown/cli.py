@@ -7562,6 +7562,9 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 if marker in screen:
                     break
     except Exception as e:  # noqa: BLE001 -- keep the pointers as the recovery
+        if job is not None and isinstance(e, PaneSubmissionUnverified):
+            from .codex_submission_trace import record_unverified
+            record_unverified(a.root, card.name, panes, session)
         a._startup_unverified = isinstance(e, PaneSubmissionUnverified)
         a._startup_failure = f"startup delivery failed ({type(e).__name__}: {str(e)[:120]})"
         print(f"  ⚠ startup inbox delivery failed for {card.name} "
