@@ -477,7 +477,12 @@ SHA` for a verified normal fast-forward to the actual PR branch. The new head
 returns to the existing lifecycle review/auto-merge path. Age alone recruits one
 repair per PR, so a clean repaired head can reach review; conflicts or red checks
 on a new head can recruit another repair. Event replay, launch limits and review
-round caps still apply. Protected alert-triage jobs retain read-only permissions.
+round caps still apply. A triage that reports `blocked` and finishes teardown
+may be offered again at the same head once fresh discovery proves repair work
+is still eligible. Holds and UNKNOWN discovery reads do not re-arm it. The
+replacement goes through ordinary admission checks; a live replacement or a
+completed repair is not re-offered, including for the same failing-check set.
+Protected alert-triage jobs retain read-only permissions.
 
 A superseded PR can instead be closed with
 `st agent spawn --close-superseded REPLACEMENT_PR --head SHA --summary REASON`.
