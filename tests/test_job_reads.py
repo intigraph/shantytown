@@ -488,3 +488,90 @@ def test_main_red_valid_event_must_match_record(main_red, field, value):
     with pytest.raises(eph.Refused):
         reads.read(rec, 'commit', SHA, request=request)
     assert calls == []
+
+
+@pytest.fixture
+def fake_discovery_gh(tmp_path, monkeypatch):
+    executable = tmp_path / 'gh'
+    counter = tmp_path / 'attempts'
+    monkeypatch.setenv('PATH', str(tmp_path))
+
+    def configure(statuses, diagnostic=''):
+        import sys
+        executable.write_text(
+            f'#!{sys.executable}\n'
+            'from pathlib import Path\nimport sys\n'
+            f'p = Path({str(counter)!r})\n'
+            'n = int(p.read_text()) if p.exists() else 0\n'
+            'p.write_text(str(n + 1))\n'
+            f'statuses = {statuses!r}\n'
+            'status = statuses[min(n, len(statuses) - 1)]\n'
+            f'sys.stderr.buffer.write({diagnostic!r}.encode() + '
+            'f"gh: Server Error (HTTP {status})".encode())\n'
+            'sys.stdout.write("discard" if status else "{}")\n'
+            'sys.exit(1 if status else 0)\n')
+        executable.chmod(0o755)
+        return counter
+    return configure
+
+
+@pytest.mark.parametrize('status', [502, 503, 429])
+def test_discovery_transient_retry(fake_discovery_gh, monkeypatch, status):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    counter = fake_discovery_gh([status, 0])
+    assert reads.bounded_get('repos/owner/repo/actions/runs?head_sha=x') == '{}'
+    assert counter.read_text() == '2'
+
+
+@pytest.mark.parametrize('path,kind', [
+    ('repos/owner/repo/actions/runs?head_sha=x', 'runs list'),
+    ('repos/owner/repo/actions/runs/1/jobs?filter=latest', 'run jobs'),
+    ('repos/owner/repo/actions/runs/1', 'run'),
+    ('repos/owner/repo/pulls/1', 'pull')])
+def test_discovery_retry_exhausted(fake_discovery_gh, monkeypatch, path, kind):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    counter = fake_discovery_gh([502])
+    with pytest.raises(eph.Refused, match=f'{kind}.*HTTP 502.*UNKNOWN'):
+        reads.bounded_get(path)
+    assert counter.read_text() == '3'
+
+
+def test_discovery_no_retry_404(fake_discovery_gh):
+    counter = fake_discovery_gh([404])
+    with pytest.raises(eph.Refused, match='HTTP 404.*UNKNOWN'):
+        reads.bounded_get('repos/owner/repo/pulls/1')
+    assert counter.read_text() == '1'
+
+
+def test_discovery_backoff_deadline(fake_discovery_gh, monkeypatch):
+    counter = fake_discovery_gh([502])
+    monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.3)
+    with pytest.raises(eph.Refused, match='deadline.*UNKNOWN'):
+        reads.bounded_get('repos/owner/repo/pulls/1')
+    assert counter.read_text() == '1'
+
+
+def test_discovery_stderr_secret_free(fake_discovery_gh, monkeypatch):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    fake_discovery_gh([502], 'https://user:secret@example.com token=secret\n' + 'x' * 100_000)
+    with pytest.raises(eph.Refused) as error:
+        reads.bounded_get('repos/owner/repo/pulls/1')
+    assert 'secret' not in str(error.value)
+    assert '\n' not in str(error.value)
+    assert len(str(error.value).encode()) <= 2048
+
+
+def test_discovery_connection_reset_retry(fake_discovery_gh, monkeypatch):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    # A reset without a recognized HTTP status is the only non-HTTP retry class.
+    counter = fake_discovery_gh([-1, 0], 'read: connection reset by peer')
+    assert reads.bounded_get('repos/owner/repo/pulls/1') == '{}'
+    assert counter.read_text() == '2'
+
+
+def test_discovery_stderr_capture_bound(fake_discovery_gh):
+    import time
+    fake_discovery_gh([404], 'x' * 100_000)
+    code, _, diagnostic = reads._bounded_attempt('fixed', time.monotonic() + 5, 'request')
+    assert code == 1
+    assert len(diagnostic.encode()) == reads.CI_STDERR_BYTES
