@@ -418,6 +418,28 @@ that same base. The default is `http://shantytown.example/ontology/` on these pa
 `[env] SHANTY_DARK_AGENTS` supplies excluded agent names separated by spaces or
 commas; the default excludes nobody. Declare deployment exclusions explicitly.
 
+### Agent names
+
+`[ephemeral] names` is an optional ordered list of unique names matching
+`[a-z][a-z0-9]{1,15}` (2–16 lowercase letters or digits, starting with a letter).
+An omitted or empty list keeps the default six-digit random hex token.
+For example:
+
+```toml
+[ephemeral]
+names = ["rex", "raptor", "trike", "brachio", "dilo", "galli", "compy",
+         "para", "stego", "ptera", "spino", "pachy", "ankylo", "cory",
+         "cerato", "mamen", "edmo", "apato"]
+```
+
+A task takes `eph-task-rex`, then `eph-task-raptor`, in list order. Once all
+base names are taken, allocation tries the list with `-2`, then `-3`, and so on.
+Each job kind allocates independently. Every existing ledger filename reserves
+its identity, including completed and unreadable records, until retention removes
+it. Allocation and the ledger write share the existing spawn admission lock.
+The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
+Explicit controller-bound identities retain their assigned names.
+
 ### Release bot authors
 
 `[ephemeral] forge_token_ref` optionally names a credential reference such as

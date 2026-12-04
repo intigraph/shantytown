@@ -202,9 +202,10 @@ def test_turn_deadline_and_context_budgets_end_the_job(tmp_path):
     assert eph.on_stop(tmp_path, rec["name"], 1, rec["deadline"]) == "timeout"
 
 
-def test_stop_hook_warns_once_then_ends(tmp_path, capsys):
+@pytest.mark.parametrize("names", [(), ("raptor",)])
+def test_stop_hook_warns_once_then_ends(tmp_path, capsys, names):
     from shantytown.stop_event import _ephemeral_bounds
-    rec = _rec(tmp_path, policy=_policy(max_turns=1))
+    rec = _rec(tmp_path, policy=_policy(max_turns=1, names=names))
     ended = []
     end = lambda *args: ended.append(args)
     assert _ephemeral_bounds(tmp_path, rec["name"], None, NOW, end=end) == "warned"
@@ -561,10 +562,12 @@ def test_a_worktree_with_output_is_kept_and_kit_files_are_not_output(tmp_path):
     assert eph.worktree_holds_work(repo) is True
 
 
-def test_reaper_ends_dead_and_expired_jobs_and_leaves_healthy_ones(tmp_path):
-    dead = _rec(tmp_path, state=eph.LIVE)
-    old = _rec(tmp_path, state=eph.LIVE)
-    fine = _rec(tmp_path, state=eph.LIVE)
+@pytest.mark.parametrize("names", [(), ("raptor",)])
+def test_reaper_ends_dead_and_expired_jobs_and_leaves_healthy_ones(tmp_path, names):
+    policy = _policy(max_agents=10, names=names)
+    dead = _rec(tmp_path, state=eph.LIVE, policy=policy)
+    old = _rec(tmp_path, state=eph.LIVE, policy=policy)
+    fine = _rec(tmp_path, state=eph.LIVE, policy=policy)
     old["deadline"] = NOW - 1
     eph.write(tmp_path, old)
     alive = {f"st-{old['name']}", f"st-{fine['name']}"}
@@ -4064,3 +4067,52 @@ def test_queue_jump_combined_red_never_admits(store):
     with pytest.raises(eph.Refused, match='combined status not green'):
         cli._spawn_merge(a, rec['name'], gh=reads.__getitem__, run=_merge_run(calls))
     assert all(c[:3] != ['gh', 'pr', 'merge'] for c in calls)
+
+# --- configured names ---------------------------------------------------------
+
+@pytest.mark.parametrize("value", ['"rex"', '[1]', '["Rex"]', '["r"]',
+                                    '["rex-2"]', '["../rex"]', '["rex", "rex"]',
+                                    '["abcdefghijklmnopq"]'])
+def test_config_refuses_invalid_ephemeral_names(tmp_path, value):
+    (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\nnames = {value}\n")
+    with pytest.raises(config.ConfigError, match="ephemeral.names"):
+        config.load(tmp_path)
+
+
+def test_configured_names_allocate_in_order_without_reusing_retained_receipts(tmp_path):
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\nnames = ["rex", "raptor"]\n')
+    policy = config.load(tmp_path).ephemeral
+    assert policy.names == ("rex", "raptor")
+    first = _rec(tmp_path, policy=policy, state=eph.DONE)
+    second = _rec(tmp_path, policy=policy, state=eph.DONE)
+    assert [first["name"], second["name"]] == ["eph-task-rex", "eph-task-raptor"]
+    assert _rec(tmp_path, policy=policy, state=eph.DONE)["name"] == "eph-task-rex-2"
+    assert _rec(tmp_path, policy=policy, state=eph.DONE)["name"] == "eph-task-raptor-2"
+    assert _rec(tmp_path, policy=policy, state=eph.DONE)["name"] == "eph-task-rex-3"
+    # Job kinds have independent identities; a damaged receipt still reserves its name.
+    assert eph.new_name("review", root=tmp_path, names=policy.names) == "eph-review-rex"
+    eph._path(tmp_path, first["name"]).write_text("unreadable receipt")
+    assert eph.new_name("task", root=tmp_path, names=policy.names) == "eph-task-raptor-3"
+    eph._path(tmp_path, first["name"]).unlink()
+    assert eph.new_name("task", root=tmp_path, names=policy.names) == "eph-task-rex"
+
+
+def test_unconfigured_names_keep_hex_tokens(tmp_path):
+    assert config.Ephemeral().names == ()
+    assert eph.new_name("task", token=lambda: "012abc") == "eph-task-012abc"
+    rec = _rec(tmp_path)
+    import re
+    assert re.fullmatch(r"eph-task-[0-9a-f]{6}", rec["name"])
+
+
+@pytest.mark.parametrize("name", ["eph-task-rex", "eph-review-raptor-2", "eph-task-012abc",
+                                   "eph-task-abcdefghijklmnop-123"])
+def test_named_identity_is_ephemeral(name):
+    assert eph.is_ephemeral_name(name)
+
+
+@pytest.mark.parametrize("name", ["eph-task-r", "eph-task-Rex", "eph-task-rex/../x",
+                                   "eph-task-rex-", "eph-task-rex-2\n",
+                                   "eph-task-abcdefghijklmnopq", "eph-task-rex-2-3"])
+def test_invalid_named_identity_is_refused(name):
+    assert not eph.is_ephemeral_name(name)
