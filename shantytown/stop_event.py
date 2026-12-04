@@ -787,6 +787,8 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         # stop pay for other workers' active work (aegis-dnw).
         held_asks = []
         active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks)
+        from .frozen import eligible
+        active = eligible(active, root=root)
         from .quiet_waits import ready as quiet_wait_ready
         active = quiet_wait_ready(active, root=root,
                                   log=lambda text: print(text, file=sys.stderr))
@@ -830,6 +832,7 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         mine = []
         if resume is None:
             all_ready = _bd_json(["ready", "--limit", "0"], cwd, root=root, reg=reg)
+            all_ready = eligible(all_ready, root=root)
             mine = _assigned_to(me, all_ready)
             if not mine:
                 asks = held_asks + _owned_asks(me, all_ready)

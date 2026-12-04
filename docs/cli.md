@@ -274,6 +274,14 @@ that tend calls throttles repeated same-reason deliveries to thirty minutes.
 A throttled event stays in that outbox until delivered; failed delivery still
 retries on the next tick. Delivery never re-schedules a terminal cycle.
 
+Automatic tend/haul selection, resumes, reassignment and deferral release skip
+frozen items, even after their defer time passes, and report `held: <label>`
+with a held-item count in the census. In `shantytown.toml`, `[haul]`
+`frozen_labels` defaults to `["hold", "ceremony", "revision-pinned"]` and
+`frozen_label_prefixes` defaults to `["hold:", "ceremony:", "revision-pinned:"]`.
+Either list can be replaced to declare deployment-specific labels or prefixes;
+matching is case-sensitive. Frozen items retain their status, owner and revision.
+
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.
 The known feedback-draft panel is dismissed using its `0` action after a fresh

@@ -655,8 +655,9 @@ def worker_governor_admissions(root, reg, workers):
 
 def admitted_haul(beads, card, verdict, log, *, root=None):
     """Keep refused work queued; both haul triggers use dispatch's own rule."""
+    from .frozen import eligible
     admitted = []
-    for bead in beads:
+    for bead in eligible(beads, root=root, log=log):
         item = _Item(bead)
         if verdict is not None and verdict.admit_class:
             from .work_class import read_item
@@ -684,7 +685,8 @@ def startable_here(root, reg, rows):
     held = {job["item"] for job in ephemeral.live(root) if job.get("item")}
     peers = set(cfg.host_peers)
     out = []
-    for row in rows:
+    from .frozen import eligible
+    for row in eligible(rows, root=root):
         if row.get("id") in held or peers.intersection(row.get("labels") or []):
             continue
         owner = str(row.get("assignee") or "").rsplit("/", 1)[-1]
