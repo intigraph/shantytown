@@ -1897,8 +1897,10 @@ from the clean-tree check. These settings reach tool shells through
 The launch allowlist accepts only the declared environment keys and path shapes.
 
 Ephemeral Codex jobs (including reviews) also receive `CARGO_PROFILE_DEV_DEBUG=0`
-and `CARGO_PROFILE_TEST_DEBUG=0` in their tool shells. An existing operator value
-for either variable wins. These scalar build settings are separate from the
+and `CARGO_PROFILE_TEST_DEBUG=0` in their tool shells. `CARGO_BUILD_JOBS=2` and
+`RUST_TEST_THREADS=2` bound parallel compilation and Rust test threads per job,
+so concurrent jobs do not each consume every CPU. An existing operator value
+for any of these variables wins. These scalar build settings are separate from the
 scratch directories and add no writable roots. Rust job briefs request only the
 needed crate, test target or filter, avoiding whole-workspace `cargo test --no-run`
 unless the item explicitly asks for the full suite.

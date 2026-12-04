@@ -1944,12 +1944,15 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
 
 
 def codex_job_build_args() -> list:
-    """Keep regenerable Rust test artifacts small; explicit operator values win."""
+    """Bound Rust build resources; explicit operator values win."""
     args = []
     # Full debuginfo let one ephemeral test build exhaust the shared disk.
-    for key in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"):
+    # Concurrent jobs otherwise multiply Cargo and test-harness CPU fan-out.
+    defaults = {"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_BUILD_JOBS": "2", "RUST_TEST_THREADS": "2"}
+    for key, default in defaults.items():
         args += ["-c", f"shell_environment_policy.set.{key}="
-                 + json.dumps(os.environ.get(key, "0"))]
+                 + json.dumps(os.environ.get(key, default))]
     return args
 
 
