@@ -43,7 +43,7 @@
       },
       "source_hash_mode": "release-bytes",
       "summary_source": "docs/knowledge/shantytown-config-py-interface-summary.md",
-      "summary_sha256": "e0ad923f9819f9d165d89518d6a4a7681d0e6840315f8e5b1409d257a338d0f7"
+      "summary_sha256": "c74ad49b965dcd2ceb9b62a23c0b9f87a09a5360b718dbab3c874a5f30f7dfb3"
     },
     {
       "kind": "interface",
@@ -89,7 +89,6 @@
       "kind": "start-here",
       "source": "docs/configuration.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
-
       "properties": {
         "startHereOrder": 2
       },

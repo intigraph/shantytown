@@ -1406,7 +1406,8 @@ class Tmux:
         try:
             subprocess.run(
                 self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-            if re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name):
+            from .ephemeral import is_ephemeral_name
+            if name.startswith('st-') and is_ephemeral_name(name[3:]):
                 # Preserve native exit facts until ordinary job teardown.
                 subprocess.run(self._cmd('set-option', '-w', '-t', name,
                     'remain-on-exit', 'on'), check=True)
@@ -1616,7 +1617,8 @@ class Tmux:
             return
         # A retained dead pane's PID may already have been reused. Removing its
         # tmux session must never signal that unrelated process.
-        dead_job = (re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name)
+        from .ephemeral import is_ephemeral_name
+        dead_job = (name.startswith('st-') and is_ephemeral_name(name[3:])
                     and self.exit_observation(name) is not None)
         pane_pid = None if dead_job else self._pane_pid(name)
         subprocess.run(self._cmd("kill-session", "-t", name), check=True)
