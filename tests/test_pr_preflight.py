@@ -550,9 +550,14 @@ def test_explicit_draft_preserved(candidate):
     assert forge.writes[0]["draft"] is True
 
 
-def test_unsafe_overlap_path_is_not_published(candidate):
-    candidate["files"] = ["config/private.svc"]
-    forge = Forge([pull(files=("config/private.svc",))])
+def test_unsafe_overlap_path_is_not_published(candidate, tmp_path, monkeypatch):
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(
+        "[publication.denylist]\ninternal-host = 'node[.]example[.]test'\n")
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+    candidate["files"] = ["config/node.example.test"]
+    forge = Forge([pull(files=("config/node.example.test",))])
     result = create(forge)
     assert result["created"] and result["draft"] is False
     assert forge.comments == []
