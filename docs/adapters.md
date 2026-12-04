@@ -579,3 +579,36 @@ hydration fallback. A successful scheduled sweep logs
 `deferral-sweep: store read complete candidates=N`; this is the positive control
 for the 24-hour failure-free acceptance window, not a claim that installation
 alone completed that window.
+
+
+## Deployment-configured name lint
+
+Run `python scripts/lint-names.py` from a repository checkout to check every
+Git-tracked file's path and contents for deployment-specific names. The script
+has no built-in names and requires only Python and Git. It reads one
+case-insensitive Python regular expression per line from `--denylist FILE`,
+then `ST_NAME_DENYLIST_FILE`, or otherwise the multiline `ST_NAME_DENYLIST`
+environment variable. Blank lines and lines starting with `#` are ignored.
+An empty list prints `SKIP` and succeeds. An explicitly configured unreadable
+file or invalid expression fails with exit 2; matches fail with exit 1.
+Escape dots when matching literal hostnames, for example `private\.example`.
+
+For deliberate fixtures, supply `--allowlist FILE` or
+`ST_NAME_ALLOWLIST_FILE`. Each non-comment line is a repository-relative,
+case-sensitive path glob (Python `fnmatch` syntax; `*` also spans `/`). These
+files are excluded in full, so keep entries narrow and review them as policy.
+No allowlist is enabled by default. Keep private denylist files outside tracked
+files; otherwise the list can match itself. Untracked files are never scanned.
+Symlinks are checked by their target text without following them. Binary files
+are also scanned, decoding invalid UTF-8 with replacement. Missing tracked files
+and unreadable files are errors, rather than evidence of a clean scan. Run from
+a complete checkout; sparse checkouts and submodule entries are not supported.
+Diagnostics contain paths and line numbers, never matching content or patterns.
+
+Public CI runs the script in each test job. Set the repository secret or variable
+`ST_NAME_DENYLIST` to the multiline expressions (the secret takes precedence)
+and optionally the repository variable `ST_NAME_ALLOWLIST_FILE` to a tracked
+fixture allowlist. With neither denylist configured, CI explicitly reports the
+skip. The repository supplies the mechanism; each deployment owns its list and
+fixture exceptions. This check does not modify runtime configuration or replace
+the pre-push guard.

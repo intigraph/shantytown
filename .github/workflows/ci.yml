@@ -66,6 +66,12 @@ jobs:
           python -m pip install ".[test]"
           python -m pip install pre-commit==4.6.1
 
+      - name: Deployment-configured name lint
+        env:
+          ST_NAME_DENYLIST: ${{ secrets.ST_NAME_DENYLIST || vars.ST_NAME_DENYLIST }}
+          ST_NAME_ALLOWLIST_FILE: ${{ vars.ST_NAME_ALLOWLIST_FILE }}
+        run: python scripts/lint-names.py
+
       # Prove refusal before treating the tracked-file scan as evidence.
       - name: Private-key refusal controls and tracked-file scan
         run: python3 scripts/check-private-keys.py
