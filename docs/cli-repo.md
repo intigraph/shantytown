@@ -78,7 +78,10 @@ refusal. Inspect the canonical repository for the exact PR before retrying; the
 command never automatically repeats a create. Every failed `gh api` call is named
 in the refusal and in the JSON `github` field (call, exit, HTTP status, redacted
 stderr). A branch GitHub does not have (404/422 on its commit) refuses as "push
-the exact candidate branch", not as an unverified outcome. A task job that reports
+the exact candidate branch", not as an unverified outcome. Forgejo resolves
+both candidate and base branches through `branches/{ref}` and reads `commit.id`;
+a 404 there is a definite absent-branch refusal. Bound Forgejo commit reads use
+`git/commits/{sha}`. A task job that reports
 `blocked` or `failed` pushes its `wt/<job>` branch first and says so in the report.
 For a PR triage repair ahead of its launch lease, these reports instead use the same
 existing-PR publication guard as `st agent spawn --publish --head`: clean source,

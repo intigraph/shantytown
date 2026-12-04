@@ -122,7 +122,8 @@ def read(rec, kind, identifier=None, *, request=get):
         if identifier != head['sha']:
             raise eph.Refused('commit is not the main-red head' if event else
                               'commit is not the current job PR head')
-        path = f'{prefix}/commits/{identifier}'
+        endpoint = 'git/commits' if rec.get('forge') == 'forgejo' else 'commits'
+        path = f'{prefix}/{endpoint}/{identifier}'
     elif kind == 'ci-run':
         # The run's job list (to find a job id for ci-log), only for a run of
         # this repository at the bound head.

@@ -575,3 +575,9 @@ def test_discovery_stderr_capture_bound(fake_discovery_gh):
     code, _, diagnostic = reads._bounded_attempt('fixed', time.monotonic() + 5, 'request')
     assert code == 1
     assert len(diagnostic.encode()) == reads.CI_STDERR_BYTES
+
+
+def test_forgejo_commit_uses_git_endpoint(bound):
+    rec, _, calls, request = bound
+    reads.read(dict(rec, forge='forgejo'), 'commit', SHA, request=request)
+    assert calls[-1] == 'repos/owner/repo/git/commits/' + SHA
