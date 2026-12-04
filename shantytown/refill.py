@@ -148,6 +148,9 @@ class Refiller:
                     feed_check.free_feedable_workers(self.reg, self.panes, self.runtime,
                         root=self.root, roles=('worker', 'lead')))
             ready, active = self.snapshot()
+            from .frozen import eligible
+            ready = eligible(ready, root=self.root, log=self.log)
+            active = eligible(active, root=self.root, log=self.log)
         except Exception as exc:
             state.update(observed_at=self.clock(), observation_error=type(exc).__name__)
             write_json_atomic(path, state)
