@@ -5,7 +5,7 @@ import math
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from .query_identity import context_map
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from contextlib import contextmanager
 import json
 import hashlib
@@ -70,6 +70,14 @@ class Admission:
     lock_host: str | None = None
     owner: str | None = None
     unreachable: str | None = None
+    process: object = field(default=None, compare=False, repr=False)
+    deadline: float | None = field(default=None, compare=False, repr=False)
+
+    def check(self):
+        if self.process is not None and (
+                time.monotonic() >= self.deadline or self.process.poll() is not None):
+            raise AdmissionUnavailable('admission lost: refuse this launch')
+
 
 
 @contextmanager
@@ -93,10 +101,10 @@ def _local_lock(root):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-_REMOTE_LOCK = '''import fcntl, pathlib, sys, time
+_REMOTE_LOCK = '''import fcntl, json, pathlib, select, sys, time
 p = pathlib.Path(sys.argv[1]) / 'governor' / 'admission.lock'
 p.parent.mkdir(parents=True, exist_ok=True)
-with p.open('a') as f:
+with p.open('a+') as f:
     deadline = time.monotonic() + 10
     while True:
         try:
@@ -106,9 +114,21 @@ with p.open('a') as f:
             if time.monotonic() >= deadline:
                 sys.exit(2)
             time.sleep(.05)
+    hold = float(sys.argv[2])
+    deadline = time.monotonic() + hold
+    f.seek(0)
+    f.truncate()
+    json.dump(dict(started=time.time(), bound=hold), f)
+    f.flush()
     print('locked', flush=True)
-    sys.stdin.buffer.read(1)
+    ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))
+    f.seek(0)
+    f.truncate()
+    if not ready:
+        sys.exit(3)
 '''
+REMOTE_LOCK_HOLD_S = 120
+REMOTE_LOCK_EXPIRED = 3
 REMOTE_LOCK_BUSY = 2
 # How long this host waits for the owner's helper to print `locked`.
 REMOTE_LOCK_READY_S = 16
@@ -145,7 +165,7 @@ def _await_locked(process, timeout):
 
 
 @contextmanager
-def admission_lock(root, host, peers, *, owner=None, local_required=False):
+def admission_lock(root, host, peers, *, owner=None, local_required=False, hold_seconds=REMOTE_LOCK_HOLD_S):
     """Serialize census-to-launch, preferring the configured owner's lock.
 
     With a reachable `[host] admission_owner`, every host serializes on that
@@ -177,8 +197,12 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False):
         with _local_lock(root):
             yield Admission(lock_host=host, owner=owner)
         return
+    if (isinstance(hold_seconds, bool) or not isinstance(hold_seconds, (int, float))
+            or not math.isfinite(hold_seconds) or hold_seconds <= 0):
+        raise AdmissionUnavailable('admission hold must be a positive finite number of seconds')
     peer = peers[owner]
-    command = 'python3 -u -c ' + shlex.quote(_REMOTE_LOCK) + ' ' + shlex.quote(peer.root)
+    command = 'python3 -u -c ' + shlex.quote(_REMOTE_LOCK) + ' ' + shlex.quote(peer.root) + ' ' + shlex.quote(str(hold_seconds))
+    deadline = time.monotonic() + hold_seconds
     process = None
     try:
         process = subprocess.Popen(
@@ -191,7 +215,9 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False):
     locked = process is not None and _await_locked(process, REMOTE_LOCK_READY_S)
     if locked:
         try:
-            yield Admission(lock_host=owner, owner=owner)
+            admission = Admission(lock_host=owner, owner=owner, process=process, deadline=deadline)
+            admission.check()
+            yield admission
         finally:
             _release(process)
         return
@@ -200,6 +226,8 @@ def admission_lock(root, host, peers, *, owner=None, local_required=False):
         # Let a helper that is still waiting on the owner's lock reach its own
         # deadline: exit BUSY means the owner is up and another launch holds it.
         _release(process, grace=REMOTE_LOCK_BUSY_GRACE_S)
+        if process.returncode == REMOTE_LOCK_EXPIRED:
+            raise AdmissionUnavailable('admission lost: refuse this launch')
         busy = process.returncode == REMOTE_LOCK_BUSY
     if busy:
         raise AdmissionUnavailable(f'account admission authority {owner} busy; '
@@ -318,7 +346,32 @@ def observations(governor):
     return {w: wire(r) for w, r in readings.items()}
 
 
-def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=None):
+def admission_hold_warning(root):
+    """Inspect the existing inode without changing an active lock."""
+    import fcntl
+    path = Path(root) / 'governor' / 'admission.lock'
+    try:
+        with path.open() as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return ''
+            except BlockingIOError:
+                pass
+            raw = handle.read()
+            if not raw:
+                return ''
+            hold = json.loads(raw)
+            age = time.time() - hold['started']
+            if age > hold['bound']:
+                return f"admission lock held {age:.1f}s exceeds bound {hold['bound']}s"
+    except FileNotFoundError:
+        return ''
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'admission lock hold age unknown'
+    return ''
+
+
+def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=None, root=None):
     value = dict(version=VERSION, scope='local', host=host, complete=True,
                 observed_at=time.time() if now is None else now, agents=agents,
                 governors={name: dict(policy=policy_wire(g.policy),
@@ -327,6 +380,8 @@ def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=N
                            for name, g in governors.items()})
     if hosts is not None:
         value['hosts'] = sorted(hosts)
+    if root is not None:
+        value['admission_lock_warning'] = admission_hold_warning(root)
     value['admission_owner'] = admission_owner or (host if not hosts or len(hosts) == 1 else None)
     return value
 
@@ -492,7 +547,7 @@ class FleetGovernor:
         self.local = local['host']
         clock = time.time() if now is None else now
         max_age = PEER_CENSUS_MAX_AGE if census_max_age is None else census_max_age
-        self.warnings = []
+        self.warnings = [local['admission_lock_warning']] if local.get('admission_lock_warning') else []
         self.estimated_agents = []
         # peer name -> dict(age=seconds or None when no usable census, live=int)
         self.estimates = {}
@@ -567,6 +622,8 @@ class FleetGovernor:
         # history: its disagreement is reported but cannot hold this host.
         owner = local.get('admission_owner')
         for item in self.snapshots[1:]:
+            if item.get('admission_lock_warning'):
+                self.warnings.append(f"{item['host']}: {item['admission_lock_warning']}")
             if item.get('admission_owner') != owner:
                 self.errors.append(f'{item["host"]} admission authority missing or disagrees; '
                                    'configure the same [host] admission_owner (or none) on every peer')

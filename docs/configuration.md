@@ -32,6 +32,14 @@ ssh  = "me@laptop.example"     # `st inbox <agent>` relays here when the agent l
 root = "/opt/st/.shanty"
 ```
 
+Remote admission holds expire after 120 seconds, or earlier when the launcher's
+stdin closes. Set `[host] admission_hold_seconds` to a positive integer number of
+seconds to change this census-to-launch budget. SSH keepalives detect broken
+connections; the caller checks the helper and its deadline before creating a
+session and before starting the runtime, refusing with “admission lost” if the
+hold has ended. The owner's local governor census reports an active lock past
+its recorded bound (or an unknown hold age). Local admission locking is unchanged.
+
 An escalation poller can declare `[escalation_poller] carrier_enabled = true`
 to opt into carrier records. This field defaults to `false`, accepts only a TOML
 boolean, and has no environment override. The producer must read this root's
