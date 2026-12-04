@@ -84,7 +84,7 @@
       "source": "docs/configuration.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
       "summary": "Review root discovery, backend selection and declared settings before changing deployment configuration. The ranking advisory supports a named board-metrics query and preserves UNKNOWN for incomplete coverage.",
-      "source_sha256": "19f7095c81d91906a48857b6a2f82025b8281bab127ca457f4eba62cb5b2fd20",
+      "source_sha256": "007e10dbff006f9c0dd9c8f734ac05cfba899aa8eabf6297e59838d83c6ba735",
       "properties": {
         "startHereOrder": 2
       }
