@@ -852,6 +852,18 @@ def test_per_agent_capture_settings(tmp_path, harness, role, override, enabled):
 
 
 @pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("role", ["worker", "administrator"])
+def test_unreadable_capture_configuration_keeps_role_default(tmp_path, harness, role):
+    from shantytown.runtime import settings_for_role
+    (tmp_path / "shantytown.toml").write_text("[broken")
+    settings = settings_for_role(role, root=tmp_path, harness_name=harness,
+                                 agent="operator-pane")
+    commands = [h["command"] for g in settings["hooks"]["UserPromptSubmit"]
+                for h in g["hooks"]]
+    assert any("shantytown.operator_capture" in c for c in commands) is (role == "administrator")
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
 def test_peer_store_materializes_capture_for_selected_agent(tmp_path, harness):
     from shantytown import cli
     from shantytown.protocols import Agent

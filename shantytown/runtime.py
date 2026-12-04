@@ -1283,8 +1283,10 @@ def operator_capture_hooks(role: str, root=None, agent: str | None = None) -> li
     """
     if root is None:
         return []
-    from .config import load
-    enabled = load(root).operator_capture_by_agent.get(agent, role == "administrator")
+    from .config import load_or_default
+    # Settings emission must survive unreadable TOML, like the other hook builders.
+    cfg, _ = load_or_default(root)
+    enabled = cfg.operator_capture_by_agent.get(agent, role == "administrator")
     if not enabled:
         return []
     cmd = (f"{shlex.quote(_hook_interpreter())} -m shantytown.operator_capture --root "
