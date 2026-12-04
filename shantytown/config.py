@@ -1317,3 +1317,308 @@ _EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifeti
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
                    "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
+EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
+
+
+def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
+    _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
+    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    if 'forgejo_token_ref' in tbl:
+        from .deployment_values import deprecated
+        deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')
+    ref = tbl.get('forge_token_ref', tbl.get('forgejo_token_ref'))
+    if ref is not None:
+        from .accounts import validate_credential_ref, AccountError
+        try:
+            validate_credential_ref(ref, 'ephemeral.forge_token_ref')
+        except AccountError as error:
+            raise ConfigError(f'{path}: {error}') from None
+    values['forge_token_ref'] = ref
+    values['forgejo_token_ref'] = ref
+    for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+                "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):
+        value = tbl.get(key, getattr(Ephemeral, key))
+        # max_agents and spacing may be 0 (off / no gap), and a zero queue TTL
+        # means no TTL; a zero lifetime or budget would end every job at its
+        # first stop, which is a typo.
+        floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
+                             "disk_floor_gb") else 1
+        if isinstance(value, bool) or not isinstance(value, int) or value < floor:
+            raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
+                              f"got {value!r}")
+        values[key] = value
+    names = tbl.get("names", [])
+    if (not isinstance(names, list)
+            or any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9]{1,15}", n)
+                   for n in names)
+            or len(set(names)) != len(names)):
+        raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
+                          "matching [a-z][a-z0-9]{1,15}")
+    values["names"] = tuple(names)
+    bots = tbl.get("release_bots", list(Ephemeral.release_bots))
+    if (not isinstance(bots, list) or len(bots) > 16
+            or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
+        raise ConfigError(f"{path}: ephemeral.release_bots must be a bounded list of bot logins")
+    values["release_bots"] = tuple(bots)
+    disk_path = tbl.get("disk_path", "")
+    if (not isinstance(disk_path, str) or any(c in disk_path for c in "\r\n\0")
+            or disk_path and not Path(disk_path).is_absolute()):
+        raise ConfigError(f"{path}: ephemeral.disk_path must be an absolute path, "
+                          f"got {disk_path!r}")
+    values["disk_path"] = disk_path
+    unattended = tbl.get("unattended")
+    if unattended is not None and not isinstance(unattended, bool):
+        raise ConfigError(f"{path}: ephemeral.unattended must be true or false")
+    verified = tbl.get("require_verified_identity", False)
+    if type(verified) is not bool:
+        raise ConfigError(f"{path}: ephemeral.require_verified_identity must be true or false")
+    uid_ready = tbl.get("unattended_uid_ready", False)
+    if type(uid_ready) is not bool:
+        raise ConfigError(f"{path}: ephemeral.unattended_uid_ready must be true or false")
+    recruitment_ready = tbl.get("recruitment_launch_ready", False)
+    if type(recruitment_ready) is not bool:
+        raise ConfigError(f"{path}: ephemeral.recruitment_launch_ready must be true or false")
+    jump_label = tbl.get('queue_jump_label', 'critical-path')
+    jump_priority = tbl.get('queue_jump_priority', 0)
+    if jump_priority == '':
+        jump_priority = None
+    if (jump_label is not None and (not isinstance(jump_label, str)
+            or len(jump_label) > 100 or any(c in jump_label for c in '\r\n\0'))):
+        raise ConfigError(f"{path}: ephemeral.queue_jump_label must be a label or empty")
+    if jump_priority is not None and (type(jump_priority) is not int or not 0 <= jump_priority <= 4):
+        raise ConfigError(f"{path}: ephemeral.queue_jump_priority must be 0..4 or empty")
+    values['queue_jump_label'] = jump_label
+    values['queue_jump_priority'] = jump_priority
+    enqueue_enabled = tbl.get("review_enqueue_enabled", False)
+    enqueue_command = tbl.get("review_enqueue_command", [])
+    if type(enqueue_enabled) is not bool:
+        raise ConfigError(f"{path}: ephemeral.review_enqueue_enabled must be true or false")
+    if (not isinstance(enqueue_command, list) or len(enqueue_command) > 32
+            or any(not isinstance(x, str) or not x or len(x) > 4096
+                   or any(c in x for c in '\r\n\0') for x in enqueue_command)
+            or enqueue_command and not Path(enqueue_command[0]).is_absolute()
+            or enqueue_enabled and not enqueue_command):
+        raise ConfigError(f"{path}: ephemeral.review_enqueue_command needs an absolute adapter argv")
+    values['review_enqueue_enabled'] = enqueue_enabled
+    values['review_enqueue_command'] = tuple(enqueue_command)
+    attended_uid = tbl.get('review_enqueue_attended_uid')
+    attended_dir = tbl.get('review_enqueue_attended_dir', '')
+    if (attended_uid is not None and (type(attended_uid) is not int or attended_uid < 0)
+            or not isinstance(attended_dir, str) or len(attended_dir) > 4096
+            or any(c in attended_dir for c in '\r\n\0')
+            or attended_dir and (not Path(attended_dir).is_absolute() or '..' in Path(attended_dir).parts)):
+        raise ConfigError(f"{path}: attended enqueue needs an explicit UID and absolute private state path")
+    values['review_enqueue_attended_uid'] = attended_uid
+    values['review_enqueue_attended_dir'] = attended_dir
+    by_job = tbl.get("harness_by_job", {})
+    if not isinstance(by_job, dict):
+        raise ConfigError(f"{path}: [ephemeral.harness_by_job] must be a table")
+    _refuse_unknown(path, "ephemeral.harness_by_job", by_job, set(EPHEMERAL_JOBS))
+    for job, harness in by_job.items():
+        if not isinstance(harness, str) or not harness.strip():
+            raise ConfigError(f"{path}: ephemeral.harness_by_job.{job} must be a harness name")
+    by_harness_model = tbl.get("model_by_harness", {})
+    if not isinstance(by_harness_model, dict):
+        raise ConfigError(f"{path}: [ephemeral.model_by_harness] must be a table")
+    for harness, model in by_harness_model.items():
+        if (not isinstance(model, str) or not model.strip()
+                or any(c in model for c in '\r\n\0')):
+            raise ConfigError(f"{path}: ephemeral.model_by_harness.{harness} must be a "
+                              f"model name (a non-empty string), got {model!r}")
+    values["model_by_harness"] = dict(by_harness_model)
+    for key in ("verdict_graph", "verdict_signer", "verdict_key"):
+        value = tbl.get(key, "")
+        if not isinstance(value, str) or any(c in value for c in '"<>\\\n '):
+            raise ConfigError(f"{path}: ephemeral.{key} must be a plain string")
+        values[key] = value
+    release = tbl.get("lane_release", [])
+    if not isinstance(release, list) or not all(isinstance(x, str) and x for x in release):
+        raise ConfigError(f"{path}: ephemeral.lane_release must be a list of strings")
+    values["lane_release"] = tuple(release)
+    limits = tbl.get("limits", {})
+    if not isinstance(limits, dict):
+        raise ConfigError(f"{path}: [ephemeral.limits] must be a table")
+    _refuse_unknown(path, "ephemeral.limits", limits, set(EPHEMERAL_JOBS))
+    parsed_limits = {}
+    for job, bounds in limits.items():
+        if not isinstance(bounds, dict):
+            raise ConfigError(f"{path}: [ephemeral.limits.{job}] must be a table")
+        _refuse_unknown(path, f"ephemeral.limits.{job}", bounds,
+                        {"lifetime_minutes", "max_turns", "max_concurrent"})
+        for key, value in bounds.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ConfigError(f"{path}: ephemeral.limits.{job}.{key} must be an "
+                                  f"integer >= 1, got {value!r}")
+        parsed_limits[job] = dict(bounds)
+    values["limits"] = parsed_limits
+    repo_limits = tbl.get("repo_limits", {})
+    if not isinstance(repo_limits, dict):
+        raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")
+    parsed_repo_limits = {}
+    for repo, jobs in repo_limits.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not isinstance(jobs, dict):
+            raise ConfigError(f"{path}: [ephemeral.repo_limits] keys are \"owner/name\" tables, got {repo!r}")
+        _refuse_unknown(path, f"ephemeral.repo_limits.{repo}", jobs, set(EPHEMERAL_JOBS))
+        parsed_repo_limits[repo] = {}
+        for job, bounds in jobs.items():
+            if not isinstance(bounds, dict):
+                raise ConfigError(f"{path}: [ephemeral.repo_limits.\"{repo}\".{job}] must be a table")
+            _refuse_unknown(path, f"ephemeral.repo_limits.{repo}.{job}", bounds,
+                            {"lifetime_minutes", "max_turns"})
+            for key, value in bounds.items():
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise ConfigError(f"{path}: ephemeral.repo_limits.{repo}.{job}.{key} must be an "
+                                      f"integer >= 1, got {value!r}")
+            parsed_repo_limits[repo][job] = dict(bounds)
+    values["repo_limits"] = parsed_repo_limits
+    by_harness = tbl.get("max_agents_by_harness", {})
+    if not isinstance(by_harness, dict):
+        raise ConfigError(f"{path}: [ephemeral.max_agents_by_harness] must be a table")
+    for harness, cap in by_harness.items():
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+            raise ConfigError(f"{path}: ephemeral.max_agents_by_harness.{harness} must be an "
+                              f"integer >= 0, got {cap!r}")
+    values["max_agents_by_harness"] = dict(by_harness)
+    from .ephemeral import TRACKS
+    shares = tbl.get("track_shares", {})
+    if not isinstance(shares, dict):
+        raise ConfigError(f"{path}: [ephemeral.track_shares] must be a table")
+    # A misspelt track would silently get no share at all; refuse it.
+    _refuse_unknown(path, "ephemeral.track_shares", shares, set(TRACKS))
+    for track, share in shares.items():
+        if isinstance(share, bool) or not isinstance(share, int) or share < 0:
+            raise ConfigError(f"{path}: ephemeral.track_shares.{track} must be an "
+                              f"integer >= 0, got {share!r}")
+    if shares and sum(shares.values()) <= 0:
+        raise ConfigError(f"{path}: ephemeral.track_shares needs at least one share > 0 "
+                          "(remove the table to turn shares off)")
+    values["track_shares"] = dict(shares)
+    from .job_tools import validate_job_servers, validate_specs
+    try:
+        jobs = validate_specs(tbl.get("jobs", {}), EPHEMERAL_JOBS,
+                              validate_job_servers(tbl.get("job_servers", {})))
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from None
+    return Ephemeral(unattended=unattended, require_verified_identity=verified,
+                     unattended_uid_ready=uid_ready,
+                     recruitment_launch_ready=recruitment_ready,
+                     harness_by_job=dict(by_job), jobs=jobs, **values)
+
+
+def _fleet(path: Path, tbl: dict) -> Fleet:
+    _refuse_unknown(path, "fleet", tbl, _FLEET_KEYS)
+    down = tbl.get("stood_down", Fleet.stood_down)
+    if not isinstance(down, bool):
+        raise ConfigError(f"{path}: fleet.stood_down must be true or false, "
+                          f"got {down!r}")
+    load = tbl.get("max_load_per_core", Fleet.max_load_per_core)
+    if isinstance(load, bool) or not isinstance(load, (int, float)) or load < 0:
+        raise ConfigError(f"{path}: fleet.max_load_per_core must be a "
+                          f"non-negative number (0 disables the check), "
+                          f"got {load!r}")
+    slots = tbl.get("admin_self_slots", Fleet.admin_self_slots)
+    if isinstance(slots, bool) or not isinstance(slots, int) or slots < 0:
+        raise ConfigError(f"{path}: fleet.admin_self_slots must be a "
+                          f"non-negative integer (0 = the administrator never "
+                          f"starts work itself), got {slots!r}")
+    return Fleet(stood_down=down, max_load_per_core=float(load),
+                 admin_self_slots=slots)
+
+
+def _hibernate(path: Path, tbl: dict) -> Hibernate:
+    _refuse_unknown(path, "hibernate", tbl, _HIB_KEYS)
+    enabled = tbl.get("enabled", Hibernate.enabled)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"{path}: hibernate.enabled must be true or false, "
+                          f"got {enabled!r}")
+    mins = tbl.get("max_quiet_minutes", Hibernate.max_quiet_minutes)
+    if not isinstance(mins, int) or isinstance(mins, bool) or mins < 0:
+        raise ConfigError(f"{path}: hibernate.max_quiet_minutes must be a "
+                          f"non-negative integer (0 disables the bound), "
+                          f"got {mins!r}")
+    return Hibernate(enabled=enabled, max_quiet_minutes=mins)
+
+
+# --- selectors -> a roster --------------------------------------------------
+
+@dataclass(frozen=True)
+class Roster:
+    """Who a mode resolves to, against a real registry.
+
+    `skipped_retired` and `unknown` are carried rather than dropped because both
+    are things the operator needs told: a mode that names a retired agent is not
+    starting it (and must say so, or `st fleet start` looks like it silently ignored a
+    line of config), and a mode that names an agent with no card is a typo the
+    command should refuse on rather than start a smaller fleet than asked for.
+    """
+    names: list[str] = field(default_factory=list)
+    skipped_retired: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
+
+
+# Start order: the coordinator FIRST, then leads, then workers. Not cosmetic — a
+# worker that comes up while its lead is down has its stop events RISE to the
+# administrator with `lead-unreachable` (tier.py Q3), so booting bottom-up
+# manufactures exactly the escalation the tier exists to avoid. Alphabetical
+# within a tier so a boot is reproducible.
+#
+# THE SAME TREE ORDER tend.py uses, and deliberately NOT the throttle's `survival`
+# band — see the long note beside tend.py's copy for why an interim draft merged
+# them and why that was reverted. Bring-up is a reporting-tree question; survival
+# is a shed-order question.
+_TIER_ORDER = {"administrator": 0, "keeper": 1, "lead": 1, "worker": 2}
+
+
+def resolve_crew(selectors, agents: list[Agent]) -> Roster:
+    """Selectors + the roster -> the ordered list of agents to bring up.
+
+    A RETIRED CARD IS NEVER SELECTED, whatever the selector said — including `*`.
+    Retirement is a durable, deliberate shutdown (tend.py: a watchdog that could
+    not tell "died" from "was killed on purpose" reverted a considered shutdown of
+    eight agents in about sixty seconds). `st fleet start --mode heavy` is the exact
+    command that would resurrect a retiree, so the exclusion lives here, in the
+    resolver both the command and the config path share, and it is REPORTED.
+    """
+    by_name = {a.name: a for a in agents}
+    retired = {a.name for a in agents if bool(getattr(a, "retired", False))}
+    picked: list[str] = []
+    skipped: list[str] = []
+    unknown: list[str] = []
+
+    def take(name: str) -> None:
+        if name in retired:
+            if name not in skipped:
+                skipped.append(name)
+            return
+        if name not in picked:
+            picked.append(name)
+
+    for sel in selectors:
+        if sel == ALL:
+            for a in agents:
+                take(a.name)
+        elif sel in ROLE_SELECTORS:
+            for a in agents:
+                if a.role == sel:
+                    take(a.name)
+        elif sel in by_name:
+            take(sel)
+        else:
+            unknown.append(sel)
+
+    picked.sort(key=lambda n: (_TIER_ORDER.get(by_name[n].role, 9), n))
+    return Roster(names=picked, skipped_retired=skipped, unknown=unknown)
+
+
+def _quiet_time(path: Path, tbl: dict) -> quiet_detectors.Policy:
+    try:
+        return quiet_detectors.parse(tbl)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _admin_wake_budget(path, tbl):
+    try:
+        return parse_admin_wake_budget(tbl)
+    except (ValueError, TypeError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc

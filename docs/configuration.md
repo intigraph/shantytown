@@ -439,3 +439,89 @@ its identity, including completed and unreadable records, until retention remove
 it. Allocation and the ledger write share the existing spawn admission lock.
 The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
 Explicit controller-bound identities retain their assigned names.
+
+### Release bot authors
+
+`[ephemeral] forge_token_ref` optionally names a credential reference such as
+`secret:EXAMPLE_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
+Literal credential values are rejected. Forgejo jobs resolve the reference at
+launch through the account credential resolver into that job's process environment.
+GitHub jobs and ordinary crew launches receive no projected credential. Resolution
+failure leaves the coding job running, but refuses Forgejo PR API operations with
+a non-secret error. Missing or unreadable job records and credential-helper startup
+failures also leave the coding command running; inherited job credentials are
+removed before resolution. The interactive launch shell retains job control so
+tmux sees the agent as the foreground program, including account preparation
+commands. Protected UID launches resolve as the admitted controller,
+using its private secret-manager configuration, never as root. Environment references
+must be available to the resolver; protected launches use a minimal environment.
+Codex ephemeral launches disable shell snapshots to prevent environment capture.
+Any job token is readable by the job: pair it with branch protection so it can open
+PRs without pushing the default branch. Configure and verify that protection before
+enabling the reference.
+
+`ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
+`["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
+at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
+`[bot]` suffix). A non-list, more than 16 entries, or a nonmatching entry refuses
+configuration. An empty list disables the release-author exception. These
+identities still require the same-repository release branch and version-only
+content checks described in [Ephemeral agents](ephemeral-agents.md).
+
+
+### Public publication text policy
+
+Before publishing to a public GitHub target, PR titles, bodies and all outgoing
+commit messages are checked. Target visibility is read live; unreadable visibility
+refuses publication. Private and internal repositories are exempt.
+
+Configure deployment-specific names in `.shanty/shantytown.toml`:
+
+```toml
+[publication]
+# Optional: prove bare mixed letter/digit four-character tokens with exact tracker reads.
+item_prefix = "example-"
+
+[publication.denylist]
+item-id = '\bexample-[a-z0-9]+(?:\.[a-z0-9]+)*\b'
+internal-host = '\b[a-z0-9.-]+\.example\.test\b'
+internal-path = '/example/private(?:/|\b)'
+```
+
+The denylist maps class names (lowercase letters, digits and hyphens, starting
+with a letter) to Python regular expressions. Patterns are case sensitive unless
+they include `(?i)`. Configure child identifier shapes as needed. An optional
+`item_prefix` enables exact tracker proof for bare four-character candidates;
+unreadable proof refuses publication and lookups are cached per attempt.
+
+Without a denylist or item prefix, only the built-in generic 64-hex digest check
+runs. Short commit SHAs remain allowed. Deployment names have no built-in defaults.
+Invalid or unreadable policy refuses public publication. Refusals report token
+classes and line/column positions without echoing matched values. Configured
+classes appear with a `configured-` prefix; they cannot replace the digest check.
+
+
+### Crew credential references and isolated launch environment
+
+Each server entry in `provision/crew-credentials.json` may set `credential_ref`
+to `secret:EXAMPLE_TOKEN` or `file:/example/token`. The existing
+`token_sha256` pin is checked against the resolved token before materialization.
+Secret references use `[env] SHANTY_SECRET_COMMAND` as described above; without
+that command, resolution reports that `SHANTY_SECRET_COMMAND` is not configured.
+Any login or token exchange belongs in the deployment's resolver command.
+Resolver output is captured, and failed reads retain the existing shared fallback.
+
+For one release, entries without `credential_ref` resolve their existing `key`
+as `secret:KEY`, emitting one deprecation line naming `credential_ref` per read.
+Migration: deployments using the former Infisical bootstrap must move its login
+and retrieval into their configured secret command; the home dotfile is no longer
+read by the launcher.
+
+```toml
+[launch]
+forbidden_env_prefixes = ["SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_"]
+```
+
+This list replaces the default prefixes shown above. Add deployment-specific
+prefixes here. Isolated launches still apply their positive environment allowlist
+after filtering prefixes; configuring an empty list does not forward extra variables.
