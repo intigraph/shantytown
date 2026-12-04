@@ -330,23 +330,32 @@ def settled(root) -> dict[str, dict]:
     return out
 
 
+def _retryable_triage(job: dict) -> bool:
+    """Only finished unsuccessful work shares the triage re-offer allowance."""
+    from . import ephemeral as eph
+    result = job.get("result") or {}
+    verdict, cause = result.get("verdict"), result.get("cause")
+    # Launch failures already have their own bounded admission handling.
+    return (job.get("job") == "triage" and job.get("state") == eph.DONE
+            and cause not in ("launch refused", "launch failed", "launch requeued")
+            and (verdict in ("blocked", "failed")
+                 or (verdict is None and cause == "timeout")))
+
+
 def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
     """Three re-offers after the initial admission, shared by all reasons."""
     from collections import Counter
-    from . import ephemeral as eph
     counts = Counter((j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
-                     if j.get("job") == "triage" and j.get("state") == eph.DONE
-                     and (j.get("result") or {}).get("verdict") == "blocked")
+                     if _retryable_triage(j))
     return {head for head, count in counts.items() if count >= 4}
 
 
 def blocked_triages(root, jobs: list[dict]) -> set[str]:
-    """Re-offer only a proved blocked, fully torn-down admission.
+    """Re-offer only an unsuccessful, fully torn-down admission.
 
     The attempt's time window excludes older blocked jobs and triages of a
     different failing-check set at the same head.
     """
-    from . import ephemeral as eph
     intents = [r for r in _ledger(root) if r.get("outcome") == "spawning"]
     retry = set()
     for eid, event in settled(root).items():
@@ -368,7 +377,7 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
         if not matching:
             continue
         latest = max(matching, key=lambda j: j["spawned_at"])
-        if latest.get("state") == eph.DONE and (latest.get("result") or {}).get("verdict") == "blocked":
+        if _retryable_triage(latest):
             retry.add(eid)
     return retry
 
