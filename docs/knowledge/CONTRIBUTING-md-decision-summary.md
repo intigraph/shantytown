@@ -1,0 +1,1 @@
+The package declares one runtime dependency today, cryptography, allows more when a change gives the reason, and keeps Python 3.11 as its compatibility floor. Existing source checks and the built console entry point must remain verifiable.

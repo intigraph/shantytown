@@ -92,6 +92,20 @@ class AlignmentCarrier(unittest.TestCase):
                 builder.alignment_carrier(root)
 
 
+class CheckoutDigests(unittest.TestCase):
+    def test_existing_ci_path_derives_checkout_digests(self):
+        # CI already invokes this script; no workflow-only generation step may
+        # hide a broken checkout or require a previously generated artifact.
+        before = (ROOT / "docs/knowledge/repository-knowledge.json").read_bytes()
+        digests = module.generate_digests(ROOT)
+        import hashlib
+        for path, digest in digests.items():
+            self.assertEqual(digest, hashlib.sha256((ROOT / path).read_bytes()).hexdigest())
+        self.assertEqual(before, (ROOT / "docs/knowledge/repository-knowledge.json").read_bytes())
+        registry = json.loads(before)
+        self.assertTrue(all("source_sha256" not in r for r in registry["records"]))
+
+
 class Knowledge(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -103,7 +117,8 @@ class Knowledge(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / source, target)
         (self.root / "docs/knowledge").mkdir(parents=True)
-        shutil.copyfile(ROOT / "docs/knowledge/cli-summary.md", self.root / "docs/knowledge/cli-summary.md")
+        for rec in self.registry["records"]:
+            shutil.copyfile(ROOT / rec["summary_source"], self.root / rec["summary_source"])
         self.save()
 
     def save(self):
@@ -112,25 +127,29 @@ class Knowledge(unittest.TestCase):
     def render(self, lookup=lambda _: "actual-index-label-fixture"):
         return module.render(self.root, "1" * 40, lookup)
 
-    def test_explicit_source_refresh_preserves_review_and_refuses_unknown(self):
-        path = 'shantytown/config.py'
-        (self.root / path).write_text('reviewed config change\n')
-        with self.assertRaisesRegex(ValueError, 'source witness changed'):
-            self.render()
-        module.refresh_source(self.root, path)
-        refreshed = json.loads((self.root / 'docs/knowledge/repository-knowledge.json').read_text())
-        self.assertEqual(refreshed['reviewed_at'], self.registry['reviewed_at'])
-        self.assertEqual(refreshed['source_revision'], self.registry['source_revision'])
-        for old, new in zip(self.registry['records'], refreshed['records']):
-            if old['source'] == path:
-                self.assertNotEqual(old['source_sha256'], new['source_sha256'])
-                self.assertEqual(old['summary'], new['summary'])
-            else:
-                self.assertEqual(old, new)
-        self.render()
-        for refused in ('unknown.py', 'shantytown/cli.py', '../escaped'):
+    def test_generated_digest_tracks_source_without_mutating_reviews(self):
+        before = (self.root / "docs/knowledge/repository-knowledge.json").read_bytes()
+        digests = module.generate_digests(self.root)
+        (self.root / "shantytown/config.py").write_text("changed configuration bytes\n")
+        updated = module.generate_digests(self.root)
+        self.assertNotEqual(digests["shantytown/config.py"], updated["shantytown/config.py"])
+        self.assertEqual(before, (self.root / "docs/knowledge/repository-knowledge.json").read_bytes())
+        for path in ("unknown.py", "shantytown/config.py", "../escaped"):
             with self.assertRaises(ValueError):
-                module.refresh_source(self.root, refused)
+                module.refresh_source(self.root, path)
+
+    def test_ci_generator_command_accepts_bytes_and_rejects_knowledge_drift(self):
+        output = self.root / "source-digests.json"
+        command = [sys.executable, str(ROOT / "scripts/build-repository-knowledge.py"),
+                   "--generate-digests", str(output)]
+        positive = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(positive.returncode, 0, positive.stderr)
+        self.assertEqual(json.loads(output.read_text()), module.generate_digests(self.root))
+        rec = self.registry["records"][0]
+        (self.root / rec["summary_source"]).write_text("unreviewed knowledge change\n")
+        negative = subprocess.run(command, cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(negative.returncode, 0)
+        self.assertIn("summary witness changed", negative.stderr)
 
     def test_source_bound_nonempty_content(self):
         text = self.render()
@@ -160,7 +179,7 @@ class Knowledge(unittest.TestCase):
         self.assertIn(self.registry["reviewed_at"], text)
 
     def test_changed_source_refuses(self):
-        path = self.root / self.registry["records"][0]["source"]
+        path = self.root / self.registry["records"][0]["summary_source"]
         path.write_text(path.read_text() + "\nchanged\n")
         with self.assertRaisesRegex(ValueError, "witness changed"):
             self.render()
@@ -183,7 +202,11 @@ class Knowledge(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "freshness"):
             self.render()
         self.registry["max_age_seconds"] = 30
-        self.registry["records"][0]["summary"] = "read /home/example/file"
+        import hashlib
+        rec = self.registry["records"][0]
+        anchor = self.root / rec["summary_source"]
+        anchor.write_text("read /home/example/file")
+        rec["summary_sha256"] = hashlib.sha256(anchor.read_bytes()).hexdigest()
         self.save()
         with self.assertRaisesRegex(ValueError, "private summary"):
             self.render()
@@ -246,32 +269,21 @@ class Knowledge(unittest.TestCase):
                     self.render()
                 del rec[key]
 
-    def test_other_eight_records_remain_strict(self):
+    def test_all_sources_derive_hashes_and_all_summary_changes_refuse(self):
+        import hashlib
         for rec in self.registry["records"]:
-            if rec is self.cli_record():
-                continue
             with self.subTest(path=rec["source"]):
                 path = self.root / rec["source"]
                 original = path.read_bytes()
                 path.write_bytes(original + b"\nchanged\n")
-                with self.assertRaisesRegex(ValueError, "source witness changed"):
-                    self.render()
+                self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), self.render())
                 path.write_bytes(original)
-                digest = rec.pop("source_sha256")
-                self.save()
-                with self.assertRaisesRegex(ValueError, "source witness changed"):
-                    self.render()
-                rec["source_sha256"] = digest
-                rec["source_hash_mode"] = "release-bytes"
-                summary = rec.pop("summary")
-                del rec["source_sha256"]
-                self.save()
-                with self.assertRaisesRegex(ValueError, "approved CLI"):
-                    self.render()
-                del rec["source_hash_mode"]
-                rec["summary"] = summary
-                rec["source_sha256"] = digest
-                self.save()
+                anchor = self.root / rec["summary_source"]
+                original = anchor.read_bytes()
+                anchor.write_bytes(original + b"changed knowledge\n")
+                with self.assertRaisesRegex(ValueError, "summary witness changed"):
+                    module.generate_digests(self.root)
+                anchor.write_bytes(original)
 
     def test_cli_missing_escape_wrong_identity_or_kind_refuse(self):
         rec = self.cli_record()
@@ -295,14 +307,48 @@ class Knowledge(unittest.TestCase):
             rec[key] = old
             self.save()
 
-    def test_strict_record_cannot_silently_adopt_summary_anchor(self):
+    def test_legacy_strict_record_still_refuses_unreviewed_source(self):
+        import hashlib
         rec = self.registry["records"][0]
-        for key in ("summary_source", "summary_sha256"):
-            rec[key] = "unexpected"
-            self.save()
-            with self.assertRaisesRegex(ValueError, "requires explicit"):
-                self.render()
-            del rec[key]
+        rec["summary"] = (self.root / rec.pop("summary_source")).read_text().strip()
+        rec.pop("summary_sha256")
+        rec.pop("source_hash_mode")
+        path = self.root / rec["source"]
+        rec["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.save()
+        self.render()
+        path.write_text("unreviewed source\n")
+        with self.assertRaisesRegex(ValueError, "source witness changed"):
+            self.render()
+
+    def test_configuration_branches_merge_without_knowledge_conflicts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            def git(*args):
+                return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.org")
+            shutil.copytree(self.root, repo, dirs_exist_ok=True)
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            registry_before = (repo / "docs/knowledge/repository-knowledge.json").read_bytes()
+            for branch in ("first", "second"):
+                path = "docs/configuration.md"
+                git("checkout", "-qb", branch, base)
+                target = repo / path
+                content = target.read_text()
+                target.write_text("fixture introduction\n" + content if branch == "first"
+                                  else content + "\nfixture appendix\n")
+                module.generate_digests(repo)
+                git("add", path)
+                git("commit", "-qm", branch)
+            git("merge", "--no-edit", "first")
+            module.generate_digests(repo)
+            self.assertEqual(registry_before, (repo / "docs/knowledge/repository-knowledge.json").read_bytes())
+            self.assertEqual(git("diff", base, "--", "docs/knowledge/repository-knowledge.json"), "")
 
     def test_disjoint_cli_edits_merge_both_orders_without_registry_cure(self):
         import hashlib
