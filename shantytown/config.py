@@ -294,6 +294,7 @@ class Config:
     # [crew.<name>] — identity declared IN THIS FILE (GitHub #11). Empty means the
     # file declares no crew, which is the normal case: cards or the graph own it.
     crew: dict[str, Agent] = field(default_factory=dict)
+    launch_forbidden_env_prefixes: tuple[str, ...] = ("SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_")
     accounts: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
     # [env] — this deployment's plumbing, folded in from env.json (aegis-8calr).
@@ -494,7 +495,7 @@ _TOP_KEYS = {"startup", "modes", "hibernate", "admin_wake_budget", "fleet", "cre
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication"}
+             "ephemeral", "inbox", "escalation_poller", "publication", "launch"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -586,7 +587,14 @@ def _resolve(data: dict, path: Path) -> Config:
     prefix = publication.get("item_prefix", "")
     if not isinstance(prefix, str) or (prefix and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*-", prefix)):
         raise ConfigError("publication.item_prefix must be empty or an identifier prefix ending in a hyphen")
-    return Config(publication_denylist=denylist, publication_item_prefix=prefix,
+    launch = _table(path, data, "launch")
+    _refuse_unknown(path, "launch", launch, {"forbidden_env_prefixes"})
+    prefixes = launch.get("forbidden_env_prefixes", list(Config().launch_forbidden_env_prefixes))
+    if (not isinstance(prefixes, list)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)
+                   for value in prefixes)):
+        raise ConfigError(f"{path}: launch.forbidden_env_prefixes must be a list of nonempty environment prefixes")
+    return Config(launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),
