@@ -360,26 +360,32 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
     """Re-offer only an unsuccessful, fully torn-down admission.
 
     The attempt's time window excludes older blocked jobs and triages of a
-    different failing-check set at the same head.
+    different failing-check set at the same head. Admission can finish before
+    the job record is written, so only the next spawn closes the window.
     """
     intents = [r for r in _ledger(root) if r.get("outcome") == "spawning"]
     retry = set()
     for eid, event in settled(root).items():
         if event.get("job") != "triage" or event.get("outcome") != "admitted":
             continue
-        end = event.get("at")
-        if not isinstance(end, (int, float)):
+        admitted = event.get("at")
+        if not isinstance(admitted, (int, float)):
             continue
         times = [r["at"] for r in intents if r["event_id"] == eid
-                 and isinstance(r.get("at"), (int, float)) and r["at"] <= end]
+                 and isinstance(r.get("at"), (int, float)) and r["at"] <= admitted]
         if not times:
             continue
         start = max(times)
+        end = min((r["at"] for r in intents
+                   if (r.get("job"), r.get("repo"), r.get("pr"), r.get("head")) ==
+                   ("triage", event.get("repo"), event.get("pr"), event.get("head"))
+                   and isinstance(r.get("at"), (int, float)) and r["at"] > start),
+                  default=float("inf"))
         matching = [j for j in jobs
                     if (j.get("job"), j.get("repo"), j.get("pr"), j.get("head")) ==
                     ("triage", event.get("repo"), event.get("pr"), event.get("head"))
                     and isinstance(j.get("spawned_at"), (int, float))
-                    and start <= j["spawned_at"] <= end]
+                    and start <= j["spawned_at"] < end]
         if not matching:
             continue
         latest = max(matching, key=lambda j: j["spawned_at"])

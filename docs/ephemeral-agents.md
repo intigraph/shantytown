@@ -495,8 +495,10 @@ on a new head can recruit another repair. Event replay, launch limits and review
 round caps still apply. A triage that reports `blocked` or `failed`, or ends by
 timeout without a verdict, and finishes teardown may be offered again at the
 same head once fresh discovery proves repair work
-is still eligible. Holds and UNKNOWN discovery reads do not re-arm it. The
-replacement goes through ordinary admission checks; a live replacement or a
+is still eligible. Job matching starts at the attempt’s spawning record and ends
+before the next triage spawn for that PR head; admission does not close the
+window, so slow launches remain eligible after teardown. Holds and UNKNOWN
+discovery reads do not re-arm it. The replacement goes through ordinary admission checks; a live replacement or a
 completed repair is not re-offered, including for the same failing-check set.
 Each PR head gets at most three unsuccessful re-offers after its initial triage.
 After the fourth unsuccessful result, fresh eligible discovery settles it with

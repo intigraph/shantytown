@@ -306,7 +306,8 @@ def test_failure_requires_completed_current_head(change):
 @pytest.mark.parametrize("reason", ["pr-old", "pr-dirty", "ci-red"])
 @pytest.mark.parametrize("verdict", ["blocked", "done"])
 @pytest.mark.parametrize("blocker", ["hold", "transport"])
-def test_blocked_triage_reoffers_same_head_after_hold_clears(store, tmp_path, monkeypatch, reason, verdict, blocker):
+@pytest.mark.parametrize("launch_delay", [0, 180])
+def test_blocked_triage_reoffers_same_head_after_hold_clears(store, tmp_path, monkeypatch, reason, verdict, blocker, launch_delay):
     root, panes, launched = store
     clock = [NOW]
     monkeypatch.setattr(cli.time, "time", lambda: clock[0])
@@ -318,6 +319,9 @@ def test_blocked_triage_reoffers_same_head_after_hold_clears(store, tmp_path, mo
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.OK
     (job,) = eph.records(root)
+    clock[0] += launch_delay
+    job["spawned_at"] = clock[0]
+    eph.write(root, job)
     # A live repair must never recruit a duplicate.
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert len(launched) == 1
@@ -436,3 +440,39 @@ def test_success_and_launch_handling_do_not_reoffer(tmp_path, verdict, cause):
                state=eph.DONE, result=dict(verdict=verdict, cause=cause))
     assert pe.blocked_triages(tmp_path, [job]) == set()
     assert pe.blocked_triage_caps([job] * 4) == set()
+
+
+def test_slow_blocked_attempts_match_until_next_spawn(tmp_path):
+    event = _ev(job="triage", reason="pr-old")
+    jobs = []
+    for start in (10, 300):
+        pe.settle(tmp_path, event, "spawning", start)
+        pe.settle(tmp_path, event, "admitted", start + 2)
+        assert pe.blocked_triages(tmp_path, jobs) == set()
+        job = dict(job="triage", repo="o/n", pr=7, head=HEAD,
+                   spawned_at=start + 180, state=eph.LIVE,
+                   result=dict(verdict="blocked"))
+        jobs.append(job)
+        for state in (eph.LIVE, eph.ENDING):
+            job["state"] = state
+            assert pe.blocked_triages(tmp_path, jobs) == set()
+        job["state"] = eph.DONE
+        assert pe.blocked_triages(tmp_path, jobs) == {event["event_id"]}
+    job["result"] = dict(verdict="done")
+    assert pe.blocked_triages(tmp_path, jobs) == set()
+
+
+@pytest.mark.parametrize("next_spawn", [190, 191])
+def test_triage_attempt_window_excludes_next_check_set(tmp_path, next_spawn):
+    old = _ev(job="triage", reason="pr-old")
+    new = _ev(job="triage", reason="ci-red",
+              event_id=pe.triage_id("o/n", 7, HEAD, ["test"]))
+    assert old["event_id"] != new["event_id"]
+    pe.settle(tmp_path, old, "spawning", 10)
+    pe.settle(tmp_path, old, "admitted", 12)
+    pe.settle(tmp_path, new, "spawning", next_spawn)
+    pe.settle(tmp_path, new, "admitted", next_spawn + 2)
+    job = dict(job="triage", repo="o/n", pr=7, head=HEAD,
+               spawned_at=190, state=eph.DONE, result=dict(verdict="blocked"))
+    expected = new if next_spawn == 190 else old
+    assert pe.blocked_triages(tmp_path, [job]) == {expected["event_id"]}
