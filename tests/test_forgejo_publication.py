@@ -23,7 +23,7 @@ class Forgejo(p.ForgejoAPI):
             result = {'number': 99, 'html_url': f'{self.base}/{REPO}/pulls/99',
                       'head': {'sha': BASE if self.bad_head else HEAD, 'ref': 'feature',
                                'repo': {'full_name': REPO}},
-                      'base': {'sha': BASE}}
+                      'base': {'sha': BASE, 'ref': 'main'}}
             self.world.rows = [dict(result, state='open')]
             if self.lost:
                 raise p.Refused('lost reply')
@@ -249,3 +249,78 @@ def test_overlap_only_explicit_draft_adds_wip(candidate, draft):
     assert result['draft'] is draft
     assert api.world.writes[0]['draft'] is draft
     assert api.world.writes[0]['title'] == ('WIP: Title' if draft else 'Title')
+
+
+@pytest.mark.parametrize('reply', ['malformed', 'unparseable', 'valid', 'rejected'])
+@pytest.mark.parametrize('remote', ['exact', 'absent', 'wrong-head', 'wrong-base', 'wrong-base-sha', 'wrong-ref', 'multiple'])
+def test_forgejo_create_always_uses_remote_readback(candidate, reply, remote):
+    class ReadbackForge(Forgejo):
+        def __call__(self, path, body=None):
+            if body is None:
+                return super().__call__(path)
+            result = super().__call__(path, body)
+            self.world.rows[0]['base']['ref'] = 'main'
+            if remote == 'absent':
+                self.world.rows = []
+            elif remote == 'wrong-head':
+                self.world.rows[0]['head']['sha'] = 'c' * 40
+            elif remote == 'wrong-base':
+                self.world.rows[0]['base']['ref'] = 'other'
+            elif remote == 'wrong-base-sha':
+                self.world.rows[0]['base']['sha'] = 'c' * 40
+            elif remote == 'wrong-ref':
+                self.world.rows[0]['head']['ref'] = 'other'
+            elif remote == 'multiple':
+                other = deepcopy(self.world.rows[0])
+                other['number'] = 100
+                other['html_url'] = f'{self.base}/{REPO}/pulls/100'
+                self.world.rows.append(other)
+            if reply == 'unparseable':
+                raise p.Refused('forge response unverified: JSONDecodeError')
+            if reply == 'rejected':
+                raise p.ForgejoError('POST', path, 1, 422, 'rejected')
+            return None if reply == 'malformed' else result
+
+    api = ReadbackForge()
+    if remote == 'exact':
+        result = p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+        assert result['number'] == 99
+        assert result['created'] == f'{api.base}/{REPO}/pulls/99'
+        assert result['candidate']['head'] == HEAD
+    else:
+        with pytest.raises(p.Indeterminate):
+            p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+    assert len(api.world.writes) == 1
+
+
+@pytest.mark.parametrize('remote_exists', [True, False])
+def test_forgejo_receipt_uses_verified_readback(candidate, monkeypatch, tmp_path, capsys, remote_exists):
+    from shantytown.cli import build_parser
+    from shantytown import publication_receipt
+    class LostBodyForge(Forgejo):
+        def __call__(self, path, body=None):
+            result = super().__call__(path, body)
+            if body is not None:
+                if not remote_exists:
+                    self.world.rows = []
+                return None
+            return result
+    api = LostBodyForge()
+    run = p.run
+    monkeypatch.setattr(p, 'run', lambda *a, **kw: run(*a, **kw, api=api))
+    monkeypatch.setenv('SHANTY_AGENT', 'eph-test')
+    monkeypatch.setattr(p, 'record_authorship', lambda *a, **kw: None)
+    receipts = []
+    monkeypatch.setattr(publication_receipt, 'submit',
+                        lambda root, name, receipt, checkout: receipts.append(receipt) or 'recorded')
+    body = tmp_path / 'body.md'
+    body.write_text('Concrete change')
+    args = build_parser().parse_args(['repo', 'pr', REPO, '--bead', 'project-new',
+        '--create', '--title', 'Title', '--body-file', str(body)])
+    assert p.command(args) == (0 if remote_exists else 2)
+    if remote_exists:
+        assert receipts == [dict(repo=REPO, head=HEAD, branch='feature', pr=99,
+                                 url=f'{api.base}/{REPO}/pulls/99', verified=True)]
+    else:
+        assert receipts == []
+    capsys.readouterr()
