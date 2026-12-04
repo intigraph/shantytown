@@ -482,6 +482,10 @@ may be offered again at the same head once fresh discovery proves repair work
 is still eligible. Holds and UNKNOWN discovery reads do not re-arm it. The
 replacement goes through ordinary admission checks; a live replacement or a
 completed repair is not re-offered, including for the same failing-check set.
+Each PR head gets at most three blocked re-offers after its initial triage.
+After the fourth blocked result, fresh eligible discovery settles it with
+`retry cap reached`. Changing repair reasons or failing-check sets does not
+reset the cap; a new head has its own allowance.
 Protected alert-triage jobs retain read-only permissions.
 
 A superseded PR can instead be closed with

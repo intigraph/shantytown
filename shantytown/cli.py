@@ -5710,9 +5710,23 @@ def _spawn_drain_events(a) -> int:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
-        retryable = pe.blocked_triages(a.root, eph.records(a.root)) & {
+        jobs = eph.records(a.root)
+        capped_heads = pe.blocked_triage_caps(jobs)
+        settled = pe.settled(a.root)
+        for repair in repairs:
+            if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
+                continue
+            eid = repair["event_id"]
+            if settled.get(eid, {}).get("outcome") != "capped":
+                print(f"  capped triage {repair['repo']}#{repair['pr']}: retry cap reached")
+                if not a.dry_run:
+                    pe.settle(a.root, repair, "capped", time.time(), "retry cap reached")
+            settled[eid] = dict(repair, outcome="capped")
+        retryable = pe.blocked_triages(a.root, jobs) & {
             r["event_id"] for r in repairs}
-        settled = {k: v for k, v in pe.settled(a.root).items() if k not in retryable}
+        retryable -= {r["event_id"] for r in repairs
+                      if (r["repo"], r["pr"], r["head"]) in capped_heads}
+        settled = {k: v for k, v in settled.items() if k not in retryable}
         active = [*eph.live(a.root), *eph.tickets(a.root)]
         triaged = {(r["repo"], r["pr"]) for r in settled.values()
                    if r.get("job") == "triage" and r.get("outcome") == "admitted"}

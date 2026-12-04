@@ -324,6 +324,16 @@ def settled(root) -> dict[str, dict]:
     return {r["event_id"]: r for r in _ledger(root) if r.get("outcome") in SETTLING}
 
 
+def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
+    """Three re-offers after the initial admission, shared by all reasons."""
+    from collections import Counter
+    from . import ephemeral as eph
+    counts = Counter((j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
+                     if j.get("job") == "triage" and j.get("state") == eph.DONE
+                     and (j.get("result") or {}).get("verdict") == "blocked")
+    return {head for head, count in counts.items() if count >= 4}
+
+
 def blocked_triages(root, jobs: list[dict]) -> set[str]:
     """Re-offer only a proved blocked, fully torn-down admission.
 
