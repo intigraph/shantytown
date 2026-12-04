@@ -1,4 +1,4 @@
-"""Refuse private operational tokens before publishing GitHub metadata.
+"""Refuse private operational tokens before publishing forge metadata.
 
 # arming: library -- called by PR creation and both guarded push paths.
 """
@@ -113,7 +113,7 @@ def commits(read, base, head, *, item_exists=None):
 
 
 def check_push(checkout, urls, src, dst, *, run):
-    """Check effective GitHub push destinations before any peer receives work."""
+    """Check effective forge push destinations before any peer receives work."""
     from .forgejo import parse_remote
     from .pr_preflight import github, GitHubError
 

@@ -407,6 +407,9 @@ Use `[ephemeral] forge_token_ref` and `[env] SHANTY_FORGE_URL`,
 and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
 reference scheme remain read aliases for one release and log a one-line
 deprecation naming their replacement. Neutral names take precedence.
+Self-hosted forge lifecycle reads use the same neutral URL setting and alias resolver.
+Without a readable checkout origin, job dispatch retains the requested forge kind.
+
 See the [provider-neutral configuration migration](migration/provider-neutral-config.md)
 for the deprecated spellings and upgrade steps.
 

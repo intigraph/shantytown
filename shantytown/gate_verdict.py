@@ -291,7 +291,7 @@ class GateApproval:
         if self.author_agent is not None and not _AGENT.fullmatch(self.author_agent):
             raise VerdictError("author agent must be an agent name")
         if not self.pr_node:
-            raise VerdictError("the PR's GitHub node id is required")
+            raise VerdictError("the PR's forge node id is required")
         if not _STAMP.fullmatch(self.recorded_at or ""):
             raise VerdictError("recorded_at must be YYYY-MM-DDTHH:MM:SSZ")
         if any(c in (self.evidence or "") for c in '\n\r"\\<>'):

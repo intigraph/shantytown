@@ -562,3 +562,11 @@ def test_unsafe_overlap_path_is_not_published(candidate, tmp_path, monkeypatch):
     assert result["created"] and result["draft"] is False
     assert forge.comments == []
     assert any("Overlap comment not recorded" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize('error_type', [p.GitHubError, p.ForgejoError])
+def test_api_errors_use_neutral_text_without_losing_evidence(error_type):
+    error = error_type('GET', 'repos/example/project', 1, 403, 'permission denied')
+    assert str(error) == ('forge API failed: GET repos/example/project -> exit 1, '
+                          'HTTP 403; stderr: permission denied; outcome unverified')
+    assert error.detail()['http_status'] == 403

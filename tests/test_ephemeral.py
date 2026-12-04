@@ -2174,7 +2174,7 @@ def _checkout_with_origin(path, url):
 def test_forge_refusal_names_the_forge_only_for_github_only_jobs():
     forge_remote = "ssh://git@forge.example:2222/example/project.git"
     line = eph.forge_refusal("merge", "example/project", forge_remote)
-    assert "hosted on forge.example, not GitHub" in line and "pr-risk merge" in line
+    assert "hosted on forge.example, incompatible with this job adapter" in line and "pr-risk merge" in line
     assert eph.forge_refusal("merge", "example/project", forge_remote)
     assert eph.forge_refusal("task", "example/project", forge_remote) == ""
     assert eph.forge_refusal("review", "o/n", "git@github.com:o/n.git") == ""
@@ -2226,7 +2226,7 @@ def test_a_review_on_a_github_repo_still_spawns_dry_run(store, monkeypatch, caps
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
                "--repo", "o/n", "--pr", "3", "-n") == cli.OK
-    assert "not GitHub" not in capsys.readouterr().err
+    assert "incompatible with this job adapter" not in capsys.readouterr().err
 
 
 def test_a_task_job_on_a_forgejo_repo_is_not_refused_by_the_forge_check(
@@ -2237,7 +2237,7 @@ def test_a_task_job_on_a_forgejo_repo_is_not_refused_by_the_forge_check(
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1",
                "--repo", "example/project", "-n") == cli.OK
-    assert "not GitHub" not in capsys.readouterr().err
+    assert "incompatible with this job adapter" not in capsys.readouterr().err
 
 
 # --- the spawn queue (aegis-cui) ----------------------------------------------

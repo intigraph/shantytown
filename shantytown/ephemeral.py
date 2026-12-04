@@ -290,7 +290,7 @@ class Request:
     job: str
     item: str
     harness: str | None = None
-    repo: str | None = None          # GitHub owner/name
+    repo: str | None = None          # forge owner/name
     pr: int | None = None
     checkout: str | None = None      # local shared checkout for the worktree
     head: str | None = None          # merge: the exact head the item pins (aegis-c01c.7)
@@ -333,11 +333,11 @@ _GITHUB_HOSTS = ("github.com", "www.github.com")
 
 def forge_refusal(job: str, repo: str | None, remote_url: str | None,
                   pr: int | None = None, head: str | None = None) -> str:
-    """Why a GitHub-only job cannot run against this repo, or "".
+    """Why an adapter-specific job cannot run against this repo, or "".
 
     `remote_url` is the origin of the checkout the job would be cut from. An
     unknown remote is not proof of a foreign forge, so it admits (the caller
-    may probe GitHub itself); only a remote naming another host refuses.
+    may probe the configured forge itself); only a remote naming another host refuses.
     """
     if job not in GITHUB_ONLY_JOBS or not repo or not remote_url:
         return ""
@@ -355,15 +355,15 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
         # only the read commands. Hand off the whole landing to the native path.
         target = str(pr) if pr is not None else "<number>"
         pin = head if _SHA.fullmatch(head or "") else "<full-tested-head>"
-        return (f"--repo {repo} is hosted on {forge}, not GitHub; "
-                f"refused before any GitHub probe, worktree or pane. "
-                f"Route to the Forgejo merge path: "
+        return (f"--repo {repo} is hosted on {forge}, incompatible with this job adapter; "
+                f"refused before any forge probe, worktree or pane. "
+                f"Route to the forge merge path: "
                 f"pr-risk merge --forge forgejo --repo {repo} --pr {target} --expected-head {pin} "
                 f"(complete-green check first; --execute only after readiness is proven). "
                 f"Require merge read-back and exact-main CI; retain operator holds "
-                f"and revert on red. Do not retry this as a GitHub merge job")
-    return (f"--repo {repo} is hosted on {forge}, not GitHub; ephemeral {job} jobs "
-            f"read GitHub only, so this one would spend a slot and end blocked. "
+                f"and revert on red. Do not retry this with the same merge adapter")
+    return (f"--repo {repo} is hosted on {forge}, incompatible with this job adapter; ephemeral {job} jobs "
+            f"require their own forge adapter, so this one would spend a slot and end blocked. "
             f"Refused before any worktree or pane: route the PR to a crew reviewer "
             f"(st go <item> <agent>) instead")
 
@@ -757,7 +757,7 @@ def checkout_refusal(checkout: str | None, repo: str | None, *, exists: bool,
     reads whether the path exists and its remote URLs (None = not a git
     checkout). A remote matching --repo by owner/name on any host admits.
 
-    `canonical(slug)` maps a GitHub owner/name to the forge's canonical slug,
+    `canonical(slug)` maps a forge owner/name to the forge's canonical slug,
     or None when it cannot tell (aegis-za4f.16.1). --repo is canonicalized
     (scbrown/tambo -> intigraph/tambo) but ~/gt/caboodle's origin still says
     git@github.com:scbrown/tambo.git, a redirect to the same repo, and the raw
@@ -1305,7 +1305,7 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
     if rec.get("forge") == "forgejo" and rec.get("job") == "review":
-        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound Forgejo PR reads")')
+        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound forge PR reads")')
     if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
@@ -2103,7 +2103,7 @@ _JOBS = {
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
 3. Review for correctness, tests that can fail, security and scope. Check CI with `gh pr checks {pr} --repo {repo}`.
 4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
-   findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared GitHub account: a GitHub approval is
+   findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
 5. NEVER push, never merge, never edit the branch. Report with the head you read and the comment's URL:
      st agent spawn --report --verdict <approve|request-changes> --head <sha> --evidence <comment-url> --summary '<summary>'
@@ -2125,7 +2125,7 @@ for you for as long as you live; it is why no other merge can run beside you. Ne
 2. Require ALL of: not draft; every required check green (`gh pr checks {pr} --repo {repo} --required`);
    no unresolved request-changes; and, unless Quipu's review policy for {repo} is "none", an
    approval from an agent OTHER than the author, on the CURRENT head (a signed Quipu verdict record; the
-   shared GitHub account means a GitHub APPROVE usually cannot exist). The guarded merge below applies
+   shared forge account means a forge APPROVE usually cannot exist). The guarded merge below applies
    that configured policy; a missing approval it accepts is not a reason to report blocked.
    An outside (non-crew) contribution is never merged by an agent: report blocked.
 3. Merge ONLY with st's guarded merge command, which re-checks the lane, the head, CI, the approval the
@@ -2360,7 +2360,7 @@ def prompt(rec: dict) -> str:
 --read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
 Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.
 Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
-The controller posts the verdict. Landing uses the native Forgejo helper, which independently verifies readiness."""
+The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
@@ -2833,7 +2833,7 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
                     verdict: dict | None = None, review_mode: str = "non-author", *,
                     repo: str | None = None, release_files: list | None = None,
                     release_bots: tuple | None = None) -> str:
-    """Approval and current-head checks; GitHub owns the later CI wait."""
+    """Approval and current-head checks; the forge owns the later CI wait."""
     if not _SHA.fullmatch(head or ""):
         return "the approved head must be a full 40-hex SHA"
     if (pr.get("head") or {}).get("sha") != head:
@@ -2878,7 +2878,7 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
         if verdict and verdict.get("ignored"):
             why += " (signed verdict ignored: " + "; ".join(
                 str(row.get("why", "untrusted"))[:240] for row in verdict["ignored"][:2]) + ")"
-        return ("no non-author APPROVE on the current head: neither a GitHub review nor a "
+        return ("no non-author APPROVE on the current head: neither a forge review nor a "
                 "trusted signed verdict from an agent other than the author" + why)
     return ""
 

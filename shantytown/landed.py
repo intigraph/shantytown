@@ -55,7 +55,7 @@ def forge_identity(url):
 
 
 class RepositoryRows(list):
-    """Rows tied to the configured GitHub endpoint after a verified rename."""
+    """Rows tied to the configured forge endpoint after a verified rename."""
     def __init__(self, rows, repository):
         super().__init__(rows)
         self.repository = repository

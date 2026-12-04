@@ -71,7 +71,7 @@ def read(rec, kind, identifier=None, *, request=get):
         raise eph.Refused('this read takes no identifier')
     if rec.get('forge', 'github') == 'forgejo':
         if event or kind in ('ci-runs', 'ci-run', 'ci-log'):
-            raise eph.Refused('Forgejo action-run identity is not admitted')
+            raise eph.Refused('forge action-run identity is not admitted')
         if request is get:
             from .forge_lifecycle import api
             forge = api(rec, None)
@@ -113,7 +113,7 @@ def read(rec, kind, identifier=None, *, request=get):
         return body
     if kind in ('pr-diff', 'pr-commits', 'pr-status'):
         if rec.get('forge') != 'forgejo':
-            raise eph.Refused('native PR evidence requires a Forgejo job')
+            raise eph.Refused('native PR evidence requires a self-hosted forge job')
         path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
                 'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100',
                 'pr-status': f'{prefix}/commits/{head["sha"]}/status'}[kind]
