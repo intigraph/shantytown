@@ -1783,8 +1783,21 @@ source and checks that exact HEAD in a disposable local clone under `.work/`.
 The clone contains the candidate's tracked files, including tracked harness
 configuration, but excludes the job's projected kit and instruction-block edits.
 This keeps formatters away from read-only projected hooks and excludes generated
-instruction whitespace from prose lint. Real source failures still fail; a check
-that modifies tracked files also fails. Apply any formatter fixes in the original
+instruction whitespace from prose lint. Checks other than pytest still fail normally; a check
+that modifies tracked files also fails. For a failing pytest suite, rerun with
+`--base-ref <PR/target branch>` before `--`. The runner records pytest outcomes,
+computes the merge-base of that ref and the candidate, and repeats the same
+command in a second disposable checkout, selecting only the exact failed IDs.
+While recording outcomes, pytest test failures return success to the enclosing
+check command so its remaining checks can run; their failures remain blocking.
+It returns success only when every candidate failure is proven **pre-existing
+on base**. Copy the printed IDs under that wording into the result and PR body,
+then publish through the ordinary path. New failures block publication. Missing
+base tests, skipped tests without a failing setup, collection errors, failed
+startup or a timeout remain UNKNOWN and block publication. The timeout is 900
+seconds per run, configurable with `--timeout`. Unsupported test runners retain
+their ordinary failure status. CI stays the judge; no CI or publication gate is
+waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
 
 At launch, an attended task job with an existing PR records its internal,

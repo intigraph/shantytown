@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import argparse
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,7 +12,60 @@ import tempfile
 from .pr_preflight import Refused, require_clean_source
 
 
-def validate(workspace, command):
+# Let the wrapper finish its other checks while retaining pytest failures in a
+# receipt. A non-pytest failure must never be excused by a shared test failure.
+_PYTEST_PLUGIN = r'''
+import json
+import os
+from pathlib import Path
+import uuid
+
+_reports = []
+_selected = []
+
+def pytest_collection_modifyitems(session, config, items):
+    wanted = json.loads(os.environ.get("ST_VALIDATION_IDS", "null"))
+    if wanted is not None:
+        kept = [item for item in items if item.nodeid in wanted]
+        config.hook.pytest_deselected(items=[item for item in items if item not in kept])
+        items[:] = kept
+    _selected.extend(item.nodeid for item in items)
+
+def pytest_runtest_logreport(report):
+    _reports.append({"id": report.nodeid, "when": report.when, "outcome": report.outcome})
+
+def pytest_sessionfinish(session, exitstatus):
+    receipt = {"status": int(exitstatus), "selected": _selected, "reports": _reports}
+    Path(os.environ["ST_VALIDATION_RECEIPTS"], str(uuid.uuid4()) + ".json").write_text(json.dumps(receipt))
+    if int(exitstatus) == 1 or (int(exitstatus) == 5 and os.environ.get("ST_VALIDATION_IDS") != "null"):
+        session.exitstatus = 0
+'''
+
+
+def _run_checks(command, checkout, scratch, *, ids=None, timeout=900):
+    receipts = scratch / "receipts"
+    receipts.mkdir()
+    plugin = scratch / "st_validation_receipt.py"
+    plugin.write_text(_PYTEST_PLUGIN)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(scratch) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS"), "st_validation_receipt"]))
+    env["ST_VALIDATION_RECEIPTS"] = str(receipts)
+    env["ST_VALIDATION_IDS"] = json.dumps(ids)
+    result = subprocess.run(command, cwd=checkout, env=env, timeout=timeout)
+    records = [json.loads(path.read_text()) for path in receipts.glob("*.json")]
+    failures = {r["id"] for record in records for r in record["reports"] if r["outcome"] == "failed"}
+    # A filtered base session may select nothing; coverage is proved across all
+    # sessions below. Collection/internal errors never establish a test outcome.
+    allowed = (0, 1, 5) if ids is not None else (0, 1)
+    proved = all(record["status"] in allowed and
+                 (record["status"] != 1 or any(r["outcome"] == "failed" for r in record["reports"]))
+                 for record in records)
+    calls = {r["id"] for record in records for r in record["reports"] if r["when"] == "call"}
+    return result.returncode, failures, calls, proved
+
+
+def validate(workspace, command, *, base_ref=None, timeout=900):
     """Validate the exact candidate in a disposable local clone, preserving failures.
 
     Provisioned hooks may be read-only and instruction blocks need not satisfy
@@ -37,14 +93,45 @@ def validate(workspace, command):
         subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", "--detach", head],
                        check=True)
         print(f"Validating committed source {head} (projected kit excluded)", flush=True)
-        result = subprocess.run(command, cwd=checkout)
-        if result.returncode:
-            return result.returncode
+        candidate_scratch = Path(directory) / "candidate-receipts"
+        candidate_scratch.mkdir()
+        code, failures, _, proved = _run_checks(command, checkout, candidate_scratch, timeout=timeout)
+        if code:
+            return code
+        if not proved:
+            raise Refused("validation UNKNOWN: pytest session did not complete normally")
         dirty = subprocess.run(["git", "-C", str(checkout), "status", "--porcelain",
                                 "--untracked-files=no"], capture_output=True, text=True,
                                check=True)
         if dirty.stdout:
             raise Refused("validation changed tracked source; apply the fix in your worktree and re-test")
+        if failures:
+            if base_ref is None:
+                raise Refused("validation UNKNOWN: failing tests need --base-ref <PR/target branch>")
+            base = git("merge-base", head, base_ref)
+            base_checkout = Path(directory) / "base"
+            subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout",
+                            str(workspace), str(base_checkout)], check=True)
+            subprocess.run(["git", "-C", str(base_checkout), "checkout", "--quiet", "--detach", base], check=True)
+            base_scratch = Path(directory) / "base-receipts"
+            base_scratch.mkdir()
+            print(f"Comparing exact failing test IDs on base {base}", flush=True)
+            base_code, base_failures, calls, base_proved = _run_checks(
+                command, base_checkout, base_scratch, ids=sorted(failures), timeout=timeout)
+            base_dirty = subprocess.run(
+                ["git", "-C", str(base_checkout), "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True, text=True, check=True)
+            if base_dirty.stdout:
+                raise Refused("validation UNKNOWN: base checks changed tracked source")
+            for nodeid in sorted(failures):
+                classification = ("pre-existing on base" if nodeid in base_failures else
+                                  "new failure" if nodeid in calls else "UNKNOWN on base")
+                print(f"{classification}: {nodeid}", flush=True)
+            if base_code or not base_proved or not failures <= (base_failures | calls):
+                raise Refused("validation UNKNOWN: base comparison incomplete or failed to start")
+            if failures - base_failures:
+                raise Refused("validation found new failures")
+            print("All failures pre-existing on base; publication eligible, CI stays the judge", flush=True)
     require_clean_source(workspace)
     if git("rev-parse", "HEAD") != head:
         raise Refused("candidate HEAD moved during validation; re-test")
@@ -52,11 +139,16 @@ def validate(workspace, command):
 
 
 def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args[:1] == ["--"]:
-        args.pop(0)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-ref", help="PR base/target branch (compare at merge-base)")
+    parser.add_argument("--timeout", type=float, default=900, help="seconds per validation run")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    command = args.command
+    if command[:1] == ["--"]:
+        command.pop(0)
     try:
-        return validate(Path.cwd(), args)
+        return validate(Path.cwd(), command, base_ref=args.base_ref, timeout=args.timeout)
     except (Refused, OSError, subprocess.SubprocessError) as error:
         print(f"validation unproved: {error}", file=sys.stderr)
         return 2
