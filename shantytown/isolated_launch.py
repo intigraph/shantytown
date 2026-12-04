@@ -8,16 +8,19 @@ import os
 import shlex
 from .actor_identity import IdentityError
 
-FORBIDDEN_ENV_PREFIXES=('SUDO_', 'SSH_', 'QUIPU_', 'SEEDS_', 'AWS_', 'INFISICAL_')
+from .config import Config, load
 
-def isolated_invocation(command, *, uid, gid, home, principal, env=None):
+FORBIDDEN_ENV_PREFIXES = Config().launch_forbidden_env_prefixes
+
+def isolated_invocation(command, *, uid, gid, home, principal, env=None, forbidden_env_prefixes=None):
     if os.geteuid()!=0:
         raise IdentityError('isolated session introduction requires a separate privileged controller')
     if (type(uid)is not int or type(gid)is not int or uid<10000 or gid<10000
             or not home.startswith('/var/lib/shantytown/agents/crew-')
             or not principal or not isinstance(command,list) or not command):
         raise IdentityError('invalid isolated session binding')
-    safe={k:v for k,v in (env or {}).items() if not k.startswith(FORBIDDEN_ENV_PREFIXES)}
+    prefixes = FORBIDDEN_ENV_PREFIXES if forbidden_env_prefixes is None else tuple(forbidden_env_prefixes)
+    safe={k:v for k,v in (env or {}).items() if not k.startswith(prefixes)}
     # A positive allowlist avoids leaking controller credentials with an
     # unforeseen spelling. Provider logins must be enrolled under the child UID.
     safe={k:v for k,v in safe.items() if k in ('PATH','LANG','LC_ALL','TERM')}
@@ -31,7 +34,7 @@ def quoted_invocation(*args,**kwargs):
     return shlex.join(isolated_invocation(*args,**kwargs))
 
 
-def wrap(card, launch):
+def wrap(card, launch, root=None):
     """Both harnesses use this same boundary; absent policy preserves migration mode."""
     from . import actor_identity
     row = actor_identity._policy(actor_identity.POLICY_PATH, for_principal=card.name)
@@ -46,4 +49,5 @@ def wrap(card, launch):
     if not __import__('sys').platform.startswith('linux'):
         raise IdentityError('introduce this session under its dedicated local user before launch')
     return quoted_invocation(['/usr/bin/env', *config_env, '/bin/sh','-c',launch], uid=row['uid'],gid=row['uid'],
-        home=row['home'],principal=row['principal'],env={'PATH':'/usr/local/bin:/usr/bin:/bin'})
+        home=row['home'],principal=row['principal'],
+        forbidden_env_prefixes=(load(root) if root is not None else Config()).launch_forbidden_env_prefixes,env={'PATH':'/usr/local/bin:/usr/bin:/bin'})

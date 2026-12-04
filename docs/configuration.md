@@ -473,3 +473,29 @@ runs. Short commit SHAs remain allowed. Deployment names have no built-in defaul
 Invalid or unreadable policy refuses public publication. Refusals report token
 classes and line/column positions without echoing matched values. Configured
 classes appear with a `configured-` prefix; they cannot replace the digest check.
+
+
+### Crew credential references and isolated launch environment
+
+Each server entry in `provision/crew-credentials.json` may set `credential_ref`
+to `secret:EXAMPLE_TOKEN` or `file:/example/token`. The existing
+`token_sha256` pin is checked against the resolved token before materialization.
+Secret references use `[env] SHANTY_SECRET_COMMAND` as described above; without
+that command, resolution reports that `SHANTY_SECRET_COMMAND` is not configured.
+Any login or token exchange belongs in the deployment's resolver command.
+Resolver output is captured, and failed reads retain the existing shared fallback.
+
+For one release, entries without `credential_ref` resolve their existing `key`
+as `secret:KEY`, emitting one deprecation line naming `credential_ref` per read.
+Migration: deployments using the former Infisical bootstrap must move its login
+and retrieval into their configured secret command; the home dotfile is no longer
+read by the launcher.
+
+```toml
+[launch]
+forbidden_env_prefixes = ["SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_"]
+```
+
+This list replaces the default prefixes shown above. Add deployment-specific
+prefixes here. Isolated launches still apply their positive environment allowlist
+after filtering prefixes; configuring an empty list does not forward extra variables.
