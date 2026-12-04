@@ -17,11 +17,20 @@ KINDS = {"idea", "interface", "decision", "start-here"}
 PROPERTIES = {"interfaceKind", "publicName", "status", "supersessionStatus", "startHereOrder", "glossaryTerm"}
 
 
-# This exception is an explicit reviewed contract for one high-churn interface,
-# not permission to silently rebind any other record's source witness.
+# Anchors are bound to source and kind so records cannot silently borrow another
+# reviewed summary. Source bytes are release evidence, not review approval.
 CLI_SOURCE = "shantytown/cli.py"
 CLI_SUBJECT = A + "code/shantytown/shantytown%2Fcli.py"
 CLI_SUMMARY = "docs/knowledge/cli-summary.md"
+
+
+def summary_anchor(record):
+    if record["source"] == CLI_SOURCE:
+        if record.get("subject") != CLI_SUBJECT or record.get("kind") != "interface":
+            raise ValueError("release-byte source is not the approved CLI interface")
+        return CLI_SUMMARY
+    name = record["source"].replace("/", "-").replace(".", "-")
+    return "docs/knowledge/" + name + "-" + record["kind"] + "-summary.md"
 
 
 def witness_bytes(source, path):
@@ -47,10 +56,7 @@ def record_content(source, record):
         raise ValueError("unknown source hash mode")
     if "source_sha256" in record or "summary" in record:
         raise ValueError("mixed source or summary witness modes")
-    if (record["source"] != CLI_SOURCE or record.get("subject") != CLI_SUBJECT
-            or record.get("kind") != "interface"):
-        raise ValueError("release-byte source is not the approved CLI interface")
-    if record.get("summary_source") != CLI_SUMMARY:
+    if record.get("summary_source") != summary_anchor(record):
         raise ValueError("summary source is not the approved stable anchor")
     summary = witness_bytes(source, record["summary_source"])
     if hashlib.sha256(summary).hexdigest() != record.get("summary_sha256"):
@@ -155,10 +161,24 @@ def refresh_source(source, path):
     registry_path.write_text(json.dumps(registry, indent=2) + '\n')
 
 
+def generate_digests(source):
+    """Validate stable inputs and derive byte witnesses without rewriting reviews."""
+    source = Path(source)
+    registry = json.loads((source / "docs/knowledge/repository-knowledge.json").read_text())
+    # Full content controls still run; this local label is not index coverage.
+    render(source, "0" * 40, lambda _: "source-validation-fixture")
+    return {r["source"]: record_content(source, r)[0] for r in registry["records"]}
+
+
 if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--refresh-source', required=True,
-                        help='explicit reviewed source path; preserves summary and review date')
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--refresh-source', help='legacy strict witness review')
+    action.add_argument('--generate-digests', type=Path,
+                        help='write generated release byte hashes; never commit this output')
     args = parser.parse_args()
-    refresh_source(Path.cwd(), args.refresh_source)
+    if args.generate_digests:
+        args.generate_digests.write_text(json.dumps(generate_digests(Path.cwd()), indent=2, sort_keys=True) + "\n")
+    else:
+        refresh_source(Path.cwd(), args.refresh_source)

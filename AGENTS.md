@@ -87,6 +87,7 @@ change behaviour a doc describes, change the doc in the same commit.
 
 `tests/test_docs_drift.py` pins the README and several pages to the code: the command
 list, the README's preview output, the environment variables in `configuration.md` and
-the harness list. `docs/knowledge/repository-knowledge.json` holds a sha256 of `README.md`,
-`CONTRIBUTING.md`, `docs/design.md`, `docs/configuration.md` and `docs/integrations.md`;
-editing one of those files means updating its digest there, deliberately.
+the harness list. `docs/knowledge/repository-knowledge.json` holds reviewed summary anchors and their
+sha256 witnesses. Source byte digests are generated during CI and release rendering;
+ordinary source edits do not require a registry refresh. A knowledge summary change
+requires an explicit anchor and witness update; see `docs/knowledge/README.md`.

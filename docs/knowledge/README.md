@@ -4,31 +4,38 @@ The registry preserves reviewed summaries on actual indexed source identities.
 The renderer refuses absent or ambiguous pointers, source paths outside the
 materialized release, invalid content and missing freshness metadata.
 
-Eight entries retain strict `source_sha256` witnesses: changing their source
-requires an explicit registry update. After reviewing a strict source change, run
-`python3 scripts/build-repository-knowledge.py --refresh-source <source-path>`.
-This updates only matching source witnesses, preserving summaries and review dates;
-it refuses unknown paths and the separately governed CLI witness. Unknown modes and mixed declarations fail.
+All current records use `source_hash_mode: release-bytes`. Source hashes identify
+exact release bytes; they are generated rather than committed in the registry.
+Generate the disposable byte-digest manifest with:
 
-The CLI interface alone uses explicit `source_hash_mode: release-bytes`.
-Its emitted `sourceHash` is computed from the exact published `shantytown/cli.py`
-bytes. Its curated summary lives in `cli-summary.md`, bound by the registry's
-strict `summary_sha256`. Missing, changed, relocated or escaping summary sources
-refuse publication. The renderer still checks the summary's content and exact
-indexed CLI identity; it does not mint an alternate document identity.
+```bash
+python3 scripts/build-repository-knowledge.py --generate-digests docs/knowledge/source-digests.json
+```
 
-This separates two claims: the published CLI bytes are identified exactly, and
-the summary is the explicitly reviewed anchor. A CLI edit does not certify that
-its summary was reviewed again. Neither derivation nor a source edit renews
-`reviewed_at` or `source_revision`. Summary changes require a deliberate anchor
-and witness update; competing summary edits must still be reconciled by a human.
-Do not generate, discard or union semantic summary changes to avoid conflicts.
+CI runs this command on pull requests, main and merge groups, using each checked-out
+tree. The output is ignored by Git. Release rendering independently computes the
+same hashes from its committed source snapshot and publishes them as `sourceHash`.
+No merge driver, write-back commit or hand-refreshed source digest is needed.
 
-Disjoint CLI-only branches now leave the registry and summary anchor unchanged,
-so both merge orders preserve the same source and render its new byte hash.
-Existing branches which still update the removed CLI digest or inline summary
-may need one real migration conflict resolution. This is not an automatic cure
-for old conflicting summaries. Other source records do not inherit this mode.
+Curated summaries live in separate Markdown anchors, bound by the registry's
+strict `summary_sha256`. Anchor paths are derived from source path and knowledge
+kind, with the existing `cli-summary.md` name retained for the CLI. Missing,
+changed, relocated or escaping summary sources refuse generation and publication.
+The renderer still checks summary content and indexed identity; local digest
+validation does not claim that an index pointer exists.
 
-Run `python3 scripts/test-repository-knowledge.py` for both merge orders, the
-old committed-digest conflict and strict witness/path/content refusal controls.
+A source edit does not certify that its summary was reviewed again. Neither
+hash generation nor a source edit renews `reviewed_at` or `source_revision`.
+When behavior changes the knowledge surface, review the corresponding summary,
+edit its anchor, and deliberately update its `summary_sha256` in the registry.
+Competing semantic summary edits still need human reconciliation; never discard
+or union them to avoid conflicts. Legacy strict records remain supported by
+`--refresh-source`, but current release-byte records refuse that command.
+
+Ordinary edits to different source files leave the registry and summary anchors
+unchanged. Their branches merge without a generated-digest conflict, and generation
+uses the resulting merged bytes. Older branches still editing removed source hashes
+may need a one-time migration conflict resolution.
+
+Run `python3 scripts/test-repository-knowledge.py` for real branch merging, both CLI
+merge orders, the old committed-digest conflict and summary/path/content refusals.
