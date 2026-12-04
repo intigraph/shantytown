@@ -359,3 +359,24 @@ def test_indeterminate_create_recovers_from_pull_refs(candidate, monkeypatch, re
             p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
     assert len(api.world.writes) == 1
     assert calls == [('ls-remote', 'origin', 'refs/pull/*/head')]
+
+@pytest.mark.parametrize('already_pushed', [True, False])
+def test_teardown_recognizes_remote_even_when_push_rejected(tmp_path, already_pushed):
+    calls = []
+    reads = 0
+    branch = 'wt/eph-task-abc123'
+    def git(*args):
+        nonlocal reads
+        operation = args[2]
+        calls.append(operation)
+        output = {'symbolic-ref': branch, 'rev-list': '1', 'rev-parse': HEAD,
+                  'remote': 'https://forge.example/o/n.git'}
+        if operation == 'ls-remote':
+            reads += 1
+            output[operation] = f'{HEAD}\trefs/heads/{branch}' if already_pushed or reads > 1 else ''
+        return subprocess.CompletedProcess(args, 1 if operation == 'push' else 0,
+                                           output.get(operation, ''), 'failed to update ref')
+    rec = dict(job='task', name='eph-task-abc123', workspace=str(tmp_path))
+    assert eph.push_stranded_work(rec, git=git).startswith('pushed ')
+    assert rec['publication']['head'] == HEAD
+    assert calls.count('push') == (0 if already_pushed else 1)
