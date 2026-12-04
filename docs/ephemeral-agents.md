@@ -759,17 +759,30 @@ A task job edits source, so it needs more than a review's sandbox:
   with `network_access=true` and exactly two writable roots: the read-budget
   ledger and the git common dir of the source checkout. It never gets
   `danger-full-access`. A tampered file refuses the launch.
-- **ssh push.** Codex's Linux sandbox is bubblewrap in a user namespace that
+- **ssh and git.** Codex's Linux sandbox is bubblewrap in a user namespace that
   maps only the job's uid, so root-owned files read as uid 65534 inside it.
   ssh then refuses `/etc/ssh/ssh_config.d/*` ("Bad owner or permissions"), and
   every codex task job's `git push` failed (aegis-cxy). Codex refuses the
   Landlock-only mode for a restricted filesystem, so the uid view cannot
-  change. When `~/.ssh/config` exists, the sandbox file therefore also sets
-  `shell_environment_policy.set.GIT_SSH_COMMAND="ssh -F ~/.ssh/config"`
-  (absolute path). ssh reads the user's own config and skips the unverifiable
-  system file. Keys, known_hosts and Host blocks are unchanged. The job pushes
-  its own branch over ssh. st never pushes for it. The daemon admits only that
-  exact shape: ssh, `-F`, one path a shell needs no quoting for.
+  change. Source jobs with a workspace get an owner-only SSH config and wrapper
+  under `.work/job-env/ssh/`. Tool-shell `PATH` starts with its `bin/` and
+  `GIT_SSH_COMMAND` selects its config with `ssh -F <absolute path>`. This covers
+  direct SSH and git, bypassing the system configuration. The controller copies
+  `~/.ssh/config` and recursively copies user Include files, omitting Includes
+  of `/etc/ssh/ssh_config` and `/etc/ssh/ssh_config.d/*`. Relative Includes still
+  resolve under `~/.ssh`; Include cycles and unsupported `%`/`$` expansions
+  refuse launch. With no user config it writes an empty one. Private keys are
+  never copied; identity and known-hosts paths keep their normal meaning, and
+  host-key checking settings are preserved (the default remains `ask`). Jobs
+  without a workspace retain the existing user-config Git override. The job
+  pushes its own branch; st never pushes for it.
+
+  After installing, verify in a newly launched job with `ssh -vvG <host>`:
+  configuration diagnostics should name the job config and no system includes.
+  Then run `ssh -o BatchMode=yes <host> true` against an already trusted host;
+  exit 0 is live acceptance. A parse-only regression does not prove network
+  authentication. Removing the source change and refreshing launchers restores
+  the previous behavior for new jobs; host configuration is never modified.
 - **git.** Task jobs may run git on their own branch. Pushing main/master,
   force pushes, branch deletion, reset, rebase, and `gh pr merge`/`gh api` are
   exec-policy `forbidden`. Branch protection on the forge stays the boundary
