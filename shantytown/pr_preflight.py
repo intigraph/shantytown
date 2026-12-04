@@ -769,7 +769,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                                 "verified PR for this head; inspect remote PR before "
                                 "retrying") from error
     else:
-        if isinstance(api, ForgejoAPI):
+        if isinstance(api, ForgejoAPI) or not _created_matches(result, repo, first_candidate, api):
             # A committed create can have an unusable response. Bind success
             # and its publication receipt to remote evidence even after a 201.
             result = _read_back_created(api, repo, first_candidate, checkout)

@@ -652,3 +652,18 @@ def test_create_never_continues_after_mismatched_push_readback(candidate, monkey
     with pytest.raises(p.Refused, match='remote SHA unverified'):
         create(forge)
     assert not forge.writes
+
+
+def test_github_malformed_create_reply_reads_back_verified_pr(candidate):
+    class LostBody(Forge):
+        def __call__(self, path, body=None):
+            result = super().__call__(path, body)
+            if body is not None and path.endswith('/pulls'):
+                self.rows = [dict(result, state='open')]
+                self.rows[0]['head'].update(ref='feature', repo={'full_name': REPO})
+                return None
+            return result
+    forge = LostBody()
+    result = create(forge)
+    assert result['created'] == f'https://github.com/{REPO}/pull/99'
+    assert len(forge.writes) == 1
