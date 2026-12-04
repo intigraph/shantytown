@@ -24,8 +24,8 @@ permissions:
 jobs:
   release-please:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # Back-to-back main pushes race on the release branch ("Error updating ref").
-    # Let each running update finish before the next release-please job starts.
+    # Serialize updates; queued release PRs also lock their head branch, so the
+    # read below avoids updates until the queue has merged or removed the PR.
     concurrency:
       group: release-please-${{ github.ref }}
       cancel-in-progress: false
@@ -38,8 +38,38 @@ jobs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      - name: Check release PR merge queue
+        id: release_queue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          queued=false
+          if state=$(gh api graphql \
+            -f owner="${GITHUB_REPOSITORY%/*}" \
+            -f name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(first: 100, states: OPEN, baseRefName: "main",
+                  headRefName: "release-please--branches--main--components--shantytown") {
+                  nodes { isInMergeQueue }
+                }
+              }
+            }' --jq 'any(.data.repository.pullRequests.nodes[]; .isInMergeQueue == true)'); then
+            if [[ "$state" == true ]]; then
+              queued=true
+              echo "::notice title=Release Please skipped::The release PR is in the merge queue; its head branch is locked. Release Please will resume after it leaves the queue."
+            fi
+          else
+            # An unknown queue state must not suppress the existing release path.
+            echo "::warning title=Release queue read failed::Running Release Please with its existing behavior."
+          fi
+          echo "queued=$queued" >> "$GITHUB_OUTPUT"
+
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
+        if: steps.release_queue.outputs.queued != 'true'
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
