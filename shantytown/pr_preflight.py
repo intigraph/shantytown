@@ -444,17 +444,23 @@ def candidate(checkout, repo, base, api):
         raise Refused("candidate cannot be the base branch")
     require_clean_source(checkout)
     head = git(checkout, "rev-parse", "HEAD")
-    try:
-        remote_head = api(f"repos/{repo}/commits/{quote(head_ref, safe='')}").get("sha")
-    except GitHubError as error:
-        # GitHub answers an unpublished branch with 404/422, which used to surface
-        # as "outcome unverified" on a healthy API (aegis-za4f.15). It is a
-        # definite answer: the branch is not on the remote.
-        if error.status in (404, 422):
-            raise Refused("push the exact candidate branch and fetch its base before "
-                          f"preflight (forge has no branch {head_ref})") from error
-        raise
-    base_sha = api(f"repos/{repo}/commits/{quote(base, safe='')}").get("sha")
+    forgejo = isinstance(api, ForgejoAPI)
+
+    def branch_head(ref):
+        # Forgejo resolves branch names through branches, including slashes;
+        # its git/commits endpoint only resolves commit objects.
+        endpoint = "branches" if forgejo else "commits"
+        try:
+            row = api(f"repos/{repo}/{endpoint}/{quote(ref, safe='')}")
+        except GitHubError as error:
+            if error.status == 404 or (not forgejo and error.status == 422):
+                raise Refused("push the exact candidate branch and fetch its base before "
+                              f"preflight (forge has no branch {ref})") from error
+            raise
+        return (row.get("commit") or {}).get("id") if forgejo else row.get("sha")
+
+    remote_head = branch_head(head_ref)
+    base_sha = branch_head(base)
     if head != remote_head or not isinstance(base_sha, str):
         raise Refused("push the exact candidate branch and fetch its base before preflight")
     git(checkout, "cat-file", "-e", base_sha + "^{commit}")
