@@ -567,6 +567,12 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
     }
 
+    if req.job == "triage":
+        previous = [j for j in records(root) if j.get("job") == "triage"
+                    and (j.get("repo"), j.get("pr"), j.get("head")) ==
+                    (req.repo, req.pr, req.head) and j.get("repair_bundle")]
+        if previous:
+            record["resume_repair"] = max(previous, key=lambda j: j["spawned_at"])["repair_bundle"]
     if profile is not None:
         record["agent_type"] = profile
     if prefixes := (getattr(policy, "repo_limits", {}).get(req.repo or "", {})
@@ -2265,7 +2271,8 @@ For an existing PR, read through `st agent spawn --read pr|pr-comments|review-co
 `st agent spawn --read commit --read-id <full-current-PR-head-SHA>` or
 `st agent spawn --read ci-runs --read-id <exact-full-PR-head-SHA>` discovers bounded run/job metadata (no logs). Then use\n`st agent spawn --read ci-run|ci-log --read-id <numeric-CI-run-or-job-id>`. The controller verifies
 the job's own repository, PR and CI run; direct `gh api` remains forbidden.
-A moved PR head, fork, or refusal/uncertain reply for REQUIRED publication means blocked: inspect
+Except for the one own-commit metadata repair described above, a moved PR head, fork,
+or refusal/uncertain reply for REQUIRED publication means blocked: inspect
 and report it, never force, bypass hooks, blindly retry or create a competing PR.
 For NEW work only, open a PR if code changed (`st repo pr`).
 If `st repo pr` refuses or fails, preserve the refusal; for a technical failure (not a policy refusal),
@@ -2287,7 +2294,8 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    A tested commit MUST be published with --publish before any report. A blocked report
    must quote the publish refusal; a blocked report with an unpublished tested commit is wrong.
    This verifies a normal fast-forward to the actual PR head branch. A refusal or uncertain
-   acknowledgement is blocked: inspect it, never bypass hooks or create a competing PR.
+   acknowledgement is blocked except for the one own-commit metadata repair above:
+   inspect it, never bypass hooks or create a competing PR.
 4. The new head returns to the existing lifecycle review/auto-merge path. Never merge yourself.
    If a merged replacement contains this PR head on the same base, close it with a reason:
      st agent spawn --close-superseded <replacement-PR-number> --head {head} --summary '<reason>'
@@ -2420,7 +2428,14 @@ def task_pr_metadata(rec: dict) -> str:
             except publication_text.Refused:
                 pass
     if public:
-        return ("Use a `type(scope): description` PR title with no tracker ID. "
+        return ("PUBLIC METADATA: Keep tracker IDs, crew names, private operational details "
+                "and digests out of commit messages, added source comments, PR titles and bodies. "
+                "If --publish refuses with configured-tracker-id, repair only your OWN "
+                "unpublished commit: remove private tokens from its message and added comments, "
+                "amend it, rerun focused tests, and retry --publish ONCE with the new tested SHA. "
+                "Never amend the leased PR head or another author’s commits. Other refusals, "
+                "a second refusal, or an uncertain acknowledgement remain blocked. "
+                "Use a `type(scope): description` PR title with no tracker ID. "
                 "The private job record carries the item binding; the PR body must not "
                 "contain the item ID or other private operational details.")
     return ("Use a `type(scope): description` PR title with no tracker ID; "
@@ -2451,7 +2466,14 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "Publication refuses if the PR branch or head has moved since launch.")
-    fields = dict(rec, pr_metadata=task_pr_metadata(rec) if rec["job"] == "task" and not slim_task(rec) else "",
+    metadata = task_pr_metadata(rec) if source_job(rec) else ""
+    if rec.get("resume_repair"):
+        saved = rec["resume_repair"]
+        metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
+                     "Fetch that bundle into this worktree, verify its head and ancestry against "
+                     "the leased PR head, merge the saved commit, rerun focused tests, then "
+                     "publish through --publish. Reuse this repair instead of redoing it.")
+    fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
@@ -2479,11 +2501,11 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         ctx = rec.get("item_context")
         body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
                                        "Report --verdict blocked.")
-        return (first + _SLIM_TASK.format(**fields).strip()
+        return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + grant_line)
     from .job_context import render as render_context
-    return (first + (_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
+    return (first + (metadata + "\n\n" + _COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context")) + grant_line)
 
 
@@ -3270,11 +3292,17 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
         except Exception as error:  # noqa: BLE001 - capture must never fail an ending
             usage = {"captured_at": now, "state": "unknown",
                      "reason": f"usage capture failed: {type(error).__name__}"}
+    repair_bundle = None
+    if prior and prior.get("job") == "triage" and verdict in ("blocked", "failed"):
+        from .triage_repair import preserve
+        repair_bundle = preserve(root, prior)
     with lock(root):              # a report racing a reaper: one read-modify-write
         rec = read(root, name)
         if rec is None:
             raise Refused(f"no ledger entry for {name}")
         if rec.get("result") is None:
+            if repair_bundle:
+                rec["repair_bundle"] = repair_bundle
             if usage is not None:
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary[:1500],
@@ -3460,6 +3488,22 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     """Any tracked change, any untracked path that is not the launcher's kit,
     or any commit past base is the agent's output: keep it. Uncertain = keep."""
     from .kit_projection import RECEIPT, read as read_projection
+
+    # Clean-tree validation excludes launcher scratch, but teardown must still
+    # preserve unfinished work beside the projection receipt in that directory.
+    ignored = git("-C", str(dest), "ls-files", "--others", "--ignored",
+                  "--exclude-standard", "-z", "--", ".work/")
+    if ignored.returncode != 0:
+        return True
+    for name in ignored.stdout.split("\0"):
+        if not name:
+            continue
+        if name != RECEIPT:
+            return True
+        try:
+            read_projection(dest)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return True
 
     # Inspect individual files so the projection receipt cannot hide real work
     # beside it under a collapsed `.work/` directory entry.

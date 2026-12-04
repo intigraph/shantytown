@@ -51,3 +51,26 @@ def mcp_path(workspace, name):
         if target.is_symlink() or tracked(ws, target):
             raise ValueError('job MCP destination is repository-owned or a symlink')
     return target
+
+
+def exclude_projections(workspace):
+    """Local kit files must not make source validation report a dirty checkout."""
+    ws = Path(workspace)
+    result = subprocess.run(['git', '-C', str(ws), 'rev-parse', '--git-path', 'info/exclude'],
+                            capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        if (ws / '.git').exists():
+            raise ValueError('cannot locate workspace Git exclusions')
+        return
+    path = Path(result.stdout.strip())
+    if not path.is_absolute():
+        path = ws / path
+    patterns = ('/.agents/', '/.bobbin/', '/.claude/skills/', '/.mcp.json',
+                '/.shantytown-mcp.json', '/.shantytown-tooling.json', '/.work/')
+    before = path.read_text() if path.exists() else ''
+    missing = [p for p in patterns if p not in before.splitlines()]
+    if missing:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('a') as stream:
+            stream.write(('\n' if before and not before.endswith('\n') else '')
+                         + '\n'.join(missing) + '\n')

@@ -504,6 +504,21 @@ Each PR head gets at most three unsuccessful re-offers after its initial triage.
 After the fourth unsuccessful result, fresh eligible discovery settles it with
 `retry cap reached`. Changing repair reasons or failing-check sets does not
 reset the cap; a new head has its own allowance.
+Policy or publication refusals are terminal at the same head, including when a
+later startup delivery fails. A changed head gets a fresh allowance. A recoverable
+hold can still clear through ordinary fresh discovery. Blocked repairs retain a
+Git bundle and SHA for the next admission; the replacement verifies ancestry,
+reuses the commit and reruns tests before publication.
+
+Public repository prompts prohibit private identifiers in commit messages and
+added comments as well as PR metadata. A `configured-tracker-id` refusal permits
+one repair of the job’s own unpublished commit, followed by focused tests and
+one publication retry; it never permits rewriting an existing PR commit.
+Provisioning adds local Git exclusions for injected kit paths so clean-tree
+validation ignores those files while tracked source changes remain visible.
+Teardown separately inspects ignored `.work/` files and preserves unfinished
+work beside the projection receipt.
+
 Protected alert-triage jobs retain read-only permissions.
 
 A superseded PR can instead be closed with

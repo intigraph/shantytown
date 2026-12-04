@@ -4173,3 +4173,17 @@ def test_settings_removal_refuses_symlinked_parent(tmp_path, harness):
     (outside / path.name).write_text('private-test-marker')
     assert eph.retire_settings(tmp_path, rec).startswith('kept')
     assert (outside / path.name).read_text() == 'private-test-marker'
+
+
+def test_public_triage_prompt_explains_own_commit_repair_up_front(tmp_path, monkeypatch):
+    from shantytown import pr_preflight
+    rec = _rec(tmp_path, job='triage', repo='example/project', pr=7, workspace=str(tmp_path))
+    monkeypatch.setattr(eph, '_git', lambda *a, **k: subprocess.CompletedProcess(
+        a, 0, 'https://github.com/example/project.git\n', ''))
+    monkeypatch.setattr(pr_preflight, 'github', lambda _: {'visibility': 'public'})
+    text = eph.prompt(rec)
+    assert text.index('PUBLIC METADATA') < text.index('JOB: repair')
+    assert 'added source comments' in text
+    assert 'OWN unpublished commit' in text
+    assert 'retry --publish ONCE' in text
+    assert 'Never amend the leased PR head' in text
