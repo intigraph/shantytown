@@ -380,6 +380,7 @@ class Config:
     # rule the trait model uses, because it is the same question ("who decided
     # this, and how narrowly?"). Empty means every card answers for itself, which
     # is every deployment that predates this table.
+    operator_capture_by_agent: dict[str, bool] = field(default_factory=dict)
     harness_default: str | None = None
     harness_by_role: dict[str, str] = field(default_factory=dict)
     harness_required_by_role: dict[str, str] = field(default_factory=dict)
@@ -496,7 +497,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+_TOP_KEYS = {"agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
@@ -532,6 +533,16 @@ def _resolve(data: dict, path: Path) -> Config:
     if not isinstance(data, dict):            # tomllib cannot produce this; be explicit
         raise ConfigError(f"{path}: top level must be a table")
     _refuse_unknown(path, "top level", data, _TOP_KEYS)
+
+    capture_agents = {}
+    for name, spec in _table(path, data, "agents").items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or not isinstance(spec, dict):
+            raise ConfigError(f"{path}: [agents.<name>] requires a valid agent name and table")
+        _refuse_unknown(path, f"agents.{name}", spec, {"operator_capture"})
+        if "operator_capture" in spec:
+            if type(spec["operator_capture"]) is not bool:
+                raise ConfigError(f"{path}: agents.{name}.operator_capture must be boolean")
+            capture_agents[name] = spec["operator_capture"]
 
     startup = _table(path, data, "startup")
     _refuse_unknown(path, "startup", startup, _STARTUP_KEYS)
@@ -615,7 +626,7 @@ def _resolve(data: dict, path: Path) -> Config:
                        for value in values)):
             raise ConfigError(f"{path}: haul.{key} must be a list of nonempty labels")
         frozen["haul_" + key] = tuple(values)
-    return Config(**frozen, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+    return Config(**frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),

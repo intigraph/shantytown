@@ -3446,6 +3446,16 @@ def _default_settings(root: Path, agents=()):
         # refuse for a reason that had nothing to do with the card.
         program = harness_mod.for_card(card, root=root)
         profile = "lead" if card.role == "worker" and card.name in receivers else card.role
+        from .config import load
+        capture_stamp = Path(root) / "settings" / f".operator-capture-{card.name}"
+        if (program.name in ("claude", "codex")
+                and (card.name in load(root).operator_capture_by_agent
+                     or capture_stamp.is_file())):
+            p, _, rendered, _ = _render_role_settings(root, profile, program.name, agent=card.name)
+            write_text_atomic(p, rendered)
+            # Remember ownership so removing an opt-in restores the role default.
+            write_text_atomic(capture_stamp, "managed\n")
+            return str(p)
         for name in (program.agent_settings_name(card.name),
                      program.settings_name(profile)):
             p = Path(root) / "settings" / name
@@ -9058,7 +9068,8 @@ def _emit_role_settings(root: Path, roles: set[str],
     return written
 
 
-def _render_role_settings(root: Path, role: str, harness_name: str | None = None):
+def _render_role_settings(root: Path, role: str, harness_name: str | None = None,
+                          *, agent: str | None = None):
     """(path, existing, rendered, dropped) for one role file, writing nothing.
 
     Split out of _emit_role_settings so tend can tell a role file that has
@@ -9066,13 +9077,14 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     dropped: (event, matcher, command) the render would remove."""
     program = harness_mod.get(harness_name)
     sdir = Path(root) / "settings"
-    p = sdir / program.settings_name(role)
+    p = sdir / (program.agent_settings_name(agent) if agent else program.settings_name(role))
     # mkdir per artifact, not once for sdir: a harness's name may carry
     # directories (codex needs a DIRECTORY per role — CODEX_HOME names one).
     p.parent.mkdir(parents=True, exist_ok=True)
     # Pass the root: the hook must reach THIS store, not cwd/.shanty (the
     # agent's own workspace, which has none) — see _stop_cmd.
-    emitted = settings_for_role(role, root=root, harness_name=harness_name)
+    emitted = (settings_for_role(role, root=root, harness_name=harness_name) if agent is None
+               else settings_for_role(role, root=root, harness_name=harness_name, agent=agent))
     # MERGE, NEVER CLOBBER (GitHub #15, #16). This was an unconditional full
     # overwrite, so anything an operator added — a permission, an env var, a
     # SessionStart self-prime — was silently dropped on the next `roles set`.
@@ -9088,6 +9100,8 @@ def _render_role_settings(root: Path, role: str, harness_name: str | None = None
     # ATOMIC (aegis-yb8ifi): every agent on this role launches on this file,
     # and write_text truncates first, so a failure mid-write left it 0 bytes.
     existing = _read_text(p)
+    if agent and not p.exists():
+        existing = _read_text(sdir / program.settings_name(role))
     rendered = program.render(emitted, existing, root=root)
     # Compare the actual artifacts: registry membership alone misses manual
     # hooks, and an event may be preserved by one harness but replaced by another.

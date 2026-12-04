@@ -168,7 +168,7 @@ class Harness(Protocol):
         the launcher grepping for a flag name it invented."""
         ...
 
-    def settings(self, role: str, root=None) -> dict:
+    def settings(self, role: str, root=None, agent: str | None = None) -> dict:
         """The CONTENT of the settings file `launch` points at, for a ROLE. This
         is the file format half — Claude Code's hooks schema is Claude Code's,
         and a second harness emits its own."""
@@ -554,14 +554,16 @@ class ClaudeHarness:
             launch = f"cd {card.workspace} && {launch}"
         return launch
 
-    def settings(self, role: str, root=None) -> dict:
+    def settings(self, role: str, root=None, agent: str | None = None) -> dict:
         # The Claude-Code-specific half, imported at call time to keep the import
         # graph one-directional (runtime imports harness, never the reverse).
         from .runtime import claude_settings_for_role
         from .hook_bundles import apply as apply_bundles
         # Registered hook bundles (aegis-68j0ys) are appended HERE, the one seam
         # every emit passes through, so a regeneration cannot drop them.
-        return apply_bundles(claude_settings_for_role(role, root=root), role, "claude", root)
+        settings = (claude_settings_for_role(role, root=root) if agent is None else
+                    claude_settings_for_role(role, root=root, agent=agent))
+        return apply_bundles(settings, role, "claude", root)
 
     def settings_name(self, role: str) -> str:
         return f"{role}.settings.json"
@@ -1391,10 +1393,12 @@ class CodexHarness:
             launch = f"cd {card.workspace} && {launch}"
         return launch
 
-    def settings(self, role: str, root=None) -> dict:
+    def settings(self, role: str, root=None, agent: str | None = None) -> dict:
         from .hook_bundles import apply as apply_bundles
         # Same seam as ClaudeHarness.settings (aegis-68j0ys): parity by construction.
-        return apply_bundles(codex_mod().settings_for_role(role, root=root), role, "codex", root)
+        settings = (codex_mod().settings_for_role(role, root=root) if agent is None else
+                    codex_mod().settings_for_role(role, root=root, agent=agent))
+        return apply_bundles(settings, role, "codex", root)
 
     def settings_name(self, role: str) -> str:
         # A DIRECTORY PER ROLE, because CODEX_HOME names a directory and codex

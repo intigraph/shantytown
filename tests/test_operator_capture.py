@@ -1,5 +1,6 @@
 """aegis-za4f.20: st captures every operator message verbatim, exactly once."""
 import json
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -830,3 +831,70 @@ def test_ephemeral_relay_is_machine_and_hook_already_excludes_attribution(tmp_pa
                         channel='pane-prompt', received_at=AT, writer=Writer())
     assert record.source_kind == oc.MACHINE_KIND
     assert record.owed() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("role, override, enabled", [
+    ("administrator", None, True), ("worker", None, False),
+    ("worker", True, True), ("administrator", False, False),
+])
+def test_per_agent_capture_settings(tmp_path, harness, role, override, enabled):
+    from shantytown.runtime import settings_for_role
+    if override is not None:
+        (tmp_path / "shantytown.toml").write_text(
+            f'[agents.operator-pane]\noperator_capture = {str(override).lower()}\n')
+    settings = settings_for_role(role, root=tmp_path, harness_name=harness,
+                                 agent="operator-pane")
+    commands = [h["command"] for g in settings["hooks"]["UserPromptSubmit"] for h in g["hooks"]]
+    assert any("shantytown.operator_capture" in command for command in commands) is enabled
+    # One agent's explicit override cannot affect another pane of the same role.
+    assert bool(runtime.operator_capture_hooks(role, tmp_path, "another-pane")) is (role == "administrator")
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("role", ["worker", "administrator"])
+def test_unreadable_capture_configuration_keeps_role_default(tmp_path, harness, role):
+    from shantytown.runtime import settings_for_role
+    (tmp_path / "shantytown.toml").write_text("[broken")
+    settings = settings_for_role(role, root=tmp_path, harness_name=harness,
+                                 agent="operator-pane")
+    commands = [h["command"] for g in settings["hooks"]["UserPromptSubmit"]
+                for h in g["hooks"]]
+    assert any("shantytown.operator_capture" in c for c in commands) is (role == "administrator")
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_peer_store_materializes_capture_for_selected_agent(tmp_path, harness):
+    from shantytown import cli
+    from shantytown.protocols import Agent
+    import tomllib
+    peer = tmp_path / "peer-store"
+    peer.mkdir()
+    (peer / "shantytown.toml").write_text(
+        '[host]\nname = "peer"\n[agents.operator-pane]\noperator_capture = true\n')
+    cli._emit_role_settings(peer, {"worker"}, harness_name=harness)
+    card = Agent(name="operator-pane", role="worker", harness=harness)
+    path = Path(cli._default_settings(peer, [card])(card))
+    text = path.read_text()
+    data = json.loads(text) if harness == "claude" else tomllib.loads(text)
+    commands = [h["command"] for g in data["hooks"]["UserPromptSubmit"] for h in g["hooks"]]
+    command = next(c for c in commands if "shantytown.operator_capture" in c)
+    assert str(peer.resolve()) in command
+    assert "agent-operator-pane" in str(path)
+    # Explicitly disabling must remove the owned hook from an existing artifact.
+    (peer / "shantytown.toml").write_text('[agents.operator-pane]\noperator_capture = false\n')
+    path = Path(cli._default_settings(peer, [card])(card))
+    assert "shantytown.operator_capture" not in path.read_text()
+    (peer / "shantytown.toml").write_text('[agents.operator-pane]\noperator_capture = true\n')
+    cli._default_settings(peer, [card])(card)
+    (peer / "shantytown.toml").write_text('')
+    path = Path(cli._default_settings(peer, [card])(card))
+    assert "shantytown.operator_capture" not in path.read_text()
+
+
+@pytest.mark.parametrize("value", ['"true"', '1', '[]'])
+def test_capture_configuration_refuses_non_boolean(tmp_path, value):
+    from shantytown.config import load, ConfigError
+    (tmp_path / "shantytown.toml").write_text(f'[agents.operator-pane]\noperator_capture = {value}\n')
+    with pytest.raises(ConfigError, match="must be boolean"):
+        load(tmp_path)
