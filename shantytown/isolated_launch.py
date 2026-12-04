@@ -10,7 +10,7 @@ from .actor_identity import IdentityError
 
 FORBIDDEN_ENV_PREFIXES=('SUDO_', 'SSH_', 'QUIPU_', 'SEEDS_', 'AWS_', 'INFISICAL_')
 
-def isolated_invocation(command, *, uid, gid, home, principal, env=None):
+def isolated_invocation(command, *, uid, gid, home, principal, env=None, reset_environment=True):
     if os.geteuid()!=0:
         raise IdentityError('isolated session introduction requires a separate privileged controller')
     if (type(uid)is not int or type(gid)is not int or uid<10000 or gid<10000
@@ -24,7 +24,8 @@ def isolated_invocation(command, *, uid, gid, home, principal, env=None):
     safe.update(HOME=home,USER='crew-'+principal,SHANTY_AGENT=principal)
     argv=['/usr/bin/setpriv','--reuid',str(uid),'--regid',str(gid),'--clear-groups',
           '--no-new-privs','--bounding-set=-all','--inh-caps=-all','--ambient-caps=-all',
-          '/usr/bin/env','-i',*[f'{k}={v}'for k,v in sorted(safe.items())],*command]
+          *(['/usr/bin/env','-i',*[f'{k}={v}'for k,v in sorted(safe.items())]]
+            if reset_environment else []),*command]
     return argv
 
 def quoted_invocation(*args,**kwargs):
@@ -47,3 +48,27 @@ def wrap(card, launch):
         raise IdentityError('introduce this session under its dedicated local user before launch')
     return quoted_invocation(['/usr/bin/env', *config_env, '/bin/sh','-c',launch], uid=row['uid'],gid=row['uid'],
         home=row['home'],principal=row['principal'],env={'PATH':'/usr/local/bin:/usr/bin:/bin'})
+
+
+def execute(card, launch, environment):
+    """Resolve policy before dropping identity; secrets travel only via execve env."""
+    from . import actor_identity
+    from .job_forgejo_auth import AUTH_KEYS
+    row = actor_identity._policy(actor_identity.POLICY_PATH, for_principal=card.name)
+    argv = ['/bin/sh', '-c', launch]
+    env = environment
+    if row is not None:
+        # env -i would discard the resolved credential; its argv assignments would
+        # expose it. Build the same restricted environment in memory instead.
+        env = {k: v for k, v in environment.items()
+               if k in ('LANG', 'LC_ALL', 'TERM', *AUTH_KEYS)}
+        env.update(PATH='/usr/local/bin:/usr/bin:/bin', HOME=row['home'],
+                   USER='crew-' + row['principal'], SHANTY_AGENT=row['principal'])
+        env.update(actor_identity.config_environment(row))
+        if os.geteuid() != row['uid']:
+            if not __import__('sys').platform.startswith('linux'):
+                raise IdentityError('introduce this session under its dedicated local user before launch')
+            argv = isolated_invocation(argv, uid=row['uid'], gid=row['uid'],
+                                       home=row['home'], principal=row['principal'],
+                                       reset_environment=False)
+    os.execve(argv[0], argv, env)
