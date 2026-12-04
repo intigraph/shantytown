@@ -319,3 +319,65 @@ def test_pr_triage_publication_rechecks_ownership_hold_and_observed_head(repair,
     with pytest.raises(eph.Refused, match='ownership, holds or observed head'):
         pub.publish(rec, head, gh=lambda _: info, git=run)
     assert not any(c[2] == 'push' for c in calls)
+
+
+@pytest.mark.parametrize('source', ['description', 'comment', 'brief'])
+def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeypatch, source):
+    from types import SimpleNamespace
+    from shantytown import cli, job_reads, work_item
+    from test_ephemeral import _st
+    root, _, launched = store
+    _, head, info, run, calls, remote, _ = repair
+    link = 'Repair https://github.com/o/n/pull/7'
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=link if source == 'description' else '', notes='')
+        return link if source == 'brief' else ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [{'body': link}] if source == 'comment' else [])
+    monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'} if path == 'repos/o/n' else info)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    rec, = eph.records(root)
+    assert rec['pr'] == 7
+    assert rec['pr_adoption']['binding'] == rec['publication_binding']
+    assert rec['publication_binding']['head'] == info['head']['sha']
+    assert len(launched) == 1
+    assert json.loads(job_reads.read(rec, 'pr', request=lambda _: json.dumps(info))) == info
+    # Use the disposable repair checkout containing a tested descendant of the
+    # adopted SHA; publication still uses the spawn-produced lease and identity.
+    rec['workspace'] = repair[0]['workspace']
+    moved = dict(info, head=dict(info['head'], sha=head))
+    with pytest.raises(eph.Refused, match='moved since task launch'):
+        pub.publish(rec, head, gh=lambda _: moved, git=run)
+    assert not [c for c in calls if c[2] == 'push']
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    assert all('--force' not in c and '--no-verify' not in c for c in calls)
+
+
+@pytest.mark.parametrize('links', [
+    'https://github.com/o/n/pull/7 https://github.com/o/n/pull/8',
+    'https://github.com/other/n/pull/7',
+    'https://other.example/o/n/pull/7',
+])
+def test_ambiguous_or_foreign_item_pr_refuses_before_launch(store, repair, monkeypatch, links):
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=links, notes='')
+        return ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [])
+    monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'} if path == 'repos/o/n'
+                        else dict(info, number=int(path.rsplit('/', 1)[-1])))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.REFUSED
+    assert launched == []
+
+
+def test_link_discovery_deduplicates_and_ignores_closed_prs(repair):
+    info = repair[2]
+    assert pub.linked_pr('o/n', ['o/n#7 https://github.com/o/n/pull/7 o/n#8'],
+                         gh=lambda path: dict(info, number=int(path.rsplit('/', 1)[-1]),
+                                              state='closed' if path.endswith('/8') else 'open')) == 7

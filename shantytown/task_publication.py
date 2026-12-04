@@ -26,6 +26,40 @@ def pr_binding(repo, pr, info, *, forge="github"):
     return dict(repo=repo, pr=pr, branch=branch, head=tip)
 
 
+def linked_pr(repo, texts, *, gh, host="github.com"):
+    """Resolve explicit PR links, never bare issue numbers or nearest matches."""
+    links = set()
+    for text in texts:
+        for match in re.finditer(
+                r"https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([1-9][0-9]*)(?![0-9A-Za-z])",
+                text):
+            origin, slug, number = match.groups()
+            if origin.lower() != host.lower() or slug.lower() != repo.lower():
+                raise eph.Refused('item links a PR in another repository or forge; pass an explicit --pr')
+            links.add(int(number))
+        for slug, number in re.findall(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)(?![0-9A-Za-z])", text):
+            if slug.lower() != repo.lower():
+                raise eph.Refused('item links a PR in another repository; pass an explicit --pr')
+            links.add(int(number))
+    if len(links) > 20:
+        raise eph.Refused('item PR link bound exceeded; pass an explicit --pr')
+    opened = []
+    for number in sorted(links):
+        try:
+            info = gh(f'repos/{repo}/pulls/{number}')
+        except (RuntimeError, ValueError, OSError):
+            raise eph.Refused('linked PR state unreadable; pass an explicit --pr') from None
+        if (not isinstance(info, dict) or info.get('number') != number
+                or ((info.get('base') or {}).get('repo') or {}).get('full_name') != repo
+                or info.get('state') not in ('open', 'closed')):
+            raise eph.Refused('linked PR identity/state unproved')
+        if info['state'] == 'open':
+            opened.append(number)
+    if len(opened) > 1:
+        raise eph.Refused('item links several open PRs; pass an explicit --pr')
+    return opened[0] if opened else None
+
+
 def publish(rec, head, *, gh, git=_git):
     """Publish the tested commit to this existing PR's actual in-repo head ref.
 
