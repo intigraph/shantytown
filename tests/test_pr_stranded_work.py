@@ -195,11 +195,28 @@ def test_blocked_task_pushes_its_branch(tmp_path):
     assert remote_sha == git("rev-parse", "HEAD")
 
 
-def test_push_failure_says_local_only(tmp_path):
+def test_unreadable_remote_keeps_publication_unknown(tmp_path):
     remote, ws, git = job_repo(tmp_path)
     git("remote", "set-url", "origin", str(tmp_path / "missing.git"))
-    note = eph.push_stranded_work({"job": "task", "name": "eph-task-abc123", "workspace": str(ws)})
-    assert "NOT pushed" in note and "local-only" in note
+    rec = {"job": "task", "name": "eph-task-abc123", "workspace": str(ws)}
+    note = eph.push_stranded_work(rec)
+    # A failed read cannot prove that a push never landed on the remote.
+    assert "publication UNKNOWN" in note and "remote SHA unverified" in note
+    assert "NOT pushed" not in note and "local-only" not in note
+    assert "publication" not in rec
+
+
+def test_rejected_push_never_records_verified_publication(tmp_path):
+    remote, ws, git = job_repo(tmp_path)
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    rec = {"job": "task", "name": "eph-task-abc123", "workspace": str(ws)}
+    note = eph.push_stranded_work(rec)
+    assert "publication UNKNOWN" in note
+    assert "publication" not in rec
+    assert subprocess.run(["git", "-C", str(remote), "rev-parse", "--verify", "-q",
+                           "wt/eph-task-abc123"], capture_output=True).returncode != 0
 
 
 @pytest.mark.parametrize("rec", [{"job": "review"}, {"job": "task", "name": "eph-task-other"}])

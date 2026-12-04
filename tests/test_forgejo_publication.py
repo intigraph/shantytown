@@ -324,3 +324,59 @@ def test_forgejo_receipt_uses_verified_readback(candidate, monkeypatch, tmp_path
     else:
         assert receipts == []
     capsys.readouterr()
+
+@pytest.mark.parametrize('remote', ['exact', 'absent', 'wrong', 'ambiguous', 'unreadable'])
+@pytest.mark.parametrize('reply', ['timeout', 'non-201'])
+def test_indeterminate_create_recovers_from_pull_refs(candidate, monkeypatch, remote, reply):
+    class UnavailableReadback(Forgejo):
+        def __call__(self, path, body=None):
+            if body is not None:
+                super().__call__(path, body)
+                if reply == 'timeout':
+                    raise TimeoutError('response lost')
+                raise p.ForgejoError('POST', path, 1, 502, 'gateway error')
+            if self.world.writes:
+                raise p.Refused('API read unavailable')
+            return super().__call__(path)
+    api = UnavailableReadback()
+    calls = []
+    def git(checkout, *args):
+        calls.append(args)
+        if remote == 'unreadable':
+            raise p.Refused('remote unavailable')
+        sha = BASE if remote == 'wrong' else HEAD
+        rows = '' if remote == 'absent' else f'{sha}\trefs/pull/99/head\n'
+        if remote == 'ambiguous':
+            rows += f'{HEAD}\trefs/pull/100/head\n'
+        return rows
+    monkeypatch.setattr(p, 'git', git)
+    if remote == 'exact':
+        result = p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+        assert result['created'] == f'{api.base}/{REPO}/pulls/99'
+        assert result['candidate']['head'] == HEAD
+    else:
+        with pytest.raises(p.Indeterminate):
+            p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+    assert len(api.world.writes) == 1
+    assert calls == [('ls-remote', 'origin', 'refs/pull/*/head')]
+
+@pytest.mark.parametrize('already_pushed', [True, False])
+def test_teardown_recognizes_remote_even_when_push_rejected(tmp_path, already_pushed):
+    calls = []
+    reads = 0
+    branch = 'wt/eph-task-abc123'
+    def git(*args):
+        nonlocal reads
+        operation = args[2]
+        calls.append(operation)
+        output = {'symbolic-ref': branch, 'rev-list': '1', 'rev-parse': HEAD,
+                  'remote': 'https://forge.example/o/n.git'}
+        if operation == 'ls-remote':
+            reads += 1
+            output[operation] = f'{HEAD}\trefs/heads/{branch}' if already_pushed or reads > 1 else ''
+        return subprocess.CompletedProcess(args, 1 if operation == 'push' else 0,
+                                           output.get(operation, ''), 'failed to update ref')
+    rec = dict(job='task', name='eph-task-abc123', workspace=str(tmp_path))
+    assert eph.push_stranded_work(rec, git=git).startswith('pushed ')
+    assert rec['publication']['head'] == HEAD
+    assert calls.count('push') == (0 if already_pushed else 1)

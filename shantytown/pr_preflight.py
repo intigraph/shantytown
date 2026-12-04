@@ -30,6 +30,13 @@ class Refused(ValueError):
     pass
 
 
+class MissingBranch(Refused):
+    def __init__(self, branch):
+        self.branch = branch
+        super().__init__("push the exact candidate branch and fetch its base before "
+                         f"preflight (forge has no branch {branch})")
+
+
 class Indeterminate(Refused):
     """A create may have committed; never suggest a blind retry."""
 
@@ -291,8 +298,9 @@ def inventory(api, repo):
 
 
 def git(checkout, *args):
+    from .ephemeral import _push_timeout
     r = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True,
-                       text=True, timeout=30)
+                       text=True, timeout=_push_timeout() if args and args[0] == "push" else 30)
     if r.returncode:
         raise Refused("git candidate could not be verified: " + args[0])
     return r.stdout if "-z" in args else r.stdout.strip()
@@ -457,8 +465,7 @@ def candidate(checkout, repo, base, api):
             row = api(f"repos/{repo}/{endpoint}/{quote(ref, safe='')}")
         except GitHubError as error:
             if error.status == 404 or (not forgejo and error.status == 422):
-                raise Refused("push the exact candidate branch and fetch its base before "
-                              f"preflight (forge has no branch {ref})") from error
+                raise MissingBranch(ref) from error
             raise
         return (row.get("commit") or {}).get("id") if forgejo else row.get("sha")
 
@@ -547,7 +554,7 @@ def _created_matches(result, repo, candidate, api=None):
                                                else f"https://github.com/{repo}/pull/{result['number']}"))
 
 
-def _read_back_created(api, repo, candidate):
+def _read_back_created(api, repo, candidate, checkout=None):
     """The one open PR for the candidate head, verified like a POST response, or
     None. Any read-back failure or ambiguity is None: the caller stays UNKNOWN."""
     try:
@@ -569,6 +576,26 @@ def _read_back_created(api, repo, candidate):
             return None
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
     except (Refused, OSError, subprocess.SubprocessError):
+        if isinstance(api, ForgejoAPI) and checkout is not None:
+            # A gateway can lose both the POST reply and API reads while git
+            # still serves the committed pull ref. Never replay that create.
+            try:
+                refs = git(checkout, "ls-remote", "origin", "refs/pull/*/head")
+                matches = []
+                for line in refs.splitlines():
+                    fields = line.split()
+                    if len(fields) != 2:
+                        return None
+                    match = re.fullmatch(r"refs/pull/([1-9][0-9]*)/head", fields[1])
+                    if match and fields[0] == candidate["head"]:
+                        matches.append(int(match[1]))
+                if len(matches) == 1:
+                    number = matches[0]
+                    return {"number": number, "html_url": f"{api.base}/{repo}/pulls/{number}",
+                            "head": {"sha": candidate["head"]},
+                            "base": {"sha": candidate["base"]}}
+            except (Refused, OSError, subprocess.SubprocessError):
+                pass
         return None
     return detail if _created_matches(detail, repo, candidate, api) else None
 
@@ -623,7 +650,29 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
-    first_candidate = candidate(checkout, repo, base, api)
+    try:
+        first_candidate = candidate(checkout, repo, base, api)
+    except MissingBranch as error:
+        if not create or dry_run or error.branch == base:
+            raise
+        # Creation needs a forge-visible branch. The initial candidate read
+        # has already checked origin identity and clean source before this write.
+        head_ref = git(checkout, "symbolic-ref", "--short", "HEAD")
+        head = git(checkout, "rev-parse", "HEAD")
+        if error.branch != head_ref or not re.fullmatch(r"[a-f0-9]{40}", head):
+            raise Refused("candidate changed before publication") from error
+        from . import publication_text
+        urls = git(checkout, "remote", "get-url", "--push", "--all", "origin").splitlines()
+        if not urls:
+            raise Refused("publication push URLs unreadable")
+        def push_read(tree, *args):
+            return 0, git(tree, *args)
+        publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
+        git(checkout, "push", "origin", f"{head}:refs/heads/{head_ref}")
+        remote = git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{head_ref}")
+        if remote.split() != [head, f"refs/heads/{head_ref}"]:
+            raise Refused("publication remote SHA unverified")
+        first_candidate = candidate(checkout, repo, base, api)
     existing = candidate_prs(api, repo, first_candidate["head_ref"])
     if existing and create:
         raise Refused("candidate branch already has an open PR; update it rather than create another")
@@ -714,16 +763,16 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         # A lost response or 5xx may still have committed. Read back before
         # calling it unverified (aegis-za4f.15): an open PR for this exact head
         # and base IS the created PR.
-        result = _read_back_created(api, repo, first_candidate)
+        result = _read_back_created(api, repo, first_candidate, checkout)
         if result is None:
             raise Indeterminate(f"create outcome unknown ({error}); read-back found no "
                                 "verified PR for this head; inspect remote PR before "
                                 "retrying") from error
     else:
-        if isinstance(api, ForgejoAPI):
+        if isinstance(api, ForgejoAPI) or not _created_matches(result, repo, first_candidate, api):
             # A committed create can have an unusable response. Bind success
             # and its publication receipt to remote evidence even after a 201.
-            result = _read_back_created(api, repo, first_candidate)
+            result = _read_back_created(api, repo, first_candidate, checkout)
     # Every field is still untrusted JSON after a successful POST. A non-object
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
