@@ -9602,6 +9602,16 @@ def _offhost_nudge(a, agent, typed: str, sender: str | None) -> tuple[bool, str]
     last = lines[-1][:160] if lines else f"exit {res.returncode}"
     if res.returncode == 255:
         return False, f"ssh to host {agent.host} ({peer.ssh}) failed: {last}"
+    # Remedies and informational stdout often follow the refusal. The last
+    # line hid the actual reason from the sender's only delivery report.
+    reason = next((ln for ln in lines
+                   if ln.startswith(("refused:", "could not tell:"))), None)
+    if reason is not None:
+        if (res.returncode == REFUSED and reason.startswith("refused: pane ")
+                and "is in a tmux mode" in reason):
+            reason = "pane in copy-mode (a person is scrolling); agent live; message waits"
+        return False, (f"{reason[:160]}; host {agent.host} did not deliver live "
+                       f"(exit {res.returncode})")
     return False, f"host {agent.host} did not deliver live (exit {res.returncode}): {last}"
 
 
