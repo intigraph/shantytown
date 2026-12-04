@@ -910,3 +910,14 @@ priority; no setting is added to crew panes or shell profiles.
 
 Code 2 exists because of a specific bug we shipped: a check that couldn't reach its target reported
 CLEAR. **"I could not look" must never render as "fine."**
+
+Forgejo PR lifecycle events may set `forge: "forgejo"` (omitting it retains
+GitHub behavior). Their ledger identities, current heads and review rounds are
+separate from GitHub. Review and task jobs use controller-bound
+`st agent spawn --read` PR, diff, commits, combined-status, comment, review and commit reads against the configured
+`SHANTY_FORGEJO_URL`; Forgejo action-run and log discovery remains unadmitted.
+Forgejo landing is synchronous through the installed native `pr-risk.py merge
+--forge forgejo --expected-head` helper after a successful, nonempty combined
+status. The helper retains review, holds and serialization policy. This never
+arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
+exact-main CI verification remains a handoff.

@@ -11,13 +11,13 @@ def _git(*args):
     return subprocess.run(['git', *args], capture_output=True, text=True, timeout=eph._push_timeout() if "push" in args else 60)
 
 
-def pr_binding(repo, pr, info):
+def pr_binding(repo, pr, info, *, forge="github"):
     """The launch-time publication lease, also checked against fresh forge reads."""
     source, base = info.get('head') or {}, info.get('base') or {}
     branch, tip = source.get('ref'), source.get('sha')
     if (type(info.get('number')) is not int or info['number'] != pr
             or info.get('state') != 'open' or info.get('merged')
-            or info.get('author_association') not in eph.INSIDE
+            or forge != 'forgejo' and info.get('author_association') not in eph.INSIDE
             or (source.get('repo') or {}).get('full_name') != repo
             or (base.get('repo') or {}).get('full_name') != repo
             or not isinstance(branch, str) or not branch or branch == base.get('ref')
@@ -73,15 +73,15 @@ def publish(rec, head, *, gh, git=_git):
     except pr_preflight.Refused as exc:
         raise eph.Refused(str(exc)) from None
     origin = parse_remote(read('remote', 'get-url', 'origin'))
-    if not origin or origin[0].lower() not in ('github.com', 'www.github.com') or '/'.join(origin[1:]).lower() != repo.lower():
-        raise eph.Refused('publication origin does not match this task job\'s GitHub repository')
+    if not origin or (origin[0].lower() not in ('github.com', 'www.github.com')) != (rec.get('forge', 'github') == 'forgejo') or '/'.join(origin[1:]).lower() != repo.lower():
+        raise eph.Refused('publication origin does not match this task job\'s forge repository')
 
     def binding(info):
         if rec.get('job') == 'triage':
             from .pr_triage import eligible
             if not eligible(info, repo) or info['head']['sha'] != rec.get('head'):
                 raise eph.Refused('PR triage ownership, holds or observed head changed')
-        current = pr_binding(repo, pr, info)
+        current = pr_binding(repo, pr, info, forge=rec.get("forge", "github"))
         if current != lease:
             raise eph.Refused('PR publication binding moved since task launch; inspect and re-test before publishing')
         branch, tip = current['branch'], current['head']
@@ -91,7 +91,7 @@ def publish(rec, head, *, gh, git=_git):
 
     push_urls = read('remote', 'get-url', '--push', '--all', 'origin').splitlines()
     push_origin = parse_remote(push_urls[0]) if len(push_urls) == 1 else None
-    if (not push_origin or push_origin[0].lower() not in ('github.com', 'www.github.com')
+    if (not push_origin or push_origin[0].lower() != origin[0].lower()
             or '/'.join(push_origin[1:]).lower() != repo.lower()):
         raise eph.Refused('publication push URL is not uniquely bound to this repository')
 

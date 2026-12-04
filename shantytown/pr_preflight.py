@@ -119,7 +119,7 @@ class ForgejoAPI:
         if host.lower() not in [urlsplit(self.base).hostname, *aliases]:
             raise Refused("Forgejo API URL does not match origin host")
 
-    def __call__(self, path, body=None, *, method=None):
+    def __call__(self, path, body=None, *, method=None, raw=False):
         parsed = urlsplit(path)
         params = [("limit" if k == "per_page" else k, v)
                   for k, v in parse_qsl(parsed.query)]
@@ -139,6 +139,11 @@ class ForgejoAPI:
                     method=method or ("POST" if body is not None else "GET"))
         try:
             with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=45) as response:
+                if raw:
+                    data = response.read(4 * 1024 * 1024 + 1)
+                    if len(data) > 4 * 1024 * 1024:
+                        raise Refused("Forgejo diff exceeds read bound; response UNKNOWN")
+                    return data.decode('utf-8')
                 return json.load(response)
         except urllib.error.HTTPError as error:
             raise ForgejoError(request.method, path, 1, error.code, "Forgejo request rejected") from None

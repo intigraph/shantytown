@@ -250,7 +250,7 @@ def test_discovery_foreign_job(discovery):
 
 def test_discovery_forgejo_refused_before_github(discovery):
     rec, _, calls, request = discovery
-    with pytest.raises(eph.Refused, match='foreign forge'):
+    with pytest.raises(eph.Refused, match='action-run'):
         reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request)
     assert calls == []
 
