@@ -12,7 +12,7 @@ CI_MAX_PAGES = 3
 CI_RETRY_DELAYS = (1, 3)
 CI_STDERR_BYTES = 2048
 
-KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log')
+KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log', 'pr-diff', 'pr-commits', 'pr-status')
 
 
 def get(path):
@@ -51,7 +51,7 @@ def read(rec, kind, identifier=None, *, request=get):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
     event = main_red_binding(rec)
-    if (not rec or not eph.source_job(rec) or rec.get('uid_binding')
+    if (not rec or not (eph.source_job(rec) or rec.get('forge') == 'forgejo' and eph.attended_review(rec)) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
             or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
@@ -69,8 +69,15 @@ def read(rec, kind, identifier=None, *, request=get):
                               f'{kind} requires a full PR head SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
-    if rec.get('forge', 'github') != 'github':
-        raise eph.Refused('job reads support GitHub only; foreign forge is not admitted')
+    if rec.get('forge', 'github') == 'forgejo':
+        if event or kind in ('ci-runs', 'ci-run', 'ci-log'):
+            raise eph.Refused('Forgejo action-run identity is not admitted')
+        if request is get:
+            from .forge_lifecycle import api
+            forge = api(rec, None)
+            request = lambda path: (forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path)))
+    elif rec.get('forge', 'github') != 'github':
+        raise eph.Refused('unknown job forge')
     if kind == 'ci-runs':
         transport = bounded_get if request is get else request
         budget = CI_TOTAL_BYTES
@@ -104,6 +111,13 @@ def read(rec, kind, identifier=None, *, request=get):
         return discover(prefix, repo, pr, identifier, request, branch=event['branch'] if event else None)
     if kind == 'pr':
         return body
+    if kind in ('pr-diff', 'pr-commits', 'pr-status'):
+        if rec.get('forge') != 'forgejo':
+            raise eph.Refused('native PR evidence requires a Forgejo job')
+        path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
+                'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100',
+                'pr-status': f'{prefix}/commits/{head["sha"]}/status'}[kind]
+        return request(path)
     if kind == 'commit':
         if identifier != head['sha']:
             raise eph.Refused('commit is not the main-red head' if event else

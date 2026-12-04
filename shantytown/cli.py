@@ -4018,14 +4018,32 @@ def _spawn_verdict_policy(a):
     return cfg.ephemeral, cfg
 
 
+def _lifecycle_api(rec):
+    from .forge_lifecycle import api
+    return api(rec, _gh_json)
+
+
+def _request_forge(req):
+    from .forgejo import parse_remote
+    from .workspace import git_origin
+    checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+    remote = parse_remote(git_origin(checkout) or "") if checkout else None
+    if remote and remote[0].lower() not in ("github.com", "www.github.com"):
+        if "/".join(remote[1:]).lower() != (req.repo or "").lower():
+            from .ephemeral import Refused
+            raise Refused("Forgejo checkout repository mismatch")
+        return "forgejo"
+    return "github"
+
+
 def _spawn_task_publication_binding(rec):
     from .task_publication import pr_binding
     from .ephemeral import Refused
     try:
-        info = _gh_json(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused('task launch PR publication binding is unreadable') from error
-    return pr_binding(rec['repo'], rec['pr'], info)
+    return pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
 
 
 def _spawn_quipu(a):
@@ -4064,7 +4082,7 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
     if not policy.verdict_graph:
         return "", "verdict record not written: [ephemeral] verdict_graph is unset"
     try:
-        gh = gh or _gh_json
+        gh = gh or _lifecycle_api(rec)
         info = gh(f"repos/{rec['repo']}/pulls/{rec['pr']}")
         quipu = quipu or _spawn_quipu(a)
         node = info.get("node_id") or ""
@@ -4117,6 +4135,12 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     heading = "APPROVE" if verdict == "approve" else "REQUEST CHANGES"
     body = (f"{heading} at head {head}\n\n{summary.strip()}\n\n"
             f"Independent review by ephemeral job {rec['name']} for {rec.get('item')}.\n")
+    if rec.get("forge") == "forgejo":
+        try:
+            result = _lifecycle_api(rec)(f"repos/{rec['repo']}/issues/{int(rec['pr'])}/comments", {"body": body})
+            return result.get("html_url", ""), "Forgejo verdict comment posted"
+        except (ValueError, OSError) as error:
+            return "", "Forgejo verdict comment acknowledgement UNKNOWN: " + type(error).__name__
     try:
         r = run(["gh", "pr", "comment", str(int(rec["pr"])), "--repo", str(rec["repo"]),
                  "--body-file", "-"], input=body, capture_output=True, text=True, timeout=60)
@@ -4819,8 +4843,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     value for value in (note, problem) if value)).strip()
             if job.get("job") == "review" and a.verdict == "approve":
                 try:
-                    _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
-                                                         review_job=job)
+                    if job.get("forge") == "forgejo":
+                        from .forge_lifecycle import land
+                        _state, receipt = land(job["repo"], job["pr"], a.head)
+                    else:
+                        _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
+                                                             review_job=job)
                     summary += "\n\n" + receipt
                     problem = ""  # Signature diagnostics above are advisory after admission.
                 except Exception as error:  # reporting and teardown remain mandatory
@@ -4867,7 +4895,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec = eph.read(a.root, me)
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
-            result = task_publication.publish(rec, a.head, gh=_gh_json)
+            result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
             from .publication_receipt import submit
             result["publication_record"] = submit(a.root, me, result, rec["workspace"])
             print(json.dumps(result))
@@ -4975,7 +5003,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             req = eph.Request(job=old["job"], item=old["item"], harness=old["harness"],
                               repo=old.get("repo"), pr=old.get("pr"),
                               checkout=old.get("checkout"), head=old.get("head"),
-                              request_id=old.get("request_id"), track=old.get("track"))
+                              request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"))
             retry_of = a.retry
         else:
             if not a.ephemeral or not a.job or not a.item:
@@ -4994,7 +5022,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
                               head=head if a.job in ("task", "merge", "triage") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
-            if req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
+            import dataclasses
+            req = dataclasses.replace(req, forge=_request_forge(req))
+            expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
+            if req.forge != expected_forge:
+                raise eph.Refused("event forge does not match checkout")
+            if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
         if workflow is not None:
@@ -5253,14 +5286,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         return OK
                     return _spawn_enqueue(a, req, policy, actor, refusal)
                 raise eph.Refused(refusal)
-            if policy.review_enqueue_enabled and eph.attended_review(rec):
+            if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
                 from . import review_enqueue
                 try:
                     review_enqueue.attended_directory(policy)
                 except Exception as error:
                     raise eph.Refused('attended enqueue custody admission unproved ('
                                       + type(error).__name__ + ')') from None
-                info = _gh_json(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+                info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
                 head = info.get('head', {}).get('sha') or ''
                 if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
                         or info.get('number') != rec['pr']
@@ -5730,7 +5763,7 @@ def _spawn_drain_events(a) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         from . import pr_triage
-        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)]
+        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e) and e.get("forge", "github") == "github"]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
@@ -5770,7 +5803,7 @@ def _spawn_drain_events(a) -> int:
         # Recorded red observations can outlive a rerun. Only fresh discovery
         # may recruit CI triage; the stream still supplies repository coverage.
         events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
-                            ((e["repo"], e["pr"]) not in repairing and
+                            (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = settled
         refused = pe.first_refused(a.root)
@@ -5838,7 +5871,11 @@ def _spawn_drain_events(a) -> int:
                                   lambda name: registry.get(name).role,
                                   require_verified=cfg.ephemeral.require_verified_identity,
                                   admit=eph.JOB_MANAGERS)
-                    _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
+                    if ev.get("forge") == "forgejo":
+                        from .forge_lifecycle import land
+                        _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
+                    else:
+                        _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
                     print("  " + receipt)
                     if _state == "approved-waiting":
                         if not a.dry_run:
@@ -5925,7 +5962,7 @@ def _spawn_drain_events(a) -> int:
                 counts["superseded"] += 1
                 print(f"  superseded {label}: {stale}; no spawn")
                 continue
-            reviewed = set() if thread else rounds.setdefault((ev["repo"], ev["pr"]), set())
+            reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
             if not thread and not main_red and pe.capped(ev, reviewed):
                 # Review of #792: capping only the review left round 3's fix
                 # job pushing a head nobody would review, so the PR sat with
@@ -5947,6 +5984,7 @@ def _spawn_drain_events(a) -> int:
                 ns = _parse_args(["--root", str(a.root), "agent", "spawn", *spawn])
                 ns.root, ns.registry = a.root, getattr(a, "registry", None)
                 ns.repo = getattr(a, "repo", None)
+                ns._event_forge = ev.get("forge", "github")
                 if main_red:
                     ns._main_red_event = pe.main_red_wire(ev)
                 if thread:
@@ -6039,7 +6077,7 @@ def _drain_event_job_item(root, ev):
     """Resolve public PRs through private job records, never publishing the item."""
     from . import ephemeral as eph, pr_events as pe
     try:
-        info = _gh_json(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
+        info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
         branch = info.get("head", {}).get("ref", "")
         if not isinstance(branch, str) or not branch.startswith("wt/"):
             return None
@@ -6062,7 +6100,7 @@ def _drain_event_pr_stale(ev) -> str:
     cap still bounds what it can cost."""
     from . import pr_events as pe
     try:
-        info = _gh_json(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
+        info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
     except (RuntimeError, ValueError, OSError) as e:
         print(f"  note: could not re-read {ev['repo']}#{ev['pr']} ({e}); "
               "offering the event as recorded", file=sys.stderr)

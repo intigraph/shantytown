@@ -2167,8 +2167,8 @@ def _checkout_with_origin(path, url):
 
 def test_forge_refusal_names_the_forge_only_for_github_only_jobs():
     forgejo = "ssh://git@forge.local:2222/stiwi/goldblum.git"
-    line = eph.forge_refusal("review", "stiwi/goldblum", forgejo)
-    assert "hosted on forge.local, not GitHub" in line and "st go" in line
+    line = eph.forge_refusal("merge", "stiwi/goldblum", forgejo)
+    assert "hosted on forge.local, not GitHub" in line and "pr-risk merge" in line
     assert eph.forge_refusal("merge", "stiwi/goldblum", forgejo)
     assert eph.forge_refusal("task", "stiwi/goldblum", forgejo) == ""
     assert eph.forge_refusal("review", "o/n", "git@github.com:o/n.git") == ""
@@ -2202,24 +2202,16 @@ def test_forgejo_merge_routes_to_native_landing_before_github(
     assert launched == [] and eph.records(root) == [] and eph.free_slots(root) == 1
 
 
-def test_a_review_on_a_forgejo_repo_refuses_before_any_worktree_or_pane(
-        store, monkeypatch, capsys, tmp_path):
-    """sattler 2026-11-23: a review job on stiwi/goldblum#1218 spent a slot and
-    ended BLOCKED on a 404. It now refuses at spawn, leaving nothing behind."""
+def test_a_review_on_a_forgejo_repo_uses_native_reads(store, monkeypatch, capsys, tmp_path):
     root, panes, launched = store
-    checkout = _checkout_with_origin(tmp_path / "goldblum",
-                                     "ssh://git@forge.local:2222/stiwi/goldblum.git")
+    checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
-    monkeypatch.setattr(eph, "provision_worktree",
-                        lambda *a, **k: pytest.fail("no worktree may be cut"))
-    rc = _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
-             "--repo", "stiwi/goldblum", "--pr", "1218")
-    assert rc == cli.REFUSED
-    err = capsys.readouterr().err
-    assert "refused: --repo stiwi/goldblum is hosted on forge.local, not GitHub" in err
-    assert launched == [] and eph.records(root) == [] and eph.free_slots(root) == 1
-    assert not (root / "crew").joinpath("eph-review").exists()
-    assert [p.name for p in (root / "crew").iterdir()] == ["boss.json"]
+    monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("no GitHub probe"))
+    assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
+               "--repo", "owner/repo", "--pr", "7", "-n") == cli.OK
+    output = capsys.readouterr().out
+    assert "--read pr-diff" in output
+    assert "gh pr view" not in output
 
 
 def test_a_review_on_a_github_repo_still_spawns_dry_run(store, monkeypatch, capsys, tmp_path):

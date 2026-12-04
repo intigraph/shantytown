@@ -280,10 +280,13 @@ class Request:
     checkout: str | None = None      # local shared checkout for the worktree
     head: str | None = None          # merge: the exact head the item pins (aegis-c01c.7)
     request_id: str | None = None    # merge: chaski's work request id, for lane release
+    forge: str = "github"
     track: str | None = None         # work track for share routing (aegis-fye); None = roadmap
 
 
 def validate(req: Request) -> None:
+    if req.forge not in ("github", "forgejo"):
+        raise Refused("unknown forge")
     if req.job not in JOBS:
         raise Refused(f"unknown job {req.job!r}; one of {', '.join(JOBS)}")
     if not req.item or not _ITEM.fullmatch(req.item):
@@ -305,11 +308,11 @@ def validate(req: Request) -> None:
         raise Refused(f"unknown track {req.track!r}; one of {', '.join(TRACKS)}")
 
 
-# Review and merge jobs read and act on the PR through `gh` only. Spawned at a
+# Legacy merge jobs remain GitHub-only; Forgejo landing uses the native helper. Spawned at a
 # Forgejo repo, a review job spent a whole slot and then ended BLOCKED on a 404
 # (a deployment repository). The forge is knowable before
 # anything is cut, so the refusal belongs at admission (aegis-maw).
-GITHUB_ONLY_JOBS = ("review", "merge")
+GITHUB_ONLY_JOBS = ("merge",)
 _GITHUB_HOSTS = ("github.com", "www.github.com")
 
 
@@ -536,7 +539,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     max_turns = bounds.get("max_turns", turns)
     record = {
         "name": name, "job": req.job, "item": req.item, "repo": req.repo,
-        "pr": req.pr, "checkout": req.checkout, "harness": harness,
+        "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "harness": harness,
         "model": model_for(harness, policy),
         "track": req.track or DEFAULT_TRACK,
         "head": req.head, "request_id": req.request_id,
@@ -606,7 +609,7 @@ def ticket_for(req: Request, *, harness: str, priority: int | None,
                token: Callable[[], str] = lambda: secrets.token_hex(6)) -> dict:
     return {
         "id": f"{TICKET_PREFIX}{token()}", "job": req.job, "item": req.item,
-        "repo": req.repo, "pr": req.pr, "checkout": req.checkout, "head": req.head,
+        "repo": req.repo, "pr": req.pr, "forge": req.forge, "checkout": req.checkout, "head": req.head,
         "harness": harness, "track": req.track or DEFAULT_TRACK, "priority": priority,
         "requester": requester or "operator", "enqueued_at": now,
         "state": QUEUED, "claimed_by": None, "claimed_at": None,
@@ -1218,6 +1221,10 @@ def _attended_rules(rec: dict) -> dict | None:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", str(repo)) or not str(pr).isdigit():
         return None
+    if rec.get("forge") == "forgejo":
+        return {"allow": ["Read(./**)", "Bash(st agent spawn --read:*)",
+                          "Bash(st agent spawn --report:*)",
+                          f"Bash(st agent stats --begin-task {rec['item']})"], "deny": list(_DENY)}
     target = f"{pr} --repo {repo}"
     allow = ["Read(./**)", f"Bash(gh pr view {target}:*)", f"Bash(gh pr checks {target}:*)"]
     if job == "review":
@@ -1282,7 +1289,9 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
     if _ITEM.fullmatch(str(rec.get("item") or "")):
         lines.append(f"prefix_rule(pattern=[\"st\", \"agent\", \"stats\", \"--begin-task\", {q(rec['item'])}], "
                      "decision=\"allow\", justification=\"st job: declare its own session task\")")
-    if not report_only:
+    if rec.get("forge") == "forgejo" and rec.get("job") == "review":
+        lines.append('prefix_rule(pattern=["st", "agent", "spawn", "--read"], decision="allow", justification="st job: bound Forgejo PR reads")')
+    if not report_only and rec.get("forge") != "forgejo":
         lines.append(f"prefix_rule(pattern=[\"gh\", \"pr\", {q(reads)}, {q(pr)}, \"--repo\", {q(repo)}], "
                      "decision=\"allow\", justification=\"st job: read its own PR\")")
     if rec["job"] == "merge":
@@ -2331,6 +2340,12 @@ def prompt(rec: dict) -> str:
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
+    if rec.get("forge") == "forgejo" and rec["job"] == "review":
+        job_prompt = """JOB: independently review {repo}#{pr}. Read with st agent spawn --read pr,
+--read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
+Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.
+Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
+The controller posts the verdict. Landing uses the native Forgejo helper, which independently verifies readiness."""
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "

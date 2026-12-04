@@ -87,7 +87,7 @@ def is_main_red(ev: dict) -> bool:
 
 
 def scope(ev: dict) -> tuple:
-    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (ev["repo"], ev["pr"])
+    return (ev["repo"], "branch", ev["branch"]) if is_main_red(ev) else (("forgejo", ev["repo"], ev["pr"]) if ev.get("forge") == "forgejo" else (ev["repo"], ev["pr"]))
 
 
 def main_red_wire(ev: dict) -> dict:
@@ -230,6 +230,9 @@ def parse(line: str) -> dict:
         return _parse_main_red(ev)
     if is_thread(ev):
         return _parse_thread(ev)
+    forge = ev.get("forge", "github")
+    if forge not in ("github", "forgejo"):
+        raise ValueError("unknown forge")
     repo, pr, head, job = ev.get("repo"), ev.get("pr"), ev.get("head"), ev.get("job")
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
         raise ValueError(f"repo {repo!r} is not OWNER/NAME")
@@ -263,6 +266,9 @@ def parse(line: str) -> dict:
         raise ValueError("event_id is not sha256(repo|pr|head|job)")
     out = {"event_id": eid, "repo": repo, "pr": pr, "head": head, "job": job,
            "item": item, "reason": reason, "observed_at": ev.get("observed_at")}
+    if forge == "forgejo":
+        out["forge"] = forge
+        out["event_id"] = hashlib.sha256(("forgejo\n" + eid).encode()).hexdigest()
     if failing is not None:
         out["failing"] = sorted(set(failing))
     return out
@@ -423,6 +429,7 @@ def new_jobs(ev: dict, before: set[str], after: list[dict]) -> list[str]:
     to launch; one that left none was refused before any job existed."""
     return [r["name"] for r in after
             if r.get("name") not in before
+            and r.get("forge", "github") == ev.get("forge", "github")
             and (r.get("job"), r.get("repo"), r.get("pr")) == (ev["job"], ev["repo"], ev["pr"])
             and (not (is_main_red(ev) or is_thread(ev)) or r.get("request_id") == ev["event_id"])]
 
@@ -470,6 +477,8 @@ def in_flight(ev: dict, live: list[dict], tickets: list[dict], since: float) -> 
     for r in [*live, *tickets]:
         if (is_main_red(ev) or is_thread(ev)) and r.get("request_id") != ev["event_id"]:
             continue
+        if r.get("forge", "github") != ev.get("forge", "github"):
+            continue
         if (r.get("job"), r.get("repo"), r.get("pr")) != (ev["job"], ev["repo"], ev["pr"]):
             continue
         if r.get("head") is not None:
@@ -491,7 +500,7 @@ def review_rounds(root) -> dict[tuple[str, int], set[str]]:
     out: dict[tuple[str, int], set[str]] = {}
     for r in _ledger(root):
         if r.get("job") == "review" and r.get("outcome") == "admitted":
-            out.setdefault((r.get("repo"), r.get("pr")), set()).add(r.get("head"))
+            out.setdefault(scope(r), set()).add(r.get("head"))
     return out
 
 
@@ -514,6 +523,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
     rec = {"event_id": ev["event_id"], "repo": ev["repo"], "pr": ev["pr"],
            "head": ev["head"], "job": ev["job"], "item": ev["item"],
            "outcome": outcome, "at": now}
+    if ev.get("forge"):
+        rec["forge"] = ev["forge"]
     if is_main_red(ev):
         rec["branch"] = ev["branch"]
     if ev.get("failing"):
