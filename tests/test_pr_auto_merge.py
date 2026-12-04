@@ -746,3 +746,96 @@ def test_drain_disarms_held_pr_on_two_cycles(store, tmp_path, monkeypatch):
         assert event["event_id"] not in pe.settled(root)
     assert len(disarmed) == 1
     assert not f.calls and not launched
+
+
+@pytest.mark.parametrize('case', ['event', 'label', 'p0', 'ordinary', 'occupied', 'hold',
+                                  'refused', 'committed-error', 'pending', 'red', 'unknown'])
+def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
+    f = Forge()
+    if case not in {'ordinary', 'p0'}:
+        f.info['labels'] = [{'name': 'critical-path'}]
+    if case == 'hold':
+        f.info['labels'].append({'name': 'hold'})
+    f.rules = [{'type': 'merge_queue'}]
+    gh, run = f.gh, f.run
+    mutations = []
+    reads = []
+
+    def forge(path):
+        if path.endswith('/check-runs?per_page=100'):
+            return {'check_runs': [{'name': 'test', 'status': 'completed',
+                                    'conclusion': 'success' if case != 'red' else 'failure'}]}
+        if path.endswith('/status'):
+            return {'state': 'pending' if case == 'pending' else 'success'}
+        return gh(path)
+
+    def perform(argv, **kw):
+        query = next((x for x in argv if x.startswith('query=')), '')
+        if 'pullRequests(first:100' in query:
+            entry = {'jump': True} if case == 'occupied' else None
+            return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {
+                'nameWithOwner': 'o/n', 'mergeQueue': {'id': 'Q'},
+                'pullRequests': {'nodes': [{'mergeQueueEntry': entry}],
+                                'pageInfo': {'hasNextPage': False}}}}}), '')
+        if 'enqueuePullRequest(input:' in query:
+            mutations.append(argv)
+            if case == 'unknown':
+                return CompletedProcess(argv, 0, '{}', '')
+            if case != 'refused':
+                f.node.update(isInMergeQueue=True, mergeQueueEntry={
+                    'id': 'MQ_1', 'jump': True, 'position': 1, 'state': 'QUEUED'})
+            if case in {'refused', 'committed-error'}:
+                return CompletedProcess(argv, 1, '{"errors":[{"message":"refused"}]}', '')
+            return CompletedProcess(argv, 0, '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"jump":true}}}}', '')
+        if argv[1:3] == ['pr', 'merge'] and mutations:
+            assert reads[-1] == 'unarmed'  # reconcile before fallback
+        result = run(argv, **kw)
+        if 'pullRequest(number:' in query:
+            reads.append('enqueued' if f.node['isInMergeQueue'] else 'unarmed')
+        return result
+
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'none')
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: {})
+    if case == 'p0':
+        f.info['head']['ref'] = 'wt/eph-task-123abc'
+        monkeypatch.setattr(eph, 'read', lambda *a: {'repo': 'o/n', 'pr': 7, 'item': 'work-1'})
+        monkeypatch.setattr(cli, '_tracker', lambda a: object())
+        from shantytown import work_item
+        monkeypatch.setattr(work_item, 'exact', lambda *a: SimpleNamespace(priority=0))
+    if case in {'hold', 'unknown'}:
+        with pytest.raises(eph.Refused):
+            cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+                                 'o/n', 7, HEAD, gh=forge, run=perform)
+        assert f.calls == []
+        return
+    if case == 'event':
+        from test_ephemeral import _st
+        root, _, launched = store
+        original = cli._spawn_auto_merge
+        receipts = []
+        def arm_event(a, repo, pr, head):
+            result = original(a, repo, pr, head, gh=forge, run=perform)
+            receipts.append(result)
+            return result
+        monkeypatch.setattr(cli, '_spawn_auto_merge', arm_event)
+        monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+        monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e: '')
+        event = dict(event_id=pe.event_id('o/n', 7, HEAD, 'auto-merge'),
+                     repo='o/n', pr=7, head=HEAD, job='auto-merge',
+                     item='it-1', reason='review-satisfied')
+        path = tmp_path / 'events.jsonl'
+        path.write_text(json.dumps(event) + '\n')
+        assert _st(root, '--drain-events', str(path)) == cli.OK
+        assert not launched and pe.settled(root)[event['event_id']]['outcome'] == 'admitted'
+        state, receipt = receipts[0]
+    else:
+        state, receipt = cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+                                              'o/n', 7, HEAD, gh=forge, run=perform)
+    if case in {'event', 'label', 'p0', 'committed-error'}:
+        assert state == 'enqueued' and 'enqueued at front (jump)' in receipt
+        assert len(mutations) == 1 and f.calls == []
+    else:
+        assert state == 'auto-merge' and len(f.calls) == 1
+        assert len(mutations) == (1 if case == 'refused' else 0)
+    if case in {'refused', 'committed-error'}:
+        assert 'jump refused; normal enqueue' in receipt

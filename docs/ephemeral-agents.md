@@ -2063,9 +2063,13 @@ from this source. Historical tokens and baselines are never backfilled.
 
 ### Critical queue placement
 
-After the guarded merge command passes its existing review, hold, draft,
-head and green-check gates, it reads the PR's labels and the bound primary work
-item's priority at admission. A matching `[ephemeral].queue_jump_label` (default
+Both the review-satisfied lifecycle auto-merge path and the guarded merge
+command support critical queue placement. After the existing review, hold, draft,
+head and green-check gates pass, the controller reads the PR's labels and the bound primary work
+item's priority at admission. Lifecycle priority lookup uses the private author
+job record bound to the PR; unknown priority grants no jump. Pending or red CI
+keeps the ordinary auto-merge wait; a jump requires green check runs and combined
+status on the admitted head. A matching `[ephemeral].queue_jump_label` (default
 `"critical-path"`) or `queue_jump_priority` (default `0`, P0) makes the PR eligible
 for front placement. Either setting can be disabled independently with an empty
 string; the priority setting accepts integers 0 through 4. Programmatic `None`

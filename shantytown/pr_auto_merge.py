@@ -12,7 +12,7 @@ _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { nameWithOwner pullRequest(number: $number) {
     id number baseRefName state merged mergedAt headRefOid mergeCommit { oid }
     autoMergeRequest { enabledAt } isInMergeQueue
-    mergeQueueEntry { id position enqueuedAt state }
+    mergeQueueEntry { id position enqueuedAt state jump }
   } }
 }"""
 
@@ -175,7 +175,8 @@ def workflow_definition_guard(repo, pr, head, info, gh):
 
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
-        run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None):
+        run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None,
+        queue_policy=None, priority=lambda: None):
     info = gh(f"repos/{repo}/pulls/{pr}")
     node_id = info.get("node_id")
     branch = (info.get("base") or {}).get("ref")
@@ -239,6 +240,37 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                                   repo=repo, release_files=release_files, release_bots=bots):
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
+
+    def enable():
+        from . import queue_jump
+        if root is None or queue_policy is None or dry_run:
+            return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)
+        with queue_jump.lock(root, repo):
+            state, line = read_back()
+            if state != "unarmed":
+                return state, line
+            note = ""
+            if queue_jump.eligible(info, queue_policy, priority):
+                checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
+                checks = checks.get("check_runs", []) if isinstance(checks, dict) else []
+                status = gh(f"repos/{repo}/commits/{head}/status")
+                green = (isinstance(checks, list) and 0 < len(checks) < 100
+                         and all(c.get("status") == "completed"
+                         and c.get("conclusion") in {"success", "neutral", "skipped"}
+                         for c in eph.latest_check_runs(checks))
+                         and isinstance(status, dict) and status.get("state") == "success")
+                # Pending CI still belongs to GitHub's ordinary auto-merge wait.
+                if green:
+                    jumped, note = queue_jump.attempt(repo, head, info, run=run)
+                    if jumped or note == "jump refused; normal enqueue":
+                        state, line = read_back()
+                        if jumped and state not in {"enqueued", "merged"}:
+                            raise eph.Refused("jump admission unproved; no normal enqueue attempted")
+                        if state != "unarmed":
+                            return state, line + "; " + note
+            state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False)
+            return state, line + ("; " + note if note else "")
+
     from . import serial_landing
     if repo.casefold() == serial_landing.REPO:
         if not dry_run:
@@ -247,9 +279,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                 return state, line  # reconcile only; no new arm is requested
         return serial_landing.admit(
             root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
-            perform=lambda: _enable(repo, pr, head, read_back=read_back, run=run,
-                                    dry_run=dry_run), dry_run=dry_run)
-    return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)
+            perform=enable, dry_run=dry_run)
+    return enable()
 
 
 def _enable(repo, pr, head, *, read_back, run, dry_run):
