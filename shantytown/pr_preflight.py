@@ -30,6 +30,13 @@ class Refused(ValueError):
     pass
 
 
+class MissingBranch(Refused):
+    def __init__(self, branch):
+        self.branch = branch
+        super().__init__("push the exact candidate branch and fetch its base before "
+                         f"preflight (forge has no branch {branch})")
+
+
 class Indeterminate(Refused):
     """A create may have committed; never suggest a blind retry."""
 
@@ -291,8 +298,9 @@ def inventory(api, repo):
 
 
 def git(checkout, *args):
+    from .ephemeral import _push_timeout
     r = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True,
-                       text=True, timeout=30)
+                       text=True, timeout=_push_timeout() if args and args[0] == "push" else 30)
     if r.returncode:
         raise Refused("git candidate could not be verified: " + args[0])
     return r.stdout if "-z" in args else r.stdout.strip()
@@ -457,8 +465,7 @@ def candidate(checkout, repo, base, api):
             row = api(f"repos/{repo}/{endpoint}/{quote(ref, safe='')}")
         except GitHubError as error:
             if error.status == 404 or (not forgejo and error.status == 422):
-                raise Refused("push the exact candidate branch and fetch its base before "
-                              f"preflight (forge has no branch {ref})") from error
+                raise MissingBranch(ref) from error
             raise
         return (row.get("commit") or {}).get("id") if forgejo else row.get("sha")
 
@@ -643,7 +650,29 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
-    first_candidate = candidate(checkout, repo, base, api)
+    try:
+        first_candidate = candidate(checkout, repo, base, api)
+    except MissingBranch as error:
+        if not create or dry_run or error.branch == base:
+            raise
+        # Creation needs a forge-visible branch. The initial candidate read
+        # has already checked origin identity and clean source before this write.
+        head_ref = git(checkout, "symbolic-ref", "--short", "HEAD")
+        head = git(checkout, "rev-parse", "HEAD")
+        if error.branch != head_ref or not re.fullmatch(r"[a-f0-9]{40}", head):
+            raise Refused("candidate changed before publication") from error
+        from . import publication_text
+        urls = git(checkout, "remote", "get-url", "--push", "--all", "origin").splitlines()
+        if not urls:
+            raise Refused("publication push URLs unreadable")
+        def push_read(tree, *args):
+            return 0, git(tree, *args)
+        publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
+        git(checkout, "push", "origin", f"{head}:refs/heads/{head_ref}")
+        remote = git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{head_ref}")
+        if remote.split() != [head, f"refs/heads/{head_ref}"]:
+            raise Refused("publication remote SHA unverified")
+        first_candidate = candidate(checkout, repo, base, api)
     existing = candidate_prs(api, repo, first_candidate["head_ref"])
     if existing and create:
         raise Refused("candidate branch already has an open PR; update it rather than create another")
