@@ -74,3 +74,34 @@ def for_launch(root, pane, text):
     if root and re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane):
         return Trace(root, pane, text)
     return None
+
+
+def record_unverified(root, name, panes, pane):
+    """Retain failure evidence in the job ledger before teardown/requeue."""
+    from . import ephemeral
+    from .br import redact_cause
+    from .triage import codex_composer, strip_attrs
+    diagnostic = {'pane_tail': None, 'ms_since_spawn': None,
+                  'readiness_marker_seen': None}
+    try:
+        screen = panes.capture(pane, attrs=True, timeout=0.5)
+        diagnostic['readiness_marker_seen'] = codex_composer(screen) is not None
+        # Redact before slicing so a credential cut at the tail boundary
+        # cannot evade the shared credential matcher.
+        clean = redact_cause(strip_attrs(screen)).encode('utf-8')
+        diagnostic['pane_tail'] = clean[-4096:].decode('utf-8', errors='ignore')
+    except Exception as exc:
+        diagnostic['capture_error'] = type(exc).__name__
+    try:
+        with ephemeral.lock(root):
+            rec = ephemeral.read(root, name)
+            if rec is None:
+                raise ValueError('missing job ledger')
+            spawned = rec.get('spawned_at')
+            if isinstance(spawned, (int, float)):
+                diagnostic['ms_since_spawn'] = max(0, round((time.time() - spawned) * 1000))
+            rec['submission_unverified'] = diagnostic
+            ephemeral.write(root, rec)
+    except Exception as exc:
+        print(f'  warning: Codex failure diagnostics not retained '
+              f'({type(exc).__name__})', file=sys.stderr)

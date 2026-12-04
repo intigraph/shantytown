@@ -1722,6 +1722,19 @@ untagged bytecode, unknown tag text and redirects still refuse.
 
 ### Codex launch observation
 
+Ephemeral Codex startup bodies use explicit terminal bracketed-paste framing.
+Enter is sent separately after the closing paste marker and the composer settle
+check. Unframed writes can still be draining while the visible composer looks
+stable, causing Codex to absorb Enter into its paste instead of starting a turn.
+Only the exact owned composer can authorize the existing bounded key retry;
+the body is never typed again to recover an ambiguous submission.
+
+An unverified startup also records `submission_unverified` in the job ledger
+before teardown: a credential-redacted pane tail limited to 4096 UTF-8 bytes,
+`ms_since_spawn`, and `readiness_marker_seen` (the Codex composer/footer frame).
+Unavailable observations remain null, with capture errors recorded by type.
+Diagnostic storage errors warn without replacing the original delivery failure.
+
 Codex ephemeral submissions retain default-on, private diagnostic traces under
 `ephemeral/<job>.submission-<random-id>.jsonl` in the configured runtime root.
 Normally each trace has three records: `paste-end`, `enter-sent` (including the
