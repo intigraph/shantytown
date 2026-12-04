@@ -2125,7 +2125,19 @@ possibly committed request. Queue admission remains distinct from a merge.
 
 ### Attended workflow-change approval
 
-Ordinary lifecycle admission keeps workflow changes out of automatic arming.
+Ordinary lifecycle admission classifies any change under `.github/` (including
+rename sources) as `workflow-change` and keeps it out of automatic arming.
+The ordinary review job still runs. Once the exact-head review and CI evidence
+satisfy the same readiness gates as the attended command below, the lifecycle
+posts `workflow change awaiting lead approval at <sha>` once for that head.
+It records the classification and comment delivery in `workflow-awaiting.jsonl`
+and settles the lifecycle event as `awaiting-lead-approval`, without an arm receipt
+or queue request. This state does not expire as a refused event. A new push needs
+fresh review and CI evidence and gets its own marker. Comment intent is durable
+before posting; uncertain delivery refuses automatic retries. `--dry-run` writes
+nothing. Workflow/action definitions outside `.github/` retain their existing
+automatic admission exclusion.
+
 A lead or administrator can approve one PR that touches `.github/` with:
 
 ```sh
