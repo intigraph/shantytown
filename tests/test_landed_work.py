@@ -221,8 +221,8 @@ def test_github_reader_is_bounded_and_keeps_auth_out_of_arguments(monkeypatch):
 def test_forgejo_credentials_are_origin_bound_and_redirects_disabled(monkeypatch, same_origin):
     import json
     captured = []
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://forge.example' if same_origin else 'http://other.example')
-    monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'fixture-only-token')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://forge.example' if same_origin else 'http://other.example')
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'fixture-only-token')
     class Response:
         def __enter__(self): return self
         def __exit__(self, *args): pass

@@ -24,7 +24,7 @@ first didn't leak.
 |---|---|---|
 | **registry** *(identity)* | **quipu** | `files` — a flat registry of generated cards, and the CLI's default. `toml` — hand-written `[crew.<name>]` tables, read-only. **Required layer; still needs two impls.** |
 | **runtime** | **Claude Code** | **codex** — shipped. `shantytown/codex.py`. `opencode` and experimental `agy` also ship, as workers only. |
-| **tracker** | **beads** | `files` — a directory of JSON files. Zero dependencies. `br`, `seeds` and `forgejo` also ship. |
+| **tracker** | **beads** | `files` — a directory of JSON files. Zero dependencies. `br`, `seeds` and the self-hosted forge adapter also ship. |
 | **panes** | bare `tmux` | `shanty` / `herdr` adapters, later |
 | **context** | **bobbin** | none-adapter (returns nothing, harness still works) |
 | **knowledge** *(planned — not built)* | quipu | none-adapter |
@@ -293,7 +293,7 @@ class Tracker(Protocol):
 
 Anything more and the tracker is driving the harness. The `files` implementation — a directory of
 JSON files — exists to keep that honest and must stay in CI. Five backends ship: `files`, `beads`,
-`br`, `seeds` and `forgejo`, chosen with `--backend` or `SHANTY_BACKEND`.
+`br`, `seeds` and the self-hosted forge adapter, chosen with `--backend` or `SHANTY_BACKEND`.
 
 ## What "first-class" does not license
 

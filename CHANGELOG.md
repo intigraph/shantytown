@@ -28,7 +28,7 @@
 
 ### Features
 
-* **auth:** scope Forgejo credentials to ephemeral jobs ([#971](https://github.com/intigraph/shantytown/issues/971)) ([5431f2d](https://github.com/intigraph/shantytown/commit/5431f2d928ae5c5bc0a13e4e7f3b630d17175a38))
+* **auth:** scope self-hosted forge credentials to ephemeral jobs ([#971](https://github.com/intigraph/shantytown/issues/971)) ([5431f2d](https://github.com/intigraph/shantytown/commit/5431f2d928ae5c5bc0a13e4e7f3b630d17175a38))
 * **jobs:** resolve recruitment defaults from AgentType profiles ([#967](https://github.com/intigraph/shantytown/issues/967)) ([934622e](https://github.com/intigraph/shantytown/commit/934622eaae85e5ddce86fc84d0f1fbf4644ce8fb))
 * **queue:** enqueue critical work at the front of the merge queue ([#991](https://github.com/intigraph/shantytown/issues/991)) ([d48ca05](https://github.com/intigraph/shantytown/commit/d48ca05f3d2abcb3ec86637a3ebe918c77cb6342))
 
@@ -137,7 +137,7 @@
 * **capture:** preserve machine notices and use public directive terms ([#930](https://github.com/intigraph/shantytown/issues/930)) ([0de1059](https://github.com/intigraph/shantytown/commit/0de1059bc91f415d3984e1388af476d238e5d39e))
 * **ephemeral:** resolve and pin source checkouts at queue admission ([#933](https://github.com/intigraph/shantytown/issues/933)) ([59bb2a2](https://github.com/intigraph/shantytown/commit/59bb2a22660f2d757f9467fbae35a8546e035d76))
 * **feed:** recover unacknowledged crew serves ([#931](https://github.com/intigraph/shantytown/issues/931)) ([c35b54a](https://github.com/intigraph/shantytown/commit/c35b54a2ba22e5aefa8510ff43892efbaa85e4b8))
-* **publication:** route Forgejo PRs and retain task push receipts ([#929](https://github.com/intigraph/shantytown/issues/929)) ([89036ed](https://github.com/intigraph/shantytown/commit/89036ed065ab746cb79a05af884d9385d85bb931))
+* **publication:** route self-hosted forge PRs and retain task push receipts ([#929](https://github.com/intigraph/shantytown/issues/929)) ([89036ed](https://github.com/intigraph/shantytown/commit/89036ed065ab746cb79a05af884d9385d85bb931))
 * **spawn:** pin resolved source checkouts in queue tickets ([7381b31](https://github.com/intigraph/shantytown/commit/7381b3198a42a730f6af340bd4dac58f905f97ef))
 * **spawn:** pin resolved source checkouts in queue tickets ([59bb2a2](https://github.com/intigraph/shantytown/commit/59bb2a22660f2d757f9467fbae35a8546e035d76))
 * **spawn:** verify shadow MCP kit after provisioning ([#932](https://github.com/intigraph/shantytown/issues/932)) ([7381b31](https://github.com/intigraph/shantytown/commit/7381b3198a42a730f6af340bd4dac58f905f97ef))

@@ -12,7 +12,7 @@ from shantytown.protocols import Agent
 
 def raw(program='claude', *, pct=20, cap=2, **extra):
     return dict(harness=program, model='model-' + program,
-                credential_ref='infisical:ACCOUNT_AUTH',
+                credential_ref='secret:ACCOUNT_AUTH',
                 governor=dict(source='stub', stub_pct=pct, max_agents=cap,
                               tier=[dict(at=80, min_priority=0),
                                     dict(at=95, action='drain')]), **extra)
@@ -35,7 +35,7 @@ def test_accounts_parse_into_independent_policy_and_identity(tmp_path):
 [accounts.team]
 harness = "codex"
 model = "model-codex"
-credential_ref = "infisical:TEAM_AUTH"
+credential_ref = "secret:TEAM_AUTH"
 default = true
 [accounts.team.governor]
 source = "stub"

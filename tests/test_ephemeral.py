@@ -2166,11 +2166,11 @@ def _checkout_with_origin(path, url):
 
 
 def test_forge_refusal_names_the_forge_only_for_github_only_jobs():
-    forgejo = "ssh://git@forge.local:2222/stiwi/goldblum.git"
-    line = eph.forge_refusal("review", "stiwi/goldblum", forgejo)
-    assert "hosted on forge.local, not GitHub" in line and "st go" in line
-    assert eph.forge_refusal("merge", "stiwi/goldblum", forgejo)
-    assert eph.forge_refusal("task", "stiwi/goldblum", forgejo) == ""
+    forge_remote = "ssh://git@forge.example:2222/example/project.git"
+    line = eph.forge_refusal("review", "example/project", forge_remote)
+    assert "hosted on forge.example, not GitHub" in line and "st go" in line
+    assert eph.forge_refusal("merge", "example/project", forge_remote)
+    assert eph.forge_refusal("task", "example/project", forge_remote) == ""
     assert eph.forge_refusal("review", "o/n", "git@github.com:o/n.git") == ""
     assert eph.forge_refusal("review", "o/n", "https://github.com/o/n") == ""
     assert eph.forge_refusal("review", "o/n", None) == ""      # cannot tell admits
@@ -2181,7 +2181,7 @@ def test_forgejo_merge_routes_to_native_landing_before_github(
         store, monkeypatch, capsys, tmp_path, harness):
     root, _panes, launched = store
     checkout = _checkout_with_origin(tmp_path / "native",
-                                     "ssh://git@forge.local:2222/stiwi/example.git")
+                                     "ssh://git@forge.example:2222/example/project.git")
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     monkeypatch.setattr(cli, "_gh_json",
                         lambda *a, **k: pytest.fail("Forgejo must never query GitHub"))
@@ -2190,11 +2190,11 @@ def test_forgejo_merge_routes_to_native_landing_before_github(
     monkeypatch.setattr(eph, "provision_worktree",
                         lambda *a, **k: pytest.fail("no GitHub job worktree"))
     rc = _st(root, "--ephemeral", "--job", "merge", "--item", "it-1",
-             "--harness", harness, "--repo", "stiwi/example", "--pr", "766",
+             "--harness", harness, "--repo", "example/project", "--pr", "766",
              "--head", "a" * 40)
     assert rc == cli.REFUSED
     err = capsys.readouterr().err
-    assert "pr-risk merge --forge forgejo --repo stiwi/example --pr 766" in err
+    assert "pr-risk merge --forge forgejo --repo example/project --pr 766" in err
     assert "--expected-head " + "a" * 40 in err
     assert "complete-green" in err and "exact-main CI" in err
     assert "merge read-back" in err
@@ -2204,19 +2204,19 @@ def test_forgejo_merge_routes_to_native_landing_before_github(
 
 def test_a_review_on_a_forgejo_repo_refuses_before_any_worktree_or_pane(
         store, monkeypatch, capsys, tmp_path):
-    """sattler 2026-11-23: a review job on stiwi/goldblum#1218 spent a slot and
+    """A review job on a foreign forge spent a slot and
     ended BLOCKED on a 404. It now refuses at spawn, leaving nothing behind."""
     root, panes, launched = store
-    checkout = _checkout_with_origin(tmp_path / "goldblum",
-                                     "ssh://git@forge.local:2222/stiwi/goldblum.git")
+    checkout = _checkout_with_origin(tmp_path / "project",
+                                     "ssh://git@forge.example:2222/example/project.git")
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     monkeypatch.setattr(eph, "provision_worktree",
                         lambda *a, **k: pytest.fail("no worktree may be cut"))
     rc = _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "claude",
-             "--repo", "stiwi/goldblum", "--pr", "1218")
+             "--repo", "example/project", "--pr", "1218")
     assert rc == cli.REFUSED
     err = capsys.readouterr().err
-    assert "refused: --repo stiwi/goldblum is hosted on forge.local, not GitHub" in err
+    assert "refused: --repo example/project is hosted on forge.example, not GitHub" in err
     assert launched == [] and eph.records(root) == [] and eph.free_slots(root) == 1
     assert not (root / "crew").joinpath("eph-review").exists()
     assert [p.name for p in (root / "crew").iterdir()] == ["boss.json"]
@@ -2234,11 +2234,11 @@ def test_a_review_on_a_github_repo_still_spawns_dry_run(store, monkeypatch, caps
 def test_a_task_job_on_a_forgejo_repo_is_not_refused_by_the_forge_check(
         store, monkeypatch, capsys, tmp_path):
     root, _panes, launched = store
-    checkout = _checkout_with_origin(tmp_path / "goldblum",
-                                     "ssh://git@forge.local:2222/stiwi/goldblum.git")
+    checkout = _checkout_with_origin(tmp_path / "project",
+                                     "ssh://git@forge.example:2222/example/project.git")
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1",
-               "--repo", "stiwi/goldblum", "-n") == cli.OK
+               "--repo", "example/project", "-n") == cli.OK
     assert "not GitHub" not in capsys.readouterr().err
 
 
@@ -2670,7 +2670,7 @@ def test_a_checkout_without_the_repos_remote_is_refused(store, capsys, tmp_path)
 
 def test_checkout_refusal_admits_a_matching_remote_on_any_host():
     ok = eph.checkout_refusal("/c", "Stiwi/Goldblum", exists=True,
-                              remotes=["ssh://git@forge.local:2222/stiwi/goldblum.git"])
+                              remotes=["ssh://git@forge.example:2222/example/project.git"])
     assert ok == ""
     assert eph.checkout_refusal(None, "o/n", exists=False, remotes=None) == ""
     assert "does not exist" in eph.checkout_refusal("/c", "o/n", exists=False, remotes=None)
@@ -2679,16 +2679,16 @@ def test_checkout_refusal_admits_a_matching_remote_on_any_host():
 
 # --- aegis-za4f.16.1: a pre-move remote URL still names the moved repo ---------
 
-MOVED = {"scbrown/tambo": "intigraph/tambo", "intigraph/tambo": "intigraph/tambo",
+MOVED = {"example/other": "intigraph/tambo", "intigraph/tambo": "intigraph/tambo",
          "scbrown/bobbin": "intigraph/bobbin", "intigraph/bobbin": "intigraph/bobbin",
          "o/other": "o/other"}
 
 
 def test_a_pre_move_remote_is_admitted_for_the_moved_repo():
     canon = MOVED.get
-    for repo in ("intigraph/tambo", "scbrown/tambo", "Intigraph/Tambo"):
+    for repo in ("intigraph/tambo", "example/other", "Intigraph/Tambo"):
         assert eph.checkout_refusal("/c", repo, exists=True, canonical=canon,
-                                    remotes=["git@github.com:scbrown/tambo.git"]) == "", repo
+                                    remotes=["git@github.com:example/other.git"]) == "", repo
     assert eph.checkout_refusal("/c", "intigraph/bobbin", exists=True, canonical=canon,
                                 remotes=["https://github.com/scbrown/bobbin"]) == ""
 
@@ -2705,16 +2705,16 @@ def test_a_remote_for_another_repo_is_still_refused_after_canonicalizing():
     # A non-GitHub remote is never sent to GitHub's redirect map.
     asked.clear()
     assert eph.checkout_refusal("/c", "intigraph/tambo", exists=True, canonical=canon,
-                                remotes=["ssh://git@forge.local/scbrown/tambo.git"]) != ""
-    assert "scbrown/tambo" not in asked
+                                remotes=["ssh://git@forge.example/example/other.git"]) != ""
+    assert "example/other" not in asked
     assert "does not exist" in eph.checkout_refusal("/c", "intigraph/tambo", exists=False,
                                                     remotes=None, canonical=canon)
 
 
 def test_an_unanswering_forge_refuses_and_says_it_could_not_confirm():
     why = eph.checkout_refusal("/c", "intigraph/tambo", exists=True, canonical=lambda s: None,
-                               remotes=["git@github.com:scbrown/tambo.git"])
-    assert "could not confirm where git@github.com:scbrown/tambo.git points" in why
+                               remotes=["git@github.com:example/other.git"])
+    assert "could not confirm where git@github.com:example/other.git points" in why
 
 
 def test_a_matching_remote_never_asks_the_forge():
@@ -2724,17 +2724,17 @@ def test_a_matching_remote_never_asks_the_forge():
 
 
 def test_spawn_admits_a_checkout_whose_origin_predates_the_move(store, monkeypatch, capsys, tmp_path):
-    """The live probe: --repo scbrown/tambo canonicalizes to intigraph/tambo and
-    ~/gt/caboodle's origin is git@github.com:scbrown/tambo.git."""
+    """The live probe: --repo example/other canonicalizes to intigraph/tambo and
+    ~/gt/caboodle's origin is git@github.com:example/other.git."""
     root, _panes, launched = store
-    caboodle = _checkout_with_origin(tmp_path / "caboodle", "git@github.com:scbrown/tambo.git")
+    caboodle = _checkout_with_origin(tmp_path / "caboodle", "git@github.com:example/other.git")
     monkeypatch.setattr(cli, "_gh_json", lambda path: {"full_name": MOVED[path.removeprefix("repos/")]})
-    assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1", "--repo", "scbrown/tambo",
+    assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1", "--repo", "example/other",
                "--checkout", str(caboodle), "-n") == cli.OK
     out = capsys.readouterr()
     assert "no remote for" not in out.err and "intigraph/tambo" in out.out
     other = _checkout_with_origin(tmp_path / "other", "git@github.com:o/other.git")
-    assert _st(root, "--ephemeral", "--job", "task", "--item", "it-2", "--repo", "scbrown/tambo",
+    assert _st(root, "--ephemeral", "--job", "task", "--item", "it-2", "--repo", "example/other",
                "--checkout", str(other), "-n") == cli.REFUSED
     assert "no remote for --repo intigraph/tambo" in capsys.readouterr().err
 
@@ -3852,17 +3852,17 @@ def test_job_worktree_inventory_scans_configured_roots_and_avoids_symlinks(
     assert set(scanner()) == set(expected)
 
 @pytest.mark.parametrize('remote', [
-    'ssh://git@git.lan/stiwi/aegis.git',
-    'ssh://git@git.lan/stiwi/aegis',
-    'http://git.svc/stiwi/aegis.git',
-    'http://git.svc/stiwi/aegis',
-    'https://git.svc/stiwi/aegis.git',
-    'https://git.svc/stiwi/aegis',
+    'ssh://git@git.example/example/project.git',
+    'ssh://git@git.example/example/project',
+    'http://api.example/example/project.git',
+    'http://api.example/example/project',
+    'https://api.example/example/project.git',
+    'https://api.example/example/project',
 ])
 def test_spawn_accepts_forgejo_checkout_remote(store, tmp_path, remote):
     root, _, _ = store
     checkout = _checkout_with_origin(tmp_path / 'forge-src', remote)
-    assert _task(root, 'it-1', '--repo', 'stiwi/aegis',
+    assert _task(root, 'it-1', '--repo', 'example/project',
                  '--checkout', str(checkout), '-n') == cli.OK
 
 
@@ -3874,13 +3874,13 @@ def test_queue_pins_resolved_forgejo_checkout(store, monkeypatch, tmp_path, expl
     assert _task(root, 'it-1') == cli.OK
     first = eph.live(root)[0]
     checkout = _checkout_with_origin(tmp_path / 'forge-src',
-                                     'ssh://git@git.lan/stiwi/aegis.git')
+                                     'ssh://git@git.example/example/project.git')
     subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=t',
                     '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty',
                     '-m', 'fixture'], check=True)
     monkeypatch.setattr(cli, '_resolve_repo', lambda name: checkout)
     extra = ('--checkout', str(checkout)) if explicit else ()
-    assert _task(root, 'it-2', '--repo', 'stiwi/aegis', *extra) == cli.OK
+    assert _task(root, 'it-2', '--repo', 'example/project', *extra) == cli.OK
     ticket, = eph.tickets(root)
     assert ticket['checkout'] == str(checkout.resolve())
     monkeypatch.setattr(cli, '_resolve_repo', lambda name: tmp_path / 'unavailable')
@@ -3896,7 +3896,7 @@ def test_queue_refuses_unresolved_source_checkout(store, monkeypatch, tmp_path, 
     root, _, _ = store
     assert _task(root, 'it-1') == cli.OK
     monkeypatch.setattr(cli, '_resolve_repo', lambda name: tmp_path / 'absent')
-    assert _task(root, 'it-2', '--repo', 'stiwi/aegis') == cli.REFUSED
+    assert _task(root, 'it-2', '--repo', 'example/project') == cli.REFUSED
     assert 'pass --checkout' in capsys.readouterr().err
     assert eph.tickets(root) == []
 

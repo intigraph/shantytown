@@ -190,7 +190,7 @@ admin_self_slots = 1
 # a table or a list is refused, because the consumer is `os.environ`-shaped.
 # ---------------------------------------------------------------------------
 [env]
-# SHANTY_BACKEND = "beads"              # files | beads | forgejo
+# SHANTY_BACKEND = "beads"              # files | beads
 # SHANTY_BEADS_REPO = "/path/to/repo"   # where the plates live
 # SHANTY_ONTO_NS = "https://example.invalid/ontology#"
 # SHANTY_REMOTE_CONTROL = "true"         # Claude relay; Codex relay when its managed standalone package is installed (otherwise warns and runs locally)

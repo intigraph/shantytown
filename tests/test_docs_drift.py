@@ -297,7 +297,13 @@ def _config_table_names() -> set[str]:
     """The env-var names in backticks inside the book's Configuration chapter
     (docs/configuration.md — it moved out of the README when the README was cut
     to a pitch; the completeness claim moved with it)."""
-    return set(re.findall(r"`([A-Z][A-Z0-9_]+)`", CONFIG.read_text()))
+    text = CONFIG.read_text()
+    # Deprecated aliases live in the linked migration note so the reference
+    # table teaches the supported names without losing completeness coverage.
+    migration = "migration/provider-neutral-config.md"
+    assert migration in text
+    text += (CONFIG.parent / migration).read_text()
+    return set(re.findall(r"`([A-Z][A-Z0-9_]+)`", text))
 
 
 def test_config_table_lists_every_shanty_env_var_the_code_reads():
