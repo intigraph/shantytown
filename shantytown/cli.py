@@ -4245,11 +4245,22 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             return None
         return exact(_tracker(a), record["item"]).priority
 
-    return pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
+    state, receipt = pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
                               release_bots=cfg.ephemeral.release_bots, root=a.root,
                               serial_read=serial_read, queue_policy=cfg.ephemeral,
                               priority=priority)
+    # Queue admission already carries the same-head GraphQL entry receipt;
+    # GitHub may clear the REST arm once it enqueues the PR.
+    if state in {"auto-merge", "merged"}:
+        current = gh(f"repos/{repo}/pulls/{pr}")
+        if (current.get("number") != pr or current.get("node_id") != info.get("node_id")
+                or (current.get("head") or {}).get("sha") != head
+                or (current.get("base") or {}).get("ref") != (info.get("base") or {}).get("ref")):
+            raise pr_auto_merge.eph.Refused("arm unverified: REST identity/head moved")
+        if current.get("merged") is not True and not isinstance(current.get("auto_merge"), dict):
+            raise pr_auto_merge.eph.Refused(f"arm unverified: auto_merge absent at {head}")
+    return state, receipt
 
 
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
@@ -5753,9 +5764,24 @@ def _spawn_drain_events(a) -> int:
         seen = set()
         for ev in events:
             eid = ev["event_id"]
-            if eid in done or eid in seen:
+            if eid in seen:
                 continue
             seen.add(eid)
+            if eid in done:
+                if ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
+                    continue
+                try:
+                    from .pr_auto_merge import dropped_arm
+                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"], gh=_gh_json):
+                        continue
+                except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+                    print(f"  auto-merge reconciliation UNKNOWN: {error}", file=sys.stderr)
+                    rc = CANNOT_TELL
+                    continue
+                if not a.dry_run:
+                    pe.settle(a.root, ev, "arm-unverified", time.time(),
+                              f"arm unverified: auto_merge absent at {ev['head']}")
+                del done[eid]
             # CI repair is once per observed failing set, including refusals
             # and crashes. Reoffering the same red head caused triage storms.
             if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried:
@@ -5803,6 +5829,8 @@ def _spawn_drain_events(a) -> int:
                             pe.settle(a.root, ev, "approved-waiting", time.time(), receipt)
                         counts["pending"] += 1
                         continue  # neither admitted nor a TTL-expiring refusal
+                    if _state not in {"auto-merge", "enqueued", "merged", "dry-run"}:
+                        raise eph.Refused(f"arm unverified: {_state} at {ev['head']}")
                     if not a.dry_run:
                         pe.settle(a.root, ev, "admitted", time.time(), receipt)
                     counts["admitted"] += 1
