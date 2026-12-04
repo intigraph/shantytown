@@ -2106,3 +2106,41 @@ The receipt reads back queue position and state and says `enqueued at front
 reconciled before normal enqueue and explicitly noted. An uncertain mutation or
 unreadable reconciliation refuses further admission rather than repeating a
 possibly committed request. Queue admission remains distinct from a merge.
+
+
+### Attended workflow-change approval
+
+Ordinary lifecycle admission keeps workflow changes out of automatic arming.
+A lead or administrator can approve one PR that touches `.github/` with:
+
+```sh
+st agent spawn --approve-workflow owner/repository#123 --head <full-40-hex-sha>
+```
+
+The command requires a protected, verified caller identity with the lead or
+administrator role. Anonymous shells, workers and ephemeral jobs are refused.
+It independently verifies the open, internal, non-draft PR, its complete changed
+files (including rename sources), exact head, absence of `hold` or `do-not-merge`,
+and a satisfied non-author signed review verdict for that head. Review policy
+`none` does not waive this attended lane's review requirement.
+
+A native merge queue and a nonempty branch-protection required-check inventory
+must be readable. Ruleset check requirements are also enforced. All observed
+check runs and statuses must be successful on that exact head; missing, pending,
+red, incomplete or unreadable evidence refuses approval. Inventories are bounded
+to 100 checks/statuses and 3,000 changed files; incomplete coverage refuses.
+Repositories without a readable branch-protection check inventory remain refused.
+PRs without `.github/` changes use ordinary lifecycle admission.
+
+After rechecking the head, base and holds, st requests queue admission with
+`--match-head-commit`, verifies the remote result, and records an arm receipt in
+its private workflow approval ledger and the lifecycle event ledger. The private
+approval names the caller and full SHA. The public comment says only
+`workflow change approved for the merge queue at <sha>`.
+
+Replaying approval of the same head reconciles its existing receipt without a
+second enqueue or comment. A new push invalidates the old approval. An uncertain
+mutation is recorded before returning failure and is never automatically retried;
+a later unarmed observation requires operator investigation. Public comment
+failure leaves the recorded admission intact and reports delivery as unproved.
+`--dry-run` performs the reads without approving, enqueueing or posting.

@@ -2111,6 +2111,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="run BY the ephemeral agent: post its verdict and end")
     sp_mode.add_argument("--reap", action="store_true",
                          help="end dead or expired jobs (st fleet tend runs this)")
+    sp_mode.add_argument("--approve-workflow", metavar="OWNER/REPO#NUMBER",
+                         help="lead approval for one exact .github/ PR head; requires --head")
     sp_mode.add_argument("--publish", action="store_true",
                          help="run BY an attended task job after tests: publish --head to its existing PR head branch")
     sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log'),
@@ -4753,6 +4755,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_drain(a, policy)
         if getattr(a, "drain_events", None) is not None:
             return _spawn_drain_events(a)
+        if getattr(a, "approve_workflow", None):
+            from . import workflow_approval
+            actor = _spawn_actor(require_verified=True)
+            state, receipt = workflow_approval.approve(
+                a.root, a.approve_workflow, a.head, actor=actor, role_of=role_of,
+                gh=_gh_json, verdict=lambda repo, pr, node, head:
+                    _spawn_verdict_approval(a, repo, pr, node, head), dry_run=a.dry_run)
+            print("  " + receipt)
+            return OK
         ticket = getattr(a, "_ticket", None)
         if ticket is not None:
             # A drained ticket launches as its requester, who passed authority
