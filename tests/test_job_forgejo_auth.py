@@ -248,3 +248,80 @@ def test_shell_wrapper_projects_only_matching_forge(tmp_path, repo, host, projec
                  SHANTY_FORGE_TOKEN='inherited', SHANTY_FORGE_TOKEN_FILE='/example/token'))
     assert result.returncode == 0, result.stderr
     assert token not in command + result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('account', [False, True])
+@pytest.mark.parametrize('helper', ['missing', 'interpreter', 'import'])
+def test_tmux_wrapper_foregrounds_agent(tmp_path, monkeypatch, account, helper):
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import time
+
+    if not shutil.which('tmux') or not shutil.which('bash'):
+        pytest.skip('tmux and bash are required for foreground-process evidence')
+    setup(tmp_path)
+    if account:
+        with (tmp_path / 'shantytown.toml').open('a') as stream:
+            stream.write('''
+[accounts.team]
+harness = "codex"
+model = "model-codex"
+credential_ref = "env:TEST_ACCOUNT_AUTH"
+default = true
+[accounts.team.governor]
+source = "stub"
+stub_pct = 20
+max_agents = 2
+[[accounts.team.governor.tier]]
+at = 95
+action = "drain"
+''')
+    marker = tmp_path / 'ready'
+    program = Path(sys.executable).name
+    launch = shlex.join([sys.executable, '-c',
+        'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)',
+        str(marker)])
+    card = Agent(name='eph-task-123abc', harness='codex')
+    prepared = tmp_path / 'prepared'
+    # Only native account preparation is doubled; exercise the real compound
+    # wrapper without projecting credentials onto the test runner's filesystem.
+    prepare = tmp_path / 'prepare'
+    prepare.write_text('#!/bin/sh\n[ "$2" = shantytown.account_auth ] || exit 9\n'
+                       + 'touch ' + shlex.quote(str(prepared)) + '\n')
+    prepare.chmod(0o700)
+    with monkeypatch.context() as context:
+        context.setattr(sys, 'executable', str(prepare))
+        launch = account_auth.wrap(card, launch, tmp_path)
+    # Change only the optional forge helper, after constructing account preparation.
+    if helper != 'missing':
+        monkeypatch.setattr(sys, 'executable',
+                            str(tmp_path / 'missing-python') if helper == 'interpreter' else '/bin/false')
+    command = auth.wrap(card, launch, tmp_path)
+    launch_file = tmp_path / 'launch.sh'
+    launch_file.write_text(command)
+    # pytest paths can exceed the platform's Unix socket path length limit.
+    socket_dir = tempfile.TemporaryDirectory(prefix='st-tmux-', dir='/tmp')
+    base = ['tmux', '-S', socket_dir.name + '/sock', '-f', '/dev/null']
+
+    def tmux(*args, **kwargs):
+        return subprocess.run(base + list(args), capture_output=True, text=True,
+                              timeout=10, **kwargs)
+
+    try:
+        tmux('new-session', '-d', '-s', 'fixture', 'bash --noprofile --norc -i', check=True)
+        tmux('send-keys', '-t', 'fixture', '-l',
+             'source ' + shlex.quote(str(launch_file)), check=True)
+        tmux('send-keys', '-t', 'fixture', 'Enter', check=True)
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), tmux('capture-pane', '-p', '-t', 'fixture').stdout
+        assert prepared.exists() == account
+        current = tmux('display-message', '-p', '-t', 'fixture', '#{pane_current_command}', check=True)
+        assert current.stdout.strip() == program, current.stdout
+    finally:
+        tmux('kill-server')
+        socket_dir.cleanup()

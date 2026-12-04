@@ -212,15 +212,14 @@ def wrap(card, launch, root):
                           '--root', str(Path(root).resolve()), '--account', account.name])
     # Ambient API keys or another account's config directory must never win over
     # the selected subscription. All values here are identity/path references.
-    command = ['env']
-    for name in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY',
-                 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
-        command += ['-u', name]
-    command += ['SHANTY_ACCOUNT=' + account.name]
+    command = [shlex.join(['unset', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY',
+                          'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'])]
+    command += [shlex.join(['export', 'SHANTY_ACCOUNT=' + account.name])]
     if account.harness == 'claude':
-        command += ['CLAUDE_CONFIG_DIR=' + str(profile(root, account))]
-    command += ['/bin/sh', '-c', launch]
-    return prepare + ' && ' + shlex.join(command)
+        command += [shlex.join(['export', 'CLAUDE_CONFIG_DIR=' + str(profile(root, account))])]
+    # Keep the interactive shell's job control through account preparation too;
+    # an env -> sh wrapper otherwise hides the agent from tmux's foreground check.
+    return prepare + ' && { ' + '; '.join(command) + '; ' + launch + '\n}'
 
 
 def main(argv=None):
