@@ -26,11 +26,17 @@ class Forge:
     def __init__(self, rows=()):
         self.rows = list(rows)
         self.writes = []
+        self.comments = []
         self.list_calls = 0
         self.race = None
         self.lost_response = False
 
     def __call__(self, path, body=None):
+        if "/issues/99/comments" in path:
+            self.comments.append(body)
+            return {}
+        if path.startswith(f"repos/{REPO}/labels?"):
+            return []
         if body is not None:
             self.writes.append(body)
             if self.lost_response:
@@ -167,10 +173,10 @@ def test_overlap_independent_exact_head_and_reason_are_recorded(candidate):
     {"number": 1, "head": OTHER, "action": "absorb", "reason": "Copies and closes prior work"},
     {"number": 1, "head": OTHER, "action": "stack", "reason": "Stacks on existing work"},
 ])
-def test_unresolved_or_invalid_overlap_creates_draft(candidate, decision):
+def test_unresolved_or_invalid_overlap_creates_ready(candidate, decision):
     forge = Forge([pull()])
     result = create(forge, [decision] if decision else [])
-    assert len(forge.writes) == 1 and forge.writes[0]['draft'] is True
+    assert len(forge.writes) == 1 and forge.writes[0]['draft'] is False
     assert result['overlaps'][0]['number'] == 1
     assert 'Advisory: PR #1' in forge.writes[0]['body']
 
@@ -191,7 +197,7 @@ def test_incomplete_files_refuses_before_write(candidate):
     row = pull(); row["changed_files"] = 2
     forge = Forge([row])
     result = create(forge)
-    assert len(forge.writes) == 1 and result['draft']
+    assert len(forge.writes) == 1 and result['draft'] is False
     assert result['inventory_complete'] is False
     assert 'UNKNOWN' in forge.writes[0]['body']
 
@@ -201,7 +207,7 @@ def test_renamed_old_path_is_an_overlap(candidate):
     forge = Forge([row])
     result = create(forge)
     assert result['overlaps'][0]['files'] == ['src/shared.py']
-    assert len(forge.writes) == 1 and forge.writes[0]['draft']
+    assert len(forge.writes) == 1 and forge.writes[0]['draft'] is False
 
 
 def test_complete_pagination_and_bound():
@@ -232,7 +238,7 @@ def test_pr_head_changes_during_file_read():
 def test_dry_run_exercises_gates_but_never_posts(candidate):
     forge = Forge([pull()])
     preview = create(forge, dry_run=True)
-    assert preview['would_create'] and preview['draft']
+    assert preview['would_create'] and preview['draft'] is False
     result = create(Forge(), dry_run=True)
     assert result["would_create"]
     assert "Bead: project-new" in result["body"]
@@ -319,7 +325,7 @@ def test_missing_file_name_is_not_a_disjoint_result(candidate):
     row = pull(); row['file_rows'] = [{}]
     forge = Forge([row])
     result = create(forge)
-    assert result['inventory_complete'] is False and result['draft']
+    assert result['inventory_complete'] is False and result['draft'] is False
     assert 'UNKNOWN' in forge.writes[0]['body']
 
 
@@ -348,7 +354,7 @@ def test_candidate_race_during_recheck_refuses(candidate, monkeypatch):
 def test_malformed_metadata_never_becomes_a_disjoint_pass(candidate, mutate):
     row = pull(); mutate(row); forge = Forge([row])
     result = create(forge)
-    assert result['inventory_complete'] is False and result['draft']
+    assert result['inventory_complete'] is False and result['draft'] is False
     assert len(forge.writes) == 1
 
 
@@ -420,7 +426,7 @@ def test_title_branch_or_generic_bot_cannot_hide_overlap(candidate, user, ref):
     row = pull(); row['user'] = user; row['head']['ref'] = ref
     row['title'] = 'chore: release'
     forge = Forge([row]); result = create(forge)
-    assert len(result['overlaps']) == 1 and forge.writes[0]['draft']
+    assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is False
 
 
 def test_cli_create_overlap_no_disposition_is_success(candidate, monkeypatch, tmp_path, capsys):
@@ -433,7 +439,7 @@ def test_cli_create_overlap_no_disposition_is_success(candidate, monkeypatch, tm
                '--body-file', str(body)])
     output = json.loads(capsys.readouterr().out)
     assert rc == 0 and output['created'] and len(forge.writes) == 1
-    assert forge.writes[0]['draft'] is True
+    assert forge.writes[0]['draft'] is False
     assert 'Advisory: PR #1' in forge.writes[0]['body']
 
 
@@ -453,7 +459,7 @@ def test_optional_unreadable_dispositions_do_not_block_creation(candidate, tmp_p
     result = p.run(
         'unused', REPO, 'main', 'project-new', 'Concrete change', 'Title',
         p.read_dispositions(tmp_path/'missing'), create=True, api=forge)
-    assert result['created'] and forge.writes[0]['draft']
+    assert result['created'] and forge.writes[0]['draft'] is False
 
 
 @pytest.mark.parametrize('ref,title', [
@@ -476,4 +482,83 @@ def test_generated_branch_or_title_alone_does_not_exclude(candidate, ref, title)
     row = pull(); row.update(user={'login': 'operator', 'type': 'User'}, title=title)
     row['head']['ref'] = ref
     forge = Forge([row]); result = create(forge)
-    assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is True
+    assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is False
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("label", [False, True])
+def test_overlap_annotations(candidate, monkeypatch, public, label):
+    from shantytown import publication_text
+    forge = Forge([pull(bead="project-new")])
+    annotations = []
+    scans = []
+    monkeypatch.setattr(publication_text, "commits", lambda *a, **kw: None)
+    monkeypatch.setattr(publication_text, "scan", lambda texts, **kw: scans.extend(texts))
+    def api(path, body=None):
+        if path == f"repos/{REPO}" and public:
+            return {"id": 123, "full_name": REPO, "visibility": "public"}
+        if path.startswith(f"repos/{REPO}/labels?"):
+            return [{"id": 7, "name": "overlap"}] if label else []
+        if path.startswith(f"repos/{REPO}/issues/99/"):
+            annotations.append((path, body))
+            return {}
+        return forge(path, body)
+    result = create(api)
+    assert result["draft"] is False and forge.writes[0]["draft"] is False
+    comment = annotations[0][1]["body"]
+    assert f"PR #1 @ {OTHER}" in comment and "src/shared.py" in comment
+    assert "dispositions" in comment
+    if public:
+        assert "project-new" not in comment
+        assert "families" not in comment and result["inventory_digest"] not in comment
+        assert ("PR overlap comment", comment) in scans
+    assert len(annotations) == (2 if label else 1)
+    if label:
+        assert annotations[1][1] == {"labels": ["overlap"]}
+    else:
+        assert any("label" in w and "absent" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("failure", ["comment", "labels", "scan"])
+def test_annotation_failure_keeps_verified_create(candidate, monkeypatch, failure):
+    from shantytown import publication_text
+    forge = Forge([pull()])
+    monkeypatch.setattr(publication_text, "commits", lambda *a, **kw: None)
+    original_scan = publication_text.scan
+    def scan(texts, **kw):
+        if failure == "scan" and texts[0][0] == "PR overlap comment":
+            raise publication_text.Refused("unsafe comment")
+        return original_scan(texts, **kw)
+    monkeypatch.setattr(publication_text, "scan", scan)
+    def api(path, body=None):
+        if path == f"repos/{REPO}":
+            return {"id": 123, "full_name": REPO, "visibility": "public"}
+        if "/comments" in path and failure == "comment":
+            raise p.Refused("comment unavailable")
+        if "/labels" in path:
+            raise p.Refused("labels unavailable")
+        return forge(path, body)
+    result = create(api)
+    assert result["created"] and result["draft"] is False
+    assert any("comment" in w for w in result["warnings"]) == (failure != "labels")
+    assert any("label" in w for w in result["warnings"])
+
+
+def test_explicit_draft_preserved(candidate):
+    forge = Forge([pull()])
+    assert create(forge, draft=True)["draft"] is True
+    assert forge.writes[0]["draft"] is True
+
+
+def test_unsafe_overlap_path_is_not_published(candidate, tmp_path, monkeypatch):
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(
+        "[publication.denylist]\ninternal-host = 'node[.]example[.]test'\n")
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+    candidate["files"] = ["config/node.example.test"]
+    forge = Forge([pull(files=("config/node.example.test",))])
+    result = create(forge)
+    assert result["created"] and result["draft"] is False
+    assert forge.comments == []
+    assert any("Overlap comment not recorded" in w for w in result["warnings"])
