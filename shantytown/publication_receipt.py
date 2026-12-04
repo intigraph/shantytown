@@ -23,7 +23,7 @@ def submit(root, name, receipt, workspace):
     rec = eph.read(root, name)
     _bound(rec, name, workspace)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url'}
+            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings'}
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')
@@ -77,7 +77,7 @@ def merge(root, name, *, api=None):
         raise eph.Refused('publication receipt job differs')
     receipt = doc['publication']
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url'}
+            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings'}
             or receipt.get('repo') != rec.get('repo') or not rec.get('repo')
             or type(receipt.get('pr')) is not int or receipt['pr'] < 1
             or rec.get('pr') and receipt['pr'] != rec['pr']
