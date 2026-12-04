@@ -27,7 +27,7 @@ def test_stranded_triage_publishes_actual_pr_and_records_receipt(repair):
 @pytest.mark.parametrize('fault,reason', [
     ('moved', 'PR triage ownership, holds or observed head changed'),
     ('dirty', 'tracked or staged change'),
-    ('origin', "publication origin does not match this task job's GitHub repository"),
+    ('origin', "publication origin does not match this task job's forge repository"),
 ])
 def test_stranded_triage_names_exact_refusal(repair, fault, reason):
     rec, head, info, run, calls, remote, base = triage(repair)
