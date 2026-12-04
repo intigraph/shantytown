@@ -5725,7 +5725,23 @@ def _spawn_drain_events(a) -> int:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
+        jobs = eph.records(a.root)
+        capped_heads = pe.blocked_triage_caps(jobs)
         settled = pe.settled(a.root)
+        for repair in repairs:
+            if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
+                continue
+            eid = repair["event_id"]
+            if settled.get(eid, {}).get("outcome") != "capped":
+                print(f"  capped triage {repair['repo']}#{repair['pr']}: retry cap reached")
+                if not a.dry_run:
+                    pe.settle(a.root, repair, "capped", time.time(), "retry cap reached")
+            settled[eid] = dict(repair, outcome="capped")
+        retryable = pe.blocked_triages(a.root, jobs) & {
+            r["event_id"] for r in repairs}
+        retryable -= {r["event_id"] for r in repairs
+                      if (r["repo"], r["pr"], r["head"]) in capped_heads}
+        settled = {k: v for k, v in settled.items() if k not in retryable}
         active = [*eph.live(a.root), *eph.tickets(a.root)]
         triaged = {(r["repo"], r["pr"]) for r in settled.values()
                    if r.get("job") == "triage" and r.get("outcome") == "admitted"}
@@ -5745,7 +5761,7 @@ def _spawn_drain_events(a) -> int:
         events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
                             ((e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
-        done = pe.settled(a.root)
+        done = settled
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
         heads = observed_heads
@@ -5758,7 +5774,7 @@ def _spawn_drain_events(a) -> int:
             seen.add(eid)
             # CI repair is once per observed failing set, including refusals
             # and crashes. Reoffering the same red head caused triage storms.
-            if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried:
+            if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
                 continue
             main_red = pe.is_main_red(ev)
@@ -5895,7 +5911,7 @@ def _spawn_drain_events(a) -> int:
                 counts["admitted"] += 1
                 print(f"  would spawn {' '.join(spawn)}  ({ev['reason']})")
                 continue
-            if eid not in tried:
+            if eid not in tried or eid in retryable:
                 pe.settle(a.root, ev, "spawning", time.time())
             before = {r.get("name") for r in eph.records(a.root)}
             ns, out, detail = None, CANNOT_TELL, ""

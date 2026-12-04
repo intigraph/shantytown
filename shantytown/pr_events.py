@@ -324,6 +324,49 @@ def settled(root) -> dict[str, dict]:
     return {r["event_id"]: r for r in _ledger(root) if r.get("outcome") in SETTLING}
 
 
+def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
+    """Three re-offers after the initial admission, shared by all reasons."""
+    from collections import Counter
+    from . import ephemeral as eph
+    counts = Counter((j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
+                     if j.get("job") == "triage" and j.get("state") == eph.DONE
+                     and (j.get("result") or {}).get("verdict") == "blocked")
+    return {head for head, count in counts.items() if count >= 4}
+
+
+def blocked_triages(root, jobs: list[dict]) -> set[str]:
+    """Re-offer only a proved blocked, fully torn-down admission.
+
+    The attempt's time window excludes older blocked jobs and triages of a
+    different failing-check set at the same head.
+    """
+    from . import ephemeral as eph
+    intents = [r for r in _ledger(root) if r.get("outcome") == "spawning"]
+    retry = set()
+    for eid, event in settled(root).items():
+        if event.get("job") != "triage" or event.get("outcome") != "admitted":
+            continue
+        end = event.get("at")
+        if not isinstance(end, (int, float)):
+            continue
+        times = [r["at"] for r in intents if r["event_id"] == eid
+                 and isinstance(r.get("at"), (int, float)) and r["at"] <= end]
+        if not times:
+            continue
+        start = max(times)
+        matching = [j for j in jobs
+                    if (j.get("job"), j.get("repo"), j.get("pr"), j.get("head")) ==
+                    ("triage", event.get("repo"), event.get("pr"), event.get("head"))
+                    and isinstance(j.get("spawned_at"), (int, float))
+                    and start <= j["spawned_at"] <= end]
+        if not matching:
+            continue
+        latest = max(matching, key=lambda j: j["spawned_at"])
+        if latest.get("state") == eph.DONE and (latest.get("result") or {}).get("verdict") == "blocked":
+            retry.add(eid)
+    return retry
+
+
 def first_refused(root) -> dict[str, float]:
     """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on."""
     out: dict[str, float] = {}
@@ -391,7 +434,7 @@ def attempted(root) -> dict[str, float]:
     for r in _ledger(root):
         if r.get("outcome") == "spawning":
             at = r.get("at")
-            out.setdefault(r["event_id"], at if isinstance(at, (int, float)) else 0.0)
+            out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
     return out
 
 

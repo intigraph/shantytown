@@ -301,3 +301,95 @@ def test_failure_requires_completed_current_head(change):
             data['check_runs'][0].update(change)
         return data
     assert pt.discover([_ev()], gh=gh, now=NOW) == ([], [])
+
+
+@pytest.mark.parametrize("reason", ["pr-old", "pr-dirty", "ci-red"])
+@pytest.mark.parametrize("verdict", ["blocked", "done"])
+@pytest.mark.parametrize("blocker", ["hold", "transport"])
+def test_blocked_triage_reoffers_same_head_after_hold_clears(store, tmp_path, monkeypatch, reason, verdict, blocker):
+    root, panes, launched = store
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    pr = info()
+    if reason == "pr-dirty":
+        pr["mergeable_state"] = "dirty"
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    (job,) = eph.records(root)
+    # A live repair must never recruit a duplicate.
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1
+    job.update(state=eph.DONE, result=dict(verdict=verdict))
+    eph.write(root, job)
+    clock[0] += 10
+    if blocker == "hold":
+        pr["labels"] = [dict(name="hold")]
+    else:
+        def unavailable(*args):
+            raise OSError("transport UNKNOWN")
+        monkeypatch.setattr(cli, "_gh_json", unavailable)
+    assert _st(root, "--drain-events", str(path)) == (cli.OK if blocker == "hold" else cli.CANNOT_TELL)
+    assert len(launched) == 1
+    pr["labels"] = []
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    clock[0] += 10
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == (2 if verdict == "blocked" else 1)
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == (2 if verdict == "blocked" else 1)
+
+
+@pytest.mark.parametrize("state,verdict", [(eph.LIVE, "blocked"), (eph.ENDING, "blocked"),
+                                           (eph.DONE, "failed"), (eph.DONE, None)])
+def test_triage_retry_needs_explicit_blocked_and_teardown(tmp_path, state, verdict):
+    event = _ev(job="triage", reason="pr-old")
+    pe.settle(tmp_path, event, "spawning", 10)
+    pe.settle(tmp_path, event, "admitted", 12)
+    job = dict(job="triage", repo="o/n", pr=7, head=HEAD, spawned_at=11,
+               state=state, result=dict(verdict=verdict))
+    assert pe.blocked_triages(tmp_path, [job]) == set()
+    job.update(state=eph.DONE, result=dict(verdict="blocked"))
+    assert pe.blocked_triages(tmp_path, [job]) == {event["event_id"]}
+    pe.settle(tmp_path, event, "spawning", 20)
+    pe.settle(tmp_path, event, "admitted", 22)
+    assert pe.blocked_triages(tmp_path, [job]) == set()
+
+
+@pytest.mark.parametrize("reason", ["pr-old", "pr-dirty", "ci-red"])
+def test_fourth_blocked_triage_settles_head_at_retry_cap(store, tmp_path, monkeypatch, reason):
+    root, panes, launched = store
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    pr = info()
+    if reason == "pr-dirty":
+        pr["mergeable_state"] = "dirty"
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    for attempt in range(4):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == attempt + 1
+        job = max(eph.records(root), key=lambda j: j["spawned_at"])
+        job.update(state=eph.DONE, result=dict(verdict="blocked"))
+        eph.write(root, job)
+        clock[0] += 10
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == 4
+    capped = [r for r in pe.settled(root).values() if r["outcome"] == "capped"]
+    assert len(capped) == 1
+    assert capped[0]["detail"] == "retry cap reached"
+
+
+def test_blocked_triage_cap_is_per_head_and_counts_only_finished_blocked_jobs():
+    def job(**over):
+        return dict(dict(job="triage", repo="o/n", pr=7, head=HEAD,
+                         state=eph.DONE, result=dict(verdict="blocked")), **over)
+    jobs = [job(reason=reason) for reason in ("pr-old", "pr-dirty", "ci-red")]
+    jobs += [job(head=NEWER), job(pr=8), job(repo="other/repo"),
+             job(state=eph.ENDING), job(result=dict(verdict="done")), job(job="review")]
+    assert pe.blocked_triage_caps(jobs) == set()
+    jobs.append(job(reason="ci-red", failing=["new-check"]))
+    assert pe.blocked_triage_caps(jobs) == {("o/n", 7, HEAD)}
