@@ -264,10 +264,10 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                     jumped, note = queue_jump.attempt(repo, head, info, run=run)
                     if jumped or note == "jump refused; normal enqueue":
                         state, line = read_back()
+                        if jumped and state not in {"enqueued", "merged"}:
+                            raise eph.Refused("jump admission unproved; no normal enqueue attempted")
                         if state != "unarmed":
                             return state, line + "; " + note
-                        if jumped:
-                            raise eph.Refused("jump admission unproved; no normal enqueue attempted")
             state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False)
             return state, line + ("; " + note if note else "")
 
