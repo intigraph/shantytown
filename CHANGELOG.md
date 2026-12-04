@@ -23,6 +23,17 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.27.1](https://github.com/intigraph/shantytown/compare/v0.27.0...v0.27.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **job-reads:** retry transient CI discovery transport failures ([43fad97](https://github.com/intigraph/shantytown/commit/43fad971a8bf11ea14c0b7e7f2886dd744e99665))
+* **launch:** preserve foreground agents through credential wrappers ([#998](https://github.com/intigraph/shantytown/issues/998)) ([43fad97](https://github.com/intigraph/shantytown/commit/43fad971a8bf11ea14c0b7e7f2886dd744e99665))
+* **lifecycle:** reoffer blocked triage after fresh discovery ([#999](https://github.com/intigraph/shantytown/issues/999)) ([ae79914](https://github.com/intigraph/shantytown/commit/ae799144a38de05208b26e1701dc07565b04bdc8))
+* **queue:** apply critical placement to lifecycle auto-merge ([#995](https://github.com/intigraph/shantytown/issues/995)) ([2070c84](https://github.com/intigraph/shantytown/commit/2070c84c0c0b64124930c86b41b1198ba2a13b0b))
+* **seeds:** accept native lanes and degrade unreadable lane values ([43fad97](https://github.com/intigraph/shantytown/commit/43fad971a8bf11ea14c0b7e7f2886dd744e99665))
+
 ## [0.27.0](https://github.com/intigraph/shantytown/compare/v0.26.6...v0.27.0) (2026-12-04)
 
 
