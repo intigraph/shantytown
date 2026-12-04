@@ -33,6 +33,7 @@ jobs:
     # hosted-runner alias ubuntu-latest.  A non-matching label leaves every job
     # unassigned with task_id=0 until the next push cancels it.
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     strategy:
       # Never stop the other versions because one failed — "3.11 broke" and
       # "every version broke" are different diagnoses and the matrix is the
@@ -91,7 +92,7 @@ jobs:
           PY
 
       - name: Test
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto --dist loadfile
 
       # A clean runner cannot expose operator-shell leakage. Keep the normal
       # run above, then repeat one matrix arm with deliberately hostile defaults.
@@ -104,7 +105,7 @@ jobs:
           SHANTY_ONTO_NS: https://example.invalid/fixture/
           ST_ROLES: /tmp/fixture-no-roles
           QUIPU_SERVER: http://127.0.0.1:9
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto --dist loadfile
 
       # A package that imports but whose entry point does not run is a broken
       # install that every test would still pass through, because the tests
@@ -112,7 +113,7 @@ jobs:
       - name: Console script runs
         run: st --version
 
-  # The `test` job above answers "is the suite green in one process?". That is
+  # The parallel `test` job above checks each interpreter. That is
   # a weaker statement than it looks: the suite was measured (aegis-rig9vu) to
   # be order-dependent in BOTH directions -- tests that fail alone and pass in
   # the full run, and tests that pass alone and fail in it. While that was
@@ -129,6 +130,7 @@ jobs:
   # the consuming hosts actually run.
   order-independence:
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -149,6 +151,8 @@ jobs:
         run: bash scripts/check-test-order-independence.sh --selftest
 
       - name: Suite is order-independent
+        env:
+          ORDERCHECK_JOBS: "4"
         run: bash scripts/check-test-order-independence.sh
 
       # The scrub guard is the only thing standing between a public push and an

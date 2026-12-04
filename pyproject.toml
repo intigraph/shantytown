@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 packages = ["shantytown"]
 
 [project.optional-dependencies]
-test = ["pytest", "rdflib>=7.1,<8", "PyYAML>=6,<7", "pyshacl>=0.30,<1"]
+test = ["pytest", "pytest-timeout>=2.3,<3", "pytest-xdist>=3.6,<4", "rdflib>=7.1,<8", "PyYAML>=6,<7", "pyshacl>=0.30,<1"]
 
 [project.scripts]
 st = "shantytown.cli:main"
@@ -32,6 +32,8 @@ st-context = "shantytown.work_context_command:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+timeout = 120
+timeout_method = "thread"
 pythonpath = ["."]
 
 [tool.setuptools.package-data]

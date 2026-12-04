@@ -91,7 +91,8 @@ The suite lives in `tests/` and runs with no network, no fixtures to provision
 and no external services.
 
 ```bash
-python3 -m pytest -q                       # everything
+python3 -m pytest -q                       # everything, serial
+python3 -m pytest -q -n auto --dist loadfile # parallel, one worker per CPU
 python3 -m pytest tests/test_worktree.py   # one file
 python3 -m pytest -k worktree              # by name
 ```
@@ -152,3 +153,11 @@ The repository squash setting must be **Pull request title** (`PR_TITLE`) so
 a single-commit PR also uses the validated title. Keep this setting when changing
 repository merge options. All supported types have visible release-note sections;
 `test:` and maintenance changes are included as well as features and fixes.
+
+CI runs every Python matrix arm with xdist file scheduling. The order-independence
+check retains a serial whole-suite run, then runs each file in a fresh interpreter
+with four concurrent processes (`ORDERCHECK_JOBS` overrides the limit). It retains
+the serial whole-suite confirmation and per-test narrowing for disagreements.
+Tests time out after 120 seconds using pytest-timeout's thread method; a test that
+intentionally needs longer must declare `@pytest.mark.timeout(seconds)` explicitly.
+Every workflow job has a wall-clock limit, so a hung child cannot hold CI forever.
