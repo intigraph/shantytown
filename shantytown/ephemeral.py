@@ -1707,7 +1707,10 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
-    if ssh := codex_job_ssh_command():
+    if ssh_env := codex_job_ssh_env(rec):
+        for key, value in ssh_env.items():
+            args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
+    elif ssh := codex_job_ssh_command():
         args += ["-c", "shell_environment_policy.set.GIT_SSH_COMMAND=" + json.dumps(ssh)]
     for key, value in codex_job_tool_env(rec).items():
         args += ["-c", f"shell_environment_policy.set.{key}=" + json.dumps(value)]
@@ -1896,6 +1899,89 @@ def codex_job_ssh_command(home: Path | None = None) -> str | None:
     return f"ssh -F {config}"
 
 
+def codex_job_ssh_env(rec: dict) -> dict:
+    """Route direct ssh and git through the same job-local configuration."""
+    if not codex_job_tool_env(rec):
+        return {}
+    base = Path(rec["workspace"]).absolute() / ".work" / "job-env" / "ssh"
+    return {"GIT_SSH_COMMAND": f"ssh -F {base}/config",
+            "PATH": str(base / "bin") + ":" + os.environ.get("PATH", os.defpath)}
+
+
+def write_codex_job_ssh(rec: dict) -> None:
+    """Copy configuration only; existing identity files and known_hosts stay in HOME."""
+    import glob
+    import shlex
+
+    env = codex_job_ssh_env(rec)
+    if not env:
+        return
+    base = Path(rec["workspace"]).absolute() / ".work" / "job-env" / "ssh"
+    make_job_tool_dirs(rec["workspace"], ["ssh"])
+    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.close(_private_dir_at(parent, "bin"))
+    finally:
+        os.close(parent)
+
+    def save(path, body, mode=0o600):
+        import stat
+        if path.is_symlink():
+            raise Refused("job ssh file is a symlink")
+        if path.exists():
+            if (path.read_text() == body and path.stat().st_uid == os.getuid()
+                    and stat.S_IMODE(path.stat().st_mode) == mode):
+                return
+            raise Refused("job ssh file already exists with different content or owner")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(body)
+
+    home = Path.home()
+    counter = 0
+
+    def copy_config(source, destination, ancestors=()):
+        nonlocal counter
+        if source.resolve() in ancestors or len(ancestors) >= 16:
+            raise Refused("recursive ssh config Include")
+        lines = []
+        for line in source.read_text().splitlines(keepends=True):
+            # OpenSSH permits both 'Include path' and 'Include=path'.
+            match = re.match(r"\s*Include(?:\s*=\s*|\s+)(.*)", line, re.IGNORECASE)
+            if not match:
+                lines.append(line)
+                continue
+            for pattern in shlex.split(match[1], comments=True):
+                if "%" in pattern or "$" in pattern:
+                    raise Refused("job ssh Include contains unsupported token expansion")
+                expanded = os.path.expanduser(pattern)
+                candidate = Path(expanded)
+                if not candidate.is_absolute():
+                    candidate = home / ".ssh" / candidate
+                # The namespace cannot attest root ownership. Do not read any
+                # system config, including nested Includes from user snippets.
+                if candidate == Path("/etc/ssh/ssh_config") or Path("/etc/ssh/ssh_config.d") in candidate.parents:
+                    continue
+                for included in sorted(glob.glob(str(candidate))):
+                    counter += 1
+                    target = base / f"include-{counter}"
+                    copy_config(Path(included), target, (*ancestors, source.resolve()))
+                    lines.append(f'Include "{target}"\n')
+        save(destination, "".join(lines))
+
+    config = home / ".ssh" / "config"
+    if config.is_file():
+        copy_config(config, base / "config")
+    else:
+        save(base / "config", "")
+    # A nested launch must not capture another job's wrapper from PATH.
+    ssh = shutil.which("ssh", path=os.defpath)
+    if not ssh:
+        raise Refused("ssh executable unavailable for job wrapper")
+    save(base / "bin" / "ssh", "#!/bin/sh\nexec " + shlex.quote(ssh)
+         + " -F " + shlex.quote(str(base / "config")) + ' "$@"\n', 0o700)
+
+
 def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
                             cache_home: Path | None = None) -> Path | None:
     """Write the job's daemon sandbox overrides into its own daemon home.
@@ -1913,6 +1999,7 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
     if env := codex_job_tool_env(rec):
         make_job_tool_dirs(rec["workspace"], JOB_TOOL_ENV.values())
         make_job_tmpdir(rec)
+        write_codex_job_ssh(rec)
     path = Path(home) / CODEX_SANDBOX_FILE
     for p in (Path(home), path):
         if p.is_symlink():
@@ -1935,6 +2022,7 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           # codex_job_ssh_command's exact shape: ssh, -F, one
                           # unquoted path. Nothing else a shell would run.
                           r'|shell_environment_policy\.set\.GIT_SSH_COMMAND="ssh -F /[A-Za-z0-9_./-]+"'
+                          r'|shell_environment_policy\.set\.PATH="/[A-Za-z0-9_./-]+/\.work/job-env/ssh/bin(?::/[A-Za-z0-9_./-]+)+"'
                           # codex_job_tool_env's exact shape: a fixed key, a path
                           # under the job's own .work/job-env scratch.
                           r'|shell_environment_policy\.set\.(?:XDG_RUNTIME_DIR|ANSIBLE_LOCAL_TEMP'
