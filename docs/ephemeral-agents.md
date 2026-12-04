@@ -60,6 +60,14 @@ administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
 
+## Configurable names
+
+Set `[ephemeral] names = ["rex", "raptor", "trike"]` to allocate readable names
+such as `eph-task-rex`. The default remains a random six-digit hex token. Names
+are reserved for as long as their ledger records exist; exhaustion adds `-2`,
+`-3`, and so on in list order. Retention, reap and hooks recognize both forms.
+See [Agent names](configuration.md#agent-names) for validation and allocation details.
+
 ## Why polecats were retired, and what is different here
 
 Gas Town had ephemeral workers ("polecats"). They were retired under the

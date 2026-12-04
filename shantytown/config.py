@@ -153,6 +153,7 @@ class Ephemeral:
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    names: tuple = ()
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
@@ -1315,7 +1316,7 @@ _EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifeti
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority"}
+                   "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 
 
@@ -1346,6 +1347,14 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    names = tbl.get("names", [])
+    if (not isinstance(names, list)
+            or any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9]{1,15}", n)
+                   for n in names)
+            or len(set(names)) != len(names)):
+        raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
+                          "matching [a-z][a-z0-9]{1,15}")
+    values["names"] = tuple(names)
     bots = tbl.get("release_bots", list(Ephemeral.release_bots))
     if (not isinstance(bots, list) or len(bots) > 16
             or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
