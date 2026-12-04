@@ -1,4 +1,4 @@
-"""Resolve job credentials after tmux has delivered the non-secret launch line."""
+"""Resolve job credentials before isolation from a non-secret launch line."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +21,11 @@ def protected_environment(spec):
     """Resolve as the admitted controller, never with the launcher's root authority."""
     import pwd
     try:
+        if os.getuid() == spec['controller_uid']:
+            env = environment(spec['controller_root'], dict(
+                workspace=spec['request'].get('checkout') or spec['workspace'],
+                repo=spec['request'].get('repo')))
+            return {k: v for k, v in env.items() if k in AUTH_KEYS}
         controller = pwd.getpwuid(spec['controller_uid'])
         result = subprocess.run(
             [sys.executable, '-m', 'shantytown.job_forgejo_auth', '--resolve',
@@ -71,10 +76,17 @@ def environment(root, rec, *, environ=None, run=subprocess.run):
     return env
 
 
-def wrap(card, launch, root):
+def wrap(card, launch, root, *, isolate=False):
     from .ephemeral import is_ephemeral_name
     if root is None or not is_ephemeral_name(card.name):
+        if isolate:
+            from .isolated_launch import wrap as isolated_wrap
+            return isolated_wrap(card, launch, root)
         return launch
+    if isolate:
+        return shlex.join([sys.executable, '-m', 'shantytown.job_forgejo_auth',
+                           '--root', str(Path(root).resolve()), '--name', card.name,
+                           '--isolate', '--command', launch])
     resolver = shlex.join([sys.executable, '-m', 'shantytown.job_forgejo_auth',
                            '--root', str(Path(root).resolve()), '--name', card.name,
                            '--token-only'])
@@ -101,6 +113,7 @@ def main(argv=None):
     parser.add_argument('--root', required=True)
     parser.add_argument('--name')
     parser.add_argument('--resolve', action='store_true')
+    parser.add_argument('--isolate', action='store_true')
     parser.add_argument('--workspace')
     parser.add_argument('--repo')
     parser.add_argument('--command')
@@ -115,7 +128,13 @@ def main(argv=None):
         rec = read(args.root, args.name)
         if not isinstance(rec, dict) or rec.get('name') != args.name:
             raise ValueError('job launch record unavailable')
-        env = environment(args.root, rec)
+        env = dict(os.environ)
+        for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR'):
+            for key in FORGE_KEYS[suffix]:
+                env.pop(key, None)
+        env.update(protected_environment(dict(
+            controller_uid=os.getuid(), controller_root=args.root,
+            workspace=rec['workspace'], request=rec)))
     except Exception:
         # Credential discovery is optional; never let its diagnostics expose a
         # credential or turn an unavailable ledger into a failed agent launch.
@@ -129,6 +148,10 @@ def main(argv=None):
             return 1
         print(env.get('SHANTY_FORGE_TOKEN', ''), end='')
         return 0
+    if args.isolate:
+        from .isolated_launch import execute
+        from .protocols import Agent
+        return execute(Agent(name=args.name), args.command, env)
     os.execve('/bin/sh', ['/bin/sh', '-c', args.command], env)
 
 
