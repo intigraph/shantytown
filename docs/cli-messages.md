@@ -263,6 +263,9 @@ is possible — no `[host.peers.<host>]`, SSH failure, timeout, or the peer
 refusing the live send — the report says `off-host: not nudged (<why>)` and the
 pointer stays open. It never says "recipient not live" for an agent on another
 host: that sentence claims a pane was looked at, and none was (aegis-az0a40).
+Remote `refused:` or `could not tell:` reasons lead the report, ahead of host
+and exit details, rather than being hidden by a trailing remedy. A copy-mode
+refusal says `pane in copy-mode (a person is scrolling); agent live; message waits`.
 The exit code is 0 in every case once the durable persist succeeded, as before.
 
 For pointers that survive because delivery was offline or uncertain, acknowledgment
