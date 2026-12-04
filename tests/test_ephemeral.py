@@ -2007,7 +2007,7 @@ def test_report_without_a_profile_keeps_the_legacy_verdicts(store, monkeypatch, 
 
 
 @pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
-def test_teardown_retires_only_ended_job_emitted_settings(codex_process_namespace, tmp_path, harness):
+def test_teardown_removes_only_ended_job_emitted_settings(codex_process_namespace, tmp_path, harness):
     from shantytown.harness import get
     rec = _rec(tmp_path, name='eph-task-abcdef', harness=harness, state=eph.LIVE)
     path = tmp_path / 'settings' / get(harness).agent_settings_name(rec['name'])
@@ -2016,14 +2016,17 @@ def test_teardown_retires_only_ended_job_emitted_settings(codex_process_namespac
     history = path.parent / 'session-history.keep'
     history.write_text('retained')
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
-    assert done['settings_teardown'] == 'retired'
+    assert done['settings_teardown'].startswith('retired' if harness == 'codex' else 'removed')
     assert not path.exists()
     if harness == 'codex':
         assert not path.parent.exists()
         assert (tmp_path / 'history/codex' / rec['name'] / 'manifest.json').is_file()
     else:
-        assert path.with_name(path.name + '.retired').read_text() == 'original configuration'
-        assert history.read_text() == 'retained'
+        assert not path.with_name(path.name + '.retired').exists()
+        if harness == 'claude':
+            assert history.read_text() == 'retained'
+        else:
+            assert not path.parent.exists()
 
 
 def test_reap_repairs_done_job_settings_but_preserves_live_and_unknown(codex_process_namespace, tmp_path):
@@ -3465,7 +3468,7 @@ def test_nothing_is_queued_for_a_closed_item(store, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize('harness', ['claude', 'codex', 'opencode', 'agy'])
-def test_teardown_retires_the_job_profile_settings_too(codex_process_namespace, tmp_path, harness):
+def test_teardown_removes_the_job_profile_settings_too(codex_process_namespace, tmp_path, harness):
     """aegis-ixj.1: a job with a tool profile launches on
     job_tools.settings_target, which teardown never retired."""
     from types import SimpleNamespace
@@ -3475,12 +3478,14 @@ def test_teardown_retires_the_job_profile_settings_too(codex_process_namespace, 
     path.parent.mkdir(parents=True)
     path.write_text('job profile configuration')
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
-    assert done['settings_teardown'] == 'retired'
+    assert done['settings_teardown'].startswith('retired' if harness == 'codex' else 'removed')
     assert not path.exists()
     if harness == 'codex':
         assert not path.parent.exists()
     else:
-        assert path.with_name(path.name + '.retired').read_text() == 'job profile configuration'
+        assert not path.with_name(path.name + '.retired').exists()
+        if harness != 'claude':
+            assert not path.parent.exists()
 
 
 def test_an_ended_job_contributes_no_hook_check_items_and_a_live_one_does(tmp_path):
@@ -4064,3 +4069,56 @@ def test_queue_jump_combined_red_never_admits(store):
     with pytest.raises(eph.Refused, match='combined status not green'):
         cli._spawn_merge(a, rec['name'], gh=reads.__getitem__, run=_merge_run(calls))
     assert all(c[:3] != ['gh', 'pr', 'merge'] for c in calls)
+
+
+@pytest.mark.parametrize('harness', ['claude', 'agy', 'opencode'])
+def test_reap_removes_retired_settings_only_for_done_jobs(tmp_path, harness):
+    from types import SimpleNamespace
+    from shantytown import job_tools
+    from shantytown.harness import get
+    role = tmp_path / 'settings' / get(harness).settings_name('worker')
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text('shared-role')
+    paths = {}
+    for state, name in [(eph.DONE, 'eph-task-abcdef'),
+                        (eph.LIVE, 'eph-task-123abc'),
+                        (eph.ENDING, 'eph-task-456abc'),
+                        (None, 'eph-task-999999')]:
+        if state is not None:
+            _rec(tmp_path, name=name, harness=harness, state=state, deadline=NOW + 1000)
+        paths[state] = []
+        for path in {tmp_path / 'settings' / get(harness).agent_settings_name(name),
+                     job_tools.settings_target(tmp_path, SimpleNamespace(name=name, harness=harness))}:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            retired = path.with_name(path.name + '.retired')
+            retired.write_text('private-test-marker')
+            paths[state].append(retired)
+            if harness != 'claude':
+                (path.parent / 'launch-settings.json').write_text('private-test-marker')
+    args = dict(pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
+    dry = eph.reap(tmp_path, **args, dry_run=True)
+    assert any('would remove' in line for line in dry)
+    assert all(p.exists() for group in paths.values() for p in group)
+    lines = eph.reap(tmp_path, **args)
+    assert all(not p.exists() for p in paths[eph.DONE])
+    if harness != 'claude':
+        assert all(not p.parent.exists() for p in paths[eph.DONE])
+    assert role.read_text() == 'shared-role'
+    assert all(p.exists() for state, group in paths.items() if state != eph.DONE for p in group)
+    assert any(str(p.parent if harness != 'claude' else p) in '\n'.join(lines) for p in paths[eph.DONE])
+    assert 'private-test-marker' not in '\n'.join(lines)
+
+
+@pytest.mark.parametrize('harness', ['claude', 'agy', 'opencode'])
+def test_settings_removal_refuses_symlinked_parent(tmp_path, harness):
+    from types import SimpleNamespace
+    from shantytown import job_tools
+    rec = _rec(tmp_path, name='eph-task-abcdef', harness=harness, state=eph.DONE)
+    path = job_tools.settings_target(tmp_path, SimpleNamespace(name=rec['name'], harness=harness))
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    path.parent.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.symlink_to(outside, target_is_directory=True)
+    (outside / path.name).write_text('private-test-marker')
+    assert eph.retire_settings(tmp_path, rec).startswith('kept')
+    assert (outside / path.name).read_text() == 'private-test-marker'

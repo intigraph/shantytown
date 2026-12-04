@@ -3531,10 +3531,10 @@ def _try_remove_workspace(rec: dict, root, git=_git) -> str:
 
 
 def retire_settings(root, rec: dict, *, dry_run: bool = False) -> str:
-    """Retire terminal settings; archive Codex sessions before removing its home.
+    """Remove terminal settings; archive Codex sessions before removing its home.
 
     DONE is the lifecycle proof, not a name prefix or a missing pane. Never
-    follow settings symlinks or overwrite an earlier retirement archive.
+    follow settings symlinks or sweep a shared role settings directory.
     """
     from types import SimpleNamespace
     from . import job_tools
@@ -3561,17 +3561,18 @@ def retire_settings(root, rec: dict, *, dry_run: bool = False) -> str:
             rels.append(rel)
     except (KeyError, ValueError, UnknownHarness) as error:
         return f"kept (settings retirement uncertain: {type(error).__name__})"
-    results = [_retire_one(root, root / "settings" / rel, dry_run) for rel in rels]
-    for result in results:
-        if result.startswith("kept"):
-            return result
-    for result in results:
-        if result != "none":
-            return result
-    return "none"
+    paths = [root / "settings" / rel for rel in rels]
+    # These harnesses put native launch artifacts beside the canonical file.
+    # Removing only that file left credentials in its retired copy and siblings.
+    directories = rec["harness"] in ("agy", "opencode")
+    if directories:
+        paths = list(dict.fromkeys(path.parent for path in paths))
+    results = [_retire_one(root, path, dry_run, directory=directories) for path in paths]
+    actions = [result for result in results if result != "none"]
+    return "; ".join(actions) if actions else "none"
 
 
-def _retire_one(root: Path, path: Path, dry_run: bool) -> str:
+def _retire_one(root: Path, path: Path, dry_run: bool, *, directory=False) -> str:
     try:
         parent = root
         if parent.is_symlink():
@@ -3580,18 +3581,27 @@ def _retire_one(root: Path, path: Path, dry_run: bool) -> str:
             parent = parent / component
             if parent.is_symlink():
                 return "kept (settings symlink)"
-        if path.is_symlink():
-            return "kept (settings symlink)"
-        if not path.exists():
+        candidates = [path] if directory else [path, path.with_name(path.name + ".retired")]
+        present = []
+        for candidate in candidates:
+            if candidate.is_symlink():
+                return "kept (settings symlink)"
+            if not candidate.exists():
+                continue
+            if not (candidate.is_dir() if directory else candidate.is_file()):
+                return "kept (unexpected settings type)"
+            present.append(candidate)
+        if not present:
             return "none"
-        if not path.is_file():
-            return "kept (settings not a regular file)"
-        archive = path.with_name(path.name + ".retired")
-        if archive.exists() or archive.is_symlink():
-            return "kept (retirement archive exists)"
+        if directory and not shutil.rmtree.avoids_symlink_attacks:
+            return "kept (safe directory removal unavailable)"
         if not dry_run:
-            path.rename(archive)
-        return "would retire" if dry_run else "retired"
+            for candidate in present:
+                if directory:
+                    shutil.rmtree(candidate)
+                else:
+                    candidate.unlink()
+        return ("would remove " if dry_run else "removed ") + ", ".join(map(str, present))
     except (ValueError, OSError) as error:
         return f"kept (settings retirement uncertain: {type(error).__name__})"
 
@@ -3776,7 +3786,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                 if not dry_run and rec.get("settings_teardown") != result:
                     rec["settings_teardown"] = result
                     write(root, rec)
-                if result in ("retired", "would retire") or result.startswith("kept"):
+                if result in ("retired", "would retire") or result.startswith(("kept", "removed", "would remove")):
                     out.append(f"{rec['name']}: settings {result}")
             # Build storage is reclaimed at the completion event, not by a
             # later DONE-ledger sweep: that sweep could discard the newest
