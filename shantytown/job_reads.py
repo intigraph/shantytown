@@ -9,6 +9,8 @@ CI_TOTAL_BYTES = 4 * CI_REQUEST_BYTES
 CI_REQUEST_SECONDS = 15
 CI_PAGE_SIZE = 100
 CI_MAX_PAGES = 3
+CI_RETRY_DELAYS = (1, 3)
+CI_STDERR_BYTES = 2048
 
 KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log')
 
@@ -231,37 +233,87 @@ def discover(prefix, repo, pr, head, request, *, branch=None):
 
 
 def bounded_get(path):
-    """Bound transport bytes and wall time before JSON is admitted."""
+    """Bound all attempts by one wall deadline; admit only a successful body."""
+    import time
+    if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
+        kind = 'run jobs'
+    elif re.search(r'/actions/runs/[^/?]+(?:\?|$)', path):
+        kind = 'run'
+    elif re.search(r'/actions/runs(?:\?|$)', path):
+        kind = 'runs list'
+    elif re.search(r'/pulls/[^/?]+(?:\?|$)', path):
+        kind = 'pull'
+    else:
+        kind = 'request'
+    deadline = time.monotonic() + CI_REQUEST_SECONDS
+    for attempt in range(3):
+        if time.monotonic() >= deadline:
+            raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN')
+        code, data, diagnostic = _bounded_attempt(path, deadline, kind)
+        if not code:
+            try:
+                return data.decode('utf-8')
+            except UnicodeError:
+                raise eph.Refused(f'CI discovery {kind} transport malformed; response UNKNOWN') from None
+        status = re.search(r'\(HTTP ([0-9]{3})\)', diagnostic)
+        status = int(status[1]) if status else None
+        reset = 'connection reset by peer' in diagnostic.lower()
+        # Arbitrary gh stderr can carry tokens and credentialed URLs. Project only
+        # allowlisted classifications, never the raw diagnostic or request path.
+        reason = f'HTTP {status}' if status else 'connection reset' if reset else 'HTTP status UNKNOWN'
+        if attempt == 2 or not (status == 429 or status and 500 <= status <= 599
+                                or status is None and reset):
+            raise eph.Refused(f'CI discovery {kind} transport failed ({reason}); response UNKNOWN')
+        delay = CI_RETRY_DELAYS[attempt]
+        if time.monotonic() + delay >= deadline:
+            raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN')
+        time.sleep(delay)
+
+
+def _bounded_attempt(path, deadline, kind):
+    """Drain both pipes without letting diagnostics block stdout or grow memory."""
     import os
     import selectors
     import time
     try:
         child = subprocess.Popen(['gh', 'api', '--method', 'GET', path],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
-        raise eph.Refused('CI discovery transport unavailable; response UNKNOWN') from None
-    data = bytearray()
-    deadline = time.monotonic() + CI_REQUEST_SECONDS
+        raise eph.Refused(f'CI discovery {kind} transport unavailable; response UNKNOWN') from None
+    data, diagnostic = bytearray(), bytearray()
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
-            while True:
+            selector.register(child.stderr, selectors.EVENT_READ)
+            while selector.get_map():
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise eph.Refused('CI discovery transport deadline exhausted; response UNKNOWN')
-                part = os.read(child.stdout.fileno(), min(8192, CI_REQUEST_BYTES + 1 - len(data)))
-                if not part:
-                    break
-                data.extend(part)
-                if len(data) > CI_REQUEST_BYTES:
-                    raise eph.Refused('CI discovery transport byte bound exhausted; response UNKNOWN')
-        if child.wait(timeout=max(0.001, deadline - time.monotonic())):
-            raise eph.Refused('CI discovery transport failed; response UNKNOWN')
-        return data.decode('utf-8')
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
-        raise eph.Refused('CI discovery transport failed; response UNKNOWN') from None
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                events = selector.select(remaining)
+                if not events:
+                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                for key, _ in events:
+                    part = os.read(key.fileobj.fileno(), 8192)
+                    if not part:
+                        selector.unregister(key.fileobj)
+                    elif key.fileobj is child.stdout:
+                        data.extend(part)
+                        if len(data) > CI_REQUEST_BYTES:
+                            raise eph.Refused(f'CI discovery {kind} transport byte bound exhausted; response UNKNOWN')
+                    else:
+                        diagnostic.extend(part[:max(0, CI_STDERR_BYTES - len(diagnostic))])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+        code = child.wait(timeout=remaining)
+        return code, data, ' '.join(diagnostic.decode('utf-8', errors='replace').split())
+    except subprocess.TimeoutExpired:
+        raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN') from None
+    except OSError:
+        raise eph.Refused(f'CI discovery {kind} transport failed (HTTP status UNKNOWN); response UNKNOWN') from None
     finally:
         child.stdout.close()
+        child.stderr.close()
         if child.poll() is None:
             child.kill()
         child.wait()
