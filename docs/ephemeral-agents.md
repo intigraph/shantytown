@@ -1731,9 +1731,9 @@ not make that read succeed or authorize a retry outside the sandbox.
 
 ### Foreign-forge merge handoff
 
-A merge request whose checkout origin names Forgejo is refused before GitHub
+A merge request whose checkout origin names a self-hosted forge is refused before GitHub
 reads, worktree creation or pane launch. The refusal names the native
-`pr-risk merge --forge forgejo --repo OWNER/REPO --pr NUMBER` route, which must
+`pr-risk merge --forge <forge-adapter> --repo OWNER/REPO --pr NUMBER` route, which must
 prove complete green before execution and read back the merge and exact-main
 CI. The handoff includes `--expected-head` with the job's pin; require the native
 helper version that implements this option. This remains a handoff rather than

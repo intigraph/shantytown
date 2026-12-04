@@ -1450,7 +1450,7 @@ def _render_mcp(monkeypatch, value, existing=None):
 
 
 def test_a_named_server_is_pre_approved(monkeypatch):
-    d = _render_mcp(monkeypatch, "homelab bobbin forgejo agent")
+    d = _render_mcp(monkeypatch, "homelab bobbin example_forge agent")
     assert d["mcp_servers"]["homelab"]["default_tools_approval_mode"] == "approve"
 
 
@@ -1468,7 +1468,7 @@ def test_an_unnamed_server_is_left_alone(monkeypatch):
     """playwright drives a real browser and is deliberately not on the fleet's
     list; the narrowing has to be visible in the rendered file, not just in the
     deployment's intent."""
-    pw = _render_mcp(monkeypatch, "homelab bobbin forgejo agent")["mcp_servers"]["playwright"]
+    pw = _render_mcp(monkeypatch, "homelab bobbin example_forge agent")["mcp_servers"]["playwright"]
     assert "default_tools_approval_mode" not in pw
 
 
@@ -1485,7 +1485,7 @@ def test_unset_emits_nothing_and_changes_nothing(monkeypatch):
 
 
 def test_commas_and_spaces_both_separate(monkeypatch):
-    d = _render_mcp(monkeypatch, "homelab,bobbin, forgejo")
+    d = _render_mcp(monkeypatch, "homelab,bobbin, example_forge")
     assert d["mcp_servers"]["homelab"]["default_tools_approval_mode"] == "approve"
 
 
@@ -1520,7 +1520,7 @@ args = ["-y", "playwright-mcp"]
 def test_dropping_a_server_from_the_list_REVOKES_its_approval(monkeypatch):
     """The narrowing case. Re-emitting with homelab absent must remove the key
     it was previously granted, or the setting is a one-way latch."""
-    d = _render_mcp(monkeypatch, "bobbin forgejo", existing=_MCP_ALREADY_APPROVED)
+    d = _render_mcp(monkeypatch, "bobbin example_forge", existing=_MCP_ALREADY_APPROVED)
     assert "default_tools_approval_mode" not in d["mcp_servers"]["homelab"]
 
 

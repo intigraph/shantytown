@@ -32,7 +32,7 @@ these command guards.
 pushing the candidate branch. It requires the explicit repository to match
 `origin`, with the mapped owner-move exception below. It does not push, merge,
 close another PR, or activate native auto-merge.
-GitHub and Forgejo origins use their respective APIs (see Forgejo publication below).
+GitHub and self-hosted forge origins use their respective APIs (see self-hosted forge publication below).
 
 Candidate source must be committed and published. Untracked files may remain
 only inside top-level `.work/` and `.task-notes/` directories. The preflight
@@ -146,21 +146,21 @@ last read is detected on the result, not prevented. This command provides the
 crew creation path; it does not intercept raw `gh` or other clients. Merge checks
 and independent review requirements remain on the merge path.
 
-## Forgejo publication
+## Self-hosted forge publication
 
-`st repo pr` selects GitHub or Forgejo from the checkout's origin before any
-API lookup. Forgejo uses `/api/v1` on that host, with `SHANTY_FORGEJO_URL` and
-`SHANTY_FORGEJO_TOKEN` as in the existing Forgejo adapter.
-`SHANTY_FORGEJO_HOST_ALIASES` optionally lists comma-separated exact origin
+`st repo pr` selects GitHub or self-hosted forge from the checkout's origin before any
+API lookup. The self-hosted forge adapter uses `/api/v1` on that host, with `SHANTY_FORGE_URL` and
+`SHANTY_FORGE_TOKEN` as in the existing self-hosted forge adapter.
+`SHANTY_FORGE_HOST_ALIASES` optionally lists comma-separated exact origin
 hostnames allowed alongside the configured API hostname. Matches ignore case;
 wildcards, ports, URLs and empty entries are refused. An unset or empty list
 requires the origin and API host to match. Aliases never become request targets:
-API calls and credentials go only to `SHANTY_FORGEJO_URL`, and redirects are refused.
+API calls and credentials go only to `SHANTY_FORGE_URL`, and redirects are refused.
 Repository identity, published head/base and duplicate PR
 checks still apply; create responses must name the candidate SHA and forge URL.
-Unknown overlap coverage opens a draft (`WIP:` title on Forgejo). Predecessor
-retirement trailers currently require GitHub and refuse on Forgejo.
-Forgejo inventories continue through server-capped pages until an empty page;
+Unknown overlap coverage opens a draft (`WIP:` title on self-hosted forge). Predecessor
+retirement trailers currently require GitHub and refuse on self-hosted forge.
+Self-hosted forge inventories continue through server-capped pages until an empty page;
 repeated pages or the inventory bound leave coverage unproved.
 
 Task recovery and existing-PR publication pushes keep their hooks enabled and
@@ -168,7 +168,7 @@ allow at least 600 seconds, matching `st repo push`. If
 `AEGIS_PREPUSH_LINT_TIMEOUT` declares a longer hook allowance, the push allows
 that value plus 60 seconds for transport (declared values: 1–3540 seconds).
 Recovery reports include the immutable pushed SHA only after remote read-back;
-a failed read-back stays UNKNOWN. The live Forgejo task probe remains a separate
+a failed read-back stays UNKNOWN. The live self-hosted forge task probe remains a separate
 installed-path acceptance check.
 Existing-PR publication retains the verified receipt for both task jobs and
 attended PR triage jobs, bound to their live checkout.

@@ -21,6 +21,7 @@
   - [Second host setup](second-host.md)
 - [Configuration](configuration.md)
   - [Configuration source](config-source.md)
+  - [Provider-neutral configuration migration](migration/provider-neutral-config.md)
 - [The CLI](cli.md)
   - [Starting a session](cli-session.md)
   - [Dispatch and intake](cli-dispatch.md)
