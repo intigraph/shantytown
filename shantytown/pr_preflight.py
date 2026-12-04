@@ -547,7 +547,7 @@ def _created_matches(result, repo, candidate, api=None):
                                                else f"https://github.com/{repo}/pull/{result['number']}"))
 
 
-def _read_back_created(api, repo, candidate):
+def _read_back_created(api, repo, candidate, checkout=None):
     """The one open PR for the candidate head, verified like a POST response, or
     None. Any read-back failure or ambiguity is None: the caller stays UNKNOWN."""
     try:
@@ -569,6 +569,26 @@ def _read_back_created(api, repo, candidate):
             return None
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
     except (Refused, OSError, subprocess.SubprocessError):
+        if isinstance(api, ForgejoAPI) and checkout is not None:
+            # A gateway can lose both the POST reply and API reads while git
+            # still serves the committed pull ref. Never replay that create.
+            try:
+                refs = git(checkout, "ls-remote", "origin", "refs/pull/*/head")
+                matches = []
+                for line in refs.splitlines():
+                    fields = line.split()
+                    if len(fields) != 2:
+                        return None
+                    match = re.fullmatch(r"refs/pull/([1-9][0-9]*)/head", fields[1])
+                    if match and fields[0] == candidate["head"]:
+                        matches.append(int(match[1]))
+                if len(matches) == 1:
+                    number = matches[0]
+                    return {"number": number, "html_url": f"{api.base}/{repo}/pulls/{number}",
+                            "head": {"sha": candidate["head"]},
+                            "base": {"sha": candidate["base"]}}
+            except (Refused, OSError, subprocess.SubprocessError):
+                pass
         return None
     return detail if _created_matches(detail, repo, candidate, api) else None
 
@@ -714,7 +734,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         # A lost response or 5xx may still have committed. Read back before
         # calling it unverified (aegis-za4f.15): an open PR for this exact head
         # and base IS the created PR.
-        result = _read_back_created(api, repo, first_candidate)
+        result = _read_back_created(api, repo, first_candidate, checkout)
         if result is None:
             raise Indeterminate(f"create outcome unknown ({error}); read-back found no "
                                 "verified PR for this head; inspect remote PR before "
@@ -723,7 +743,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         if isinstance(api, ForgejoAPI):
             # A committed create can have an unusable response. Bind success
             # and its publication receipt to remote evidence even after a 201.
-            result = _read_back_created(api, repo, first_candidate)
+            result = _read_back_created(api, repo, first_candidate, checkout)
     # Every field is still untrusted JSON after a successful POST. A non-object
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).

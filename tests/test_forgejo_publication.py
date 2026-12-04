@@ -324,3 +324,38 @@ def test_forgejo_receipt_uses_verified_readback(candidate, monkeypatch, tmp_path
     else:
         assert receipts == []
     capsys.readouterr()
+
+@pytest.mark.parametrize('remote', ['exact', 'absent', 'wrong', 'ambiguous', 'unreadable'])
+@pytest.mark.parametrize('reply', ['timeout', 'non-201'])
+def test_indeterminate_create_recovers_from_pull_refs(candidate, monkeypatch, remote, reply):
+    class UnavailableReadback(Forgejo):
+        def __call__(self, path, body=None):
+            if body is not None:
+                super().__call__(path, body)
+                if reply == 'timeout':
+                    raise TimeoutError('response lost')
+                raise p.ForgejoError('POST', path, 1, 502, 'gateway error')
+            if self.world.writes:
+                raise p.Refused('API read unavailable')
+            return super().__call__(path)
+    api = UnavailableReadback()
+    calls = []
+    def git(checkout, *args):
+        calls.append(args)
+        if remote == 'unreadable':
+            raise p.Refused('remote unavailable')
+        sha = BASE if remote == 'wrong' else HEAD
+        rows = '' if remote == 'absent' else f'{sha}\trefs/pull/99/head\n'
+        if remote == 'ambiguous':
+            rows += f'{HEAD}\trefs/pull/100/head\n'
+        return rows
+    monkeypatch.setattr(p, 'git', git)
+    if remote == 'exact':
+        result = p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+        assert result['created'] == f'{api.base}/{REPO}/pulls/99'
+        assert result['candidate']['head'] == HEAD
+    else:
+        with pytest.raises(p.Indeterminate):
+            p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+    assert len(api.world.writes) == 1
+    assert calls == [('ls-remote', 'origin', 'refs/pull/*/head')]
