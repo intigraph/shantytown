@@ -192,7 +192,7 @@ three lenses, and say plainly that it was a bootstrap.
 ### Lens 5 — the forge sweep (issues and pull requests)
 
 Every OPEN issue and pull request with no tracking item gets one. Use the forge's own
-CLI or API — `gh` for public repos, the Forgejo API at `${FORGE_URL}` for internal ones.
+CLI or API — `gh` for public repos, the self-hosted forge API at `${FORGE_URL}` for internal ones.
 `repo_watch.sweep_candidates(items, repo)` turns either forge's JSON into candidate gap
 titles; it reads `number`, `title` and `state`, which is the only ground the two shapes
 share.
@@ -209,7 +209,7 @@ Two details that are easy to get wrong and silent when you do:
   truthiness test relabels *some* real PRs as issues, so a sample looks correct.
 - **A non-open item is not a gap.** Anything not `open` returns None rather than being
   swept up and deduplicated later.
-- **A refusal is not a count.** A forge refuses IN-BAND: Forgejo answers a token without
+- **A refusal is not a count.** A forge refuses IN-BAND: self-hosted forge answers a token without
   `read:issue` with a JSON **object** (`{"message": ...}`) where a listing is an array.
   `len()` of that object is 2 and iterating it is 0 — both are numbers read off an error
   (internal-ref.1). Pass the parsed JSON to `sweep_candidates` as-is and never count it

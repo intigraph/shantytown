@@ -22,7 +22,7 @@ def _codex_working(continuation_lines: int) -> str:
     """A real ian footer (captured live), parameterised on the one thing that
     varies: how many lines codex's tool-call continuation occupies. It truncates
     with `…` when it fits and wraps when it does not."""
-    b = ['• Called homelab.forgejo_watch({"task_id":12717})',
+    b = ['• Called homelab.example_forge_watch({"task_id":12717})',
          "  └ … Task 12717: running", "",
          "• Waiting for background terminal (2m 40s • esc to interrupt) · 1 background te…"]
     b += ["  └ scripts/ansible-apply-dispatch.sh --limit monitoring_servers --tags"] * continuation_lines
