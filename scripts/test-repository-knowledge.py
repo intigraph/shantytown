@@ -92,6 +92,20 @@ class AlignmentCarrier(unittest.TestCase):
                 builder.alignment_carrier(root)
 
 
+class CheckoutDigests(unittest.TestCase):
+    def test_existing_ci_path_derives_checkout_digests(self):
+        # CI already invokes this script; no workflow-only generation step may
+        # hide a broken checkout or require a previously generated artifact.
+        before = (ROOT / "docs/knowledge/repository-knowledge.json").read_bytes()
+        digests = module.generate_digests(ROOT)
+        import hashlib
+        for path, digest in digests.items():
+            self.assertEqual(digest, hashlib.sha256((ROOT / path).read_bytes()).hexdigest())
+        self.assertEqual(before, (ROOT / "docs/knowledge/repository-knowledge.json").read_bytes())
+        registry = json.loads(before)
+        self.assertTrue(all("source_sha256" not in r for r in registry["records"]))
+
+
 class Knowledge(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -307,7 +321,7 @@ class Knowledge(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source witness changed"):
             self.render()
 
-    def test_unrelated_branches_merge_without_registry_changes(self):
+    def test_configuration_branches_merge_without_knowledge_conflicts(self):
         with tempfile.TemporaryDirectory() as folder:
             repo = Path(folder)
             def git(*args):
@@ -321,10 +335,13 @@ class Knowledge(unittest.TestCase):
             git("commit", "-qm", "base")
             base = git("rev-parse", "HEAD")
             registry_before = (repo / "docs/knowledge/repository-knowledge.json").read_bytes()
-            for branch, path in (("first", "shantytown/config.py"), ("second", "README.md")):
+            for branch in ("first", "second"):
+                path = "docs/configuration.md"
                 git("checkout", "-qb", branch, base)
                 target = repo / path
-                target.write_text(target.read_text() + "\n# unrelated fixture edit\n")
+                content = target.read_text()
+                target.write_text("fixture introduction\n" + content if branch == "first"
+                                  else content + "\nfixture appendix\n")
                 module.generate_digests(repo)
                 git("add", path)
                 git("commit", "-qm", branch)

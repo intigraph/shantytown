@@ -12,8 +12,9 @@ Generate the disposable byte-digest manifest with:
 python3 scripts/build-repository-knowledge.py --generate-digests docs/knowledge/source-digests.json
 ```
 
-CI runs this command on pull requests, main and merge groups, using each checked-out
-tree. The output is ignored by Git. Release rendering independently computes the
+The existing CI knowledge test script derives and checks these digests in memory
+on pull requests, main and merge groups, using each checked-out tree. No prebuilt
+manifest is required. The optional command output is ignored by Git. Release rendering independently computes the
 same hashes from its committed source snapshot and publishes them as `sourceHash`.
 No merge driver, write-back commit or hand-refreshed source digest is needed.
 
