@@ -52,7 +52,7 @@ def test_the_whole_decision_label_family_is_excluded():
 def test_haul_matches_the_predicate_exactly():
     """THE POINT: one predicate, asserted against inbox.is_decision itself, so
     haul/feed/dispatch cannot disagree about what a worker may be handed."""
-    cases = [["decision-needed"], ["security"], ["decision-stiwi", "forgejo"],
+    cases = [["decision-needed"], ["security"], ["decision-stiwi", "example_forge"],
              [], ["needs-stiwi-decision"], ["frontend", "decision"]]
     beads = [_bead(f"st-{i}", "x", labels=ls) for i, ls in enumerate(cases)]
     kept = {b["id"] for b in _assigned_to("weaver", beads)}

@@ -8,7 +8,7 @@
       "source": "README.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/README.md",
       "summary": "Shantytown coordinates owned work for a crew through explicit capacity limits, tracker adapters, scheduled passes and recorded outcomes. Quipu integration remains optional.",
-      "source_sha256": "191c6d4b8755f8dcc80a3d6e938680c8457cca8014fe4a22384e0ca6f273b301",
+      "source_sha256": "27c6bd701eb628111c4f45787eea343f81f683cb12b545457d5bab28d81ee85f",
       "type": "Concept"
     },
     {
@@ -47,7 +47,7 @@
       "source": "docs/integrations.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fintegrations.md",
       "summary": "Optional Quipu, Seeds, Bobbin and Yupana integration supplies shared registry, work tracking, context and structural policy through configured adapters.",
-      "source_sha256": "82ce4b94e8d19a356ded62678b2ae55664f3ecf699119c2894ea9609bf418bf3",
+      "source_sha256": "e6f0a1f385ce788690dd2e578d4cf317d1b2cc63d01dff037dfd231550fb7ef5",
       "properties": {
         "interfaceKind": "library",
         "publicName": "Optional stack integrations"
@@ -73,7 +73,7 @@
       "source": "README.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/README.md",
       "summary": "Start with the public overview and dry-run crew preview before configuring a tracker or launching sessions.",
-      "source_sha256": "191c6d4b8755f8dcc80a3d6e938680c8457cca8014fe4a22384e0ca6f273b301",
+      "source_sha256": "27c6bd701eb628111c4f45787eea343f81f683cb12b545457d5bab28d81ee85f",
       "properties": {
         "startHereOrder": 1,
         "glossaryTerm": "https://scbrown.github.io/quechua/ns#WorkItem"
@@ -84,7 +84,7 @@
       "source": "docs/configuration.md",
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/docs%2Fconfiguration.md",
       "summary": "Review root discovery, backend selection and declared settings before changing deployment configuration. The ranking advisory supports a named board-metrics query and preserves UNKNOWN for incomplete coverage.",
-      "source_sha256": "cb47a92310de3e0f297626294ff3800076308cf3813bf74973dba5f12274b4e4",
+      "source_sha256": "36034f2803552ce175fc0852e204bf61ac8a8e2692980957c00338c6f28a2310",
       "properties": {
         "startHereOrder": 2
       }
