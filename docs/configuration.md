@@ -48,6 +48,13 @@ configuration; schema support alone does not activate a producer.
 Those are the tables most deployments touch. The parser accepts these others, and each is
 explained in the place named here:
 
+For repositories with committed skill generators,
+`[ephemeral.repo_limits."owner/repository"] writable_tracked = [".agents/skills/"]`
+opts attended Codex source jobs into writes to existing committed skill files.
+The default is empty; new files and other agent configuration remain protected.
+See [tracked skill generator output](ephemeral-agents.md#tracked-skill-generator-output)
+for the restrictions.
+
 | table | what it controls | explained in |
 |---|---|---|
 | `[fleet]`, `[modes.<name>]`, `[admin_wake_budget]` | stand-down, load limits, named crew sets, administrator wake limits | the [example file](shantytown.toml.example) |
