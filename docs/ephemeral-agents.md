@@ -477,13 +477,14 @@ SHA` for a verified normal fast-forward to the actual PR branch. The new head
 returns to the existing lifecycle review/auto-merge path. Age alone recruits one
 repair per PR, so a clean repaired head can reach review; conflicts or red checks
 on a new head can recruit another repair. Event replay, launch limits and review
-round caps still apply. A triage that reports `blocked` and finishes teardown
-may be offered again at the same head once fresh discovery proves repair work
+round caps still apply. A triage that reports `blocked` or `failed`, or ends by
+timeout without a verdict, and finishes teardown may be offered again at the
+same head once fresh discovery proves repair work
 is still eligible. Holds and UNKNOWN discovery reads do not re-arm it. The
 replacement goes through ordinary admission checks; a live replacement or a
 completed repair is not re-offered, including for the same failing-check set.
-Each PR head gets at most three blocked re-offers after its initial triage.
-After the fourth blocked result, fresh eligible discovery settles it with
+Each PR head gets at most three unsuccessful re-offers after its initial triage.
+After the fourth unsuccessful result, fresh eligible discovery settles it with
 `retry cap reached`. Changing repair reasons or failing-check sets does not
 reset the cap; a new head has its own allowance.
 Protected alert-triage jobs retain read-only permissions.

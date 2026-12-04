@@ -342,7 +342,7 @@ def test_blocked_triage_reoffers_same_head_after_hold_clears(store, tmp_path, mo
 
 
 @pytest.mark.parametrize("state,verdict", [(eph.LIVE, "blocked"), (eph.ENDING, "blocked"),
-                                           (eph.DONE, "failed"), (eph.DONE, None)])
+                                           (eph.DONE, "done"), (eph.DONE, None)])
 def test_triage_retry_needs_explicit_blocked_and_teardown(tmp_path, state, verdict):
     event = _ev(job="triage", reason="pr-old")
     pe.settle(tmp_path, event, "spawning", 10)
@@ -393,3 +393,46 @@ def test_blocked_triage_cap_is_per_head_and_counts_only_finished_blocked_jobs():
     assert pe.blocked_triage_caps(jobs) == set()
     jobs.append(job(reason="ci-red", failing=["new-check"]))
     assert pe.blocked_triage_caps(jobs) == {("o/n", 7, HEAD)}
+
+
+@pytest.mark.parametrize("verdict,cause", [("failed", "timeout"), (None, "timeout"),
+                                           ("failed", "report"), ("failed", "failed")])
+def test_failed_triage_reoffers_after_fresh_discovery(store, tmp_path, monkeypatch, verdict, cause):
+    root, panes, launched = store
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    monkeypatch.setattr(cli, "_gh_json", forge(info()))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    for attempt, result in enumerate([(verdict, cause), ("blocked", "report"),
+                                      ("failed", "timeout"), ("blocked", "report")]):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == attempt + 1
+        job = max(eph.records(root), key=lambda j: j["spawned_at"])
+        # Neither a live job nor a result awaiting teardown can re-offer.
+        for state in (eph.LIVE, eph.ENDING):
+            job.update(state=state, result=dict(verdict=result[0], cause=result[1]))
+            eph.write(root, job)
+            count = len(launched)
+            assert _st(root, "--drain-events", str(path)) == cli.OK
+            assert len(launched) == count
+        job.update(state=eph.DONE)
+        eph.write(root, job)
+        clock[0] += 10
+    assert len(launched) == 4
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 4
+    assert any(r.get("detail") == "retry cap reached" for r in pe.settled(root).values())
+
+
+@pytest.mark.parametrize("verdict,cause", [("diagnosed", "timeout"), ("done", "timeout"),
+    (None, "report"), ("failed", "launch refused"), ("failed", "launch failed"),
+    ("failed", "launch requeued")])
+def test_success_and_launch_handling_do_not_reoffer(tmp_path, verdict, cause):
+    event = _ev(job="triage", reason="pr-old")
+    pe.settle(tmp_path, event, "spawning", 10)
+    pe.settle(tmp_path, event, "admitted", 12)
+    job = dict(job="triage", repo="o/n", pr=7, head=HEAD, spawned_at=11,
+               state=eph.DONE, result=dict(verdict=verdict, cause=cause))
+    assert pe.blocked_triages(tmp_path, [job]) == set()
+    assert pe.blocked_triage_caps([job] * 4) == set()
