@@ -1,7 +1,7 @@
 # 🧭 Principles
 
 - **Lean, not absent.** Orchestration is welcome — prioritization and event reactions — but it stays small: no convoys, no bus, no daemon zoo.
-- **Bring your own tracker.** A directory of files, beads, `br`, Seeds or Forgejo issues. A tracker is three methods.
+- **Bring your own tracker.** A directory of files, beads, `br`, Seeds or self-hosted forge issues. A tracker is three methods.
 - **Ship no dashboard the harness feeds.** `st fleet dashboard` exists, but it is a read of the tracker
   and the cards; nothing on the dispatch path is written for its benefit.
 - **Bring your own panes.** Bare tmux works. With [shanty](https://github.com/intigraph/shanty) on

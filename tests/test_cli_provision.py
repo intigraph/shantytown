@@ -25,7 +25,7 @@ def rig(tmp_path, monkeypatch):
     data = {"version": 1, "mcpServers": {
         "yupana": {"command": "yupana", "args": ["serve"]},
         "bobbin": {"command": "bobbin", "args": ["serve"]},
-        "forgejo": {"type": "http", "url": "https://forgejo.example/mcp"},
+        "example_forge": {"type": "http", "url": "https://forge.example/mcp"},
         "homelab": {"type": "http", "url": "https://homelab.example/mcp",
                     "headers": {"Authorization": "Bearer ${TEST_MCP_TOKEN}"}},
     }, "skills": {}, "instructions": "Use the canonical tools."}

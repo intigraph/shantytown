@@ -45,8 +45,8 @@ def test_the_FILE_still_beats_the_environment(tmp_path, monkeypatch):
 
 
 def test_the_environment_still_answers_when_no_file_does(tmp_path, monkeypatch):
-    monkeypatch.setenv("SHANTY_BACKEND", "forgejo")
-    assert deployment_default(tmp_path, "SHANTY_BACKEND") == "forgejo"
+    monkeypatch.setenv("SHANTY_BACKEND", "seeds")
+    assert deployment_default(tmp_path, "SHANTY_BACKEND") == "seeds"
 
 
 def test_an_unknown_env_key_is_NOT_refused(tmp_path, monkeypatch):
