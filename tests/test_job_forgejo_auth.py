@@ -137,7 +137,7 @@ def test_wrapper_executes_with_environment_only(tmp_path, monkeypatch):
     auth.main(['--root', str(tmp_path), '--name', rec['name'], '--command', 'example-harness'])
     path, argv, env = executions[0]
     assert SENTINEL not in json.dumps(argv)
-    assert env == {'SHANTY_FORGE_TOKEN': SENTINEL}
+    assert env['SHANTY_FORGE_TOKEN'] == SENTINEL
     assert path == '/bin/sh'
 
 
@@ -325,3 +325,101 @@ action = "drain"
     finally:
         tmux('kill-server')
         socket_dir.cleanup()
+
+
+@pytest.mark.parametrize('host,repo,projected', [
+    ('forge.example', 'example/project', True),
+    ('github.com', 'example/project', False),
+    ('forge.example', 'example/other', False),
+])
+@pytest.mark.parametrize('program', ['claude', 'codex'])
+def test_runtime_resolves_before_isolation(tmp_path, monkeypatch, host, repo, projected, program):
+    import shlex
+    import subprocess
+    import sys
+    from shantytown import actor_identity, isolated_launch, job_launch, ephemeral
+    from shantytown import memory_lifecycle, job_tools
+    from shantytown.runtime import ClaudeRuntime
+    from shantytown.tmux import NullPanes
+
+    root = tmp_path / 'controller'
+    root.mkdir()
+    rec = setup(root, 'env:EXAMPLE_TOKEN')
+    rec.update(repo=repo, workspace=str(tmp_path))
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'remote', 'add', 'origin',
+                    f'https://{host}/example/project.git'], check=True)
+    monkeypatch.setenv('EXAMPLE_TOKEN', SENTINEL)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'inherited')
+    monkeypatch.setattr(ephemeral, 'read', lambda *a: rec)
+    monkeypatch.setattr(job_launch, 'for_card', lambda *a: None)
+    monkeypatch.setattr(account_auth, 'settings_path', lambda *a: '/example/settings')
+    monkeypatch.setattr(memory_lifecycle, 'prepare_launch', lambda *a: a[-1])
+    monkeypatch.setattr(job_tools, 'prepare_settings', lambda *a: a[-1])
+    monkeypatch.setattr(account_auth, 'wrap', lambda card, launch, root: launch)
+    inner = shlex.join([sys.executable, '-c',
+        'import os, pathlib, hashlib; '
+        'assert not pathlib.Path(' + repr(str(root)) + ').exists(); '
+        'assert hashlib.sha256(os.environ.get("SHANTY_FORGE_TOKEN", "").encode()).hexdigest() == ' +
+        repr(__import__('hashlib').sha256((SENTINEL if projected else '').encode()).hexdigest()) + '; '
+        'assert "SHANTY_FORGEJO_TOKEN" not in os.environ; '
+        'assert "EXAMPLE_TOKEN" not in os.environ'])
+    from shantytown import harness
+    selected = harness.ClaudeHarness if program == 'claude' else harness.CodexHarness
+    monkeypatch.setattr(selected, 'launch', lambda *a, **k: inner)
+    monkeypatch.setattr(selected, 'carries_settings', lambda *a: True)
+    card = Agent(name=rec['name'], workspace=str(tmp_path), harness=program)
+    command = ClaudeRuntime(NullPanes(), lambda card: '/example/settings', root=root).compose(card)
+    assert SENTINEL not in command
+    row = dict(uid=51001, home='/var/lib/shantytown/agents/crew-fixture', principal=card.name)
+    monkeypatch.setattr(actor_identity, '_policy', lambda *a, **k: row)
+    monkeypatch.setattr(actor_identity, 'config_environment', lambda *a: {})
+    monkeypatch.setattr(isolated_launch.os, 'geteuid', lambda: 0)
+    def fake_isolation(argv, **kwargs):
+        assert kwargs['reset_environment'] is False
+        # Simulate the actual isolation profile denying the controller store.
+        root.rename(tmp_path / 'unreadable')
+        return argv
+    monkeypatch.setattr(isolated_launch, 'isolated_invocation', fake_isolation)
+    def execute(path, argv, env):
+        assert SENTINEL not in json.dumps(argv)
+        result = subprocess.run(argv, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert SENTINEL not in result.stdout + result.stderr
+    monkeypatch.setattr(auth.os, 'execve', execute)
+    auth.main(shlex.split(command)[3:])
+
+
+def test_resolving_inside_isolation_cannot_read_controller_record(tmp_path):
+    import shlex
+    import subprocess
+    import sys
+    root = tmp_path / 'controller'
+    root.mkdir()
+    rec = setup(root, 'env:EXAMPLE_TOKEN')
+    ledger = root / 'ephemeral'
+    ledger.mkdir()
+    (ledger / (rec['name'] + '.json')).write_text(json.dumps(rec))
+    # The former runtime order started this resolver only after access was lost.
+    inner = shlex.join([sys.executable, '-c',
+        'import os; assert os.environ.get("SHANTY_FORGE_AUTH_ERROR") == "1"; '
+        'assert "SHANTY_FORGE_TOKEN" not in os.environ'])
+    command = auth.wrap(Agent(name=rec['name']), inner, root)
+    root.rename(tmp_path / 'unreadable')
+    result = subprocess.run(['/bin/sh', '-c', command], capture_output=True, text=True,
+                            env=dict(os.environ, EXAMPLE_TOKEN=SENTINEL))
+    assert result.returncode == 0, result.stderr
+    assert SENTINEL not in command + result.stdout + result.stderr
+
+
+def test_non_ephemeral_isolation_preserves_configuration_root(tmp_path, monkeypatch):
+    from shantytown import isolated_launch
+
+    seen = []
+    def wrap(card, launch, root):
+        seen.append(root)
+        return launch
+    monkeypatch.setattr(isolated_launch, 'wrap', wrap)
+    assert auth.wrap(Agent(name='worker'), 'true', tmp_path, isolate=True) == 'true'
+    assert seen == [tmp_path]

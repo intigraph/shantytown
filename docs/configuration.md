@@ -424,6 +424,9 @@ commas; the default excludes nobody. Declare deployment exclusions explicitly.
 `secret:EXAMPLE_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
 Literal credential values are rejected. Forgejo jobs resolve the reference at
 launch through the account credential resolver into that job's process environment.
+Tmux launches resolve under the controller identity before isolation, then pass
+the credential through `execve` environment only. The isolated job need not read
+the controller's job record, configuration or credential helper.
 GitHub jobs and ordinary crew launches receive no projected credential. Resolution
 failure leaves the coding job running, but refuses Forgejo PR API operations with
 a non-secret error. Missing or unreadable job records and credential-helper startup
