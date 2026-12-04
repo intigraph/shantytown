@@ -2252,8 +2252,13 @@ For repository-wide validation, run `{validate} -- just check`
 (or `{validate} -- pre-commit run --all-files`). Commit first:
 the runner checks that exact committed source without the projected job kit.
 {test_deps}
+For failing pytest suites, re-run the validation command with `--base-ref <PR/target branch>`
+before `--`. It replays the exact failing IDs at the merge-base in a disposable checkout.
+Publish if every failure is proven pre-existing on base; copy the IDs under "pre-existing on base"
+into the result and PR body. New failures or UNKNOWN/missing/timed-out base evidence block publication.
+CI stays the judge; this does not waive CI or any publication gate.
 {pr_metadata}
-If this job already names a PR, repair that PR: after tests pass, run
+If this job already names a PR, repair that PR: after validation is publication eligible, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
 For an existing PR, read through `st agent spawn --read pr|pr-comments|review-comments|reviews`,
@@ -2323,6 +2328,10 @@ and put the PR link in your report. Use a `type(scope): description` PR title wi
 Commit first, then run repository checks through `{validate} -- just check`
 (or replace `just check` with `pre-commit run --all-files`) to exclude the projected kit.
 {test_deps}
+For failing pytest suites, re-run validation with `--base-ref <PR/target branch>` before `--`.
+It replays exact failing IDs at the merge-base. Publish only if every failure is proven
+pre-existing on base; list the IDs as "pre-existing on base" in the result and PR body.
+New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """
 
 _SLIM_REPORT = """
