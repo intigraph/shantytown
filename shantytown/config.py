@@ -287,6 +287,8 @@ class Config:
     escalation_poller_carrier_enabled: bool = False
     publication_denylist: dict[str, str] = field(default_factory=dict)
     publication_item_prefix: str = ""
+    haul_frozen_labels: tuple[str, ...] = ("hold", "ceremony", "revision-pinned")
+    haul_frozen_label_prefixes: tuple[str, ...] = ("hold:", "ceremony:", "revision-pinned:")
     mode: str = DEFAULT_MODE
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
@@ -496,7 +498,7 @@ _TOP_KEYS = {"startup", "modes", "hibernate", "admin_wake_budget", "fleet", "cre
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication", "launch"}
+             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -595,7 +597,17 @@ def _resolve(data: dict, path: Path) -> Config:
             or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)
                    for value in prefixes)):
         raise ConfigError(f"{path}: launch.forbidden_env_prefixes must be a list of nonempty environment prefixes")
-    return Config(launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+    haul = _table(path, data, "haul")
+    _refuse_unknown(path, "haul", haul, {"frozen_labels", "frozen_label_prefixes"})
+    frozen = {}
+    for key in ("frozen_labels", "frozen_label_prefixes"):
+        values = haul.get(key, list(getattr(Config(), "haul_" + key)))
+        if (not isinstance(values, list)
+                or any(not isinstance(value, str) or not value.strip() or value != value.strip()
+                       for value in values)):
+            raise ConfigError(f"{path}: haul.{key} must be a list of nonempty labels")
+        frozen["haul_" + key] = tuple(values)
+    return Config(**frozen, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),

@@ -6817,6 +6817,9 @@ def _ceiling_transfer_sweep(a, agents, rep, *, dispatcher=None, plate=None,
         else:
             continue
         item = plate(card.name)
+        from .frozen import eligible
+        if item is not None and not eligible([item], root=a.root, log=log):
+            continue
         if item is not None and (item.status or "") != "closed":
             holders.append(ct.Holder(card.name, item.id, why, evidence,
                                      harness=harness_mod.name_for(card, root=a.root)))
@@ -18281,6 +18284,9 @@ def _tend_once(a, quiet: bool = False) -> int:
                 from .work_class import preferred_labels
                 tracker = _tracker(a)
                 current = tracker.get(ident)
+                from .frozen import eligible
+                if not eligible([current], root=a.root, log=_log):
+                    return
                 if current.id != ident or current.status != 'open':
                     return
                 for label in preferred_labels(current.labels):

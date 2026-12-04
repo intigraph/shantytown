@@ -43,7 +43,7 @@
       },
       "source_hash_mode": "release-bytes",
       "summary_source": "docs/knowledge/shantytown-config-py-interface-summary.md",
-      "summary_sha256": "c74ad49b965dcd2ceb9b62a23c0b9f87a09a5360b718dbab3c874a5f30f7dfb3"
+      "summary_sha256": "45a4baa1302d3e851fd4828f309257148e34fbce5c6c0b2957632b8399723d19"
     },
     {
       "kind": "interface",
