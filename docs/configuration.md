@@ -428,7 +428,9 @@ GitHub jobs and ordinary crew launches receive no projected credential. Resoluti
 failure leaves the coding job running, but refuses Forgejo PR API operations with
 a non-secret error. Missing or unreadable job records and credential-helper startup
 failures also leave the coding command running; inherited job credentials are
-removed before resolution. Protected UID launches resolve as the admitted controller,
+removed before resolution. The interactive launch shell retains job control so
+tmux sees the agent as the foreground program, including account preparation
+commands. Protected UID launches resolve as the admitted controller,
 using its private secret-manager configuration, never as root. Environment references
 must be available to the resolver; protected launches use a minimal environment.
 Codex ephemeral launches disable shell snapshots to prevent environment capture.

@@ -79,7 +79,7 @@ def wrap(card, launch, root):
                            '--root', str(Path(root).resolve()), '--name', card.name,
                            '--token-only'])
     # The isolated identity may not read the controller's ledger, package or
-    # interpreter. Keep the final exec in sh so even Python startup can fail.
+    # interpreter. Resolve in shell so even Python startup can fail.
     # Capture only a token, never executable shell text or secret argv.
     cleared = shlex.join(['unset', *(key for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR')
                                       for key in FORGE_KEYS[suffix])])
@@ -91,7 +91,9 @@ def wrap(card, launch, root):
         'if [ -n "$shanty_job_token" ]; then '
         'export SHANTY_FORGE_TOKEN="$shanty_job_token"; fi; fi; '
         'unset shanty_job_token; '
-        + shlex.join(['exec', '/bin/sh', '-c', launch]))
+        # The interactive shell must retain job control: replacing it with sh
+        # leaves sh in the foreground and tmux refuses agent startup delivery.
+        + launch)
 
 
 def main(argv=None):
