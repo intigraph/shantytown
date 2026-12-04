@@ -319,3 +319,55 @@ def test_pr_triage_publication_rechecks_ownership_hold_and_observed_head(repair,
     with pytest.raises(eph.Refused, match='ownership, holds or observed head'):
         pub.publish(rec, head, gh=lambda _: info, git=run)
     assert not any(c[2] == 'push' for c in calls)
+
+
+def test_public_metadata_refusal_then_own_amend_publishes_once(repair, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import publication_text
+    rec, head, info, run, calls, remote, base = repair
+    info['visibility'] = 'public'
+    monkeypatch.setattr(publication_text, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'private-ticket-\d+'}))
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: lambda _: False)
+    ws = rec['workspace']
+    assert git('-C', ws, 'commit', '--amend', '-m', 'fix: private-ticket-123').returncode == 0
+    dirty = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    with pytest.raises(eph.Refused, match='configured-tracker-id'):
+        pub.publish(rec, dirty, gh=lambda _: info, git=run)
+    assert not [c for c in calls if c[2] == 'push']
+    assert git('-C', ws, 'commit', '--amend', '-m', 'fix: repair check').returncode == 0
+    clean = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert pub.publish(rec, clean, gh=lambda _: info, git=run)['verified']
+    assert len([c for c in calls if c[2] == 'push']) == 1
+
+
+def test_injected_files_are_ignored_but_source_is_not(repair):
+    from shantytown.workspace_kit import exclude_projections
+    rec, *_ = repair
+    ws = Path(rec['workspace'])
+    assert git('-C', ws, 'status', '--porcelain').stdout == ''
+    for name in ('.agents/hooks.json', '.bobbin/config.toml', '.claude/skills/test',
+                 '.mcp.json', '.shantytown-tooling.json', '.work/test'):
+        path = ws / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('injected')
+    assert git('-C', ws, 'status', '--porcelain').stdout
+    exclude_projections(ws)
+    before = (ws / '.git/info/exclude').read_text()
+    exclude_projections(ws)
+    assert (ws / '.git/info/exclude').read_text() == before
+    assert git('-C', ws, 'status', '--porcelain').stdout == ''
+    (ws / 'source').write_text('uncommitted source')
+    assert ' M source' in git('-C', ws, 'status', '--porcelain').stdout
+
+
+def test_blocked_repair_bundle_restores_exact_commit(repair, tmp_path):
+    from shantytown.triage_repair import preserve
+    rec, head, info, run, calls, remote, base = repair
+    saved = preserve(tmp_path / 'ledger', rec)
+    assert saved['head'] == head
+    restored = tmp_path / 'restored'
+    assert git('clone', remote, restored).returncode == 0
+    assert git('-C', restored, 'fetch', saved['path'], 'HEAD').returncode == 0
+    assert git('-C', restored, 'rev-parse', 'FETCH_HEAD').stdout.strip() == head
+    assert git('-C', restored, 'merge-base', '--is-ancestor', saved['base'], head).returncode == 0

@@ -1296,6 +1296,11 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         legacy_capture.record(ws, capture_proof)
     except (OSError, ValueError):
         raise ProvisionError("legacy session-capture receipt cannot be recorded") from None
+    from .workspace_kit import exclude_projections
+    try:
+        exclude_projections(ws)
+    except (OSError, ValueError) as error:
+        raise ProvisionError(str(error)) from None
     template = json.dumps({"mcpServers": manifest.mcp}) if manifest is not None else None
     rendered = None
     canonical_consent = None

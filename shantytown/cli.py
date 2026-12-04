@@ -4929,7 +4929,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec = eph.read(a.root, me)
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
-            result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
+            try:
+                result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
+            except eph.Refused as error:
+                with eph.lock(a.root):
+                    current = eph.read(a.root, me)
+                    current["publication_refusal"] = str(error)
+                    eph.write(a.root, current)
+                raise
+            with eph.lock(a.root):
+                current = eph.read(a.root, me)
+                current.pop("publication_refusal", None)
+                eph.write(a.root, current)
             from .publication_receipt import submit
             result["publication_record"] = submit(a.root, me, result, rec["workspace"])
             print(json.dumps(result))
@@ -5804,16 +5815,21 @@ def _spawn_drain_events(a) -> int:
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
         jobs = eph.records(a.root)
-        capped_heads = pe.blocked_triage_caps(jobs)
+        terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
+                          if j.get("job") == "triage" and pe.terminal_triage(j)}
+        capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
         settled = pe.settled(a.root)
         for repair in repairs:
             if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
                 continue
             eid = repair["event_id"]
+            detail = ("terminal refusal at this head" if
+                      (repair["repo"], repair["pr"], repair["head"]) in terminal_heads
+                      else "retry cap reached")
             if settled.get(eid, {}).get("outcome") != "capped":
-                print(f"  capped triage {repair['repo']}#{repair['pr']}: retry cap reached")
+                print(f"  capped triage {repair['repo']}#{repair['pr']}: {detail}")
                 if not a.dry_run:
-                    pe.settle(a.root, repair, "capped", time.time(), "retry cap reached")
+                    pe.settle(a.root, repair, "capped", time.time(), detail)
             settled[eid] = dict(repair, outcome="capped")
         retryable = pe.blocked_triages(a.root, jobs) & {
             r["event_id"] for r in repairs}

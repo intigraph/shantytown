@@ -336,6 +336,16 @@ def settled(root) -> dict[str, dict]:
     return out
 
 
+def terminal_triage(job: dict) -> bool:
+    """A policy refusal cannot be cleared by rediscovering the same red checks."""
+    result = job.get("result") or {}
+    text = " ".join(str(result.get(k) or "") for k in ("cause", "summary")).lower()
+    return bool(job.get("publication_refusal")) or any(token in text for token in (
+        "public publication refused", "policy refusal", "policy refused",
+        "publication refused", "publication binding moved", "publication unknown",
+        "startup delivery failed", "startup-delivery failure"))
+
+
 def _retryable_triage(job: dict) -> bool:
     """Only finished unsuccessful work shares the triage re-offer allowance."""
     from . import ephemeral as eph
@@ -343,6 +353,7 @@ def _retryable_triage(job: dict) -> bool:
     verdict, cause = result.get("verdict"), result.get("cause")
     # Launch failures already have their own bounded admission handling.
     return (job.get("job") == "triage" and job.get("state") == eph.DONE
+            and not terminal_triage(job)
             and cause not in ("launch refused", "launch failed", "launch requeued")
             and (verdict in ("blocked", "failed")
                  or (verdict is None and cause == "timeout")))
@@ -387,6 +398,11 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
                     and isinstance(j.get("spawned_at"), (int, float))
                     and start <= j["spawned_at"] < end]
         if not matching:
+            continue
+        # A later failed delivery must not erase an earlier terminal refusal.
+        same_head = [j for j in jobs if (j.get("job"), j.get("repo"), j.get("pr"), j.get("head")) ==
+                     ("triage", event.get("repo"), event.get("pr"), event.get("head"))]
+        if any(terminal_triage(j) for j in same_head):
             continue
         latest = max(matching, key=lambda j: j["spawned_at"])
         if _retryable_triage(latest):
