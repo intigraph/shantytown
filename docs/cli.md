@@ -594,9 +594,9 @@ reassigns an item or resumes a stopped runtime.
 Historical forge deferrals retain two registered generic readers. New CI/merge
 waits stay in progress; `st work defer` refuses these kinds:
 
-- `resume_when: pr-merged:<github|forgejo>/<owner>/<repo>#<number>` wakes on an
+- `resume_when: pr-merged:<forge-adapter>/<owner>/<repo>#<number>` wakes on an
   observed merge of that exact PR. Closing an unmerged PR does not satisfy it.
-- `resume_when: ci-terminal:<github|forgejo>/<owner>/<repo>@<full-sha>` wakes when
+- `resume_when: ci-terminal:<forge-adapter>/<owner>/<repo>@<full-sha>` wakes when
   the observed workflows, checks and statuses for that exact commit are terminal,
   including failure or cancellation. This is a prompt to inspect CI, never a
   green result, review receipt or permission to merge.
@@ -616,8 +616,8 @@ still count. A complete workflow inventory with an active run proves the wait
 is unmet without fetching statuses or checks; terminal CI still requires all
 those inventories. Commit statuses paginate within the same request budget,
 and repeated or capped pages remain UNKNOWN. GitHub uses the existing
-`gh` credential lookup. Forgejo uses the deployment's configured
-`SHANTY_FORGEJO_URL`/`FORGEJO_URL` and existing token configuration. The legacy
+`gh` credential lookup. The self-hosted forge adapter uses the deployment's configured
+`SHANTY_FORGE_URL` and existing token configuration. The legacy
 per-item `event:` producer registry and ASK visibility rules remain unchanged.
 
 Controller waits use `resume_when: ruling:<item>` or

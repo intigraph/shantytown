@@ -21,6 +21,7 @@ every chapter; this page routes by task.
 | Create and launch a first crew | [Getting started](getting-started.md) |
 | Run one crew on more than one host | [A crew across hosts](multi-host.md), then [new host](new-host.md) and [second host](second-host.md) |
 | Configure accounts, backends and controls | [Configuration](configuration.md), [configuration source](config-source.md) |
+| Upgrade deprecated deployment keys | [Provider-neutral configuration migration](migration/provider-neutral-config.md) |
 | Every command and exit code | [The CLI](cli.md), [`st prime`](prime.md) |
 | One group of commands in depth | The pages under [The CLI](cli.md#where-each-command-is-described): sessions, dispatch, work items, crews, stops, messages, supervision, tooling and pushes |
 | Choose agent programs and models | [Harnesses](harnesses.md), [local models](local-models.md), [work classes](work-class-routing.md) |

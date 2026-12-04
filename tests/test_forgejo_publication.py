@@ -12,7 +12,7 @@ from test_pr_preflight import Forge, REPO, HEAD, BASE, candidate  # noqa: F401
 
 class Forgejo(p.ForgejoAPI):
     def __init__(self):
-        super().__init__('git.lan')
+        super().__init__('git.example')
         self.world = Forge()
         self.bad_head = False
         self.lost = False
@@ -34,10 +34,10 @@ class Forgejo(p.ForgejoAPI):
 @pytest.mark.parametrize('aliased', [False, True])
 def test_routes_origin_to_forgejo_before_github(monkeypatch, candidate, aliased):
     if aliased:
-        monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://git.svc')
-        monkeypatch.setenv('SHANTY_FORGEJO_HOST_ALIASES', 'git.lan')
+        monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+        monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
     api = Forgejo()
-    monkeypatch.setattr(p, 'git', lambda *a: f'git@git.lan:{REPO}.git')
+    monkeypatch.setattr(p, 'git', lambda *a: f'git@git.example:{REPO}.git')
     monkeypatch.setattr(p, 'candidate', lambda *a: deepcopy(candidate))
     monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: api(*a, **kw))
     monkeypatch.setattr(p, 'github', lambda *a, **kw: pytest.fail('contacted GitHub'))
@@ -70,9 +70,9 @@ def test_forgejo_transport_translates_pagination(monkeypatch):
         return io.BytesIO(b'[]')
     from types import SimpleNamespace
     monkeypatch.setattr(p.urllib.request, 'build_opener', lambda *a: SimpleNamespace(open=open_request))
-    monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'private-token')
-    assert p.ForgejoAPI('git.lan')('repos/a/b/pulls?per_page=100&page=2') == []
-    assert seen[0].full_url == 'http://git.lan/api/v1/repos/a/b/pulls?limit=100&page=2'
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'private-token')
+    assert p.ForgejoAPI('git.example')('repos/a/b/pulls?per_page=100&page=2') == []
+    assert seen[0].full_url == 'http://git.example/api/v1/repos/a/b/pulls?limit=100&page=2'
     assert seen[0].get_header('Authorization') == 'token private-token'
 
 
@@ -85,7 +85,7 @@ def test_forgejo_inventory_reads_server_capped_pages(monkeypatch, cap):
         calls.append(page)
         return rows[(page - 1) * cap:page * cap]
     monkeypatch.setattr(p.ForgejoAPI, '__call__', request)
-    assert p.pages(p.ForgejoAPI('git.lan'), 'repos/a/b/pulls') == rows
+    assert p.pages(p.ForgejoAPI('git.example'), 'repos/a/b/pulls') == rows
     assert calls == list(range(1, (len(rows) + cap - 1) // cap + 2))
 
 
@@ -96,7 +96,7 @@ def test_forgejo_inventory_refuses_repeated_pages(monkeypatch):
         return [dict(number=1)]
     monkeypatch.setattr(p.ForgejoAPI, '__call__', request)
     with pytest.raises(p.Refused, match='repeat'):
-        p.pages(p.ForgejoAPI('git.lan'), 'repos/a/b/pulls')
+        p.pages(p.ForgejoAPI('git.example'), 'repos/a/b/pulls')
     assert len(calls) == 2
 
 
@@ -107,19 +107,19 @@ def test_forgejo_inventory_refuses_bound_without_empty_page(monkeypatch):
         return [dict(number=len(calls))]
     monkeypatch.setattr(p.ForgejoAPI, '__call__', request)
     with pytest.raises(p.Refused, match='coverage bound'):
-        p.pages(p.ForgejoAPI('git.lan'), 'repos/a/b/pulls', maximum=3)
+        p.pages(p.ForgejoAPI('git.example'), 'repos/a/b/pulls', maximum=3)
     assert len(calls) == 3
 
 
 def test_forgejo_override_cannot_select_other_host(monkeypatch):
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://other.lan')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://other.lan')
     with pytest.raises(p.Refused, match='origin host'):
-        p.ForgejoAPI('git.lan')
+        p.ForgejoAPI('git.example')
 
 
 @pytest.mark.parametrize('aliases,host', [
-    ('git.lan', 'git.lan'), (' OTHER.EXAMPLE, GiT.LaN ', 'GIT.LAN'),
-    ('', 'GIT.SVC'), ('  ', 'git.svc'),
+    ('git.example', 'git.example'), (' OTHER.EXAMPLE, GiT.ExAmPlE ', 'GIT.EXAMPLE'),
+    ('', 'API.EXAMPLE'), ('  ', 'api.example'),
 ])
 def test_forgejo_alias_keeps_requests_and_credentials_on_api(monkeypatch, aliases, host):
     from types import SimpleNamespace
@@ -128,34 +128,34 @@ def test_forgejo_alias_keeps_requests_and_credentials_on_api(monkeypatch, aliase
         seen.append(request)
         return io.BytesIO(b'[]')
     monkeypatch.setattr(p.urllib.request, 'build_opener', lambda *a: SimpleNamespace(open=open_request))
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://git.svc')
-    monkeypatch.setenv('SHANTY_FORGEJO_HOST_ALIASES', aliases)
-    monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'test-token')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', aliases)
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'test-token')
     api = p.ForgejoAPI(host)
     assert api('repos/a/b/pulls') == []
-    assert seen[0].full_url == 'http://git.svc/api/v1/repos/a/b/pulls'
+    assert seen[0].full_url == 'http://api.example/api/v1/repos/a/b/pulls'
     assert seen[0].get_header('Authorization') == 'token test-token'
 
 
-@pytest.mark.parametrize('host', ['other.example', 'sub.git.lan', 'git.lan.other'])
+@pytest.mark.parametrize('host', ['other.example', 'sub.git.example', 'git.example.other'])
 def test_forgejo_alias_never_matches_suffix_or_unlisted_host(monkeypatch, host):
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://git.svc')
-    monkeypatch.setenv('SHANTY_FORGEJO_HOST_ALIASES', 'git.lan')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
     with pytest.raises(p.Refused, match='origin host'):
         p.ForgejoAPI(host)
 
 
 @pytest.mark.parametrize('alias', [
-    'git.lan:3000', '*.git.lan', 'git.*', 'http://git.lan', 'git.lan/path',
-    'git.lan,', ',git.lan', 'git.lan,,other.example', '-git.lan', 'git..lan',
+    'git.example:3000', '*.git.example', 'git.*', 'http://git.example', 'git.example/path',
+    'git.example,', ',git.example', 'git.example,,other.example', '-git.example', 'git..example',
 ])
 def test_forgejo_invalid_alias_refused_at_parse_time(monkeypatch, alias):
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://git.svc')
-    monkeypatch.setenv('SHANTY_FORGEJO_HOST_ALIASES', alias)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', alias)
     monkeypatch.setattr(p.urllib.request, 'build_opener', lambda *a: pytest.fail('opened transport'))
     # Even a matching API host cannot hide a malformed allowlist.
     with pytest.raises(p.Refused, match='exact hostnames'):
-        p.ForgejoAPI('git.svc')
+        p.ForgejoAPI('api.example')
 
 
 @pytest.mark.parametrize('status', [301, 302, 303, 307, 308])
@@ -175,11 +175,11 @@ def test_forgejo_alias_does_not_follow_api_redirect(monkeypatch, status):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            monkeypatch.setenv('SHANTY_FORGEJO_URL', f'http://127.0.0.1:{server.server_port}')
-            monkeypatch.setenv('SHANTY_FORGEJO_HOST_ALIASES', 'git.lan')
-            monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'test-token')
+            monkeypatch.setenv('SHANTY_FORGE_URL', f'http://127.0.0.1:{server.server_port}')
+            monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
+            monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'test-token')
             with pytest.raises(p.ForgejoError) as error:
-                p.ForgejoAPI('git.lan')('repos/a/b')
+                p.ForgejoAPI('git.example')('repos/a/b')
             assert error.value.status == status
             assert seen == [('/api/v1/repos/a/b', 'token test-token')]
         finally:

@@ -104,7 +104,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_PANE_HIGH_GIB` | `MemoryHigh` on the same scope — the THROTTLE line, where a pane is slowed rather than killed. Defaults to the same value as `SHANTY_PANE_MAX_GIB`, i.e. no throttle band, because a band is only useful when you have measured where the workload actually sits. A value above `MAX` is clamped to it rather than refused: a throttle that can never fire before the kill is meaningless, and a misconfigured pair should still get a working ceiling. | `SHANTY_PANE_MAX_GIB` |
 | `SHANTY_PANE_SWAP_MAX` | `MemorySwapMax` on the scope. `0` — no swap — is deliberate and is a HYPOTHESIS, not a settled default: a capped scope with swap to thrash into grinds against its limit and raises pressure on the whole user slice, which is how a correctly-capped pane still got a bystander killed. With no swap it is killed promptly instead. On a host carrying resident swap use that trades a short hard failure for a long soft one, so raise it if panes start dying that used to survive. | `0` |
 | `SHANTY_REGISTRY` | default identity registry: `files` (generated cards), `quipu` (graph), or `toml` (hand-authored crew configuration). Explicit `--registry` wins; otherwise `[env]` in `<root>/shantytown.toml` takes precedence over the ambient environment. Invalid declared values refuse instead of silently selecting files. This setting does not change the tracker backend. | `files` |
-| `SHANTY_BACKEND` | the deployment's default tracker backend (`files`\|`beads`\|`br`\|`seeds`\|`forgejo`) when `--backend` is not given. Set it ONCE (under `[env]` in `<root>/shantytown.toml`, or the env) on a fleet whose plates live in a shared tracker and every plain `st anchor`/`st crew` call — including the status-bar segment and the session picker, which by design pass no flags — resolves the real tracker instead of rendering an empty files plate. An unrecognized value refuses; it never silently means files. Explicit `--backend` always wins. | per-command (`files`; `inbox -d` → `beads`) |
+| `SHANTY_BACKEND` | the deployment's default tracker backend (`files`, `beads`, `br`, `seeds`, or the self-hosted forge adapter; see [adapter selectors](migration/provider-neutral-config.md#adapter-identifiers)) when `--backend` is not given. Set it ONCE (under `[env]` in `<root>/shantytown.toml`, or the env) on a fleet whose plates live in a shared tracker and every plain `st anchor`/`st crew` call — including the status-bar segment and the session picker, which by design pass no flags — resolves the real tracker instead of rendering an empty files plate. An unrecognized value refuses; it never silently means files. Explicit `--backend` always wins. | per-command (`files`; `inbox -d` → `beads`) |
 | `SHANTY_BEADS_REPO` | the bead store directory for `--backend beads` when `--repo` is not given (bd's `-C`). Same one-time deployment setting as `SHANTY_BACKEND`; explicit `--repo` wins, and unset falls back to the `.beads` walk-up. | the `.beads` walk-up |
 | `SHANTY_BR_REPO` | the SQLite+JSONL store directory for `--backend br` when `--repo` is not given. Explicit `--repo` wins; when unset, the beads repo setting and then the `.beads` walk-up remain compatible migration fallbacks. | migration fallback |
 | `SHANTY_CREATE_JEV_COMMAND` | quoted argv for Camayoc's Jev MCP server, used by agent-only create duplicate advisories; missing configuration produces a visible skip | — |
@@ -195,12 +195,12 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_ESCALATE_COMMAND` | the human-escalation command `st fleet watch` runs when a peer administrator stays down past `--escalate-after` or a repair fails (aegis-az0a40). Invoked as `<command> -s <severity> "<description>"`; its exit code is the verdict (0 paged, 1 fallback attempted, 2 nobody paged). Usually set in `[env]`. Unset = the watch alerts and repairs but says `escalation NOT CONFIGURED` and pages nobody. | — |
 | `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
-| `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend forgejo` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
-| `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured Forgejo API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
-| `SHANTY_FORGE_TOKEN` | API token for `--backend forgejo` (issue read/write on the repo) | — |
+| `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
+| `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
 | `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
 | `SHANTY_SECRET_COMMAND` | Secret resolver command template containing `{reference}`; no shell is used. | unset |
-| `SHANTY_FORGE_AUTH_ERROR` | Internal job-launch failure marker; Forgejo readers refuse the PR step when reference resolution failed. | unset |
+| `SHANTY_FORGE_AUTH_ERROR` | Internal job-launch failure marker; self-hosted forge readers refuse the PR step when reference resolution failed. | unset |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
 | `SHANTY_CANONICAL_SOURCE` | the checkout a fleet deploy must be built from, for `st ops doctor`'s self-check. Unset and not in a git checkout → the check is `CANNOT_TELL`, never OK. | the MAIN working tree of the running package's checkout (a linked worktree resolves to its primary, never itself) |
 
@@ -407,10 +407,8 @@ Use `[ephemeral] forge_token_ref` and `[env] SHANTY_FORGE_URL`,
 and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
 reference scheme remain read aliases for one release and log a one-line
 deprecation naming their replacement. Neutral names take precedence.
-The aliases are `SHANTY_FORGEJO_URL`, `SHANTY_FORGEJO_HOST_ALIASES`,
-`SHANTY_FORGEJO_TOKEN`, `SHANTY_FORGEJO_TOKEN_FILE`, `SHANTY_FORGEJO_AUTH_ERROR`,
-`ephemeral.forgejo_token_ref`, and `infisical:`. The old secret scheme also uses
-the configured command; deployments must declare that command when upgrading.
+See the [provider-neutral configuration migration](migration/provider-neutral-config.md)
+for the deprecated spellings and upgrade steps.
 
 `[env] SHANTY_ONTO_NS` supplies the exact instance ontology base, including its
 final slash or hash. Gate verdicts, recruitment and compatibility readers use
@@ -444,13 +442,13 @@ Explicit controller-bound identities retain their assigned names.
 
 `[ephemeral] forge_token_ref` optionally names a credential reference such as
 `secret:EXAMPLE_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
-Literal credential values are rejected. Forgejo jobs resolve the reference at
+Literal credential values are rejected. Self-hosted forge jobs resolve the reference at
 launch through the account credential resolver into that job's process environment.
 Tmux launches resolve under the controller identity before isolation, then pass
 the credential through `execve` environment only. The isolated job need not read
 the controller's job record, configuration or credential helper.
 GitHub jobs and ordinary crew launches receive no projected credential. Resolution
-failure leaves the coding job running, but refuses Forgejo PR API operations with
+failure leaves the coding job running, but refuses self-hosted forge PR API operations with
 a non-secret error. Missing or unreadable job records and credential-helper startup
 failures also leave the coding command running; inherited job credentials are
 removed before resolution. The interactive launch shell retains job control so
@@ -518,7 +516,7 @@ Resolver output is captured, and failed reads retain the existing shared fallbac
 
 For one release, entries without `credential_ref` resolve their existing `key`
 as `secret:KEY`, emitting one deprecation line naming `credential_ref` per read.
-Migration: deployments using the former Infisical bootstrap must move its login
+Migration: deployments using the former secret-manager bootstrap must move its login
 and retrieval into their configured secret command; the home dotfile is no longer
 read by the launcher.
 

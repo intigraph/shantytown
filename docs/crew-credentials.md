@@ -5,15 +5,13 @@ This path is off unless deployment supplies a private, user-owned
 selection. It changes authentication for existing canonical MCP server names;
 it does not declare servers or replace the tooling manifest.
 
-At ordinary provisioning, Shantytown reads the selected agent's exact secret
-reference from Infisical using the existing crew machine identity in
-`~/.infisical/credentials`. It reads only the selected path/key, pins secret ID,
-version and SHA256, refuses redirects, and makes no retries. Login and secret
-read each have a five-second socket timeout and a bounded response. This is not
-a guaranteed total wall-clock deadline for a continuously streaming server.
-References for the same audience must have identical pins. Each launch fetches
-each selected audience once, including failures: at most two logins and two
-secret reads for the two supported audiences, with no retries.
+At ordinary provisioning, Shantytown resolves the selected agent's
+`credential_ref`, such as `secret:EXAMPLE_TOKEN` or `file:/example/token`.
+Secret references use `[env] SHANTY_SECRET_COMMAND`, configured to invoke your
+secret manager's CLI with `{reference}` as one argument. Login and retrieval
+belong in that command. The launcher checks the configured `token_sha256` pin
+before materializing the credential. Entries without `credential_ref` use their
+existing key for one release and emit a deprecation warning.
 
 A successful read creates a regular 0600 file under
 `/run/user/<uid>/shantytown-credentials/<agent>/<server>`, beneath verified
