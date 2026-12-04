@@ -23,6 +23,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.27.2](https://github.com/intigraph/shantytown/compare/v0.27.1...v0.27.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **job-reads:** retry transient CI discovery transport failures ([7f74f08](https://github.com/intigraph/shantytown/commit/7f74f08fe0689f70cf82c3cc0a17f1dd8eadc576))
+* **job-reads:** retry transient CI discovery transport failures ([7f74f08](https://github.com/intigraph/shantytown/commit/7f74f08fe0689f70cf82c3cc0a17f1dd8eadc576))
+* **launch:** resolve job forge credentials before isolation ([#996](https://github.com/intigraph/shantytown/issues/996)) ([7f74f08](https://github.com/intigraph/shantytown/commit/7f74f08fe0689f70cf82c3cc0a17f1dd8eadc576))
+* **lifecycle:** reoffer failed triage within shared retry cap ([#1002](https://github.com/intigraph/shantytown/issues/1002)) ([4183072](https://github.com/intigraph/shantytown/commit/4183072f74771994cf5d8495d73ee83d8cd60aa1))
+* **seeds:** accept native lanes and degrade unreadable lane values ([7f74f08](https://github.com/intigraph/shantytown/commit/7f74f08fe0689f70cf82c3cc0a17f1dd8eadc576))
+* **seeds:** accept native lanes and degrade unreadable lane values ([7f74f08](https://github.com/intigraph/shantytown/commit/7f74f08fe0689f70cf82c3cc0a17f1dd8eadc576))
+
 ## [0.27.1](https://github.com/intigraph/shantytown/compare/v0.27.0...v0.27.1) (2026-12-04)
 
 
