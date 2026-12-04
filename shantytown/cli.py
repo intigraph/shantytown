@@ -4185,6 +4185,40 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
+def _spawn_adopt_task_pr(a, req, brief):
+    """Only complete item/comment reads can establish a unique implicit PR."""
+    from dataclasses import replace
+    from .task_publication import linked_pr
+    from .work_item import _comments, _comment_body
+    snapshot = getattr(a, "_spawn_item_snapshot", None)
+    if req.job != "task" or not req.repo or req.pr is not None or snapshot is None:
+        return req, None
+    texts = [brief, str(getattr(snapshot, "description", "") or ""),
+             str(getattr(snapshot, "notes", "") or "")]
+    try:
+        rows = _comments(_tracker(a), req.item)
+        bodies = [_comment_body(row) for row in rows]
+        if any(body is None for body in bodies):
+            raise ValueError("malformed comment")
+        texts.extend(bodies)
+    except Exception:
+        # An advisory store failure does not stop ordinary source work. Do not
+        # promote a partial snapshot to an implicit publication capability.
+        print("  note: item PR adoption UNKNOWN (comments unreadable); use --pr for an explicit binding",
+              file=sys.stderr)
+        return req, None
+    from .forgejo import parse_remote
+    from .workspace import git_origin
+    checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+    remote = parse_remote(git_origin(checkout) or "") if checkout else None
+    host = remote[0] if remote else "github.com"
+    number = linked_pr(req.repo, texts, gh=_lifecycle_api({"forge": req.forge}), host=host)
+    if number is None:
+        return req, None
+    return replace(req, pr=number), {"source": "item-description-comments-brief", "pr": number,
+                                    "repo": req.repo}
+
+
 def _spawn_item_work_request(a, item) -> dict | None:
     """chaski's work request from the item body, or None if unreadable/absent."""
     from . import gate_verdict as gv
@@ -5212,6 +5246,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                        "retried", detached=False, drain=False)
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
+        adopted_pr = None
+        if not unattended:
+            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
@@ -5349,6 +5386,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec['head'] = head
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
+                if adopted_pr is not None:
+                    rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
             shared = _spawn_checkout(rec)
             if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
                 # aegis-za4f D4: a named repo that resolves no checkout used to

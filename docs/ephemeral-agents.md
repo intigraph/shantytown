@@ -1828,6 +1828,14 @@ their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
 
+A task spawn may name an existing PR with `--pr N`. Without that flag, it
+adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
+item description, notes, full comments, or item briefing. Repeated links count
+once; closed PRs are ignored. Several open PRs or a link to another repository
+or forge refuse implicit adoption; use `--pr N` to select deliberately. An
+unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
+binding. The ledger retains the adoption source and publication binding.
+
 At launch, an attended task job with an existing PR records its internal,
 same-repository head branch and SHA as its publication binding. The job starts
 the repair from that SHA in its own worktree. The local branch name carries no
