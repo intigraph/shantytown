@@ -23,6 +23,29 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.29.0](https://github.com/intigraph/shantytown/compare/v0.28.0...v0.29.0) (2026-12-04)
+
+
+### Features
+
+* **lifecycle:** mark workflow heads awaiting lead approval ([#1022](https://github.com/intigraph/shantytown/issues/1022)) ([3c0cf61](https://github.com/intigraph/shantytown/commit/3c0cf61800f6df6ac60fb912957a0e82bb644900))
+
+
+### Bug Fixes
+
+* **admission:** bound remote lock holds and refuse expired launches ([#1018](https://github.com/intigraph/shantytown/issues/1018)) ([88b4146](https://github.com/intigraph/shantytown/commit/88b4146c29c09de59665e441a5f615bb7dd95012))
+* **ephemeral:** bound Rust job parallelism defaults ([#1020](https://github.com/intigraph/shantytown/issues/1020)) ([7154767](https://github.com/intigraph/shantytown/commit/715476731fddf310ec622bcf16f1381e9e7c2311))
+* **ephemeral:** route job ssh through owned configuration ([#1023](https://github.com/intigraph/shantytown/issues/1023)) ([e7bbb9b](https://github.com/intigraph/shantytown/commit/e7bbb9b866712d72ff6b66ba28c1ce13da674be3))
+* **forgejo:** resolve preflight branch heads through branches API ([#1015](https://github.com/intigraph/shantytown/issues/1015)) ([84dc07c](https://github.com/intigraph/shantytown/commit/84dc07ce3eba3cd2015ef52a19a4608c41ad689b))
+* **forge:** use provider-neutral messages and configured dispatch ([#1014](https://github.com/intigraph/shantytown/issues/1014)) ([1d7437d](https://github.com/intigraph/shantytown/commit/1d7437df2b812db5ee8a15c54aaf333725ed8a03))
+* **haul:** freeze configured item identifiers without item writes ([#1017](https://github.com/intigraph/shantytown/issues/1017)) ([f32b88c](https://github.com/intigraph/shantytown/commit/f32b88c2f9488962f85d7bc08948e8c1117f76b5))
+* **inbox:** preserve remote nudge refusal reasons ([#1021](https://github.com/intigraph/shantytown/issues/1021)) ([78e7495](https://github.com/intigraph/shantytown/commit/78e74954c262919e1b53b4294a834687e9d76821))
+* **lifecycle:** match slow triage launches beyond admission ([#1012](https://github.com/intigraph/shantytown/issues/1012)) ([657a8c7](https://github.com/intigraph/shantytown/commit/657a8c77fa9bb7325c875877d81b54afebad274c))
+* **repo:** verify Forgejo PR creation through remote readback ([#1024](https://github.com/intigraph/shantytown/issues/1024)) ([7278a1a](https://github.com/intigraph/shantytown/commit/7278a1a56c830ff66ef3372846429f1b869a6513))
+* **runtime:** support per-agent operator prompt capture ([#1019](https://github.com/intigraph/shantytown/issues/1019)) ([6cc4afe](https://github.com/intigraph/shantytown/commit/6cc4afe26370f3b9a4adf5a589fa8d20de8f9efd))
+* **sandbox:** allow declared committed skill generator output ([#1025](https://github.com/intigraph/shantytown/issues/1025)) ([29f54d0](https://github.com/intigraph/shantytown/commit/29f54d065b6e03ee81705c1c16d1257bc5502331))
+* **workflow:** admit compat managers with unverified receipts ([#1013](https://github.com/intigraph/shantytown/issues/1013)) ([035d4f9](https://github.com/intigraph/shantytown/commit/035d4f9abc0b015eaf8c0bac903ed88fcc457002))
+
 ## [0.28.0](https://github.com/intigraph/shantytown/compare/v0.27.2...v0.28.0) (2026-12-04)
 
 
