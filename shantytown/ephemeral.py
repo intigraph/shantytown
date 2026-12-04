@@ -3505,14 +3505,20 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
         if rc or not urls.strip():
             raise publication_text.Refused("publication push URLs unreadable")
         publication_text.check_push(ws, urls.splitlines(), sha, branch, run=run)
-        pushed = git("-C", ws, "push", "origin", f"{sha}:refs/heads/{branch}")
+        remote = git("-C", ws, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+        if remote.returncode == 0 and remote.stdout.split() == [sha, f"refs/heads/{branch}"]:
+            rec["publication"] = {"branch": branch, "head": sha, "verified": True}
+            return f"pushed {branch} to origin at {sha}; remote SHA verified"
+        try:
+            git("-C", ws, "push", "origin", f"{sha}:refs/heads/{branch}")
+        except (OSError, subprocess.SubprocessError):
+            # A hook timeout or a competing push can lose the acknowledgement.
+            # The ref, rather than the subprocess exit, decides publication.
+            pass
     except publication_text.Refused as exc:
         return "branch NOT pushed: " + str(exc) + "; work is local-only"
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return f"branch {branch} NOT pushed ({type(exc).__name__}); work is local-only"
-    if pushed.returncode:
-        tail = " ".join((pushed.stderr or "").split())[-200:]
-        return f"branch {branch} NOT pushed (git push exit {pushed.returncode}: {tail}); work is local-only"
     try:
         remote = git("-C", ws, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
     except (OSError, subprocess.SubprocessError):
