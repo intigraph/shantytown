@@ -287,6 +287,7 @@ class Config:
     escalation_poller_carrier_enabled: bool = False
     publication_denylist: dict[str, str] = field(default_factory=dict)
     publication_item_prefix: str = ""
+    haul_frozen_items: tuple[str, ...] = ()
     haul_frozen_labels: tuple[str, ...] = ("hold", "ceremony", "revision-pinned")
     haul_frozen_label_prefixes: tuple[str, ...] = ("hold:", "ceremony:", "revision-pinned:")
     mode: str = DEFAULT_MODE
@@ -598,8 +599,14 @@ def _resolve(data: dict, path: Path) -> Config:
                    for value in prefixes)):
         raise ConfigError(f"{path}: launch.forbidden_env_prefixes must be a list of nonempty environment prefixes")
     haul = _table(path, data, "haul")
-    _refuse_unknown(path, "haul", haul, {"frozen_labels", "frozen_label_prefixes"})
-    frozen = {}
+    _refuse_unknown(path, "haul", haul, {"frozen_items", "frozen_labels", "frozen_label_prefixes"})
+    items = haul.get("frozen_items", [])
+    if (not isinstance(items, list)
+            or any(not isinstance(value, str)
+                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+                   for value in items)):
+        raise ConfigError(f"{path}: haul.frozen_items must be a list of item identifiers")
+    frozen = {"haul_frozen_items": tuple(items)}
     for key in ("frozen_labels", "frozen_label_prefixes"):
         values = haul.get(key, list(getattr(Config(), "haul_" + key)))
         if (not isinstance(values, list)

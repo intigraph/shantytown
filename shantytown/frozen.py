@@ -7,6 +7,9 @@ def held_label(item, *, config=None):
     if config is None:
         from .config import Config
         config = Config()
+    ident = item.get('id') if isinstance(item, Mapping) else getattr(item, 'id', None)
+    if ident in config.haul_frozen_items:
+        return 'frozen_items'
     labels = item.get('labels', ()) if isinstance(item, Mapping) else item.labels
     for label in labels or ():
         if label in config.haul_frozen_labels or label.startswith(config.haul_frozen_label_prefixes):

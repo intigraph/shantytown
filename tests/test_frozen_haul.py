@@ -81,3 +81,67 @@ def test_invalid_frozen_config_refuses(tmp_path, value):
     (tmp_path / 'shantytown.toml').write_text('[haul]\nfrozen_labels = ' + value)
     with pytest.raises(ConfigError):
         load(tmp_path)
+
+
+@pytest.mark.parametrize('status', ['open', 'in_progress'])
+@pytest.mark.parametrize('listed', [True, False])
+def test_config_frozen_id_tend(tmp_path, monkeypatch, status, listed):
+    from test_idle_fleet import _hauling_world
+    (tmp_path / 'shantytown.toml').write_text(
+        '[haul]\nfrozen_items = ["fixture-pinned", "unknown-123.4"]\n')
+    ident = 'fixture-pinned' if listed else 'fixture-unlisted'
+    row = dict(id=ident, assignee='billy', status=status, labels=[], revision=7)
+    before = json.dumps(row, sort_keys=True)
+    claims = []
+    alerter, panes = _hauling_world(
+        tmp_path, monkeypatch, claims=claims,
+        ready=[row] if status == 'open' else [],
+        in_progress=[row] if status == 'in_progress' else [])
+    monkeypatch.setattr("shantytown.feed_check.bd_show", lambda *a, **kw: dict(row))
+    logs = []
+    alerter._log = logs.append
+    alerter.sweep([])
+    assert json.dumps(row, sort_keys=True) == before
+    if listed:
+        assert claims == []
+        assert not any(ident in text for _, text in panes.sent)
+        assert any(f'{ident} held: frozen_items' in line for line in logs)
+        assert any('held items: 1' in line for line in logs)
+    else:
+        assert not any('held:' in line for line in logs)
+        if status == 'open':
+            assert any(ident in text for _, text in panes.sent)
+            assert claims == [ident]
+        else:
+            assert claims == []
+
+
+@pytest.mark.parametrize('value', ['"fixture-1"', '[""]', '[1]', '[" fixture-1"]',
+                                   '["fixture 1"]', '["../fixture"]', '["-fixture"]'])
+def test_invalid_frozen_items_refuses(tmp_path, value):
+    from shantytown.config import load, ConfigError
+    (tmp_path / 'shantytown.toml').write_text('[haul]\nfrozen_items = ' + value)
+    with pytest.raises(ConfigError, match='frozen_items'):
+        load(tmp_path)
+
+
+def test_config_frozen_id_deferral_never_writes(tmp_path):
+    row = _row(labels=[], defer_until=_iso(timedelta(days=-1)), revision=7)
+    (tmp_path / 'shantytown.toml').write_text(
+        '[haul]\nfrozen_items = ["' + row['id'] + '"]\n')
+    h = MechanicalHarness(tmp_path, row)
+    before = json.dumps(h.row, sort_keys=True)
+    h.alerter.sweep()
+    assert h.releases == []
+    assert json.dumps(h.row, sort_keys=True) == before
+    assert any('held: frozen_items' in line for line in h.logs)
+
+
+def test_config_frozen_id_object_and_mapping():
+    from types import SimpleNamespace
+    from shantytown.config import Config
+    from shantytown.frozen import is_frozen
+    cfg = Config(haul_frozen_items=('fixture-1',))
+    for row in ({'id': 'fixture-1'}, SimpleNamespace(id='fixture-1')):
+        assert is_frozen(row, config=cfg)
+    assert not is_frozen({'id': 'fixture-2'}, config=cfg)

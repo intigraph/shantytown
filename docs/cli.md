@@ -280,7 +280,7 @@ with a held-item count in the census. In `shantytown.toml`, `[haul]`
 `frozen_labels` defaults to `["hold", "ceremony", "revision-pinned"]` and
 `frozen_label_prefixes` defaults to `["hold:", "ceremony:", "revision-pinned:"]`.
 Either list can be replaced to declare deployment-specific labels or prefixes;
-matching is case-sensitive. Frozen items retain their status, owner and revision.
+matching is case-sensitive. `[haul] frozen_items = ["project-123"]` (default `[]`) also freezes exact item IDs without item writes; IDs start with an ASCII letter or digit and contain only ASCII letters, digits, `_`, `.`, or `-`, and unknown IDs are allowed. Frozen items retain their status, owner and revision.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.
