@@ -1030,6 +1030,8 @@ class IdleFleetAlerter:
             self._audit.record(window_id, leg="anchor", backend=backend,
                                attempted=True, acted_on=True,
                                reason=f"read {len(active)} active item(s)")
+            from .frozen import eligible
+            active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
         except Exception as exc:      # noqa: BLE001
             self._audit.record(window_id, leg="anchor", backend=backend,
@@ -1085,7 +1087,8 @@ class IdleFleetAlerter:
         # so it retries next pass), never a block.
         try:
             self._ready_scope = observed_idle
-            ready_beads = self._bd_ready()
+            from .frozen import eligible
+            ready_beads = eligible(self._bd_ready(), root=self._shanty_root, log=self._log)
             self._audit.record(window_id, leg="feed", backend=backend,
                                attempted=True, acted_on=True,
                                reason=f"read {len(ready_beads)} ready item(s)")
@@ -1989,6 +1992,8 @@ class DeferralAlerter:
                 reader = getattr(backend(), "backstop_rows", None)
                 rows = (reader() if callable(reader) else backend().deferred()).exact()
             self._log(f"deferral-sweep: store read complete candidates={len(rows)}")
+            from .frozen import eligible
+            rows = eligible(rows, root=self._root, log=self._log)
         except Exception as e:                       # FAIL OPEN
             self._log(f"deferral-sweep: could not read the store ({e!r})")
             rows, store_error = [], True
@@ -2173,6 +2178,8 @@ class DeferralAlerter:
                 # The list is only a candidate set. Re-read the complete bead
                 # (including dependencies) and its condition before mutation.
                 detail = show(finding.bead)
+                if not eligible([detail], root=self._root, log=self._log):
+                    continue
                 if (detail.get("status") not in ("open", "deferred")
                         or (detail.get("status") == "open" and not detail.get("defer_until"))):
                     continue
