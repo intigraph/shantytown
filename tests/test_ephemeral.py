@@ -3597,7 +3597,8 @@ def test_guarded_merge_binds_release_file_inventory_to_the_head(store, moving):
             cli._spawn_merge(a, rec['name'], gh=gh)
     else:
         assert cli._spawn_merge(a, rec['name'], gh=gh) == cli.OK
-    assert calls.count('repos/o/n/pulls/5') == 2
+    # The successful path also reads the PR for the documentation exemption.
+    assert calls.count('repos/o/n/pulls/5') == (2 if moving else 3)
     assert 'repos/o/n/pulls/5/files?per_page=100' in calls
 
 
