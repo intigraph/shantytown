@@ -304,3 +304,155 @@ def test_unreadable_owned_process_does_not_hide_known_use(tmp_path, monkeypatch)
         return original(path)
     monkeypatch.setattr(Path, 'iterdir', entries)
     assert c.in_use(target, proc) is True
+
+
+@pytest.mark.parametrize('case', ['exact', 'wrong-mainpid', 'lookup-unknown', 'wrong-comm',
+                                  'wrong-ppid', 'unreadable-comm', 'unreadable-status'])
+def test_only_exact_user_manager_is_exempt_from_unreadable_state(tmp_path, monkeypatch, case):
+    proc = tmp_path / 'proc'
+    manager = proc / '123'
+    manager.mkdir(parents=True)
+    (manager / 'comm').write_text('other\n' if case == 'wrong-comm' else 'systemd\n')
+    (manager / 'status').write_text('PPid:\t2\n' if case == 'wrong-ppid' else 'PPid:\t1\n')
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: None if case == 'lookup-unknown' else
+                        456 if case == 'wrong-mainpid' else 123, raising=False)
+    original_iter = Path.iterdir
+    original_read = Path.read_text
+    def denied(path):
+        if path == manager / 'fd':
+            if case == 'exact':
+                pytest.fail('verified user manager private state must not be inspected')
+            raise PermissionError('owned process state unavailable')
+        return original_iter(path)
+    def read(path, *args, **kwargs):
+        if (case == 'unreadable-comm' and path == manager / 'comm' or
+                case == 'unreadable-status' and path == manager / 'status'):
+            raise PermissionError('manager metadata unavailable')
+        return original_read(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    monkeypatch.setattr(Path, 'read_text', read)
+    assert c.in_use(tmp_path / 'target', proc) is (False if case == 'exact' else None)
+
+
+def test_non_manager_owned_denial_still_retains_folder(repo, monkeypatch):
+    _, _, tree = repo
+    proc = tree.parent / 'proc'
+    other = proc / '456'
+    other.mkdir(parents=True)
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: 123, raising=False)
+    original = Path.iterdir
+    def denied(path):
+        if path == other / 'fd':
+            raise PermissionError('non-manager owned process unavailable')
+        return original(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    assert c.in_use(tree, proc) is None
+    c.cleanup(repo[0], 'worker', [tree], primary=[repo[1]], trigger='ephemeral',
+              busy=lambda path: c.in_use(path, proc), log=lambda line: None)
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize('output,rc,expected', [('123\n', 0, 123), ('0\n', 0, None),
+    ('1', 0, None), ('123', 1, None), ('', 0, None), ('123\n456', 0, None), ('garbage', 0, None)])
+def test_user_manager_identity_requires_successful_mainpid_lookup(monkeypatch, output, rc, expected):
+    from types import SimpleNamespace
+    def lookup(argv, **kwargs):
+        assert argv == ['systemctl', 'show', f'user@{os.getuid()}.service', '--property=MainPID', '--value']
+        assert kwargs['timeout'] == 5
+        return SimpleNamespace(stdout=output, returncode=rc)
+    monkeypatch.setattr(c.subprocess, 'run', lookup)
+    assert c.user_manager_pid() == expected
+
+
+@pytest.mark.parametrize('error', [OSError('unavailable'), subprocess.TimeoutExpired('systemctl', 5)])
+def test_user_manager_lookup_failure_is_unknown(monkeypatch, error):
+    def failed(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(c.subprocess, 'run', failed)
+    assert c.user_manager_pid() is None
+
+
+@pytest.mark.parametrize('case,expected', [('zombie', False), ('sd-pam', False), ('ssh-agent', False),
+    ('steam', False), ('name-only-agent', None), ('sd-pam-wrong-parent', None),
+    ('steam-prefix', None), ('fourth-noncrew', False), ('fourth-crew', None), ('unknown-exe', None), ('fourth-noncrew-in-use', True)])
+def test_unreadable_owned_process_ruling(tmp_path, monkeypatch, case, expected):
+    proc = tmp_path / 'proc'
+    process = proc / '456'
+    (process / 'fd').mkdir(parents=True)
+    (process / 'comm').write_text('(sd-pam)\n' if case.startswith('sd-pam') else 'ssh-agent\n')
+    if case == 'fourth-noncrew-in-use':
+        (process / 'cwd').symlink_to(tmp_path / 'target')
+    parent = 123 if case == 'sd-pam' else 999
+    state = 'Z' if case == 'zombie' else 'S'
+    (process / 'status').write_text(f'PPid:\t{parent}\nState:\t{state} (fixture)\n')
+    manager = proc / '123'
+    manager.mkdir()
+    (manager / 'comm').write_text('systemd\n')
+    (manager / 'status').write_text('PPid:\t1\nState:\tS (sleeping)\n')
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: 123)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    paths = {'ssh-agent': '/usr/bin/ssh-agent', 'name-only-agent': '/tmp/python',
+             'steam': str(tmp_path / '.local/share/Steam/ubuntu12_32/steam'),
+             'steam-prefix': str(tmp_path / '.local/share/Steam-other/python'),
+             'fourth-noncrew': '/usr/bin/ordinary-app', 'fourth-crew': '/usr/bin/python3.14',
+             'fourth-noncrew-in-use': '/usr/bin/ordinary-app'}
+    original_iter = Path.iterdir
+    original_link = os.readlink
+    def denied(path):
+        if path == process / 'fd':
+            raise PermissionError('owned process fd unavailable')
+        return original_iter(path)
+    def link(path):
+        if path == process / 'exe':
+            if case not in paths:
+                raise PermissionError('executable unavailable')
+            return paths[case]
+        return original_link(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    monkeypatch.setattr(os, 'readlink', link)
+    assert c.in_use(tmp_path / 'target', proc) is expected
+
+
+@pytest.mark.parametrize('name', ['git', 'codex', 'claude', 'node', 'python', 'python3',
+                                  'python3.14', 'cargo', 'rustc', 'sd', 'st'])
+def test_fourth_class_unreadable_crew_tool_keeps_folder(repo, monkeypatch, name):
+    root, primary, tree = repo
+    proc = tree.parent / 'proc'
+    process = proc / '456'
+    process.mkdir(parents=True)
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: None)
+    original_iter = Path.iterdir
+    original_link = os.readlink
+    def denied(path):
+        if path == process / 'fd':
+            raise PermissionError('crew fd unavailable')
+        return original_iter(path)
+    def link(path):
+        return '/usr/bin/' + name if path == process / 'exe' else original_link(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    monkeypatch.setattr(os, 'readlink', link)
+    assert c.in_use(tree, proc) is None
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+              busy=lambda path: c.in_use(path, proc), log=lambda line: None)
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize('denied', ['cwd', 'fd/3'])
+def test_known_descriptor_use_survives_other_unreadable_links(tmp_path, monkeypatch, denied):
+    proc = tmp_path / 'proc'
+    process = proc / '456'
+    (process / 'fd').mkdir(parents=True)
+    target = tmp_path / 'target'
+    (process / 'cwd').symlink_to(tmp_path)
+    (process / 'fd/3').symlink_to(tmp_path)
+    (process / 'fd/4').symlink_to(target / 'artifact')
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: None)
+    original = os.readlink
+    def link(path):
+        if path == process / denied:
+            raise PermissionError('one link unavailable')
+        if path == process / 'exe':
+            return '/usr/bin/ordinary-app'  # fallback would ignore an unobservable non-crew process
+        return original(path)
+    monkeypatch.setattr(os, 'readlink', link)
+    assert c.in_use(target, proc) is True
