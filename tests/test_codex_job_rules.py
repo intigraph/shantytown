@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from shantytown import ephemeral as eph
-from shantytown.plate_capacity import assignment_lock_path
+from shantytown.plate_capacity import assignment_lock_dir, assignment_lock_path
 
 REC = dict(job="review", repo="intigraph/example", pr=75, harness="codex", name="eph-review-x")
 APPROVAL = ("• Working\n\n  Would you like to run the following command?\n\n"
@@ -222,7 +222,7 @@ def test_task_sandbox_is_network_plus_exact_roots_never_full_access(tmp_path, mo
     roots = json.loads(args[-1].split("=", 1)[1])
     assert roots == [str(tmp_path / "cache" / "shantytown" / "read-budget-v1"),
                      str((repo / ".git").resolve()),
-                     str(assignment_lock_path(rec["name"]))]
+                     str(assignment_lock_dir(rec["name"]))]
 
 
 @pytest.mark.parametrize("rec,unattended", [
@@ -449,7 +449,7 @@ def test_task_sandbox_adds_host_declared_scratch_roots(tmp_path, monkeypatch):
     args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / "cache")
     roots = json.loads(args[-1].split("=", 1)[1])
     assert roots == [str(tmp_path / "cache" / "shantytown" / "read-budget-v1"), str(cargo_tmp), str(fixtures),
-                     str(assignment_lock_path(TASK["name"]))]
+                     str(assignment_lock_dir(TASK["name"]))]
     assert "danger-full-access" not in " ".join(args)
 
 
@@ -490,8 +490,10 @@ def test_sandbox_provisions_only_own_capacity_lock(tmp_path, monkeypatch):
     args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / 'cache')
     roots = json.loads(next(a.split('=', 1)[1] for a in args
                             if a.startswith('sandbox_workspace_write.writable_roots=')))
-    assert str(path) in roots
-    assert str(path.parent) not in roots and str(other) not in roots
+    assert str(path.parent) in roots and str(path) not in roots
+    assert str(path.parent.parent) not in roots
+    assert str(other.parent) not in roots and str(other) not in roots
+    assert path.parent != other.parent
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     eph.write_codex_job_sandbox(TASK, tmp_path / 'daemon', unattended=False,
                                 cache_home=tmp_path / 'cache')
@@ -535,7 +537,7 @@ assert result['comment'] == 'verified'
     base = [_codex(), 'sandbox', *args, '--', sys.executable, '-c', script]
     fixed = subprocess.run(base, cwd=ws, capture_output=True, text=True, timeout=60)
     assert fixed.returncode == 0, fixed.stderr
-    own = str(assignment_lock_path(rec['name']))
+    own = str(assignment_lock_dir(rec['name']))
     negative = list(base)
     index = next(i for i, a in enumerate(negative)
                  if a.startswith('sandbox_workspace_write.writable_roots='))
@@ -561,10 +563,10 @@ def test_profile_claim_and_progress_with_readonly_controller_state(tmp_path, mon
                             if a.startswith('sandbox_workspace_write.writable_roots=')))
     lock = assignment_lock_path(TASK['name'])
     if not grant_lock:
-        roots.remove(str(lock))
+        roots.remove(str(lock.parent))
     original = Path.open
     def sandbox_open(path, *args, **kwargs):
-        if path.parent == lock.parent and str(path) not in roots:
+        if path.parent.parent == lock.parent.parent and str(path.parent) not in roots:
             raise OSError(errno.EROFS, 'Read-only file system', str(path))
         return original(path, *args, **kwargs)
     monkeypatch.setattr(Path, 'open', sandbox_open)
