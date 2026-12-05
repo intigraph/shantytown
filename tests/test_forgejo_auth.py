@@ -1,4 +1,4 @@
-"""Host-file fallback authenticates without exposing credentials or hiding refusals."""
+"""Explicit file delivery authenticates without exposing credentials or hiding refusals."""
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +10,7 @@ from shantytown.pr_preflight import ForgejoAPI, Refused
 @pytest.fixture
 def host_token(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
-    path = tmp_path / '.forgejo_token'
+    path = tmp_path / 'delivered-token'
     path.write_text('synthetic-shared-token\n')
     path.chmod(0o600)
     return path
@@ -27,7 +27,7 @@ def test_delivered_file_authenticates_get_and_post(host_token, monkeypatch):
         return Response()
     monkeypatch.setattr('urllib.request.build_opener',
                         lambda *args: SimpleNamespace(open=open_request))
-    api = ForgejoAPI('forge.example', environ={'HOME': str(host_token.parent)})
+    api = ForgejoAPI('forge.example', environ={'SHANTY_FORGE_TOKEN_FILE': str(host_token)})
     api('repos/example/project')
     api('repos/example/project/pulls', {'title': 'Example'})
     assert [request.method for request in requests] == ['GET', 'POST']
@@ -39,8 +39,8 @@ def test_missing_delivered_file_refuses_before_http(host_token, monkeypatch):
     host_token.unlink()
     monkeypatch.setattr('urllib.request.build_opener',
                         lambda *args: pytest.fail('HTTP reached without a credential'))
-    with pytest.raises(Refused, match=r'\.forgejo_token'):
-        ForgejoAPI('forge.example', environ={'HOME': str(host_token.parent)})(
+    with pytest.raises(Refused, match='SHANTY_FORGE_TOKEN_FILE'):
+        ForgejoAPI('forge.example', environ={'SHANTY_FORGE_TOKEN_FILE': str(host_token)})(
             'repos/example/project')
 
 
@@ -62,8 +62,8 @@ def test_unsafe_delivered_file_refuses(host_token, kind):
         host_token.unlink()
         os.mkfifo(host_token, 0o600)
     else: host_token.write_text('x' * (1024 * 1024 + 1))
-    with pytest.raises(forgejo_auth.CredentialError, match=r'\.forgejo_token') as error:
-        forgejo_auth.token({'HOME': str(host_token.parent)})
+    with pytest.raises(forgejo_auth.CredentialError, match='SHANTY_FORGE_TOKEN_FILE') as error:
+        forgejo_auth.token({'SHANTY_FORGE_TOKEN_FILE': str(host_token)})
     assert 'synthetic-shared-token' not in str(error.value)
 
 
@@ -84,3 +84,15 @@ def test_explicit_file_and_legacy_alias_precede_default(host_token):
     env = {'HOME': str(host_token.parent)}
     for key in ('SHANTY_FORGE_TOKEN_FILE', 'SHANTY_FORGEJO_TOKEN_FILE'):
         assert forgejo_auth.token({**env, key: str(explicit)}) == 'synthetic-explicit'
+
+
+def test_no_guessed_host_file(host_token):
+    with pytest.raises(forgejo_auth.CredentialError, match='SHANTY_FORGE_TOKEN'):
+        forgejo_auth.token({'HOME': str(host_token.parent)})
+
+
+def test_env_delivery_accepts_file_newline_without_header_injection():
+    assert forgejo_auth.token({'SHANTY_FORGE_TOKEN': 'synthetic\n'}) == 'synthetic'
+    for value in ('\n', 'first\nsecond', 'bad\0value'):
+        with pytest.raises(forgejo_auth.CredentialError, match='SHANTY_FORGE_TOKEN'):
+            forgejo_auth.token({'SHANTY_FORGE_TOKEN': value})

@@ -310,6 +310,7 @@ class Config:
     # because every one of them is also settable as an environment variable —
     # that is what a launcher can carry into a pane.
     env: dict[str, str] = field(default_factory=dict)
+    credentials: tuple[dict, ...] = field(default_factory=tuple, repr=False)
     # [tmux] socket — folded in from settings/tmux-socket (aegis-8calr).
     tmux_socket: str | None = None
     # [host] — WHICH RIG HOST this deployment is, and how to reach its peers
@@ -502,7 +503,7 @@ _TOP_KEYS = {"agents", "startup", "modes", "hibernate", "admin_wake_budget", "fl
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul"}
+             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -651,6 +652,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   crew=_crew(path, _table(path, data, "crew"),
                              declared=set(declared_roles)),
                   env=_env(path, _table(path, data, "env")),
+                  credentials=_credentials(path, data.get("credentials", [])),
                   tmux_socket=_tmux_socket(path, _table(path, data, "tmux")),
                   host_name=_host_name(path, _table(path, data, "host")),
                   host_admission_hold_seconds=_host_admission_hold_seconds(path, _table(path, data, "host")),
@@ -1671,3 +1673,13 @@ def _admin_wake_budget(path, tbl):
         return parse_admin_wake_budget(tbl)
     except (ValueError, TypeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _credentials(path, rows):
+    from .credentials import validate
+    try:
+        return validate(rows)
+    except ValueError:
+        raise ConfigError(f"{path}: invalid [[credentials]] declaration; expected unique env names, "
+                          "source=file:/absolute/path|env:NAME|command:argv, "
+                          "deliver=env|file, to=[crew,jobs]") from None
