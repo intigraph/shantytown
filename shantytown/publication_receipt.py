@@ -87,10 +87,14 @@ def merge(root, name, *, api=None):
         raise eph.Refused('publication receipt repository, PR or head differs')
     if rec.get('publication') == receipt:
         return None
-    branch = (rec.get('publication_binding') or {}).get('branch') or f'wt/{name}'
+    workspace = rec['workspace']
+    # A new PR can be created from the tested source branch rather than the
+    # job's initial wt/ branch. Existing-PR jobs retain their launch lease;
+    # other jobs must prove the actual local branch and the matching forge head.
+    branch = (rec.get('publication_binding') or {}).get('branch') or preflight.git(
+        workspace, 'symbolic-ref', '--quiet', '--short', 'HEAD')
     if receipt.get('branch') != branch:
         raise eph.Refused('publication receipt branch differs')
-    workspace = rec['workspace']
     origin = preflight.parse_remote(preflight.git(workspace, 'remote', 'get-url', 'origin'))
     if origin is None:
         raise eph.Refused('publication origin unproved')
