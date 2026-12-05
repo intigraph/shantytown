@@ -6451,8 +6451,9 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
             return None
         return eph.awaiting_approval(screen) if screen else None
 
+    from .submission_trace_retention import pane_snapshot
     lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
-                     dry_run=dry_run, prompting=prompting)
+                     dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes))
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
