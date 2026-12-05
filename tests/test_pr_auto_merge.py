@@ -206,7 +206,7 @@ def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeyp
                  repo="o/n", pr=7, head=HEAD, job="review", item="it-1",
                  reason="new-head-unreviewed")
     path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
-    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a: "none")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: ("auto-merge", "armed"))
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert not launched and not eph.records(root)
@@ -658,7 +658,7 @@ def test_drain_keeps_hold_pending_then_retries_after_removal(
     f = Forge(); f.info["labels"] = labels
     monkeypatch.setattr(cli, "_gh_json", no_open_prs)
     monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
-    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a: "none")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: f.arm(review_mode="none"))
     event = dict(event_id=pe.event_id("o/n", 7, HEAD, job), repo="o/n", pr=7,
                  head=HEAD, job=job, item="it-1", reason=reason)

@@ -4286,10 +4286,11 @@ def _spawn_lane_release(a, rec, *, run=None) -> str:
     return ""
 
 
-def _spawn_review_mode(a, repo, *, reader=None) -> str:
+def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, detail=None) -> str:
     """The repo's review policy from Quipu's stored query. Any failure to read
     it completely is UNKNOWN, and UNKNOWN is "non-author": the approval is
-    waived only when the graph positively says "none"."""
+    waived when the graph says "none" or complete exact-head evidence proves
+    a documentation-only change. Other merge safeguards remain independent."""
     from . import ephemeral as eph
     from .crew_rules import named_rows
     from .query_identity import declared_read_operation
@@ -4298,8 +4299,16 @@ def _spawn_review_mode(a, repo, *, reader=None) -> str:
             rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
                                           {"repo": repo}, limit=8, timeout=5)
     except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
-        return "non-author"
-    return eph.review_mode_from_rows(rows)
+        rows = None
+    mode = eph.review_mode_from_rows(rows)
+    if mode != "none" and pr is not None and head is not None:
+        from .docs_review import exact_docs_count
+        count = exact_docs_count(repo, pr, head, gh or _gh_json)
+        if count is not None:
+            if detail is not None:
+                detail.update(docs_only_exempt=True, file_count=count)
+            return "none"
+    return mode
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
@@ -4307,7 +4316,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     from . import pr_auto_merge
     import subprocess
     gh = gh or _gh_json
-    mode = _spawn_review_mode(a, repo, reader=review_reader)
+    review_detail = {}
+    mode = _spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh,
+                              detail=review_detail)
     info = gh(f"repos/{repo}/pulls/{pr}")
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
@@ -4361,6 +4372,8 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             raise pr_auto_merge.eph.Refused("arm unverified: REST identity/head moved")
         if current.get("merged") is not True and not isinstance(current.get("auto_merge"), dict):
             raise pr_auto_merge.eph.Refused(f"arm unverified: auto_merge absent at {head}")
+    if review_detail.get("docs_only_exempt"):
+        receipt = f"docs_only_exempt=true file_count={review_detail['file_count']}; " + receipt
     return state, receipt
 
 
@@ -4420,7 +4433,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
         if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
-                             review_mode=_spawn_review_mode(a, repo, reader=review_reader),
+                             review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
                              release_files=release_files, release_bots=cfg.ephemeral.release_bots)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
@@ -5973,8 +5986,12 @@ def _spawn_drain_events(a) -> int:
                     continue
             # Old emitters may still send merge events. Consume them in code,
             # before review-round caps, with no LLM job or respawn path.
+            review_detail = {}
+            from .forge_lifecycle import api as lifecycle_api
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
-                    _spawn_review_mode(a, ev["repo"]) == "none"):
+                    _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
+                                       gh=lambda path: lifecycle_api(ev, _gh_json)(path),
+                                       detail=review_detail) == "none"):
                 try:
                     cfg, error = config.load_or_default(Path(a.root))
                     if error:
@@ -5989,6 +6006,9 @@ def _spawn_drain_events(a) -> int:
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
                         _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
+                    if review_detail.get("docs_only_exempt") and not receipt.startswith("docs_only_exempt="):
+                        receipt = (f"docs_only_exempt=true file_count={review_detail['file_count']}; "
+                                   + receipt)
                     print("  " + receipt)
                     if _state in {"approved-waiting", "awaiting-lead-approval"}:
                         if not a.dry_run:

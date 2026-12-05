@@ -121,7 +121,7 @@ def test_blocked_waiting_pr_still_recruits_review(store, tmp_path, monkeypatch,
     pr.update(created_at='2026-11-28T12:00:00Z', mergeable_state='blocked')
     monkeypatch.setattr(cli.time, 'time', lambda: NOW)
     monkeypatch.setattr(cli, '_gh_json', forge(pr, status=status, conclusion=conclusion))
-    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'required')
     path = _write(tmp_path / 'events', _ev(job='review'))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['review']
@@ -159,7 +159,7 @@ def test_repaired_clean_new_head_returns_to_review(store, tmp_path, monkeypatch)
     pe.settle(root, old, 'admitted', NOW)
     pr = info(); pr['head']['sha'] = NEWER
     monkeypatch.setattr(cli, '_gh_json', forge(pr))
-    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'required')
     path = _write(tmp_path / 'events', _ev(job='review', head=NEWER))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['review']
