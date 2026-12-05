@@ -163,7 +163,10 @@ def test_protected_ca_failures_refuse_before_sd(policy, pinned_config, fault):
 
 def test_job_exec_carries_protected_config_after_drop(policy, pinned_config, monkeypatch):
     from shantytown import job_launch
+    from shantytown import credentials
     import resource
+    # This synthetic spec tests identity/config forwarding, not source loading.
+    monkeypatch.setattr(credentials, 'protected_payloads', lambda spec: {})
     directory, _, _ = pinned_config
     monkeypatch.setattr(resource, 'getrlimit', lambda _: (1024, 1024))
     events = []
