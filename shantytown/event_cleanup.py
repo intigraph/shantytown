@@ -1,6 +1,6 @@
 """Event-bound reclamation of declared, regenerable storage.
 
-No global sweep. Unknown Git/process state always retains storage. A primary
+No global sweep. Unknown Git state or process ownership retains storage. A primary
 checkout is never removed. External targets require an explicit owner/repo row.
 """
 from __future__ import annotations
@@ -113,12 +113,13 @@ def noncrew_identity(exe):
 def unreadable_blocks(process):
     """The fourth-class fallback uses executable identity, never a display name.
 
-    Unreadable executable identity remains UNKNOWN. Versioned Python interpreters
-    execute crew scripts too; a python3.14 process cannot slip past the python rule.
+    An unidentifiable owned PID does not establish crew activity. Known cwd/fd
+    use is checked first; unreadable ownership still blocks in the caller.
+    Versioned Python interpreters execute crew scripts too.
     """
     exe = process_exe(process)
     if exe is None:
-        return True
+        return False
     name = exe.name
     python = name == 'python' or (name.startswith('python') and name[6:].replace('.', '').isdecimal())
     return python or name in {'git', 'codex', 'claude', 'node', 'cargo', 'rustc', 'sd', 'st'}
@@ -131,7 +132,7 @@ def process_links(process):
 
 
 def in_use(path, proc=Path('/proc')):
-    """Check executor-owned processes, preserving UNKNOWN for unreadable crew identity."""
+    """Check owned processes; unreadable state blocks only identified crew tools."""
     if not proc.is_dir():
         return None
     unknown = False
