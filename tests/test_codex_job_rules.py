@@ -530,7 +530,7 @@ body = Path('comment.txt')
 body.write_text('sandbox progress verified')
 result = work_item.command(Namespace(item=item.id, item_action='comment', dry_run=False,
     file=body), tracker)
-assert result['result'] == 'verified'
+assert result['comment'] == 'verified'
 '''.replace('OWNER', repr(rec['name']))
     base = [_codex(), 'sandbox', *args, '--', sys.executable, '-c', script]
     fixed = subprocess.run(base, cwd=ws, capture_output=True, text=True, timeout=60)
@@ -584,4 +584,4 @@ def test_profile_claim_and_progress_with_readonly_controller_state(tmp_path, mon
     body = tmp_path / 'comment.txt'
     body.write_text('sandbox progress verified')
     assert work_item.command(Namespace(item=item.id, item_action='comment',
-        dry_run=False, file=body), tracker)['result'] == 'verified'
+        dry_run=False, file=body), tracker)['comment'] == 'verified'
