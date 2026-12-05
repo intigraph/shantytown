@@ -4076,6 +4076,25 @@ def _request_forge(req):
             from .ephemeral import Refused
             raise Refused("forge checkout repository mismatch")
         return "forgejo"
+    if not checkout and req.forge == "github" and req.repo:
+        from .deployment_values import forge_value
+        from .ephemeral import Refused, _REPO
+        from .pr_preflight import ForgejoError, Refused as ForgeRefused, canonical_identity
+        from .task_publication import binding_read_failure
+        if forge_value("URL", os.environ) and _REPO.fullmatch(req.repo):
+            # A repo-only launch has no origin to distinguish the two forges.
+            # Only a confirmed missing repository permits the GitHub fallback.
+            try:
+                canonical_identity(_lifecycle_api({"forge": "forgejo"}), req.repo)
+            except ForgejoError as error:
+                if error.status != 404:
+                    raise Refused(binding_read_failure(error)) from error
+            except ForgeRefused as error:
+                raise Refused(str(error)) from error
+            except (RuntimeError, ValueError, OSError) as error:
+                raise Refused(binding_read_failure(error)) from error
+            else:
+                return "forgejo"
     return "github" if remote else req.forge
 
 
