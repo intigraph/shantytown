@@ -826,6 +826,10 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read pr|pr-comments|reviews` or
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
+  For Forgejo, `ci-runs` returns the combined commit status after verifying the
+  current PR head; action-run and log reads remain unavailable. Publication reads
+  Forgejo repository `private` and `internal` flags and requires explicit boolean
+  values and matching repository identity before applying public metadata checks.
   This GitHub read requires the job's own PR and current head, returns metadata only,
   and rechecks the head before returning. It reads up to three pages of 100 runs and
   up to three pages of 100 jobs per run, requiring complete, stable totals and unique IDs.

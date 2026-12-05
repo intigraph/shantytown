@@ -54,12 +54,18 @@ def item_checker():
     return exists
 
 
-def public_target(api, repo):
+def public_target(api, repo, *, forge="github"):
     """Only a fresh explicit private/internal visibility exempts a target."""
     try:
         info = api(f"repos/{repo}")
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
         raise Refused("publication refused: target visibility unreadable") from None
+    if forge == "forgejo":
+        if (not isinstance(info, dict) or info.get("full_name") != repo
+                or type(info.get("private")) is not bool
+                or type(info.get("internal")) is not bool):
+            raise Refused("publication refused: target visibility unreadable")
+        return not (info["private"] or info["internal"])
     visibility = info.get("visibility") if isinstance(info, dict) else None
     if not isinstance(visibility, str) or visibility not in {"public", "private", "internal"}:
         raise Refused("publication refused: target visibility unreadable")

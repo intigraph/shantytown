@@ -366,3 +366,21 @@ def test_job_authored_metadata_still_refused(candidate, monkeypatch, field):
     with pytest.raises(p.Refused, match='PR ' + field + ': configured-item-id'):
         p.run('unused', REPO, 'main', 'project-new', body, title, [], create=True, api=api)
     assert not forge.writes
+
+
+@pytest.mark.parametrize('private,internal,public', [
+    (False, False, True), (True, False, False), (False, True, False),
+])
+def test_forgejo_visibility(private, internal, public):
+    info = dict(full_name='owner/repo', private=private, internal=internal)
+    assert guard.public_target(lambda path: info, 'owner/repo', forge='forgejo') is public
+
+
+@pytest.mark.parametrize('info', [
+    {}, dict(full_name='other/repo', private=False, internal=False),
+    dict(full_name='owner/repo', private='false', internal=False),
+    dict(full_name='owner/repo', private=False),
+])
+def test_forgejo_visibility_requires_explicit_identity_and_booleans(info):
+    with pytest.raises(guard.Refused, match='visibility unreadable'):
+        guard.public_target(lambda path: info, 'owner/repo', forge='forgejo')

@@ -921,7 +921,13 @@ CLEAR. **"I could not look" must never render as "fine."**
 
 Forgejo PR lifecycle events may set `forge: "forgejo"` (omitting it retains
 GitHub behavior). Their ledger identities, current heads and review rounds are
-separate from GitHub. Review and task jobs use controller-bound
+separate from GitHub. When a spawn has no checkout, it probes the repository
+on the configured `SHANTY_FORGE_URL` (legacy `SHANTY_FORGEJO_URL` is also accepted)
+using the declared forge credentials. A verified repository selects Forgejo;
+HTTP 404 falls back to GitHub. Authentication, transport and identity failures
+refuse the launch instead of silently switching forges. An available checkout's
+origin takes precedence.
+Review and task jobs use controller-bound
 `st agent spawn --read` PR, diff, commits, combined-status, comment, review and commit reads against the configured
 `SHANTY_FORGEJO_URL`; Forgejo action-run and log discovery remains unadmitted.
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
