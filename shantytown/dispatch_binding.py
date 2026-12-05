@@ -308,7 +308,14 @@ class Binding:
         try:
             proof = self.assignments.read(row)
         except Exception as error:
-            status['native_reason'] = type(error).__name__
+            # Exception names hid the store's refusal even after assignment
+            # landed, leaving the worker with no safe recovery instruction.
+            status['native_reason'] = 'NativeAssignmentUnproven'
+            status['native_detail'] = ' '.join(str(error).split())[:600]
+            status['recovery'] = (
+                'Restore native read access if refused; inspect the exact revision and dispatch '
+                'transition comment against this receipt, then reconcile again. '
+                'Changed scope requires operator resolution. Never resend or claim by hand.')
         else:
             status['native_assignment'] = proof
             expected = dict(ReceiptStore._scope(row), revision=proof['revision'])
