@@ -2073,6 +2073,25 @@ is opened for file creation, so generators must update existing files in place
 rather than replace them by renaming a temporary file. A changed declaration
 requires a new job; an existing job's sandbox is never widened.
 
+### PR repair checkout before provisioning
+
+For an attended PR-bound source job, the controller creates the worktree at
+the exact head in its launch publication binding before writing settings,
+projecting skills, constructing the sandbox or starting the harness. An
+explicit requested head must match that binding. A missing commit refuses
+launch rather than falling back to the default branch. The trust guard checks
+the controller-selected base bytes and still rejects later trust-surface edits.
+
+This lets a PR change tracked `.agents/skills/` files without asking the job to
+check them out through a read-only sandbox path. Skill selection and pruning
+retain their existing rules, and repository files are never replaced by kit
+links. Repositories without that directory still receive their usual kit.
+Sandbox write permissions are unchanged. An existing worktree at another head
+refuses with `head-move-needs-controller`; it is never reset or switched in
+place. PR repair prompts require a fresh controller launch for later head
+moves, and attended Codex rules refuse `git switch` and `git checkout` with that
+named reason. The job can commit its source changes on top of the selected head.
+
 ## Unobserved Codex job start (aegis-js1)
 
 A Codex job launch whose first submission ends "not observed; ... body was not

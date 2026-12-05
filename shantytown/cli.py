@@ -5463,7 +5463,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["worktree_of"] = str(shared)
                 rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
                 eph.write(a.root, rec)
-                rec["workspace"] = ensure_worktree(shared, rec["name"])
+                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
             else:
                 scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
                 scratch.mkdir(parents=True, exist_ok=True)

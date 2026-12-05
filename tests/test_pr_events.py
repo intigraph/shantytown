@@ -29,11 +29,19 @@ REASON = {"review": "new-head-unreviewed", "task": "changes-requested",
 
 
 @pytest.fixture(autouse=True)
+def offline_source_checkout(monkeypatch):
+    # Event replay uses synthetic forge heads. Real commit availability and
+    # approved-head checkout are exercised in test_task_approved_head.
+    monkeypatch.setattr(eph, 'prepare_source_worktree',
+                        lambda shared, rec, *, ensure: ensure(shared, rec['name']))
+
+
+@pytest.fixture(autouse=True)
 def _publication_binding(monkeypatch):
     # These tests exercise drain admission/replay with an offline forge. Real
     # launch-time metadata validation lives in test_task_publication.
     monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec:
-                        dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=HEAD))
+                        dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=rec.get('head') or HEAD))
 
 
 def _ev(job="task", item="it-1", head=HEAD, pr=7, repo="o/n", reason=None, **over):
