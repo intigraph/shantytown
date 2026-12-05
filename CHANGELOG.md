@@ -23,6 +23,23 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.29.6](https://github.com/intigraph/shantytown/compare/v0.29.5...v0.29.6) (2026-12-05)
+
+
+### Bug Fixes
+
+* **capacity:** warn on full plates and remove assignment locks ([#1045](https://github.com/intigraph/shantytown/issues/1045)) ([92699a8](https://github.com/intigraph/shantytown/commit/92699a83bfc0b5008c3a961a26cba70ad8e3624b))
+* **cleanup:** identify the exact systemd user supervisor ([#1057](https://github.com/intigraph/shantytown/issues/1057)) ([72b045f](https://github.com/intigraph/shantytown/commit/72b045f46953c8630bc50044ccbfe3cee1aa4502))
+* **cleanup:** ignore unidentifiable owned processes without known use ([#1061](https://github.com/intigraph/shantytown/issues/1061)) ([e886f2b](https://github.com/intigraph/shantytown/commit/e886f2b7b7aaf816fce10c91424e24f6bfc6437c))
+* **cleanup:** inspect only executor-owned processes ([#1052](https://github.com/intigraph/shantytown/issues/1052)) ([b54733f](https://github.com/intigraph/shantytown/commit/b54733f119eee8749b06e92f43639eebab81293c))
+* **ephemeral:** retain prompt lengths on unverified startup ([#1055](https://github.com/intigraph/shantytown/issues/1055)) ([e95f7f6](https://github.com/intigraph/shantytown/commit/e95f7f61c86a1b1e1ab04f87effc3a9c172d9524))
+* **hooks:** resolve ephemeral job settings from launch profiles ([#1051](https://github.com/intigraph/shantytown/issues/1051)) ([10f6f18](https://github.com/intigraph/shantytown/commit/10f6f18ebb913bcfc8860319f8f8ed74368063a6))
+* **jobs:** report reproduced baseline failures as done ([#1060](https://github.com/intigraph/shantytown/issues/1060)) ([3ad161a](https://github.com/intigraph/shantytown/commit/3ad161a127cef9e233543198cc3325550a649366))
+* **publication:** derive Forgejo receipt links from bound origin ([#1053](https://github.com/intigraph/shantytown/issues/1053)) ([cc72929](https://github.com/intigraph/shantytown/commit/cc72929b7d903abf95ee9a68f7e555ac6bc988df))
+* **reap:** retain verified kit stash bundles before job tree removal ([#1050](https://github.com/intigraph/shantytown/issues/1050)) ([978685c](https://github.com/intigraph/shantytown/commit/978685c31787eaf513971a53f922231f1bc3dd15))
+* **review:** exempt verified documentation changes from approval ([#1056](https://github.com/intigraph/shantytown/issues/1056)) ([bce193a](https://github.com/intigraph/shantytown/commit/bce193ac2399f12606479d08e47b5d61a7a60701))
+* **worktree:** check out approved PR heads before provisioning ([#1058](https://github.com/intigraph/shantytown/issues/1058)) ([aca43d0](https://github.com/intigraph/shantytown/commit/aca43d0848db982554e4d2e5af03f4fe94d22925))
+
 ## [0.29.5](https://github.com/intigraph/shantytown/compare/v0.29.4...v0.29.5) (2026-12-05)
 
 
