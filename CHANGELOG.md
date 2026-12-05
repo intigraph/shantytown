@@ -23,6 +23,16 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.29.4](https://github.com/intigraph/shantytown/compare/v0.29.3...v0.29.4) (2026-12-05)
+
+
+### Bug Fixes
+
+* **auth:** resolve delivered host credential for crew PRs ([46c7002](https://github.com/intigraph/shantytown/commit/46c7002d5b2bf25de4e87038a56a2848ab2f3aef))
+* **auth:** use the delivered shared credential for crew PRs ([#1040](https://github.com/intigraph/shantytown/issues/1040)) ([46c7002](https://github.com/intigraph/shantytown/commit/46c7002d5b2bf25de4e87038a56a2848ab2f3aef))
+* **publication:** verify source branches and finish refused reports ([#1039](https://github.com/intigraph/shantytown/issues/1039)) ([6420c4f](https://github.com/intigraph/shantytown/commit/6420c4f8c7ae57e26f095c988de6a03d854fb4c7))
+* **publication:** verify source branches without stranding job finalization ([6420c4f](https://github.com/intigraph/shantytown/commit/6420c4f8c7ae57e26f095c988de6a03d854fb4c7))
+
 ## [0.29.3](https://github.com/intigraph/shantytown/compare/v0.29.2...v0.29.3) (2026-12-05)
 
 
