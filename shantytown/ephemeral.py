@@ -2262,8 +2262,10 @@ the runner checks that exact committed source without the projected job kit.
 {test_deps}
 For failing pytest suites, re-run the validation command with `--base-ref <PR/target branch>`
 before `--`. It replays the exact failing IDs at the merge-base in a disposable checkout.
-Publish if every failure is proven pre-existing on base; copy the IDs under "pre-existing on base"
-into the result and PR body. New failures or UNKNOWN/missing/timed-out base evidence block publication.
+If every candidate failure reproduces at merge-base (base may have additional failures),
+publish and report done, not blocked for those failures. Include a "Pre-existing failures"
+section in the result and PR body with the exact IDs marked "pre-existing on base".
+New failures or UNKNOWN/missing/timed-out base evidence block publication.
 CI stays the judge; this does not waive CI or any publication gate.
 {pr_metadata}
 If this job already names a PR, repair that PR: after validation is publication eligible, run
@@ -2340,7 +2342,9 @@ Commit first, then run repository checks through `{validate} -- just check`
 {test_deps}
 For failing pytest suites, re-run validation with `--base-ref <PR/target branch>` before `--`.
 It replays exact failing IDs at the merge-base. Publish only if every failure is proven
-pre-existing on base; list the IDs as "pre-existing on base" in the result and PR body.
+pre-existing on base (base may have additional failures). Then publish and report done,
+not blocked for those failures. Include a "Pre-existing failures" section in the result
+and PR body with the exact IDs marked "pre-existing on base".
 New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """
 

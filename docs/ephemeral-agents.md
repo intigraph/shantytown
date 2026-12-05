@@ -1868,8 +1868,10 @@ command in a second disposable checkout, selecting only the exact failed IDs.
 While recording outcomes, pytest test failures return success to the enclosing
 check command so its remaining checks can run; their failures remain blocking.
 It returns success only when every candidate failure is proven **pre-existing
-on base**. Copy the printed IDs under that wording into the result and PR body,
-then publish through the ordinary path. New failures block publication. Missing
+on base**, including when the base has additional failures. Publish through the
+ordinary path and report done rather than blocked for those reproduced failures.
+Include a **Pre-existing failures** section in the result and PR body with the
+printed IDs marked **pre-existing on base**. New failures block publication. Missing
 base tests, skipped tests without a failing setup, collection errors, failed
 startup or a timeout remain UNKNOWN and block publication. The timeout is 900
 seconds per run, configurable with `--timeout`. Unsupported test runners retain
