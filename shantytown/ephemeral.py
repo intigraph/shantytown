@@ -3954,7 +3954,8 @@ def disk_build_caches() -> tuple[str, ...]:
 
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
-         prompting=None, prompt_wait_s: float = PROMPT_WAIT_S) -> list[str]:
+         prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
+         trace_pane_alive=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
@@ -3979,6 +3980,17 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             # Build storage is reclaimed at the completion event, not by a
             # later DONE-ledger sweep: that sweep could discard the newest
             # warm target or output reused by another process (t8x).
+    # Aggregate trace retention shares the ledger lock with launch/teardown.
+    # Failures remain visible without preventing other reaper recovery work.
+    from . import submission_trace_retention
+    try:
+        with lock(root):
+            traces = submission_trace_retention.prune(
+                root, pane_alive=trace_pane_alive or pane_alive, now=now, dry_run=dry_run)
+        if traces['planned'] or traces['over_limit'] or traces['reasons']:
+            out.append(submission_trace_retention.summary(traces))
+    except (OSError, ValueError, TypeError) as error:
+        out.append(f'submission traces: retention UNKNOWN ({type(error).__name__}); retained')
     for rec in live(root):
         name = rec["name"]
         if not dry_run and rec['state'] in (LIVE, LAUNCHING):

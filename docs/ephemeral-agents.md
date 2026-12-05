@@ -1769,6 +1769,29 @@ are recorded by exception type; storage errors warn without changing delivery.
 Files are created exclusively with mode 0600; appends reject replaced, linked
 or permissive files. No trace is collected for ordinary crew sends or unsubmitted typing.
 
+Aggregate trace retention runs under the existing job-ledger lock in the
+regular ephemeral reaper. `st agent spawn --reap --dry-run` inventories counts
+and bytes before and after the proposed pruning without changing files.
+Unprotected terminal traces expire after seven days; oldest eligible traces
+are also removed until the directory fits 256 traces and 16 MiB. The report
+includes protected counts/bytes and whether those targets remain exceeded.
+Protected evidence can exceed the targets; these are not unconditional disk caps.
+
+Active or in-flight jobs, a surviving or uncertain pane, missing teardown proof,
+unreadable/malformed ledgers, future timestamps and `submission_unverified`
+incident diagnostics keep their traces. One census uses the configured pane
+adapter/socket; failed census means UNKNOWN and retains evidence. Explicit
+`retain_submission_traces` in the job ledger or a `<trace>.retain` sidecar also
+protects evidence. Create an incident hold under the same ledger lock before
+releasing custody; any existing sidecar, even an unreadable one, preserves it.
+The reaper inspects only exact submission filenames directly inside `ephemeral`,
+never reads their screen contents, and prunes only owner-owned regular files
+with mode 0600 and one link. Symlinks, nested paths and other files are untouched.
+The directory descriptor is pinned without following links, and file identity
+and custody are checked again before unlink. Legacy shared directory/ledger
+permissions are retained; world-writable custody is refused. This retention does
+not prune job ledgers or archived harness transcripts.
+
 The retained-frame retry gate is **off by default**. With the flag unset or
 any value other than `1`, ephemeral launches keep main's existing one
 owned-composer Enter/Tab retry, independent of trace retention.
