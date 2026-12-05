@@ -191,6 +191,45 @@ def test_merge_prompt_only_through_the_lane_with_the_head_pinned(tmp_path):
 
 # --- bounds -------------------------------------------------------------------
 
+def test_codex_emitted_stop_counts_turns_and_ends_at_budget(tmp_path, monkeypatch, capsys):
+    import shlex
+    import tomllib
+    from shantytown import codex, job_launch, stop_event
+    from shantytown.harness import CodexHarness
+
+    rec = _rec(tmp_path, harness="codex", policy=_policy(max_turns=2))
+    monkeypatch.setattr(job_launch, "local_job", lambda: None)
+    monkeypatch.setenv("SHANTY_AGENT", rec["name"])
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.setattr(stop_event.time, "time", lambda: NOW)
+    monkeypatch.setattr(stop_event, "Tmux", lambda **kw: NullPanes())
+    ended = []
+
+    def end(_args, name, verdict, summary, cause, **kw):
+        ended.append(eph.record_result(tmp_path, name, verdict, summary, cause, NOW))
+
+    monkeypatch.setattr(cli, "_spawn_end", end)
+    harness = CodexHarness()
+    settings = tomllib.loads(codex.dumps(harness.settings("worker", root=tmp_path)))
+    commands = [hook["command"] for group in settings["hooks"]["Stop"]
+                for hook in group["hooks"]]
+    send = [shlex.split(command) for command in commands
+            if "shantytown.stop_event send" in command]
+    assert len(send) == 1
+    argv = send[0][send[0].index("shantytown.stop_event") + 1:]
+
+    assert stop_event.main(argv) == 0
+    assert eph.read(tmp_path, rec["name"])["turns"] == 1
+    assert not ended and not capsys.readouterr().out
+    assert stop_event.main(argv) == 0
+    assert eph.read(tmp_path, rec["name"])["turns"] == 2
+    assert "turn budget" in json.loads(capsys.readouterr().out)["reason"]
+    assert not ended
+    assert stop_event.main(argv) == 0
+    assert len(ended) == 1
+    assert ended[0]["result"]["cause"] == "turn budget"
+
+
 def test_turn_deadline_and_context_budgets_end_the_job(tmp_path):
     rec = _rec(tmp_path, policy=_policy(max_turns=2))
     n = rec["name"]
