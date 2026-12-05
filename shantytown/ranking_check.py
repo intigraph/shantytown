@@ -144,7 +144,8 @@ def sweep(root, reg, panes, *, snapshot, log=print, counts_reader=None, push=Non
     try:
         ready, rows = snapshot()
         from .directive_rank import load
-        rows = load(root, rows, reader=directive_reader, log=log)
+        directive_diagnostics = []
+        rows = load(root, rows, reader=directive_reader, log=directive_diagnostics.append)
         if label_item is not None:
             from .work_class import preferred_labels
             import time
@@ -162,6 +163,9 @@ def sweep(root, reg, panes, *, snapshot, log=print, counts_reader=None, push=Non
                         log(f"ranking preference UNKNOWN {row['id']} ({type(exc).__name__}); no blind retry")
                         break
         text, key, actionable = report(root, ready, rows, reg, panes, counts_reader=counts_reader)
+        if directive_diagnostics:
+            text += "\n" + "\n".join(directive_diagnostics)
+            key = hashlib.sha256(text.encode()).hexdigest()
         _log_digest(root, text, key, log)
         try:
             from . import backlog_rank_report
