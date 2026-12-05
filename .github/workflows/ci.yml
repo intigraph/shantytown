@@ -33,6 +33,7 @@ jobs:
     # hosted-runner alias ubuntu-latest.  A non-matching label leaves every job
     # unassigned with task_id=0 until the next push cancels it.
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     strategy:
       # Never stop the other versions because one failed — "3.11 broke" and
       # "every version broke" are different diagnoses and the matrix is the
@@ -97,7 +98,7 @@ jobs:
           PY
 
       - name: Test
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto --dist loadfile
 
       # A clean runner cannot expose operator-shell leakage. Keep the normal
       # run above, then repeat one matrix arm with deliberately hostile defaults.
@@ -110,7 +111,7 @@ jobs:
           SHANTY_ONTO_NS: https://example.invalid/fixture/
           ST_ROLES: /tmp/fixture-no-roles
           QUIPU_SERVER: http://127.0.0.1:9
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto --dist loadfile
 
       # A package that imports but whose entry point does not run is a broken
       # install that every test would still pass through, because the tests
@@ -118,7 +119,7 @@ jobs:
       - name: Console script runs
         run: st --version
 
-  # The `test` job above answers "is the suite green in one process?". That is
+  # The parallel `test` job above checks each interpreter. That is
   # a weaker statement than it looks: the suite was measured (aegis-rig9vu) to
   # be order-dependent in BOTH directions -- tests that fail alone and pass in
   # the full run, and tests that pass alone and fail in it. While that was
@@ -133,36 +134,90 @@ jobs:
   # code, not of the interpreter, so running it four times would buy four
   # copies of the same answer for four times the runtime. 3.14 is the version
   # the consuming hosts actually run.
-  order-independence:
+  # Keep the complete serial baseline and every isolated file; run the two
+  # modes on separate runners so the 17-minute baseline does not serialize A.
+  order-whole:
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e .
-          python -m pip install ".[test]"
-
-      # Proves the detector's three findings paths (HIDDEN / INDUCED / FLAKY)
-      # against a synthetic suite built for the purpose. A detector whose
-      # finding path has never executed is not evidence of anything, and this
-      # one reports success by staying silent -- exactly the shape that rots
-      # unnoticed.
-      - name: Detector selftest
-        run: bash scripts/check-test-order-independence.sh --selftest
-
-      - name: Suite is order-independent
+        run: python -m pip install -e ".[test]"
+      - name: Whole suite in one interpreter
+        env:
+          ORDERCHECK_PHASE: whole
+          ORDERCHECK_OUTDIR: ${{ runner.temp }}/order-results
         run: bash scripts/check-test-order-independence.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: order-whole
+          path: ${{ runner.temp }}/order-results/
+          retention-days: 1
 
-      # The scrub guard is the only thing standing between a public push and an
-      # internal hostname, and its installer's 22 assertions were executed by
-      # NOTHING until now -- not by CI, not by cron, not by a hook (aegis-n5b1rd).
-      # They were run when a human remembered, which is the same coverage as none
-      # on the day nobody does. Wiring it beside the detector selftest above for
-      # the reason that comment already gives.
+  order-alone:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Isolated test files
+        env:
+          ORDERCHECK_PHASE: alone
+          ORDERCHECK_SHARDS: "4"
+          ORDERCHECK_SHARD: ${{ matrix.shard }}
+          ORDERCHECK_JOBS: "4"
+          ORDERCHECK_OUTDIR: ${{ runner.temp }}/order-results
+        run: bash scripts/check-test-order-independence.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: order-alone-${{ matrix.shard }}
+          path: ${{ runner.temp }}/order-results/
+          retention-days: 1
+
+  order-independence:
+    needs: [order-whole, order-alone]
+    # A missing/failed producer must fail the required check, never skip it.
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Require complete producers
+        env:
+          WHOLE_RESULT: ${{ needs.order-whole.result }}
+          ALONE_RESULT: ${{ needs.order-alone.result }}
+        run: test "$WHOLE_RESULT" = success && test "$ALONE_RESULT" = success
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: order-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/order-results
+      - name: Detector selftest (combined and split transport)
+        run: |
+          bash scripts/check-test-order-independence.sh --selftest
+          ORDERCHECK_SELFTEST_SPLIT=1 bash scripts/check-test-order-independence.sh --selftest
+      - name: Suite is order-independent
+        env:
+          ORDERCHECK_PHASE: compare
+          ORDERCHECK_SHARDS: "4"
+          ORDERCHECK_OUTDIR: ${{ runner.temp }}/order-results
+        run: bash scripts/check-test-order-independence.sh
       - name: Scrub-guard installer selftest
         run: bash scripts/install-scrub-guard.sh --selftest
 

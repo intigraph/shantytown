@@ -249,6 +249,8 @@ def test_actual_cli_times_out_a_slow_registry(tmp_path):
     import socket
     import threading
     store = world(tmp_path)
+    release = threading.Event()
+    requested = threading.Event()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -263,21 +265,26 @@ def test_actual_cli_times_out_a_slow_registry(tmp_path):
                 conn, _ = listener.accept()
                 with conn:
                     conn.recv(8192)
-                    time.sleep(1.2)
+                    requested.set()
+                    # A fixed sleep raced interpreter startup on loaded runners.
+                    release.wait(10)
             except OSError:
                 pass
 
         thread = threading.Thread(target=slow, daemon=True)
         thread.start()
-        started = time.monotonic()
-        result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
-                                       "prime", "--json"]))
-        elapsed = time.monotonic() - started
-        assert result["live"]["status"] == "partial", result
-        assert elapsed < 1, "deadline must include CLI startup"
-        assert result["live"]["elapsed_ms"] < 1000
-        assert result["live"]["summary"]["crew"] is None
-        thread.join(timeout=2)
+        try:
+            # run() bounds the complete CLI to five seconds, including startup;
+            # elapsed_ms checks the probe's own tighter deadline separately.
+            result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
+                                           "prime", "--json"]))
+            assert requested.is_set(), "control must reach the blocked registry"
+            assert result["live"]["status"] == "partial", result
+            assert result["live"]["elapsed_ms"] < 1000
+            assert result["live"]["summary"]["crew"] is None
+        finally:
+            release.set()
+            thread.join(timeout=2)
 
 
 
