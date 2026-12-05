@@ -18,7 +18,10 @@ def test_every_workflow_job_has_a_wall_clock_limit():
 
 
 def detector(tmp_path, *, jobs='2', pytest_command=None, **phase_env):
-    env = dict(os.environ, ORDERCHECK_ROOT=str(tmp_path), ORDERCHECK_TESTS='.',
+    # Nested controls must not inherit the CI producer's phase or artifact path.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('ORDERCHECK_')}
+    env.update(ORDERCHECK_ROOT=str(tmp_path), ORDERCHECK_TESTS='.',
                ORDERCHECK_JOBS=jobs)
     env.update(phase_env)
     env['PYTEST'] = pytest_command or f'{sys.executable} -m pytest --timeout=10 --timeout-method=thread'
@@ -26,7 +29,13 @@ def detector(tmp_path, *, jobs='2', pytest_command=None, **phase_env):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
 
 
-def test_parallel_files_keep_separate_interpreters(tmp_path):
+@pytest.mark.parametrize('outer_phase', ['whole', 'alone', 'compare'])
+def test_parallel_files_keep_separate_interpreters(tmp_path, monkeypatch, outer_phase):
+    monkeypatch.setenv('ORDERCHECK_PHASE', outer_phase)
+    monkeypatch.setenv('ORDERCHECK_SHARDS', '4')
+    monkeypatch.setenv('ORDERCHECK_SHARD', '3')
+    outer_results = tmp_path / 'outer-results'
+    monkeypatch.setenv('ORDERCHECK_OUTDIR', str(outer_results))
     # Each module poisons sys.modules at import. Sharing an interpreter fails;
     # no mutable on-disk state is needed to prove the isolation boundary.
     for name in ('a', 'b'):
@@ -39,6 +48,7 @@ def test_parallel_files_keep_separate_interpreters(tmp_path):
     assert result.returncode == 1, result.stdout
     assert 'INDUCED' in result.stdout
     assert '2/2 files run (2 parallel interpreters)' in result.stdout
+    assert not outer_results.exists()
 
 
 @pytest.mark.parametrize('jobs', ['0', '-1', 'auto'])
