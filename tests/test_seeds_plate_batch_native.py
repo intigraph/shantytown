@@ -1,7 +1,7 @@
 import tempfile, subprocess, socket, time, json, urllib.request, urllib.parse, os
 from pathlib import Path
 from shantytown.sd import SdTracker, StoreProof
-from shantytown import seeds_plate, br, feed_check
+from shantytown import seeds_plate, br, feed_check, seeds_read_cache
 
 binary = os.environ.get("SHANTYTOWN_TEST_QUIPU_SERVER")
 G = "https://example.test/project/batch"
@@ -69,6 +69,7 @@ def test_native_roster_and_global_queue_batches(monkeypatch):
                 ),
                 timeout=5,
             ).close()
+            seeds_read_cache.invalidate_stale()
             queries = []
             original = seeds_plate._query
 
@@ -130,6 +131,7 @@ def test_native_roster_and_global_queue_batches(monkeypatch):
                 ),
                 timeout=5,
             ).close()
+            seeds_read_cache.invalidate_stale()
             fresh = br.plate_reader(tracker(), require_complete=True, owners=["agent0"])
             assert fresh("agent0").id != "test-0"
             print("fresh observation deletion PASS")
@@ -141,6 +143,10 @@ def test_native_roster_and_global_queue_batches(monkeypatch):
                     headers={"Content-Type": "application/x-www-form-urlencoded",
                              "X-Quipu-Client": "seeds"})
                 urllib.request.urlopen(request, timeout=5).close()
+                # Raw fixture writes bypass the tracker's successful-write fence.
+                # Notify it explicitly: keep the default watermark TTL and all
+                # admission assertions, rather than disabling caching or sleeping.
+                seeds_read_cache.invalidate_stale()
             for graph, owner in ((G, '"agent0"'),
                                  (G + "#seeds-ephemeral", f'<{N}principal/crew%2Fagent0>')):
                 sub = f"<{N}item/malformed>"
