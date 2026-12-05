@@ -810,7 +810,13 @@ A task job edits source, so it needs more than a review's sandbox:
   and rechecks the head before returning. It reads up to three pages of 100 runs and
   up to three pages of 100 jobs per run, requiring complete, stable totals and unique IDs.
   Each response has a 15-second deadline and a 1 MiB transport bound; all discovery
-  metadata, including both PR checks, shares a 4 MiB budget.
+  metadata, including both PR checks, shares a 4 MiB budget. Run and job responses
+  are projected by the transport to metadata and binding fields before stdout
+  capture; verbose step data does not consume that budget. When discovery finds
+  more than 50 jobs, it retains every failing or pending job and omits completed
+  successful jobs. Such results include `truncated` and `omitted_successful_jobs`;
+  `complete` is false when any jobs were omitted. Small results retain their
+  existing shape and include successful jobs.
   HTTP 5xx, 429 and identifiable connection resets retry up to three attempts
   with 1- and 3-second backoffs inside the same deadline. Other HTTP 4xx fail
   immediately. Failed bodies are discarded rather than admitted to the budget.

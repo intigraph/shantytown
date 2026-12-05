@@ -11,6 +11,7 @@ CI_PAGE_SIZE = 100
 CI_MAX_PAGES = 3
 CI_RETRY_DELAYS = (1, 3)
 CI_STDERR_BYTES = 2048
+CI_SUCCESS_JOB_LIMIT = 50
 
 KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log', 'pr-diff', 'pr-commits', 'pr-status')
 
@@ -84,7 +85,7 @@ def read(rec, kind, identifier=None, *, request=get):
 
         def request(path):
             nonlocal budget
-            raw = transport(path)
+            raw = project_metadata(path, transport(path))
             size = len(raw.encode('utf-8'))
             if size > CI_REQUEST_BYTES:
                 raise eph.Refused('CI discovery transport byte bound exhausted; response UNKNOWN')
@@ -236,15 +237,52 @@ def discover(prefix, repo, pr, head, request, *, branch=None):
         output.append({'id': run_id, 'head_sha': head,
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
+    result = {'head_sha': head, 'complete': True, 'runs': output}
+    # Large matrices spend the reader budget on checks that still need attention.
+    if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
+        omitted = 0
+        for run in output:
+            kept = [job for job in run['jobs']
+                    if job['status'] != 'completed' or job['conclusion'] != 'success']
+            omitted += len(run['jobs']) - len(kept)
+            run['jobs'] = kept
+        result.update(complete=not omitted, truncated=bool(omitted),
+                      omitted_successful_jobs=omitted)
     if branch is not None:
-        return json.dumps({'head_sha': head, 'complete': True, 'runs': output})
+        return json.dumps(result)
     # A concurrent head change invalidates the entire result.
     fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
     if (fresh.get('number') != pr or (fresh.get('head') or {}).get('sha') != head
             or ((fresh.get('head') or {}).get('repo') or {}).get('full_name') != repo
             or ((fresh.get('base') or {}).get('repo') or {}).get('full_name') != repo):
         raise eph.Refused('PR head changed during CI discovery; response UNKNOWN')
-    return json.dumps({'head_sha': head, 'complete': True, 'runs': output})
+    return json.dumps(result)
+
+
+def metadata_fields(path):
+    if '/actions/runs?' in path:
+        return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
+                                 'pull_requests', 'event', 'head_branch', 'status', 'conclusion')
+    if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
+        return 'jobs', ('id', 'run_id', 'head_sha', 'name', 'status', 'conclusion')
+    return None, ()
+
+
+def project_metadata(path, raw):
+    """Apply the transport projection to injected readers as well."""
+    import json
+    key, fields = metadata_fields(path)
+    if key is None:
+        return raw
+    try:
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(body, dict) or not isinstance(body.get(key), list):
+        return raw
+    return json.dumps({'total_count': body.get('total_count'), key: [
+        {field: row.get(field) for field in fields} if isinstance(row, dict) else row
+        for row in body[key]]})
 
 
 def bounded_get(path):
@@ -290,8 +328,14 @@ def _bounded_attempt(path, deadline, kind):
     import os
     import selectors
     import time
+    argv = ['gh', 'api', '--method', 'GET', path]
+    key, fields = metadata_fields(path)
+    if key:
+        # Project before stdout capture so verbose steps cannot exhaust the pipe cap.
+        projection = '{total_count, ' + key + ': [.' + key + '[] | {' + ','.join(fields) + '}]}'
+        argv.extend(['--jq', projection])
     try:
-        child = subprocess.Popen(['gh', 'api', '--method', 'GET', path],
+        child = subprocess.Popen(argv,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError:
         raise eph.Refused(f'CI discovery {kind} transport unavailable; response UNKNOWN') from None
