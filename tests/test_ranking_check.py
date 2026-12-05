@@ -98,9 +98,9 @@ def test_actual_tend_digest_routes_once_to_administrator_and_changes_no_items(tm
     def push(reg,panes,text):sent.append(("chief",text));return "chief"
     def counts(root):return "P0 work, 7 UTC dates: created 5, closed 2"
     assert ranking.sweep(tmp_path,reg,panes,snapshot=lambda:([rows[1]],rows),
-                         counts_reader=counts,push=push,log=logs.append)==['fleet']
+                         counts_reader=counts,push=push,log=logs.append,directive_reader=lambda root:{})==['fleet']
     assert ranking.sweep(tmp_path,reg,panes,snapshot=lambda:([rows[1]],rows),
-                         counts_reader=counts,push=push,log=logs.append)==[]
+                         counts_reader=counts,push=push,log=logs.append,directive_reader=lambda root:{})==[]
     assert len(sent)==1 and sent[0][0]=='chief'
     assert 'worker: active P2 < 1 unowned P0 READY' in sent[0][1]
     assert 'created 5, closed 2' in sent[0][1]
@@ -112,3 +112,14 @@ def test_unknown_snapshot_cannot_send_or_claim_no_unowned_work(tmp_path):
     def fail():raise OSError('unreadable')
     assert ranking.sweep(tmp_path,None,None,snapshot=fail,log=logs.append)==[]
     assert 'UNKNOWN' in logs[0] and 'none' not in logs[0]
+
+
+def test_lane_digest_reports_directive_wait_and_displaced_non_directive():
+    rows = [work('waiting', 0, lane='later'), work('ordinary', 2, lane='next'), work('unlaned', 1)]
+    rows[0]['directive_links'] = ['om-real']
+    rows[1]['directive_links'] = []
+    rows[2]['directive_links'] = None
+    text, _ = ranking.digest([], rows, [], set(), counts='counts')
+    assert '1 unlaned; 1 directive-linked outside now/next; 1 directive linkage UNKNOWN' in text
+    assert 'directive-linked waiting: waiting' in text
+    assert 'non-directive in now/next while directives wait: ordinary' in text

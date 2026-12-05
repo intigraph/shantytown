@@ -535,7 +535,8 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
     # UNIONED across every configured store (aegis-qmfa1). list_rows() raises
     # rather than returning a partial union, preserving this reader's rule that
     # could-not-look must never render as empty-plate.
-    rows_ = rows(tracker)
+    from .directive_rank import annotate
+    rows_ = annotate(rows(tracker), None)
     ready_ids = ready_ids_or_none(tracker)
     mine = [
         x for x in rows_
@@ -569,7 +570,7 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
     mine.sort(key=lambda x: plate_key(x.get("status"), _priority(x),
                                       x.get("id", ""), ready_ids, rank=x.get("rank"),
                                       due_at=x.get("due_at"), created_at=x.get("created_at"),
-                                      lane=x.get("lane")))
+                                      lane=x.get("lane"), directive=bool(x.get("directive_links"))))
     top = mine[0]
     item = WorkItem(
         id=top.get("id", ""),

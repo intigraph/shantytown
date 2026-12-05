@@ -855,6 +855,16 @@ class SdTracker(BrTracker):
             self._roster_ready = {agent: Answer.capped(set(), how="roster readiness",
                                       caveat=str(error)) for agent in agents}
 
+    def directive_rows(self, rows):
+        """One flat link read per tracker invocation; capacity never calls it."""
+        from .directive_rank import read_links, annotate
+        if not hasattr(self, '_directive_index'):
+            try:
+                self._directive_index = read_links(None, proof=self.prove_store())
+            except Exception:
+                self._directive_index = None
+        return annotate(rows, self._directive_index)
+
     def plate_rows(self, agent: str) -> Answer[list[dict]]:
         """Query both accepted owner spellings before selecting the plate.
 
@@ -1133,8 +1143,8 @@ class SdTracker(BrTracker):
 
     def queue_owner_rows(self, owner):
         from .seeds_plate import owner_rows
-        return owner_rows(self.prove_store(), owner, timeout=self.timeout,
-                          include_deferred=True).exact()
+        return self.directive_rows(owner_rows(self.prove_store(), owner, timeout=self.timeout,
+                          include_deferred=True).exact())
 
     def _owner_rows(self, agent: str, *, include_closed: bool = False,
                     messages_only: bool = False, status: str | None = None) -> Answer[list[dict]]:

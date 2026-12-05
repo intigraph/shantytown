@@ -506,3 +506,24 @@ rotate. A claimed wake item remains the retry target while the pane stays idle,
 including after failed delivery and across tend restarts; retrying does not claim
 another plate item. Existing unrelated active anchors do not become retry targets.
 Non-owner hosts retain local supervision but do not run this shared-board sweep.
+
+### Ranking action lists
+
+The owner tend sweep repeats open, unlaned work every pass: a total count
+and the oldest ten items, even if those items were previously announced.
+New-seed notices show current priority, board lane, team lane, directive
+link evidence and a suggested `st work item update` command. Directive P0
+work is suggested for Next (Now when already in progress); other directive
+work goes to the top of Later. Ordinary work is suggested for Later or a
+reasoned closure. Unknown directive evidence is shown explicitly.
+
+The administrator ranking digest reports unlaned work, directive-linked
+work outside Now/Next, and ordinary work occupying Now/Next while directives
+wait. These notices advise; they do not rewrite lanes or ranks.
+
+Directive evidence uses a bounded flat read of operator links, labels and
+parent relations, with local ancestry resolution. Plate ordering preserves
+lifecycle, readiness, lane and explicit rank before applying the signal;
+Now/Next continue to suppress priority ordering. A tracker invocation reads
+its directive index at most once for plate/queue selection. Capacity-only
+reads do not request it. An unavailable or incomplete index is UNKNOWN.
