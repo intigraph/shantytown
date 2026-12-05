@@ -312,6 +312,12 @@ def ensure_update_room(tracker, owner, current, candidate):
 _locks = threading.local()
 
 
+def assignment_lock_path(owner):
+    """One stable inode per owner, shared by controller and sandboxed writers."""
+    key = hashlib.sha256(owner_name(owner).encode()).hexdigest()
+    return Path.home() / '.local/state/shantytown/plate-capacity' / (key + '.lock')
+
+
 @contextmanager
 def assignment_lock(tracker, owner, *, dry_run=False):
     """Serialize cooperating writers on this host, including separate st processes.
@@ -329,9 +335,9 @@ def assignment_lock(tracker, owner, *, dry_run=False):
     if key in held:
         yield
         return
-    folder = Path.home() / '.local/state/shantytown/plate-capacity'
-    folder.mkdir(parents=True, exist_ok=True)
-    with (folder / (key + '.lock')).open('a') as handle:
+    path = assignment_lock_path(owner)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         _locks.held = held | {key}
         try:

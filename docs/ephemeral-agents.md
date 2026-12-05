@@ -771,8 +771,11 @@ A task job edits source, so it needs more than a review's sandbox:
   `workspace-write`. That alone has no DNS (no tracker or Quipu), a read-only
   Quipu read-budget ledger and a read-only git common dir. The spawner writes
   `st-job-sandbox.json` into the job's own daemon home. The daemon then starts
-  with `network_access=true` and exactly two writable roots: the read-budget
-  ledger and the git common dir of the source checkout. It never gets
+  with `network_access=true` and writable roots for the read-budget ledger,
+  the source checkout’s git common and worktree directories, declared scratch
+  paths, and the job’s own owner capacity lock file. The spawner creates that
+  lock before launch; claims use the same inode as controller admission,
+  while other owners’ locks and the containing state directory stay read-only. It never gets
   `danger-full-access`. A tampered file refuses the launch.
 - **ssh and git.** Codex's Linux sandbox is bubblewrap in a user namespace that
   maps only the job's uid, so root-owned files read as uid 65534 inside it.

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from shantytown import ephemeral as eph
+from shantytown.plate_capacity import assignment_lock_path
 
 REC = dict(job="review", repo="intigraph/example", pr=75, harness="codex", name="eph-review-x")
 APPROVAL = ("• Working\n\n  Would you like to run the following command?\n\n"
@@ -220,7 +221,8 @@ def test_task_sandbox_is_network_plus_exact_roots_never_full_access(tmp_path, mo
     assert "danger-full-access" not in joined and "approval_policy" not in joined
     roots = json.loads(args[-1].split("=", 1)[1])
     assert roots == [str(tmp_path / "cache" / "shantytown" / "read-budget-v1"),
-                     str((repo / ".git").resolve())]
+                     str((repo / ".git").resolve()),
+                     str(assignment_lock_path(rec["name"]))]
 
 
 @pytest.mark.parametrize("rec,unattended", [
@@ -289,7 +291,7 @@ def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path, monk
                        .split("=", 1)[1])
     common = str((repo / ".git").resolve())
     assert roots[1] == common
-    assert roots[2].startswith(common + "/worktrees/") and len(roots) == 4
+    assert roots[2].startswith(common + "/worktrees/") and len(roots) == 5
 
 
 OWN = dict(TASK, item="aegis-x1")
@@ -446,7 +448,8 @@ def test_task_sandbox_adds_host_declared_scratch_roots(tmp_path, monkeypatch):
     _scratch_file(home, f"# forced build scratch\n{cargo_tmp}\n\n{fixtures}  # guard namespace\n{cargo_tmp}\n")
     args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / "cache")
     roots = json.loads(args[-1].split("=", 1)[1])
-    assert roots == [str(tmp_path / "cache" / "shantytown" / "read-budget-v1"), str(cargo_tmp), str(fixtures)]
+    assert roots == [str(tmp_path / "cache" / "shantytown" / "read-budget-v1"), str(cargo_tmp), str(fixtures),
+                     str(assignment_lock_path(TASK["name"]))]
     assert "danger-full-access" not in " ".join(args)
 
 
@@ -475,3 +478,110 @@ def test_unattended_or_non_task_jobs_never_read_scratch_roots(tmp_path, monkeypa
     assert eph.codex_job_sandbox(TASK, unattended=True, cache_home=tmp_path) is None
     assert eph.codex_job_sandbox(dict(TASK, job="review", repo="a/b", pr=1),
                                  unattended=False, cache_home=tmp_path) is None
+
+
+def test_sandbox_provisions_only_own_capacity_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path / 'operator'))
+    path = assignment_lock_path(TASK['name'])
+    other = assignment_lock_path('other-worker')
+    eph.write_codex_job_sandbox(TASK, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    inode = path.stat().st_ino
+    args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / 'cache')
+    roots = json.loads(next(a.split('=', 1)[1] for a in args
+                            if a.startswith('sandbox_workspace_write.writable_roots=')))
+    assert str(path) in roots
+    assert str(path.parent) not in roots and str(other) not in roots
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    eph.write_codex_job_sandbox(TASK, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    assert path.stat().st_ino == inode
+
+
+def test_real_sandbox_claim_progress_and_comment(tmp_path, monkeypatch):
+    if not _bwrap_ok():
+        pytest.skip('no working Codex sandbox here')
+    import sys
+    monkeypatch.setenv('HOME', str(tmp_path / 'operator'))
+    ws = tmp_path / 'workspace'
+    ws.mkdir()
+    rec = dict(TASK)
+    eph.write_codex_job_sandbox(rec, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    args = eph.codex_job_sandbox(rec, unattended=False, cache_home=tmp_path / 'cache')
+    # Exclude temporary parents so the negative control cannot inherit write
+    # access through /tmp rather than the profile's exact lock-file grant.
+    args += ['-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
+             '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true']
+    script = '''
+from argparse import Namespace
+from pathlib import Path
+from shantytown.files import FilesTracker
+from shantytown import work_item, plate_capacity
+tracker = FilesTracker(Path.cwd() / 'items')
+item = tracker.create('sandbox claim')
+plate_capacity.guard_producers(tracker, lambda *args: None)
+result = work_item.command(Namespace(item=item.id, item_action='update', dry_run=False,
+    assignee=OWNER, status='in_progress'), tracker)
+assert result['result'] == 'verified'
+assert tracker.get(item.id).assignee == OWNER
+assert tracker.get(item.id).status == 'in_progress'
+body = Path('comment.txt')
+body.write_text('sandbox progress verified')
+result = work_item.command(Namespace(item=item.id, item_action='comment', dry_run=False,
+    file=body), tracker)
+assert result['comment'] == 'verified'
+'''.replace('OWNER', repr(rec['name']))
+    base = [_codex(), 'sandbox', *args, '--', sys.executable, '-c', script]
+    fixed = subprocess.run(base, cwd=ws, capture_output=True, text=True, timeout=60)
+    assert fixed.returncode == 0, fixed.stderr
+    own = str(assignment_lock_path(rec['name']))
+    negative = list(base)
+    index = next(i for i, a in enumerate(negative)
+                 if a.startswith('sandbox_workspace_write.writable_roots='))
+    roots = json.loads(negative[index].split('=', 1)[1])
+    negative[index] = 'sandbox_workspace_write.writable_roots=' + json.dumps(
+        [root for root in roots if root != own])
+    failed = subprocess.run(negative, cwd=ws, capture_output=True, text=True, timeout=60)
+    assert failed.returncode != 0
+    assert 'Read-only file system' in failed.stderr, failed.stderr
+
+
+@pytest.mark.parametrize('grant_lock', [False, True])
+def test_profile_claim_and_progress_with_readonly_controller_state(tmp_path, monkeypatch, grant_lock):
+    import errno
+    from argparse import Namespace
+    from shantytown import work_item, plate_capacity
+    from shantytown.files import FilesTracker
+    monkeypatch.setenv('HOME', str(tmp_path / 'operator'))
+    eph.write_codex_job_sandbox(TASK, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / 'cache')
+    roots = json.loads(next(a.split('=', 1)[1] for a in args
+                            if a.startswith('sandbox_workspace_write.writable_roots=')))
+    lock = assignment_lock_path(TASK['name'])
+    if not grant_lock:
+        roots.remove(str(lock))
+    original = Path.open
+    def sandbox_open(path, *args, **kwargs):
+        if path.parent == lock.parent and str(path) not in roots:
+            raise OSError(errno.EROFS, 'Read-only file system', str(path))
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', sandbox_open)
+    tracker = FilesTracker(tmp_path / 'items')
+    item = tracker.create('sandbox claim')
+    plate_capacity.guard_producers(tracker, lambda *args: None)
+    claim = Namespace(item=item.id, item_action='update', dry_run=False,
+                      assignee=TASK['name'], status='in_progress')
+    if not grant_lock:
+        with pytest.raises(OSError, match='Read-only file system'):
+            work_item.command(claim, tracker)
+        assert tracker.get(item.id).assignee is None
+        return
+    assert work_item.command(claim, tracker)['result'] == 'verified'
+    assert tracker.get(item.id).assignee == TASK['name']
+    assert tracker.get(item.id).status == 'in_progress'
+    body = tmp_path / 'comment.txt'
+    body.write_text('sandbox progress verified')
+    assert work_item.command(Namespace(item=item.id, item_action='comment',
+        dry_run=False, file=body), tracker)['comment'] == 'verified'
