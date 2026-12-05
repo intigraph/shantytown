@@ -418,6 +418,12 @@ def plate_reader(tracker: BrTracker, *, require_complete: bool = False, owners=N
 
 
 def _select_plate(tracker, agent, seen, failures, read_ready, warn):
+    annotate = getattr(tracker, 'directive_rows', None)
+    if callable(annotate):
+        seen = annotate(seen)
+    else:
+        from .directive_rank import annotate
+        seen = annotate(seen, None)
     for note in failures:
         (warn or _warn_stderr)(note)
     mine = [
@@ -445,7 +451,7 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
                                         row.get("id", ""), ready_ids, rank=row.get("rank"),
                                         due_at=row.get("due_at"),
                                         created_at=row.get("created_at"),
-                                        lane=row.get("lane")))
+                                        lane=row.get("lane"), directive=bool(row.get("directive_links"))))
     row = mine[0]
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),
                     status=row.get("status", "open"),
