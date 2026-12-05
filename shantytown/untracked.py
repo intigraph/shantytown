@@ -271,13 +271,22 @@ class Governor:
         if fresh and "hooked" in led:
             return bool(led["hooked"])
         try:
-            item = self.plate(me)
+            from .ephemeral import ENDING, LAUNCHING, LIVE, is_ephemeral_name, read
+            # Delegated jobs keep their item on the spawn receipt; the lead can
+            # remain its assignee. Assignment alone falsely pages every such job.
+            rec = read(self.root, me) if is_ephemeral_name(me) else None
+            bound = (rec is not None
+                     and rec.get("name") == me
+                     and rec.get("state") in (LAUNCHING, LIVE, ENDING)
+                     and isinstance(rec.get("item"), str)
+                     and bool(rec["item"].strip()))
+            hooked = bound or self.plate(me) is not None
         except Exception:
             led["read_failed_at"] = now
             return None
         led.pop("read_failed_at", None)
         led["checked_at"] = now
-        led["hooked"] = item is not None
+        led["hooked"] = hooked
         return led["hooked"]
 
     def _escalate(self, me: str, card, strikes: int, elapsed: float) -> Verdict:
