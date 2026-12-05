@@ -581,3 +581,56 @@ def test_forgejo_commit_uses_git_endpoint(bound):
     rec, _, calls, request = bound
     reads.read(dict(rec, forge='forgejo'), 'commit', SHA, request=request)
     assert calls[-1] == 'repos/owner/repo/git/commits/' + SHA
+
+
+def test_large_discovery_prioritizes_red_and_pending(discovery):
+    rec, responses, _, request = discovery
+    jobs = [dict(id=1000 + i, run_id=34, head_sha=SHA, name=f'test-{i}',
+                 status='completed', conclusion='success',
+                 steps=[{'output': 'x' * 20_000}]) for i in range(99)]
+    jobs[-2].update(conclusion='failure')
+    jobs[-1].update(status='queued', conclusion=None)
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': len(jobs), 'jobs': jobs}
+    result = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert [j['id'] for j in result['runs'][0]['jobs']] == [1097, 1098]
+    assert result['truncated'] is True
+    assert result['omitted_successful_jobs'] == 97
+    assert result['complete'] is False
+
+
+def test_large_discovery_many_runs(discovery):
+    rec, responses, _, request = discovery
+    template = responses['repos/owner/repo/actions/runs/34']
+    runs = [dict(template, id=1000 + i, unused='x' * 20_000,
+                 repository=dict(full_name=rec['repo'], unused='x' * 20_000),
+                 head_repository=dict(full_name=rec['repo'], unused='x' * 20_000))
+            for i in range(101)]
+    path = f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100'
+    for page, batch in enumerate((runs[:100], runs[100:]), 1):
+        responses[f'{path}&page={page}'] = {'total_count': len(runs), 'workflow_runs': batch}
+    for i, run in enumerate(runs):
+        job = dict(id=2000 + i, run_id=run['id'], head_sha=SHA, name=f'test-{i}',
+                   status='queued' if i == 100 else 'completed',
+                   conclusion='success' if i < 99 else 'failure')
+        responses[f"repos/owner/repo/actions/runs/{run['id']}/jobs?filter=latest&per_page=100&page=1"] = {
+            'total_count': 1, 'jobs': [job]}
+    result = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert [j['id'] for run in result['runs'] for j in run['jobs']] == [2099, 2100]
+    assert result['truncated'] and result['omitted_successful_jobs'] == 99
+
+
+def test_transport_projects_before_capture(monkeypatch):
+    import sys
+    original = subprocess.Popen
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append(argv)
+        return original([sys.executable, '-c', 'print("{}")'], **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', popen)
+    reads.bounded_get('repos/owner/repo/actions/runs/34/jobs?filter=latest')
+    assert calls[0][-2:] == ['--jq',
+        '{total_count, jobs: [.jobs[] | {id,run_id,head_sha,name,status,conclusion}]}']
+    assert calls[0][:4] == ['gh', 'api', '--method', 'GET']
