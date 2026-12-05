@@ -220,3 +220,87 @@ def test_external_non_repository_declaration_cannot_remove_target(repo):
         'targets': [{'path': str(t), 'repo': str(plain)} for t in targets]}}}))
     sweep(repo)
     assert all(t.is_dir() for t in targets)
+
+
+def test_foreign_process_is_skipped_before_reading_private_state(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    proc = tmp_path / 'proc'
+    foreign = proc / '1'
+    foreign.mkdir(parents=True)
+    original_stat = Path.stat
+    original_iterdir = Path.iterdir
+    def stat(path, *args, **kwargs):
+        if path == foreign:
+            return SimpleNamespace(st_uid=os.getuid() + 1)
+        return original_stat(path, *args, **kwargs)
+    def iterdir(path):
+        if path == foreign / 'fd':
+            pytest.fail('foreign descriptors must not be inspected')
+        return original_iterdir(path)
+    def readlink(path):
+        pytest.fail('foreign cwd must not be inspected')
+    monkeypatch.setattr(Path, 'stat', stat)
+    monkeypatch.setattr(Path, 'iterdir', iterdir)
+    monkeypatch.setattr(os, 'readlink', readlink)
+    assert c.in_use(tmp_path / 'target', proc) is False
+
+
+def test_unreadable_own_process_remains_unknown(tmp_path, monkeypatch):
+    proc = tmp_path / 'proc'
+    own = proc / '123'
+    (own / 'fd').mkdir(parents=True)
+    original = Path.iterdir
+    def denied(path):
+        if path == own / 'fd':
+            raise PermissionError('own process state unavailable')
+        return original(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    assert c.in_use(tmp_path / 'target', proc) is None
+
+
+def test_unreadable_process_owner_remains_unknown(tmp_path, monkeypatch):
+    proc = tmp_path / 'proc'
+    process = proc / '123'
+    process.mkdir(parents=True)
+    original = Path.stat
+    def denied(path, *args, **kwargs):
+        if path == process:
+            raise PermissionError('ownership unavailable')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'stat', denied)
+    assert c.in_use(tmp_path / 'target', proc) is None
+
+
+def test_live_worktree_process_is_in_use_and_preserved(repo):
+    import sys
+    root, _, tree = repo
+    process = subprocess.Popen(
+        [sys.executable, '-c',
+         "import sys; print('ready', flush=True); sys.stdin.read()"],
+        cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert process.stdout.readline().strip() == 'ready'
+        assert c.in_use(tree) is True
+        c.cleanup(root, 'worker', [tree], trigger='ephemeral', log=lambda s: None)
+        assert tree.is_dir()
+    finally:
+        process.communicate(timeout=10)
+
+
+def test_unreadable_owned_process_does_not_hide_known_use(tmp_path, monkeypatch):
+    proc = tmp_path / 'proc'
+    denied = proc / '123'
+    visible = proc / '456'
+    (denied / 'fd').mkdir(parents=True)
+    (visible / 'fd').mkdir(parents=True)
+    target = tmp_path / 'target'
+    (visible / 'cwd').symlink_to(target)
+    original = Path.iterdir
+    def entries(path):
+        if path == proc:
+            return iter((denied, visible))
+        if path == denied / 'fd':
+            raise PermissionError('own process state unavailable')
+        return original(path)
+    monkeypatch.setattr(Path, 'iterdir', entries)
+    assert c.in_use(target, proc) is True

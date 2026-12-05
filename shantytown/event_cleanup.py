@@ -54,13 +54,18 @@ def allocated(path):
 
 
 def in_use(path, proc=Path('/proc')):
-    """True/False/None: cwd and open-fd proof, not a process-name guess."""
+    """Check this executor's processes; unreadable own state stays UNKNOWN."""
     if not proc.is_dir():
         return None
+    unknown = False
     for process in proc.iterdir():
         if not process.name.isdecimal():
             continue
         try:
+            # Crew/job processes share the executor's uid. Foreign processes
+            # may be hidden by procfs and do not establish use of our trees.
+            if process.stat().st_uid != os.getuid():
+                continue
             links = [process / 'cwd', *(process / 'fd').iterdir()]
             for link in links:
                 try:
@@ -72,8 +77,8 @@ def in_use(path, proc=Path('/proc')):
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
-            return None
-    return False
+            unknown = True
+    return None if unknown else False
 
 
 def ignored_directories(tree, run=git):
