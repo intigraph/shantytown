@@ -217,11 +217,11 @@ def test_progress_and_comment_need_no_controller_capacity_lock(tmp_path, monkeyp
     plate_capacity.guard_producers(tracker, lambda *args: None)
     def readonly(*args, **kwargs):
         raise OSError(30, 'Read-only file system')
-    monkeypatch.setattr(plate_capacity, 'assignment_lock', readonly)
+    assert not hasattr(plate_capacity, 'assignment_lock')
     work_item.command(args(item.id, 'update', status='in_progress'), tracker)
     body = tmp_path / 'comment.txt'
     body.write_text('progress observed')
     work_item.command(args(item.id, 'comment', file=body), tracker)
     assert tracker.get(item.id).status == 'in_progress'
-    with pytest.raises(OSError):
-        work_item.command(args(item.id, 'update', assignee='another'), tracker)
+    work_item.command(args(item.id, 'update', assignee='another'), tracker)
+    assert tracker.get(item.id).assignee == 'another'

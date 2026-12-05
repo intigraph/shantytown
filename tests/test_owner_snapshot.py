@@ -63,7 +63,7 @@ def test_old_snapshot_still_refuses():
     age_snapshot(tracker, 'worker', owner_snapshot.MAX_AGE + 30)
     tracker.answer = busy()
     with pytest.raises(CapacityUnknown, match='plate size UNKNOWN'):
-        ensure_room(tracker, 'worker')
+        size(tracker, 'worker')
 
 
 def test_non_transient_failure_never_uses_the_snapshot():
@@ -72,7 +72,7 @@ def test_non_transient_failure_never_uses_the_snapshot():
     size(tracker, 'worker')
     tracker.answer = Answer.capped([], how='owner scope', caveat='truncated')
     with pytest.raises(CapacityUnknown, match='truncated'):
-        ensure_room(tracker, 'worker')
+        size(tracker, 'worker')
 
 
 def test_snapshot_from_another_store_is_not_used():
@@ -82,16 +82,16 @@ def test_snapshot_from_another_store_is_not_used():
     other = Tracker(graph='https://seeds.local/project/other')
     other.answer = busy()
     with pytest.raises(CapacityUnknown):
-        ensure_room(other, 'worker')
+        size(other, 'worker')
 
 
-def test_a_full_snapshot_still_enforces_the_cap():
+def test_a_full_snapshot_warns_and_continues(capsys):
     tracker = Tracker()
     tracker.answer = Answer.complete_read([row(n) for n in range(10)], how='live')
     size(tracker, 'worker')
     tracker.answer = busy()
-    with pytest.raises(PlateFull, match='10/10'):
-        ensure_room(tracker, 'worker')
+    ensure_room(tracker, 'worker')
+    assert 'plate full (10/10)' in capsys.readouterr().err
 
 
 def test_a_successful_read_always_wins_over_the_snapshot():
@@ -110,7 +110,7 @@ def test_tracker_without_store_proof_keeps_refusing():
         def capacity_rows(self, owner):
             return self.answer
     with pytest.raises(CapacityUnknown):
-        ensure_room(Plain(), 'worker')
+        size(Plain(), 'worker')
 
 
 @pytest.mark.parametrize('text,expected', [

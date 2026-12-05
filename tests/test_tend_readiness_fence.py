@@ -92,7 +92,6 @@ def test_candidate_scan_obeys_the_stale_rollback(monkeypatch):
 def test_claim_readiness_proof_is_exact_even_inside_stale_ok(monkeypatch):
     seen = []
     tracker = _tracker(monkeypatch, seen)
-    monkeypatch.setattr(plate_capacity, "assignment_lock", lambda *args: nullcontext())
     monkeypatch.setattr(plate_capacity, "ensure_room", lambda *args, **kwargs: None)
     row = dict(_row("ready"), assignee=None, revision=2)
     tracker._bd_for = lambda *args: SimpleNamespace(returncode=4)

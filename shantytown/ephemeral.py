@@ -1720,8 +1720,6 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
         roots.extend(writable_files(rec.get("workspace"), rec.get("writable_tracked", [])))
     except (ValueError, OSError) as exc:
         raise Refused(str(exc)) from exc
-    from .plate_capacity import assignment_lock_dir
-    roots.append(str(assignment_lock_dir(rec['name'])))
     args = ["-c", 'sandbox_mode="workspace-write"',
             "-c", "sandbox_workspace_write.network_access=true",
             "-c", "sandbox_workspace_write.writable_roots=" + json.dumps(roots)]
@@ -2012,17 +2010,6 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
     args = codex_job_sandbox(rec, unattended=unattended, cache_home=cache_home)
     if args is None:
         return None
-    # Bind the existing owner lock inode, never a job-local replacement that
-    # would stop serializing admission against controller processes.
-    from .plate_capacity import assignment_lock_path
-    lock_path = assignment_lock_path(rec['name'])
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if lock_path.parent.is_symlink():
-        raise Refused('owner capacity lock directory is a symlink')
-    if lock_path.is_symlink():
-        raise Refused('owner capacity lock is a symlink')
-    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
     cache = Path(cache_home or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     (cache / "shantytown" / "read-budget-v1").mkdir(mode=0o700, parents=True, exist_ok=True)
     if env := codex_job_tool_env(rec):

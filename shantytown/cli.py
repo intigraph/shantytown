@@ -10297,15 +10297,10 @@ def _cmd_task(a) -> int:
                 audit=FeedAudit(Path(a.root)), dry_run=a.dry_run) or None
         except ValueError as error:
             queue_refused = str(error)
-    from .plate_capacity import (ensure_room, assignment_lock, PlateFull,
-                                 CapacityUnknown)
+    from .plate_capacity import ensure_room
     if a.dry_run:
         if a.assignee:
-            try:
-                ensure_room(_tracker(a), a.assignee)
-            except (PlateFull, CapacityUnknown) as error:
-                print(f"  refused: {error}", file=sys.stderr)
-                return REFUSED
+            ensure_room(_tracker(a), a.assignee)
         if queue_refused:
             print(f"  would refuse assignment: {queue_refused}; would create unassigned",
                   file=sys.stderr)
@@ -10335,31 +10330,23 @@ def _cmd_task(a) -> int:
                 message = "advisory skipped: unexpected advisory failure"
             if message:
                 print(message, file=sys.stderr)
-        refused = None
-        with assignment_lock(tracker, a.assignee):
-            if a.assignee:
-                try:
-                    ensure_room(tracker, a.assignee)
-                except PlateFull as error:
-                    refused = str(error)
-                except CapacityUnknown as error:
-                    print(f"  refused: {error}", file=sys.stderr)
-                    return REFUSED
-            deferred_owner = queue_refused is not None or queue_override is not None
-            fields = {"assignee": None if refused or deferred_owner else a.assignee}
-            description = getattr(a, "description", None)
-            if description is not None:
-                fields["description"] = description
-            if overrides:
-                from .sd import SdTracker
-                if not isinstance(tracker, SdTracker):
-                    print("  refused: duplicate overrides require the Seeds intake gate", file=sys.stderr)
-                    return REFUSED
-                fields["new_despite"] = overrides
-                fields["because"] = because
-            if due:
-                fields["due_at"] = due
-            item = tracker.create(title, **fields)
+        if a.assignee:
+            ensure_room(tracker, a.assignee)
+        deferred_owner = queue_refused is not None or queue_override is not None
+        fields = {"assignee": None if deferred_owner else a.assignee}
+        description = getattr(a, "description", None)
+        if description is not None:
+            fields["description"] = description
+        if overrides:
+            from .sd import SdTracker
+            if not isinstance(tracker, SdTracker):
+                print("  refused: duplicate overrides require the Seeds intake gate", file=sys.stderr)
+                return REFUSED
+            fields["new_despite"] = overrides
+            fields["because"] = because
+        if due:
+            fields["due_at"] = due
+        item = tracker.create(title, **fields)
     except CreateRefused as e:
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
@@ -10384,9 +10371,6 @@ def _cmd_task(a) -> int:
         except operator_capture.CaptureRefused as error:
             print(f"  {item.id} CREATED; directive link refused: {error}", file=sys.stderr)
             directive_rc = REFUSED
-    if refused:
-        print(f"  refused assignment: {refused}; created {item.id} unassigned", file=sys.stderr)
-        return REFUSED
     if queue_plan is not None:
         try:
             queue_plan = stage(tracker, item, queue_plan)
