@@ -2152,7 +2152,9 @@ worktree teardown entries. It does not delete branches.
 digest-pinned Shuttle start and folds its exported transition history. The next
 step must name the packaged `st:review` performer. The bound `focus` is a
 Camayoc GitHubPullRequest: its repository and number select the current GitHub
-PR, whose exact head must match the latest graph observation. The PR body must
+PR, whose exact head must match the latest graph observation. Conflicting heads
+at the latest timestamp refuse, including when duplicate observations exist.
+The PR body must
 have exactly one `Bead: <item>` line, as in the existing PR binding contract.
 Explicit job/item/repo/PR/head flags must agree with this derivation.
 
