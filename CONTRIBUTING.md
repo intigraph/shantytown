@@ -163,3 +163,9 @@ intentionally needs longer must declare `@pytest.mark.timeout(seconds)` explicit
 The two-peer slow push-hook control uses 180 seconds because each peer runs a
 61-second hook.
 Every workflow job has a wall-clock limit, so a hung child cannot hold CI forever.
+
+Autouse isolation guards allocate one private random directory per test, with
+separate children for each guarded resource. Avoid numbered session-directory
+allocation in these guards: scanning all earlier directories on every test makes
+the serial whole-suite setup grow quadratically. Guard paths must remain fresh
+for every test.
