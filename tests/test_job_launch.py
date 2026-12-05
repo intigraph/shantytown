@@ -315,6 +315,8 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     import resource
     monkeypatch.setattr(jobs.sys, 'platform', platform)
     events = []
+    from shantytown import credentials
+    monkeypatch.setattr(credentials, 'protected_payloads', lambda spec: {})
     current = dict(uid=0, gid=0, groups=[0])
     monkeypatch.setattr(jobs.os, 'setgroups', lambda value: (events.append('groups'), current.update(groups=value)))
     monkeypatch.setattr(jobs.os, 'setgid', lambda value: (events.append('gid'), current.update(gid=value)))

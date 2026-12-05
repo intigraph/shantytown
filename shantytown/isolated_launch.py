@@ -53,7 +53,7 @@ def wrap(card, launch, root=None):
         home=row['home'],principal=row['principal'],
         forbidden_env_prefixes=(load(root) if root is not None else Config()).launch_forbidden_env_prefixes,env={'PATH':'/usr/local/bin:/usr/bin:/bin'})
 
-def execute(card, launch, environment):
+def execute(card, launch, environment, *, credential_keys=()):
     """Resolve policy before dropping identity; secrets travel only via execve env."""
     from . import actor_identity
     from .job_forgejo_auth import AUTH_KEYS
@@ -64,7 +64,7 @@ def execute(card, launch, environment):
         # env -i would discard the resolved credential; its argv assignments would
         # expose it. Build the same restricted environment in memory instead.
         env = {k: v for k, v in environment.items()
-               if k in ('LANG', 'LC_ALL', 'TERM', *AUTH_KEYS)}
+               if k in ('LANG', 'LC_ALL', 'TERM', *AUTH_KEYS, *credential_keys)}
         env.update(PATH='/usr/local/bin:/usr/bin:/bin', HOME=row['home'],
                    USER='crew-' + row['principal'], SHANTY_AGENT=row['principal'])
         env.update(actor_identity.config_environment(row))

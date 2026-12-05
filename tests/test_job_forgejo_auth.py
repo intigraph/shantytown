@@ -44,7 +44,7 @@ def test_no_job_reference_requires_delivered_host_file(tmp_path, monkeypatch):
     rec = setup(tmp_path, None)
     env = auth.environment(tmp_path, rec, environ={}, run=lambda *a, **k: pytest.fail('resolver called'))
     monkeypatch.setenv('HOME', str(tmp_path))
-    with pytest.raises(forgejo_auth.CredentialError, match=r'\.forgejo_token'):
+    with pytest.raises(forgejo_auth.CredentialError, match='SHANTY_FORGE_TOKEN'):
         forgejo_auth.token(env)
 
 

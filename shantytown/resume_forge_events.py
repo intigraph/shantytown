@@ -69,12 +69,6 @@ class Reader:
             raise ValueError('forge URL must not contain credentials')
         from .forgejo_auth import token as read_token
         token = read_token()
-        if not token and forge_value('TOKEN_FILE', os.environ):
-            raise ValueError('SHANTY_FORGE_TOKEN_FILE contains no credential')
-        if not token:
-            token = Path(os.environ.get('FORGEJO_TOKEN_FILE', '~/.forgejo_token')).expanduser().read_text().strip()
-        if not token:
-            raise ValueError('forge credential is unavailable')
         req = urllib.request.Request(base.rstrip('/') + '/api/v1/repos/' + repo + '/' + path,
                                      method='GET', headers={'Accept': 'application/json',
                                                           'Authorization': 'Bearer ' + token})

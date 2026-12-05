@@ -151,7 +151,8 @@ connect Quipu, Seeds, Bobbin or Yupana, see
   current state.
 
 Installing Shantytown gives agents no credentials and changes no approval
-settings. Review both before you leave a crew unattended.
+settings. Review both before you leave a crew unattended. Operators can configure
+[generic credential delivery](docs/credentials.md) for crew and job launches.
 
 ## What's next
 

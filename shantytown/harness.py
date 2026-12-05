@@ -1091,6 +1091,14 @@ class CodexHarness:
         # present, wired, and inert, which is the failure this repo keeps
         # naming. An agent whose stop events vanish is the aegis-nipg incident.
         flags = "--dangerously-bypass-hook-trust"
+        from .config import load as load_launch_config
+        from .ephemeral import is_ephemeral_name
+        credential_target = 'jobs' if is_ephemeral_name(card.name) else 'crew'
+        has_delivered_credentials = bool(root and any(
+            credential_target in row['to'] for row in load_launch_config(root).credentials))
+        capture_flags = (' -c features.shell_snapshot=false -c features.shell_snapshot_v2=false'
+                         if has_delivered_credentials else '')
+        flags += capture_flags
         # A bound job has no human to answer approval (aegis-8et). Tighten
         # approval only; keep its sandbox and exact command rules unchanged.
         # Use the controller ledger, not a name prefix as job authority.
@@ -1281,7 +1289,7 @@ class CodexHarness:
                 f"env -u TMUX_PANE -u SHANTY_MODEL {credential_options}{identity_env}"
                 f"{codex_mod().HOME_VAR}={daemon_home} "
                 "codex remote-control start "
-                f"{daemon_sandbox}"
+                f"{daemon_sandbox}{capture_flags + ' ' if capture_flags else ''}"
                 "--json"
             )
             stop = (

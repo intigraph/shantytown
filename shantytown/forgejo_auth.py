@@ -17,13 +17,16 @@ def token(environ=None):
     if forge_value('AUTH_ERROR', env):
         raise CredentialError('Forgejo PR authentication unavailable: forge_token_ref resolution failed')
     if value := forge_value('TOKEN', env):
+        value = value.rstrip('\r\n')
+        if not value or any(c in value for c in '\r\n\0'):
+            raise CredentialError('SHANTY_FORGE_TOKEN must contain a nonempty single-line token')
         return value
     explicit = forge_value('TOKEN_FILE', env)
-    # Crew commands have no job wrapper to project the delivered host reference.
-    # Resolve the file here; values stay in process memory and out of launch argv.
-    home = Path(env.get('HOME') or Path.home())
-    path = Path(explicit).expanduser() if explicit else home / '.forgejo_token'
-    reference = 'SHANTY_FORGE_TOKEN_FILE' if explicit else str(path)
+    if not explicit:
+        raise CredentialError('Forgejo PR authentication unavailable: set SHANTY_FORGE_TOKEN '
+                              'or SHANTY_FORGE_TOKEN_FILE')
+    path = Path(explicit).expanduser()
+    reference = 'SHANTY_FORGE_TOKEN_FILE'
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd) as stream:
