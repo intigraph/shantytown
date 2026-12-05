@@ -563,6 +563,12 @@ def _read_back_created(api, repo, candidate, checkout=None):
             matches = []
             for number in numbers:
                 detail = api(f"repos/{repo}/pulls/{number}")
+                if isinstance(detail, dict):
+                    # Forgejo's browser origin can differ from its configured
+                    # API origin. Do not trust or follow the response's URL:
+                    # construct the link on our bound origin, then require all
+                    # repository, branch and exact revision proofs below.
+                    detail = {**detail, "html_url": f"{api.base}/{repo}/pulls/{number}"}
                 if (_created_matches(detail, repo, candidate, api)
                         and detail.get("state") == "open"
                         and detail["head"].get("ref") == candidate["head_ref"]

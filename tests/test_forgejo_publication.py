@@ -31,6 +31,40 @@ class Forgejo(p.ForgejoAPI):
         return self.world(path)
 
 
+@pytest.mark.parametrize('lost', [False, True])
+@pytest.mark.parametrize('fault', [None, 'repo', 'head', 'ref', 'base', 'base-sha'])
+def test_browser_url_is_not_the_configured_api_origin(candidate, lost, fault):
+    class BrowserURLForge(Forgejo):
+        def __call__(self, path, body=None):
+            result = super().__call__(path, body)
+            if body is not None:
+                self.world.rows[0]['html_url'] = f'https://browser.example:8443/{REPO}/pulls/99'
+                row = self.world.rows[0]
+                if fault == 'repo':
+                    row['head']['repo']['full_name'] = 'other/repo'
+                elif fault == 'head':
+                    row['head']['sha'] = 'c' * 40
+                elif fault == 'ref':
+                    row['head']['ref'] = 'other'
+                elif fault == 'base':
+                    row['base']['ref'] = 'other'
+                elif fault == 'base-sha':
+                    row['base']['sha'] = 'c' * 40
+                if lost:
+                    raise p.Refused('lost reply')
+            return result
+
+    api = BrowserURLForge()
+    if fault:
+        with pytest.raises(p.Indeterminate):
+            p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+    else:
+        result = p.run('.', REPO, 'main', 'project-new', 'Body', 'Title', [], create=True, api=api)
+        assert result['created'] == f'{api.base}/{REPO}/pulls/99'
+        assert result['candidate']['head'] == HEAD
+    assert len(api.world.writes) == 1
+
+
 @pytest.mark.parametrize('aliased', [False, True])
 def test_routes_origin_to_forgejo_before_github(monkeypatch, candidate, aliased):
     if aliased:
