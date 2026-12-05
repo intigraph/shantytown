@@ -41,7 +41,7 @@ def test_forgejo_own_pr_reads(job):
     with pytest.raises(eph.Refused, match='binding'):
         job_reads.read(rec, 'pr', request=lambda path: json.dumps(foreign))
     with pytest.raises(eph.Refused, match='action-run'):
-        job_reads.read(rec, 'ci-runs', SHA, request=lambda path: pytest.fail(path))
+        job_reads.read(rec, 'ci-run', '1', request=lambda path: pytest.fail(path))
 
 
 @pytest.mark.parametrize('bad', ['pending', 'failure', 'empty', 'head', 'hold', 'fork'])
