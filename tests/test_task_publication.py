@@ -113,7 +113,8 @@ def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
     from shantytown import cli
     from test_ephemeral import _st
     root, _, launched = store
-    _, _, info, _, _, _, _ = repair
+    _, _, info, _, _, remote, _ = repair
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
                         if path == 'repos/o/n' else info)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
@@ -380,6 +381,7 @@ def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeyp
     from test_ephemeral import _st
     root, _, launched = store
     _, head, info, run, calls, remote, _ = repair
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     link = 'Repair https://github.com/o/n/pull/7'
     def context(a, item):
         a._spawn_item_snapshot = SimpleNamespace(description=link if source == 'description' else '', notes='')
