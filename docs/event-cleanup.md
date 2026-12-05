@@ -24,8 +24,9 @@ do not establish either identity.
 For another unreadable owned process, executable identity determines whether it
 blocks cleanup: `git`, `codex`, `claude`, `node`, `python` (including versioned
 interpreters), `cargo`, `rustc`, `sd` and `st` retain UNKNOWN/KEEP. A readable
-executable outside those crew tools does not block. Unreadable executable identity
-still retains UNKNOWN/KEEP. A known live cwd or open descriptor always establishes
+executable outside those crew tools does not block. An owned PID whose executable
+cannot be identified also does not block: lack of identity is not evidence of crew
+activity. Unreadable ownership still retains storage. A known live cwd or open descriptor always establishes
 use before this fallback, and keeps the target.
 
 

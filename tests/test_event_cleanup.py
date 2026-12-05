@@ -245,9 +245,10 @@ def test_foreign_process_is_skipped_before_reading_private_state(tmp_path, monke
     assert c.in_use(tmp_path / 'target', proc) is False
 
 
-def test_unreadable_own_process_remains_unknown(tmp_path, monkeypatch):
+def test_unreadable_own_crew_process_remains_unknown(tmp_path, monkeypatch):
     proc = tmp_path / 'proc'
     own = proc / '123'
+    monkeypatch.setattr(c, 'process_exe', lambda process: Path('/usr/bin/python3'))
     (own / 'fd').mkdir(parents=True)
     original = Path.iterdir
     def denied(path):
@@ -318,6 +319,7 @@ def test_only_exact_user_manager_is_exempt_from_unreadable_state(tmp_path, monke
                         456 if case == 'wrong-mainpid' else 123, raising=False)
     original_iter = Path.iterdir
     original_read = Path.read_text
+    monkeypatch.setattr(c, 'process_exe', lambda process: Path('/usr/bin/python3'))
     def denied(path):
         if path == manager / 'fd':
             if case == 'exact':
@@ -338,6 +340,7 @@ def test_non_manager_owned_denial_still_retains_folder(repo, monkeypatch):
     _, _, tree = repo
     proc = tree.parent / 'proc'
     other = proc / '456'
+    monkeypatch.setattr(c, 'process_exe', lambda process: Path('/usr/bin/python3'))
     other.mkdir(parents=True)
     monkeypatch.setattr(c, 'user_manager_pid', lambda: 123, raising=False)
     original = Path.iterdir
@@ -374,7 +377,7 @@ def test_user_manager_lookup_failure_is_unknown(monkeypatch, error):
 
 @pytest.mark.parametrize('case,expected', [('zombie', False), ('sd-pam', False), ('ssh-agent', False),
     ('steam', False), ('name-only-agent', None), ('sd-pam-wrong-parent', None),
-    ('steam-prefix', None), ('fourth-noncrew', False), ('fourth-crew', None), ('unknown-exe', None), ('fourth-noncrew-in-use', True)])
+    ('steam-prefix', None), ('fourth-noncrew', False), ('fourth-crew', None), ('unknown-exe', False), ('fourth-noncrew-in-use', True)])
 def test_unreadable_owned_process_ruling(tmp_path, monkeypatch, case, expected):
     proc = tmp_path / 'proc'
     process = proc / '456'
@@ -392,6 +395,7 @@ def test_unreadable_owned_process_ruling(tmp_path, monkeypatch, case, expected):
     monkeypatch.setattr(c, 'user_manager_pid', lambda: 123)
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
     paths = {'ssh-agent': '/usr/bin/ssh-agent', 'name-only-agent': '/tmp/python',
+             'sd-pam-wrong-parent': '/usr/bin/python3',
              'steam': str(tmp_path / '.local/share/Steam/ubuntu12_32/steam'),
              'steam-prefix': str(tmp_path / '.local/share/Steam-other/python'),
              'fourth-noncrew': '/usr/bin/ordinary-app', 'fourth-crew': '/usr/bin/python3.14',
@@ -456,3 +460,22 @@ def test_known_descriptor_use_survives_other_unreadable_links(tmp_path, monkeypa
         return original(path)
     monkeypatch.setattr(os, 'readlink', link)
     assert c.in_use(target, proc) is True
+
+
+@pytest.mark.parametrize('known_use', [None, 'cwd', 'fd/4'])
+def test_unidentifiable_owned_pid_only_blocks_known_target_use(tmp_path, monkeypatch, known_use):
+    proc = tmp_path / 'proc'
+    process = proc / '456'
+    (process / 'fd').mkdir(parents=True)
+    target = tmp_path / 'target'
+    if known_use:
+        (process / known_use).symlink_to(target)
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: None)
+    original = os.readlink
+    def readlink(path):
+        if path in (process / 'exe', process / 'fd/3'):
+            raise PermissionError('non-dumpable process')
+        return original(path)
+    (process / 'fd/3').touch()
+    monkeypatch.setattr(os, 'readlink', readlink)
+    assert c.in_use(target, proc) is bool(known_use)
