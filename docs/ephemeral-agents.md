@@ -1761,7 +1761,9 @@ the body is never typed again to recover an ambiguous submission.
 
 An unverified startup also records `submission_unverified` in the job ledger
 before teardown: a credential-redacted pane tail limited to 4096 UTF-8 bytes,
-`ms_since_spawn`, and `readiness_marker_seen` (the Codex composer/footer frame).
+`ms_since_spawn`, `prompt_chars` and `prompt_bytes` (the attributed submission
+body in characters and UTF-8 bytes), and `readiness_marker_seen` (the Codex
+composer/footer frame).
 Unavailable observations remain null, with capture errors recorded by type.
 Diagnostic storage errors warn without replacing the original delivery failure.
 
