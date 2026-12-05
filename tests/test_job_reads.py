@@ -602,7 +602,10 @@ def test_large_discovery_prioritizes_red_and_pending(discovery):
 def test_large_discovery_many_runs(discovery):
     rec, responses, _, request = discovery
     template = responses['repos/owner/repo/actions/runs/34']
-    runs = [dict(template, id=1000 + i, unused='x' * 20_000) for i in range(101)]
+    runs = [dict(template, id=1000 + i, unused='x' * 20_000,
+                 repository=dict(full_name=rec['repo'], unused='x' * 20_000),
+                 head_repository=dict(full_name=rec['repo'], unused='x' * 20_000))
+            for i in range(101)]
     path = f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100'
     for page, batch in enumerate((runs[:100], runs[100:]), 1):
         responses[f'{path}&page={page}'] = {'total_count': len(runs), 'workflow_runs': batch}

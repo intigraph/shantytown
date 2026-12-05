@@ -280,9 +280,19 @@ def project_metadata(path, raw):
         return raw
     if not isinstance(body, dict) or not isinstance(body.get(key), list):
         return raw
-    return json.dumps({'total_count': body.get('total_count'), key: [
-        {field: row.get(field) for field in fields} if isinstance(row, dict) else row
-        for row in body[key]]})
+    rows = []
+    for row in body[key]:
+        if isinstance(row, dict):
+            row = {field: row.get(field) for field in fields}
+            for field in ('repository', 'head_repository'):
+                if isinstance(row.get(field), dict):
+                    row[field] = {'full_name': row[field].get('full_name')}
+            if isinstance(row.get('pull_requests'), list):
+                row['pull_requests'] = [
+                    {'number': pr.get('number')} if isinstance(pr, dict) else pr
+                    for pr in row['pull_requests']]
+        rows.append(row)
+    return json.dumps({'total_count': body.get('total_count'), key: rows})
 
 
 def bounded_get(path):
@@ -332,7 +342,12 @@ def _bounded_attempt(path, deadline, kind):
     key, fields = metadata_fields(path)
     if key:
         # Project before stdout capture so verbose steps cannot exhaust the pipe cap.
-        projection = '{total_count, ' + key + ': [.' + key + '[] | {' + ','.join(fields) + '}]}'
+        selected = ','.join(fields)
+        if key == 'workflow_runs':
+            selected = selected.replace('head_repository', 'head_repository: (.head_repository | {full_name})')
+            selected = selected.replace(',repository,', ',repository: (.repository | {full_name}),')
+            selected = selected.replace('pull_requests', 'pull_requests: [.pull_requests[] | {number}]')
+        projection = '{total_count, ' + key + ': [.' + key + '[] | {' + selected + '}]}'
         argv.extend(['--jq', projection])
     try:
         child = subprocess.Popen(argv,
