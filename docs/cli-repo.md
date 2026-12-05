@@ -99,6 +99,14 @@ still refuses; recovery never creates another PR or substitutes a job branch.
 Triage jobs must publish tested commits before reporting and quote any publication
 refusal in a blocked report.
 
+The supervisor verifies a job's receipt against its launch-bound PR branch, or
+the actual tested local branch when no launch binding exists. It never assumes
+the source still uses the initial `wt/<job>` name. The repository, PR, remote
+branch and commit must match the receipt, and local HEAD must be the tested
+commit. A refused receipt remains unverified and its reason stays in the result;
+it does not prevent recording that result, ending the workflow or scheduling
+teardown.
+
 ```sh
 st repo pr example/project --checkout /path/to/own/worktree --bead project-abc
 st repo pr example/project --checkout /path/to/own/worktree --bead project-abc \

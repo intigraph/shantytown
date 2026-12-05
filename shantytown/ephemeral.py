@@ -3890,7 +3890,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     try:
         if note := merge(root, name):
             summary = (summary + "\n" + note).strip()
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
         summary += "\npublication receipt retained: " + str(error)[:180]
     rec = record_result(root, name, verdict, summary, cause, now)
     # The run ends on the RECORDED result: a second ending keeps the first story.
