@@ -165,7 +165,15 @@ and independent review requirements remain on the merge path.
 
 `st repo pr` selects GitHub or self-hosted forge from the checkout's origin before any
 API lookup. The self-hosted forge adapter uses `/api/v1` on that host, with `SHANTY_FORGE_URL` and
-`SHANTY_FORGE_TOKEN` as in the existing self-hosted forge adapter.
+`SHANTY_FORGE_TOKEN` as in the existing self-hosted forge adapter. Without an
+explicit token, it reads `SHANTY_FORGE_TOKEN_FILE`, then the delivered
+`~/.forgejo_token` when no token-file reference is configured. The file must be a
+readable 0600 regular file containing a nonempty single-line token; symlinks are
+refused. An unavailable reference refuses before HTTP and names the missing
+reference without exposing its value. An explicit file failure or a job's
+`forge_token_ref` resolution failure never falls back to another credential.
+Crew commands and jobs use this same API credential resolver; jobs with a
+configured reference continue to receive their token through the launch wrapper.
 `SHANTY_FORGE_HOST_ALIASES` optionally lists comma-separated exact origin
 hostnames allowed alongside the configured API hostname. Matches ignore case;
 wildcards, ports, URLs and empty entries are refused. An unset or empty list

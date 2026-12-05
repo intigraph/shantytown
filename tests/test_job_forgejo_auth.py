@@ -40,10 +40,12 @@ def test_configuration_accepts_references(tmp_path, ref):
     assert config._ephemeral(tmp_path, {'forge_token_ref': ref}).forge_token_ref == ref
 
 
-def test_no_reference_is_anonymous(tmp_path):
+def test_no_job_reference_requires_delivered_host_file(tmp_path, monkeypatch):
     rec = setup(tmp_path, None)
     env = auth.environment(tmp_path, rec, environ={}, run=lambda *a, **k: pytest.fail('resolver called'))
-    assert forgejo_auth.token(env) == ''
+    monkeypatch.setenv('HOME', str(tmp_path))
+    with pytest.raises(forgejo_auth.CredentialError, match=r'\.forgejo_token'):
+        forgejo_auth.token(env)
 
 
 def test_concurrent_jobs_and_capture_boundaries(tmp_path, monkeypatch):
