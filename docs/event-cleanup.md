@@ -15,6 +15,10 @@ owned by the cleanup executor's uid, which also owns the crew/job processes.
 Foreign-owned PID entries are skipped before reading cwd or file descriptors.
 Unreadable ownership or incomplete visibility into an owned process is UNKNOWN
 and retains storage; restricted foreign processes do not block reclamation.
+The sole owned-process exemption is the per-user systemd manager: its PID must
+match the system manager's `user@$UID.service` MainPID, its comm must be
+`systemd`, its parent PID must be 1, and its UID must equal the executor's. An
+unavailable lookup or incomplete identity never exempts an unreadable process.
 
 Optional `cleanup.json` in the st state root declares exact external Cargo
 paths and explicit keep paths per agent. No shared build directory is scanned

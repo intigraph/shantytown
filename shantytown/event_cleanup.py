@@ -53,11 +53,40 @@ def allocated(path):
     return total
 
 
+def user_manager_pid():
+    """The system manager's identity for our user supervisor, or UNKNOWN."""
+    try:
+        result = subprocess.run(
+            ['systemctl', 'show', f'user@{os.getuid()}.service', '--property=MainPID', '--value'],
+            capture_output=True, text=True, timeout=5)
+        value = result.stdout.strip()
+        return int(value) if result.returncode == 0 and value.isascii() and value.isdecimal() and int(value) > 1 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def is_user_manager(process, manager):
+    """Only the exact systemd user supervisor cannot hold job worktree state.
+
+    Its uid is checked by the caller before this exemption. Any incomplete or
+    changed identity goes through the ordinary private-state check instead.
+    """
+    if manager is None or process.name != str(manager):
+        return False
+    try:
+        parents = [line.split() for line in (process / 'status').read_text().splitlines()
+                   if line.startswith('PPid:')]
+        return (process / 'comm').read_text().strip() == 'systemd' and parents == [['PPid:', '1']]
+    except OSError:
+        return False
+
+
 def in_use(path, proc=Path('/proc')):
     """Check this executor's processes; unreadable own state stays UNKNOWN."""
     if not proc.is_dir():
         return None
     unknown = False
+    manager = user_manager_pid()
     for process in proc.iterdir():
         if not process.name.isdecimal():
             continue
@@ -65,6 +94,8 @@ def in_use(path, proc=Path('/proc')):
             # Crew/job processes share the executor's uid. Foreign processes
             # may be hidden by procfs and do not establish use of our trees.
             if process.stat().st_uid != os.getuid():
+                continue
+            if is_user_manager(process, manager):
                 continue
             links = [process / 'cwd', *(process / 'fd').iterdir()]
             for link in links:
