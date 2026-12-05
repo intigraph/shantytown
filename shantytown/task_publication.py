@@ -173,7 +173,7 @@ def publish(rec, head, *, gh, git=_git):
     item_exists = publication_text.item_checker()
     warnings = []
     try:
-        if publication_text.public_target(gh, repo):
+        if publication_text.public_target(gh, repo, forge=rec.get("forge", "github")):
             publication_text.commits(read, tip, head, item_exists=item_exists)
             # Existing metadata is already public and this repair does not edit it.
             # Keep cleanup visible without stranding a clean commit-only repair.
