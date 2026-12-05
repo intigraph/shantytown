@@ -4056,12 +4056,12 @@ def _request_forge(req):
 
 
 def _spawn_task_publication_binding(rec):
-    from .task_publication import pr_binding
+    from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
     try:
         info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
-        raise Refused('task launch PR publication binding is unreadable') from error
+        raise Refused(binding_read_failure(error)) from error
     return pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
 
 

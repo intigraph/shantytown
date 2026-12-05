@@ -433,3 +433,58 @@ def test_link_discovery_deduplicates_and_ignores_closed_prs(repair):
     assert pub.linked_pr('o/n', ['o/n#7 https://github.com/o/n/pull/7 o/n#8'],
                          gh=lambda path: dict(info, number=int(path.rsplit('/', 1)[-1]),
                                               state='closed' if path.endswith('/8') else 'open')) == 7
+
+
+@pytest.mark.parametrize('failure,expected', [
+    ('missing', 'SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'),
+    ('file', '0600 token file'),
+    ('resolver', 'declared forge_token_ref resolver failed'),
+    ('forbidden', 'HTTP 403'),
+    ('missing-pr', 'HTTP 404'),
+    ('transport', 'transport OSError'),
+    ('unsafe', 'read failure ValueError'),
+])
+def test_launch_binding_names_safe_cause_without_secret_or_response(monkeypatch, failure, expected):
+    from shantytown import cli, pr_preflight as pre
+    errors = {
+        'missing': pre.Refused('Forgejo PR authentication unavailable: set SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'),
+        'file': pre.Refused('Forgejo PR authentication unavailable: SHANTY_FORGE_TOKEN_FILE must be a readable 0600 regular file containing a nonempty single-line token'),
+        'resolver': pre.Refused('Forgejo PR authentication unavailable: forge_token_ref resolution failed'),
+        'forbidden': pre.ForgejoError('GET', 'repos/owner/repo/pulls/7', 1, 403, 'token secret-response'),
+        'missing-pr': pre.ForgejoError('GET', 'repos/owner/repo/pulls/7', 1, 404, 'token secret-response'),
+        'transport': OSError('token secret-response'),
+        'unsafe': ValueError('token secret-response'),
+    }
+    def read(path):
+        raise errors[failure]
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda _: read)
+    with pytest.raises(eph.Refused) as caught:
+        cli._spawn_task_publication_binding(dict(forge='forgejo', repo='owner/repo', pr=7))
+    assert expected in str(caught.value)
+    assert 'secret-response' not in str(caught.value)
+    assert caught.value.__cause__ is errors[failure]
+
+
+def test_forgejo_launch_binding_keeps_in_repository_head_lease(monkeypatch):
+    from shantytown import cli
+    info = dict(number=7, state='open', merged=False,
+                head=dict(ref='repair', sha='a' * 40, repo=dict(full_name='owner/repo')),
+                base=dict(ref='main', repo=dict(full_name='owner/repo')))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda _: lambda path: info)
+    rec = dict(forge='forgejo', repo='owner/repo', pr=7)
+    assert cli._spawn_task_publication_binding(rec) == dict(repo='owner/repo', pr=7, branch='repair', head='a' * 40)
+    info['head']['repo']['full_name'] = 'fork/repo'
+    with pytest.raises(eph.Refused, match='no fork/base publication'):
+        cli._spawn_task_publication_binding(rec)
+
+
+def test_forgejo_binding_missing_declared_credential_refuses_before_network(monkeypatch):
+    from shantytown import cli, deployment_values
+    import urllib.request
+    for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR'):
+        for name in deployment_values.FORGE_KEYS[suffix]:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example.invalid')
+    monkeypatch.setattr(urllib.request, 'build_opener', lambda *a: pytest.fail('unauthenticated request'))
+    with pytest.raises(eph.Refused, match='SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'):
+        cli._spawn_task_publication_binding(dict(forge='forgejo', repo='owner/repo', pr=7))
