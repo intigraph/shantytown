@@ -1518,6 +1518,30 @@ def _hooks_check_context(a) -> tuple[dict[str, str], list]:
             ws = Path(c.workspace) / ".claude"
             layers += [(ws / "settings.json", roles[c.name]),
                        (ws / "settings.local.json", roles[c.name])]
+    # Jobs have no persistent crew card. Resolve only settings actually present,
+    # using the same synthetic worker card as launch. A retained terminal home
+    # still carries that profile; retirement remains the reaper's responsibility.
+    from . import ephemeral, hook_bundles
+    _, unresolved = hook_bundles.emitted_role_files(a.root, agent_roles=roles)
+    for path in unresolved:
+        relative = path.relative_to(Path(a.root) / "settings")
+        harness = "claude" if len(relative.parts) == 1 else relative.parts[0]
+        filename = path.name.removesuffix(".settings.json") if harness == "claude" else path.parent.name
+        name = filename.removeprefix("agent-")
+        if not ephemeral.is_ephemeral_name(name):
+            continue
+        try:
+            rec = ephemeral.read(a.root, name)
+            if (not isinstance(rec, dict) or rec.get("name") != name
+                    or rec.get("harness") != harness
+                    or rec.get("host") not in (None, local_host(a.root))
+                    or rec.get("state") not in (ephemeral.LAUNCHING, ephemeral.LIVE,
+                                                ephemeral.ENDING, ephemeral.DONE)):
+                continue
+            roles[name] = ephemeral.card_for(rec, unattended=False)["role"]
+        except (OSError, ValueError, KeyError, TypeError):
+            # An absent, malformed or incomplete receipt proves no profile.
+            continue
     return roles, layers
 
 

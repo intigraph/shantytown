@@ -1601,6 +1601,13 @@ end-to-end budget or real approve-to-merge acceptance.
 
 ### Retired job settings
 
+`st ops hooks check` resolves an ephemeral settings file against the job ledger
+and the worker card used at launch, including terminal homes retained for safe
+retirement. It checks the required worker bundles rather than treating the
+missing persistent crew card as an unreadable profile. Missing, malformed,
+incomplete, foreign-host or mismatched-harness receipts remain unreadable;
+missing hooks still fail the check. The checker never removes settings.
+
 After the final report is recorded and authoritative teardown completes, job
 settings are removed, including old `.retired` copies. Antigravity and OpenCode
 lose their entire per-agent and job settings directories, including native launch

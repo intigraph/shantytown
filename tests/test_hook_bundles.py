@@ -331,6 +331,44 @@ def test_a_per_agent_file_with_no_known_role_is_cannot_tell_not_skipped(root):
     assert res.exit_code == 2
 
 
+@pytest.mark.parametrize("harness,kind", [("codex", "task"), ("codex", "review"), ("claude", "triage")])
+@pytest.mark.parametrize("state", ["launching", "live", "ending", "done"])
+def test_hooks_check_resolves_ephemeral_worker_profile(root, monkeypatch, state, harness, kind):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral
+
+    monkeypatch.setattr(cli, "_registry", lambda a: SimpleNamespace(
+        all=lambda: SimpleNamespace(exact=lambda: [])))
+    register(root, bundle(roles=["worker"]))
+    name = f"eph-{kind}-abcdef"
+    path = emit_agent(root, harness, name, "worker")
+    ephemeral.write(root, dict(name=name, state=state, harness=harness,
+                               administrator="operator", workspace=str(root)))
+    roles, layers = cli._hooks_check_context(SimpleNamespace(root=root))
+    result = hb.check(root, agent_roles=roles, other_layers=layers)
+    assert result.exit_code == 0
+    assert any(i["file"] == str(path) and i["configured"] == "ok" for i in result.items)
+    path.write_text(path.read_text().replace(EXAMPLE_CMD, "lost-hook"))
+    assert hb.check(root, agent_roles=roles).exit_code == 1
+
+
+@pytest.mark.parametrize("receipt", [None, {"name": "eph-task-abcdef"},
+    {"name": "eph-task-abcdef", "state": "live", "harness": "claude"},
+    {"name": "eph-task-abcdef", "state": "live", "harness": "codex", "host": "elsewhere"}])
+def test_hooks_check_unproven_job_stays_unreadable(root, monkeypatch, receipt):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral
+
+    monkeypatch.setattr(cli, "_registry", lambda a: SimpleNamespace(
+        all=lambda: SimpleNamespace(exact=lambda: [])))
+    register(root, bundle())
+    emit_agent(root, "codex", "eph-task-abcdef", "worker")
+    if receipt is not None:
+        ephemeral.write(root, dict(administrator="operator", workspace=str(root), **receipt))
+    roles, _ = cli._hooks_check_context(SimpleNamespace(root=root))
+    assert hb.check(root, agent_roles=roles).exit_code == 2
+
+
 def test_identical_text_in_another_layer_is_NOT_a_failure_but_is_noted(root, tmp_path):
     """Claude Code de-duplicates hooks with identical command text across settings
     sources (measured 2026-09-29: 22 actions, 22 records). So identical text is not
