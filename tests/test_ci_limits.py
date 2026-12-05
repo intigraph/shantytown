@@ -17,9 +17,10 @@ def test_every_workflow_job_has_a_wall_clock_limit():
             assert 0 < job['timeout-minutes'] <= 45, (path, name)
 
 
-def detector(tmp_path, *, jobs='2', pytest_command=None):
+def detector(tmp_path, *, jobs='2', pytest_command=None, **phase_env):
     env = dict(os.environ, ORDERCHECK_ROOT=str(tmp_path), ORDERCHECK_TESTS='.',
                ORDERCHECK_JOBS=jobs)
+    env.update(phase_env)
     env['PYTEST'] = pytest_command or f'{sys.executable} -m pytest --timeout=10 --timeout-method=thread'
     return subprocess.run(['bash', str(DETECTOR)], env=env, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
@@ -78,3 +79,42 @@ def test_aborted_whole_run_preserves_timeout_test_name(tmp_path):
     result = detector(tmp_path, pytest_command=f'{sys.executable} {fake}')
     assert result.returncode == 2
     assert 'Timeout in test_slow_control' in result.stdout
+
+
+def test_split_results_require_every_file_exactly_once(tmp_path):
+    for name in ('a', 'b', 'c'):
+        (tmp_path / f'test_{name}.py').write_text('def test_clean(): pass\n')
+    fake = tmp_path / 'fake.py'
+    fake.write_text('print("1 passed in 0.01s")\n')
+    results = tmp_path / 'results'
+    options = dict(pytest_command=f'{sys.executable} {fake}',
+                   ORDERCHECK_OUTDIR=str(results), ORDERCHECK_SHARDS='2')
+    assert detector(tmp_path, ORDERCHECK_PHASE='whole', **options).returncode == 0
+    assert detector(tmp_path, ORDERCHECK_PHASE='alone', ORDERCHECK_SHARD='0',
+                    **options).returncode == 0
+    missing = detector(tmp_path, ORDERCHECK_PHASE='compare', **options)
+    assert missing.returncode == 2, missing.stdout
+    assert 'missing alone shard 1' in missing.stdout
+    assert detector(tmp_path, ORDERCHECK_PHASE='alone', ORDERCHECK_SHARD='1',
+                    **options).returncode == 0
+    complete = detector(tmp_path, ORDERCHECK_PHASE='compare', **options)
+    assert complete.returncode == 0, complete.stdout
+    assert 'ORDER-INDEPENDENT' in complete.stdout
+    coverage = results / 'alone-1.files'
+    coverage.write_text(coverage.read_text() + './test_a.py\n')
+    duplicate = detector(tmp_path, ORDERCHECK_PHASE='compare', **options)
+    assert duplicate.returncode == 2, duplicate.stdout
+    assert 'incomplete or duplicated' in duplicate.stdout
+
+
+def test_required_comparison_rejects_failed_producers():
+    jobs = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())['jobs']
+    compare = jobs['order-independence']
+    assert set(compare['needs']) == {'order-whole', 'order-alone'}
+    assert compare['if'] == '${{ always() }}'
+    gate = next(step for step in compare['steps'] if step.get('name') == 'Require complete producers')
+    for whole, alone, expected in [('success', 'success', 0), ('failure', 'success', 1),
+                                    ('success', 'cancelled', 1), ('skipped', 'skipped', 1)]:
+        result = subprocess.run(['bash', '-c', gate['run']],
+                                env=dict(os.environ, WHOLE_RESULT=whole, ALONE_RESULT=alone))
+        assert result.returncode == expected
