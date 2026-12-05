@@ -20,7 +20,7 @@ def heads(repo):
     _git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base skill', cwd=repo)
     base = git(repo, 'rev-parse', 'HEAD')
     skill.write_text('approved skill\n')
-    _git('commit', '-qam', 'change skill', cwd=repo)
+    _git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'change skill', cwd=repo)
     head = git(repo, 'rev-parse', 'HEAD')
     _git('update-ref', 'refs/remotes/origin/main', base, cwd=repo)
     return base, head

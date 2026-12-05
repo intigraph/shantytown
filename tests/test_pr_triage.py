@@ -5,7 +5,7 @@ import pytest
 
 from shantytown import cli, ephemeral as eph, pr_events as pe, pr_triage as pt
 from test_ephemeral import _st, store  # noqa: F401
-from test_pr_events import _ev, _write, HEAD, NEWER
+from test_pr_events import _ev, _write, HEAD, NEWER, offline_source_checkout  # noqa: F401
 
 NOW = datetime(2026, 11, 29, tzinfo=timezone.utc).timestamp()
 
