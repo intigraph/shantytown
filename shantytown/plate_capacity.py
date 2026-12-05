@@ -312,10 +312,21 @@ def ensure_update_room(tracker, owner, current, candidate):
 _locks = threading.local()
 
 
+def assignment_lock_dir(owner):
+    """The owner's private lock directory.
+
+    A sandbox writable root must be a directory: the job sandbox mounts its
+    protected paths beneath every writable root, which fails on a plain file.
+    Each owner gets its own directory, so granting it exposes no other owner's
+    lock.
+    """
+    key = hashlib.sha256(owner_name(owner).encode()).hexdigest()
+    return Path.home() / '.local/state/shantytown/plate-capacity' / key
+
+
 def assignment_lock_path(owner):
     """One stable inode per owner, shared by controller and sandboxed writers."""
-    key = hashlib.sha256(owner_name(owner).encode()).hexdigest()
-    return Path.home() / '.local/state/shantytown/plate-capacity' / (key + '.lock')
+    return assignment_lock_dir(owner) / 'lock'
 
 
 @contextmanager
