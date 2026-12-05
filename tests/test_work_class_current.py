@@ -38,7 +38,7 @@ def test_current_rule_all_roles_author_but_only_administrator_has_exemption(role
 
 @pytest.mark.parametrize("guard", ["plate", "hold"])
 @pytest.mark.parametrize("target", ["writer", "coder"])
-def test_author_admission_keeps_normal_capacity_and_operator_holds(tmp_path, monkeypatch, guard, target):
+def test_author_admission_warns_on_capacity_but_keeps_operator_hold(tmp_path, monkeypatch, capsys, guard, target):
     _, tracker, panes = world(tmp_path, monkeypatch)
     put(tracker, ["work:important-quipu-code"])
     if guard == "plate":
@@ -48,7 +48,12 @@ def test_author_admission_keeps_normal_capacity_and_operator_holds(tmp_path, mon
         from shantytown import agent_hold
         agent_hold.hold(tmp_path, target, "operator", "private control")
     before = tracker._path("job").read_bytes()
-    assert cli.main(["--root", str(tmp_path), "--backend", "files",
-                     "go", "job", target, "--dry-run"]) == cli.REFUSED
+    result = cli.main(["--root", str(tmp_path), "--backend", "files",
+                       "go", "job", target, "--dry-run"])
+    assert result == (0 if guard == "plate" else cli.REFUSED)
+    if guard == "plate":
+        warning = capsys.readouterr().err
+        assert "plate full (10/10)" in warning
+        assert "assignment continues" in warning
     assert tracker._path("job").read_bytes() == before
     assert not panes.sent
