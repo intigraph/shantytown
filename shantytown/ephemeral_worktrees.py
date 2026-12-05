@@ -50,8 +50,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     source = run('-C', primary, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if source.returncode or source.stdout.strip() != common:
         raise ValueError('source identity uncertain')
-    if git('stash', 'list'):
-        raise ValueError('stash present')
+    from .stash_retention import kit_stashes
+    stashes = kit_stashes(tree, run=run)
     # Use the same source/kit distinction as publication and committed validation.
     # Changes outside the projected tooling block always retain the worktree.
     pr_preflight.require_clean_source(tree)
@@ -90,6 +90,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
                  'refs/remotes/origin/')
     if pushed:
         return primary, head
+    if stashes:
+        raise ValueError('stashed tree HEAD not contained in origin')
     default = git('symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')
     if not default.startswith('refs/remotes/origin/'):
         raise ValueError('default branch uncertain')
@@ -127,16 +129,24 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                     raise ValueError('pane termination uncertain')
                 if (Path(root) / 'crew' / (tree.name + '.json')).exists():
                     raise ValueError('crew card present')
+                from .stash_retention import kit_stashes, retain_stashes
+                stashes = kit_stashes(tree)
                 primary, head = inspect_tree(tree, rec)
                 if event_cleanup.in_use(tree) is not False:
                     raise ValueError('worktree in use or process state unknown')
                 if dry_run:
-                    out.append(label + ': would remove (unchanged and landed)')
+                    suffix = '; retain kit-only stash bundle' if stashes else ''
+                    out.append(label + ': would remove (unchanged and landed' + suffix + ')')
                     continue
                 # Repeat source, commit and process observations before force:
                 # force is needed solely for the accepted projected job kit.
                 if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
                     raise ValueError('worktree changed or in use')
+                bundle = retain_stashes(root, tree, stashes)
+                if stashes and (kit_stashes(tree) != stashes
+                        or inspect_tree(tree, rec) != (primary, head)
+                        or event_cleanup.in_use(tree) is not False):
+                    raise ValueError('worktree or stash changed after retention')
                 result = event_cleanup.git('-C', primary, 'worktree', 'remove', '--force', tree)
                 if result.returncode or tree.exists():
                     raise ValueError('git removal unproved')
@@ -148,7 +158,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                     dict(workspace=str(tree), worktree_of=str(primary), result='removed orphan'))
                 if not orphan:
                     eph.write(root, rec)
-                out.append(label + ': removed')
+                out.append(label + ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 out.append(label + ': kept (' + str(error) + ')')
     return out

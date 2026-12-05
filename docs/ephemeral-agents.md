@@ -693,7 +693,16 @@ before this landed. The edits and commits are the work; a cargo cache of up to
 
 The reap sweep also inventories job worktree directories under configured storage
 roots, including orphans with no ledger record. It retains live jobs, panes,
-processes, stashes, source edits, unknown files and uncertain Git or process state.
+processes, source edits, unknown files and uncertain Git or process state.
+Repository-wide stashes retain the tree unless every stash is proven kit-only
+and HEAD is contained in a freshly fetched origin ref. Every stash index and
+worktree delta must change only instruction tooling blocks; stashed untracked
+files need exact projection fingerprints (mutable runtime ledgers excepted).
+Before removal, the reaper exports every stash, including older reflog entries,
+to a private standalone Git bundle under `retained-stashes/` in crew state. It
+verifies the SHA-256 receipt and restores the bundle into an empty repository
+with a full Git object check. Export or verification failure keeps the tree.
+It never drops, pops or rewrites the repository-wide stash refs.
 Provisioning receipts and legacy kit digests prove projected files; instruction
 edits must stay inside the tooling block, and `.bobbin/` and `.work/` are accepted
 runtime kit. Commits must be reachable from a fetched origin ref or have every
@@ -2122,8 +2131,13 @@ including completed jobs with no checkout or teardown entries. `--reap --dry-run
 reports these as orphan worktrees without removing them or changing the ledger.
 
 Removal requires a completed ledger record, absent pane and crew card, the
-expected job branch and registered Git source, no stash or source changes,
-verified projected kit bytes, and no process using the tree. A fresh fetch must
+expected job branch and registered Git source, no source changes,
+verified projected kit bytes, and no process using the tree. Stashes require the
+kit-only proof and retained bundle described above; their HEAD must be contained
+in origin. Restore an exported stash with `git fetch <bundle>
+refs/retained/0:refs/recovered/stash-0`, then inspect or apply that commit with
+`git stash apply refs/recovered/stash-0`. The receipt lists every stash in order.
+For a tree without stashes, a fresh fetch must
 prove HEAD reachable from origin's default branch, or every divergent patch
 already landed there (including cherry-picks). Unknown checks retain the tree;
 no ledger record also means retain. Reap records successful removals in the job's
