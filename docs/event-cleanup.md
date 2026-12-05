@@ -13,12 +13,21 @@ Tracked files, symlink escapes and nested filesystems are refused. Open file
 descriptors and process working directories are checked twice for processes
 owned by the cleanup executor's uid, which also owns the crew/job processes.
 Foreign-owned PID entries are skipped before reading cwd or file descriptors.
-Unreadable ownership or incomplete visibility into an owned process is UNKNOWN
-and retains storage; restricted foreign processes do not block reclamation.
-The sole owned-process exemption is the per-user systemd manager: its PID must
-match the system manager's `user@$UID.service` MainPID, its comm must be
-`systemd`, its parent PID must be 1, and its UID must equal the executor's. An
-unavailable lookup or incomplete identity never exempts an unreadable process.
+Unreadable ownership retains storage. Zombies (State Z) have no open files and
+are skipped. The executor's systemd user manager is exempt only when its PID
+matches `user@$UID.service` MainPID, its comm is `systemd`, its parent PID is 1,
+and its UID equals the executor's. Its `sd-pam` child is also exempt, with the
+parent identity verified. Executable-based exemptions are exactly
+`/usr/bin/ssh-agent` and executables under `~/.local/share/Steam`; names alone
+do not establish either identity.
+
+For another unreadable owned process, executable identity determines whether it
+blocks cleanup: `git`, `codex`, `claude`, `node`, `python` (including versioned
+interpreters), `cargo`, `rustc`, `sd` and `st` retain UNKNOWN/KEEP. A readable
+executable outside those crew tools does not block. Unreadable executable identity
+still retains UNKNOWN/KEEP. A known live cwd or open descriptor always establishes
+use before this fallback, and keeps the target.
+
 
 Optional `cleanup.json` in the st state root declares exact external Cargo
 paths and explicit keep paths per agent. No shared build directory is scanned

@@ -370,3 +370,89 @@ def test_user_manager_lookup_failure_is_unknown(monkeypatch, error):
         raise error
     monkeypatch.setattr(c.subprocess, 'run', failed)
     assert c.user_manager_pid() is None
+
+
+@pytest.mark.parametrize('case,expected', [('zombie', False), ('sd-pam', False), ('ssh-agent', False),
+    ('steam', False), ('name-only-agent', None), ('sd-pam-wrong-parent', None),
+    ('steam-prefix', None), ('fourth-noncrew', False), ('fourth-crew', None), ('unknown-exe', None), ('fourth-noncrew-in-use', True)])
+def test_unreadable_owned_process_ruling(tmp_path, monkeypatch, case, expected):
+    proc = tmp_path / 'proc'
+    process = proc / '456'
+    (process / 'fd').mkdir(parents=True)
+    (process / 'comm').write_text('(sd-pam)\n' if case.startswith('sd-pam') else 'ssh-agent\n')
+    if case == 'fourth-noncrew-in-use':
+        (process / 'cwd').symlink_to(tmp_path / 'target')
+    parent = 123 if case == 'sd-pam' else 999
+    state = 'Z' if case == 'zombie' else 'S'
+    (process / 'status').write_text(f'PPid:\t{parent}\nState:\t{state} (fixture)\n')
+    manager = proc / '123'
+    manager.mkdir()
+    (manager / 'comm').write_text('systemd\n')
+    (manager / 'status').write_text('PPid:\t1\nState:\tS (sleeping)\n')
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: 123)
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    paths = {'ssh-agent': '/usr/bin/ssh-agent', 'name-only-agent': '/tmp/python',
+             'steam': str(tmp_path / '.local/share/Steam/ubuntu12_32/steam'),
+             'steam-prefix': str(tmp_path / '.local/share/Steam-other/python'),
+             'fourth-noncrew': '/usr/bin/ordinary-app', 'fourth-crew': '/usr/bin/python3.14',
+             'fourth-noncrew-in-use': '/usr/bin/ordinary-app'}
+    original_iter = Path.iterdir
+    original_link = os.readlink
+    def denied(path):
+        if path == process / 'fd':
+            raise PermissionError('owned process fd unavailable')
+        return original_iter(path)
+    def link(path):
+        if path == process / 'exe':
+            if case not in paths:
+                raise PermissionError('executable unavailable')
+            return paths[case]
+        return original_link(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    monkeypatch.setattr(os, 'readlink', link)
+    assert c.in_use(tmp_path / 'target', proc) is expected
+
+
+@pytest.mark.parametrize('name', ['git', 'codex', 'claude', 'node', 'python', 'python3',
+                                  'python3.14', 'cargo', 'rustc', 'sd', 'st'])
+def test_fourth_class_unreadable_crew_tool_keeps_folder(repo, monkeypatch, name):
+    root, primary, tree = repo
+    proc = tree.parent / 'proc'
+    process = proc / '456'
+    process.mkdir(parents=True)
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: None)
+    original_iter = Path.iterdir
+    original_link = os.readlink
+    def denied(path):
+        if path == process / 'fd':
+            raise PermissionError('crew fd unavailable')
+        return original_iter(path)
+    def link(path):
+        return '/usr/bin/' + name if path == process / 'exe' else original_link(path)
+    monkeypatch.setattr(Path, 'iterdir', denied)
+    monkeypatch.setattr(os, 'readlink', link)
+    assert c.in_use(tree, proc) is None
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+              busy=lambda path: c.in_use(path, proc), log=lambda line: None)
+    assert tree.is_dir()
+
+
+@pytest.mark.parametrize('denied', ['cwd', 'fd/3'])
+def test_known_descriptor_use_survives_other_unreadable_links(tmp_path, monkeypatch, denied):
+    proc = tmp_path / 'proc'
+    process = proc / '456'
+    (process / 'fd').mkdir(parents=True)
+    target = tmp_path / 'target'
+    (process / 'cwd').symlink_to(tmp_path)
+    (process / 'fd/3').symlink_to(tmp_path)
+    (process / 'fd/4').symlink_to(target / 'artifact')
+    monkeypatch.setattr(c, 'user_manager_pid', lambda: None)
+    original = os.readlink
+    def link(path):
+        if path == process / denied:
+            raise PermissionError('one link unavailable')
+        if path == process / 'exe':
+            return '/usr/bin/ordinary-app'  # fallback would ignore an unobservable non-crew process
+        return original(path)
+    monkeypatch.setattr(os, 'readlink', link)
+    assert c.in_use(target, proc) is True

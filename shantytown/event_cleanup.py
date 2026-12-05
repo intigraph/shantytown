@@ -81,8 +81,57 @@ def is_user_manager(process, manager):
         return False
 
 
+def quiescent_process(process, manager):
+    """Zombies have no open files; sd-pam must be the verified user manager's child."""
+    try:
+        status = dict(line.split(':', 1) for line in (process / 'status').read_text().splitlines() if ':' in line)
+        state = status.get('State', '').split()
+        if state and state[0] == 'Z':
+            return True
+        if manager is None or status.get('PPid', '').strip() != str(manager):
+            return False
+        parent = process.parent / str(manager)
+        return ((process / 'comm').read_text().strip() in {'sd-pam', '(sd-pam)'}
+                and parent.stat().st_uid == os.getuid() and is_user_manager(parent, manager))
+    except OSError:
+        return False
+
+
+def process_exe(process):
+    try:
+        exe = Path(os.readlink(process / 'exe').removesuffix(' (deleted)'))
+        return exe if exe.is_absolute() else None
+    except OSError:
+        return None
+
+
+def noncrew_identity(exe):
+    return exe is not None and (exe == Path('/usr/bin/ssh-agent') or
+                               inside(exe, Path.home() / '.local/share/Steam'))
+
+
+def unreadable_blocks(process):
+    """The fourth-class fallback uses executable identity, never a display name.
+
+    Unreadable executable identity remains UNKNOWN. Versioned Python interpreters
+    execute crew scripts too; a python3.14 process cannot slip past the python rule.
+    """
+    exe = process_exe(process)
+    if exe is None:
+        return True
+    name = exe.name
+    python = name == 'python' or (name.startswith('python') and name[6:].replace('.', '').isdecimal())
+    return python or name in {'git', 'codex', 'claude', 'node', 'cargo', 'rustc', 'sd', 'st'}
+
+
+def process_links(process):
+    # Inspect a known cwd before an unreadable fd directory can invoke the fallback.
+    yield process / 'cwd'
+    yield from (process / 'fd').iterdir()
+
+
 def in_use(path, proc=Path('/proc')):
-    """Check this executor's processes; unreadable own state stays UNKNOWN."""
+    """Check executor-owned processes, preserving UNKNOWN for unreadable crew identity."""
     if not proc.is_dir():
         return None
     unknown = False
@@ -90,25 +139,35 @@ def in_use(path, proc=Path('/proc')):
     for process in proc.iterdir():
         if not process.name.isdecimal():
             continue
+        owned = False
         try:
             # Crew/job processes share the executor's uid. Foreign processes
             # may be hidden by procfs and do not establish use of our trees.
             if process.stat().st_uid != os.getuid():
                 continue
-            if is_user_manager(process, manager):
+            owned = True
+            if is_user_manager(process, manager) or quiescent_process(process, manager):
                 continue
-            links = [process / 'cwd', *(process / 'fd').iterdir()]
-            for link in links:
+            if noncrew_identity(process_exe(process)):
+                continue
+            unreadable = False
+            for link in process_links(process):
                 try:
                     target = Path(os.readlink(link).removesuffix(' (deleted)'))
                 except FileNotFoundError:
                     continue
+                except OSError:
+                    unreadable = True
+                    continue
                 if target.is_absolute() and inside(target, path):
                     return True
+            if unreadable and unreadable_blocks(process):
+                unknown = True
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
-            unknown = True
+            if not owned or unreadable_blocks(process):
+                unknown = True
     return None if unknown else False
 
 
