@@ -115,8 +115,8 @@ def test_operation_or_unknown_context_never_reaches_query_or_native_claim(marker
         tracker.claim_ranked_pickup(operation, "ada")
 
 
-@pytest.mark.parametrize("room, sdk_code", [(False, 0), (True, 4), (True, 8), (True, 0)])
-def test_native_claim_retains_capacity_cas_and_verified_readback(monkeypatch, room, sdk_code):
+@pytest.mark.parametrize("sdk_code", [4, 8, 0])
+def test_native_claim_retains_cas_and_verified_readback(monkeypatch, sdk_code):
     from contextlib import nullcontext
     from types import SimpleNamespace
     from shantytown import plate_capacity, seeds_plate
@@ -125,11 +125,7 @@ def test_native_claim_retains_capacity_cas_and_verified_readback(monkeypatch, ro
     tracker.timeout = 1
     writes = []
     row = item("ready")
-    def ensure_room(*args, **kwargs):
-        if not room:
-            raise plate_capacity.PlateFull("full")
-    monkeypatch.setattr(plate_capacity, "assignment_lock", lambda *args: nullcontext())
-    monkeypatch.setattr(plate_capacity, "ensure_room", ensure_room)
+    monkeypatch.setattr(plate_capacity, "ensure_room", lambda *args, **kwargs: None)
     monkeypatch.setattr(seeds_plate, "unblocked_ids", lambda *args, **kw: {"ready"})
     tracker.prove_store = lambda: SimpleNamespace(graph="urn:board")
     def update(*args):
@@ -137,11 +133,7 @@ def test_native_claim_retains_capacity_cas_and_verified_readback(monkeypatch, ro
         return SimpleNamespace(returncode=sdk_code)
     tracker._bd_for = update
     tracker.stranded_read = lambda _: dict(row, revision=3, status="in_progress", assignee="ada")
-    if not room:
-        with pytest.raises(plate_capacity.PlateFull):
-            tracker.claim_ranked_pickup(row, "ada")
-        assert writes == []
-    elif sdk_code == 8:
+    if sdk_code == 8:
         with pytest.raises(RuntimeError, match="UNKNOWN"):
             tracker.claim_ranked_pickup(row, "ada")
     else:

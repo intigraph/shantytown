@@ -5,7 +5,7 @@ import pytest
 
 from shantytown import plate_outcomes
 from shantytown.answer import Answer
-from shantytown.plate_capacity import CapacityUnknown, ensure_room, size
+from shantytown.plate_capacity import ensure_room, size
 
 from tests.test_owner_snapshot import Tracker, age_snapshot, busy, row  # noqa: F401
 from tests.test_owner_snapshot import private_cache  # noqa: F401 - autouse cache isolation
@@ -32,22 +32,26 @@ def test_busy_with_fresh_snapshot_records_snapshot_not_a_refusal():
     assert outcomes() == ['snapshot']
 
 
-def test_busy_without_fresh_snapshot_records_unknown_busy():
+def test_busy_without_fresh_snapshot_warns_and_records_unknown_busy(capsys):
     tracker = Tracker()
     tracker.answer = Answer.complete_read([row(1)], how='live')
     size(tracker, 'worker')
     age_snapshot(tracker, 'worker', 3600)
     tracker.answer = busy()
-    with pytest.raises(CapacityUnknown, match='plate size UNKNOWN'):
-        ensure_room(tracker, 'worker')
+    ensure_room(tracker, 'worker')
+    warning = capsys.readouterr().err
+    assert 'plate size UNKNOWN' in warning
+    assert 'assignment continues' in warning
     assert outcomes() == ['unknown_busy']
 
 
-def test_non_transient_failure_records_unknown_other():
+def test_non_transient_failure_warns_and_records_unknown_other(capsys):
     tracker = Tracker()
     tracker.answer = Answer.capped([], how='owner scope', caveat='truncated')
-    with pytest.raises(CapacityUnknown):
-        ensure_room(tracker, 'worker')
+    ensure_room(tracker, 'worker')
+    warning = capsys.readouterr().err
+    assert 'plate size UNKNOWN' in warning
+    assert 'assignment continues' in warning
     assert outcomes() == ['unknown_other']
 
 
