@@ -567,6 +567,12 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
     }
 
+    if req.job == "triage":
+        previous = [j for j in records(root) if j.get("job") == "triage"
+                    and (j.get("repo"), j.get("pr"), j.get("head")) ==
+                    (req.repo, req.pr, req.head) and j.get("repair_bundle")]
+        if previous:
+            record["resume_repair"] = max(previous, key=lambda j: j["spawned_at"])["repair_bundle"]
     if profile is not None:
         record["agent_type"] = profile
     if prefixes := (getattr(policy, "repo_limits", {}).get(req.repo or "", {})
@@ -1671,12 +1677,14 @@ def codex_job_sandbox(rec: dict, *, unattended: bool, cache_home: Path | None = 
     Quipu read-budget ledger, and a read-only git common dir, so the job can
     neither read its item, query Quipu nor commit. Adding network access and
     exactly these writable roots gives DNS-OK, LEDGER-OK and GITDIR-OK while
-    $HOME, st's own state and the seeds config stay read-only. It is the narrow
+    $HOME, unrelated st state and the seeds config stay read-only. It is the narrow
     profile, never danger-full-access.
 
     Writable roots: the read-budget ledger (quipu_read_budget.py) and the git
     common dir of the checkout the job's worktree was cut from (a worktree's
-    index, refs and objects live there, outside the worktree itself).
+    index, refs and objects live there, outside the worktree itself), plus the
+    job owner's capacity lock file. Claims retain controller serialization
+    without opening the containing state directory or other owners' locks.
     Review, merge and triage keep the sandbox unchanged.
     """
     if unattended or rec.get("harness") != "codex" or rec.get("uid_binding"):
@@ -2252,15 +2260,21 @@ For repository-wide validation, run `{validate} -- just check`
 (or `{validate} -- pre-commit run --all-files`). Commit first:
 the runner checks that exact committed source without the projected job kit.
 {test_deps}
+For failing pytest suites, re-run the validation command with `--base-ref <PR/target branch>`
+before `--`. It replays the exact failing IDs at the merge-base in a disposable checkout.
+Publish if every failure is proven pre-existing on base; copy the IDs under "pre-existing on base"
+into the result and PR body. New failures or UNKNOWN/missing/timed-out base evidence block publication.
+CI stays the judge; this does not waive CI or any publication gate.
 {pr_metadata}
-If this job already names a PR, repair that PR: after tests pass, run
+If this job already names a PR, repair that PR: after validation is publication eligible, run
 `st agent spawn --publish --head <full tested commit SHA>`. This publishes a normal fast-forward
 update to the PR's ACTUAL head branch (not merely wt/<job>) and verifies the remote SHA.
 For an existing PR, read through `st agent spawn --read pr|pr-comments|review-comments|reviews`,
 `st agent spawn --read commit --read-id <full-current-PR-head-SHA>` or
 `st agent spawn --read ci-runs --read-id <exact-full-PR-head-SHA>` discovers bounded run/job metadata (no logs). Then use\n`st agent spawn --read ci-run|ci-log --read-id <numeric-CI-run-or-job-id>`. The controller verifies
 the job's own repository, PR and CI run; direct `gh api` remains forbidden.
-A moved PR head, fork, or refusal/uncertain reply for REQUIRED publication means blocked: inspect
+Except for the one own-commit metadata repair described above, a moved PR head, fork,
+or refusal/uncertain reply for REQUIRED publication means blocked: inspect
 and report it, never force, bypass hooks, blindly retry or create a competing PR.
 For NEW work only, open a PR if code changed (`st repo pr`).
 If `st repo pr` refuses or fails, preserve the refusal; for a technical failure (not a policy refusal),
@@ -2282,7 +2296,8 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    A tested commit MUST be published with --publish before any report. A blocked report
    must quote the publish refusal; a blocked report with an unpublished tested commit is wrong.
    This verifies a normal fast-forward to the actual PR head branch. A refusal or uncertain
-   acknowledgement is blocked: inspect it, never bypass hooks or create a competing PR.
+   acknowledgement is blocked except for the one own-commit metadata repair above:
+   inspect it, never bypass hooks or create a competing PR.
 4. The new head returns to the existing lifecycle review/auto-merge path. Never merge yourself.
    If a merged replacement contains this PR head on the same base, close it with a reason:
      st agent spawn --close-superseded <replacement-PR-number> --head {head} --summary '<reason>'
@@ -2323,6 +2338,10 @@ and put the PR link in your report. Use a `type(scope): description` PR title wi
 Commit first, then run repository checks through `{validate} -- just check`
 (or replace `just check` with `pre-commit run --all-files`) to exclude the projected kit.
 {test_deps}
+For failing pytest suites, re-run validation with `--base-ref <PR/target branch>` before `--`.
+It replays exact failing IDs at the merge-base. Publish only if every failure is proven
+pre-existing on base; list the IDs as "pre-existing on base" in the result and PR body.
+New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """
 
 _SLIM_REPORT = """
@@ -2411,7 +2430,14 @@ def task_pr_metadata(rec: dict) -> str:
             except publication_text.Refused:
                 pass
     if public:
-        return ("Use a `type(scope): description` PR title with no tracker ID. "
+        return ("PUBLIC METADATA: Keep tracker IDs, crew names, private operational details "
+                "and digests out of commit messages, added source comments, PR titles and bodies. "
+                "If --publish refuses with configured-tracker-id, repair only your OWN "
+                "unpublished commit: remove private tokens from its message and added comments, "
+                "amend it, rerun focused tests, and retry --publish ONCE with the new tested SHA. "
+                "Never amend the leased PR head or another author’s commits. Other refusals, "
+                "a second refusal, or an uncertain acknowledgement remain blocked. "
+                "Use a `type(scope): description` PR title with no tracker ID. "
                 "The private job record carries the item binding; the PR body must not "
                 "contain the item ID or other private operational details.")
     return ("Use a `type(scope): description` PR title with no tracker ID; "
@@ -2442,7 +2468,14 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "Publication refuses if the PR branch or head has moved since launch.")
-    fields = dict(rec, pr_metadata=task_pr_metadata(rec) if rec["job"] == "task" and not slim_task(rec) else "",
+    metadata = task_pr_metadata(rec) if source_job(rec) else ""
+    if rec.get("resume_repair"):
+        saved = rec["resume_repair"]
+        metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
+                     "Fetch that bundle into this worktree, verify its head and ancestry against "
+                     "the leased PR head, merge the saved commit, rerun focused tests, then "
+                     "publish through --publish. Reuse this repair instead of redoing it.")
+    fields = dict(rec, pr_metadata=metadata if rec["job"] == "task" and not slim_task(rec) else "",
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
@@ -2470,11 +2503,11 @@ The controller posts the verdict. Landing uses the native forge helper, which in
         ctx = rec.get("item_context")
         body = (ctx or "").strip() or ("UNKNOWN: st could not read the item at spawn. "
                                        "Report --verdict blocked.")
-        return (first + _SLIM_TASK.format(**fields).strip()
+        return (first + metadata + "\n\n" + _SLIM_TASK.format(**fields).strip()
                 + f"\n\nTASK: the text of {rec['item']}, read by st at spawn:\n" + body
                 + "\n\n" + WORKER_READ_GUIDANCE + _SLIM_REPORT.format(**fields) + grant_line)
     from .job_context import render as render_context
-    return (first + (_COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
+    return (first + (metadata + "\n\n" + _COMMON.format(**fields) + "\n" + job_prompt.format(**fields)).strip()
             + "\n\n" + WORKER_READ_GUIDANCE + _item_block(rec) + render_context(rec.get("quipu_context")) + grant_line)
 
 
@@ -3261,11 +3294,17 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
         except Exception as error:  # noqa: BLE001 - capture must never fail an ending
             usage = {"captured_at": now, "state": "unknown",
                      "reason": f"usage capture failed: {type(error).__name__}"}
+    repair_bundle = None
+    if prior and prior.get("job") == "triage" and verdict in ("blocked", "failed"):
+        from .triage_repair import preserve
+        repair_bundle = preserve(root, prior)
     with lock(root):              # a report racing a reaper: one read-modify-write
         rec = read(root, name)
         if rec is None:
             raise Refused(f"no ledger entry for {name}")
         if rec.get("result") is None:
+            if repair_bundle:
+                rec["repair_bundle"] = repair_bundle
             if usage is not None:
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary[:1500],
@@ -3452,6 +3491,22 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     or any commit past base is the agent's output: keep it. Uncertain = keep."""
     from .kit_projection import RECEIPT, read as read_projection
 
+    # Clean-tree validation excludes launcher scratch, but teardown must still
+    # preserve unfinished work beside the projection receipt in that directory.
+    ignored = git("-C", str(dest), "ls-files", "--others", "--ignored",
+                  "--exclude-standard", "-z", "--", ".work/")
+    if ignored.returncode != 0:
+        return True
+    for name in ignored.stdout.split("\0"):
+        if not name:
+            continue
+        if name != RECEIPT:
+            return True
+        try:
+            read_projection(dest)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return True
+
     # Inspect individual files so the projection receipt cannot hide real work
     # beside it under a collapsed `.work/` directory entry.
     status = git("-C", str(dest), "status", "--porcelain", "--untracked-files=all")
@@ -3505,14 +3560,20 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
         if rc or not urls.strip():
             raise publication_text.Refused("publication push URLs unreadable")
         publication_text.check_push(ws, urls.splitlines(), sha, branch, run=run)
-        pushed = git("-C", ws, "push", "origin", f"{sha}:refs/heads/{branch}")
+        remote = git("-C", ws, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
+        if remote.returncode == 0 and remote.stdout.split() == [sha, f"refs/heads/{branch}"]:
+            rec["publication"] = {"branch": branch, "head": sha, "verified": True}
+            return f"pushed {branch} to origin at {sha}; remote SHA verified"
+        try:
+            git("-C", ws, "push", "origin", f"{sha}:refs/heads/{branch}")
+        except (OSError, subprocess.SubprocessError):
+            # A hook timeout or a competing push can lose the acknowledgement.
+            # The ref, rather than the subprocess exit, decides publication.
+            pass
     except publication_text.Refused as exc:
         return "branch NOT pushed: " + str(exc) + "; work is local-only"
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return f"branch {branch} NOT pushed ({type(exc).__name__}); work is local-only"
-    if pushed.returncode:
-        tail = " ".join((pushed.stderr or "").split())[-200:]
-        return f"branch {branch} NOT pushed (git push exit {pushed.returncode}: {tail}); work is local-only"
     try:
         remote = git("-C", ws, "ls-remote", "--heads", "origin", f"refs/heads/{branch}")
     except (OSError, subprocess.SubprocessError):
@@ -3818,7 +3879,7 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     try:
         if note := merge(root, name):
             summary = (summary + "\n" + note).strip()
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
         summary += "\npublication receipt retained: " + str(error)[:180]
     rec = record_result(root, name, verdict, summary, cause, now)
     # The run ends on the RECORDED result: a second ending keeps the first story.
@@ -3880,7 +3941,8 @@ def disk_build_caches() -> tuple[str, ...]:
 
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
-         prompting=None, prompt_wait_s: float = PROMPT_WAIT_S) -> list[str]:
+         prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
+         trace_pane_alive=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
@@ -3905,6 +3967,17 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
             # Build storage is reclaimed at the completion event, not by a
             # later DONE-ledger sweep: that sweep could discard the newest
             # warm target or output reused by another process (t8x).
+    # Aggregate trace retention shares the ledger lock with launch/teardown.
+    # Failures remain visible without preventing other reaper recovery work.
+    from . import submission_trace_retention
+    try:
+        with lock(root):
+            traces = submission_trace_retention.prune(
+                root, pane_alive=trace_pane_alive or pane_alive, now=now, dry_run=dry_run)
+        if traces['planned'] or traces['over_limit'] or traces['reasons']:
+            out.append(submission_trace_retention.summary(traces))
+    except (OSError, ValueError, TypeError) as error:
+        out.append(f'submission traces: retention UNKNOWN ({type(error).__name__}); retained')
     for rec in live(root):
         name = rec["name"]
         if not dry_run and rec['state'] in (LIVE, LAUNCHING):

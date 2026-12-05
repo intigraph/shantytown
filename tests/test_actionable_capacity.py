@@ -4,59 +4,11 @@ from shantytown.files import FilesTracker
 from shantytown.plate_capacity import size, ensure_room, PlateFull
 
 
-def test_ten_assignments_four_external_allow_exactly_four_more(tmp_path, monkeypatch):
-    monkeypatch.setenv('HOME', str(tmp_path))
-    tracker = FilesTracker(tmp_path/'items')
-    waiting = [tracker.create('Waiting', assignee='worker', labels=['blocked:external']) for _ in range(4)]
-    before = {i.id: tracker._path(i.id).read_bytes() for i in waiting}
-    for _ in range(6): tracker.create('Actionable', assignee='worker')
-    assert size(tracker, 'worker') == 6
-    for _ in range(4):
-        ensure_room(tracker, 'worker', candidate={'title':'New'})
-        tracker.create('New', assignee='worker')
-    with pytest.raises(PlateFull): ensure_room(tracker, 'worker', candidate={'title':'Eleventh'})
-    assert {i.id: tracker._path(i.id).read_bytes() for i in waiting} == before
-
-
 @pytest.mark.parametrize('labels', [['parked:review'], ['parked:by-design'], ['blocked:external'], ['waiting-on:human']])
 def test_explicit_wait_markers_do_not_consume_a_slot(tmp_path, monkeypatch, labels):
     monkeypatch.setenv('HOME', str(tmp_path))
     tracker = FilesTracker(tmp_path/'items');tracker.create('Waiting', assignee='worker', labels=labels)
     assert size(tracker, 'worker') == 0
-
-
-@pytest.mark.parametrize('label', ['parked:review', 'blocked:external'])
-def test_waiting_ids_remain_visible_and_return_to_capacity_when_released(tmp_path, monkeypatch, label):
-    from shantytown.plate_capacity import capacity_partition, ensure_update_room
-    monkeypatch.setenv('HOME', str(tmp_path))
-    tracker=FilesTracker(tmp_path/'items')
-    for _ in range(10): tracker.create('Actionable', assignee='worker')
-    wait=tracker.create('Waiting', assignee='worker', labels=[label])
-    counted,waiting=capacity_partition(tracker,'worker')
-    assert len(counted)==10 and [x['id'] for x in waiting]==[wait.id]
-    with pytest.raises(PlateFull):ensure_update_room(tracker,'worker',wait,vars(wait)|{'labels':[]})
-
-
-@pytest.mark.parametrize('actionable', [9, 10])
-def test_external_wait_release_checks_capacity_before_producer_write(tmp_path, monkeypatch, actionable):
-    from shantytown.plate_capacity import guard_producers
-    monkeypatch.setenv('HOME', str(tmp_path))
-    tracker = FilesTracker(tmp_path / 'items')
-    for _ in range(actionable):
-        tracker.create('Actionable', assignee='worker')
-    wait = tracker.create('Waiting', assignee='worker', labels=['blocked:external'])
-    assert wait.blocker_kind == 'blocked:external'
-    before = tracker._path(wait.id).read_bytes()
-    guard_producers(tracker, lambda *args: pytest.fail('unexpected pool notification'))
-    if actionable == 10:
-        with pytest.raises(PlateFull):
-            tracker.update(wait.id, labels=[])
-        assert tracker._path(wait.id).read_bytes() == before
-        assert size(tracker, 'worker') == 10
-    else:
-        tracker.update(wait.id, labels=[])
-        assert tracker.get(wait.id).blocker_kind is None
-        assert size(tracker, 'worker') == 10
 
 
 def test_only_positive_external_dependency_evidence_frees_a_slot(tmp_path, monkeypatch):

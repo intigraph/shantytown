@@ -612,3 +612,58 @@ def test_candidate_branch_resolution(monkeypatch, tmp_path, forgejo, status, fai
         assert result["head"] == HEAD and result["base"] == BASE
         assert result["files"] == ["file.py"]
         assert calls[-1].endswith("/main")
+
+@pytest.mark.parametrize('create_request', [True, False])
+def test_missing_branch_is_pushed_before_creation_preflight(candidate, monkeypatch, create_request):
+    calls = []
+    def read_candidate(*args):
+        calls.append('candidate')
+        if calls.count('candidate') == 1:
+            raise p.MissingBranch('feature')
+        return deepcopy(candidate)
+    monkeypatch.setattr(p, 'candidate', read_candidate)
+    monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: calls.append('guard'))
+    def git(checkout, *args):
+        calls.append(args[0])
+        return {'rev-parse': HEAD, 'symbolic-ref': 'feature',
+                'remote': 'https://example.test/example/project.git',
+                'ls-remote': f'{HEAD}\trefs/heads/feature'}.get(args[0], '')
+    monkeypatch.setattr(p, 'git', git)
+    forge = Forge()
+    if create_request:
+        result = create(forge)
+        assert result['created']
+        assert calls.index('guard') < calls.index('push') < calls.index('ls-remote')
+        assert calls.index('ls-remote') < len(calls) - 1
+    else:
+        with pytest.raises(p.MissingBranch):
+            p.run('.', REPO, 'main', 'project-new', '', '', [], api=forge)
+        assert calls == ['candidate']
+
+@pytest.mark.parametrize('remote', ['', f'{BASE}\trefs/heads/feature'])
+def test_create_never_continues_after_mismatched_push_readback(candidate, monkeypatch, remote):
+    monkeypatch.setattr(p, 'candidate', lambda *a: (_ for _ in ()).throw(p.MissingBranch('feature')))
+    monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: None)
+    monkeypatch.setattr(p, 'git', lambda tree, *args: {
+        'symbolic-ref': 'feature', 'rev-parse': HEAD,
+        'remote': 'https://example.test/example/project.git', 'ls-remote': remote,
+    }.get(args[0], ''))
+    forge = Forge()
+    with pytest.raises(p.Refused, match='remote SHA unverified'):
+        create(forge)
+    assert not forge.writes
+
+
+def test_github_malformed_create_reply_reads_back_verified_pr(candidate):
+    class LostBody(Forge):
+        def __call__(self, path, body=None):
+            result = super().__call__(path, body)
+            if body is not None and path.endswith('/pulls'):
+                self.rows = [dict(result, state='open')]
+                self.rows[0]['head'].update(ref='feature', repo={'full_name': REPO})
+                return None
+            return result
+    forge = LostBody()
+    result = create(forge)
+    assert result['created'] == f'https://github.com/{REPO}/pull/99'
+    assert len(forge.writes) == 1

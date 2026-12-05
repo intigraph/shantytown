@@ -82,3 +82,13 @@ def test_task_prompts_name_validation_runner_and_squash_title_rule(harness, exec
     assert not re.search(r'(?<![\w/])python3 -m shantytown\.job_validation', text)
     assert "uv run --no-project --with-editable . --with '.[test]'" in text
     assert '`type(scope): description` PR title with no tracker ID' in text
+
+
+@pytest.mark.parametrize('harness', ['opencode', 'codex', 'claude', 'agy'])
+def test_task_prompt_requires_proven_base_comparison(harness):
+    text = eph.prompt(dict(REC, harness=harness))
+    assert '--base-ref <PR/target branch>' in text
+    assert 'pre-existing on base' in text
+    assert 'PR body' in text
+    assert 'UNKNOWN/missing/timed-out base evidence block publication' in text
+    assert 'CI stays the judge' in text

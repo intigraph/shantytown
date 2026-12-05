@@ -23,6 +23,48 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.29.5](https://github.com/intigraph/shantytown/compare/v0.29.4...v0.29.5) (2026-12-05)
+
+
+### Tests
+
+* **ephemeral:** cover emitted Codex turn budget routing ([#1046](https://github.com/intigraph/shantytown/issues/1046)) ([aa9608a](https://github.com/intigraph/shantytown/commit/aa9608ade5b14d8117f4da8ae8de6260c94b8d89))
+
+## [0.29.4](https://github.com/intigraph/shantytown/compare/v0.29.3...v0.29.4) (2026-12-05)
+
+
+### Bug Fixes
+
+* **auth:** resolve delivered host credential for crew PRs ([46c7002](https://github.com/intigraph/shantytown/commit/46c7002d5b2bf25de4e87038a56a2848ab2f3aef))
+* **auth:** use the delivered shared credential for crew PRs ([#1040](https://github.com/intigraph/shantytown/issues/1040)) ([46c7002](https://github.com/intigraph/shantytown/commit/46c7002d5b2bf25de4e87038a56a2848ab2f3aef))
+* **publication:** verify source branches and finish refused reports ([#1039](https://github.com/intigraph/shantytown/issues/1039)) ([6420c4f](https://github.com/intigraph/shantytown/commit/6420c4f8c7ae57e26f095c988de6a03d854fb4c7))
+* **publication:** verify source branches without stranding job finalization ([6420c4f](https://github.com/intigraph/shantytown/commit/6420c4f8c7ae57e26f095c988de6a03d854fb4c7))
+
+## [0.29.3](https://github.com/intigraph/shantytown/compare/v0.29.2...v0.29.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* **ephemeral:** grant the owner's lock directory, not the lock file ([#1037](https://github.com/intigraph/shantytown/issues/1037)) ([0639eb7](https://github.com/intigraph/shantytown/commit/0639eb702238ad5efd31d09ff0343b605097db06))
+
+## [0.29.2](https://github.com/intigraph/shantytown/compare/v0.29.1...v0.29.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* **ci:** keep large run discovery within metadata bounds ([#1035](https://github.com/intigraph/shantytown/issues/1035)) ([2c5381e](https://github.com/intigraph/shantytown/commit/2c5381e960c8b9e8815c4266c75ec67847d18f97))
+
+## [0.29.1](https://github.com/intigraph/shantytown/compare/v0.29.0...v0.29.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **codex:** frame startup paste before separate submission ([#1029](https://github.com/intigraph/shantytown/issues/1029)) ([4fbdaf4](https://github.com/intigraph/shantytown/commit/4fbdaf45a9605be33cf72cd9eab2f21d7fb91586))
+* **jobs:** compare pytest failures against the merge base ([#1027](https://github.com/intigraph/shantytown/issues/1027)) ([9e88b7d](https://github.com/intigraph/shantytown/commit/9e88b7d5ce0a91c6784a1f07a59de5f836029000))
+* **publication:** reconcile verified PR creation and pushes ([#1030](https://github.com/intigraph/shantytown/issues/1030)) ([b9f85f0](https://github.com/intigraph/shantytown/commit/b9f85f02575af1aaf24b6605b7d6cffbd98b25e6))
+* **spawn:** adopt the open PR linked from a task item ([#1028](https://github.com/intigraph/shantytown/issues/1028)) ([f7b7b72](https://github.com/intigraph/shantytown/commit/f7b7b7253cefe97da1b8cfbcd1c2ad21f68614db))
+* **triage:** preserve repairs and stop terminal refusal retries ([#1026](https://github.com/intigraph/shantytown/issues/1026)) ([0b09a9d](https://github.com/intigraph/shantytown/commit/0b09a9d41104e9983ffd50dfd53cd13d47fe0869))
+
 ## [0.29.0](https://github.com/intigraph/shantytown/compare/v0.28.0...v0.29.0) (2026-12-04)
 
 

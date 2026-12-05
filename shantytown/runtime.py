@@ -1888,8 +1888,8 @@ class ClaudeRuntime:
         assert program.carries_settings(launch, settings_path), \
             "compose produced a settings-less launch"
         from .account_auth import wrap
-        from .job_forgejo_auth import wrap as forgejo_wrap
-        return forgejo_wrap(card, wrap(card, launch, self._root), self._root, isolate=True)
+        from .credentials import wrap as credential_wrap
+        return credential_wrap(card, wrap(card, launch, self._root), self._root)
 
     def settings_path(self, card: Agent) -> str | None:
         """The graph-aware settings artifact resolved for this launch."""

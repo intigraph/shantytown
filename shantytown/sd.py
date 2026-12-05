@@ -264,27 +264,26 @@ class SdTracker(BrTracker):
                 or type(row.get('revision')) is not int or row['revision'] < 1
                 or not workable(row) or not ordinary(row)):
             raise ValueError('ranked pickup requires an exact unowned open revision')
-        from .plate_capacity import assignment_lock, ensure_room
-        with assignment_lock(self, owner):
-            ensure_room(self, owner, candidate=row)
-            from .seeds_read_cache import exact_reads
-            with exact_reads():  # aegis-jve: the claim proof is never a stale-tier read
-                ready = unblocked_ids(self.prove_store(), [row], timeout=self.timeout)
-            if row['id'] not in ready:
-                return False
-            comment = 'Backlog rank pickup at completed-anchor stop; previous queue retained.'
-            result = self._bd_for(row['id'], 'update', row['id'], '--status=in_progress',
-                '--assignee=' + owner, f'--if-revision={row["revision"]}',
-                '--transition-comment=' + comment, '--json')
-            if result.returncode == 4:
-                return False
-            if result.returncode != 0:
-                raise RuntimeError('ranked pickup outcome UNKNOWN; reconcile before retry')
-            current = self.stranded_read(row['id'])
-            if (current.get('status') != 'in_progress' or current.get('assignee') != owner
-                    or current['revision'] <= row['revision']):
-                raise RuntimeError('ranked pickup read-back UNKNOWN')
-            return True
+        from .plate_capacity import ensure_room
+        ensure_room(self, owner, candidate=row)
+        from .seeds_read_cache import exact_reads
+        with exact_reads():  # aegis-jve: the claim proof is never a stale-tier read
+            ready = unblocked_ids(self.prove_store(), [row], timeout=self.timeout)
+        if row['id'] not in ready:
+            return False
+        comment = 'Backlog rank pickup at completed-anchor stop; previous queue retained.'
+        result = self._bd_for(row['id'], 'update', row['id'], '--status=in_progress',
+            '--assignee=' + owner, f'--if-revision={row["revision"]}',
+            '--transition-comment=' + comment, '--json')
+        if result.returncode == 4:
+            return False
+        if result.returncode != 0:
+            raise RuntimeError('ranked pickup outcome UNKNOWN; reconcile before retry')
+        current = self.stranded_read(row['id'])
+        if (current.get('status') != 'in_progress' or current.get('assignee') != owner
+                or current['revision'] <= row['revision']):
+            raise RuntimeError('ranked pickup read-back UNKNOWN')
+        return True
 
     def __init__(self, repo: "str | None" = None, timeout: int = 30, *,
                  store: "str | None" = None, quipu: "str | None" = None,
@@ -855,6 +854,16 @@ class SdTracker(BrTracker):
             self._roster_ready = {agent: Answer.capped(set(), how="roster readiness",
                                       caveat=str(error)) for agent in agents}
 
+    def directive_rows(self, rows):
+        """One flat link read per tracker invocation; capacity never calls it."""
+        from .directive_rank import read_links, annotate
+        if not hasattr(self, '_directive_index'):
+            try:
+                self._directive_index = read_links(None, proof=self.prove_store())
+            except Exception:
+                self._directive_index = None
+        return annotate(rows, self._directive_index)
+
     def plate_rows(self, agent: str) -> Answer[list[dict]]:
         """Query both accepted owner spellings before selecting the plate.
 
@@ -1133,8 +1142,8 @@ class SdTracker(BrTracker):
 
     def queue_owner_rows(self, owner):
         from .seeds_plate import owner_rows
-        return owner_rows(self.prove_store(), owner, timeout=self.timeout,
-                          include_deferred=True).exact()
+        return self.directive_rows(owner_rows(self.prove_store(), owner, timeout=self.timeout,
+                          include_deferred=True).exact())
 
     def _owner_rows(self, agent: str, *, include_closed: bool = False,
                     messages_only: bool = False, status: str | None = None) -> Answer[list[dict]]:

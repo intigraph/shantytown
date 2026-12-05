@@ -45,8 +45,10 @@ def test_job_preserves_tracked_instructions_and_mcp(root, ws):
     assert not eph.worktree_holds_work(ws, base)
     note = ws / '.work/candidate.txt'
     note.write_text('unfinished source work')
+    assert git(ws, 'status', '--porcelain', '--', '.work/') == ''
     assert eph.worktree_holds_work(ws, base)
     note.unlink()
+    assert not eph.worktree_holds_work(ws, base)
     assert validate(ws, [sys.executable, '-c',
                          'import json; assert "repository" in json.load(open(".mcp.json"))["mcpServers"]']) == 0
     (ws / '.mcp.json').write_text('{}')

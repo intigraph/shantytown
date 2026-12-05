@@ -498,14 +498,20 @@ def execute(spec):
         raise IdentityError('cannot bound inherited file descriptors')
     from .job_forgejo_auth import protected_environment
     credentials = protected_environment(spec)
+    from .credentials import protected_payloads, materialize
+    generic_payloads = protected_payloads(spec)
+    if set(generic_payloads) & {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}:
+        credentials = {}
     argv = list(spec['argv'])
-    if spec.get('harness') == 'codex' and credentials.get('SHANTY_FORGE_TOKEN'):
+    if spec.get('harness') == 'codex' and (credentials.get('SHANTY_FORGE_TOKEN') or generic_payloads):
         if Path(argv[0]).name == 'codex':
             argv[1:1] = ['-c', 'features.shell_snapshot=false',
                          '-c', 'features.shell_snapshot_v2=false']
         else:
             # A custom executable may start its own capturing daemon. Refuse
             # only PR authentication until its capture posture is verifiable.
+            if generic_payloads:
+                raise IdentityError('credential delivery requires a supported Codex executable')
             credentials = {'SHANTY_FORGE_AUTH_ERROR': '1'}
     drop_identity(spec)
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
@@ -514,6 +520,7 @@ def execute(spec):
     from .actor_identity import config_environment
     env.update(config_environment())
     env.update(credentials)
+    env.update(materialize(generic_payloads, spec['home']))
     os.chdir(spec['workspace'])
     os.closerange(3, maximum)
     os.execve(argv[0], argv, env)

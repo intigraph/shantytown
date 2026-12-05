@@ -121,7 +121,7 @@ def test_blocked_waiting_pr_still_recruits_review(store, tmp_path, monkeypatch,
     pr.update(created_at='2026-11-28T12:00:00Z', mergeable_state='blocked')
     monkeypatch.setattr(cli.time, 'time', lambda: NOW)
     monkeypatch.setattr(cli, '_gh_json', forge(pr, status=status, conclusion=conclusion))
-    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'required')
     path = _write(tmp_path / 'events', _ev(job='review'))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['review']
@@ -159,7 +159,7 @@ def test_repaired_clean_new_head_returns_to_review(store, tmp_path, monkeypatch)
     pe.settle(root, old, 'admitted', NOW)
     pr = info(); pr['head']['sha'] = NEWER
     monkeypatch.setattr(cli, '_gh_json', forge(pr))
-    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'required')
     path = _write(tmp_path / 'events', _ev(job='review', head=NEWER))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['review']
@@ -476,3 +476,32 @@ def test_triage_attempt_window_excludes_next_check_set(tmp_path, next_spawn):
                spawned_at=190, state=eph.DONE, result=dict(verdict="blocked"))
     expected = new if next_spawn == 190 else old
     assert pe.blocked_triages(tmp_path, [job]) == {expected["event_id"]}
+
+
+@pytest.mark.parametrize('summary', ['public publication refused: commit 1: configured-tracker-id',
+                                    'policy refusal', 'startup delivery failed'])
+def test_terminal_refusal_survives_later_startup_retry(tmp_path, summary):
+    event = _ev(job='triage', reason='pr-old')
+    pe.settle(tmp_path, event, 'spawning', 10)
+    pe.settle(tmp_path, event, 'admitted', 12)
+    job = dict(job='triage', repo='o/n', pr=7, head=HEAD, spawned_at=11,
+               state=eph.DONE, result=dict(verdict='blocked', summary=summary))
+    retry = dict(job, spawned_at=15, result=dict(verdict='failed', cause='timeout'))
+    assert pe.blocked_triages(tmp_path, [job, retry]) == set()
+    job['head'] = NEWER
+    assert pe.blocked_triages(tmp_path, [job, retry]) == {event['event_id']}
+
+
+def test_terminal_refusal_blocks_new_check_set_at_same_head(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(info(), conclusion='failure'))
+    pe.settle(root, _ev(), 'admitted', NOW)
+    path = _write(tmp_path / 'events', _ev())
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    (job,) = eph.records(root)
+    job.update(state=eph.DONE, publication_refusal='public publication refused')
+    eph.write(root, job)
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert len(launched) == 1
+    assert any(r.get('detail') == 'terminal refusal at this head' for r in pe.settled(root).values())

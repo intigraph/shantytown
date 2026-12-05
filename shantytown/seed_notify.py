@@ -154,6 +154,8 @@ def render(entries: list[dict], now: datetime, held: int = 0) -> str:
             f"• {entry['id']} P{priority if priority is not None else '?'} "
             f"[{', '.join(entry.get('labels') or []) or 'no labels'}] by {entry['creator']}: "
             f"{(entry.get('title') or '')[:100]}")
+        from .directive_rank import details
+        lines.append("    " + details(entry))
         for rid, rtitle, score in entry.get("related") or []:
             lines.append(f"    ≈ {rid} ({score}) {rtitle[:80]}")
         if not entry.get("related"):
@@ -168,7 +170,7 @@ def render(entries: list[dict], now: datetime, held: int = 0) -> str:
 
 class NewSeedNotifier:
     def __init__(self, root, reg, panes, *, push=None, rows=None, now=None, log=None,
-                 stand_in=False):
+                 stand_in=False, directive_reader=None):
         self._root = root
         self.path = Path(root) / "notify" / "new-seeds.json"
         self._reg, self._panes = reg, panes
@@ -177,6 +179,7 @@ class NewSeedNotifier:
         self._now = now
         self._log = log or (lambda msg: None)
         self._stand_in = stand_in
+        self._directive_reader = directive_reader
 
     def _clock(self) -> datetime:
         return self._now() if self._now else datetime.now(timezone.utc)
@@ -240,6 +243,18 @@ class NewSeedNotifier:
         except Exception as e:
             self._log(f"new-seeds: could not read the board ({e!r}); retry next pass")
             return []
+        from .directive_rank import load, details
+        board = load(self._root, board, reader=self._directive_reader, log=self._log)
+        unlaned = sorted((r for r in board if r.get('status') == 'open'
+                          and not r.get('lane') and not excluded(r)),
+                         key=lambda r: (_time(r.get('created_at')) or now, r['id']))
+        if unlaned:
+            text = f"UNRANKED SEEDS ({len(unlaned)}) — oldest {min(10, len(unlaned))}; set a board lane this cycle:\n"
+            text += "\n".join(f"• {r['id']} P{r.get('priority', '?')}: {r.get('title', '')[:100]}\n    {details(r)}"
+                              for r in unlaned[:10])
+            from .notify import push_to_admin
+            if not (self._push or push_to_admin)(self._reg, self._panes, text):
+                self._log('unranked-seeds: notice did not land; retry next pass')
         created = [(t, row) for row in board
                    if isinstance(row, dict) and row.get("id")
                    and (t := _time(row.get("created_at"))) is not None]
@@ -290,7 +305,7 @@ class NewSeedNotifier:
         entries = []
         for pending in batch:
             row = by_id.get(pending["id"], pending)
-            entries.append({**pending, "related": related(row, board)})
+            entries.append({**pending, **row, "creator": _creator(row), "related": related(row, board)})
         from .notify import push_to_admin
         push = self._push or push_to_admin
         if not push(self._reg, self._panes, render(entries, now, held=len(held))):

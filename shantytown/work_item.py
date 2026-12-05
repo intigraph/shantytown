@@ -311,7 +311,7 @@ def command(args, tracker):
                 if old and old != value:
                     raise ValueError(f"non-empty {key} replacement requires --replace-text; "
                                      "read back and preserve evidence before replacing")
-    from .plate_capacity import active, ensure_room, update_lock
+    from .plate_capacity import active, ensure_room
     owner = fields.get("assignee", item.assignee)
     prospective = asdict(item) | fields
     queue_comment = None
@@ -335,60 +335,59 @@ def command(args, tracker):
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')
         expected_revision = item.revision if expected_revision is None else expected_revision
-    with update_lock(tracker, item, fields, dry_run=args.dry_run):
-        if owner and ("assignee" in fields or "status" in fields):
-            current = exact(tracker, item.id)
-            if "assignee" not in fields and current.assignee != item.assignee:
-                raise ValueError("item owner changed before admission; reread before updating")
-            if "assignee" not in fields and active(asdict(current), owner) != active(asdict(item), owner):
-                raise ValueError("slot membership changed before admission; reread before updating")
-            item = current
-            prospective = asdict(item) | fields
-        from .ask_visibility import refuse_deferral
-        refuse_deferral(item, fields)
-        if fields.get("assignee"):
-            override_reason = getattr(args, "queue_override", None)
-            from .queue_policy import enabled, setting, assignment
-            if enabled(setting(getattr(args, "root", None), "SHANTY_QUEUE_POLICY")):
-                from .feed_audit import FeedAudit
-                root = getattr(args, "root", None)
-                # Judge the item as it stands: prospective already names the new owner.
-                if type(item.revision) is not int or item.revision < 1:
-                    raise ValueError("assignment revision UNKNOWN; queue admission refused")
-                if expected_revision is None:
-                    expected_revision = item.revision
-                record = assignment(tracker, prospective | {"assignee": item.assignee},
-                    fields["assignee"], reason=override_reason, actor=os.environ.get("SHANTY_AGENT"),
-                    audit=FeedAudit(Path(root)) if root else None, dry_run=args.dry_run)
-                if record and queue_comment is not None:
-                    raise ValueError("a queue override and a Now promotion are separate "
-                                     "commands; run them one at a time")
-                queue_comment = record or queue_comment
-            elif override_reason is not None:
-                raise ValueError("--queue-override applies only when the queue policy is enforce")
-        if owner and active(prospective, owner):
-            ensure_room(tracker, owner, item, candidate=prospective)
-        if not args.dry_run:
-            from .br import BrTracker
-            options = {"replace_text": True} if replace_text and isinstance(tracker, BrTracker) else {}
-            if expected_revision is not None:
-                options["if_revision"] = expected_revision
-            if queue_comment is not None:
-                options['transition_comment'] = queue_comment
-            from .sd import SdTracker
-            if isinstance(tracker,SdTracker) and fields.get("status") == "in_progress":
-                session = getattr(args,"session",None)
-                if not session and getattr(args,"root",None):
-                    from .session_budget import current_session
-                    session = current_session(Path(args.root),os.environ.get("SHANTY_AGENT", ""))
-                if session:
-                    options["session"] = session
-            phase("SUBMIT")
-            tracker.update(item.id, **options, **fields)
-            phase("READBACK")
-            after = exact(tracker, item.id)
-            if any(getattr(after, key, None) != value for key, value in fields.items()):
-                raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
+    if owner and ("assignee" in fields or "status" in fields):
+        current = exact(tracker, item.id)
+        if "assignee" not in fields and current.assignee != item.assignee:
+            raise ValueError("item owner changed before admission; reread before updating")
+        if "assignee" not in fields and active(asdict(current), owner) != active(asdict(item), owner):
+            raise ValueError("slot membership changed before admission; reread before updating")
+        item = current
+        prospective = asdict(item) | fields
+    from .ask_visibility import refuse_deferral
+    refuse_deferral(item, fields)
+    if fields.get("assignee"):
+        override_reason = getattr(args, "queue_override", None)
+        from .queue_policy import enabled, setting, assignment
+        if enabled(setting(getattr(args, "root", None), "SHANTY_QUEUE_POLICY")):
+            from .feed_audit import FeedAudit
+            root = getattr(args, "root", None)
+            # Judge the item as it stands: prospective already names the new owner.
+            if type(item.revision) is not int or item.revision < 1:
+                raise ValueError("assignment revision UNKNOWN; queue admission refused")
+            if expected_revision is None:
+                expected_revision = item.revision
+            record = assignment(tracker, prospective | {"assignee": item.assignee},
+                fields["assignee"], reason=override_reason, actor=os.environ.get("SHANTY_AGENT"),
+                audit=FeedAudit(Path(root)) if root else None, dry_run=args.dry_run)
+            if record and queue_comment is not None:
+                raise ValueError("a queue override and a Now promotion are separate "
+                                 "commands; run them one at a time")
+            queue_comment = record or queue_comment
+        elif override_reason is not None:
+            raise ValueError("--queue-override applies only when the queue policy is enforce")
+    if owner and active(prospective, owner):
+        ensure_room(tracker, owner, item, candidate=prospective)
+    if not args.dry_run:
+        from .br import BrTracker
+        options = {"replace_text": True} if replace_text and isinstance(tracker, BrTracker) else {}
+        if expected_revision is not None:
+            options["if_revision"] = expected_revision
+        if queue_comment is not None:
+            options['transition_comment'] = queue_comment
+        from .sd import SdTracker
+        if isinstance(tracker,SdTracker) and fields.get("status") == "in_progress":
+            session = getattr(args,"session",None)
+            if not session and getattr(args,"root",None):
+                from .session_budget import current_session
+                session = current_session(Path(args.root),os.environ.get("SHANTY_AGENT", ""))
+            if session:
+                options["session"] = session
+        phase("SUBMIT")
+        tracker.update(item.id, **options, **fields)
+        phase("READBACK")
+        after = exact(tracker, item.id)
+        if any(getattr(after, key, None) != value for key, value in fields.items()):
+            raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:

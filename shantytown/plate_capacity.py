@@ -1,16 +1,10 @@
-"""Bounded assignment admission; a partial plate is never spare capacity."""
+"""Advisory plate capacity; assignments require no local capacity lock."""
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import date, datetime, timezone
-import fcntl
-from functools import wraps
-import hashlib
 import json
 import sys
-import threading
-from pathlib import Path
 
 from .inbox import is_anchor, is_message, is_ops_record, _deferred_until_is_future
 from .ask_visibility import is_ask, label_names
@@ -24,7 +18,7 @@ class CapacityUnknown(ValueError):
 
 
 class PlateFull(ValueError):
-    pass
+    """Legacy exception type; capacity observations no longer raise it."""
 
 
 def owner_name(owner):
@@ -272,14 +266,16 @@ def ensure_room(tracker, owner, item=None, *, candidate=None):
     # Resuming one's own haul consumes no new slot, even on an older overfull plate.
     if item is not None and active(vars(item), owner):
         return
-    counted = counted_rows(tracker, owner, admission=True)
+    try:
+        counted = counted_rows(tracker, owner, admission=True)
+    except CapacityUnknown as error:
+        print(f"plate capacity warning: {error}; assignment continues", file=sys.stderr)
+        return
     count = len(counted)
     if count >= MAX_ACTIVE:
-        # Urgency changes queue order, not the number of slots a worker holds.
         identifiers = ','.join(sorted(row['id'] for row in counted))
-        raise PlateFull(f'{owner_name(owner)} plate full ({count}/{MAX_ACTIVE}); '
-                        f'counted_ids=[{identifiers}]; '
-                        'new work stays unassigned in the pool')
+        print(f'plate capacity warning: {owner_name(owner)} plate full ({count}/{MAX_ACTIVE}); '
+              f'counted_ids=[{identifiers}]; assignment continues', file=sys.stderr)
 
 
 def observed_size(tracker, owner):
@@ -289,135 +285,41 @@ def observed_size(tracker, owner):
         return None
 
 
-def update_lock(tracker, current, fields, *, dry_run=False):
-    """Only admission needs the host lock; progress on held work adds no slot.
-
-    Job sandboxes cannot write the controller's runtime lock directory. Keep
-    assignments and every possible new slot on the serialized crew path.
-    """
-    owner = fields.get('assignee', current.assignee)
-    candidate = vars(current) | fields
-    if ('assignee' not in fields
-            and (not active(candidate, owner) or active(vars(current), owner))):
-        return nullcontext()
-    return assignment_lock(tracker, owner, dry_run=dry_run)
-
-
 def ensure_update_room(tracker, owner, current, candidate):
     """Admission follows slot membership, including delivery-to-work changes."""
     if active(candidate, owner) and not active(vars(current), owner):
         ensure_room(tracker, owner, current, candidate=candidate)
 
 
-_locks = threading.local()
-
-
-@contextmanager
-def assignment_lock(tracker, owner, *, dry_run=False):
-    """Serialize cooperating writers on this host, including separate st processes.
-
-    Remote hosts still need an atomic backend admission contract. This lock does
-    not claim to serialize writers on another host or direct tracker commands.
-    """
-    if dry_run:
-        yield
-        return
-    # Owner-global locally: different commands/cwds/backend wrappers must not
-    # acquire different locks for the same worker on the same board.
-    key = hashlib.sha256(owner_name(owner).encode()).hexdigest()
-    held = getattr(_locks, 'held', set())
-    if key in held:
-        yield
-        return
-    folder = Path.home() / '.local/state/shantytown/plate-capacity'
-    folder.mkdir(parents=True, exist_ok=True)
-    with (folder / (key + '.lock')).open('a') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        _locks.held = held | {key}
-        try:
-            yield
-        finally:
-            _locks.held = held
-            fcntl.flock(handle, fcntl.LOCK_UN)
-
-
-def serialized_dispatch(method):
-    @wraps(method)
-    def guarded(self, item_id, agent_name, *args, **kwargs):
-        dry_run = kwargs.get('dry_run', args[0] if args else False)
-        with assignment_lock(self.tracker, agent_name, dry_run=dry_run):
-            return method(self, item_id, agent_name, *args, **kwargs)
-    return guarded
-
-
 def guard_producers(tracker, notify):
-    """Guard every create/update producer using this tracker instance.
+    """Warn on new assignment without changing the requested mutation.
 
-    Keep the real backend object (and its isinstance/read contracts). Full new
-    work is retained in the pool; existing ownership is never stolen. Notification
-    failure is reported after the mutation and must never trigger a create retry.
-    This host lock serializes cooperating producers, not arbitrary remote SDKs.
+    Capacity observations are advisory. Backend write failures still propagate
+    and are never retried by this wrapper.
     """
     if getattr(tracker, '_capacity_guarded', False):
         return tracker
     create, update = tracker.create, tracker.update
 
-    def inform(owner, item_id):
-        try:
-            notify(owner, item_id)
-        except Exception as error:
-            import warnings
-            warnings.warn(f'capacity: {item_id} retained in pool; lead notice UNKNOWN: {type(error).__name__}')
-
     def create_guarded(title, **fields):
         fields = {k: v for k, v in fields.items() if v is not None}
         owner = fields.get('assignee')
-        if not owner or not active({'status':'open'} | fields | {'title':title}, owner):
-            return create(title, **fields)
-        with assignment_lock(tracker, owner):
-            full = False
-            try:
-                ensure_room(tracker, owner, candidate={'status': 'open', 'title': title} | fields)
-            except PlateFull:
-                fields['assignee'] = None
-                full = True
-            item = create(title, **fields)  # exactly one write; UNKNOWN propagates
-            if full:
-                inform(owner, item.id)
-            return item
+        if owner and active({'status': 'open', 'title': title} | fields, owner):
+            ensure_room(tracker, owner, candidate={'status': 'open', 'title': title} | fields)
+        return create(title, **fields)
 
     def update_guarded(item_id, **fields):
-        # Backends ignore None, while an empty value explicitly clears a field.
         proposed = {k: v for k, v in fields.items() if v is not None}
-        if not any(k in proposed for k in ('assignee', 'status', 'title', 'labels', 'defer_until')):
-            return update(item_id, **fields)
-        # Capacity needs exact seed fields, not historical comments or reverse
-        # dependencies. Keep two fresh observations and the owner lock; only
-        # use the bounded field reader when the backend provides it.
-        read = getattr(tracker, 'capacity_read', tracker.get)
-        previous = read(item_id)
-        owner = proposed.get('assignee', previous.assignee)
-        if not owner:
-            return update(item_id, **fields)
-        with update_lock(tracker, previous, proposed):
-            current = read(item_id)
-            if 'assignee' not in proposed and current.assignee != previous.assignee:
-                raise CapacityUnknown('owner changed before producer admission')
-            if 'assignee' not in proposed and active(vars(current), owner) != active(vars(previous), owner):
-                raise CapacityUnknown('slot membership changed before producer admission')
-            if active(vars(current) | proposed, owner):
-                try:
+        if any(k in proposed for k in ('assignee', 'status', 'title', 'labels', 'defer_until')):
+            try:
+                current = getattr(tracker, 'capacity_read', tracker.get)(item_id)
+                owner = proposed.get('assignee', current.assignee)
+                if owner:
                     ensure_update_room(tracker, owner, current, vars(current) | proposed)
-                except PlateFull:
-                    # Do not move somebody else's work to the pool or another owner.
-                    if current.assignee:
-                        raise
-                    fields['assignee'] = ''
-                    fields['status'] = 'open'
-                    update(item_id, **fields)
-                    inform(owner, item_id)
-                    return
-            return update(item_id, **fields)
+            except Exception as error:
+                print(f'plate capacity warning: observation UNKNOWN ({type(error).__name__}); '
+                      'update continues', file=sys.stderr)
+        return update(item_id, **fields)
 
     tracker.create, tracker.update = create_guarded, update_guarded
     tracker._capacity_guarded = True

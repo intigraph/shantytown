@@ -319,3 +319,172 @@ def test_pr_triage_publication_rechecks_ownership_hold_and_observed_head(repair,
     with pytest.raises(eph.Refused, match='ownership, holds or observed head'):
         pub.publish(rec, head, gh=lambda _: info, git=run)
     assert not any(c[2] == 'push' for c in calls)
+
+
+def test_public_metadata_refusal_then_own_amend_publishes_once(repair, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import publication_text
+    rec, head, info, run, calls, remote, base = repair
+    info['visibility'] = 'public'
+    monkeypatch.setattr(publication_text, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'private-ticket-\d+'}))
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: lambda _: False)
+    ws = rec['workspace']
+    assert git('-C', ws, 'commit', '--amend', '-m', 'fix: private-ticket-123').returncode == 0
+    dirty = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    with pytest.raises(eph.Refused, match='configured-tracker-id'):
+        pub.publish(rec, dirty, gh=lambda _: info, git=run)
+    assert not [c for c in calls if c[2] == 'push']
+    assert git('-C', ws, 'commit', '--amend', '-m', 'fix: repair check').returncode == 0
+    clean = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert pub.publish(rec, clean, gh=lambda _: info, git=run)['verified']
+    assert len([c for c in calls if c[2] == 'push']) == 1
+
+
+def test_injected_files_are_ignored_but_source_is_not(repair):
+    from shantytown.workspace_kit import exclude_projections
+    rec, *_ = repair
+    ws = Path(rec['workspace'])
+    assert git('-C', ws, 'status', '--porcelain').stdout == ''
+    for name in ('.agents/hooks.json', '.bobbin/config.toml', '.claude/skills/test',
+                 '.mcp.json', '.shantytown-tooling.json', '.work/test'):
+        path = ws / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('injected')
+    assert git('-C', ws, 'status', '--porcelain').stdout
+    exclude_projections(ws)
+    before = (ws / '.git/info/exclude').read_text()
+    exclude_projections(ws)
+    assert (ws / '.git/info/exclude').read_text() == before
+    assert git('-C', ws, 'status', '--porcelain').stdout == ''
+    (ws / 'source').write_text('uncommitted source')
+    assert ' M source' in git('-C', ws, 'status', '--porcelain').stdout
+
+
+def test_blocked_repair_bundle_restores_exact_commit(repair, tmp_path):
+    from shantytown.triage_repair import preserve
+    rec, head, info, run, calls, remote, base = repair
+    saved = preserve(tmp_path / 'ledger', rec)
+    assert saved['head'] == head
+    restored = tmp_path / 'restored'
+    assert git('clone', remote, restored).returncode == 0
+    assert git('-C', restored, 'fetch', saved['path'], 'HEAD').returncode == 0
+    assert git('-C', restored, 'rev-parse', 'FETCH_HEAD').stdout.strip() == head
+    assert git('-C', restored, 'merge-base', '--is-ancestor', saved['base'], head).returncode == 0
+
+
+@pytest.mark.parametrize('source', ['description', 'comment', 'brief'])
+def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeypatch, source):
+    from types import SimpleNamespace
+    from shantytown import cli, job_reads, work_item
+    from test_ephemeral import _st
+    root, _, launched = store
+    _, head, info, run, calls, remote, _ = repair
+    link = 'Repair https://github.com/o/n/pull/7'
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=link if source == 'description' else '', notes='')
+        return link if source == 'brief' else ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [{'body': link}] if source == 'comment' else [])
+    monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'} if path == 'repos/o/n' else info)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    rec, = eph.records(root)
+    assert rec['pr'] == 7
+    assert rec['pr_adoption']['binding'] == rec['publication_binding']
+    assert rec['publication_binding']['head'] == info['head']['sha']
+    assert len(launched) == 1
+    assert json.loads(job_reads.read(rec, 'pr', request=lambda _: json.dumps(info))) == info
+    # Use the disposable repair checkout containing a tested descendant of the
+    # adopted SHA; publication still uses the spawn-produced lease and identity.
+    rec['workspace'] = repair[0]['workspace']
+    moved = dict(info, head=dict(info['head'], sha=head))
+    with pytest.raises(eph.Refused, match='moved since task launch'):
+        pub.publish(rec, head, gh=lambda _: moved, git=run)
+    assert not [c for c in calls if c[2] == 'push']
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    assert all('--force' not in c and '--no-verify' not in c for c in calls)
+
+
+@pytest.mark.parametrize('links', [
+    'https://github.com/o/n/pull/7 https://github.com/o/n/pull/8',
+    'https://github.com/other/n/pull/7',
+    'https://other.example/o/n/pull/7',
+])
+def test_ambiguous_or_foreign_item_pr_refuses_before_launch(store, repair, monkeypatch, links):
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=links, notes='')
+        return ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [])
+    monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'} if path == 'repos/o/n'
+                        else dict(info, number=int(path.rsplit('/', 1)[-1])))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.REFUSED
+    assert launched == []
+
+
+def test_link_discovery_deduplicates_and_ignores_closed_prs(repair):
+    info = repair[2]
+    assert pub.linked_pr('o/n', ['o/n#7 https://github.com/o/n/pull/7 o/n#8'],
+                         gh=lambda path: dict(info, number=int(path.rsplit('/', 1)[-1]),
+                                              state='closed' if path.endswith('/8') else 'open')) == 7
+
+
+@pytest.mark.parametrize('failure,expected', [
+    ('missing', 'SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'),
+    ('file', '0600 token file'),
+    ('resolver', 'declared forge_token_ref resolver failed'),
+    ('forbidden', 'HTTP 403'),
+    ('missing-pr', 'HTTP 404'),
+    ('transport', 'transport OSError'),
+    ('unsafe', 'read failure ValueError'),
+])
+def test_launch_binding_names_safe_cause_without_secret_or_response(monkeypatch, failure, expected):
+    from shantytown import cli, pr_preflight as pre
+    errors = {
+        'missing': pre.Refused('Forgejo PR authentication unavailable: set SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'),
+        'file': pre.Refused('Forgejo PR authentication unavailable: SHANTY_FORGE_TOKEN_FILE must be a readable 0600 regular file containing a nonempty single-line token'),
+        'resolver': pre.Refused('Forgejo PR authentication unavailable: forge_token_ref resolution failed'),
+        'forbidden': pre.ForgejoError('GET', 'repos/owner/repo/pulls/7', 1, 403, 'token secret-response'),
+        'missing-pr': pre.ForgejoError('GET', 'repos/owner/repo/pulls/7', 1, 404, 'token secret-response'),
+        'transport': OSError('token secret-response'),
+        'unsafe': ValueError('token secret-response'),
+    }
+    def read(path):
+        raise errors[failure]
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda _: read)
+    with pytest.raises(eph.Refused) as caught:
+        cli._spawn_task_publication_binding(dict(forge='forgejo', repo='owner/repo', pr=7))
+    assert expected in str(caught.value)
+    assert 'secret-response' not in str(caught.value)
+    assert caught.value.__cause__ is errors[failure]
+
+
+def test_forgejo_launch_binding_keeps_in_repository_head_lease(monkeypatch):
+    from shantytown import cli
+    info = dict(number=7, state='open', merged=False,
+                head=dict(ref='repair', sha='a' * 40, repo=dict(full_name='owner/repo')),
+                base=dict(ref='main', repo=dict(full_name='owner/repo')))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda _: lambda path: info)
+    rec = dict(forge='forgejo', repo='owner/repo', pr=7)
+    assert cli._spawn_task_publication_binding(rec) == dict(repo='owner/repo', pr=7, branch='repair', head='a' * 40)
+    info['head']['repo']['full_name'] = 'fork/repo'
+    with pytest.raises(eph.Refused, match='no fork/base publication'):
+        cli._spawn_task_publication_binding(rec)
+
+
+def test_forgejo_binding_missing_declared_credential_refuses_before_network(monkeypatch):
+    from shantytown import cli, deployment_values
+    import urllib.request
+    for suffix in ('TOKEN', 'TOKEN_FILE', 'AUTH_ERROR'):
+        for name in deployment_values.FORGE_KEYS[suffix]:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example.invalid')
+    monkeypatch.setattr(urllib.request, 'build_opener', lambda *a: pytest.fail('unauthenticated request'))
+    with pytest.raises(eph.Refused, match='SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'):
+        cli._spawn_task_publication_binding(dict(forge='forgejo', repo='owner/repo', pr=7))

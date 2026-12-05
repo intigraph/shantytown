@@ -1518,6 +1518,30 @@ def _hooks_check_context(a) -> tuple[dict[str, str], list]:
             ws = Path(c.workspace) / ".claude"
             layers += [(ws / "settings.json", roles[c.name]),
                        (ws / "settings.local.json", roles[c.name])]
+    # Jobs have no persistent crew card. Resolve only settings actually present,
+    # using the same synthetic worker card as launch. A retained terminal home
+    # still carries that profile; retirement remains the reaper's responsibility.
+    from . import ephemeral, hook_bundles
+    _, unresolved = hook_bundles.emitted_role_files(a.root, agent_roles=roles)
+    for path in unresolved:
+        relative = path.relative_to(Path(a.root) / "settings")
+        harness = "claude" if len(relative.parts) == 1 else relative.parts[0]
+        filename = path.name.removesuffix(".settings.json") if harness == "claude" else path.parent.name
+        name = filename.removeprefix("agent-")
+        if not ephemeral.is_ephemeral_name(name):
+            continue
+        try:
+            rec = ephemeral.read(a.root, name)
+            if (not isinstance(rec, dict) or rec.get("name") != name
+                    or rec.get("harness") != harness
+                    or rec.get("host") not in (None, local_host(a.root))
+                    or rec.get("state") not in (ephemeral.LAUNCHING, ephemeral.LIVE,
+                                                ephemeral.ENDING, ephemeral.DONE)):
+                continue
+            roles[name] = ephemeral.card_for(rec, unattended=False)["role"]
+        except (OSError, ValueError, KeyError, TypeError):
+            # An absent, malformed or incomplete receipt proves no profile.
+            continue
     return roles, layers
 
 
@@ -4056,12 +4080,12 @@ def _request_forge(req):
 
 
 def _spawn_task_publication_binding(rec):
-    from .task_publication import pr_binding
+    from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
     try:
         info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
-        raise Refused('task launch PR publication binding is unreadable') from error
+        raise Refused(binding_read_failure(error)) from error
     return pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
 
 
@@ -4185,6 +4209,40 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
+def _spawn_adopt_task_pr(a, req, brief):
+    """Only complete item/comment reads can establish a unique implicit PR."""
+    from dataclasses import replace
+    from .task_publication import linked_pr
+    from .work_item import _comments, _comment_body
+    snapshot = getattr(a, "_spawn_item_snapshot", None)
+    if req.job != "task" or not req.repo or req.pr is not None or snapshot is None:
+        return req, None
+    texts = [brief, str(getattr(snapshot, "description", "") or ""),
+             str(getattr(snapshot, "notes", "") or "")]
+    try:
+        rows = _comments(_tracker(a), req.item)
+        bodies = [_comment_body(row) for row in rows]
+        if any(body is None for body in bodies):
+            raise ValueError("malformed comment")
+        texts.extend(bodies)
+    except Exception:
+        # An advisory store failure does not stop ordinary source work. Do not
+        # promote a partial snapshot to an implicit publication capability.
+        print("  note: item PR adoption UNKNOWN (comments unreadable); use --pr for an explicit binding",
+              file=sys.stderr)
+        return req, None
+    from .forgejo import parse_remote
+    from .workspace import git_origin
+    checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+    remote = parse_remote(git_origin(checkout) or "") if checkout else None
+    host = remote[0] if remote else "github.com"
+    number = linked_pr(req.repo, texts, gh=_lifecycle_api({"forge": req.forge}), host=host)
+    if number is None:
+        return req, None
+    return replace(req, pr=number), {"source": "item-description-comments-brief", "pr": number,
+                                    "repo": req.repo}
+
+
 def _spawn_item_work_request(a, item) -> dict | None:
     """chaski's work request from the item body, or None if unreadable/absent."""
     from . import gate_verdict as gv
@@ -4228,10 +4286,11 @@ def _spawn_lane_release(a, rec, *, run=None) -> str:
     return ""
 
 
-def _spawn_review_mode(a, repo, *, reader=None) -> str:
+def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, detail=None) -> str:
     """The repo's review policy from Quipu's stored query. Any failure to read
     it completely is UNKNOWN, and UNKNOWN is "non-author": the approval is
-    waived only when the graph positively says "none"."""
+    waived when the graph says "none" or complete exact-head evidence proves
+    a documentation-only change. Other merge safeguards remain independent."""
     from . import ephemeral as eph
     from .crew_rules import named_rows
     from .query_identity import declared_read_operation
@@ -4240,8 +4299,16 @@ def _spawn_review_mode(a, repo, *, reader=None) -> str:
             rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
                                           {"repo": repo}, limit=8, timeout=5)
     except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a pass
-        return "non-author"
-    return eph.review_mode_from_rows(rows)
+        rows = None
+    mode = eph.review_mode_from_rows(rows)
+    if mode != "none" and pr is not None and head is not None:
+        from .docs_review import exact_docs_count
+        count = exact_docs_count(repo, pr, head, gh or _gh_json)
+        if count is not None:
+            if detail is not None:
+                detail.update(docs_only_exempt=True, file_count=count)
+            return "none"
+    return mode
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
@@ -4249,7 +4316,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     from . import pr_auto_merge
     import subprocess
     gh = gh or _gh_json
-    mode = _spawn_review_mode(a, repo, reader=review_reader)
+    review_detail = {}
+    mode = _spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh,
+                              detail=review_detail)
     info = gh(f"repos/{repo}/pulls/{pr}")
     verdict = _spawn_verdict_approval(a, repo, pr, info.get("node_id") or "", head,
                                       quipu=quipu)
@@ -4303,6 +4372,8 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
             raise pr_auto_merge.eph.Refused("arm unverified: REST identity/head moved")
         if current.get("merged") is not True and not isinstance(current.get("auto_merge"), dict):
             raise pr_auto_merge.eph.Refused(f"arm unverified: auto_merge absent at {head}")
+    if review_detail.get("docs_only_exempt"):
+        receipt = f"docs_only_exempt=true file_count={review_detail['file_count']}; " + receipt
     return state, receipt
 
 
@@ -4362,7 +4433,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
         if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
-                             review_mode=_spawn_review_mode(a, repo, reader=review_reader),
+                             review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
                              release_files=release_files, release_bots=cfg.ephemeral.release_bots)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
@@ -4929,7 +5000,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec = eph.read(a.root, me)
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
-            result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
+            try:
+                result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
+            except eph.Refused as error:
+                with eph.lock(a.root):
+                    current = eph.read(a.root, me)
+                    current["publication_refusal"] = str(error)
+                    eph.write(a.root, current)
+                raise
+            with eph.lock(a.root):
+                current = eph.read(a.root, me)
+                current.pop("publication_refusal", None)
+                eph.write(a.root, current)
             from .publication_receipt import submit
             result["publication_record"] = submit(a.root, me, result, rec["workspace"])
             print(json.dumps(result))
@@ -5201,6 +5283,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                        "retried", detached=False, drain=False)
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
+        adopted_pr = None
+        if not unattended:
+            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
@@ -5338,6 +5423,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec['head'] = head
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
+                if adopted_pr is not None:
+                    rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
             shared = _spawn_checkout(rec)
             if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
                 # aegis-za4f D4: a named repo that resolves no checkout used to
@@ -5804,16 +5891,21 @@ def _spawn_drain_events(a) -> int:
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
         jobs = eph.records(a.root)
-        capped_heads = pe.blocked_triage_caps(jobs)
+        terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
+                          if j.get("job") == "triage" and pe.terminal_triage(j)}
+        capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
         settled = pe.settled(a.root)
         for repair in repairs:
             if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
                 continue
             eid = repair["event_id"]
+            detail = ("terminal refusal at this head" if
+                      (repair["repo"], repair["pr"], repair["head"]) in terminal_heads
+                      else "retry cap reached")
             if settled.get(eid, {}).get("outcome") != "capped":
-                print(f"  capped triage {repair['repo']}#{repair['pr']}: retry cap reached")
+                print(f"  capped triage {repair['repo']}#{repair['pr']}: {detail}")
                 if not a.dry_run:
-                    pe.settle(a.root, repair, "capped", time.time(), "retry cap reached")
+                    pe.settle(a.root, repair, "capped", time.time(), detail)
             settled[eid] = dict(repair, outcome="capped")
         retryable = pe.blocked_triages(a.root, jobs) & {
             r["event_id"] for r in repairs}
@@ -5894,8 +5986,12 @@ def _spawn_drain_events(a) -> int:
                     continue
             # Old emitters may still send merge events. Consume them in code,
             # before review-round caps, with no LLM job or respawn path.
+            review_detail = {}
+            from .forge_lifecycle import api as lifecycle_api
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
-                    _spawn_review_mode(a, ev["repo"]) == "none"):
+                    _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
+                                       gh=lambda path: lifecycle_api(ev, _gh_json)(path),
+                                       detail=review_detail) == "none"):
                 try:
                     cfg, error = config.load_or_default(Path(a.root))
                     if error:
@@ -5910,6 +6006,9 @@ def _spawn_drain_events(a) -> int:
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
                         _state, receipt = _spawn_auto_merge(a, ev["repo"], ev["pr"], ev["head"])
+                    if review_detail.get("docs_only_exempt") and not receipt.startswith("docs_only_exempt="):
+                        receipt = (f"docs_only_exempt=true file_count={review_detail['file_count']}; "
+                                   + receipt)
                     print("  " + receipt)
                     if _state in {"approved-waiting", "awaiting-lead-approval"}:
                         if not a.dry_run:
@@ -6396,8 +6495,9 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
             return None
         return eph.awaiting_approval(screen) if screen else None
 
+    from .submission_trace_retention import pane_snapshot
     lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
-                     dry_run=dry_run, prompting=prompting)
+                     dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes))
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
@@ -7546,6 +7646,10 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 if marker in screen:
                     break
     except Exception as e:  # noqa: BLE001 -- keep the pointers as the recovery
+        if job is not None and isinstance(e, PaneSubmissionUnverified):
+            from .codex_submission_trace import record_unverified
+            record_unverified(a.root, card.name, panes, session,
+                              text=attribute(prompt, "st startup"))
         a._startup_unverified = isinstance(e, PaneSubmissionUnverified)
         a._startup_failure = f"startup delivery failed ({type(e).__name__}: {str(e)[:120]})"
         print(f"  ⚠ startup inbox delivery failed for {card.name} "
@@ -10239,15 +10343,10 @@ def _cmd_task(a) -> int:
                 audit=FeedAudit(Path(a.root)), dry_run=a.dry_run) or None
         except ValueError as error:
             queue_refused = str(error)
-    from .plate_capacity import (ensure_room, assignment_lock, PlateFull,
-                                 CapacityUnknown)
+    from .plate_capacity import ensure_room
     if a.dry_run:
         if a.assignee:
-            try:
-                ensure_room(_tracker(a), a.assignee)
-            except (PlateFull, CapacityUnknown) as error:
-                print(f"  refused: {error}", file=sys.stderr)
-                return REFUSED
+            ensure_room(_tracker(a), a.assignee)
         if queue_refused:
             print(f"  would refuse assignment: {queue_refused}; would create unassigned",
                   file=sys.stderr)
@@ -10277,31 +10376,23 @@ def _cmd_task(a) -> int:
                 message = "advisory skipped: unexpected advisory failure"
             if message:
                 print(message, file=sys.stderr)
-        refused = None
-        with assignment_lock(tracker, a.assignee):
-            if a.assignee:
-                try:
-                    ensure_room(tracker, a.assignee)
-                except PlateFull as error:
-                    refused = str(error)
-                except CapacityUnknown as error:
-                    print(f"  refused: {error}", file=sys.stderr)
-                    return REFUSED
-            deferred_owner = queue_refused is not None or queue_override is not None
-            fields = {"assignee": None if refused or deferred_owner else a.assignee}
-            description = getattr(a, "description", None)
-            if description is not None:
-                fields["description"] = description
-            if overrides:
-                from .sd import SdTracker
-                if not isinstance(tracker, SdTracker):
-                    print("  refused: duplicate overrides require the Seeds intake gate", file=sys.stderr)
-                    return REFUSED
-                fields["new_despite"] = overrides
-                fields["because"] = because
-            if due:
-                fields["due_at"] = due
-            item = tracker.create(title, **fields)
+        if a.assignee:
+            ensure_room(tracker, a.assignee)
+        deferred_owner = queue_refused is not None or queue_override is not None
+        fields = {"assignee": None if deferred_owner else a.assignee}
+        description = getattr(a, "description", None)
+        if description is not None:
+            fields["description"] = description
+        if overrides:
+            from .sd import SdTracker
+            if not isinstance(tracker, SdTracker):
+                print("  refused: duplicate overrides require the Seeds intake gate", file=sys.stderr)
+                return REFUSED
+            fields["new_despite"] = overrides
+            fields["because"] = because
+        if due:
+            fields["due_at"] = due
+        item = tracker.create(title, **fields)
     except CreateRefused as e:
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
@@ -10326,9 +10417,6 @@ def _cmd_task(a) -> int:
         except operator_capture.CaptureRefused as error:
             print(f"  {item.id} CREATED; directive link refused: {error}", file=sys.stderr)
             directive_rc = REFUSED
-    if refused:
-        print(f"  refused assignment: {refused}; created {item.id} unassigned", file=sys.stderr)
-        return REFUSED
     if queue_plan is not None:
         try:
             queue_plan = stage(tracker, item, queue_plan)

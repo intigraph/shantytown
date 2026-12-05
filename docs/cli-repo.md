@@ -71,14 +71,19 @@ fix. The requested repository must still be the forge's canonical slug.
 This command never rewrites remotes or silently migrates aliases. A
 repository identity change during preflight also refuses before POST. A lost or
 malformed response after POST is first read back: one open PR for the candidate
-head with the exact head and base SHAs is reported as created. Otherwise it
+head with the exact head and base SHAs is reported as created. When Forgejo API
+read-back is unavailable, a unique `refs/pull/<number>/head` at the tested SHA
+also verifies publication and supplies the PR URL; ambiguous or unreadable refs
+remain UNKNOWN. Otherwise it
 remains UNKNOWN (exit 2, `created: null`) and is reported on stderr as well as
 JSON stdout. On GitHub, a 4xx rejection of the create (other than 408/429) is a definite
 refusal. Inspect the canonical repository for the exact PR before retrying; the
 command never automatically repeats a create. Every failed `gh api` call is named
 in the refusal and in the JSON `github` field (call, exit, HTTP status, redacted
-stderr). A branch GitHub does not have (404/422 on its commit) refuses as "push
-the exact candidate branch", not as an unverified outcome. Forgejo resolves
+stderr). During creation, a missing candidate branch is pushed at the exact
+local SHA, with publication guards and hooks enabled, then read back before
+preflight continues. Read-only preflight and `--dry-run` never push; a missing
+base still refuses as "push the exact candidate branch". Forgejo resolves
 both candidate and base branches through `branches/{ref}` and reads `commit.id`;
 a 404 there is a definite absent-branch refusal. Bound Forgejo commit reads use
 `git/commits/{sha}`. A task job that reports
@@ -93,6 +98,14 @@ PR history reports an explicit local-only ancestry refusal. A non-GitHub origin
 still refuses; recovery never creates another PR or substitutes a job branch.
 Triage jobs must publish tested commits before reporting and quote any publication
 refusal in a blocked report.
+
+The supervisor verifies a job's receipt against its launch-bound PR branch, or
+the actual tested local branch when no launch binding exists. It never assumes
+the source still uses the initial `wt/<job>` name. The repository, PR, remote
+branch and commit must match the receipt, and local HEAD must be the tested
+commit. A refused receipt remains unverified and its reason stays in the result;
+it does not prevent recording that result, ending the workflow or scheduling
+teardown.
 
 ```sh
 st repo pr example/project --checkout /path/to/own/worktree --bead project-abc
@@ -160,7 +173,15 @@ and independent review requirements remain on the merge path.
 
 `st repo pr` selects GitHub or self-hosted forge from the checkout's origin before any
 API lookup. The self-hosted forge adapter uses `/api/v1` on that host, with `SHANTY_FORGE_URL` and
-`SHANTY_FORGE_TOKEN` as in the existing self-hosted forge adapter.
+`SHANTY_FORGE_TOKEN` as in the existing self-hosted forge adapter. Without an
+explicit token, it reads `SHANTY_FORGE_TOKEN_FILE`, then the delivered
+`~/.forgejo_token` when no token-file reference is configured. The file must be a
+readable 0600 regular file containing a nonempty single-line token; symlinks are
+refused. An unavailable reference refuses before HTTP and names the missing
+reference without exposing its value. An explicit file failure or a job's
+`forge_token_ref` resolution failure never falls back to another credential.
+Crew commands and jobs use this same API credential resolver; jobs with a
+configured reference continue to receive their token through the launch wrapper.
 `SHANTY_FORGE_HOST_ALIASES` optionally lists comma-separated exact origin
 hostnames allowed alongside the configured API hostname. Matches ignore case;
 wildcards, ports, URLs and empty entries are refused. An unset or empty list
@@ -184,7 +205,9 @@ allow at least 600 seconds, matching `st repo push`. If
 `AEGIS_PREPUSH_LINT_TIMEOUT` declares a longer hook allowance, the push allows
 that value plus 60 seconds for transport (declared values: 1–3540 seconds).
 Recovery reports include the immutable pushed SHA only after remote read-back;
-a failed read-back stays UNKNOWN. The live self-hosted forge task probe remains a separate
+a failed read-back stays UNKNOWN. A remote ref already at the local SHA counts
+as pushed without another push. Push errors and timeouts also receive a final
+ref read-back, so a lost acknowledgement does not label published work local-only. The live self-hosted forge task probe remains a separate
 installed-path acceptance check.
 Existing-PR publication retains the verified receipt for both task jobs and
 attended PR triage jobs, bound to their live checkout.

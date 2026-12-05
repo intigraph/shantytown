@@ -17,7 +17,7 @@ NAMES = tuple(f'agent{i}' for i in range(14))
     ('malformed',10), ('version',10), ('bad-date',10), ('empty',10),
     ('bad-gate',10), ('bad-event',10), ('mixed',10), ('partial',10)])
 def test_native_gate_capacity_roster_and_fresh_admission(world, kind, expected):
-    from shantytown.plate_capacity import capacity_partition, ensure_room, PlateFull
+    from shantytown.plate_capacity import capacity_partition, ensure_room
     data,calls,constructors,store,render = world
     graph = data.graph(URIRef(G))
     gate = dict(who='operator', reason='Decision', actor='fixture',
@@ -52,10 +52,7 @@ def test_native_gate_capacity_roster_and_fresh_admission(world, kind, expected):
     with sp.seeds_read_cache.direct_reads():
         counted,waiting = capacity_partition(tracker,'agent0',admission=True)
         assert len(counted)==expected and len(waiting)==10-expected
-        if expected:
-            with pytest.raises(PlateFull): ensure_room(tracker,'agent0',candidate={'title':'New'})
-        else:
-            ensure_room(tracker,'agent0',candidate={'title':'New'})
+        ensure_room(tracker,'agent0',candidate={'title':'New'})
 
 
 @pytest.fixture

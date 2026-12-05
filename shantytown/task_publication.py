@@ -11,6 +11,37 @@ def _git(*args):
     return subprocess.run(['git', *args], capture_output=True, text=True, timeout=eph._push_timeout() if "push" in args else 60)
 
 
+def binding_read_failure(error):
+    """Expose only typed status and fixed diagnoses, never remote text or secrets."""
+    from .pr_preflight import GitHubError
+    prefix = 'task launch PR publication binding refused: '
+    if isinstance(error, GitHubError):
+        status = error.status
+        if type(status) is int and 100 <= status <= 599:
+            return prefix + f'forge GET returned HTTP {status}; check repository access and declared forge credentials'
+        return prefix + 'forge GET failed without HTTP status; check declared forge credentials and transport'
+    known = {
+        'Forgejo PR authentication unavailable: set SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE':
+            'configure SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE through declared credential delivery',
+        'Forgejo PR authentication unavailable: SHANTY_FORGE_TOKEN_FILE must be a readable 0600 regular file containing a nonempty single-line token':
+            'declared Forge credential requires a readable 0600 token file',
+        'Forgejo PR authentication unavailable: forge_token_ref resolution failed':
+            'declared forge_token_ref resolver failed',
+        'SHANTY_FORGE_TOKEN must contain a nonempty single-line token':
+            'declared Forge credential must be a nonempty single-line token',
+        'forge lifecycle requires SHANTY_FORGE_URL':
+            'configure SHANTY_FORGE_URL for the declared forge',
+        'forge API URL does not match origin host':
+            'declared forge API URL does not match the checkout origin host',
+    }
+    if str(error) in known:
+        return prefix + known[str(error)]
+    if isinstance(error, OSError):
+        return prefix + 'transport OSError; check declared forge connectivity'
+    return prefix + ('read failure ValueError' if isinstance(error, ValueError)
+                     else 'read failure RuntimeError')
+
+
 def pr_binding(repo, pr, info, *, forge="github"):
     """The launch-time publication lease, also checked against fresh forge reads."""
     source, base = info.get('head') or {}, info.get('base') or {}
@@ -24,6 +55,40 @@ def pr_binding(repo, pr, info, *, forge="github"):
             or branch in ('main', 'master') or not eph._SHA.fullmatch(tip or '')):
         raise eph.Refused('actual internal in-repository PR head branch is unproved; no fork/base publication')
     return dict(repo=repo, pr=pr, branch=branch, head=tip)
+
+
+def linked_pr(repo, texts, *, gh, host="github.com"):
+    """Resolve explicit PR links, never bare issue numbers or nearest matches."""
+    links = set()
+    for text in texts:
+        for match in re.finditer(
+                r"https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([1-9][0-9]*)(?![0-9A-Za-z])",
+                text):
+            origin, slug, number = match.groups()
+            if origin.lower() != host.lower() or slug.lower() != repo.lower():
+                raise eph.Refused('item links a PR in another repository or forge; pass an explicit --pr')
+            links.add(int(number))
+        for slug, number in re.findall(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)(?![0-9A-Za-z])", text):
+            if slug.lower() != repo.lower():
+                raise eph.Refused('item links a PR in another repository; pass an explicit --pr')
+            links.add(int(number))
+    if len(links) > 20:
+        raise eph.Refused('item PR link bound exceeded; pass an explicit --pr')
+    opened = []
+    for number in sorted(links):
+        try:
+            info = gh(f'repos/{repo}/pulls/{number}')
+        except (RuntimeError, ValueError, OSError):
+            raise eph.Refused('linked PR state unreadable; pass an explicit --pr') from None
+        if (not isinstance(info, dict) or info.get('number') != number
+                or ((info.get('base') or {}).get('repo') or {}).get('full_name') != repo
+                or info.get('state') not in ('open', 'closed')):
+            raise eph.Refused('linked PR identity/state unproved')
+        if info['state'] == 'open':
+            opened.append(number)
+    if len(opened) > 1:
+        raise eph.Refused('item links several open PRs; pass an explicit --pr')
+    return opened[0] if opened else None
 
 
 def publish(rec, head, *, gh, git=_git):

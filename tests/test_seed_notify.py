@@ -16,7 +16,8 @@ def _iso(t):
 
 def _row(bid, title, at, **kw):
     return {"id": bid, "title": title, "created_at": _iso(at), "status": "open",
-            "priority": kw.pop("priority", 2), "labels": kw.pop("labels", []), **kw}
+            "priority": kw.pop("priority", 2), "labels": kw.pop("labels", []),
+            "lane": kw.pop("lane", "later"), **kw}
 
 
 class _World:
@@ -29,7 +30,8 @@ class _World:
             self.msgs.append(msg)
             return "sattler" if self.push_ok else None
         return NewSeedNotifier(tmp_path, None, None, push=push,
-                               rows=lambda: list(self.board), now=lambda: self.now)
+                               rows=lambda: list(self.board), now=lambda: self.now,
+                               directive_reader=lambda root: {})
 
     def tick(self, tmp_path, seconds):
         self.now += timedelta(seconds=seconds)
@@ -170,7 +172,7 @@ def test_creator_comes_from_the_real_sd_list_field(tmp_path):
         "created_by": "franklin", "defer_until": None, "dependency_count": 0,
         "dependent_count": 0, "description": "", "id": "aegis-g68w.29",
         "issue_type": "task", "labels": [], "priority": 2, "status": "open",
-        "title": "captured row", "updated_at": _iso(world.now)})
+        "title": "captured row", "updated_at": _iso(world.now), "lane": "later"})
     assert world.tick(tmp_path, seed_notify.WINDOW + 5) == ["aegis-g68w.29"]
     assert "by franklin" in world.msgs[0] and "UNKNOWN" not in world.msgs[0]
 
@@ -258,3 +260,35 @@ def test_a_burst_over_the_cap_names_every_seed_across_notices(tmp_path):
     assert sorted(first + second) == [f"aegis-c{i:02d}" for i in range(n)]
     for i in range(n):
         assert sum(f"• aegis-c{i:02d} " in m for m in world.msgs) == 1
+
+
+def test_unlaned_backlog_repeats_every_pass_until_laned(tmp_path):
+    world = _World([_row('aegis-old', 'old work', T0 - timedelta(days=90), lane=None)])
+    assert world.notifier(tmp_path).sweep() == []
+    assert len(world.msgs) == 1 and 'UNRANKED SEEDS (1)' in world.msgs[-1]
+    world.tick(tmp_path, 60)
+    assert len(world.msgs) == 2
+    world.board[0]['lane'] = 'later'
+    world.tick(tmp_path, 60)
+    assert len(world.msgs) == 2
+
+
+def test_unlaned_notice_bounds_names_to_oldest_ten_and_excludes_mechanics(tmp_path):
+    world = _World([_row(f'aegis-{n:02}', 'work', T0 + timedelta(seconds=n), lane=None)
+                    for n in range(14)])
+    world.board += [_row('aegis-msg', 'inbox: a -> b', T0, lane=None)]
+    world.notifier(tmp_path).sweep()
+    assert 'UNRANKED SEEDS (14)' in world.msgs[0]
+    assert 'aegis-00' in world.msgs[0] and 'aegis-09' in world.msgs[0]
+    assert 'aegis-10' not in world.msgs[0] and 'aegis-msg' not in world.msgs[0]
+
+
+def test_new_notice_uses_current_lane_and_directive_evidence(tmp_path):
+    world = _baselined(tmp_path)
+    world.board.append(_row('aegis-d', 'directive work', world.now + timedelta(seconds=1),
+                            lane='next', priority=0, labels=['stiwi-directive', 'lane:ops']))
+    world.tick(tmp_path, seed_notify.WINDOW + 5)
+    text = world.msgs[-1]
+    assert 'directive YES: label:stiwi-directive' in text
+    assert 'board lane next; team lane:ops' in text
+    assert 'st work item update aegis-d --lane next' in text

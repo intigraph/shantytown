@@ -75,7 +75,7 @@ def digest(ready, rows, cards, live, *, counts):
             continue
         current = min(owned, key=lambda r: plate_key(r.get("status"), priority(r), r["id"],
                          ready_ids, rank=r.get("rank"), due_at=r.get("due_at"), created_at=r.get("created_at"),
-                         lane=r.get("lane")))
+                         lane=r.get("lane"), directive=bool(r.get("directive_links"))))
         higher = [r for r in unowned if priority(r) is not None and priority(current) is not None
                   and priority(r) < priority(current)]
         if higher:
@@ -96,7 +96,9 @@ def digest(ready, rows, cards, live, *, counts):
     witnesses.update({r["id"]: r for r in unowned})
     ordered = sorted(witnesses.values(), key=lambda r: (
         priority(r) if priority(r) is not None else math.inf,
-        *rank_order(r.get("rank"), r.get("due_at"), r.get("created_at")), r["id"]))
+        *rank_order(r.get("rank"), r.get("due_at"), r.get("created_at"))[:2],
+        0 if r.get("directive_links") else 1,
+        *rank_order(r.get("rank"), r.get("due_at"), r.get("created_at"))[2:], r["id"]))
     names = ", ".join(f"{r['id']} P{priority(r) if priority(r) is not None else '?'}"
                       + (" (not READY)" if r["id"] not in ready_ids else "")
                       for r in ordered[:5])
@@ -104,6 +106,18 @@ def digest(ready, rows, cards, live, *, counts):
         names += f", +{len(ordered) - 5} more"
     lines.append(f"unowned: {len(unowned)} READY; {len(p0)} P0 active; "
                  + (names or "none in complete active snapshot"))
+    active = [r for r in rows if r.get('status') in ('open', 'in_progress', 'hooked')
+              and not is_message(r.get('title', '')) and 'inbox' not in (r.get('labels') or [])]
+    unlaned = [r for r in active if not r.get('lane')]
+    waiting = [r for r in active if r.get('directive_links') and r.get('lane') not in ('now', 'next')]
+    ordinary = [r for r in active if r.get('directive_links') == [] and r.get('lane') in ('now', 'next')]
+    unknown = sum(r.get('directive_links') is None for r in active)
+    lines.append(f"lanes: {len(unlaned)} unlaned; {len(waiting)} directive-linked outside now/next; "
+                 f"{unknown} directive linkage UNKNOWN")
+    if waiting:
+        lines.append('directive-linked waiting: ' + ', '.join(r['id'] for r in waiting[:10]))
+        if ordinary:
+            lines.append('non-directive in now/next while directives wait: ' + ', '.join(r['id'] for r in ordinary[:10]))
     lines.append(counts)
     # Only an unowned P0 interrupts the administrator (Stiwi 2026-11-04: the
     # per-worker mismatch digest was "way too verbose"). Mismatches stay in the
@@ -125,10 +139,13 @@ def report(root, ready, rows, reg, panes, *, counts_reader=None):
 
 
 def sweep(root, reg, panes, *, snapshot, log=print, counts_reader=None, push=None,
-          label_item=None, rank_store=None):
+          label_item=None, rank_store=None, directive_reader=None):
     """Reuse the existing administrator notifier and changed-digest ledger."""
     try:
         ready, rows = snapshot()
+        from .directive_rank import load
+        directive_diagnostics = []
+        rows = load(root, rows, reader=directive_reader, log=directive_diagnostics.append)
         if label_item is not None:
             from .work_class import preferred_labels
             import time
@@ -146,6 +163,9 @@ def sweep(root, reg, panes, *, snapshot, log=print, counts_reader=None, push=Non
                         log(f"ranking preference UNKNOWN {row['id']} ({type(exc).__name__}); no blind retry")
                         break
         text, key, actionable = report(root, ready, rows, reg, panes, counts_reader=counts_reader)
+        if directive_diagnostics:
+            text += "\n" + "\n".join(directive_diagnostics)
+            key = hashlib.sha256(text.encode()).hexdigest()
         _log_digest(root, text, key, log)
         try:
             from . import backlog_rank_report

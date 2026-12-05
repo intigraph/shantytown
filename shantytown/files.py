@@ -467,7 +467,8 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
     mine.sort(key=lambda it: plate_key(it.status, getattr(it, "priority", None),
                                        it.id, None, rank=it.rank,
                                        due_at=it.due_at, created_at=it.created_at,
-                                       lane=getattr(it, "lane", None)))
+                                       lane=getattr(it, "lane", None),
+                                       directive="stiwi-directive" in it.labels))
     return mine[0]
 
 

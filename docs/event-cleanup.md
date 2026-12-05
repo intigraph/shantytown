@@ -10,9 +10,11 @@ Git state is checked again immediately before removal. Branch refs are retained.
 Wholly ignored `target`, `node_modules`, `.venv`, `__pycache__`, `dist` and `build`
 directories are independently reclaimable, including within a dirty worktree.
 Tracked files, symlink escapes and nested filesystems are refused. Open file
-descriptors and process working directories are checked twice; incomplete
-process visibility is UNKNOWN and retains storage. This conservative mode may
-reclaim nothing when the lifecycle executor cannot inspect other users' processes.
+descriptors and process working directories are checked twice for processes
+owned by the cleanup executor's uid, which also owns the crew/job processes.
+Foreign-owned PID entries are skipped before reading cwd or file descriptors.
+Unreadable ownership or incomplete visibility into an owned process is UNKNOWN
+and retains storage; restricted foreign processes do not block reclamation.
 
 Optional `cleanup.json` in the st state root declares exact external Cargo
 paths and explicit keep paths per agent. No shared build directory is scanned
