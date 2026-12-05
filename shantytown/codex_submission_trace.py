@@ -76,12 +76,14 @@ def for_launch(root, pane, text):
     return None
 
 
-def record_unverified(root, name, panes, pane):
+def record_unverified(root, name, panes, pane, *, text=None):
     """Retain failure evidence in the job ledger before teardown/requeue."""
     from . import ephemeral
     from .br import redact_cause
     from .triage import codex_composer, strip_attrs
     diagnostic = {'pane_tail': None, 'ms_since_spawn': None,
+                  'prompt_chars': len(text) if text is not None else None,
+                  'prompt_bytes': len(text.encode('utf-8')) if text is not None else None,
                   'readiness_marker_seen': None}
     try:
         screen = panes.capture(pane, attrs=True, timeout=0.5)

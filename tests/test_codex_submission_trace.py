@@ -105,8 +105,10 @@ def test_unverified_ledger_has_redacted_bounded_tail_and_spawn_age(tmp_path, mon
     class Panes:
         def capture(self, *args, **kwargs):
             return screen
-    trace.record_unverified(tmp_path, name, Panes(), 'st-' + name)
+    trace.record_unverified(tmp_path, name, Panes(), 'st-' + name, text='launch 🙂')
     diagnostic = ephemeral.read(tmp_path, name)['submission_unverified']
+    assert diagnostic['prompt_chars'] == 8
+    assert diagnostic['prompt_bytes'] == 11
     assert diagnostic['ms_since_spawn'] == 2345
     assert diagnostic['readiness_marker_seen'] is ready
     assert len(diagnostic['pane_tail'].encode()) <= 4096
@@ -129,4 +131,5 @@ def test_unverified_capture_failure_is_unknown_and_preserves_ledger(tmp_path):
     assert rec['state'] == 'running' and rec['result'] is None
     assert rec['submission_unverified'] == {
         'pane_tail': None, 'ms_since_spawn': None,
+        'prompt_chars': None, 'prompt_bytes': None,
         'readiness_marker_seen': None, 'capture_error': 'TimeoutError'}

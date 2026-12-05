@@ -1027,11 +1027,16 @@ def test_unverified_ephemeral_startup_records_failure_before_return(codex_startu
     card = replace(original, name=name, pane='st-' + name)
     ephemeral.write(args.root, {'name': name, 'spawned_at': 1, 'state': 'running'})
     monkeypatch.setattr(cli, '_spawn_job_prompt', lambda rec: 'assigned work')
+    sent = []
     class Panes:
         def capture(self, *args, **kwargs):
             return codex_ready
         def send(self, *args, **kwargs):
+            sent.append(args[1])
             raise PaneSubmissionUnverified('UNVERIFIED: typed input not observed')
     assert cli._deliver_startup_inbox(args, card, Panes(), card.pane) is None
     assert args._startup_unverified is True
-    assert ephemeral.read(args.root, name)['submission_unverified']['pane_tail'] is not None
+    diagnostic = ephemeral.read(args.root, name)['submission_unverified']
+    assert diagnostic['pane_tail'] is not None
+    assert diagnostic['prompt_chars'] == len(sent[0])
+    assert diagnostic['prompt_bytes'] == len(sent[0].encode('utf-8'))
