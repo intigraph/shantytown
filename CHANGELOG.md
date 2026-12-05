@@ -23,6 +23,17 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.29.1](https://github.com/intigraph/shantytown/compare/v0.29.0...v0.29.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **codex:** frame startup paste before separate submission ([#1029](https://github.com/intigraph/shantytown/issues/1029)) ([4fbdaf4](https://github.com/intigraph/shantytown/commit/4fbdaf45a9605be33cf72cd9eab2f21d7fb91586))
+* **jobs:** compare pytest failures against the merge base ([#1027](https://github.com/intigraph/shantytown/issues/1027)) ([9e88b7d](https://github.com/intigraph/shantytown/commit/9e88b7d5ce0a91c6784a1f07a59de5f836029000))
+* **publication:** reconcile verified PR creation and pushes ([#1030](https://github.com/intigraph/shantytown/issues/1030)) ([b9f85f0](https://github.com/intigraph/shantytown/commit/b9f85f02575af1aaf24b6605b7d6cffbd98b25e6))
+* **spawn:** adopt the open PR linked from a task item ([#1028](https://github.com/intigraph/shantytown/issues/1028)) ([f7b7b72](https://github.com/intigraph/shantytown/commit/f7b7b7253cefe97da1b8cfbcd1c2ad21f68614db))
+* **triage:** preserve repairs and stop terminal refusal retries ([#1026](https://github.com/intigraph/shantytown/issues/1026)) ([0b09a9d](https://github.com/intigraph/shantytown/commit/0b09a9d41104e9983ffd50dfd53cd13d47fe0869))
+
 ## [0.29.0](https://github.com/intigraph/shantytown/compare/v0.28.0...v0.29.0) (2026-12-04)
 
 
