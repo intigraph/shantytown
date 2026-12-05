@@ -15,6 +15,7 @@ from shantytown.forgejo import ForgejoTracker
 
 class _Fake(ForgejoTracker):
     def __init__(self, **kw):
+        kw.setdefault("token", "synthetic-tracker-token")
         super().__init__(repo="example/project", base_url="http://forge.invalid", **kw)
         self.calls = []
         self.responses = []
