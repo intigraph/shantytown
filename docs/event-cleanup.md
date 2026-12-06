@@ -9,7 +9,9 @@ Git state is checked again immediately before removal. Branch refs are retained.
 
 Wholly ignored `target`, `node_modules`, `.venv`, `__pycache__`, `dist` and `build`
 directories are independently reclaimable, including within a dirty worktree.
-Tracked files, symlink escapes and nested filesystems are refused. Open file
+Tracked files, symlink escapes and nested filesystems are refused. An allocation
+measurement refusal retains that path and logs the error with zero reclaimed
+bytes; cleanup continues with the other independently admitted paths. Open file
 descriptors and process working directories are checked twice for processes
 owned by the cleanup executor's uid, which also owns the crew/job processes.
 Foreign-owned PID entries are skipped before reading cwd or file descriptors.
