@@ -78,7 +78,8 @@ def test_unconfigured_is_skip_not_no_match(agent, monkeypatch):
     assert row['latency_ms'] < 2000
 
 
-def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path):
+@pytest.mark.parametrize('stat_error', [None, FileNotFoundError, ProcessLookupError])
+def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path, stat_error):
     original = subprocess.Popen
     pidfile = tmp_path / 'pid'
     def hung(*args, **kwargs):
@@ -90,12 +91,20 @@ def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path):
     assert time.monotonic() - started < 2
     # A killed child may be a zombie until its subreaper reaps it; it cannot run.
     stat = Path('/proc') / pidfile.read_text() / 'stat'
+    if stat_error is not None:
+        read_text = Path.read_text
+        def vanished(path, *args, **kwargs):
+            if path == stat:
+                raise stat_error()
+            return read_text(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'read_text', vanished)
     # Waiting for the parent does not wait for the descendant to process SIGKILL.
     deadline = time.monotonic() + 1
     while True:
         try:
             state = stat.read_text().split()[2]
-        except FileNotFoundError:
+        # Reaping after open can make the procfs read fail with ESRCH.
+        except (FileNotFoundError, ProcessLookupError):
             break
         if state == 'Z':
             break
