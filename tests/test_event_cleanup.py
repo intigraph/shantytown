@@ -479,3 +479,49 @@ def test_unidentifiable_owned_pid_only_blocks_known_target_use(tmp_path, monkeyp
     (process / 'fd/3').touch()
     monkeypatch.setattr(os, 'readlink', readlink)
     assert c.in_use(target, proc) is bool(known_use)
+
+
+def test_allocation_refusal_retains_link_and_continues_other_output(repo):
+    _, _, tree = repo
+    (tree / 'source').write_text('uncommitted work stays')
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (outside / 'valuable').write_text('do not follow or delete')
+    blocked = tree / 'build'
+    blocked.mkdir()
+    (blocked / 'lib64').symlink_to(outside, target_is_directory=True)
+    disposable = tree / 'node_modules'
+    disposable.mkdir()
+    (disposable / 'output').write_bytes(b'x' * 8192)
+
+    rows = sweep(repo)
+
+    assert blocked.is_dir() and (blocked / 'lib64').is_symlink()
+    assert (outside / 'valuable').read_text() == 'do not follow or delete'
+    assert (tree / 'source').read_text() == 'uncommitted work stays'
+    assert not disposable.exists()
+    refusal = next(row for row in rows if row['path'] == str(blocked))
+    assert refusal['bytes'] == 0
+    assert refusal['reason'] == 'allocation refused: ValueError: nested link or filesystem'
+    assert not any(row['reason'].startswith('cleanup unknown:') for row in rows)
+
+
+def test_worktree_allocation_refusal_does_not_abort_next_tree(repo):
+    root, primary, tree = repo
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    blocked = tree / 'build'
+    blocked.mkdir()
+    (blocked / 'lib64').symlink_to(outside, target_is_directory=True)
+    other = tree.parent / 'other'
+    git('-C', primary, 'worktree', 'add', '-b', 'other', other)
+
+    rows = c.cleanup(root, 'worker', [tree, other], trigger='ephemeral',
+                     busy=lambda p: False, log=lambda s: None)
+
+    assert tree.is_dir() and blocked.is_dir() and outside.is_dir()
+    assert not other.exists()
+    refusal = next(row for row in rows if row['path'] == str(tree))
+    assert refusal['bytes'] == 0
+    assert refusal['reason'] == 'allocation refused: ValueError: nested link or filesystem'
+    assert any(row['path'] == str(other) and row['bytes'] > 0 for row in rows)
