@@ -271,12 +271,18 @@ class Proofs:
         if self._exact is None:
             code, history = self.run(self.repo, "log", f"-n{LIMIT}", *options, self.base_oid)
             self._exact = set(exact_deltas(history).values()) if code == 0 else set()
+        candidates = {candidate for candidate in candidates
+                      if isinstance(candidate, str) and SHA.fullmatch(candidate)}
+        missing = sorted(candidates - self._deltas.keys())
+        # One process per commit made interactive status spend seconds in Git.
+        # --no-walk reads only the requested commits; bounded batches also keep
+        # large unpublished histories below the platform argument limit.
+        for start in range(0, len(missing), LIMIT):
+            batch = missing[start:start + LIMIT]
+            code, changes = self.run(self.repo, "log", "--no-walk=unsorted", *options, *batch)
+            deltas = exact_deltas(changes) if code == 0 else {}
+            self._deltas.update((candidate, deltas.get(candidate)) for candidate in batch)
         for candidate in candidates:
-            if not isinstance(candidate, str) or not SHA.fullmatch(candidate):
-                continue
-            if candidate not in self._deltas:
-                code, changes = self.run(self.repo, "log", "-n1", *options, candidate)
-                self._deltas[candidate] = exact_deltas(changes).get(candidate) if code == 0 else None
             delta = self._deltas[candidate]
             if delta and delta in self._exact:
                 cleared.add(candidate)
