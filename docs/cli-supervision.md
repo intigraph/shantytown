@@ -527,3 +527,32 @@ lifecycle, readiness, lane and explicit rank before applying the signal;
 Now/Next continue to suppress priority ordering. A tracker invocation reads
 its directive index at most once for plate/queue selection. Capacity-only
 reads do not request it. An unavailable or incomplete index is UNKNOWN.
+
+## Action handoffs and stalled holders
+
+Successful `st inbox` sends and `st work item comment` calls record action
+requests for apply, merge, review or build on an item owned by the requester.
+Inbox requests use the envelope recipient; comments require an explicit
+`@recipient`, `recipient:` or `ask recipient` addressee. Requests are keyed by
+item, requester and target, so a repeated request retains its original age.
+A target's comment or applied/merged/reviewed/built announcement resolves the
+request; closing the item resolves it too. Observation failures are reported as
+UNKNOWN without changing the outcome of an already successful send or comment.
+
+The normal tend pass separately observes prompt-idle pane state. After 15
+minutes of observed idle time, a holder of in-progress work gets a STALL notice
+to both the administrator and their lead, including the oldest unresolved
+handoff and its time, or the absence of a handoff and live ephemeral job.
+A live ephemeral job on the item or spawned by the holder suppresses the notice.
+Busy or unreadable panes reset the idle observation; process liveness alone
+cannot establish idleness. The first observation starts the clock, so a restart
+without an observation ledger cannot claim earlier idle time.
+
+Notices use durable inbox receipts independent of generic stop notifications,
+with a separate hourly limit for each recipient. Partial delivery retries the
+same payload and receipt identity. Build requests include the exact task spawn
+command. Review and merge requests include a spawn command when the request
+supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
+merge, the full `--head` SHA. Missing bindings are never guessed. Apply has no
+corresponding ephemeral job kind. State lives in
+`notify/action_handoffs.json` under the configured root.

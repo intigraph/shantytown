@@ -9365,6 +9365,17 @@ def _inbox_stdin_body(message, stdin):
 
 
 def _cmd_inbox(a) -> int:
+    result = _send_or_read_inbox(a)
+    if result == OK and not a.dry_run and getattr(a, "message", None):
+        from .action_handoffs import observe
+        try:
+            observe(a.root, _tracker(a), _me(a), " ".join(a.message), target=a.agent)
+        except Exception as exc:
+            print(f"  handoff observation UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    return result
+
+
+def _send_or_read_inbox(a) -> int:
     """inbox — put a message in an agent's inbox, or read your own. THREE modes,
     and the positional shape tells them apart:
 
@@ -18351,6 +18362,13 @@ def _tend_once(a, quiet: bool = False) -> int:
             return []
 
         _sweep("cycle-refusal-withdraw", _withdraw_refused_cycles, must_run=True)
+        def _action_stalls():
+            from .action_handoffs import tend_sweep
+            return tend_sweep(a.root, agents, panes, runtime, _tracker(a),
+                              lambda: _priority_snapshot(a)[1],
+                              lambda: _inbox(a, default="beads"))
+        _sweep("action-stalls", _action_stalls, must_run=True)
+
         # aegis-9emo: census freshness cannot depend on rotation or slow cycles.
         # Keep its existing bounded inventories, repair-action cap and backend
         # read bounds; never interrupt a mutation. Charge best-effort work its

@@ -164,6 +164,25 @@ def _writer(tracker):
 
 
 def command(args, tracker):
+    result = _command(args, tracker)
+    if (not getattr(args, 'dry_run', False)
+            and args.item_action in ('comment', 'close')):
+        from .action_handoffs import observe
+        root = getattr(args, 'root', None)
+        if root:
+            try:
+                from .files import FilesRegistry
+                names = [card.name for card in FilesRegistry(Path(root) / 'crew').all().exact()]
+            except (OSError, ValueError):
+                names = ()
+            observe(root, tracker, os.environ.get('SHANTY_AGENT'),
+                    _body(args.file) if args.item_action == 'comment' else '',
+                    item=args.item, comment=args.item_action == 'comment',
+                    closed=args.item_action == 'close', names=names)
+    return result
+
+
+def _command(args, tracker):
     if args.item_action == "review-reservation":
         from .review_reservation import command as reserve
         return reserve(args, tracker)
