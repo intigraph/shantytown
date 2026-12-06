@@ -1900,6 +1900,26 @@ their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
 
+Repositories that need dependency preparation can declare a shell command in
+their committed `pyproject.toml`:
+
+```toml
+[tool.shantytown.validation]
+prepare = ". ./scripts/prepare-checks.sh"
+```
+
+The command runs with `sh -e` in each disposable checkout before checks. Source
+a repository script to retain its exported environment, such as
+`ANSIBLE_COLLECTIONS_PATH`, or export variables directly in the command. The
+repository owns dependency pins, installation and integrity checks; the runner
+does not guess collection versions or cache paths. Existing shell environment
+variables are inherited. `--prepare '<shell command>'` overrides the declaration
+for one invocation, including when the repository has no declaration yet.
+Preparation runs separately on candidate and base so each uses its own committed
+pins and checkout paths. Nonzero preparation exits, timeouts, malformed declarations
+and an early exit without an environment receipt cannot establish success.
+The `--timeout` limit applies separately to preparation and checks for each checkout.
+
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
