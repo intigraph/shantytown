@@ -425,6 +425,10 @@ adapter, refusal behavior and the separate protected-job policy contract.
 
 ### Deployment credential names
 
+Credential launch helpers use the installed Python package even when the pane
+starts in a checkout containing an older copy of shantytown. The target checkout
+does not supply the credential introducer's modules.
+
 Use `[ephemeral] forge_token_ref` and `[env] SHANTY_FORGE_URL`,
 `SHANTY_FORGE_HOST_ALIASES`, `SHANTY_FORGE_TOKEN`, `SHANTY_FORGE_TOKEN_FILE`,
 and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
