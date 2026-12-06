@@ -909,3 +909,46 @@ def test_main_red_and_thread_share_drain_without_pr_discovery(
     assert 'MAIN-RED TRIAGE' in cli._spawn_job_prompt(main_job)
     assert 'NEVER post' in cli._spawn_job_prompt(thread_job)
     assert 'MAIN-RED TRIAGE' not in cli._spawn_job_prompt(thread_job)
+
+
+@pytest.mark.parametrize("needs_review", [True, False])
+@pytest.mark.parametrize("event_job", ["auto-merge", "review"])
+def test_auto_merge_review_requirement_recruits_once(store, tmp_path, monkeypatch, needs_review, event_job):
+    from shantytown import pr_auto_merge
+    from test_workflow_approval import WorkflowForge
+    root, _, launched = store
+    forge = WorkflowForge()
+    monkeypatch.setattr(cli, "_gh_json", forge.gh)
+    forge.proof = {'approved': False, 'author_agent_unknown': True, 'approvals': [], 'blocking': []}
+    if not needs_review:
+        forge.changed = [{'filename': 'src/lib.rs', 'status': 'modified'}]
+    monkeypatch.setitem(eph.DEFAULT_HARNESS, "review", "claude")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev: None)
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: ("unarmed", "verified"))
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda a, repo, pr, head:
+                        pr_auto_merge.arm(repo, pr, head, root=root, gh=forge.gh,
+                                          run=forge.run, review_mode='none', verdict=forge.proof))
+    event = _ev(job=event_job, reason="review-satisfied" if event_job == "auto-merge" else "new-head-unreviewed")
+    path = _write(tmp_path / "ev.jsonl", event)
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+    records = eph.records(root)
+    assert len(launched) == len(records) == int(needs_review)
+    if needs_review:
+        assert (records[0]["job"], records[0]["head"]) == ("review", HEAD)
+        assert pe.settled(root)[pe.event_id("o/n", 7, HEAD, "review")]["outcome"] == "admitted"
+        assert forge.calls == []
+    else:
+        assert len(forge.calls) == 1
+
+
+def test_unrelated_auto_merge_refusal_does_not_recruit_review(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev: None)
+    def refuse(*args):
+        raise eph.Refused("merge hold")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", refuse)
+    path = _write(tmp_path / "ev.jsonl", _ev(job="auto-merge", reason="review-satisfied"))
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert not launched and not eph.tickets(root)
