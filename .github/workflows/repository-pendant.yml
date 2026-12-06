@@ -1,0 +1,25 @@
+name: Repository pendant
+
+on:
+  repository_dispatch:
+    types: [repository-pendant-published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify repository pendant
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # repository_dispatch uses the default branch, so the verifier comes from
+      # reviewed source, not a ref or shell expression supplied by the event.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the completed public pointer corpus
+        run: python3 scripts/verify-repository-share.py --published-event "$GITHUB_EVENT_PATH"

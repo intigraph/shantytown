@@ -40,3 +40,39 @@ may need a one-time migration conflict resolution.
 
 Run `python3 scripts/test-repository-knowledge.py` for real branch merging, both CLI
 merge orders, the old committed-digest conflict and summary/path/content refusals.
+
+## Publication completion and verification
+
+The managed trusted-host publisher sends `repository-pendant-published` through
+GitHub's `repository_dispatch` API only after uploading and reading back the
+archive, checksum and provenance trio and retaining `delivery.json`. The event
+contains the release tag, exact source commit and archive digest. It uses the
+publisher's existing repository contents-write credential; the hosted verifier
+has contents-read permission only. No policy credential is sent in the event.
+
+`repository-pendant.yml` runs the default-branch verifier after this completion
+signal. It checks the event repository/schema, resolves the local fetched tag to
+the claimed commit, reads the public trio once and verifies its checksums,
+provenance and archive members, including the digest in the event. The release
+workflow no longer polls for a serial producer to finish. The legacy bounded
+verifier CLI remains available for explicit diagnosis.
+
+The first release containing this publisher change emits the event. Existing
+tags keep their original publisher and do not gain a notification retroactively.
+A dispatch acknowledgement means accepted for delivery, not verification success;
+acceptance requires the `Repository pendant` workflow to pass for that tag/SHA.
+
+If notification fails after publication, retain `delivery.json` and
+`verification-event.started.json`: the publisher fails, and never retries or
+replaces assets. After reconciling that exact delivery, an operator may resend
+the retained event:
+
+```bash
+gh api --method POST repos/OWNER/REPO/dispatches --input verification-event.started.json
+```
+
+This triggers public readback only;
+do not rerun the publisher. `verification-event.accepted.json` records a successful
+dispatch, not hosted verification. Rollback restores the former release-workflow
+verification and publisher source through the normal source path; published
+assets and retained receipts remain untouched.
