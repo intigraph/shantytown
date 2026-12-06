@@ -140,14 +140,13 @@ def test_two_focus_epics_progress_and_off_focus_dispatch():
                              now=datetime(2026,12,6,tzinfo=timezone.utc))
     assert 'focus epic alpha: children 2 open / 1 closed; critical-path 1 open / 1 closed; days open 5' in text
     assert 'focus epic beta: children 0 open / 1 closed; critical-path 0 open / 1 closed; days open 3' in text
-    assert 'OFF-FOCUS dispatch: outside' in text
-    assert 'OFF-FOCUS next: queued' in text
-    assert 'OFF-FOCUS dispatch: nested' not in text
-    assert 'OFF-FOCUS dispatch: incident' not in text
-    assert 'OFF-FOCUS dispatch: ops' not in text
+    assert 'in progress, finishing owner job: 1; examples: outside' in text
+    assert 'OFF-FOCUS owner unassigned: 1; examples: queued' in text
+    assert 'in progress, finishing: 1 total across 1 owners' in text
+    assert 'OFF-FOCUS: 1 total across 1 owners' in text
     explicit, _ = ranking.digest([], rows, [], set(), counts='counts', focus_epics=('beta',))
     assert 'focus epic alpha:' not in explicit
-    assert 'OFF-FOCUS dispatch: nested' in explicit
+    assert 'in progress, finishing owner unassigned: 1; examples: nested' in explicit
 
 
 def test_focus_membership_handles_cycles_and_missing_epics():
@@ -165,4 +164,81 @@ def test_focus_config_is_explicit_and_validated(tmp_path):
     assert configured(tmp_path) == ('alpha', 'beta')
     path.write_text('[fleet]\nfocus_epics = "alpha"\n')
     with pytest.raises(ConfigError):
+        load(tmp_path)
+
+
+def test_unmarked_critical_path_is_unknown_and_custom_marker_counts_nested_children():
+    from shantytown.epic_focus import report
+    rows = [work('alpha', issue_type='epic', lane='now'),
+            work('branch', parent='alpha'),
+            work('leaf', parent='branch', status='closed', labels=['milestone']),
+            work('other', parent='alpha', labels=['milestone'])]
+    text = '\n'.join(report(rows))
+    assert 'critical path: not marked (UNKNOWN)' in text
+    assert 'critical-path 0 open / 0 closed' not in text
+    text = '\n'.join(report(rows, critical_path_label='milestone'))
+    assert 'critical-path 1 open / 1 closed' in text
+
+
+def test_off_focus_owner_counts_examples_exemptions_and_finishing():
+    from shantytown.epic_focus import report
+    rows = [work('alpha', issue_type='epic', lane='now')]
+    rows += [work(f'queued-{i}', lane='next', assignee='owner-a') for i in range(8)]
+    rows += [work('hooked', status='hooked', assignee='owner-b'),
+             work('unowned', lane='next'),
+             work('finishing', lane='next', status='in_progress', assignee='owner-b'),
+             work('ops-lane', lane='ops', status='hooked'),
+             work('ops-label', labels=['lane:ops'], lane='next'),
+             work('directive', 0, directive_links=['directive'], lane='next'),
+             work('incident', 0, issue_type='incident', lane='next'),
+             work('ordinary-p0', 0, directive_links=[], lane='next'),
+             work('unknown-p0', 0, directive_links=None, lane='next'),
+             work('directive-p1', 1, directive_links=['directive'], lane='next')]
+    lines = report(rows)
+    text = '\n'.join(lines)
+    assert 'OFF-FOCUS: 13 total across 3 owners' in text
+    assert 'OFF-FOCUS owner owner-a: 8; examples: queued-0, queued-1, queued-2, queued-3, queued-4; +3 more' in text
+    assert lines.index(next(x for x in lines if x.startswith('OFF-FOCUS owner owner-a'))) < lines.index(next(x for x in lines if x.startswith('OFF-FOCUS owner unassigned')))
+    assert 'queued-5' not in text
+    assert 'in progress, finishing owner owner-b: 1; examples: finishing' in text
+    for ident in ('ops-lane', 'ops-label', 'incident'):
+        assert ident not in text
+    assert 'examples: directive,' not in text
+    assert 'ordinary-p0' in text and 'unknown-p0' in text and 'directive-p1' in text
+
+
+def test_focus_report_has_fixed_line_budget_and_preserves_totals():
+    from shantytown.epic_focus import report
+    rows = [work(f'epic-{i}', issue_type='epic', lane='now') for i in range(20)]
+    rows += [work(f'queued-{i}', lane='next', assignee=f'owner-{i}') for i in range(30)]
+    rows += [work(f'active-{i}', status='in_progress', assignee=f'owner-{i}') for i in range(30)]
+    lines = report(rows)
+    assert len(lines) == 35
+    assert 'focus epics: +10 more' in lines
+    assert 'OFF-FOCUS: 30 total across 30 owners' in lines
+    assert 'OFF-FOCUS: +20 more owners' in lines
+    assert 'in progress, finishing: 30 total across 30 owners' in lines
+
+
+def test_ranking_report_uses_configured_marker_and_ops_label(tmp_path):
+    (tmp_path / 'shantytown.toml').write_text(
+        '[fleet]\ncritical_path_label = "milestone"\nops_lane_label = "maintenance"\n')
+    reg = SimpleNamespace(all=lambda: Answer.complete_read([], how='fixture'))
+    rows = [work('alpha', issue_type='epic', lane='now'),
+            work('child', parent='alpha', labels=['milestone']),
+            work('upkeep', lane='next', labels=['maintenance']),
+            work('default-label', lane='next', labels=['lane:ops'])]
+    text, _, _ = ranking.report(tmp_path, [], rows, reg, None, counts_reader=lambda root: 'counts')
+    assert 'critical-path 1 open / 0 closed' in text
+    assert 'OFF-FOCUS: 1 total' in text
+    assert 'examples: default-label' in text
+    assert 'upkeep' not in text
+
+
+@pytest.mark.parametrize('key', ['critical_path_label', 'ops_lane_label'])
+@pytest.mark.parametrize('value', ['""', '" "', 'false', '[]', '1'])
+def test_focus_label_config_rejects_invalid_values(tmp_path, key, value):
+    from shantytown.config import load, ConfigError
+    (tmp_path / 'shantytown.toml').write_text(f'[fleet]\n{key} = {value}\n')
+    with pytest.raises(ConfigError, match=key):
         load(tmp_path)

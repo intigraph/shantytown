@@ -56,7 +56,8 @@ def cohorts(root, *, now=None, reader=None):
     return f"P0 work, 7 UTC dates {start.date()}..{(end-timedelta(days=1)).date()}: created {counts['created']}, closed {counts['closed']}"
 
 
-def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None):
+def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None,
+           critical_path_label="critical-path", ops_lane_label="lane:ops"):
     """Every live agent's canonical plate witness; strict unowned READY comparisons."""
     unowned = list({r["id"]: r for r in ready
                     if not r.get("assignee") and workable(r)}.values())
@@ -118,7 +119,8 @@ def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None):
         if ordinary:
             lines.append('non-directive in now/next while directives wait: ' + ', '.join(r['id'] for r in ordinary[:10]))
     from .epic_focus import report as epic_report
-    lines.extend(epic_report(rows, focus_epics, now=now))
+    lines.extend(epic_report(rows, focus_epics, now=now,
+                             critical_path_label=critical_path_label, ops_lane_label=ops_lane_label))
     lines.append(counts)
     # Only an unowned P0 interrupts the administrator (Stiwi 2026-11-04: the
     # per-worker mismatch digest was "way too verbose"). Mismatches stay in the
@@ -133,13 +135,21 @@ def report(root, ready, rows, reg, panes, *, counts_reader=None):
         counts = (counts_reader or cohorts)(root)
     except Exception:
         counts = "P0 created/closed 7-day counts UNKNOWN"
-    from .epic_focus import configured
+    from .config import Fleet, load_or_default
+    fleet = Fleet()
     try:
-        focus = configured(root) if root is not None else ()
+        if root is not None:
+            cfg, error = load_or_default(root)
+            if error:
+                raise ValueError('focus configuration UNKNOWN')
+            fleet = cfg.fleet
+        focus = fleet.focus_epics
         focus_error = False
     except ValueError:
         focus, focus_error = (), True
-    text, actionable = digest(ready, rows, cards, live, counts=counts, focus_epics=focus)
+    text, actionable = digest(ready, rows, cards, live, counts=counts, focus_epics=focus,
+                              critical_path_label=fleet.critical_path_label,
+                              ops_lane_label=fleet.ops_lane_label)
     if focus_error:
         text += "\nfocus epic configuration UNKNOWN"
     # Unknown counts are logged, not paged: an unreadable board metric is not an

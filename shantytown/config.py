@@ -254,6 +254,8 @@ class Fleet:
     # starts work itself; only crew and ephemeral slots count as capacity.
     admin_self_slots: int = 1
     focus_epics: tuple[str, ...] = ()
+    critical_path_label: str = "critical-path"
+    ops_lane_label: str = "lane:ops"
 
 
 @dataclass(frozen=True)
@@ -1362,7 +1364,8 @@ class TomlRegistry:
             f"source of truth.")
 
 
-_FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epics"}
+_FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epics",
+               "critical_path_label", "ops_lane_label"}
 
 
 _EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
@@ -1588,8 +1591,14 @@ def _fleet(path: Path, tbl: dict) -> Fleet:
     focus = tbl.get("focus_epics", [])
     if not isinstance(focus, list) or any(not isinstance(x, str) or not x.strip() for x in focus):
         raise ConfigError(f"{path}: fleet.focus_epics must be an array of nonempty item IDs")
+    labels = {}
+    for key in ('critical_path_label', 'ops_lane_label'):
+        value = tbl.get(key, getattr(Fleet, key))
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{path}: fleet.{key} must be a nonempty label")
+        labels[key] = value
     return Fleet(stood_down=down, max_load_per_core=float(load),
-                 admin_self_slots=slots, focus_epics=tuple(dict.fromkeys(focus)))
+                 admin_self_slots=slots, focus_epics=tuple(dict.fromkeys(focus)), **labels)
 
 
 def _hibernate(path: Path, tbl: dict) -> Hibernate:

@@ -566,11 +566,20 @@ set for the administrator ranking digest and ready-P0 stop nudge. An empty or
 omitted array selects open epics in the board's `now` and `next` lanes. Membership
 follows parent links, including nested children; IDs are never inferred from names.
 The digest shows open/closed child counts, the subset explicitly labelled
-`critical-path`, and elapsed whole days since each epic's creation (UNKNOWN when
+`critical-path` (configurable as `[fleet] critical_path_label`), and elapsed whole days since each epic's creation (UNKNOWN when
 unreadable). Closed, blocked and deferred children are included by the bounded
 native ranking projection; exceeding its budget remains UNKNOWN.
-Active (`hooked` or `in_progress`) work and `next` items outside every focus epic
-are flagged as OFF-FOCUS, except P0 incidents and `ops` lane work. These are advisory
+When no children carry the marker, the critical path is reported as
+`not marked (UNKNOWN)` rather than zero. Mark direct or nested children using the
+tracker's native label operation; prose comments do not define the critical path.
+`hooked` work and `next` items outside every focus epic are counted as OFF-FOCUS,
+except P0 incidents, directive-linked P0 items, and ops upkeep (the `ops` lane or
+`[fleet] ops_lane_label`, default `lane:ops`). Outside-focus `in_progress` items
+are instead counted as `in progress, finishing`, so finishing existing work does
+not look like a new focus violation. Each category shows a total and owner counts
+sorted by descending count, with up to five example IDs per owner. The focus section
+shows at most ten focus epics and ten owners per category (35 lines maximum),
+with omitted counts disclosed; totals include omitted owners. These are advisory
 observations of current board state, not a historical dispatch audit or an admission
 gate. Ready P0 items within focus precede other P0 items in the stop nudge while
 retaining their existing order within each group.
