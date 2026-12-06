@@ -944,6 +944,8 @@ class MessageGraphInbox:
         return self._send(to, body, frm, key)
 
     def _send(self, to, body, frm, key):
+        from .inbox_snapshot import invalidate
+        invalidate()
         v = self._tracker.send_message(to, body, key=key, frm=frm).exact()
         return Message(id=v["id"], to=to, body=body, frm=frm, read=v.get("read_at") is not None)
 
@@ -992,20 +994,30 @@ class MessageGraphInbox:
             raise RuntimeError("exact message recipient/marker UNKNOWN")
         return self._as_message(name, value)
 
+    def _unread_parts(self, me):
+        from dataclasses import asdict
+        def fetch():
+            return {'legacy': [asdict(m) for m in self._legacy.unread(me)]
+                    if self._legacy_read else [],
+                    'window': [asdict(m) for m in self._window_unread(me)]}
+        reader = getattr(self._tracker, 'inbox_snapshot', None)
+        rows = reader(me, self._legacy_read, fetch) if callable(reader) else fetch()
+        return ([Message(**row) for row in rows['legacy']],
+                [Message(**row) for row in rows['window']])
+
     def unread(self, me: str) -> list[Message]:
-        return (self._legacy.unread(me) if self._legacy_read else []) + self._window_unread(me)
+        legacy, window = self._unread_parts(me)
+        return legacy + window
 
     def unread_count(self, me: str) -> int:
-        return (self._legacy.unread_count(me) if self._legacy_read else 0) + len(self._window_unread(me))
+        return len(self.unread(me))
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
-        total, legacy = (self._legacy.unread_view(me, limit=limit, oldest_first=oldest_first)
-                         if self._legacy_read else (0, []))
-        window = self._window_unread(me)
+        legacy, window = self._unread_parts(me)
         if not oldest_first:
-            window = list(reversed(window))
+            window.reverse()
         merged = (legacy + window) if oldest_first else (window + legacy)
-        return total + len(window), merged[:limit]
+        return len(merged), merged[:limit]
 
     def unread_selected(self, me: str, ids: list[str]) -> list[Message]:
         legacy_ids = [i for i in ids if not self._is_window(i)]
@@ -1061,6 +1073,8 @@ class MessageGraphInbox:
         return window
 
     def mark_read(self, me: str, ids: list[str] | None = None) -> list[Message]:
+        from .inbox_snapshot import invalidate
+        invalidate()
         if ids is None:
             window = self._window_unread(me)
             marked = self._legacy.mark_read(me, None) if self._legacy_read else []
