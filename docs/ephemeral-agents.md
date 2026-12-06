@@ -2245,7 +2245,21 @@ The page shows daily attempts by work type, nearest-rank median/p90 wall minutes
 complete captured tokens per covered job, verdicts, launch failures, budget
 exhaustion share (and an upper bound including unknown causes), retries, and
 coverage. Per-job rows show wall minutes, captured tokens, ending cause category
-and verdict. It groups harness, model and stored
+and verdict. They also show `first_commit_at` (Unix UTC seconds),
+`terminal_turns`, and prompt `delivery` (`verified`, `failed`, or `unknown`).
+First-commit time is captured at the first ending from the earliest first-parent
+commit after the stored worktree baseline, using its committer timestamp. Missing
+worktrees, invalid ancestry, no commits, or timestamps outside the job lifetime
+remain UNKNOWN. It is not an observation of when Git first wrote the commit;
+rewritten history can remove that evidence. Terminal turns are the positive count
+observed by the harness Stop hooks/mailbox at ending, excluding a current turn
+whose Stop has not arrived; zero without an observed Stop stays UNKNOWN. Token
+usage remains the harness transcript snapshot at first ending. Delivery records
+the launcher's prompt/turn-start verification, independently of the job verdict;
+it does not prove delivery of the resulting work. Historical records are not backfilled.
+
+Add `--json` to the same command to print the outcome mix and per-job observations
+for the selected window. JSON `null` means UNKNOWN. It groups harness, model and stored
 budgets separately. Live attempts are censored; absent or partial usage is
 UNKNOWN, never zero. Governor utilization percentages are not token counts;
 tokens come from the existing per-job harness usage capture described above.

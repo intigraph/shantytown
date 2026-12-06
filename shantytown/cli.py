@@ -5597,6 +5597,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                       type(error).__name__ + ')', file=sys.stderr)
                 return REFUSED
         rc = _launch(a, card, panes, _runtime(a, panes))
+        eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         if rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          str(a._capacity_wait), unverified=False)
