@@ -52,6 +52,15 @@ class PendingReceipt:
     identifier: str
 
 
+def verify_inbox_receipt(value,recipient,marker,identifier):
+    if (not isinstance(value,dict) or value.get("id") != identifier
+            or value.get("assignee") != recipient
+            or not value.get("title","").startswith("inbox: " + marker + " ")
+            or "inbox" not in (value.get("labels") or [])):
+        raise ValueError("exact reminder receipt UNKNOWN")
+    return identifier
+
+
 def instant(value):
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
