@@ -88,3 +88,34 @@ def test_missing_tracked_file_is_error(repo):
     track(repo, 'notes.txt', 'safe')
     (repo / 'notes.txt').unlink()
     assert run(repo, ST_NAME_DENYLIST='private').returncode == 2
+
+
+@pytest.mark.parametrize(('baseline', 'status'), [('1', 1), ('2', 0), ('3', 0)])
+def test_baseline_threshold(repo, baseline, status):
+    track(repo, 'notes.txt', 'FAKE_CREW_NAME first\nFAKE_CREW_NAME second\n')
+    result = run(repo, ST_NAME_DENYLIST='FAKE_CREW_NAME', ST_NAME_LINT_BASELINE=baseline)
+    assert result.returncode == status
+    assert f'matches 2, baseline {baseline}' in result.stdout
+    assert ('lower the baseline to 2' in result.stdout) == (baseline == '3')
+    assert 'FAKE_CREW_NAME' not in result.stdout
+
+
+@pytest.mark.parametrize('baseline', ['', '0'])
+def test_zero_baseline_rejects_planted_name(repo, baseline):
+    track(repo, 'notes.txt', 'FAKE_CREW_NAME\n')
+    assert run(repo, ST_NAME_DENYLIST='FAKE_CREW_NAME',
+               ST_NAME_LINT_BASELINE=baseline).returncode == 1
+
+
+@pytest.mark.parametrize('baseline', ['-1', '1.5', 'bad', ' 2', '+2'])
+def test_invalid_baseline_fails_closed(repo, baseline):
+    track(repo, 'notes.txt', 'safe\n')
+    result = run(repo, ST_NAME_DENYLIST='FAKE_CREW_NAME', ST_NAME_LINT_BASELINE=baseline)
+    assert result.returncode == 2
+    assert baseline not in result.stderr
+
+
+def test_baseline_preserves_unconfigured_skip(repo):
+    result = run(repo, ST_NAME_LINT_BASELINE='5')
+    assert result.returncode == 0
+    assert 'SKIP:' in result.stdout

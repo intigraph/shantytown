@@ -590,7 +590,7 @@ case-insensitive Python regular expression per line from `--denylist FILE`,
 then `ST_NAME_DENYLIST_FILE`, or otherwise the multiline `ST_NAME_DENYLIST`
 environment variable. Blank lines and lines starting with `#` are ignored.
 An empty list prints `SKIP` and succeeds. An explicitly configured unreadable
-file or invalid expression fails with exit 2; matches fail with exit 1.
+file or invalid expression fails with exit 2; matches fail with exit 1 by default.
 Escape dots when matching literal hostnames, for example `private\.example`.
 
 For deliberate fixtures, supply `--allowlist FILE` or
@@ -605,7 +605,16 @@ and unreadable files are errors, rather than evidence of a clean scan. Run from
 a complete checkout; sparse checkouts and submodule entries are not supported.
 Diagnostics contain paths and line numbers, never matching content or patterns.
 
-Public CI runs the script in each test job. Set the repository secret or variable
+For an existing backlog, set `ST_NAME_LINT_BASELINE` to a nonnegative integer
+match count. The scan fails with exit 1 above that count and passes at or below
+it. An unset or empty baseline enforces zero; invalid values fail closed with
+exit 2. When the count decreases, the summary prints `matches N, baseline B;
+lower the baseline to N`. Lower the baseline in the same change that reduces
+the count; never increase it to admit new matches. The baseline contains only a
+count, so names and patterns stay outside the repository.
+
+Public CI runs the script in each test job. The repository variable
+`ST_NAME_LINT_BASELINE` supplies this optional count. Set the repository secret or variable
 `ST_NAME_DENYLIST` to the multiline expressions (the secret takes precedence)
 and optionally the repository variable `ST_NAME_ALLOWLIST_FILE` to a tracked
 fixture allowlist. With neither denylist configured, CI explicitly reports the

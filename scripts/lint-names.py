@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Scan tracked file paths and contents using deployment-supplied regular expressions."""
+"""Scan tracked file paths and contents using deployment-supplied regular expressions.
+
+ST_NAME_LINT_BASELINE sets the maximum match count (default 0). Lower it when
+the reported count decreases; keep names and patterns in deployment configuration.
+"""
 import argparse
 import fnmatch
 import os
@@ -20,6 +24,10 @@ def main(argv=None):
     parser.add_argument('--allowlist', type=Path, help='UTF-8 file, one fixture path glob per line')
     args = parser.parse_args(argv)
     try:
+        baseline_text = os.environ.get('ST_NAME_LINT_BASELINE', '') or '0'
+        if not re.fullmatch(r'[0-9]+', baseline_text):
+            raise ValueError('invalid baseline')
+        baseline = int(baseline_text)
         configured_file = args.denylist or os.environ.get('ST_NAME_DENYLIST_FILE')
         source = (Path(configured_file).read_text(encoding='utf-8') if configured_file
                   else os.environ.get('ST_NAME_DENYLIST', ''))
@@ -52,8 +60,10 @@ def main(argv=None):
                     print(f'{name!r}:{number}: matches denylist')
                     failures += 1
         print(f'Name lint: {scanned} tracked files scanned, {excluded} allowlisted, {failures} matches')
-        return 1 if failures else 0
-    except (OSError, UnicodeError, re.error, subprocess.CalledProcessError):
+        print(f'matches {failures}, baseline {baseline}'
+              + (f'; lower the baseline to {failures}' if failures < baseline else ''))
+        return 1 if failures > baseline else 0
+    except (OSError, UnicodeError, ValueError, re.error, subprocess.CalledProcessError):
         # Configuration can contain private names; do not echo it on failure.
         print('ERROR: name lint could not read tracked files or valid configuration', file=sys.stderr)
         return 2
