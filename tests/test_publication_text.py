@@ -432,3 +432,61 @@ def test_added_hunks_exclude_context_and_deletions_but_keep_intermediate_leaks(r
             guard.commits(read, base, head, item_exists=lambda _: False)
     else:
         guard.commits(read, base, head, item_exists=lambda _: False)
+
+
+def test_hyphenated_fixture_does_not_read_tracker():
+    guard.scan([('added lines', "./fixtures/named-sprites.pxl utf8-decoder")],
+               item_exists=lambda _: pytest.fail('ordinary compound is not an item'))
+
+
+@pytest.mark.parametrize('leak', [False, True])
+def test_binary_asset_and_workflow_checksum(repair, leak):
+    from pathlib import Path
+    rec, base, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    workflow = Path(ws) / '.github/workflows/build.yml'
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text('env:\n  TOOL_SHA256: "' + 'ab' * 32 + '"\n'
+                        + ('  PRIVATE: example-ticket123\n' if leak else ''))
+    (Path(ws) / 'sprite.png').write_bytes(b'\x89PNG\r\n\x1a\n\x00\xff\xfe')
+    assert git('-C', ws, 'add', '.').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'fix: pin tool and add sprite').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    def read(*args):
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if leak:
+        with pytest.raises(guard.Refused, match='configured-item-id'):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        guard.commits(read, base, head, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path,line,allowed', [
+    ('.github/workflows/build.yml', '  SHA256: "{digest}"', True),
+    ('.github/workflows/build.yaml', '  TOOL_SHA256="{digest}"', True),
+    ('.github/workflows/build.yml', '  echo "{digest}  tool.tar.gz" | sha256sum -c -', True),
+    ('.github/workflows/build.yml', '  SECRET: "{digest}"', False),
+    ('config.yml', '  SHA256: "{digest}"', False),
+    ('.github/workflows/build.yml', '  SHA256: "{digest}" # ' + 'cd' * 32, False),
+])
+def test_workflow_checksum_exception_is_narrow(path, line, allowed):
+    patch = ('diff --git a/' + path + ' b/' + path + '\n+++ b/' + path
+             + '\n@@ -0,0 +1 @@\n+' + line.format(digest='ab' * 32) + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    if allowed:
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_configured_digest_still_applies_to_workflow_checksum(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest'):
+        guard.scan([('added lines', 'SHA256: ' + 'ab' * 32)], workflow_checksums=True)
