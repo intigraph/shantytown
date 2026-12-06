@@ -444,7 +444,9 @@ panes reserve space for the work instead of retaining every metadata column.
 reused while scrolling; only the refresh interval queries the tracker again.
 `--once` and redirected output remain plain text without keyboard handling.
 
-The `st crew` tree column uses cached remote refs by default. `+N` counts
+The `st crew` tree column uses cached remote refs by default. Landing checks batch exact commit deltas
+into bounded Git reads so large unpublished histories do not start one process
+per commit. `+N` counts
 commits absent from those locally known refs; it does not prove nobody else
 has them. Old or unknown-age refs, a failed fetch, or an unreachable remote
 produce `?` and qualify cached ahead counts as possibly already pushed.
