@@ -23,6 +23,28 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.32.0](https://github.com/intigraph/shantytown/compare/v0.31.1...v0.32.0) (2026-12-06)
+
+
+### Features
+
+* **ranking:** report epic focus and off-focus work ([#1078](https://github.com/intigraph/shantytown/issues/1078)) ([560f98c](https://github.com/intigraph/shantytown/commit/560f98c2be7f80b3d1e38dc9380953f9e75e539c))
+* **tend:** track action handoffs and notify stalled holders ([#1079](https://github.com/intigraph/shantytown/issues/1079)) ([5295e83](https://github.com/intigraph/shantytown/commit/5295e836c415f979e6bc7b17a743b71c054bd738))
+
+
+### Bug Fixes
+
+* **publication:** scan only branch messages and added hunks ([#1075](https://github.com/intigraph/shantytown/issues/1075)) ([b6a340f](https://github.com/intigraph/shantytown/commit/b6a340f0f03fe9f0c95a29b79972d07de3662f51))
+* **ranking:** bound epic focus summaries and expose unmarked paths ([#1081](https://github.com/intigraph/shantytown/issues/1081)) ([567f3fc](https://github.com/intigraph/shantytown/commit/567f3fccbe887c8f29ad9a7932fc199b7b72425d))
+* **seeds:** stop list fan-out after incomplete reads ([#1082](https://github.com/intigraph/shantytown/issues/1082)) ([c364602](https://github.com/intigraph/shantytown/commit/c364602018ccff55691384d833699a8dd5f2a718))
+* verify repository pendant on publication completion ([#1077](https://github.com/intigraph/shantytown/issues/1077)) ([22f9afa](https://github.com/intigraph/shantytown/commit/22f9afab69667bb90dd3cacbf91e2a3069f9f232))
+
+
+### Performance Improvements
+
+* **ci:** bound test runtime and parallelize isolated suite passes ([#1032](https://github.com/intigraph/shantytown/issues/1032)) ([34acc61](https://github.com/intigraph/shantytown/commit/34acc61db070f3fc0a1bee8e16bc5b392d1852c6))
+* **status:** batch exact landing proof reads ([#1076](https://github.com/intigraph/shantytown/issues/1076)) ([b5fab34](https://github.com/intigraph/shantytown/commit/b5fab34b17b88b1d586ad606f5702825ca9b8cb7))
+
 ## [0.31.1](https://github.com/intigraph/shantytown/compare/v0.31.0...v0.31.1) (2026-12-06)
 
 
