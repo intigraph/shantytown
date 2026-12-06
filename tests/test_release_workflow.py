@@ -141,3 +141,22 @@ def test_release_action_skips_only_confirmed_queued_pr():
     assert "if: steps.release_queue.outputs.queued != 'true'" in block
     assert block.index("id: release_queue") < block.index("id: release\n")
     assert "releases_created: ${{ steps.release.outputs.releases_created }}" in block
+
+
+def test_pendant_verification_waits_for_completion_event_not_release():
+    import yaml
+
+    release = yaml.safe_load(WORKFLOW.read_text())
+    assert "repository-pendant" not in release["jobs"]
+    workflow = yaml.safe_load(WORKFLOW.with_name("repository-pendant.yml").read_text())
+    # PyYAML's YAML1.1 boolean key for `on` is used by the other workflow tests too.
+    assert workflow[True] == {"repository_dispatch": {"types": ["repository-pendant-published"]}}
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow["jobs"]["verify"]
+    assert job["timeout-minutes"] == 5
+    checkout, verify = job["steps"]
+    assert "ref" not in checkout["with"]  # Never execute an event-supplied ref.
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    assert verify["run"] == 'python3 scripts/verify-repository-share.py --published-event "$GITHUB_EVENT_PATH"'
+    assert "${{" not in verify["run"]  # Payload is JSON data, never shell source.

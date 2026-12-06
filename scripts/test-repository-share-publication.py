@@ -15,6 +15,8 @@ import tempfile
 import unittest
 import sys
 import os
+import shutil
+from types import SimpleNamespace
 from unittest.mock import patch
 
 # Release source must stay clean when modules load.
@@ -419,6 +421,189 @@ class Publication(unittest.TestCase):
             verifier.wait("v1.2.3", self.revision, attempts=2, pause=pauses.append, run=run)
         self.assertEqual(len(calls), 2)
         self.assertEqual(pauses, [30])
+
+    def publication_event(self):
+        return {"action": publisher.PUBLISHED_EVENT,
+                "repository": {"full_name": publisher.EVENT_REPOSITORY},
+                "client_payload": {"schema": "quipu.repository-share-published/v1",
+                                   "release_tag": "v1.2.3", "source_revision": self.revision,
+                                   "archive_sha256": publisher.digest(self.archive)}}
+
+    def event_readback(self, event, *, corrupt=False):
+        original_wait = verifier.wait
+        calls = []
+
+        def download(args, **kwargs):
+            calls.append(args)
+            folder = Path(args[args.index("--dir") + 1])
+            for path in (self.archive, self.proof_path,
+                         self.archive.with_name(self.archive.name + ".sha256")):
+                shutil.copyfile(path, folder / path.name)
+            if corrupt:
+                (folder / self.archive.name).write_bytes(b"corrupt public asset")
+            return SimpleNamespace(returncode=0)
+
+        def one_read(tag, revision, **kwargs):
+            self.assertEqual(kwargs, {"attempts": 1})
+            return original_wait(tag, revision, run=download, **kwargs)
+
+        with patch.object(verifier.subprocess, "check_output", return_value=self.revision + "\n"), \
+                patch.object(verifier, "wait", side_effect=one_read):
+            result = verifier.verify_published_event(event)
+        self.assertEqual(len(calls), 1)
+        return result
+
+    def test_completion_event_reads_real_trio_once(self):
+        self.prepare()
+        result = self.event_readback(self.publication_event())
+        self.assertEqual(result["source_revision"], self.revision)
+
+    def test_completion_event_refuses_corrupt_public_bytes(self):
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.event_readback(self.publication_event(), corrupt=True)
+
+    def test_completion_event_refuses_changed_digest(self):
+        self.prepare()
+        event = self.publication_event()
+        event["client_payload"]["archive_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "event archive digest"):
+            self.event_readback(event)
+
+    def test_completion_event_rejects_identity_before_lookup(self):
+        self.prepare()
+        mutations = [("action", "unrelated"), ("repository", {"full_name": "other/project"}),
+                     ("client_payload", None)]
+        for key, value in mutations:
+            with self.subTest(key=key), patch.object(verifier.subprocess, "check_output") as lookup, \
+                    patch.object(verifier, "wait") as read:
+                with self.assertRaises(ValueError):
+                    verifier.verify_published_event({**self.publication_event(), key: value})
+                lookup.assert_not_called()
+                read.assert_not_called()
+        for key, value in [("schema", "other"), ("release_tag", "v1.2.3;echo injected"),
+                           ("release_tag", None), ("source_revision", "main"),
+                           ("source_revision", []), ("archive_sha256", "invalid")]:
+            event = self.publication_event()
+            event["client_payload"][key] = value
+            with self.subTest(key=key, value=value), \
+                    patch.object(verifier.subprocess, "check_output") as lookup:
+                with self.assertRaises(ValueError):
+                    verifier.verify_published_event(event)
+                lookup.assert_not_called()
+
+    def test_completion_event_refuses_wrong_tag_commit_before_download(self):
+        self.prepare()
+        with patch.object(verifier.subprocess, "check_output", return_value="f" * 40), \
+                patch.object(verifier, "wait") as read:
+            with self.assertRaisesRegex(ValueError, "does not match release tag"):
+                verifier.verify_published_event(self.publication_event())
+            read.assert_not_called()
+
+    def test_completion_event_absent_assets_never_sleeps_or_retries(self):
+        self.prepare()
+        original_wait = verifier.wait
+        calls = []
+
+        def missing(args, **kwargs):
+            calls.append(args)
+            return SimpleNamespace(returncode=1)
+
+        def one_read(tag, revision, **kwargs):
+            return original_wait(tag, revision, run=missing,
+                                 pause=lambda _: self.fail("event receiver slept"), **kwargs)
+
+        with patch.object(verifier.subprocess, "check_output", return_value=self.revision), \
+                patch.object(verifier, "wait", side_effect=one_read):
+            with self.assertRaisesRegex(ValueError, "unverified"):
+                verifier.verify_published_event(self.publication_event())
+        self.assertEqual(len(calls), 1)
+
+    def run_fixture_publication(self, *, corrupt=False, dispatch_fails=False):
+        self.add_alignment()
+        tooling = self.root / "tooling"
+        tooling.mkdir()
+        binary = self.root / "quipu"
+        binary.write_bytes(b"fixture engine")
+        server = self.root / "quipu-server"
+        server.write_bytes(b"fixture server")
+        bobbin = self.root / "bobbin"
+        bobbin.write_bytes(b"fixture indexer")
+        output = self.root / "output"
+        events = []
+
+        def build(revision, source, tooling, binary, bobbin, stage):
+            shutil.copytree(self.stage, stage)
+
+        builder = SimpleNamespace(build=build)
+        spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda module: None))
+
+        def command(args, *, input=None):
+            args = [str(arg) for arg in args]
+            if args[0] == "git":
+                return "" if "status" in args else self.revision + "\n"
+            if args[:3] == ["gh", "release", "view"]:
+                return '{"assets":[]}'
+            if args[:3] == ["gh", "release", "upload"]:
+                events.append("upload")
+                return ""
+            if args[:3] == ["gh", "release", "download"]:
+                events.append("download")
+                folder = Path(args[args.index("--dir") + 1])
+                for path in output.iterdir():
+                    shutil.copyfile(path, folder / path.name)
+                if corrupt:
+                    next(folder.iterdir()).write_bytes(b"wrong bytes")
+                return ""
+            self.assertEqual(args, ["gh", "api", "--method", "POST",
+                                    "repos/intigraph/shantytown/dispatches", "--input", "-"])
+            events.append("dispatch")
+            delivery = json.loads((output / "delivery.json").read_text())
+            self.assertTrue(delivery["published_and_read_back"])
+            self.assertEqual(set(delivery["assets"]), set(delivery["asset_sha256"]))
+            payload = json.loads(input)
+            self.assertEqual(payload, json.loads((output / "verification-event.started.json").read_text()))
+            self.assertEqual(payload["client_payload"]["source_revision"], self.revision)
+            self.assertEqual(payload["client_payload"]["archive_sha256"], delivery["archive_sha256"])
+            if dispatch_fails:
+                raise subprocess.CalledProcessError(1, args)
+            return ""
+
+        environment = {"QUIPU_SHARE_ENGINE_BIN": str(binary), "QUIPU_SHARE_ENGINE_SOURCE": str(tooling),
+                       "QUIPU_SHARE_ENGINE_REVISION": self.revision,
+                       "QUIPU_SHARE_ENGINE_BIN_SHA256": publisher.digest(binary),
+                       "QUIPU_SHARE_ENGINE_SERVER_SHA256": publisher.digest(server),
+                       "QUIPU_SHARE_BOBBIN": str(bobbin), "QUIPU_SHARE_BOBBIN_SHA256": publisher.digest(bobbin)}
+        with patch.dict(os.environ, environment), patch.object(publisher, "held", return_value=False), \
+                patch.object(publisher, "command", side_effect=command), \
+                patch.object(publisher.importlib.util, "spec_from_file_location", return_value=spec), \
+                patch.object(publisher.importlib.util, "module_from_spec", return_value=builder):
+            try:
+                receipt = publisher.publish("v1.2.3", self.revision, output)
+            except (ValueError, subprocess.CalledProcessError):
+                self.assertFalse((output / "verification-event.accepted.json").exists())
+                if corrupt:
+                    self.assertEqual(events, ["upload", "download"])
+                    self.assertFalse((output / "delivery.json").exists())
+                else:
+                    self.assertEqual(events, ["upload", "download", "dispatch"])
+                    self.assertTrue((output / "delivery.json").exists())
+                    self.assertTrue((output / "verification-event.started.json").exists())
+                raise
+        self.assertEqual(events, ["upload", "download", "dispatch"])
+        self.assertTrue((output / "verification-event.accepted.json").exists())
+        return receipt
+
+    def test_publisher_signals_only_after_real_trio_readback_and_receipt(self):
+        self.assertTrue(self.run_fixture_publication()["published_and_read_back"])
+
+    def test_publisher_does_not_signal_corrupt_readback(self):
+        with self.assertRaisesRegex(ValueError, "differs"):
+            self.run_fixture_publication(corrupt=True)
+
+    def test_dispatch_failure_retains_delivery_and_never_reuploads(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_fixture_publication(dispatch_fails=True)
 
 
 def load_tests(loader, tests, pattern):
