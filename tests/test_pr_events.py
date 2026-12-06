@@ -311,6 +311,8 @@ def _review_rounds(n):
 
 
 def test_the_drain_recruits_three_review_rounds_and_caps_the_fourth(store, tmp_path, monkeypatch, capsys):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, 'disarm', lambda *a, **k: ('unarmed', 'verified'))
     # tambo#311: five drain reviews, each REQUEST-CHANGES with one new finding.
     root, _panes, launched = store
     monkeypatch.setitem(eph.DEFAULT_HARNESS, "review", "claude")   # fixture has no codex

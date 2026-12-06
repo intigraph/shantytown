@@ -176,6 +176,38 @@ def workflow_definition_guard(repo, pr, head, info, gh):
             "at complete green: " + ", ".join(hits[:5]) + (" ..." if len(hits) > 5 else ""))
 
 
+def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
+    """Remove stale admission only after proving the exact PR identity and head."""
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    node_id, branch = info.get("node_id"), (info.get("base") or {}).get("ref")
+    if (type(info.get("number")) is not int or info["number"] != pr
+            or not isinstance(node_id, str) or not node_id
+            or not isinstance(branch, str) or not branch):
+        raise eph.Refused("auto-merge target node/number/base is unproved")
+
+    def read_back():
+        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+
+    state, line = read_back()
+    armed = state in {"auto-merge", "enqueued"}
+    if armed and dry_run:
+        raise eph.Refused(reason + "; would disarm auto-merge/queue")
+    if state == "enqueued":
+        run(["gh", "api", "graphql", "-f",
+             "query=mutation($id:ID!){dequeuePullRequest(input:{pullRequestId:$id}){clientMutationId}}",
+             "-f", f"id={node_id}"], capture_output=True, text=True, timeout=60)
+        # GraphQL may exit zero with errors; only read-back proves the mutation.
+        state, line = read_back()
+    if state == "auto-merge":
+        run(["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"],
+            capture_output=True, text=True, timeout=60)
+        state, line = read_back()
+    if armed and state != "unarmed":
+        raise eph.Refused(reason + " disarm is unproved; state: " + state)
+    return state, (f"disarmed stale auto-merge on new head {head}; {reason}"
+                   if armed else line)
+
+
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None,
         queue_policy=None, priority=lambda: None):
@@ -193,25 +225,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         isinstance(label, dict) and isinstance(label.get("name"), str)
         and label["name"].casefold() in {"hold", "do-not-merge"} for label in labels)
     if held:
-        # A later admission failure must not leave an earlier auto-merge armed.
-        # Observe binds the mutation to the exact PR node, branch and head.
-        state, _ = read_back()
-        if state in {"auto-merge", "enqueued"}:
-            if dry_run:
-                raise eph.Refused("the PR has a merge hold; would disarm auto-merge/queue")
-            if state == "enqueued":
-                run(["gh", "api", "graphql", "-f",
-                     "query=mutation($id:ID!){dequeuePullRequest(input:{pullRequestId:$id}){clientMutationId}}",
-                     "-f", f"id={node_id}"],
-                    capture_output=True, text=True, timeout=60)
-                # GraphQL can return errors with exit 0; the observer is authoritative.
-                state, _ = read_back()
-            if state == "auto-merge":
-                run(["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"],
-                    capture_output=True, text=True, timeout=60)
-                state, _ = read_back()
-            if state != "unarmed":
-                raise eph.Refused("merge hold disarm is unproved; state: " + state)
+        state, _ = disarm(repo, pr, head, gh=gh, run=run, dry_run=dry_run,
+                          reason="merge hold")
         raise eph.Refused("the PR has a merge hold; auto-merge is unarmed" if state == "unarmed"
                           else "the PR has a merge hold; already merged")
     from .release_author import release_branch
