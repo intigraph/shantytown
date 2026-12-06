@@ -2,6 +2,9 @@
 
 `st fleet init`, `st fleet start` and the commands that choose each agent's program, account and host. This page is part of [the CLI reference](cli.md).
 
+`st fleet start` reuses one exact crew roster throughout admission and selection.
+Each invocation reads afresh; it does not cache the roster across processes.
+
 ## `st fleet init` — the scaffold wizard
 
 Agent workspaces may be plain directories or Git checkout roots. Keep-current

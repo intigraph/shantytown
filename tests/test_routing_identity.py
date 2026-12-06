@@ -9,7 +9,7 @@ from shantytown.anchor import anchor
 from shantytown.events import FilesEvents
 from shantytown.files import FilesRegistry
 from shantytown.protocols import Agent
-from shantytown.routing_identity import with_remote_lead
+from shantytown.routing_identity import RosterRead, with_remote_lead
 from shantytown.tmux import NullPanes
 
 
@@ -34,7 +34,7 @@ def setup(tmp_path, monkeypatch, *, host="remote"):
 
 def test_remote_lead_anchor_and_stop_agree_without_local_card(tmp_path, monkeypatch):
     reg, lead, calls = setup(tmp_path, monkeypatch)
-    resolved = with_remote_lead(reg, "worker", tmp_path)
+    resolved = RosterRead(with_remote_lead(reg, "worker", tmp_path))
     result = anchor("worker", resolved, NullPanes())
     assert result.lead == lead
     assert calls == ["coordinator"]
