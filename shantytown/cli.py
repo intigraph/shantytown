@@ -1322,6 +1322,22 @@ def _dispatch_gate(a):
                 print(f"  ⚠ {verdicts[harness].alarm}", file=sys.stderr)
         from . import work_class
         verdict = work_class.for_card(verdicts[harness], cfg.governor, card, a.root)
+        from . import dream_admission
+        if dream_admission.candidate(item, cfg.dream.class_label):
+            from . import ephemeral
+            bound = next((job for job in ephemeral.live(a.root)
+                          if job.get("name") == agent and job.get("item") == item.id
+                          and job.get("work_class") == "dream"), None)
+            if bound is None:
+                return "governor.dream: dispatch requires an admitted dream job"
+            refusal, explanation = dream_admission.dispatch(
+                verdict, item, policy=cfg.governor.dream, label=cfg.dream.class_label,
+                cycles=dream_mod.State(a.root).read().get("cycles"),
+                live_jobs=[j for j in ephemeral.live(a.root) if j.get("name") != agent],
+                lane=getattr(item, "assignee", None))
+            if explanation:
+                print(f"  {explanation}", file=sys.stderr)
+            return refusal
         refusal = verdict.admits(item, agent)
         if not refusal and verdict.waives(item, agent):
             print(f"  ⚠ {verdict.waiver_says(item, agent)}", file=sys.stderr)
@@ -4553,8 +4569,12 @@ def _spawn_governor_refusal(a, card) -> str:
         if refusal := _account_launch_refusal(a, card):
             return refusal
         cfg, governors = _governors(a)
+        from . import dream_admission
+        rec = getattr(a, "_spawn_candidate_record", None)
+        item = getattr(a, "_spawn_item_snapshot", None) if rec is not None else None
+        dreaming = item is not None and dream_admission.candidate(item, cfg.dream.class_label)
         if not governors:
-            return ""
+            return "governor.dream: measured governor required" if dreaming else ""
         lane, governor, unconfigured = _governor_for(cfg, governors, card, a.root)
         verdict = unconfigured or (governor.evaluate(persist=False) if governor else None)
         if verdict is None:
@@ -4569,6 +4589,25 @@ def _spawn_governor_refusal(a, card) -> str:
             if live.get(key, 0) >= cap:
                 from .fleet_governor import CapacityWait
                 return CapacityWait(f"account cap {key} {live.get(key, 0)}/{cap}")
+        if dreaming:
+            if rec.get("job") != "task" or any(rec.get(k) for k in ("repo", "pr", "checkout")):
+                return "governor.dream: dream jobs require a scratch workspace without repository authority"
+            from . import ephemeral
+            state = dream_mod.State(a.root)
+            refusal, explanation = dream_admission.dispatch(
+                verdict, item, policy=cfg.governor.dream, label=cfg.dream.class_label,
+                cycles=dream_admission.cycle_membership(state, _tracker(a), getattr(item, "assignee", None)),
+                live_jobs=dream_admission.fleet_jobs(a, cfg, ephemeral.live(a.root)),
+                lane=getattr(item, "assignee", None))
+            state.count_admission(not refusal)
+            if refusal:
+                return refusal
+            rec["work_class"] = "dream"
+            rec["dream_admission"] = explanation
+            rec["max_turns"] = min(rec["max_turns"], cfg.governor.dream.turn_bound)
+            rec["deadline"] = min(rec["deadline"], rec["spawned_at"] + cfg.governor.dream.lifetime_minutes * 60)
+        elif item is not None and rec.get("job") == "task":
+            return verdict.admits(item, card.name)
         return ""
     except Exception as exc:  # noqa: BLE001
         return f"governor admission could not be established ({type(exc).__name__})"
@@ -5414,6 +5453,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             probe = Agent(name=rec["name"], role="worker", roles=("worker", "first"),
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
+            a._spawn_candidate_record = rec
             if refusal := _spawn_governor_refusal(a, probe):
                 from .fleet_governor import CapacityWait
                 if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
@@ -17134,7 +17174,8 @@ def _dream_sweep(a, cfg, agents, panes, *, force=False, dry_run=False):
     if dry_run:
         return cycle, "", "dry-run"
     item = tracker.create(cycle.title, assignee=cycle.agent, priority=4,
-                          labels=cycle.labels,
+                          labels=cycle.labels + ("," + cfg.dream.class_label
+                              if getattr(cfg.governor, "dream", None) and cfg.governor.dream.enabled else ""),
                           description=cycle.description)
     # Observed create first, state second. A tracker exception leaves the prior
     # due time intact, so the next tend pass retries rather than losing a cycle.

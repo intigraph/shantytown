@@ -517,7 +517,7 @@ _TMUX_KEYS = {"socket"}
 _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
               "peer_census_max_age", "admission_hold_seconds"}
 _HOST_PEER_KEYS = {"ssh", "root"}
-_DREAM_KEYS = {"enabled", "interval_minutes", "min_headroom_pct", "domains"}
+_DREAM_KEYS = {"class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -758,7 +758,10 @@ def _dream(path: Path, tbl: dict) -> DreamPolicy:
     if (not isinstance(domains, list) or not domains
             or any(not isinstance(x, str) or not x.strip() for x in domains)):
         raise ConfigError(f"{path}: dream.domains must be a non-empty string array")
-    return DreamPolicy(enabled=enabled, interval_minutes=interval,
+    label = tbl.get("class_label", DreamPolicy.class_label)
+    if not isinstance(label, str) or not label.strip() or "," in label:
+        raise ConfigError(f"{path}: dream.class_label must be a non-empty single label")
+    return DreamPolicy(class_label=label.strip(), enabled=enabled, interval_minutes=interval,
                        min_headroom_pct=headroom,
                        domains=tuple(x.strip() for x in domains))
 

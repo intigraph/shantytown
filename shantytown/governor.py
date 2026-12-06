@@ -92,6 +92,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
+from .dream_admission import Policy as DreamAdmissionPolicy, parse as parse_dream_admission
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -584,6 +585,7 @@ class Policy:
     # remains dispatchable under a floor, which is a different question.
     exempt: tuple[str, ...] = ()
     # Lane eligibility is opt-in and separate from every spend restriction.
+    dream: DreamAdmissionPolicy = field(default_factory=DreamAdmissionPolicy)
     admit_class: bool = False
     class_exempt: tuple[str, ...] = ()
     # WINDOWS A PLAN MAY NOT OFFER (aegis-hnv7). A window named here is skipped,
@@ -3309,7 +3311,7 @@ _GOV_KEYS = {"source", "window", "on_signal_lost", "relax_margin",
              "metric", "by_harness", "limit_id", "delegation_reserve_pct",
              "balance_band", "reading_needs_live_session"}
 _GOV_KEYS |= {"admit_class", "class_exempt"}
-_GOV_KEYS |= {"optional_windows"}
+_GOV_KEYS |= {"optional_windows", "dream"}
 _TIER_KEYS = {"at", "min_priority", "traits", "action", "window", "max_agents"}
 _BURN_KEYS = {"window", "within", "reserve"}
 _PACE_KEYS = {"window", "ratio", "length", "curve"}
@@ -3329,6 +3331,11 @@ def parse(tbl: dict) -> Policy:
     if unknown:
         raise GovernorError(f"unknown key(s) in [governor]: {', '.join(unknown)}; "
                             f"expected one of: {', '.join(sorted(_GOV_KEYS))}")
+
+    try:
+        dream = parse_dream_admission(tbl.get("dream", {}))
+    except ValueError as exc:
+        raise GovernorError(str(exc)) from exc
 
     source = tbl.get("source", Policy.source)
     if source not in SOURCES:
@@ -3506,7 +3513,7 @@ def parse(tbl: dict) -> Policy:
                 f"[[governor.tier]] rows. Configured windows: "
                 f"{', '.join(sorted(windows_with_tiers)) or 'none'}.")
 
-    return Policy(source=source, window=window.strip(), on_signal_lost=on_lost,
+    return Policy(source=source, window=window.strip(), on_signal_lost=on_lost, dream=dream,
                   relax_margin=margin, max_age_seconds=max_age,
                   url=tbl.get("url"), path=tbl.get("path"),
                   username=tbl.get("username"),
