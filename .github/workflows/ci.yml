@@ -69,6 +69,7 @@ jobs:
       - name: Deployment-configured name lint
         env:
           ST_NAME_DENYLIST: ${{ secrets.ST_NAME_DENYLIST || vars.ST_NAME_DENYLIST }}
+          ST_NAME_LINT_BASELINE: ${{ vars.ST_NAME_LINT_BASELINE }}
           ST_NAME_ALLOWLIST_FILE: ${{ vars.ST_NAME_ALLOWLIST_FILE }}
         run: python scripts/lint-names.py
 
