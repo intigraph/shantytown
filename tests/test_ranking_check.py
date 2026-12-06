@@ -123,3 +123,46 @@ def test_lane_digest_reports_directive_wait_and_displaced_non_directive():
     assert '1 unlaned; 1 directive-linked outside now/next; 1 directive linkage UNKNOWN' in text
     assert 'directive-linked waiting: waiting' in text
     assert 'non-directive in now/next while directives wait: ordinary' in text
+
+
+def test_two_focus_epics_progress_and_off_focus_dispatch():
+    rows = [work('alpha', issue_type='epic', lane='now', created_at='2026-12-01T00:00:00Z'),
+            work('beta', issue_type='epic', lane='next', created_at='2026-12-03T00:00:00Z'),
+            work('a', parent='alpha', labels=['critical-path']),
+            work('b', parent='alpha', status='closed', labels=['critical-path']),
+            work('nested', parent='a', status='in_progress'),
+            work('c', parent='beta', status='closed', labels=['critical-path']),
+            work('outside', status='in_progress', assignee='job'),
+            work('queued', lane='next'),
+            work('incident', 0, issue_type='incident', status='in_progress'),
+            work('ops', lane='ops', status='in_progress')]
+    text, _ = ranking.digest([], rows, [], set(), counts='counts',
+                             now=datetime(2026,12,6,tzinfo=timezone.utc))
+    assert 'focus epic alpha: children 2 open / 1 closed; critical-path 1 open / 1 closed; days open 5' in text
+    assert 'focus epic beta: children 0 open / 1 closed; critical-path 0 open / 1 closed; days open 3' in text
+    assert 'OFF-FOCUS dispatch: outside' in text
+    assert 'OFF-FOCUS next: queued' in text
+    assert 'OFF-FOCUS dispatch: nested' not in text
+    assert 'OFF-FOCUS dispatch: incident' not in text
+    assert 'OFF-FOCUS dispatch: ops' not in text
+    explicit, _ = ranking.digest([], rows, [], set(), counts='counts', focus_epics=('beta',))
+    assert 'focus epic alpha:' not in explicit
+    assert 'OFF-FOCUS dispatch: nested' in explicit
+
+
+def test_focus_membership_handles_cycles_and_missing_epics():
+    from shantytown.epic_focus import belongs, report
+    rows = [work('a', parent='b'), work('b', parent='a')]
+    assert not belongs(rows[0], {'other'}, {r['id']: r for r in rows})
+    assert report(rows, ('other',))[0] == 'focus epic other: UNKNOWN (outside snapshot)'
+
+
+def test_focus_config_is_explicit_and_validated(tmp_path):
+    from shantytown.config import load, ConfigError
+    from shantytown.epic_focus import configured
+    path = tmp_path / 'shantytown.toml'
+    path.write_text('[fleet]\nfocus_epics = ["alpha", "beta", "alpha"]\n')
+    assert configured(tmp_path) == ('alpha', 'beta')
+    path.write_text('[fleet]\nfocus_epics = "alpha"\n')
+    with pytest.raises(ConfigError):
+        load(tmp_path)

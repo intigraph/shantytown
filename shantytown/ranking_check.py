@@ -56,7 +56,7 @@ def cohorts(root, *, now=None, reader=None):
     return f"P0 work, 7 UTC dates {start.date()}..{(end-timedelta(days=1)).date()}: created {counts['created']}, closed {counts['closed']}"
 
 
-def digest(ready, rows, cards, live, *, counts):
+def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None):
     """Every live agent's canonical plate witness; strict unowned READY comparisons."""
     unowned = list({r["id"]: r for r in ready
                     if not r.get("assignee") and workable(r)}.values())
@@ -117,6 +117,8 @@ def digest(ready, rows, cards, live, *, counts):
         lines.append('directive-linked waiting: ' + ', '.join(r['id'] for r in waiting[:10]))
         if ordinary:
             lines.append('non-directive in now/next while directives wait: ' + ', '.join(r['id'] for r in ordinary[:10]))
+    from .epic_focus import report as epic_report
+    lines.extend(epic_report(rows, focus_epics, now=now))
     lines.append(counts)
     # Only an unowned P0 interrupts the administrator (Stiwi 2026-11-04: the
     # per-worker mismatch digest was "way too verbose"). Mismatches stay in the
@@ -131,7 +133,15 @@ def report(root, ready, rows, reg, panes, *, counts_reader=None):
         counts = (counts_reader or cohorts)(root)
     except Exception:
         counts = "P0 created/closed 7-day counts UNKNOWN"
-    text, actionable = digest(ready, rows, cards, live, counts=counts)
+    from .epic_focus import configured
+    try:
+        focus = configured(root) if root is not None else ()
+        focus_error = False
+    except ValueError:
+        focus, focus_error = (), True
+    text, actionable = digest(ready, rows, cards, live, counts=counts, focus_epics=focus)
+    if focus_error:
+        text += "\nfocus epic configuration UNKNOWN"
     # Unknown counts are logged, not paged: an unreadable board metric is not an
     # unowned P0 (Stiwi 2026-11-04, ranking digest noise).
     return text, hashlib.sha256(text.encode()).hexdigest(), actionable

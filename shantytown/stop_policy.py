@@ -667,7 +667,7 @@ def _plate_order(row: dict):
         return (int(row.get("priority", 9)), (True,), str(row.get("id")))
 
 
-def p0_plate(ready_rows, active_rows, me: str, *, admits=None, now=None, held_ids=None):
+def p0_plate(ready_rows, active_rows, me: str, *, admits=None, now=None, held_ids=None, focus_epics=(), focus_rows=None):
     """(ordered P0 plate, my in-flight count, governor-held count) from rows.
 
     Pure over tracker rows. A row is on the plate when it is READY (the reader
@@ -692,7 +692,11 @@ def p0_plate(ready_rows, active_rows, me: str, *, admits=None, now=None, held_id
     ok = {bid for bid, _ in feed_mod.dispatchable(
         set(), [{**row, "assignee": None} for row in cands])}
     plate, held = [], 0
-    for row in sorted(cands, key=_plate_order):
+    from .epic_focus import belongs, focus_ids
+    context = list(focus_rows) if focus_rows is not None else list(ready_rows) + list(active_rows)
+    focus = focus_ids(context, focus_epics)
+    by_id = {r['id']: r for r in context}
+    for row in sorted(cands, key=lambda r: (not belongs(r, focus, by_id), _plate_order(r))):
         if row.get("id") not in ok:
             continue
         owner = _owner(row)
@@ -715,7 +719,22 @@ def gather_p0(root, reg, me: str, *, p0_reader=None, held_ids=None):
         ready_rows, active_rows = p0_reader()
     else:
         ready_rows, active_rows = feed_mod.queue_state(root, reg, owners=[me])
+    from .epic_focus import configured
+    focus, focus_rows = (), list(ready_rows) + list(active_rows)
+    try:
+        focus = configured(root)
+        if p0_reader is None:
+            tracker = feed_mod._br_tracker(root, reg)
+            projection = getattr(tracker, 'ranking_rows', None)
+            if callable(projection):
+                packet = projection()
+                if packet is not None:
+                    focus_rows = packet[1]
+    except Exception as exc:
+        # Advisory ordering must not erase an independently proven P0 plate.
+        print(f"focus epic ordering UNKNOWN ({type(exc).__name__})", file=sys.stderr)
     return p0_plate(feed_mod.startable_here(root, reg, ready_rows), active_rows, me,
+                    focus_epics=focus, focus_rows=focus_rows,
                     admits=feed_mod.governor_admits(root), held_ids=held_ids)
 
 

@@ -91,7 +91,7 @@ def test_indexed_shape_constants_before_type_and_explicit_limit(monkeypatch):
             assert branch.index("ontology/priority") < branch.index("ontology/status")
     # One status-constant branch per cohort and graph; no status variable.
     assert discovery.count(" UNION ") + 1 == 2 * (len(seeds_plate.RANKING_ACTIVE)
-                                                  + len(seeds_plate.RANKING_WAITING))
+                                                  + len(seeds_plate.RANKING_WAITING) + 3)
     assert "?status" not in discovery
 
 
@@ -147,3 +147,16 @@ def test_tracker_ranking_rows_uses_the_cohort_reader(monkeypatch):
     ready, rows = tracker.ranking_rows()
     assert {r["id"] for r in ready} == {"open-free", "open-owned"}
     assert len(rows) == 7
+
+
+def test_native_parent_and_closed_children_reach_epic_digest(monkeypatch):
+    from rdflib import Literal, URIRef
+    data = board()
+    graph = data.graph(URIRef(G))
+    graph.add((URIRef(seeds_plate.SEEDS + 'item/closed'),
+               URIRef(seeds_plate.SCHEMA + 'isPartOf'),
+               URIRef(seeds_plate.SEEDS + 'item/open-free')))
+    serve(monkeypatch, data)
+    rows = seeds_plate.ranking_rows(PROOF).exact()
+    child = next(r for r in rows if r['id'] == 'closed')
+    assert child['parent'] == 'open-free' and child['status'] == 'closed'
