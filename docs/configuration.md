@@ -503,7 +503,9 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 ### Public publication text policy
 
 Before publishing to a public GitHub target, job-authored PR titles, bodies and
-all outgoing commit messages are checked. Repairs to existing PRs check new commits
+branch commit messages and added hunks are checked from the unique merge base.
+First-parent traversal excludes merge commits and imported history; inherited
+content is not scanned. An unreadable delta refuses with `delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
 refuses publication. Private and internal repositories are exempt.

@@ -539,3 +539,37 @@ def test_publication_disarms_old_head_before_push(repair, monkeypatch, refused):
     else:
         assert pub.publish(rec, head, gh=lambda _: info, git=push)['verified']
         assert order == ['disarm-readback', 'push']
+
+
+@pytest.mark.parametrize('scenario', ['inherited', 'merge-forward', 'new-id', 'new-name'])
+def test_public_guard_judges_only_branch_additions(repair, monkeypatch, scenario):
+    from types import SimpleNamespace
+    from shantytown import publication_text
+    rec, _, info, run, calls, remote, _ = repair
+    monkeypatch.setattr(publication_text, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket-\d+', 'name': r'FAKE_PRIVATE'}))
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: lambda _: False)
+    info['visibility'] = 'public'
+    ws = Path(rec['workspace'])
+    assert git('-C', ws, 'switch', 'main').returncode == 0
+    (ws / 'inherited').write_text('example-ticket-123\nFAKE_PRIVATE\n')
+    assert git('-C', ws, 'add', 'inherited').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'example-ticket-123').returncode == 0
+    assert git('-C', ws, 'switch', 'wt/eph-task-abc123').returncode == 0
+    assert git('-C', ws, 'merge', '--no-ff', 'main', '-m', 'merge example-ticket-123').returncode == 0
+    if scenario == 'inherited':
+        tip = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+        assert git('-C', ws, 'push', 'origin', tip + ':refs/heads/feature/fix').returncode == 0
+        info['head']['sha'] = rec['publication_binding']['head'] = tip
+    text = {'new-id': 'example-ticket-456', 'new-name': 'FAKE_PRIVATE'}.get(scenario, 'safe')
+    (ws / 'addition').write_text(text + '\n')
+    assert git('-C', ws, 'add', 'addition').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'fix: update source').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    if scenario.startswith('new-'):
+        with pytest.raises(eph.Refused, match='added lines: configured-'):
+            pub.publish(rec, head, gh=lambda _: info, git=run)
+        assert not any(c[2] == 'push' for c in calls)
+    else:
+        assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+        assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head

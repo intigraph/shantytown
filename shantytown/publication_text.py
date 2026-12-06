@@ -110,12 +110,35 @@ def scan(fields, *, item_exists=None):
 
 
 def commits(read, base, head, *, item_exists=None):
-    """Git's NUL framing retains every subject and body, including merges."""
-    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", base or "") or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head or ""):
+    """Scan branch-authored messages and additions, excluding imported history."""
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
+    if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
         raise Refused("publication refused: commit range unproved")
-    messages = read("log", "--format=%B%x00", base + ".." + head)
+    try:
+        ancestor = read("merge-base", "--all", base, head).strip()
+        if not re.fullmatch(sha, ancestor):
+            raise ValueError("ambiguous or missing merge base")
+        span = ancestor + ".." + head
+        # Following all parents imports main's messages and additions through a
+        # merge-forward. Only the branch's non-merge commits introduce work.
+        options = ("--first-parent", "--no-merges")
+        messages = read("log", *options, "--format=%B%x00", span)
+        patch = read("log", *options, "--format=", "--patch", "--unified=0",
+                     "--no-ext-diff", "--no-textconv", "--no-renames", "--text", span)
+    except Exception:
+        raise Refused("publication refused: delta-unreadable") from None
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists)
+    additions = []
+    in_hunk = False
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            additions.append(line[1:])
+    scan([("added lines", "\n".join(additions))], item_exists=item_exists)
 
 
 def check_push(checkout, urls, src, dst, *, run):
