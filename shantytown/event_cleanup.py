@@ -313,7 +313,13 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if use is not False:
                     rows.append(dict(path=str(path), bytes=0, reason='in use' if use else 'process state unknown'))
                     continue
-                size = allocated(path)
+                try:
+                    size = allocated(path)
+                except (OSError, ValueError) as error:
+                    # A refused nested link/mount must not stop independent paths.
+                    rows.append(dict(path=str(path), bytes=0,
+                                     reason=f'allocation refused: {type(error).__name__}: {error}'))
+                    continue
                 # A second observation immediately before removal; uncertain
                 # process reads never count as an idle target.
                 if busy(path) is not False:
@@ -334,7 +340,12 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if refusal:
                     rows.append(dict(path=str(tree), bytes=0, reason=refusal))
                     continue
-                size = allocated(tree)
+                try:
+                    size = allocated(tree)
+                except (OSError, ValueError) as error:
+                    rows.append(dict(path=str(tree), bytes=0,
+                                     reason=f'allocation refused: {type(error).__name__}: {error}'))
+                    continue
                 # --force is needed for ignored files only. No branch deletion;
                 # clean status, stash and remote proof above precede it.
                 common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
