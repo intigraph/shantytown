@@ -46,6 +46,7 @@ import os
 import hashlib
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
@@ -88,6 +89,28 @@ def is_message(title: str) -> bool:
     belongs on a plate (the two-implementation equivalence rule, aegis-260i)."""
     t = (title or "").lstrip()
     return t.startswith(MESSAGE_PREFIXES)
+
+
+_legacy_inbox_policy = ContextVar("st_legacy_inbox_policy", default=True)
+
+
+@contextmanager
+def legacy_inbox_policy(enabled: bool):
+    """One command's selected configuration; library callers keep seed guards."""
+    token = _legacy_inbox_policy.set(enabled)
+    try:
+        yield
+    finally:
+        _legacy_inbox_policy.reset(token)
+
+
+def legacy_inbox_enabled() -> bool:
+    return _legacy_inbox_policy.get()
+
+
+def is_board_message(title: str, labels=()) -> bool:
+    marked = is_message(title) or any(str(label).lower() == "inbox" for label in (labels or ()))
+    return marked and legacy_inbox_enabled()
 
 
 # Labels that mean a HUMAN DECISION gates this bead's completion — it is not an
@@ -883,12 +906,15 @@ class MessageGraphInbox:
 
     Reading unions the legacy inbox seeds (still closed by mark_read, exactly as
     before) with window messages (marked read by an append-only `sd msg read`;
-    nothing is closed or deleted). Message ids tell the two apart: windows use
+    nothing is closed or deleted). Set legacy_read=False after the seed cohort
+    drains to remove aggregate legacy reads and fallback marker scans. Exact
+    retained seed receipt lookups remain available. Message ids distinguish them: windows use
     `msg-…`, seeds use the board prefix. Rollback is the config flip back to
     "seed"; window messages stay readable with `sd msg list`.
     """
 
-    def __init__(self, legacy: "TrackerInbox", tracker):
+    def __init__(self, legacy: "TrackerInbox", tracker, *, legacy_read: bool = True):
+        self._legacy_read = legacy_read
         self._legacy = legacy
         self._tracker = tracker
 
@@ -939,7 +965,7 @@ class MessageGraphInbox:
             raise RuntimeError("ambiguous durable delivery: multiple receipts")
         if matches:
             return matches[0]
-        return self._legacy.find_delivery(me, marker)
+        return self._legacy.find_delivery(me, marker) if self._legacy_read else None
 
     def find_delivery_receipt(self, me: str, marker: str, receipt_id: str) -> Message | None:
         """Read an exact retained native receipt; never normalize a missing owner.
@@ -967,13 +993,14 @@ class MessageGraphInbox:
         return self._as_message(name, value)
 
     def unread(self, me: str) -> list[Message]:
-        return self._legacy.unread(me) + self._window_unread(me)
+        return (self._legacy.unread(me) if self._legacy_read else []) + self._window_unread(me)
 
     def unread_count(self, me: str) -> int:
-        return self._legacy.unread_count(me) + len(self._window_unread(me))
+        return (self._legacy.unread_count(me) if self._legacy_read else 0) + len(self._window_unread(me))
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
-        total, legacy = self._legacy.unread_view(me, limit=limit, oldest_first=oldest_first)
+        total, legacy = (self._legacy.unread_view(me, limit=limit, oldest_first=oldest_first)
+                         if self._legacy_read else (0, []))
         window = self._window_unread(me)
         if not oldest_first:
             window = list(reversed(window))
@@ -983,6 +1010,8 @@ class MessageGraphInbox:
     def unread_selected(self, me: str, ids: list[str]) -> list[Message]:
         legacy_ids = [i for i in ids if not self._is_window(i)]
         wanted = {i for i in ids if self._is_window(i)}
+        if legacy_ids and not self._legacy_read:
+            raise RuntimeError("legacy inbox is drained; seed IDs cannot be selected")
         found = self._legacy.unread_selected(me, legacy_ids) if legacy_ids else []
         if wanted:
             found += [m for m in self._window_unread(me) if m.id in wanted]
@@ -1034,9 +1063,11 @@ class MessageGraphInbox:
     def mark_read(self, me: str, ids: list[str] | None = None) -> list[Message]:
         if ids is None:
             window = self._window_unread(me)
-            marked = self._legacy.mark_read(me, None)
+            marked = self._legacy.mark_read(me, None) if self._legacy_read else []
         else:
             legacy_ids = [i for i in ids if not self._is_window(i)]
+            if legacy_ids and not self._legacy_read:
+                raise RuntimeError("legacy inbox is drained; seed IDs cannot be marked read")
             wanted = [i for i in dict.fromkeys(ids) if self._is_window(i)]
             window = self._window_to_mark(me, wanted) if wanted else []
             marked = self._legacy.mark_read(me, legacy_ids) if legacy_ids else []

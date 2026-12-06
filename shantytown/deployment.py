@@ -38,7 +38,7 @@ def cli_active() -> bool:
 
 
 @contextmanager
-def command_environment(root, how=None, *, refresh_config=False):
+def command_environment(root, how=None, *, refresh_config=False, backend=None):
     """Carry this command's [env] to all readers and child processes.
 
     Restore the caller's environment even on refusal. This is a CLI boundary,
@@ -65,7 +65,11 @@ def command_environment(root, how=None, *, refresh_config=False):
     token = _cli_active.set(True)
     try:
         os.environ.update(carried)
-        yield
+        from .inbox import legacy_inbox_policy
+        selected_backend = backend or cfg.env.get("SHANTY_BACKEND") or os.environ.get("SHANTY_BACKEND")
+        with legacy_inbox_policy(bool(_err) or cfg.inbox_store != "message-graph"
+                                 or cfg.inbox_legacy_read or selected_backend != "seeds"):
+            yield
     finally:
         for key, value in previous.items():
             if value is None:

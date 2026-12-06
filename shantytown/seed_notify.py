@@ -18,7 +18,7 @@ other creator. The sweep then delivers ONE notice per burst:
             creator, and the top RELATED_TOP likely duplicates or related open
             items, with the four dispositions spelled out.
 
-Excluded: inbox pointer seeds (`inbox.is_message`, or the `inbox` label) and
+Excluded: inbox pointer seeds (`inbox.is_board_message`, or the `inbox` label) and
 ephemeral job reports. They are delivery mechanics, not work to rank.
 
 Related items are scored here, from the listing already in hand, by title and
@@ -101,10 +101,10 @@ def _labels(row: dict) -> list[str]:
 
 def excluded(row: dict) -> bool:
     """An inbox pointer or an ephemeral job report: mechanics, not work to rank."""
-    from .inbox import is_message
+    from .inbox import is_board_message
     title = (row.get("title") or "").lstrip()
     labels = set(_labels(row))
-    if is_message(title) or "inbox" in labels:
+    if is_board_message(title, labels):
         return True
     if title.lower().startswith("[ephemeral"):
         return True

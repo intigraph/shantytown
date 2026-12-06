@@ -218,7 +218,7 @@ from . import attribution as attribution_mod
 from .attribution import attribute
 from .events import FilesEvents
 from .inbox import (FilesInbox, MarkReadIncomplete, MessageTooLong,
-                    TrackerInbox, is_message)
+                    TrackerInbox, is_message, is_board_message)
 from .triage import Action
 from . import supervisor as sup_mod
 from . import tend as tend_mod
@@ -536,7 +536,7 @@ def _raw_inbox(a, default="files"):
         cfg, _ = load_or_default(Path(a.root))
         if cfg.inbox_store == "message-graph" and callable(getattr(trk, "send_message", None)):
             from .inbox import MessageGraphInbox
-            return MessageGraphInbox(legacy, trk)
+            return MessageGraphInbox(legacy, trk, legacy_read=cfg.inbox_legacy_read)
         return legacy
     return FilesInbox(Path(a.root) / "inbox")
 
@@ -3142,7 +3142,7 @@ def _main(a, argv: list[str] | None = None) -> int:
         return _cmd_doctor(a)
     from .deployment import command_environment
     from .quipu import NamespaceUnconfigured
-    with command_environment(a.root, a.root_how, refresh_config=(
+    with command_environment(a.root, a.root_how, backend=getattr(a, "backend", None), refresh_config=(
             a.cmd in {"new", "spawn", "start", "cycle", "attach", "harness", "provision",
                       "tend", "window"})):
         try:
@@ -12940,7 +12940,7 @@ def _ready_count(root, reg):
             projected = count()
             if projected is not None:
                 return projected
-        return sum(not is_message(row.get("title", "")) for row in adapter.ready().exact())
+        return sum(not is_board_message(row.get("title", "")) for row in adapter.ready().exact())
     except Exception:
         return None
 
@@ -19094,7 +19094,7 @@ def _tend_retire(a) -> int:
                   f"look like zero references.", file=sys.stderr)
             return CANNOT_TELL
 
-        work = [row for row in assigned if not is_message(row.get("title", ""))]
+        work = [row for row in assigned if not is_board_message(row.get("title", ""))]
         messages = len(assigned) - len(work)
         if work:
             print(f"  outstanding work assigned to {name} ({len(work)}):")

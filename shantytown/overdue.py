@@ -18,7 +18,7 @@ import fcntl
 
 from .files import write_json_atomic
 import os
-from .inbox import is_message, is_ops_record
+from .inbox import is_board_message, is_ops_record
 
 
 # A pending packet without a known receipt ID can only be confirmed by scanning
@@ -52,15 +52,6 @@ class PendingReceipt:
     identifier: str
 
 
-def verify_inbox_receipt(value,recipient,marker,identifier):
-    if (not isinstance(value,dict) or value.get("id") != identifier
-            or value.get("assignee") != recipient
-            or not value.get("title","").startswith("inbox: " + marker + " ")
-            or "inbox" not in (value.get("labels") or [])):
-        raise ValueError("exact reminder receipt UNKNOWN")
-    return identifier
-
-
 def instant(value):
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
@@ -74,7 +65,7 @@ def findings(rows, now):
     for row in rows:
         if row.get("status") not in ("open", "in_progress", "blocked"):
             continue
-        if is_message(row.get("title", "")) or any(str(label).lower() == "inbox" for label in (row.get("labels") or [])) or is_ops_record(row) or is_ask(row):
+        if is_board_message(row.get("title", ""), row.get("labels")) or is_ops_record(row) or is_ask(row):
             continue
         identifier, due = row.get("id"), row.get("due_at")
         if not isinstance(identifier, str) or not identifier or identifier in seen:

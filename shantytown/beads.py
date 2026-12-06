@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import stores
 from .ask_visibility import is_ask
-from .inbox import is_message, is_unworkable
+from .inbox import is_board_message, is_unworkable
 from .protocols import (BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, is_blocked, plate_key)
 
@@ -547,7 +547,7 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
         # so the marker is the mechanism, and it is the same predicate files.plate
         # uses. Measured need: `st mail -d` items titled "mail: ..." are open and
         # assigned on the live aegis store today, i.e. sitting on real plates.
-        and not is_message(x.get("title", ""))
+        and not is_board_message(x.get("title", ""))
         and not is_ask(x)
         # BLOCKED and DEFERRED are not workable, so serving either cycles the
         # agent: it burns a turn discovering that, stops, and the next stop hands

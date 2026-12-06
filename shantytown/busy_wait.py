@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone, timedelta
 import re
 
-from .inbox import is_anchor, is_decision, is_message
+from .inbox import is_anchor, is_decision, is_board_message
 from .plate_capacity import owner_name
 
 SHORT_GATE_MINUTES = 60
@@ -85,7 +85,7 @@ def from_rows(values, owners, *, now=None, minutes=SHORT_GATE_MINUTES):
         title = row.get("title")
         if not isinstance(title, str):
             raise ValueError("waiting-work title UNKNOWN")
-        if (status in {"closed", "tombstone"} or is_message(title)
+        if (status in {"closed", "tombstone"} or is_board_message(title)
                 or is_anchor(row.get("labels")) or is_decision(row.get("labels"))):
             continue
         labels = row.get("labels") or []

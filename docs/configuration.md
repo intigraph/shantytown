@@ -65,7 +65,7 @@ for the restrictions.
 | `[accounts.<name>]` | named provider accounts | [Named accounts](#named-accounts) below |
 | `[jobs]` | where declared jobs live | [Scheduled jobs](#scheduled-jobs-jobs) below, [Jobs](jobs.md) |
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
-| `[inbox]` | where durable messages are stored | the example file, [Message graph](message-graph.md) |
+| `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
 | `[keep_current]` | the fetch deadline `st agent cycle` allows for each work tree | [The CLI](cli.md) |
