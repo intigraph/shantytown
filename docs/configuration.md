@@ -558,3 +558,17 @@ forbidden_env_prefixes = ["SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_"]
 This list replaces the default prefixes shown above. Add deployment-specific
 prefixes here. Isolated launches still apply their positive environment allowlist
 after filtering prefixes; configuring an empty list does not forward extra variables.
+
+`[fleet] focus_epics = ["project-one", "project-two"]` selects the epic focus
+set for the administrator ranking digest and ready-P0 stop nudge. An empty or
+omitted array selects open epics in the board's `now` and `next` lanes. Membership
+follows parent links, including nested children; IDs are never inferred from names.
+The digest shows open/closed child counts, the subset explicitly labelled
+`critical-path`, and elapsed whole days since each epic's creation (UNKNOWN when
+unreadable). Closed, blocked and deferred children are included by the bounded
+native ranking projection; exceeding its budget remains UNKNOWN.
+Active (`hooked` or `in_progress`) work and `next` items outside every focus epic
+are flagged as OFF-FOCUS, except P0 incidents and `ops` lane work. These are advisory
+observations of current board state, not a historical dispatch audit or an admission
+gate. Ready P0 items within focus precede other P0 items in the stop nudge while
+retaining their existing order within each group.

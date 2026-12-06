@@ -529,3 +529,11 @@ def test_unset_local_host_does_not_hide_own_hosted_card(tmp_path, monkeypatch):
                     p0_reader=lambda: ([_row(1, owner="hammond")], []))
     assert [i.id for i in inp.p0_plate] == ["aegis-1"]
     assert sp.decide(inp).by == sp.BY_P0_PLATE
+
+
+def test_focus_epic_p0_precedes_higher_rank_off_focus():
+    from shantytown.stop_policy import p0_plate
+    rows = [dict(id='outside', title='outside', status='open', priority=0, rank=1),
+            dict(id='inside', title='inside', status='open', priority=0, rank=9, parent='focus')]
+    plate, _, _ = p0_plate(rows, [], 'admin', focus_epics=('focus',))
+    assert [r.id for r in plate] == ['inside', 'outside']

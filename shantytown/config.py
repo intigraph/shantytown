@@ -253,6 +253,7 @@ class Fleet:
     # stop policy's P0-plate rank (aegis-c01c.1). 0 = the administrator never
     # starts work itself; only crew and ephemeral slots count as capacity.
     admin_self_slots: int = 1
+    focus_epics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1361,7 +1362,7 @@ class TomlRegistry:
             f"source of truth.")
 
 
-_FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots"}
+_FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epics"}
 
 
 _EPHEMERAL_KEYS = {"forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
@@ -1584,8 +1585,11 @@ def _fleet(path: Path, tbl: dict) -> Fleet:
         raise ConfigError(f"{path}: fleet.admin_self_slots must be a "
                           f"non-negative integer (0 = the administrator never "
                           f"starts work itself), got {slots!r}")
+    focus = tbl.get("focus_epics", [])
+    if not isinstance(focus, list) or any(not isinstance(x, str) or not x.strip() for x in focus):
+        raise ConfigError(f"{path}: fleet.focus_epics must be an array of nonempty item IDs")
     return Fleet(stood_down=down, max_load_per_core=float(load),
-                 admin_self_slots=slots)
+                 admin_self_slots=slots, focus_epics=tuple(dict.fromkeys(focus)))
 
 
 def _hibernate(path: Path, tbl: dict) -> Hibernate:

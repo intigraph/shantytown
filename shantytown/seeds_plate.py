@@ -69,6 +69,7 @@ FIELDS = {
         ("specChangedAt", "spec_changed_at"), ("specSummary", "spec_summary"),
         ("specAckVersion", "spec_ack_version"), ("specAckActor", "spec_ack_actor"))},
     SCHEMA + "identifier": "id",
+    SCHEMA + "isPartOf": "parent",
     SCHEMA + "name": "title",
     SCHEMA + "agent": "assignee",
     SCHEMA + "dateModified": "updated_at",
@@ -779,7 +780,8 @@ def ranking_rows(proof, *, timeout: int = 30,
 
     Cohorts, shared and ephemeral graphs, message titles excluded:
       - open, hooked and in_progress, any owner or none (plates and READY);
-      - blocked and deferred, ONLY unowned P0 (the digest's unowned-P0 line).
+      - blocked and deferred unowned P0 (the digest's unowned-P0 line);
+      - closed, blocked and deferred children (epic progress).
 
     Indexed shape (aegis-efa): every branch writes its selective constants
     (priority, status) BEFORE the type triple, because Quipu evaluates a
@@ -800,6 +802,12 @@ def ranking_rows(proof, *, timeout: int = 30,
             for status in RANKING_ACTIVE:
                 branches.append(
                     f"{{ GRAPH {_iri(g)} {{ ?s <{SEEDS}ontology/status> {json.dumps(status)} . "
+                    f"?s a <{SCHEMA}Action> . {no_message}}} "
+                    f"BIND({json.dumps(g)} AS ?graph) }}")
+            for status in ("closed", "blocked", "deferred"):
+                branches.append(
+                    f"{{ GRAPH {_iri(g)} {{ ?s <{SEEDS}ontology/status> {json.dumps(status)} . "
+                    f"?s <{SCHEMA}isPartOf> ?parent . "
                     f"?s a <{SCHEMA}Action> . {no_message}}} "
                     f"BIND({json.dumps(g)} AS ?graph) }}")
             for status in RANKING_WAITING:
@@ -838,7 +846,7 @@ def ranking_rows(proof, *, timeout: int = 30,
                 or not 0 <= row["priority"] <= 4
                 # A candidate whose fields now disagree with the cohort that
                 # selected it changed during the read: UNKNOWN, not dropped.
-                or not (status in RANKING_ACTIVE or (
+                or not (status in RANKING_ACTIVE or (row.get("parent") and status in ("closed", "blocked", "deferred")) or (
                     status in RANKING_WAITING and not owner and row["priority"] == 0))
             ):
                 raise ValueError("incomplete or changed ranking candidate")
@@ -967,6 +975,11 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             from urllib.parse import unquote
 
             value = unquote(value[len(SEEDS + "principal/") :])
+        if key == "parent":
+            from urllib.parse import unquote
+            if not isinstance(value, str) or not value.startswith(SEEDS + "item/"):
+                raise ValueError("invalid parent item")
+            value = unquote(value[len(SEEDS + "item/"):])
         if key == "notes" and (not isinstance(value, str) or len(value) > 65536):
             raise ValueError("quiet-wait notes exceed bounded text shape")
         if key == "external_blocker_state" and (not isinstance(value, str) or len(value) > 65536):
