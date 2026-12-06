@@ -286,6 +286,39 @@ Each phase has its own item, its own before/after probe and its own rollback.
 6. **Expiry, escalation and freeze** run as a scheduled tend step, after the
    freeze command has been rehearsed on a copy.
 
+## Finishing a drained legacy inbox
+
+After the active legacy cohort is zero in both the work graph and its ephemeral
+sibling, select the window-only reader explicitly:
+
+```toml
+[inbox]
+store = "message-graph"
+legacy_read = false
+```
+
+`legacy_read` defaults to `true`, preserving the dual reader for deployments
+that have not migrated. Setting it to `false` with the seed store, or supplying
+a non-boolean value, is refused. Reverting it to `true` restores the dual reader.
+
+The drained reader lists, counts, selects and marks read only window messages.
+A mixed acknowledgment containing a legacy seed ID is refused before any window
+message is changed. Incomplete window evidence remains an error. Exact historical
+seed receipt IDs can still be looked up for delivery evidence; there is no
+fallback mailbox scan when a window marker is absent.
+
+Board readers also omit the legacy message title and inbox-label exclusions in
+this mode. The seed backend retains them because it still supports deployments
+that store messages as work items. A missing or invalid deployment configuration
+keeps those exclusions. The title parser remains available for exact historical
+receipts.
+
+An empty migration cohort requires no message writes, seed closures or inverse
+mutation. Record the zero-row export and its checksum rather than fabricating a
+50-row migration sample. Recheck the active statuses with a positive retained
+legacy-ID control before selecting the drained reader; an incomplete query is
+UNKNOWN and does not admit the flip.
+
 ## Legacy migration
 
 Open legacy seeds become messages. Closed ones stay as closed seeds: they are

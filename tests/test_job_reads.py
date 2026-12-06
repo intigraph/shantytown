@@ -248,11 +248,18 @@ def test_discovery_foreign_job(discovery):
         reads.read(rec, 'ci-runs', SHA, request=request)
 
 
-def test_discovery_forgejo_refused_before_github(discovery):
-    rec, _, calls, request = discovery
-    with pytest.raises(eph.Refused, match='action-run'):
-        reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request)
-    assert calls == []
+@pytest.mark.parametrize('wrong_head', [False, True])
+def test_discovery_forgejo_combined_status(discovery, wrong_head):
+    rec, responses, calls, request = discovery
+    status = dict(sha='b' * 40 if wrong_head else SHA, state='pending', statuses=[])
+    responses[f'repos/owner/repo/commits/{SHA}/status'] = status
+    if wrong_head:
+        with pytest.raises(eph.Refused, match='combined status'):
+            reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request)
+    else:
+        assert json.loads(reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA,
+                                    request=request)) == status
+    assert not any('/actions/' in path for path in calls)
 
 
 def test_discovery_head_movement_invalidates_result(discovery):
@@ -634,3 +641,16 @@ def test_transport_projects_before_capture(monkeypatch):
     assert calls[0][-2:] == ['--jq',
         '{total_count, jobs: [.jobs[] | {id,run_id,head_sha,name,status,conclusion}]}']
     assert calls[0][:4] == ['gh', 'api', '--method', 'GET']
+
+
+def test_forgejo_status_read_refuses_head_movement(discovery):
+    rec, responses, calls, request = discovery
+    responses[f'repos/owner/repo/commits/{SHA}/status'] = dict(
+        sha=SHA, state='success', statuses=[])
+    def moving(path):
+        raw = request(path)
+        if path.endswith('/status'):
+            responses['repos/owner/repo/pulls/7']['head']['sha'] = 'b' * 40
+        return raw
+    with pytest.raises(eph.Refused, match='head moved'):
+        reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=moving)

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import crew_rules
 from .deployment import deployment_default
-from .inbox import is_message
+from .inbox import is_board_message
 from .priority_advisory import priority, workable
 from .protocols import plate_key, rank_order
 
@@ -62,8 +62,7 @@ def digest(ready, rows, cards, live, *, counts):
                     if not r.get("assignee") and workable(r)}.values())
     p0 = sorted({r["id"] for r in rows if not r.get("assignee") and priority(r) == 0
                  and r.get("status") not in ("closed", "tombstone")
-                 and not is_message(r.get("title", ""))
-                 and "inbox" not in (r.get("labels") or [])})
+                 and not is_board_message(r.get("title", ""), r.get("labels"))})
     lines, mismatches = ["ranking check (advisory; no auto-reassignment)"], []
     ready_ids = {r["id"] for r in ready}
     for card in sorted(cards, key=lambda c: c.name):
@@ -107,7 +106,7 @@ def digest(ready, rows, cards, live, *, counts):
     lines.append(f"unowned: {len(unowned)} READY; {len(p0)} P0 active; "
                  + (names or "none in complete active snapshot"))
     active = [r for r in rows if r.get('status') in ('open', 'in_progress', 'hooked')
-              and not is_message(r.get('title', '')) and 'inbox' not in (r.get('labels') or [])]
+              and not is_board_message(r.get('title', ''), r.get('labels'))]
     unlaned = [r for r in active if not r.get('lane')]
     waiting = [r for r in active if r.get('directive_links') and r.get('lane') not in ('now', 'next')]
     ordinary = [r for r in active if r.get('directive_links') == [] and r.get('lane') in ('now', 'next')]

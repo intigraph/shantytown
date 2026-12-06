@@ -167,10 +167,10 @@ def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False):
     # hydrating thousands of them overflowed the bounded census (aegis-byt).
     # The census says so rather than reporting a count of zero it never took.
     from .files import write_json_atomic
-    from .inbox import is_message
+    from .inbox import is_board_message
     census = {}
     for row in rows:
-        if is_message(row.get('title', '')):
+        if is_board_message(row.get('title', '')):
             continue
         name = (row.get('assignee') or '').rsplit('/', 1)[-1]
         counts = census.setdefault(name, dict(work=0, release_due=0))

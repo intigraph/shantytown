@@ -242,7 +242,12 @@ st go project-item ada --reconcile --receipt RECEIPT_ID
 
 `execution_authorized` requires current scope and native assignment proof.
 Missing submission, assignment, or local persistence is named separately; an
-unreadable native proof remains UNKNOWN. A native commit whose local receipt
+unreadable native proof remains UNKNOWN. A failed native assignment read
+reports `native_reason=NativeAssignmentUnproven`, the bounded store
+error in `native_detail`, and a `recovery` instruction. Restore refused read
+access and inspect the exact revision and dispatch transition comment before
+reconciling again; changed scope needs operator resolution. An assignee alone
+does not authorize execution. A native commit whose local receipt
 write was interrupted can still be proven by read-back. Repeating the original
 `go` then repairs local persistence without a second send or claim. A pending
 unverified send refuses replay until its retained transport evidence is

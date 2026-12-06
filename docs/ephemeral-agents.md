@@ -443,6 +443,8 @@ A retry's superseded job does not drain: that slot is the retry's.
 
 ## PR lifecycle events from chaski
 
+Review-required GitHub head events disarm stale auto-merge or queue admission with exact-head read-back; publication to an existing GitHub PR disarms before pushing, and approval of the new head permits re-arming.
+
 aegis-za4f.21. Every PR step (review a new head, fix REQUEST-CHANGES, merge at
 green and approved) used to wait for the administrator to notice and spawn it
 by hand; on quipu#1354 that produced a merge job before CI was green and an
@@ -702,7 +704,16 @@ before this landed. The edits and commits are the work; a cargo cache of up to
 
 The reap sweep also inventories job worktree directories under configured storage
 roots, including orphans with no ledger record. It retains live jobs, panes,
-processes, stashes, source edits, unknown files and uncertain Git or process state.
+processes, source edits, unknown files and uncertain Git or process state.
+Repository-wide stashes retain the tree unless every stash is proven kit-only
+and HEAD is contained in a freshly fetched origin ref. Every stash index and
+worktree delta must change only instruction tooling blocks; stashed untracked
+files need exact projection fingerprints (mutable runtime ledgers excepted).
+Before removal, the reaper exports every stash, including older reflog entries,
+to a private standalone Git bundle under `retained-stashes/` in crew state. It
+verifies the SHA-256 receipt and restores the bundle into an empty repository
+with a full Git object check. Export or verification failure keeps the tree.
+It never drops, pops or rewrites the repository-wide stash refs.
 Provisioning receipts and legacy kit digests prove projected files; instruction
 edits must stay inside the tooling block, and `.bobbin/` and `.work/` are accepted
 runtime kit. Commits must be reachable from a fetched origin ref or have every
@@ -817,6 +828,10 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read pr|pr-comments|reviews` or
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
+  For Forgejo, `ci-runs` returns the combined commit status after verifying the
+  current PR head; action-run and log reads remain unavailable. Publication reads
+  Forgejo repository `private` and `internal` flags and requires explicit boolean
+  values and matching repository identity before applying public metadata checks.
   This GitHub read requires the job's own PR and current head, returns metadata only,
   and rechecks the head before returning. It reads up to three pages of 100 runs and
   up to three pages of 100 jobs per run, requiring complete, stable totals and unique IDs.
@@ -1868,8 +1883,10 @@ command in a second disposable checkout, selecting only the exact failed IDs.
 While recording outcomes, pytest test failures return success to the enclosing
 check command so its remaining checks can run; their failures remain blocking.
 It returns success only when every candidate failure is proven **pre-existing
-on base**. Copy the printed IDs under that wording into the result and PR body,
-then publish through the ordinary path. New failures block publication. Missing
+on base**, including when the base has additional failures. Publish through the
+ordinary path and report done rather than blocked for those reproduced failures.
+Include a **Pre-existing failures** section in the result and PR body with the
+printed IDs marked **pre-existing on base**. New failures block publication. Missing
 base tests, skipped tests without a failing setup, collection errors, failed
 startup or a timeout remain UNKNOWN and block publication. The timeout is 900
 seconds per run, configurable with `--timeout`. Unsupported test runners retain
@@ -2064,6 +2081,25 @@ is opened for file creation, so generators must update existing files in place
 rather than replace them by renaming a temporary file. A changed declaration
 requires a new job; an existing job's sandbox is never widened.
 
+### PR repair checkout before provisioning
+
+For an attended PR-bound source job, the controller creates the worktree at
+the exact head in its launch publication binding before writing settings,
+projecting skills, constructing the sandbox or starting the harness. An
+explicit requested head must match that binding. A missing commit refuses
+launch rather than falling back to the default branch. The trust guard checks
+the controller-selected base bytes and still rejects later trust-surface edits.
+
+This lets a PR change tracked `.agents/skills/` files without asking the job to
+check them out through a read-only sandbox path. Skill selection and pruning
+retain their existing rules, and repository files are never replaced by kit
+links. Repositories without that directory still receive their usual kit.
+Sandbox write permissions are unchanged. An existing worktree at another head
+refuses with `head-move-needs-controller`; it is never reset or switched in
+place. PR repair prompts require a fresh controller launch for later head
+moves, and attended Codex rules refuse `git switch` and `git checkout` with that
+named reason. The job can commit its source changes on top of the selected head.
+
 ## Unobserved Codex job start (aegis-js1)
 
 A Codex job launch whose first submission ends "not observed; ... body was not
@@ -2139,8 +2175,13 @@ including completed jobs with no checkout or teardown entries. `--reap --dry-run
 reports these as orphan worktrees without removing them or changing the ledger.
 
 Removal requires a completed ledger record, absent pane and crew card, the
-expected job branch and registered Git source, no stash or source changes,
-verified projected kit bytes, and no process using the tree. A fresh fetch must
+expected job branch and registered Git source, no source changes,
+verified projected kit bytes, and no process using the tree. Stashes require the
+kit-only proof and retained bundle described above; their HEAD must be contained
+in origin. Restore an exported stash with `git fetch <bundle>
+refs/retained/0:refs/recovered/stash-0`, then inspect or apply that commit with
+`git stash apply refs/recovered/stash-0`. The receipt lists every stash in order.
+For a tree without stashes, a fresh fetch must
 prove HEAD reachable from origin's default branch, or every divergent patch
 already landed there (including cherry-picks). Unknown checks retain the tree;
 no ledger record also means retain. Reap records successful removals in the job's

@@ -218,7 +218,7 @@ from . import attribution as attribution_mod
 from .attribution import attribute
 from .events import FilesEvents
 from .inbox import (FilesInbox, MarkReadIncomplete, MessageTooLong,
-                    TrackerInbox, is_message)
+                    TrackerInbox, is_message, is_board_message)
 from .triage import Action
 from . import supervisor as sup_mod
 from . import tend as tend_mod
@@ -536,7 +536,7 @@ def _raw_inbox(a, default="files"):
         cfg, _ = load_or_default(Path(a.root))
         if cfg.inbox_store == "message-graph" and callable(getattr(trk, "send_message", None)):
             from .inbox import MessageGraphInbox
-            return MessageGraphInbox(legacy, trk)
+            return MessageGraphInbox(legacy, trk, legacy_read=cfg.inbox_legacy_read)
         return legacy
     return FilesInbox(Path(a.root) / "inbox")
 
@@ -3142,7 +3142,7 @@ def _main(a, argv: list[str] | None = None) -> int:
         return _cmd_doctor(a)
     from .deployment import command_environment
     from .quipu import NamespaceUnconfigured
-    with command_environment(a.root, a.root_how, refresh_config=(
+    with command_environment(a.root, a.root_how, backend=getattr(a, "backend", None), refresh_config=(
             a.cmd in {"new", "spawn", "start", "cycle", "attach", "harness", "provision",
                       "tend", "window"})):
         try:
@@ -4076,6 +4076,25 @@ def _request_forge(req):
             from .ephemeral import Refused
             raise Refused("forge checkout repository mismatch")
         return "forgejo"
+    if not checkout and req.forge == "github" and req.repo:
+        from .deployment_values import forge_value
+        from .ephemeral import Refused, _REPO
+        from .pr_preflight import ForgejoError, Refused as ForgeRefused, canonical_identity
+        from .task_publication import binding_read_failure
+        if forge_value("URL", os.environ) and _REPO.fullmatch(req.repo):
+            # A repo-only launch has no origin to distinguish the two forges.
+            # Only a confirmed missing repository permits the GitHub fallback.
+            try:
+                canonical_identity(_lifecycle_api({"forge": "forgejo"}), req.repo)
+            except ForgejoError as error:
+                if error.status != 404:
+                    raise Refused(binding_read_failure(error)) from error
+            except ForgeRefused as error:
+                raise Refused(str(error)) from error
+            except (RuntimeError, ValueError, OSError) as error:
+                raise Refused(binding_read_failure(error)) from error
+            else:
+                return "forgejo"
     return "github" if remote else req.forge
 
 
@@ -5463,7 +5482,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["worktree_of"] = str(shared)
                 rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
                 eph.write(a.root, rec)
-                rec["workspace"] = ensure_worktree(shared, rec["name"])
+                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
             else:
                 scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
                 scratch.mkdir(parents=True, exist_ok=True)
@@ -6024,6 +6043,19 @@ def _spawn_drain_events(a) -> int:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
                 continue
+            if ev["job"] == "review" and ev.get("forge", "github") == "github":
+                try:
+                    from .pr_auto_merge import disarm
+                    _state, receipt = disarm(
+                        ev["repo"], ev["pr"], ev["head"], gh=_gh_json,
+                        reason="new head requires review", dry_run=a.dry_run)
+                    if _state != "unarmed":
+                        raise eph.Refused("review head disarm is unproved: " + _state)
+                    print("  " + receipt)
+                except Exception as error:
+                    rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
+                    continue
             if main_red and ev["item"] is None:
                 # A red that is already green or superseded must not take a daily
                 # mint slot or leave an item no triage job will ever work.
@@ -12921,7 +12953,7 @@ def _ready_count(root, reg):
             projected = count()
             if projected is not None:
                 return projected
-        return sum(not is_message(row.get("title", "")) for row in adapter.ready().exact())
+        return sum(not is_board_message(row.get("title", "")) for row in adapter.ready().exact())
     except Exception:
         return None
 
@@ -19075,7 +19107,7 @@ def _tend_retire(a) -> int:
                   f"look like zero references.", file=sys.stderr)
             return CANNOT_TELL
 
-        work = [row for row in assigned if not is_message(row.get("title", ""))]
+        work = [row for row in assigned if not is_board_message(row.get("title", ""))]
         messages = len(assigned) - len(work)
         if work:
             print(f"  outstanding work assigned to {name} ({len(work)}):")

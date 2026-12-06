@@ -35,6 +35,14 @@ def blocked_on_pattern(subject, target):
 MESSAGE_PATTERN = json.dumps(r"^\s*(inbox:|mail:)")
 
 
+def message_record_filter(subject: str = "?s") -> str:
+    from .inbox import legacy_inbox_enabled
+    if not legacy_inbox_enabled():
+        return ""
+    return (f"FILTER NOT EXISTS {{ {subject} <{SCHEMA}name> ?message . "
+            f"FILTER(REGEX(STR(?message), {MESSAGE_PATTERN})) }} ")
+
+
 def ask_record_filter(subject: str = "?s") -> str:
     """Explicit Ask records belong to the overseer, never a crew count."""
     return (f'FILTER NOT EXISTS {{ {subject} <{SEEDS}ontology/issueType> "ask" }} ')
@@ -349,8 +357,7 @@ def _candidate_tail(only_specs: bool, messages_only: bool, include_messages: boo
             + (f"?s <{SCHEMA}name> ?title . "
                f"FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) "
                if messages_only else "" if include_messages else
-               f"FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?title . "
-               f"FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) }} "))
+               message_record_filter()))
 
 
 def _owner_terms(agent: str) -> list[str]:
@@ -589,9 +596,8 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                     f'<{SEEDS}ontology/status> "open" . '
                     f'FILTER NOT EXISTS {{ ?s <{SCHEMA}agent> ?owner . '
                     'FILTER(STR(?owner) != "") } '
-                    f'FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?title . '
-                    f'FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) }} }} '
-                    f'BIND({json.dumps(g)} AS ?graph) }}'
+                    + message_record_filter() + '} '
+                    + f'BIND({json.dumps(g)} AS ?graph) }}'
                 )
             if feed_owners is not None:
                 terms = [None] if feed_owners else []
@@ -786,8 +792,7 @@ def ranking_rows(proof, *, timeout: int = 30,
         if type(max_rows) is not int or max_rows < 1:
             raise ValueError("invalid ranking row budget")
         graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
-        no_message = (f"FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?title . "
-                      f"FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) }} ")
+        no_message = message_record_filter()
         unowned = (f"FILTER NOT EXISTS {{ ?s <{SCHEMA}agent> ?owner . "
                    'FILTER(STR(?owner) != "") } ')
         branches = []
@@ -1496,9 +1501,7 @@ def ready_count(proof, *, timeout: int = 30, now=None) -> int:
             f'a <{SCHEMA}Action> ; <{SCHEMA}identifier> ?id . '
             f'OPTIONAL {{ ?s <{SCHEMA}scheduledTime> ?due }} '
             f'OPTIONAL {{ ?s <{SEEDS}ontology/deferUntil> ?legacy_due }} '
-            f'FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?message . '
-            f'FILTER(REGEX(STR(?message), {MESSAGE_PATTERN})) }} '
-            + ask_record_filter() + ops_record_filter() +
+            + message_record_filter() + ask_record_filter() + ops_record_filter() +
             'FILTER NOT EXISTS { ' + blocked_on_pattern('?s', '?blocker') +
             f'?blocker <{SEEDS}ontology/status> ?bs . ?s a <{SCHEMA}Action> . '
             'FILTER(?bs != "closed" && ?bs != "tombstone") } } '

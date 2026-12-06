@@ -163,3 +163,13 @@ def test_base_process_start_error_maps_to_unknown_exit(repo, monkeypatch, capsys
     monkeypatch.setattr(job_validation, 'validate', unavailable)
     assert job_validation.main(['--base-ref', 'target', '--', 'pytest']) == 2
     assert 'validation unproved' in capsys.readouterr().err
+
+
+def test_base_failure_superset_is_publication_eligible(repo, capfd):
+    commit_test(repo, 'def test_shared():\n    assert False\n\ndef test_fixed():\n    assert False\n')
+    git(repo, 'branch', 'target')
+    commit_test(repo, 'def test_shared():\n    assert False\n\ndef test_fixed():\n    pass\n')
+    assert validate(repo, pytest_command(), base_ref='target') == 0
+    output = capfd.readouterr().out
+    assert 'pre-existing on base: test_example.py::test_shared' in output
+    assert 'publication eligible' in output

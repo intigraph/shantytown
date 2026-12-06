@@ -19,7 +19,7 @@ def test_spawn_provisions_and_checks_every_harness(store, monkeypatch, harness, 
     exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, job=job)
 
 
-def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, repository=None, job="task"):
+def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, repository=None, job="task", pr_head=None):
     root, panes, launched = store
     src = repository or cli._resolve_repo('o/n')
     if tracked_mcp:
@@ -47,6 +47,8 @@ def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, reposito
     order = []
 
     def equip(card, root, **kwargs):
+        if pr_head:
+            assert subprocess.check_output(['git', '-C', card.workspace, 'rev-parse', 'HEAD'], text=True).strip() == pr_head
         result = provision.provision(card, root, **kwargs)
         ws = Path(card.workspace)
         settings = ws / '.claude/settings.local.json'
@@ -85,6 +87,10 @@ def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, reposito
 
     monkeypatch.setattr(cli, '_launch', launch)
     extra = []
+    if pr_head:
+        monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec: dict(
+            repo='o/n', pr=5, branch='fix', head=pr_head))
+        extra = ['--pr', '5', '--head', pr_head]
     if job == 'review':
         from test_ephemeral import _pr
         monkeypatch.setattr(cli, '_gh_json', lambda *a: dict(_pr(), labels=[]))

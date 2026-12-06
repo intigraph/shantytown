@@ -367,6 +367,8 @@ class Config:
     # per-week message windows, and readers union the legacy seeds with them.
     # Rollback is setting it back to "seed"; window messages stay readable.
     inbox_store: str = "seed"
+    # Disable only after the open legacy inbox cohort has drained.
+    inbox_legacy_read: bool = True
     # [inbox] operators: the human operator names (aegis-vpy). A crew or job
     # process can never SIGN as one of these: `[from <operator>]` carries an
     # authority no agent has, so the name is attributable only through the
@@ -671,6 +673,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   cycle_advice=_cycle_advice(path, _table(path, data, "cycle_advice")),
                   ephemeral=_ephemeral(path, _table(path, data, "ephemeral")),
                   inbox_store=_inbox_store(path, _table(path, data, "inbox")),
+                  inbox_legacy_read=_inbox_legacy_read(path, _table(path, data, "inbox")),
                   inbox_operators=_inbox_operators(path, _table(path, data, "inbox")),
                   path=path)
 
@@ -687,12 +690,21 @@ def _escalation_poller(path: Path, tbl: dict) -> bool:
 
 
 def _inbox_store(path: Path, tbl: dict) -> str:
-    _refuse_unknown(path, "inbox", tbl, {"store", "operators"})
+    _refuse_unknown(path, "inbox", tbl, {"store", "operators", "legacy_read"})
     store = tbl.get("store", "seed")
     if store not in INBOX_STORES:
         raise ConfigError(f"{path}: inbox.store must be one of {', '.join(INBOX_STORES)}, "
                           f"not {store!r}")
     return store
+
+
+def _inbox_legacy_read(path: Path, tbl: dict) -> bool:
+    enabled = tbl.get("legacy_read", True)
+    if type(enabled) is not bool:
+        raise ConfigError(f"{path}: inbox.legacy_read must be boolean")
+    if not enabled and tbl.get("store", "seed") != "message-graph":
+        raise ConfigError(f"{path}: inbox.legacy_read=false requires message-graph")
+    return enabled
 
 
 def _inbox_operators(path: Path, tbl: dict) -> tuple[str, ...]:

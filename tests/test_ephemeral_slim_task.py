@@ -89,6 +89,10 @@ def test_task_prompt_requires_proven_base_comparison(harness):
     text = eph.prompt(dict(REC, harness=harness))
     assert '--base-ref <PR/target branch>' in text
     assert 'pre-existing on base' in text
+    assert 'Pre-existing failures' in text
+    assert 'publish and report done' in text
+    assert 'not blocked for those failures' in text
+    assert 'base may have additional failures' in text
     assert 'PR body' in text
     assert 'UNKNOWN/missing/timed-out base evidence block publication' in text
     assert 'CI stays the judge' in text

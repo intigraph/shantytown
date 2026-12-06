@@ -37,7 +37,7 @@ from .br import BrTracker, _failure_reason
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .protocols import WorkItem
-from .inbox import MESSAGE_PREFIXES, is_message, is_unworkable
+from .inbox import MESSAGE_PREFIXES, is_message, is_board_message, is_unworkable
 
 #: Backends served by a br-compatible CLI. A site that asks "is this a tracker
 #: with plates, comments and hauls" asks THIS, so a new name cannot be missed in
@@ -898,7 +898,7 @@ class SdTracker(BrTracker):
             held = self._owner_rows(agent, status=status)
             if not held.complete:
                 break
-            if any(not is_message(row.get("title", "")) and not is_unworkable(row)
+            if any(not is_board_message(row.get("title", "")) and not is_unworkable(row)
                    for row in held.exact()):
                 return held
         return self._owner_rows(agent)
@@ -1371,7 +1371,7 @@ class SdTracker(BrTracker):
                 if rows is None:
                     rows = owner_rows(self.prove_store(), agent, timeout=self.timeout).exact()
                 candidates = [row for row in drop_parked(rows)
-                              if row["status"] == "open" and not is_message(row["title"])]
+                              if row["status"] == "open" and not is_board_message(row["title"])]
                 ready = self._candidate_ready(candidates)
                 return Answer.complete_read(ready, how="Seeds scoped readiness of projected owner IDs")
             except (OSError, ValueError, RuntimeError, PartialAnswer) as error:

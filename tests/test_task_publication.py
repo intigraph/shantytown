@@ -15,7 +15,9 @@ def git(*args):
 
 
 @pytest.fixture
-def repair(tmp_path):
+def repair(tmp_path, monkeypatch):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: ("unarmed", "verified"))
     remote, ws = tmp_path / 'remote.git', tmp_path / 'work'
     assert git('init', '--bare', remote).returncode == 0
     assert git('clone', remote, ws).returncode == 0
@@ -113,7 +115,8 @@ def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
     from shantytown import cli
     from test_ephemeral import _st
     root, _, launched = store
-    _, _, info, _, _, _, _ = repair
+    _, _, info, _, _, remote, _ = repair
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
                         if path == 'repos/o/n' else info)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
@@ -380,6 +383,7 @@ def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeyp
     from test_ephemeral import _st
     root, _, launched = store
     _, head, info, run, calls, remote, _ = repair
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     link = 'Repair https://github.com/o/n/pull/7'
     def context(a, item):
         a._spawn_item_snapshot = SimpleNamespace(description=link if source == 'description' else '', notes='')
@@ -488,3 +492,50 @@ def test_forgejo_binding_missing_declared_credential_refuses_before_network(monk
     monkeypatch.setattr(urllib.request, 'build_opener', lambda *a: pytest.fail('unauthenticated request'))
     with pytest.raises(eph.Refused, match='SHANTY_FORGE_TOKEN or SHANTY_FORGE_TOKEN_FILE'):
         cli._spawn_task_publication_binding(dict(forge='forgejo', repo='owner/repo', pr=7))
+
+
+def test_forgejo_publication_reads_native_visibility_and_updates_actual_head(repair):
+    rec, head, info, run, calls, remote, base = repair
+    rec['forge'] = 'forgejo'
+    def native_git(*args):
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, 'https://forge.example/o/n.git\n', '')
+        return run(*args)
+    def api(path):
+        if path == 'repos/o/n':
+            return dict(full_name='o/n', private=True, internal=False)
+        assert path == 'repos/o/n/pulls/7'
+        return info
+    assert pub.publish(rec, head, gh=api, git=native_git)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    assert git('--git-dir', remote, 'rev-parse', 'main').stdout.strip() == base
+
+
+@pytest.mark.parametrize('refused', [False, True])
+def test_publication_disarms_old_head_before_push(repair, monkeypatch, refused):
+    from shantytown import pr_auto_merge
+    rec, head, info, run, calls, remote, base = repair
+    order = []
+
+    def disarm(repo, pr, tip, **kwargs):
+        assert (repo, pr, tip) == ('o/n', 7, info['head']['sha'])
+        order.append('disarm-readback')
+        if refused:
+            raise eph.Refused('disarm is unproved')
+        return 'unarmed', 'verified'
+
+    def push(*args):
+        if args[2] == 'push':
+            order.append('push')
+            assert order == ['disarm-readback', 'push']
+        return run(*args)
+
+    monkeypatch.setattr(pr_auto_merge, 'disarm', disarm)
+    if refused:
+        with pytest.raises(eph.Refused, match='disarm is unproved'):
+            pub.publish(rec, head, gh=lambda _: info, git=push)
+        assert order == ['disarm-readback']
+        assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == info['head']['sha']
+    else:
+        assert pub.publish(rec, head, gh=lambda _: info, git=push)['verified']
+        assert order == ['disarm-readback', 'push']

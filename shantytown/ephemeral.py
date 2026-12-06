@@ -1329,6 +1329,8 @@ def codex_job_rules(rec: dict, *, unattended: bool) -> str | None:
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--read\"], "
                      "decision=\"allow\", justification=\"st job: controller-bound main-red reads\")")
     if source_job(rec) and rec.get("repo") and rec.get("pr"):
+        lines.append('prefix_rule(pattern=["git", ["switch", "checkout"]], decision="forbidden", '
+                     'justification="head-move-needs-controller: respawn at the approved head")')
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--read\"], "
                      "decision=\"allow\", justification=\"st job: controller-bound PR reads\")")
         lines.append("prefix_rule(pattern=[\"st\", \"agent\", \"spawn\", \"--publish\"], "
@@ -1452,6 +1454,42 @@ def reapply_attended_settings(root, name) -> Path | None:
     return path
 
 
+def prepare_source_worktree(shared, rec, *, ensure):
+    """Materialize the leased PR head before provisioning or sandbox startup."""
+    if not (source_job(rec) and rec.get("pr")):
+        return ensure(shared, rec["name"])
+    lease = rec.get("publication_binding") or {}
+    head = lease.get("head")
+    if (lease.get("repo") != rec.get("repo") or lease.get("pr") != rec["pr"]
+            or not isinstance(head, str) or not _SHA.fullmatch(head)):
+        raise Refused("approved head binding is unproved")
+    if rec.get("head") and rec["head"] != head:
+        raise Refused("approved head moved during admission")
+
+    def git(repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                              text=True, timeout=60)
+
+    # Never let the generic worktree provisioner's offline fallback choose HEAD.
+    try:
+        if git(shared, "cat-file", "-e", head + "^{commit}").returncode:
+            from .workspace import run_with_group_timeout
+            run_with_group_timeout(["git", "-C", str(shared), "fetch", "--quiet",
+                                    "origin", head], 60, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        if git(shared, "cat-file", "-e", head + "^{commit}").returncode:
+            raise Refused("approved head unavailable; nothing launched")
+        ws = ensure(shared, rec["name"], base=head)
+        observed = git(ws, "rev-parse", "HEAD")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("approved head unavailable (" + type(error).__name__ + ")") from None
+    # Existing trees may hold work. Never reset them, or switch through an
+    # already projected read-only trust surface on a subsequent request.
+    if observed.returncode or observed.stdout.strip() != head:
+        raise Refused("head-move-needs-controller: existing worktree differs from approved head")
+    return ws
+
+
 def kit_settings_sha256(body_path: Path | None) -> str | None:
     """sha256 of the settings.local.json st just wrote, for trust_surface_refusal."""
     return hashlib.sha256(Path(body_path).read_bytes()).hexdigest() if body_path else None
@@ -1530,8 +1568,9 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
     codex trusts a job workspace without any dialog (st records the trust when
     it writes the launch config, and launches with hook trust bypassed), so for
     codex this check is the only gate. spawn runs it before EVERY launch.
-    A job worktree is cut from main, so the only acceptable trust surface is
-    main's own bytes plus the kit st itself wrote. FAILS CLOSED on anything it
+    A job worktree starts at its controller-selected base (the leased head for
+    a PR repair), so the acceptable trust surface is that base's bytes plus
+    the kit st itself wrote. FAILS CLOSED on anything it
     cannot prove:
       - every TRACKED path in TRUST_SURFACE equals the worktree's
         recorded base commit (no commit or edit on top of it touches them);
@@ -2262,8 +2301,10 @@ the runner checks that exact committed source without the projected job kit.
 {test_deps}
 For failing pytest suites, re-run the validation command with `--base-ref <PR/target branch>`
 before `--`. It replays the exact failing IDs at the merge-base in a disposable checkout.
-Publish if every failure is proven pre-existing on base; copy the IDs under "pre-existing on base"
-into the result and PR body. New failures or UNKNOWN/missing/timed-out base evidence block publication.
+If every candidate failure reproduces at merge-base (base may have additional failures),
+publish and report done, not blocked for those failures. Include a "Pre-existing failures"
+section in the result and PR body with the exact IDs marked "pre-existing on base".
+New failures or UNKNOWN/missing/timed-out base evidence block publication.
 CI stays the judge; this does not waive CI or any publication gate.
 {pr_metadata}
 If this job already names a PR, repair that PR: after validation is publication eligible, run
@@ -2340,7 +2381,9 @@ Commit first, then run repository checks through `{validate} -- just check`
 {test_deps}
 For failing pytest suites, re-run validation with `--base-ref <PR/target branch>` before `--`.
 It replays exact failing IDs at the merge-base. Publish only if every failure is proven
-pre-existing on base; list the IDs as "pre-existing on base" in the result and PR body.
+pre-existing on base (base may have additional failures). Then publish and report done,
+not blocked for those failures. Include a "Pre-existing failures" section in the result
+and PR body with the exact IDs marked "pre-existing on base".
 New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """
 
@@ -2467,6 +2510,9 @@ def prompt(rec: dict) -> str:
         pin = rec['publication_binding']
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
+                   "The controller has already checked out that head before provisioning. "
+                   "Do not switch or check out another head: head-move-needs-controller; "
+                   "report blocked for a fresh controller launch if a head move is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
     if rec.get("resume_repair"):

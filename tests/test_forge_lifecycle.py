@@ -41,7 +41,7 @@ def test_forgejo_own_pr_reads(job):
     with pytest.raises(eph.Refused, match='binding'):
         job_reads.read(rec, 'pr', request=lambda path: json.dumps(foreign))
     with pytest.raises(eph.Refused, match='action-run'):
-        job_reads.read(rec, 'ci-runs', SHA, request=lambda path: pytest.fail(path))
+        job_reads.read(rec, 'ci-run', '1', request=lambda path: pytest.fail(path))
 
 
 @pytest.mark.parametrize('bad', ['pending', 'failure', 'empty', 'head', 'hold', 'fork'])
@@ -116,3 +116,77 @@ def test_lifecycle_uses_neutral_url_and_refuses_missing_configuration(monkeypatc
 def test_request_forge_retains_configured_kind_without_checkout(monkeypatch):
     monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
     assert cli._request_forge(eph.Request('task', 'item-1', forge='forgejo')) == 'forgejo'
+
+
+@pytest.mark.parametrize('setting', ['SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL'])
+def test_request_forge_discovers_repository_without_checkout(monkeypatch, setting):
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    monkeypatch.setenv(setting, 'https://forge.example')
+    calls = []
+    def api(rec):
+        assert rec['forge'] == 'forgejo'
+        def request(path):
+            calls.append(path)
+            if path == 'repos/owner/repo':
+                return dict(id=1, full_name='owner/repo')
+            return dict(pull(), head=dict(sha=SHA, ref='fix', repo={'full_name': 'owner/repo'}),
+                        base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+        return request
+    monkeypatch.setattr(cli, '_lifecycle_api', api)
+    forge = cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7))
+    assert forge == 'forgejo'
+    binding = cli._spawn_task_publication_binding(dict(forge=forge, repo='owner/repo', pr=7))
+    assert binding == dict(repo='owner/repo', pr=7, branch='fix', head=SHA)
+    assert calls == ['repos/owner/repo', 'repos/owner/repo/pulls/7']
+
+
+@pytest.mark.parametrize('status', [401, 403, 404, 500])
+def test_request_forge_only_missing_repository_falls_back(monkeypatch, status):
+    from shantytown.pr_preflight import ForgejoError
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    def request(path):
+        raise ForgejoError('GET', path, 1, status, 'private remote error')
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
+    req = eph.Request('task', 'item-1', repo='owner/repo', pr=7)
+    if status == 404:
+        assert cli._request_forge(req) == 'github'
+    else:
+        with pytest.raises(eph.Refused, match=f'HTTP {status}') as error:
+            cli._request_forge(req)
+        assert 'private remote error' not in str(error.value)
+
+
+@pytest.mark.parametrize('identity', [{}, {'id': 1, 'full_name': 'other/repo'}])
+def test_request_forge_refuses_unproved_repository_identity(monkeypatch, identity):
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: identity)
+    with pytest.raises(eph.Refused, match='canonical'):
+        cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7))
+
+
+def test_request_forge_checkout_origin_precedes_configured_probe(monkeypatch, tmp_path):
+    from shantytown import workspace
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: tmp_path)
+    monkeypatch.setattr(workspace, 'git_origin', lambda path: 'https://github.com/owner/repo.git')
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: pytest.fail('unexpected probe'))
+    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == 'github'
+
+
+def test_request_forge_transport_error_is_sanitized(monkeypatch):
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    def request(path):
+        raise OSError('private transport details')
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: request)
+    with pytest.raises(eph.Refused, match='transport OSError') as error:
+        cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7))
+    assert 'private transport details' not in str(error.value)
+
+
+def test_request_forge_without_configuration_retains_github(monkeypatch):
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: pytest.fail('unexpected probe'))
+    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == 'github'

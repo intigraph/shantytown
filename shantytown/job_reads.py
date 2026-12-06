@@ -71,7 +71,7 @@ def read(rec, kind, identifier=None, *, request=get):
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
     if rec.get('forge', 'github') == 'forgejo':
-        if event or kind in ('ci-runs', 'ci-run', 'ci-log'):
+        if event or kind in ('ci-run', 'ci-log'):
             raise eph.Refused('forge action-run identity is not admitted')
         if request is get:
             from .forge_lifecycle import api
@@ -79,7 +79,7 @@ def read(rec, kind, identifier=None, *, request=get):
             request = lambda path: (forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path)))
     elif rec.get('forge', 'github') != 'github':
         raise eph.Refused('unknown job forge')
-    if kind == 'ci-runs':
+    if kind == 'ci-runs' and rec.get('forge') != 'forgejo':
         transport = bounded_get if request is get else request
         budget = CI_TOTAL_BYTES
 
@@ -109,6 +109,17 @@ def read(rec, kind, identifier=None, *, request=get):
         if identifier != head['sha']:
             raise eph.Refused('CI discovery is not the main-red head' if event else
                               'CI discovery is not the current job PR head')
+        if rec.get('forge') == 'forgejo':
+            status = json.loads(request(f'{prefix}/commits/{identifier}/status'))
+            if (not isinstance(status, dict) or status.get('sha') != identifier
+                    or status.get('state') not in ('pending', 'success', 'failure', 'error', 'warning')
+                    or not isinstance(status.get('statuses'), list)):
+                raise eph.Refused('forge combined status identity/state is unproved')
+            fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
+            if (fresh.get("head") != head
+                    or (fresh.get("base", {}).get("repo") or {}).get("full_name") != repo):
+                raise eph.Refused("PR head moved during forge status read")
+            return json.dumps(status)
         return discover(prefix, repo, pr, identifier, request, branch=event['branch'] if event else None)
     if kind == 'pr':
         return body
