@@ -1,6 +1,7 @@
 """Generic delivery uses declared names without service knowledge."""
 import json
 import os
+import shlex
 from pathlib import Path
 import stat
 import subprocess
@@ -11,6 +12,26 @@ import pytest
 
 from shantytown import config, credentials
 from shantytown.protocols import Agent
+
+
+def test_launch_ignores_package_in_target_checkout(tmp_path):
+    root = tmp_path / 'state'
+    root.mkdir()
+    declare(root)
+    workspace = tmp_path / 'checkout'
+    package = workspace / 'shantytown'
+    package.mkdir(parents=True)
+    (package / '__init__.py').write_text('raise RuntimeError("checkout imported")\n')
+    argv = shlex.split(credentials.wrap(Agent(name='example-test-worker'), 'true', root))
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('PYTHONPATH', 'PYTHONSAFEPATH')}
+    env['EXAMPLE_SOURCE'] = 'synthetic-child-value'
+    broken = subprocess.run([arg for arg in argv if arg != '-P'], cwd=workspace,
+                            env=env, capture_output=True, text=True)
+    assert broken.returncode != 0
+    assert 'checkout imported' in broken.stderr
+    fixed = subprocess.run(argv, cwd=workspace, env=env, capture_output=True, text=True)
+    assert fixed.returncode == 0, fixed.stderr
 
 
 def declare(root, *, source='env:EXAMPLE_SOURCE', deliver='env', targets='["crew", "jobs"]'):

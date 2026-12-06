@@ -148,7 +148,9 @@ def wrap(card, launch, root):
     if root is None or not load(root).credentials:
         from .job_forgejo_auth import wrap as old_wrap
         return old_wrap(card, launch, root, isolate=True)
-    return shlex.join([sys.executable, '-m', 'shantytown.credentials', '--root',
+    # A pane starts in the target checkout, which may contain an older copy of
+    # this package. Resolve the introducer from the installed runtime instead.
+    return shlex.join([sys.executable, '-P', '-m', 'shantytown.credentials', '--root',
                        str(Path(root).resolve()), '--name', card.name, '--command', launch])
 
 
