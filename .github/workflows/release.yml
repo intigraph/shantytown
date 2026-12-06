@@ -30,6 +30,7 @@ jobs:
       group: release-please-${{ github.ref }}
       cancel-in-progress: false
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions:
       contents: write
       issues: write
@@ -87,6 +88,7 @@ jobs:
     # Keep this aligned with the labels advertised by the fleet runner.  There
     # is no GitHub-hosted ubuntu-latest runner on the self-hosted Forgejo lane.
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -192,6 +194,7 @@ jobs:
   pypi-backfill:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -252,6 +255,7 @@ jobs:
       ${{ always() && !cancelled() && vars.PYPI_PUBLISHER_REGISTERED != 'true' &&
           (needs.release.result == 'success' || needs.pypi-backfill.result == 'success') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions: {}
     steps:
       - name: Skip PyPI until the Trusted Publisher is registered
@@ -264,6 +268,7 @@ jobs:
       ${{ always() && !cancelled() && vars.PYPI_PUBLISHER_REGISTERED == 'true' &&
           (needs.release.result == 'success' || needs.pypi-backfill.result == 'success') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     environment:
       name: pypi
       url: https://pypi.org/project/shantytown/

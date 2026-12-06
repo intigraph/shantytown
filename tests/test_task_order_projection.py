@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -104,15 +105,32 @@ def test_failed_capture_invalidates_old_pass(job):
     assert p.read(job,AGENT,'s1')['contexts']==[]
 
 
-def test_bounded_source_never_partial_pass(job):
+def test_bounded_source_never_partial_pass(job, monkeypatch):
     evidence(job)
     with sqlite3.connect(job/'stats.sqlite') as conn:
         context=conn.execute('SELECT id FROM task_contexts').fetchone()[0]
         conn.executemany('INSERT INTO task_order_events(ts,agent,session,context_id,task,kind,tool,call_id) VALUES(?,?,?,?,?,?,?,?)',
             [(time.time(),AGENT,'s1',context,'test-1','material_start','Edit',str(i)) for i in range(p.MAX_ROWS)])
         conn.commit()
-        p.publish(job,conn,{'session_id':'s1'},AGENT)
+        # Runner contention can exhaust the independent time bound before the
+        # row limit is observed; exercise that deadline separately below.
+        with monkeypatch.context() as clock:
+            clock.setattr(p, 'time', SimpleNamespace(time=time.time, monotonic=lambda: 0))
+            p.publish(job,conn,{'session_id':'s1'},AGENT)
     assert p.read(job,AGENT,'s1')['contexts']==[]
+
+
+def test_source_snapshot_deadline_interrupts_and_clears_handler(monkeypatch):
+    ticks = iter((0, 1))
+    monkeypatch.setattr(p, 'time', SimpleNamespace(monotonic=lambda: next(ticks)))
+    with sqlite3.connect(':memory:') as conn:
+        with pytest.raises(sqlite3.OperationalError, match='interrupted'):
+            with p._source_snapshot(conn):
+                conn.execute('WITH RECURSIVE rows(n) AS (VALUES(0) UNION ALL '
+                    'SELECT n+1 FROM rows WHERE n<10000) SELECT sum(n) FROM rows').fetchone()
+        # A leaked handler would interrupt subsequent use of the connection.
+        assert conn.execute('WITH RECURSIVE rows(n) AS (VALUES(0) UNION ALL '
+            'SELECT n+1 FROM rows WHERE n<10000) SELECT sum(n) FROM rows').fetchone() == (50005000,)
 
 
 def test_new_launch_unbound_and_no_foreign_agent_read(job):

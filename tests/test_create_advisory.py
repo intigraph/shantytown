@@ -90,8 +90,17 @@ def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path):
     assert time.monotonic() - started < 2
     # A killed child may be a zombie until its subreaper reaps it; it cannot run.
     stat = Path('/proc') / pidfile.read_text() / 'stat'
-    if stat.exists():
-        assert stat.read_text().split()[2] == 'Z'
+    # Waiting for the parent does not wait for the descendant to process SIGKILL.
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            state = stat.read_text().split()[2]
+        except FileNotFoundError:
+            break
+        if state == 'Z':
+            break
+        assert time.monotonic() < deadline, f'descendant still running: {state}'
+        time.sleep(.01)
 
 
 def test_hook_preserves_previous_permission_and_context(agent, monkeypatch):
