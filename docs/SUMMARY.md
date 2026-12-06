@@ -53,6 +53,7 @@
 
 - [Vision](vision.md)
 - [Design](design.md)
+- [Dispatch with per-agent minis (design)](per-agent-minis.md)
 - [Agent card](agent-card.md)
 - [Adapters](adapters.md)
 - [Integrations](integrations.md)
