@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 import json
 import sys
 
-from .inbox import is_anchor, is_message, is_ops_record, _deferred_until_is_future
+from .inbox import legacy_inbox_enabled, is_anchor, is_board_message, is_ops_record, _deferred_until_is_future
 from .ask_visibility import is_ask, label_names
 
 MAX_ACTIVE = 10
@@ -33,9 +33,10 @@ def real_work(row):
     """
     title = (row.get('title') or '').lstrip()
     labels = label_names(row.get('labels'))
-    return (not is_message(title)
+    return (not is_board_message(title, labels)
             and not is_ask(row)
-            and not labels.intersection({'inbox', 'inbox-body', 'mail', 'alarm', 'alerting', 'recurring-alarm'})
+            and not labels.intersection({'alarm', 'alerting', 'recurring-alarm'})
+            and not (legacy_inbox_enabled() and labels.intersection({'inbox-body', 'mail'}))
             and not title.startswith(('Recurring alarm:', 'ALARM:', 'alert:'))
             and not is_anchor(labels)
             and not is_ops_record(row)

@@ -19,7 +19,7 @@ from pathlib import Path
 import time
 
 from .files import write_json_atomic
-from .inbox import is_deploy_operation, is_message, is_ops_record
+from .inbox import is_deploy_operation, is_board_message, is_ops_record
 from .owned_work import _agent, _time
 
 T1 = T2 = 3600  # Legacy attention/library defaults; fleet release uses owner priority.
@@ -46,12 +46,12 @@ def eligible(row, *, operator_stopped=False):
         # ASK/desk-class items are decisions held for a person, not capacity:
         # they stay with their owner and stay visible (Sattler, aegis-byt).
         return (row.get('status') in {'open', 'hooked', 'in_progress', 'blocked', 'deferred'}
-                and bool(owner(row)) and not is_message(row.get('title', ''))
+                and bool(owner(row)) and not is_board_message(row.get('title', ''))
                 and not is_ask(row)
                 and not _decision_title(row)
                 and type(row.get('priority')) is int and row['priority'] in range(5))
     return (row.get('status') in {'open', 'in_progress'}
-            and bool(owner(row)) and not is_message(row.get('title', ''))
+            and bool(owner(row)) and not is_board_message(row.get('title', ''))
             and not _decision_title(row)
             and not row.get('defer_until') and not row.get('blocker_kind')
             and not any(str(label).startswith(('blocked:', 'deferred', 'parked'))

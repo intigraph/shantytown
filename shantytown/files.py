@@ -14,7 +14,7 @@ from pathlib import Path
 from .answer import Answer
 from .deferral_notes import MARKER_PREFIX, merge_deferral_notes
 from .ask_visibility import is_ask
-from .inbox import is_message, is_unworkable
+from .inbox import is_board_message, is_unworkable
 from .protocols import (Agent, BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, plate_key)
 # The pane-naming policy lives with the tier that writes cards. Imported under a
@@ -444,7 +444,7 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
         # A MESSAGE is not work (inbox.py). The plate holds at most one item, so
         # a message that reached it would EVICT the agent's actual work. Shared
         # predicate with beads.plate — one judgment, both backends.
-        and not is_message(item.title)
+        and not is_board_message(item.title)
         # BLOCKED and DEFERRED are not workable — same exclusion, same reason,
         # same composed predicate as beads.plate. Either on a plate cycles the
         # agent AND makes it read as busy to the coordinator. Deferred is a

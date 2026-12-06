@@ -20,7 +20,7 @@ import time
 import uuid
 
 from .files import write_json_atomic
-from .inbox import is_message
+from .inbox import is_board_message
 
 GRACE = 300
 LEASE = 1800
@@ -286,7 +286,7 @@ class OwnedWork:
                 raise ValueError("owned work metadata is unproven")
             owned = [dict(row) for row in rows if row.get("status") != "closed"
                      and (row.get("assignee") or "").split("/")[-1] == name
-                     and not is_message(row.get("title", ""))]
+                     and not is_board_message(row.get("title", ""))]
             messages = inbox.unread(name)  # Never acknowledge or copy message bodies.
             def due_at(row):
                 due = row.get("due_at")

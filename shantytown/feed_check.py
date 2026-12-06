@@ -46,7 +46,7 @@ import sys
 from pathlib import Path
 
 from .answer import Answer
-from .inbox import OperationClaimRefused, is_deploy_operation, is_anchor, is_decision, is_message, is_unfeedable
+from .inbox import OperationClaimRefused, is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
 from .ask_visibility import is_ask
 from . import handoff_text
 
@@ -424,7 +424,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
         # they never reach the rest of this loop. Re-pooling CLEARS an assignee
         # while leaving the bead ready (see hauls' docstring), and an unassigned
         # message would then be offered to a worker as dispatchable work. This is
-        # also the single-predicate discipline is_message exists for — the haul
+        # also the single-predicate discipline is_board_message exists for — the haul
         # advance, hauls() and this function are meant to agree about what a
         # worker may be handed, and this one was the odd path out.
         if (is_deploy_operation(b) or b.get("assignee")
@@ -432,7 +432,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
                 or any(str(label).strip().lower().startswith("parked:")
                        or str(label).strip().lower() == "feed:manual"
                        for label in (b.get("labels") or []))
-                or is_message(b.get("title", ""))
+                or is_board_message(b.get("title", ""))
                 or is_ask(b) or is_decision(b.get("labels"))
                 or is_unfeedable(b.get("title", ""), b.get("labels"))):
             continue
@@ -456,7 +456,7 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
     unread `inbox:` items read as "its next work is already determined" — it
     vanished from the coordinator's free list and got dispatched nothing, while
     the gate that exists to stop the fleet going idle counted it as busy. Same
-    predicate as the plate readers and the haul advance (inbox.is_message).
+    predicate as the plate readers and the haul advance (inbox.is_board_message).
 
     IN_PROGRESS ITEMS COME FIRST, and they were previously absent ENTIRELY
     (aegis-ap4gm). An item the worker ALREADY STARTED is the strongest possible
@@ -476,7 +476,7 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
         # whose only ready item is a decision-needed bead has NO real queue, so
         # it must stay on the coordinator's feedable free list rather than read
         # as self-feeding (aegis-2og7d) — the same reasoning as messages above.
-        if (is_deploy_operation(b) or not assignee or is_message(b.get("title", ""))
+        if (is_deploy_operation(b) or not assignee or is_board_message(b.get("title", ""))
                 or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))):
             continue
         name = assignee.split("/")[-1]
