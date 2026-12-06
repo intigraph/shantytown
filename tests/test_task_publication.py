@@ -15,7 +15,9 @@ def git(*args):
 
 
 @pytest.fixture
-def repair(tmp_path):
+def repair(tmp_path, monkeypatch):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: ("unarmed", "verified"))
     remote, ws = tmp_path / 'remote.git', tmp_path / 'work'
     assert git('init', '--bare', remote).returncode == 0
     assert git('clone', remote, ws).returncode == 0
@@ -507,3 +509,33 @@ def test_forgejo_publication_reads_native_visibility_and_updates_actual_head(rep
     assert pub.publish(rec, head, gh=api, git=native_git)['verified']
     assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
     assert git('--git-dir', remote, 'rev-parse', 'main').stdout.strip() == base
+
+
+@pytest.mark.parametrize('refused', [False, True])
+def test_publication_disarms_old_head_before_push(repair, monkeypatch, refused):
+    from shantytown import pr_auto_merge
+    rec, head, info, run, calls, remote, base = repair
+    order = []
+
+    def disarm(repo, pr, tip, **kwargs):
+        assert (repo, pr, tip) == ('o/n', 7, info['head']['sha'])
+        order.append('disarm-readback')
+        if refused:
+            raise eph.Refused('disarm is unproved')
+        return 'unarmed', 'verified'
+
+    def push(*args):
+        if args[2] == 'push':
+            order.append('push')
+            assert order == ['disarm-readback', 'push']
+        return run(*args)
+
+    monkeypatch.setattr(pr_auto_merge, 'disarm', disarm)
+    if refused:
+        with pytest.raises(eph.Refused, match='disarm is unproved'):
+            pub.publish(rec, head, gh=lambda _: info, git=push)
+        assert order == ['disarm-readback']
+        assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == info['head']['sha']
+    else:
+        assert pub.publish(rec, head, gh=lambda _: info, git=push)['verified']
+        assert order == ['disarm-readback', 'push']

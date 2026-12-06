@@ -91,7 +91,7 @@ def linked_pr(repo, texts, *, gh, host="github.com"):
     return opened[0] if opened else None
 
 
-def publish(rec, head, *, gh, git=_git):
+def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     """Publish the tested commit to this existing PR's actual in-repo head ref.
 
     A lost reply is UNKNOWN and is never retried here. The caller must inspect
@@ -194,6 +194,12 @@ def publish(rec, head, *, gh, git=_git):
     # Keep hooks and push the immutable tested commit only once.
     if read('rev-parse', 'HEAD') != head:
         raise eph.Refused('local HEAD moved before publication')
+    if rec.get("forge", "github") == "github" and head != tip:
+        from .pr_auto_merge import disarm
+        state, _ = disarm(repo, pr, tip, gh=gh, run=run,
+                          reason="publication moves the reviewed head")
+        if state != "unarmed":
+            raise eph.Refused("publication disarm is unproved: " + state)
     try:
         result = git('-C', workspace, 'push',
                      f'--force-with-lease=refs/heads/{branch}:{lease["head"]}',

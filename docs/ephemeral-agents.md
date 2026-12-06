@@ -443,6 +443,8 @@ A retry's superseded job does not drain: that slot is the retry's.
 
 ## PR lifecycle events from chaski
 
+Review-required GitHub head events disarm stale auto-merge or queue admission with exact-head read-back; publication to an existing GitHub PR disarms before pushing, and approval of the new head permits re-arming.
+
 aegis-za4f.21. Every PR step (review a new head, fix REQUEST-CHANGES, merge at
 green and approved) used to wait for the administrator to notice and spawn it
 by hand; on quipu#1354 that produced a merge job before CI was green and an

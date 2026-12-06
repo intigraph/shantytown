@@ -6043,6 +6043,19 @@ def _spawn_drain_events(a) -> int:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
                 continue
+            if ev["job"] == "review" and ev.get("forge", "github") == "github":
+                try:
+                    from .pr_auto_merge import disarm
+                    _state, receipt = disarm(
+                        ev["repo"], ev["pr"], ev["head"], gh=_gh_json,
+                        reason="new head requires review", dry_run=a.dry_run)
+                    if _state != "unarmed":
+                        raise eph.Refused("review head disarm is unproved: " + _state)
+                    print("  " + receipt)
+                except Exception as error:
+                    rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
+                    continue
             if main_red and ev["item"] is None:
                 # A red that is already green or superseded must not take a daily
                 # mint slot or leave an item no triage job will ever work.

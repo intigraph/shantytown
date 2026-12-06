@@ -114,6 +114,8 @@ def test_triage_takes_precedence_over_review_and_auto_merge(store, tmp_path, mon
 @pytest.mark.parametrize('status,conclusion', [('success', 'success'), ('pending', None)])
 def test_blocked_waiting_pr_still_recruits_review(store, tmp_path, monkeypatch,
                                                 status, conclusion):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, 'disarm', lambda *a, **k: ('unarmed', 'verified'))
     root, panes, launched = store
     with (root / 'shantytown.toml').open('a') as f:
         f.write('[ephemeral.harness_by_job]\nreview = "claude"\n')
@@ -152,6 +154,8 @@ def test_pr_triage_can_repair_but_protected_alert_triage_cannot():
 
 
 def test_repaired_clean_new_head_returns_to_review(store, tmp_path, monkeypatch):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, 'disarm', lambda *a, **k: ('unarmed', 'verified'))
     root, panes, launched = store
     with (root / 'shantytown.toml').open('a') as f:
         f.write('[ephemeral.harness_by_job]\nreview = \"claude\"\n')

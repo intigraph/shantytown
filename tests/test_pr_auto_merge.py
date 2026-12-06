@@ -199,6 +199,7 @@ def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path,
 
 
 def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(auto, 'disarm', lambda *a, **k: pytest.fail('none mode must not disarm'))
     from test_ephemeral import _st
     root, panes, launched = store
     monkeypatch.setattr(cli, '_gh_json', no_open_prs)
@@ -960,3 +961,80 @@ def test_cli_queue_receipt_without_rest_auto_merge(tmp_path, monkeypatch, state)
     else:
         assert call()[0] == "enqueued"
     assert not f.calls
+
+
+@pytest.mark.parametrize('queued', [False, True])
+@pytest.mark.parametrize('stuck', [False, True])
+def test_new_head_disarm_proves_unarmed_after_queue_and_auto_removal(queued, stuck):
+    f = Forge()
+    f.node['autoMergeRequest'] = {'enabledAt': 'earlier'}
+    if queued:
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if any('dequeuePullRequest(input:' in arg for arg in argv):
+            if not stuck:
+                f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+        elif '--disable-auto' in argv:
+            if not stuck:
+                f.node['autoMergeRequest'] = None
+        else:
+            return f.run(argv, **kwargs)
+        return CompletedProcess(argv, 0, '{}', '')
+
+    if stuck:
+        with pytest.raises(eph.Refused, match='disarm is unproved'):
+            auto.disarm('o/n', 7, HEAD, gh=f.gh, run=run, reason='new review')
+    else:
+        state, line = auto.disarm('o/n', 7, HEAD, gh=f.gh, run=run, reason='new review')
+        assert state == 'unarmed'
+        assert 'disarmed stale auto-merge on new head ' + HEAD in line
+        assert f.node['autoMergeRequest'] is None and not f.node['isInMergeQueue']
+        assert calls[-1][1:3] == ['api', 'graphql']
+        assert any('--disable-auto' in call for call in calls)
+        assert any(any('dequeuePullRequest(input:' in arg for arg in call)
+                   for call in calls) == queued
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_review_event_disarms_before_review_admission(store, tmp_path, monkeypatch, failure):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'non-author')
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('[ephemeral.harness_by_job]\nreview = "claude"\n')
+    calls = []
+    f = Forge()
+    f.node['autoMergeRequest'] = {'enabledAt': 'earlier'}
+    original = auto.disarm
+
+    def run(argv, **kwargs):
+        if '--disable-auto' in argv:
+            if not failure:
+                f.node['autoMergeRequest'] = None
+            return CompletedProcess(argv, 0, '', '')
+        return f.run(argv, **kwargs)
+
+    def disarm(*args, **kwargs):
+        assert not launched
+        calls.append(args)
+        kwargs['gh'] = f.gh
+        return original(*args, **kwargs, run=run)
+
+    monkeypatch.setattr(auto, 'disarm', disarm)
+    event = dict(event_id=pe.event_id('o/n', 7, HEAD, 'review'), repo='o/n', pr=7,
+                 head=HEAD, job='review', item='it-1', reason='new-head-unreviewed')
+    path = tmp_path / 'events.jsonl'; path.write_text(json.dumps(event) + '\n')
+    rc = _st(root, '--drain-events', str(path))
+    assert calls == [('o/n', 7, HEAD)]
+    if failure:
+        assert rc == cli.CANNOT_TELL
+        assert not launched
+        assert event['event_id'] not in pe.settled(root)
+    else:
+        assert rc == cli.OK
+        assert launched
+        assert f.node["autoMergeRequest"] is None
