@@ -324,8 +324,11 @@ The four inferred outcomes are finished-unclosed (one close reminder per session
 `SdTracker` selects plate candidates and ready IDs by the requested owner,
 including both full and short owner spellings. The schema.org remote path reads
 only plate fields. Local stores and older revision ledgers check `hooked` and
-then `in_progress` first; a complete held rank ends discovery, otherwise they
-retain the owner lookup. Held items do not need a readiness read.
+then `in_progress` first; a complete held rank ends discovery. Complete empty
+or unworkable ranks continue to the owner lookup. An incomplete rank stops
+discovery and remains UNKNOWN. CLI owner and inbox prefix listings stop at the
+first failed or incomplete response, preserving earlier rows as incomplete
+evidence rather than expanding list fan-out against an overloaded backend. Held items do not need a readiness read.
 Both paths use the same ranking and
 blocker checks as `BrTracker`, and keeps failed candidate reads visible as an
 incomplete plate. A roster caches each owner's candidates and readiness for

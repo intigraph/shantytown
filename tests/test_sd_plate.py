@@ -59,7 +59,7 @@ def test_both_owner_spellings_preserve_readiness_rank_and_cache_per_agent(monkey
 
 def test_owner_read_failure_remains_loud_and_strict_reader_refuses(monkeypatch, capsys):
     t, _ = tracker(monkeypatch, fail_owner="worker")
-    assert br.plate(t, "rig/worker").id == "z"
+    assert br.plate(t, "rig/worker") is None
     assert "PLATE INCOMPLETE" in capsys.readouterr().err
     with pytest.raises(RuntimeError, match="owner worker"):
         br.plate_reader(t, require_complete=True)("rig/worker")
@@ -230,7 +230,7 @@ def test_held_plate_never_reads_open_queue_or_readiness(monkeypatch, status):
     assert br.plate(t, 'rig/worker').id == 'held'
     assert calls == [(asked, owner) for asked in (['hooked'] if status == 'hooked' else ['hooked', 'in_progress']) for owner in ['rig/worker', 'worker']]
 
-@pytest.mark.parametrize('kind', ['message', 'deferred', 'partial', 'failure'])
+@pytest.mark.parametrize('kind', ['message', 'deferred'])
 def test_held_probe_cannot_hide_fallback_work(monkeypatch, kind):
     t = SdTracker(quipu='https://example.test', prefix='test')
     calls = []
@@ -254,3 +254,41 @@ def test_held_probe_cannot_hide_fallback_work(monkeypatch, kind):
     assert br.plate(t, 'worker').id == 'open'
     assert any(args[0] == 'list' and '--status' not in args for args in calls)
     assert any(args[0] == 'ready' for args in calls)
+
+@pytest.mark.parametrize('messages_only', [False, True])
+@pytest.mark.parametrize('failure', ['exit', 'timeout'])
+def test_owner_transport_failure_stops_list_fanout(monkeypatch, messages_only, failure):
+    t = SdTracker(quipu='https://example.test', prefix='test')
+    calls = []
+    def run(*args):
+        calls.append(args)
+        if failure == 'timeout':
+            raise subprocess.TimeoutExpired('sd', 1)
+        return subprocess.CompletedProcess(args, 2, '', 'unreadable')
+    monkeypatch.setattr(t, '_bd', run)
+    answer = t._owner_rows('rig/worker', messages_only=messages_only)
+    assert not answer.complete
+    assert len(calls) == 1
+
+
+def test_failed_held_probe_does_not_expand_to_full_owner_listing(monkeypatch):
+    t, calls = tracker(monkeypatch, fail_owner='rig/worker')
+    answer = t.plate_rows('rig/worker')
+    assert not answer.complete
+    assert calls == [('list', 'rig/worker', 'hooked')]
+
+
+def test_inbox_fanout_preserves_prior_prefix_rows_on_partial_reply(monkeypatch):
+    t = SdTracker(quipu='https://example.test', prefix='test')
+    calls = []
+    row = dict(id='message', title='inbox: payload', status='open')
+    def run(*args):
+        calls.append(args)
+        payload = dict(issues=[row], total=1, has_more=False) if len(calls) == 1 else dict(
+            issues=[], total=1, has_more=True)
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), '')
+    monkeypatch.setattr(t, '_bd', run)
+    answer = t._owner_rows('rig/worker', messages_only=True)
+    assert not answer.complete
+    assert answer.at_least() == [row]
+    assert len(calls) == 2
