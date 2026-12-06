@@ -48,7 +48,7 @@ def test_pr_body_internal_item_refused_only_on_public(candidate, monkeypatch, vi
         if path == f'repos/{REPO}':
             return {'id': 123, 'full_name': REPO, 'visibility': visibility}
         return forge(path, body)
-    monkeypatch.setattr(p, 'git', lambda *a: 'safe commit\0')
+    monkeypatch.setattr(p, 'git', lambda *a: 'b' * 40 if 'merge-base' in a else 'safe commit\0')
     args = ('unused', REPO, 'main', 'example-private123', 'Fix example-private123', 'fix: publish', [])
     if visibility == 'public':
         with pytest.raises(p.Refused, match='item-id at'):
@@ -65,7 +65,7 @@ def test_public_pr_template_omits_internal_evidence(candidate, monkeypatch):
         if path == f'repos/{REPO}':
             return {'id': 123, 'full_name': REPO, 'visibility': 'public'}
         return forge(path, body)
-    monkeypatch.setattr(p, 'git', lambda *a: 'safe commit\0')
+    monkeypatch.setattr(p, 'git', lambda *a: 'b' * 40 if 'merge-base' in a else 'safe commit\0')
     p.run('unused', REPO, 'main', 'example-private123', 'Concrete change', 'fix: publish', [],
           create=True, api=api)
     assert forge.writes[0]['body'] == 'Concrete change'
@@ -96,9 +96,9 @@ def test_existing_pr_commit_host_refused_before_push(repair):
     assert not any(c[2] == 'push' for c in calls)
 
 
-def test_every_commit_body_is_scanned_including_merges():
+def test_branch_commit_bodies_are_scanned():
     with pytest.raises(guard.Refused, match='commit 2: configured-internal-host'):
-        guard.commits(lambda *a: 'safe\0merge\n\nnode.example.test\0safe\0', 'b' * 40, 'a' * 40)
+        guard.commits(lambda *a: 'b' * 40 if a[0] == 'merge-base' else 'safe\0fix\n\nnode.example.test\0safe\0', 'b' * 40, 'a' * 40)
 
 
 def test_push_checks_target_visibility_and_range(monkeypatch):
@@ -109,10 +109,10 @@ def test_push_checks_target_visibility_and_range(monkeypatch):
     monkeypatch.setattr(p, 'github', api)
     def run(checkout, *args):
         calls.append(args)
-        return 0, ('a' * 40 if args[0] == 'rev-parse' else 'fix: node.example.test\0' if args[0] == 'log' else '')
+        return 0, ('b' * 40 if args[0] == 'merge-base' else 'a' * 40 if args[0] == 'rev-parse' else 'fix: node.example.test\0' if args[0] == 'log' else '')
     with pytest.raises(guard.Refused, match='internal-host'):
         guard.check_push('unused', ['https://github.com/example/project.git'], 'topic', 'topic', run=run)
-    assert ('log', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
+    assert ('log', '--first-parent', '--no-merges', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
 
 
 def test_peer_push_refuses_before_dispatch(two_remotes, monkeypatch):
@@ -122,6 +122,8 @@ def test_peer_push_refuses_before_dispatch(two_remotes, monkeypatch):
     def run(checkout, *args):
         if args[:2] == ('remote', 'get-url'):
             return 0, 'https://github.com/example/project.git'
+        if args[0] == 'merge-base':
+            return 0, 'b' * 40
         if args[0] == 'log':
             return 0, 'fix: node.example.test\0'
         if args[0] == 'fetch':
@@ -148,9 +150,9 @@ def test_new_branch_uses_target_default_history(monkeypatch, status):
     calls = []
     def run(checkout, *args):
         calls.append(args)
-        return 0, 'a' * 40 if args[0] == 'rev-parse' else 'safe\0'
+        return 0, 'b' * 40 if args[0] == 'merge-base' else 'a' * 40 if args[0] == 'rev-parse' else 'safe\0'
     guard.check_push('unused', ['https://github.com/example/project.git'], 'HEAD', 'topic', run=run)
-    assert ('log', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
+    assert ('log', '--first-parent', '--no-merges', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
 
 
 @pytest.fixture
@@ -179,7 +181,7 @@ def test_public_body_requires_item_proof(candidate, monkeypatch, token_tracker, 
         if path == f'repos/{REPO}':
             return {'id': 123, 'full_name': REPO, 'visibility': 'public'}
         return forge(path, body)
-    monkeypatch.setattr(p, 'git', lambda *a: 'safe commit\0')
+    monkeypatch.setattr(p, 'git', lambda *a: 'b' * 40 if 'merge-base' in a else 'safe commit\0')
     args = ('unused', REPO, 'main', 'project-new', body, 'fix: publish', [])
     if refused:
         with pytest.raises(p.Refused, match='item-id at') as error:
@@ -194,7 +196,7 @@ def test_public_body_requires_item_proof(candidate, monkeypatch, token_tracker, 
 def test_item_lookup_cached_across_metadata_and_commits(token_tracker):
     checker = guard.item_checker()
     guard.scan([('PR title', 'utf8 UTF8'), ('PR body', 'utf8')], item_exists=checker)
-    guard.commits(lambda *a: 'utf8\0utf8\0', 'b' * 40, 'a' * 40, item_exists=checker)
+    guard.commits(lambda *a: 'b' * 40 if a[0] == 'merge-base' else 'utf8\0utf8\0', 'b' * 40, 'a' * 40, item_exists=checker)
     assert token_tracker == ['example-utf8']
 
 
@@ -256,7 +258,7 @@ def test_preflight_primary_item_appendix_by_visibility(candidate, monkeypatch, v
         if path == f"repos/{REPO}":
             return {"id": 123, "full_name": REPO, "visibility": visibility}
         return forge(path, body)
-    monkeypatch.setattr(p, "git", lambda *args: "safe commit\0")
+    monkeypatch.setattr(p, "git", lambda *args: "b" * 40 if "merge-base" in args else "safe commit\0")
     result = p.run("unused", REPO, "main", "project-new", "Concrete change", "fix: publish", [],
                    create=True, dry_run=dry_run, api=api)
     body = result["body"] if dry_run else forge.writes[0]["body"]
@@ -384,3 +386,49 @@ def test_forgejo_visibility(private, internal, public):
 def test_forgejo_visibility_requires_explicit_identity_and_booleans(info):
     with pytest.raises(guard.Refused, match='visibility unreadable'):
         guard.public_target(lambda path: info, 'owner/repo', forge='forgejo')
+
+
+@pytest.mark.parametrize('failure', ['merge-base', 'messages', 'patch', 'ambiguous'])
+def test_unreadable_delta_refuses_without_details(failure):
+    def read(*args):
+        if args[0] == 'merge-base':
+            if failure == 'ambiguous':
+                return 'b' * 40 + '\n' + 'c' * 40
+            if failure != 'merge-base':
+                return 'b' * 40
+        elif (failure == 'messages' and '--format=%B%x00' not in args
+              or failure == 'patch' and '--patch' not in args):
+            return ''
+        raise RuntimeError('FAKE_PRIVATE diagnostic')
+    with pytest.raises(guard.Refused, match='delta-unreadable') as error:
+        guard.commits(read, 'b' * 40, 'a' * 40)
+    assert 'FAKE_PRIVATE' not in str(error.value)
+
+
+@pytest.mark.parametrize('action', ['remove', 'context', 'add-then-remove'])
+def test_added_hunks_exclude_context_and_deletions_but_keep_intermediate_leaks(repair, action):
+    rec, _, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    from pathlib import Path
+    source = Path(ws) / 'fixture'
+    source.write_text('example-ticket123\nold\n')
+    assert git('-C', ws, 'add', 'fixture').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'base fixture').returncode == 0
+    base = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    source.write_text('new\n' if action == 'remove' else 'example-ticket123\nnew\n')
+    assert git('-C', ws, 'commit', '-am', 'update fixture').returncode == 0
+    if action == 'add-then-remove':
+        source.write_text('example-ticket123\nexample-ticket456\n')
+        assert git('-C', ws, 'commit', '-am', 'intermediate change').returncode == 0
+        source.write_text('example-ticket123\nnew\n')
+        assert git('-C', ws, 'commit', '-am', 'final change').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    def read(*args):
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if action == 'add-then-remove':
+        with pytest.raises(guard.Refused, match='added lines: configured-item-id'):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        guard.commits(read, base, head, item_exists=lambda _: False)
