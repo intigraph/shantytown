@@ -892,12 +892,12 @@ class SdTracker(BrTracker):
             return answer
         # Most plate polls already hold work. Loading the open queue also
         # hydrates every unread message, then discards it. Probe each held
-        # rank in precedence order; uncertainty keeps the full read path.
+        # rank in precedence order; uncertainty stops discovery.
         from .protocols import _PLATE_RANK
         for status in sorted(_PLATE_RANK, key=_PLATE_RANK.get):
             held = self._owner_rows(agent, status=status)
             if not held.complete:
-                break
+                return held
             if any(not is_board_message(row.get("title", "")) and not is_unworkable(row)
                    for row in held.exact()):
                 return held
@@ -1147,7 +1147,8 @@ class SdTracker(BrTracker):
 
     def _owner_rows(self, agent: str, *, include_closed: bool = False,
                     messages_only: bool = False, status: str | None = None) -> Answer[list[dict]]:
-        rows, failures = {}, []
+        rows = {}
+        how = f"sd list --assignee for {agent!r} and its short spelling, --limit 0"
         for owner in dict.fromkeys((agent, agent.split("/")[-1])):
             for prefix in (MESSAGE_PREFIXES if messages_only else (None,)):
                 try:
@@ -1172,10 +1173,10 @@ class SdTracker(BrTracker):
                             raise ValueError("listing returned an invalid issue")
                         rows[row["id"]] = row
                 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-                    failures.append(f"sd plate listing failed for owner {owner}: {error}")
-        how = f"sd list --assignee for {agent!r} and its short spelling, --limit 0"
-        if failures:
-            return Answer.capped(list(rows.values()), how=how, caveat="; ".join(failures))
+                    # Once completeness is lost, more prefix/owner reads only amplify
+                    # an overloaded backend; preserve observed rows and stop.
+                    return Answer.capped(list(rows.values()), how=how,
+                        caveat=f"sd plate listing failed for owner {owner}: {error}; list fan-out stopped")
         return Answer.complete_read(list(rows.values()), how=how)
 
     def inbox_items(self, agent: str, include_closed: bool = False) -> Answer[list[WorkItem]]:
