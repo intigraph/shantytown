@@ -381,13 +381,22 @@ def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]
     unreadable: list[str] = []
     keys = [key] if key else [r.key for r in records(root, unreadable)]
     write = writer
+    setup_error = None
     done, failed = 0, [f"{name}: unreadable spool record (UNKNOWN)" for name in unreadable]
     for k in keys:
         record = load(root, k)
         for statement in record.owed():
             try:
                 if write is None:
-                    write = _default_writer(root)
+                    if setup_error is not None:
+                        raise setup_error
+                    try:
+                        write = _default_writer(root)
+                    except Exception as error:
+                        # A failing profile/auth probe must not multiply by the
+                        # spool size. The next flush gets a fresh setup attempt.
+                        setup_error = error
+                        raise
                 write(record, statement)
             except Exception as error:
                 from .quipu import safe_write_diagnostic
