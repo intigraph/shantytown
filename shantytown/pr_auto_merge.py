@@ -8,6 +8,10 @@ from urllib.parse import quote
 
 from . import ephemeral as eph
 
+class ReviewRequired(eph.Refused):
+    """Admission needs a review job for the pinned head."""
+
+
 _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { nameWithOwner pullRequest(number: $number) {
     id number baseRefName state merged mergedAt headRefOid mergeCommit { oid }
@@ -266,6 +270,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     workflow_definition_guard(repo, pr, head, info, gh)
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
                                   repo=repo, release_files=release_files, release_bots=bots):
+        if why.startswith("no non-author APPROVE on the current head:"):
+            raise ReviewRequired(why)
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
 

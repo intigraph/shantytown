@@ -5155,7 +5155,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             head, request_id = a.head, None
             req = eph.Request(job=a.job, item=a.item, harness=a.harness, repo=a.pr_repo,
                               pr=a.pr, checkout=str(a.checkout) if a.checkout else None,
-                              head=head if a.job in ("task", "merge", "triage") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
+                              head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             import dataclasses
             req = dataclasses.replace(req, forge=_request_forge(req))
@@ -6007,6 +6007,7 @@ def _spawn_drain_events(a) -> int:
             # before review-round caps, with no LLM job or respawn path.
             review_detail = {}
             from .forge_lifecycle import api as lifecycle_api
+            from .pr_auto_merge import ReviewRequired
             if (ev["job"] in ("merge", "auto-merge") or ev["job"] == "review" and
                     _spawn_review_mode(a, ev["repo"], pr=ev["pr"], head=ev["head"],
                                        gh=lambda path: lifecycle_api(ev, _gh_json)(path),
@@ -6039,10 +6040,23 @@ def _spawn_drain_events(a) -> int:
                     if not a.dry_run:
                         pe.settle(a.root, ev, "admitted", time.time(), receipt)
                     counts["admitted"] += 1
+                    continue
+                except ReviewRequired as error:
+                    # Reuse review admission so replay, caps and stale-head
+                    # checks also govern a review discovered by the merge gate.
+                    original_eid = eid
+                    ev = {**ev, "job": "review", "reason": "new-head-unreviewed",
+                          "event_id": pe.event_id(ev["repo"], ev["pr"], ev["head"], "review")}
+                    eid = ev["event_id"]
+                    if eid in done or eid in seen and eid != original_eid:
+                        continue
+                    seen.add(eid)
+                    label = f"review {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
+                    print(f"  {label} required: {error}")
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
-                continue
+                    continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
                 try:
                     from .pr_auto_merge import disarm

@@ -467,7 +467,13 @@ Auto-merge and queue admission refuse a PR with the `hold` label or an
 unreadable label set. The existing merge gate also retains `do-not-merge`.
 A refused event remains pending for the next drain (within the normal pending
 TTL); removing the label lets that pass retry at the same pinned head. Internal
-mode-none PRs still need no review. Every arm uses `--match-head-commit`.
+mode-none PRs ordinarily need no review. If the merge gate specifically requires
+an exact-head review (including workflow changes), the drain instead recruits
+one review job pinned to that head. Replaying the event reuses the review's
+idempotency ledger; review-round caps, stale-head checks and spawn refusals still
+apply. Unknown evidence and other merge refusals do not recruit reviewers.
+Workflow changes still require attended lead approval after review.
+Every arm uses `--match-head-commit`.
 After GitHub has admitted a PR, adding a label requires an explicit dequeue or
 auto-merge cancellation by the operator; this consumer does not automate removal.
 

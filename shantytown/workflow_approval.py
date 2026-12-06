@@ -68,7 +68,11 @@ def ready(repo, pr, head, *, gh, verdict):
             or decision.get('author_agent_unknown') is not False
             or not isinstance(decision.get('approvals'), list) or not decision['approvals']
             or not isinstance(decision.get('blocking'), list)):
-        raise eph.Refused('exact-head non-author review job is not satisfied')
+        refusal = (auto.ReviewRequired if isinstance(decision, dict)
+                   and decision.get('approved') is False
+                   and decision.get('blocking') == []
+                   and isinstance(decision.get('approvals'), list) else eph.Refused)
+        raise refusal('exact-head non-author review job is not satisfied')
     reviews = gh(path + '/reviews?per_page=100')
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused('review inventory is incomplete')
