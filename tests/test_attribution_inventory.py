@@ -75,13 +75,13 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         "runtime.trust_answer() — an ANSWER consumed by the folder-trust chooser "
         "during the post-launch live check, "
         "not a message. Signing it would answer a different question."),
-    ("cli.py", "_cmd_inbox"): (
+    ("cli.py", "_send_or_read_inbox"): (
         ATTRIBUTED_UPSTREAM,
-        "msg = attribute(msg, _me(a)) at the top of _cmd_inbox. Behaviour pinned by "
+        "msg = attribute(msg, sender) after sender verification in _send_or_read_inbox. Behaviour pinned by "
         "test_inbox.py::test_a_pane_message_names_its_sender and its control."),
     ("cli.py", "_inbox_durable"): (
         ATTRIBUTED_UPSTREAM,
-        "the same `msg` _cmd_inbox attributed, handed in as a parameter."),
+        "the same `msg` _send_or_read_inbox attributed, handed in as a parameter."),
     ("delivery.py", "supervise"): (
         ATTRIBUTED_UPSTREAM,
         "replays the exact retained pre-type body, preserving its original sender. "
