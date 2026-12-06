@@ -79,6 +79,34 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
 
+    def terminal_read(self, item_id):
+        return self.stranded_read(item_id)
+
+    def terminal_unleased(self, item_id):
+        # Local job records cannot prove absence of a lease on another host.
+        # Keep repair fenced until the native backend exposes that predicate.
+        return False
+
+    def terminal_restore(self, prepared):
+        row = prepared['before']
+        if (not isinstance(row.get('assignee'), str)
+                or not row['assignee'].startswith('eph-')
+                or type(row.get('revision')) is not int):
+            raise ValueError('terminal ownership CAS precondition unknown')
+        self.update(row['id'], assignee=prepared['owner'],
+                    if_revision=row['revision'], transition_comment=prepared['comment'])
+
+    def terminal_landed(self, prepared, current):
+        row = prepared['before']
+        preserved = (set(GOVERNED_RELEASE_FIELDS) | {'agent_context'}) & set(row)
+        return (current.get('id') == row['id']
+                and current.get('assignee') == prepared['owner']
+                and type(current.get('revision')) is int
+                and current['revision'] == row['revision'] + 1
+                and all(current.get(key) == row[key] for key in preserved)
+                and any(isinstance(c, dict) and c.get('text') == prepared['comment']
+                        for c in current.get('comments', [])))
+
     def _read_tx(self, result) -> int | None:
         """Best-effort source cut from THIS SDK reply, not a separate watermark.
 
