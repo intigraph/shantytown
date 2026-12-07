@@ -15615,7 +15615,7 @@ def _cmd_worktree(a) -> int:
     repo = _resolve_repo(a.repo)
     try:
         if a.gc:
-            removed = cleanup_worktree(repo, agent)
+            removed = cleanup_worktree(repo, agent, root=a.root)
             dest = worktree_for(repo, agent)
             print(f"  {'removed' if removed else 'kept (holds work, or absent)'}: {dest}")
             return OK

@@ -8,7 +8,8 @@ ignored paths. Locked, dirty, unpushed, untracked or in-use work is retained.
 Git state is checked again immediately before removal. Branch refs are retained.
 
 Wholly ignored `target`, `node_modules`, `.venv`, `__pycache__`, `dist` and `build`
-directories are independently reclaimable, including within a dirty worktree.
+directories are reclaimable only after the containing repository passes the
+preservation guard. Dirty workspaces retain their build output as well.
 Tracked files, symlink escapes and nested filesystems are refused. An allocation
 measurement refusal retains that path and logs the error with zero reclaimed
 bytes; cleanup continues with the other independently admitted paths. Open file
@@ -54,3 +55,43 @@ Per-path dispositions (including allocated bytes removed) are appended to
 `st_cleanup_bytes_freed_total{trigger="cycle|ephemeral"}`. Corrupt counters remain
 UNKNOWN rather than publishing an invented zero. Failed proof or cleanup does
 not prevent the lifecycle transition. No cleanup branch deletes source refs.
+
+
+Every repository cleanup first records `git status --porcelain`,
+`git rev-list HEAD --not --remotes`, and `git stash list`. Any local changes,
+unpushed commits, stash (including kit-only stashes), or unreadable observation
+retains the workspace. The orphan reaper repeats this guard before removal;
+job teardown also retains its private temporary directory when its workspace
+is retained. There is no kit-only exception to this preservation boundary.
+
+Unpushed commits trigger one ordinary, non-forced push to `wt/rescue/<job>` on
+origin, subject to the existing publication guards. The remote SHA is read back.
+No rescue attempt commits dirty files, drops stashes, retries an uncertain push,
+or authorizes deletion in that cleanup pass. Dirty files and stashes remain
+local and require operator recovery. A missing remote or refused rescue retains
+both the work and the refusal.
+
+Observations and rescue/refusal counters persist atomically under
+`cleanup/preservation.json`; refusal events also append to
+`cleanup/preservation-alerts.jsonl`. The governor exports
+`st_eph_workspace_unpushed_work{job,repo,item,path,keeper}` (1 for retained work
+or unknown Git state), `st_eph_workspace_state_unknown`,
+`st_eph_workspace_checked_timestamp_seconds`, `st_eph_workspace_rescues_total`
+and `st_eph_workspace_refusals_total`. Set `ST_EPH_WORKSPACE_KEEPER` in the
+producer environment to the deployment's responsible keeper. Job records supply
+the item and repository labels; callers without a job record use an empty item.
+These labels and receipts contain operational data: keep them on the private
+monitoring plane.
+
+`examples/alerts/ephemeral-workspaces.yml` provides Alertmanager-bound Prometheus
+rules: retained work fires after 10 minutes of fresh evidence, zero stays quiet,
+and observations older than 15 minutes or missing observations report UNKNOWN.
+Install the rules and configure Alertmanager routing in the deployment; source
+publication does not install monitoring. Run their executable fixtures with
+`promtool test rules examples/alerts/ephemeral-workspaces.test.yml`.
+
+The repository owns lifecycle cleanup (`event_cleanup`), spawn/job teardown
+(`ephemeral`), and orphan reclaim (`ephemeral_worktrees`). Cargo cleanup is part
+of lifecycle cleanup; no separate cargo reaper or cron is shipped here. External
+reclaimers must call the same preservation guard before deleting workspaces;
+their installation and alert routing require deployment-side verification.

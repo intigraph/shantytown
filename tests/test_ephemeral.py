@@ -3014,7 +3014,10 @@ def test_purge_build_caches_removes_only_an_ignored_target(tmp_path, monkeypatch
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     tree, run = _cache_tree(tmp_path)
-    assert disk_mod.purge_build_caches(tree, git=eph._git) == ["target"]
+    run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'add', '.')
+    run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture')
+    run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    assert disk_mod.purge_build_caches(tree, git=eph._git, root=tmp_path / 'state', owner='worker') == ["target"]
     assert not (tree / "target").exists() and (tree / "src.rs").exists()
     # A tracked target/ is source, not cache: it must say no.
     (tree / ".gitignore").write_text("")
@@ -3076,11 +3079,9 @@ def _cargo_target(tree, rel='target'):
     return target
 
 
-def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_path, monkeypatch):
+def test_a_kept_worktree_retains_ignored_cargo_targets_and_its_work(tmp_path, monkeypatch):
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
-    # aegis-g68w.32 fix A: a worktree kept for a dirty file used to keep its
-    # rebuildable target/ too, ~30 GB of /srv/fleet across ended eph jobs.
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     _, tree = _job_tree(tmp_path, rec['name'], 'project')
     (tree / '.gitignore').write_text('target/\n')
@@ -3091,8 +3092,8 @@ def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_pat
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     [entry] = done['worktree_teardowns']
     assert entry['result'].startswith('kept (holds work)')
-    assert 'kept warm' in entry['result']
-    assert sum(p.exists() for p in (top, nested)) == 1
+    assert 'workspace retained: dirty' in entry['result']
+    assert all(p.exists() for p in (top, nested))
     assert (tree / 'tracked.txt').read_text() == 'output\n'
     assert (tree / 'notes.txt').read_text() == 'untracked work\n'
     assert (tree / '.gitignore').read_text() == 'target/\n'
@@ -3847,8 +3848,7 @@ def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch,
     before = eph.read(tmp_path, rec['name'])
     preview = reap(True)
     assert tree.exists() and eph.read(tmp_path, rec['name']) == before
-    eligible = case in ('landed', 'cherry-pick', 'kit', 'no-ledger', 'scratch',
-                        'runtime', 'projection', 'pushed', 'tooling')
+    eligible = case in ('landed', 'no-ledger', 'pushed')
     eligible = (eligible or (orphan and case == 'live')) and not (orphan and case == 'kit')
     assert any('would remove' in line for line in preview) == eligible
     if case != 'live':

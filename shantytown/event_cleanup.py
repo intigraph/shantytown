@@ -235,6 +235,7 @@ def policy(root, owner):
 
 
 def metrics(root):
+    from .workspace_preservation import metrics as preservation_metrics
     path = Path(root) / 'cleanup' / 'bytes.json'
     try:
         totals = json.loads(path.read_text()) if path.exists() else {}
@@ -242,13 +243,13 @@ def metrics(root):
         if any(v < 0 for v in totals.values()):
             raise ValueError('negative total')
     except (OSError, ValueError, TypeError, AttributeError):
-        return '# cleanup counter unavailable; totals unknown\n'
-    return '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
+        return preservation_metrics(root) + '# cleanup counter unavailable; totals unknown\n'
+    return preservation_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
         f'st_cleanup_bytes_freed_total{{trigger="{t}"}} {int(totals.get(t, 0))}\n'
         for t in ('cycle', 'ephemeral'))
 
 
-def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print):
+def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None):
     """Only caller-declared own trees, plus exact configured owner targets.
 
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
@@ -276,6 +277,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if common.returncode == 0 and common.stdout.strip():
                         groups.setdefault(common.stdout.strip(), []).append(p)
                         registered.add(p)
+            from .workspace_preservation import guard
+            blocked = set()
             candidates = []
             for tree in trees:
                 if real_directory(tree):
@@ -285,12 +288,21 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if listing.returncode or not entry or '\nlocked' in entry:
                         rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
                         continue
+                    refusal = guard(root, owner, tree, run=run, rec=rec)
+                    if refusal:
+                        blocked.add(tree)
+                        rows.append(dict(path=str(tree), bytes=0, reason=refusal))
+                        continue
                     candidates.extend((p, 'ignored build output') for p in ignored_directories(tree, run))
             for target in cfg['targets']:
                 p, repo = Path(target['path']), Path(target['repo'])
                 if (p in registered and real_directory(p) and real_directory(repo) and p != repo
                         and not inside(repo, p) and (p / 'CACHEDIR.TAG').is_file()
                         and not (p / 'CACHEDIR.TAG').is_symlink()):
+                    refusal = guard(root, owner, repo, run=run, rec=rec)
+                    if refusal:
+                        rows.append(dict(path=str(p), bytes=0, reason=refusal))
+                        continue
                     candidates.append((p, 'declared cargo target'))
             # In-tree Cargo targets participate in the same per-repository
             # warm policy as external targets; other derived output is disposable.
@@ -306,6 +318,13 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             for targets in groups.values():
                 keep.add(max(targets, key=lambda p: p.stat().st_mtime_ns))
             for path, reason in dict(candidates).items():
+                repository = next((t for t in trees if inside(path, t)), None)
+                if repository is None:
+                    repository = next(Path(t['repo']) for t in cfg['targets'] if Path(t['path']) == path)
+                refusal = guard(root, owner, repository, run=run, rec=rec, attempt_rescue=False)
+                if refusal:
+                    rows.append(dict(path=str(path), bytes=0, reason=refusal))
+                    continue
                 if any(inside(path, k) or inside(k, path) for k in keep):
                     rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
                     continue
@@ -330,6 +349,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
             for tree in trees:
                 if not real_directory(tree):
                     continue
+                if tree in blocked:
+                    continue
                 if tree in primary or not (tree / '.git').is_file():
                     rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))
                     continue
@@ -352,7 +373,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if common.returncode or not common.stdout.strip():
                     rows.append(dict(path=str(tree), bytes=0, reason='common repository unknown'))
                     continue
-                refusal = tree_refusal(tree, run, fetch=False)
+                refusal = (guard(root, owner, tree, run=run, rec=rec, attempt_rescue=False)
+                           or tree_refusal(tree, run, fetch=False))
                 if refusal or busy(tree) is not False:
                     rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
                     continue

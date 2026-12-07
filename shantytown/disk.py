@@ -110,7 +110,7 @@ def read(policy, root, *, usage=None) -> Reading:
 BUILD_CACHES = ("target",)
 
 
-def purge_build_caches(dest, *, git) -> list[str]:
+def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
     """Remove git-ignored build-cache dirs at the top of a worktree.
 
     Only a real directory (never a symlink) that git itself says is ignored and
@@ -119,6 +119,11 @@ def purge_build_caches(dest, *, git) -> list[str]:
     Returns the names removed."""
     import shutil as _shutil
     dest = Path(dest)
+    from .workspace_preservation import guard
+    if root is None or owner is None:
+        return []  # Retention observations need a durable monitoring destination.
+    if guard(root, owner, dest, run=git):
+        return []
     removed = []
     for name in BUILD_CACHES:
         cache = dest / name
@@ -136,6 +141,8 @@ def purge_build_caches(dest, *, git) -> list[str]:
             continue
         from .event_cleanup import in_use
         if in_use(cache) is not False:
+            continue
+        if guard(root, owner, dest, run=git, attempt_rescue=False):
             continue
         _shutil.rmtree(cache, ignore_errors=True)
         if not cache.exists():
