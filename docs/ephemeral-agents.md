@@ -2393,3 +2393,28 @@ mutation is recorded before returning failure and is never automatically retried
 a later unarmed observation requires operator investigation. Public comment
 failure leaves the recorded admission intact and reports delivery as unproved.
 `--dry-run` performs the reads without approving, enqueueing or posting.
+
+## Draft checkpoints
+
+With `[ephemeral] task_publish_first = true` (the default), commit the focused
+change and run `python -m shantytown.job_validation --focused -- <test command>`.
+Passing checks immediately invoke the job's identity-bound `--publish --head`
+path. A new task opens a draft PR; an existing PR receives a normal fast-forward
+update through its publication binding. Broad validation continues afterward;
+a draft is preservation evidence, not proof that broad checks passed.
+
+All task endings, including timeouts, turn limits, holds and blocked reports,
+attempt a WIP source commit and draft publication before result recording and
+teardown. Launcher files and scratch are excluded; staged launcher files and
+uncommitted instruction changes refuse the automatic commit. Hooks, metadata
+checks, origin checks and publication leases still apply. A prior publication
+refusal is never retried through recovery. Failed or uncertain attempts retain
+the worktree and an `end_publication` ledger entry with state `unpublished` and
+the reason; successful attempts record `published`, head and PR. Unchanged jobs
+record `no-work`. Interrupted attempts remain unpublished pending inspection.
+
+A respawn selects the latest verified publication for the same item, repository
+and forge, then admission re-reads the PR and leases its current head. An explicit
+PR takes precedence. Closed or moved bindings remain subject to admission gates.
+The next twenty task endings must be inspected to measure the operational
+target of zero local-only endings; fixtures alone cannot establish that result.

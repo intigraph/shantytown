@@ -168,13 +168,22 @@ def main(argv=None):
     parser.add_argument("--base-ref", help="PR base/target branch (compare at merge-base)")
     parser.add_argument("--prepare", help="shell command to prepare dependencies and export check environment")
     parser.add_argument("--timeout", type=float, default=900, help="seconds per validation run")
+    parser.add_argument('--focused', action='store_true',
+                        help='publish a draft checkpoint immediately after passing focused checks')
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command
     if command[:1] == ["--"]:
         command.pop(0)
     try:
-        return validate(Path.cwd(), command, base_ref=args.base_ref, timeout=args.timeout, prepare=args.prepare)
+        status = validate(Path.cwd(), command, base_ref=args.base_ref,
+                          timeout=args.timeout, prepare=args.prepare)
+        if status == 0 and args.focused:
+            head = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True,
+                                  text=True, check=True).stdout.strip()
+            return subprocess.run(['st', 'agent', 'spawn', '--publish', '--head', head],
+                                  check=False).returncode
+        return status
     except (Refused, OSError, subprocess.SubprocessError) as error:
         print(f"validation unproved: {error}", file=sys.stderr)
         return 2
