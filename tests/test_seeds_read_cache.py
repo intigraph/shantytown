@@ -59,6 +59,9 @@ def service(tmp_path, monkeypatch):
                 state["tx"] += 1
                 state["value"] = "after"
                 state["mutate"] = False
+            if "response" in state:
+                self.answer(state["response"])
+                return
             self.answer({"result": False} if query.startswith("ASK") else
                         {"rows": [{"value": value, "query": query}], "count": 1,
                          "truncated": False})

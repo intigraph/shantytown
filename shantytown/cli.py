@@ -17971,6 +17971,10 @@ def _code_fingerprint(pkg=None) -> str | None:
         return None
 
 
+from .tend_read_reuse import scoped_pass as _tend_read_scope
+
+
+@_tend_read_scope
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
     # REAP FIRST, before every early return (a maintenance window, a hold, an

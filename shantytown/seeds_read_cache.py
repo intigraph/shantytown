@@ -107,9 +107,11 @@ def exact_reads():
     readiness, a release gate) must take the exact fence however its caller
     was entered.
     """
+    from .tend_read_reuse import fresh_reads
     token = _STALE_TTL.set(0.0)
     try:
-        yield
+        with fresh_reads():
+            yield
     finally:
         _STALE_TTL.reset(token)
 
@@ -140,6 +142,8 @@ def invalidate_stale(*, message_only=False) -> None:
     lookups also refuse the tier while the cache cannot be written, so the
     fail-closed state survives this process.
     """
+    from .tend_read_reuse import invalidate
+    invalidate()
     scope = _PROJECTION.get()
     while scope is not None:
         # Writes can occur in this context; restart through the existing bounded
