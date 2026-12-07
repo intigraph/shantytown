@@ -136,10 +136,12 @@ jobs:
   # copies of the same answer for four times the runtime. 3.14 is the version
   # the consuming hosts actually run.
   # Keep the complete serial baseline and every isolated file; run the two
-  # modes on separate runners so the 17-minute baseline does not serialize A.
+  # modes on separate runners so the serial baseline does not serialize A.
   order-whole:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # The serial baseline exceeded 20 minutes; retain the complete run and
+    # leave room for runner variance without weakening the comparison gate.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
