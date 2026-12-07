@@ -35,8 +35,8 @@ class World(Forge):
         return subprocess.check_output(['git', '-C', str(self.root), *args], stderr=subprocess.PIPE)
 
     def __call__(self, path, body=None):
-        if path.startswith(f'repos/{REPO}/commits/'):
-            return {'sha': self.head if path.endswith('/feature') else self.base}
+        if path.startswith(f'repos/{REPO}/git/ref/heads/'):
+            return {'object': {'sha': self.head if path.endswith('/feature') else self.base}}
         result = super().__call__(path, body)
         if body is not None:
             result['head']['sha'], result['base']['sha'] = self.head, self.base

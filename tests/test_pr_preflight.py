@@ -48,8 +48,8 @@ class Forge:
         parsed = urlsplit(path)
         tail = parsed.path.removeprefix(f"repos/{REPO}/")
         query = parse_qs(parsed.query)
-        if tail.startswith("commits/"):
-            return {"sha": HEAD if tail == "commits/feature" else BASE}
+        if tail.startswith("git/ref/heads/"):
+            return {"object": {"sha": HEAD if tail == "git/ref/heads/feature" else BASE}}
         if tail == "pulls":
             self.list_calls += 1
             if self.list_calls == 2 and self.race:
@@ -271,7 +271,7 @@ def test_candidate_real_git_and_unpushed_negative(tmp_path):
     git("commit", "-qam", "change"); head = git("rev-parse", "HEAD")
     git("remote", "add", "origin", "https://github.com/example/project.git")
     def api(path):
-        return {"sha": head if path.endswith("feature") else base}
+        return {"object": {"sha": head if path.endswith("feature") else base}}
     result = p.candidate(tmp_path, REPO, "main", api)
     assert result["files"] == ["file.py"] and result["head"] == head
     with pytest.raises(p.Refused, match="exact candidate"):
@@ -584,13 +584,13 @@ def test_candidate_branch_resolution(monkeypatch, tmp_path, forgejo, status, fai
             return request(path)
     def request(path):
         calls.append(path)
-        endpoint = "branches" if forgejo else "commits"
+        endpoint = "branches" if forgejo else "git/ref/heads"
         assert path.startswith(f"repos/{REPO}/{endpoint}/")
-        if path.endswith("topic%2Ffix" if failed_ref == "topic/fix" else "/main") and status:
+        if path.endswith(("topic%2Ffix" if forgejo else "topic/fix") if failed_ref == "topic/fix" else "/main") and status:
             error = p.ForgejoError if forgejo else p.GitHubError
             raise error("GET", path, 1, status, "rejected")
-        sha = HEAD if path.endswith("topic%2Ffix") else BASE
-        return {"commit": {"id": sha}} if forgejo else {"sha": sha}
+        sha = HEAD if path.endswith("topic%2Ffix" if forgejo else "topic/fix") else BASE
+        return {"commit": {"id": sha}} if forgejo else {"object": {"sha": sha}}
     monkeypatch.setattr(p, "verify_origin", lambda *a: None)
     monkeypatch.setattr(p, "require_clean_source", lambda *a: None)
     def git(checkout, *args):
@@ -667,3 +667,35 @@ def test_github_malformed_create_reply_reads_back_verified_pr(candidate):
     result = create(forge)
     assert result['created'] == f'https://github.com/{REPO}/pull/99'
     assert len(forge.writes) == 1
+
+
+@pytest.mark.parametrize("status", [404, 422, 403])
+@pytest.mark.parametrize("remote", [
+    "", f"{HEAD}\trefs/heads/topic/fix", f"{OTHER}\trefs/heads/topic/fix",
+    f"{HEAD}\trefs/heads/other", "malformed",
+])
+def test_candidate_api_lag_uses_only_exact_remote_branch(monkeypatch, tmp_path, status, remote):
+    reads = []
+    monkeypatch.setattr(p, "verify_origin", lambda *a: None)
+    monkeypatch.setattr(p, "require_clean_source", lambda *a: None)
+
+    def git(checkout, *args):
+        reads.append(args)
+        return {"symbolic-ref": "topic/fix", "rev-parse": HEAD,
+                "diff": "file.py\0", "ls-remote": remote}.get(args[0], "")
+
+    def api(path):
+        if path.endswith("/main"):
+            return {"object": {"sha": BASE}}
+        assert path == f"repos/{REPO}/git/ref/heads/topic/fix"
+        raise p.GitHubError("GET", path, 1, status, "unavailable")
+
+    monkeypatch.setattr(p, "git", git)
+    if status != 403 and remote == f"{HEAD}\trefs/heads/topic/fix":
+        assert p.candidate(tmp_path, REPO, "main", api)["head"] == HEAD
+    else:
+        with pytest.raises(p.Refused):
+            p.candidate(tmp_path, REPO, "main", api)
+    probes = [args for args in reads if args[0] == "ls-remote"]
+    assert probes == ([] if status == 403 else [
+        ("ls-remote", "--heads", "origin", "refs/heads/topic/fix")])
