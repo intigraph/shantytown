@@ -5564,6 +5564,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
                 scratch.mkdir(parents=True, exist_ok=True)
                 rec["workspace"] = str(scratch)
+            from .mini_dispatch import enroll
+            try:
+                enroll(a.root, rec, policy.mini)
+            finally:
+                if rec.get('mini'):
+                    eph.write(a.root, rec)
             # Attended jobs get their exact per-job allowlist (aegis-e579 B).
             # Git destinations already have a receipt if this step fails.
             eph.write_attended_settings(rec, unattended=unattended)
@@ -5616,7 +5622,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             plate_publish.publish_id(
                 a.root, rec["name"], rec["item"], session=rec.get("session"),
                 source="spawn", revision=getattr(snapshot, "revision", None),
-                tx=getattr(snapshot, "tx", None))
+                tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)

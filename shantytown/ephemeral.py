@@ -2515,6 +2515,8 @@ def prompt(rec: dict) -> str:
                    "Do not switch or check out another head: head-move-needs-controller; "
                    "report blocked for a fresh controller launch if a head move is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
+    from .mini_dispatch import proposal_instructions
+    source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
     if rec['job'] == 'task' and rec.get('task_publish_first', True):
         metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
@@ -3424,6 +3426,8 @@ def report_head(rec: dict) -> str:
 def report_text(rec: dict) -> str:
     r = rec["result"]
     text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    if mini := rec.get('mini_outcome'):
+        text += '\n\nMini lifecycle: ' + json.dumps(mini, sort_keys=True)
     if diagnostic := rec.get('exit_diagnostics'):
         text += (f"\n\nExit observation: {diagnostic['state']}; "
                  f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
@@ -3942,6 +3946,21 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
            assignee_of=None) -> tuple[dict, list[str]]:
+    from .mini_dispatch import settle
+    with run_lock(root, name):
+        current = read(root, name)
+        if current and current.get('mini') and current.get('result') is None:
+            try:
+                outcome = settle(root, current)
+                current['mini_outcome'] = outcome
+            except (OSError, ValueError, KeyError, TypeError, Refused) as error:
+                outcome = {'phase': 'unknown', 'diagnostic': type(error).__name__}
+                current['mini_outcome'] = outcome
+            with lock(root):
+                write(root, current)
+            summary += '\nMini lifecycle: ' + outcome['phase']
+            if outcome['phase'] != 'retired':
+                verdict = 'blocked'
     from .publication_receipt import merge
     try:
         if note := merge(root, name):
