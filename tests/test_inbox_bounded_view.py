@@ -160,3 +160,23 @@ def test_message_graph_page_keeps_large_legacy_queue_bounded(wire, monkeypatch, 
         assert selected[0].id == 'msg-new'
     assert all('COUNT(DISTINCT ?s)' in q or 'LIMIT 15' in q
                or 'LIMIT 10000' in q for q in queries)
+
+
+def test_message_graph_count_keeps_large_legacy_queue_bounded(wire, monkeypatch):
+    from test_message_graph_inbox import FakeMsgTracker
+
+    data, queries = wire
+    for i in range(1700):
+        graph, subject = add(data, f'demo-{i:04}', title=f'inbox: payload-{i}')
+        graph.add((subject, URIRef(window.sp.SCHEMA+'dateCreated'),
+                   Literal('2026-01-01T00:00:00Z')))
+    assert not seeds_inbox.read(PROOF, 'worker').complete
+    t = tracker(monkeypatch)
+    legacy = TrackerInbox(t, lambda: pytest.fail('whole inbox listing'), items_for=t.inbox_items)
+    monkeypatch.setattr(legacy, 'unread', lambda *a: pytest.fail('full legacy metadata read'))
+    native = FakeMsgTracker()
+    native.msgs = [dict(id='msg-new', to='worker', text='native', read_at=None)]
+    box = MessageGraphInbox(legacy, native)
+    queries.clear()
+    assert box.unread_count('worker') == 1701
+    assert len(queries) == 1 and 'COUNT(DISTINCT ?s)' in queries[0]

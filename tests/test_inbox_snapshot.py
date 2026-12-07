@@ -192,3 +192,21 @@ def test_legacy_pages_remain_bounded_across_cached_and_changed_windows(wire, old
                                       else ['msg-1', 'msg-0', 'seed-0'])
     assert calls == [('worker', 3, oldest_first)] * 3
     assert len(tracker.list_calls) == 2
+
+
+def test_legacy_counts_stay_bounded_across_cached_and_changed_windows(wire):
+    box, tracker = box_for(wire, count=2)
+    calls = []
+    class Legacy:
+        def unread(self, me):
+            pytest.fail('legacy metadata must stay bounded')
+        def unread_count(self, me):
+            calls.append(me)
+            return 1700
+    box = MessageGraphInbox(Legacy(), tracker)
+    for changed in (False, False, True):
+        if changed:
+            wire.tx += 1
+        assert box.unread_count('worker') == 1702
+    assert calls == ['worker'] * 3
+    assert len(tracker.list_calls) == 2

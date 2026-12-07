@@ -1011,7 +1011,10 @@ class MessageGraphInbox:
         return legacy + window
 
     def unread_count(self, me: str) -> int:
-        return len(self.unread(me))
+        # Counting legacy mail must not hydrate its field-budgeted metadata.
+        total = self._legacy.unread_count(me) if self._legacy_read else 0
+        _, window = self._unread_parts(me, include_legacy=False)
+        return total + len(window)
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
         # Legacy metadata has a whole-queue field budget; a page must keep
