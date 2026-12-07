@@ -25,6 +25,62 @@ def feeder(tmp_path, monkeypatch, rows, *, active=(), free=('a', 'b'), preview=N
     return f, calls
 
 
+@pytest.mark.parametrize('free,pending,expected_snapshots', [
+    ([], {}, 0), (['a'], {}, 1),
+    ([], {'a': {'item': 'reserved', 'at': 1}}, 1),
+])
+def test_snapshot_requires_capacity_or_pending_intents(
+        tmp_path, monkeypatch, free, pending, expected_snapshots):
+    f, calls = feeder(tmp_path, monkeypatch, [row('new')], free=free)
+    directory = tmp_path / 'refill'
+    directory.mkdir()
+    (directory / 'state.json').write_text(json.dumps({'pending': pending}))
+    snapshots = []
+    f.snapshot = lambda: (snapshots.append(True) or [row('new')], [])
+    f.sweep()
+    assert len(snapshots) == expected_snapshots
+    assert calls == ([('new', 'a')] if free else [])
+    state = json.loads((directory / 'state.json').read_text())
+    assert state['pending'] == pending
+    if not expected_snapshots:
+        assert state['skipped'] == 'no-free-members'
+        assert 'split' not in state
+        assert 'st_refill_observation_known 0' in metrics(tmp_path, 1000)
+        assert 'st_refill_owned_queue_idle_seconds' not in metrics(tmp_path, 1000)
+
+
+def test_skipped_tick_clears_stale_metrics_and_resumes_when_capacity_returns(tmp_path, monkeypatch):
+    free = ['a']
+    f, calls = feeder(tmp_path, monkeypatch, [row('owned', assignee='a')], free=free)
+    f.sweep()
+    free.clear()
+    f.sweep()
+    state = json.loads((tmp_path / 'refill/state.json').read_text())
+    assert state['observations'] == state['waiting'] == state['lap'] == {}
+    assert 'split' not in state
+    assert json.loads((tmp_path / 'refill/observations.jsonl').read_text().splitlines()[-1])[
+        'skipped'] == 'no-free-members'
+    free.append('a')
+    f.sweep()
+    state = json.loads((tmp_path / 'refill/state.json').read_text())
+    assert 'skipped' not in state and 'split' in state
+    assert 'st_refill_observation_known 1' in metrics(tmp_path, 1000)
+
+
+def test_cli_no_capacity_makes_no_tracker_queries(tmp_path, monkeypatch):
+    from shantytown import cli, fleet, refill
+    def unexpected(*args, **kwargs):
+        pytest.fail('no board, preview, dispatch or alert read expected')
+    monkeypatch.setattr(feed_check, 'free_feedable_workers', lambda *a, **kw: [])
+    monkeypatch.setattr(fleet, 'collect', lambda peers: [])
+    monkeypatch.setattr(feed_check, 'tend_ready', unexpected)
+    monkeypatch.setattr(feed_check, 'tend_active', unexpected)
+    monkeypatch.setattr(cli, '_tracker', unexpected)
+    monkeypatch.setattr(cli, '_cmd_go', unexpected)
+    assert from_cli(NS(root=tmp_path), None, None, None,
+                    NS(host_peers={}), log=lambda *a: None) == []
+
+
 def test_empty_and_blocked_plates_are_refilled_without_admin_message(tmp_path, monkeypatch):
     rows = [row('first'), row('second')]
     blocked = row('blocked', assignee='a', labels=['blocked:external'])
