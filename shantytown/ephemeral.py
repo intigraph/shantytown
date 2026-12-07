@@ -2623,17 +2623,36 @@ _CTX_LEFT = re.compile(r"(\d{1,3})% left")
 EMPTY, OURS, PARTIAL, FOREIGN, UNSEEN = "empty", "ours", "partial", "foreign", "unseen"
 
 
+#: Rows of scrollback a delivery capture reads at minimum.
+COMPOSER_HISTORY = 200
+
+
+def composer_history(text: str, width: int = 80) -> int:
+    """Scrollback rows a delivery capture needs to keep the composer's prompt row.
+
+    Claude Code 2.1.337 no longer folds st's chunked typing into a
+    `[Pasted text #1 +N lines]` token, so a long job fills the composer row by
+    row. At st's 80 columns a startup job wraps to about 200 rows. A fixed
+    200-row capture then lost the prompt glyph above its top, every look read
+    UNSEEN, and Enter was withheld on a box holding exactly the job. 
+    Size the capture to the job's wrapped height plus margin, bounded."""
+    usable = max(20, width - 4)
+    rows = sum(max(1, -(-len(line) // usable)) for line in text.splitlines() or [""])
+    return max(COMPOSER_HISTORY, min(rows + 60, 4000))
+
+
 def _composer(screen: str):
     """(raw prompt line, plain body lines, plain lines above) of the LAST
     composer frame on screen, or None. A frame is a line opening with the
     prompt glyph and closed by a border row below it; transcript echoes of
-    earlier messages carry the glyph but no border under them."""
+    earlier messages carry the glyph but no border under them. The whole
+    capture is scanned: its height is the caller's bound (composer_history)."""
     from .triage import strip_attrs
     raw = screen.splitlines()
     while raw and not strip_attrs(raw[-1]).strip():
         raw.pop()
     plain = [strip_attrs(line) for line in raw]
-    for i in range(len(plain) - 1, max(-1, len(plain) - 200), -1):
+    for i in range(len(plain) - 1, -1, -1):
         if not plain[i].lstrip().startswith(_PROMPT):
             continue
         body = []
