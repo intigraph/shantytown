@@ -4088,6 +4088,12 @@ def _spawn_verdict_policy(a):
     return cfg.ephemeral, cfg
 
 
+def _publication_api(rec):
+    from .forge_lifecycle import api
+    from .pr_preflight import github
+    return api(rec, github)
+
+
 def _lifecycle_api(rec):
     from .forge_lifecycle import api
     return api(rec, _gh_json)
@@ -5085,9 +5091,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
             if rec.get('job') == 'task' and not rec.get('pr') and policy.task_publish_first:
                 from .task_checkpoint import publish
-                result = publish(rec, a.head, api=_lifecycle_api(rec))
+                result = publish(rec, a.head, api=_publication_api(rec))
             else:
-                result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
+                result = task_publication.publish(rec, a.head, gh=_publication_api(rec))
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
             from .publication_receipt import submit
