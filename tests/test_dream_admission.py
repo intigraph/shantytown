@@ -115,6 +115,28 @@ def test_real_spawn_gate_binds_dream_bounds_and_refuses_plain_p1(monkeypatch, tm
     assert 'without repository authority' in cli._spawn_governor_refusal(args, card)
 
 
+@pytest.mark.parametrize('missing_table', ['dream', 'governor.dream'])
+def test_spawn_with_legacy_config_never_gets_dream_admission(monkeypatch, tmp_path, missing_table):
+    from shantytown import cli, config
+    cfg = config.Config()
+    if missing_table == 'dream':
+        cfg = SimpleNamespace(**{k: v for k, v in vars(cfg).items() if k != 'dream'})
+    else:
+        cfg = replace(cfg, governor=SimpleNamespace(**{
+            k: v for k, v in vars(cfg.governor).items() if k != 'dream'}))
+    args = SimpleNamespace(root=tmp_path, _spawn_item_snapshot=item(),
+        _spawn_candidate_record=dict(job='task'))
+    monkeypatch.setattr(cli, '_account_launch_refusal', lambda *a: '')
+    monkeypatch.setattr(cli, '_governors', lambda a: (cfg, {'base': object()}))
+    monkeypatch.setattr(cli, '_governor_for', lambda *a: ('base',
+        SimpleNamespace(evaluate=lambda **kw: verdict()), None))
+    monkeypatch.setattr(cli, '_catalog', lambda a: None)
+    monkeypatch.setattr(cli, '_tracker', lambda a: None)
+    refusal = cli._spawn_governor_refusal(args, SimpleNamespace(name='job'))
+    assert ('P1' in refusal if missing_table == 'dream' else refusal == 'governor.dream: disabled')
+    assert 'work_class' not in args._spawn_candidate_record
+
+
 def test_fleet_slot_requires_complete_new_censuses():
     cfg = SimpleNamespace(host_peers={'peer': object()})
     args = SimpleNamespace(_account_governor=SimpleNamespace(

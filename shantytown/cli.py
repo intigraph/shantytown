@@ -1323,7 +1323,8 @@ def _dispatch_gate(a):
         from . import work_class
         verdict = work_class.for_card(verdicts[harness], cfg.governor, card, a.root)
         from . import dream_admission
-        if dream_admission.candidate(item, cfg.dream.class_label):
+        if (getattr(cfg, "dream", None) is not None
+                and dream_admission.candidate(item, cfg.dream.class_label)):
             from . import ephemeral
             bound = next((job for job in ephemeral.live(a.root)
                           if job.get("name") == agent and job.get("item") == item.id
@@ -1331,7 +1332,8 @@ def _dispatch_gate(a):
             if bound is None:
                 return "governor.dream: dispatch requires an admitted dream job"
             refusal, explanation = dream_admission.dispatch(
-                verdict, item, policy=cfg.governor.dream, label=cfg.dream.class_label,
+                verdict, item, policy=getattr(cfg.governor, "dream", dream_admission.Policy()),
+                label=cfg.dream.class_label,
                 cycles=dream_mod.State(a.root).read().get("cycles"),
                 live_jobs=[j for j in ephemeral.live(a.root) if j.get("name") != agent],
                 lane=getattr(item, "assignee", None))
@@ -4572,7 +4574,8 @@ def _spawn_governor_refusal(a, card) -> str:
         from . import dream_admission
         rec = getattr(a, "_spawn_candidate_record", None)
         item = getattr(a, "_spawn_item_snapshot", None) if rec is not None else None
-        dreaming = item is not None and dream_admission.candidate(item, cfg.dream.class_label)
+        dreaming = (item is not None and getattr(cfg, "dream", None) is not None
+                    and dream_admission.candidate(item, cfg.dream.class_label))
         if not governors:
             return "governor.dream: measured governor required" if dreaming else ""
         lane, governor, unconfigured = _governor_for(cfg, governors, card, a.root)
@@ -4595,7 +4598,8 @@ def _spawn_governor_refusal(a, card) -> str:
             from . import ephemeral
             state = dream_mod.State(a.root)
             refusal, explanation = dream_admission.dispatch(
-                verdict, item, policy=cfg.governor.dream, label=cfg.dream.class_label,
+                verdict, item, policy=getattr(cfg.governor, "dream", dream_admission.Policy()),
+                label=cfg.dream.class_label,
                 cycles=dream_admission.cycle_membership(state, _tracker(a), getattr(item, "assignee", None)),
                 live_jobs=dream_admission.fleet_jobs(a, cfg, ephemeral.live(a.root)),
                 lane=getattr(item, "assignee", None))
