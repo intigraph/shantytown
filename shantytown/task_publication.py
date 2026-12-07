@@ -111,7 +111,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
         result = git('-C', workspace, *args)
         if result.returncode:
             raise eph.Refused('task publication Git precondition failed: ' + args[0])
-        return result.stdout.strip()
+        return result.stdout if args[0] in {"show", "log"} else result.stdout.strip()
 
     lease = rec.get('publication_binding')
     if (not isinstance(lease, dict) or lease.get('repo') != repo or lease.get('pr') != pr
@@ -174,8 +174,9 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     item_exists = publication_text.item_checker()
     warnings = []
     try:
-        if publication_text.public_target(gh, repo, forge=rec.get("forge", "github")):
-            publication_text.commits(read, tip, head, item_exists=item_exists)
+        public = publication_text.public_target(gh, repo, forge=rec.get("forge", "github"))
+        publication_text.commits(read, tip, head, item_exists=item_exists, public=public)
+        if public:
             # Existing metadata is already public and this repair does not edit it.
             # Keep cleanup visible without stranding a clean commit-only repair.
             for field in ("PR title", "PR body"):

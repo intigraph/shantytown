@@ -66,6 +66,9 @@ class Forge:
 
 @pytest.fixture
 def candidate(monkeypatch):
+    # These API orchestration cases use synthetic SHAs and no source checkout.
+    # Real commit scanning is exercised by the scratch and publication suites.
+    monkeypatch.setattr("shantytown.publication_text.commits", lambda *a, **kw: None)
     value = {"head": HEAD, "head_ref": "feature", "base": BASE,
              "base_ref": "main", "files": ["src/shared.py"]}
     monkeypatch.setattr(p, "candidate", lambda *a: deepcopy(value))
