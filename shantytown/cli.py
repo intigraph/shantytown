@@ -5093,10 +5093,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     current["publication_refusal"] = str(error)
                     eph.write(a.root, current)
                 raise
-            with eph.lock(a.root):
-                current = eph.read(a.root, me)
-                current.pop("publication_refusal", None)
-                eph.write(a.root, current)
+            # The controller ledger is read-only inside source-job sandboxes.
+            # Leave acknowledgement and refusal cleanup to the supervisor.
             from .publication_receipt import submit
             result["publication_record"] = submit(a.root, me, result, rec["workspace"])
             print(json.dumps(result))

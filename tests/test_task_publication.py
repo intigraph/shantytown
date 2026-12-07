@@ -286,7 +286,8 @@ def test_attended_pr_triage_publishes_with_the_same_ff_guard(repair):
 
 
 @pytest.mark.parametrize('job', ['task', 'triage'])
-def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, job):
+@pytest.mark.parametrize('readonly_controller', [False, True])
+def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, job, readonly_controller):
     from shantytown import cli
     from test_ephemeral import _st
     rec, head, info, run, calls, remote, _ = repair
@@ -301,6 +302,10 @@ def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, j
     monkeypatch.setattr(cli, '_gh_json', lambda _: info)
     publish = pub.publish
     monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
+    if readonly_controller:
+        def readonly(*args):
+            raise OSError(30, 'Read-only file system')
+        monkeypatch.setattr(eph, 'lock', readonly)
     assert _st(root, '--publish', '--head', head) == cli.OK
     from shantytown import publication_receipt
     receipt = json.loads((Path(rec['workspace']) / publication_receipt.FILE).read_text())

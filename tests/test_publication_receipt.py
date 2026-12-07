@@ -36,6 +36,7 @@ def test_supervisor_verifies_receipt(tmp_path, monkeypatch, forgery, warnings):
     if warnings:
         receipt['warnings'] = [{'level': 'WARNING', 'field': 'PR body', 'class': 'digest'}]
     rec['pr'] = 7
+    rec['publication_refusal'] = 'earlier refusal'
     rec['publication_binding'] = {'branch': receipt['branch']}
     eph.write(tmp_path, rec)
     receipts.submit(tmp_path, rec['name'], receipt, workspace)
@@ -56,9 +57,11 @@ def test_supervisor_verifies_receipt(tmp_path, monkeypatch, forgery, warnings):
         with pytest.raises(eph.Refused):
             receipts.merge(tmp_path, rec['name'], api=api)
         assert 'publication' not in eph.read(tmp_path, rec['name'])
+        assert eph.read(tmp_path, rec['name'])['publication_refusal'] == 'earlier refusal'
     else:
         assert receipts.merge(tmp_path, rec['name'], api=api) == 'publication recorded'
         assert eph.read(tmp_path, rec['name'])['publication'] == receipt
+        assert 'publication_refusal' not in eph.read(tmp_path, rec['name'])
 
 
 def test_supervisor_finish_merges_before_reporting(tmp_path, monkeypatch):

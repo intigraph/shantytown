@@ -3730,6 +3730,7 @@ def record_publication(root, name, receipt, workspace):
                 or receipt.get("verified") is not True):
             raise Refused("publication receipt is not bound to a live source-job checkout")
         rec["publication"] = receipt
+        rec.pop("publication_refusal", None)
         write(root, rec)
 
 
