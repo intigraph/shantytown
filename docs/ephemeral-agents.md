@@ -1953,7 +1953,10 @@ the shared controller ledger lock. At report handling or the next tend pass, the
 supervisor checks the job, repository, PR, branch, local HEAD and fresh remote
 head against its ledger before recording the publication under the ledger lock.
 A mismatched receipt is retained for inspection without changing the ledger.
-Pending receipt delivery alone does not make a verified publication blocked.
+The supervisor clears any earlier publication refusal only when it records the
+verified receipt; the publishing job does not mutate the controller ledger after
+a successful push. Pending receipt delivery alone does not make a verified
+publication blocked.
 
 Progress updates on already held work and comments do not need the host plate
 admission lock. Assignments and updates that could consume a new slot still use
