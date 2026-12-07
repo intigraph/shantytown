@@ -257,12 +257,29 @@ def test_checkpoint_rejects_invalid_item_before_io(source, monkeypatch, item):
 @pytest.mark.parametrize('ending', [False, True])
 @pytest.mark.parametrize('item', ['project-new', 'project-new.2'])
 @pytest.mark.parametrize('fault', [None, 'existing', 'auth', 'forbidden', 'rate', 'transport', 'malformed', 'base', 'origin', 'repo', 'changed', 'lost'])
-def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault):
+def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault, guard_case=None):
     import json
     from urllib.parse import parse_qs, urlsplit
     from shantytown import cli, pr_preflight as p
     root, ws, rec = source
-    (ws / 'module.py').write_text('changed\n')
+    from types import SimpleNamespace
+    from shantytown import publication_text as guard
+    visibility, payload = guard_case or ('private', 'clean')
+    monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix=''))
+    content = {'inventory': 'changed', 'clean': 'changed', 'tracker': 'example-ticket',
+               'secret': 'gh' + 'p_' + 'A' * 30}[payload]
+    (ws / 'module.py').write_text(content + '\n')
+    if payload == 'inventory':
+        import hashlib
+        from test_publication_text import COMPATIBILITY_LINES
+        source_text = '\n'.join(COMPATIBILITY_LINES) + '\n'
+        (ws / 'contract.yml').write_text(source_text)
+        inventory = ws / guard._INVENTORY
+        inventory.parent.mkdir(parents=True)
+        inventory.write_text(json.dumps(dict(version=1, files={'contract.yml': dict(
+            reason='Compatibility contract', lines={hashlib.sha256(line.encode()).hexdigest(): 1
+                                                   for line in COMPATIBILITY_LINES})}), indent=2))
     head = checkpoint.snapshot(rec)
     base = rec['worktree_base_sha']
     branch = f"wt/{rec['name']}"
@@ -305,7 +322,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         calls.append(path)
         tail = urlsplit(path).path.removeprefix(f'repos/{repo}/')
         if path == f'repos/{repo}':
-            return dict(id=123, full_name=repo, visibility='private')
+            return dict(id=123, full_name=repo, visibility=visibility, private=visibility == 'private', internal=visibility == 'internal')
         if tail.startswith(('commits/', 'branches/')):
             assert tail.startswith('commits/' if forge == 'github' else 'branches/')
             if fault in ('auth', 'forbidden', 'rate'):
@@ -355,12 +372,13 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
                                    persist_event=lambda *a: None, comment=lambda *a: None,
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == 'done'
-            if fault in (None, 'existing'):
+            if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
                 assert result['end_publication']['state'] == 'published', result['end_publication']
             return result
         return checkpoint.publish(rec, head, api=cli._publication_api(rec))
 
-    if fault not in (None, 'existing'):
+    denied = visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')
+    if fault not in (None, 'existing') or denied:
         if ending:
             result = publish()
             assert result['end_publication']['state'] == 'unpublished'
@@ -382,7 +400,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     if pushes:
         assert pushes[0] == ('push', 'origin', f'{head}:refs/heads/{branch}')
     assert writes[0]['draft'] is True and writes[0]['base'] == 'main'
-    assert ('Bead: ' + item) in writes[0]['body']
+    assert (('Bead: ' + item) in writes[0]['body']) == (visibility != 'public')
     assert writes[0]['title'].startswith('WIP:') == (forge == 'forgejo')
     assert any('wt%2F' in path for path in calls)
 
@@ -405,3 +423,15 @@ def test_ending_adapter_construction_failure_still_records_result_and_teardown(s
     # Missing forge credentials are a known refusal, recorded as unpublished.
     assert 'end publication: unpublished; Refused' in result['result']['summary']
     assert teardown == [rec['name']]
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('ending', [False, True])
+@pytest.mark.parametrize('visibility,payload', [
+    ('public', 'tracker'), ('internal', 'tracker'), ('private', 'tracker'),
+    ('public', 'secret'), ('private', 'secret'), ('internal', 'secret'),
+    ('unknown', 'clean'), ('public', 'clean'), ('public', 'inventory'),
+])
+def test_checkpoint_and_finish_visibility_secret_matrix(source, monkeypatch, forge, ending, visibility, payload):
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, forge, ending, 'project-new', None, (visibility, payload))

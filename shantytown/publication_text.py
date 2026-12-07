@@ -2,7 +2,11 @@
 
 # arming: library -- called by PR creation and both guarded push paths.
 """
+from collections import Counter
 from functools import cache
+import hashlib
+import json
+from pathlib import PurePosixPath
 import re
 import subprocess
 from urllib.parse import quote
@@ -14,6 +18,8 @@ class Refused(ValueError):
 
 # Deployment names belong in configuration; only generic shapes are built in.
 _PATTERNS = {
+    "private-key": re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
+    "token": re.compile(r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|(?:secret|token|password|api_key)\s*[\"']?\s*[:=]\s*[\"']?[a-z0-9_+/=-]{16,})"),
     "digest": re.compile(r"(?<![a-z0-9])[a-f0-9]{64}(?![a-z0-9])", re.I),
 }
 
@@ -67,7 +73,13 @@ def public_target(api, repo, *, forge="github"):
                 or type(info.get("private")) is not bool
                 or type(info.get("internal")) is not bool):
             raise Refused("publication refused: target visibility unreadable")
-        return not (info["private"] or info["internal"])
+        public = not (info["private"] or info["internal"])
+        if "visibility" in info and info["visibility"] != (
+                "private" if info["private"] else "internal" if info["internal"] else "public"):
+            raise Refused("publication refused: target visibility unreadable")
+        return public
+    if isinstance(info, dict) and info.get("full_name", repo) != repo:
+        raise Refused("publication refused: target visibility unreadable")
     visibility = info.get("visibility") if isinstance(info, dict) else None
     if not isinstance(visibility, str) or visibility not in {"public", "private", "internal"}:
         raise Refused("publication refused: target visibility unreadable")
@@ -84,18 +96,20 @@ _CHECKSUM_VERIFY = re.compile(
     r"[\"']\s*\|\s*sha256sum\s+(?:-c|--check)(?:\s+-)?\s*$", re.I)
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False):
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=()):
     """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
     for kind, pattern in policy().publication_denylist.items():
+        if not public and kind in {"item-id", "tracker-id", "internal-host", "internal-path", "crew-name"}:
+            continue
         # Reusing a class must not weaken the built-in digest check.
         patterns["configured-" + kind] = re.compile(pattern)
     hits = []
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
-        for match in _BARE_ITEM.finditer(text):
+        for match in (_BARE_ITEM.finditer(text) if public else ()):
             line = text.count("\n", 0, match.start()) + 1
             column = match.start() - text.rfind("\n", 0, match.start())
             try:
@@ -108,6 +122,12 @@ def findings(fields, *, item_exists=None, workflow_checksums=False):
                 hits.append((field, "item-id", line, column))
         for kind, pattern in patterns.items():
             for match in pattern.finditer(text):
+                if kind == "digest" and match.group() in content_digests:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    value = text[start:end if end >= 0 else len(text)]
+                    if re.fullmatch(r'\s*"[a-f0-9]{64}": [1-9][0-9]*,?\s*', value):
+                        continue
                 if kind == "digest" and workflow_checksums:
                     start = text.rfind("\n", 0, match.start()) + 1
                     end = text.find("\n", match.end())
@@ -122,14 +142,54 @@ def findings(fields, *, item_exists=None, workflow_checksums=False):
     return hits
 
 
-def scan(fields, *, item_exists=None, workflow_checksums=False):
-    hits = findings(fields, item_exists=item_exists, workflow_checksums=workflow_checksums)
+def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=()):
+    hits = findings(fields, item_exists=item_exists, workflow_checksums=workflow_checksums,
+                    public=public, content_digests=content_digests)
     if hits:
         raise Refused("public publication refused: " + "; ".join(
             f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
 
 
-def commits(read, base, head, *, item_exists=None):
+_INVENTORY = "docs/compatibility/legacy-name-contracts.json"
+
+
+def inventory_digests(read, commit):
+    """Prove line hashes from committed bytes, never from a filename alone."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate inventory key")
+            result[key] = value
+        return result
+    try:
+        document = json.loads(read("show", f"{commit}:{_INVENTORY}"), object_pairs_hook=unique)
+        if set(document) != {"version", "files"} or type(document["version"]) is not int or document["version"] != 1:
+            return ()
+        if not isinstance(document["files"], dict):
+            return ()
+        allowed = set()
+        for path, entry in document["files"].items():
+            name = PurePosixPath(path)
+            if name.is_absolute() or ".." in name.parts or str(name) != path or path == _INVENTORY:
+                return ()
+            if (not isinstance(entry, dict) or set(entry) != {"reason", "lines"}
+                    or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                    or not isinstance(entry["lines"], dict)):
+                return ()
+            counts = Counter(hashlib.sha256(line.encode()).hexdigest()
+                             for line in read("show", f"{commit}:{path}").splitlines())
+            for digest, count in entry["lines"].items():
+                if (not re.fullmatch(r"[a-f0-9]{64}", digest) or type(count) is not int
+                        or count < 1 or counts[digest] != count):
+                    return ()
+                allowed.add(digest)
+        return allowed
+    except Exception:
+        return ()
+
+
+def commits(read, base, head, *, item_exists=None, public=True):
     """Scan branch-authored messages and additions, excluding imported history."""
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
@@ -144,26 +204,34 @@ def commits(read, base, head, *, item_exists=None):
         options = ("--first-parent", "--no-merges")
         messages = read("log", *options, "--format=%B%x00", span)
         # Forcing text makes binary assets fail the caller's UTF-8 decode.
-        patch = read("log", *options, "--format=", "--patch", "--unified=0",
+        patch = read("log", *options, "--format=%H", "--patch", "--unified=0",
                      "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
-         item_exists=item_exists)
+         item_exists=item_exists, public=public)
     additions = []
     in_hunk = False
     workflow = False
+    path = ""
+    commit = head
 
     def flush():
         scan([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow)
+             workflow_checksums=workflow, public=public,
+             content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         additions.clear()
 
     for line in patch.splitlines():
-        if line.startswith("diff --git "):
+        if re.fullmatch(sha, line):
+            flush()
+            commit = line
+            in_hunk = False
+        elif line.startswith("diff --git "):
             flush()
             in_hunk = False
             workflow = False
+            path = ""
         elif not in_hunk and line.startswith("+++ b/"):
             path = line[6:]
             workflow = (path.startswith(".github/workflows/")
@@ -192,8 +260,7 @@ def check_push(checkout, urls, src, dst, *, run):
         if not parsed or parsed[0].lower() not in ("github.com", "www.github.com"):
             continue
         repo = "/".join(parsed[1:])
-        if not public_target(github, repo):
-            continue
+        public = public_target(github, repo)
         head = read("rev-parse", "--verify", src + "^{commit}").strip()
         try:
             remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")
@@ -209,4 +276,4 @@ def check_push(checkout, urls, src, dst, *, run):
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             raise Refused("publication refused: destination history unreadable")
         read("fetch", "--no-tags", url, base)
-        commits(read, base, head, item_exists=item_exists)
+        commits(read, base, head, item_exists=item_exists, public=public)
