@@ -316,6 +316,35 @@ def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, j
     assert len([c for c in calls if c[2] == 'push']) == 1
 
 
+@pytest.mark.parametrize('new_task', [False, True])
+def test_publish_cli_preserves_refusal_with_readonly_controller(repair, monkeypatch, capsys, new_task):
+    from shantytown import cli, task_checkpoint
+    from test_ephemeral import _st
+    rec, head, _, _, _, _, _ = repair
+    if new_task:
+        rec.pop('pr')
+    root = Path(rec['workspace']).parent / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    eph.write(root, rec)
+    before = eph.read(root, rec['name'])
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+
+    def refused(*args, **kwargs):
+        raise eph.Refused('binding-moved')
+
+    def readonly(*args, **kwargs):
+        raise OSError(30, 'Read-only file system')
+
+    monkeypatch.setattr(pub, 'publish', refused)
+    monkeypatch.setattr(task_checkpoint, 'publish', refused)
+    monkeypatch.setattr(eph, 'lock', readonly)
+    assert _st(root, '--publish', '--head', head) == cli.REFUSED
+    assert capsys.readouterr().err.strip() == 'refused: binding-moved'
+    assert eph.read(root, rec['name']) == before
+
+
 @pytest.mark.parametrize('fault', ['hold', 'outside', 'head'])
 def test_pr_triage_publication_rechecks_ownership_hold_and_observed_head(repair, fault):
     rec, head, info, run, calls, remote, base = repair
