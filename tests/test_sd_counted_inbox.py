@@ -7,6 +7,7 @@ import pytest
 from shantytown.sd import SdTracker
 from shantytown.inbox import MessageGraphInbox
 from test_message_graph_inbox import FakeLegacy
+from test_inbox_snapshot import wire
 
 
 def ok(value):
@@ -67,7 +68,6 @@ def test_other_failures_do_not_fall_back():
 
 def test_count_and_oldest_page_preserve_native_total_and_legacy():
     value = page(100)
-    value['messages'] *= 1
     trk = SimpleNamespace(message_inbox=lambda _: value)
     box = MessageGraphInbox(FakeLegacy([]), trk)
     assert box.unread_count('reader') == 100
@@ -81,3 +81,55 @@ def test_exhaustive_read_falls_back_when_native_page_has_more():
                           Answer.complete_read([], how='compatibility fixture'))
     box = MessageGraphInbox(FakeLegacy([]), trk)
     assert box.unread('reader') == []
+
+
+def native_box(wire):
+    class Tracker:
+        timeout = 2
+        counted_inbox_snapshot = SdTracker.counted_inbox_snapshot
+        inbox_snapshot = SdTracker.inbox_snapshot
+        def prove_store(self):
+            return SimpleNamespace(quipu_url='http://example.test', graph='https://example.test/board')
+        def message_inbox(self, recipient):
+            wire.calls.append('native')
+            return page(100)
+        def list_messages(self, *args, **kwargs):
+            from shantytown.answer import Answer
+            wire.calls.append('list')
+            return Answer.complete_read([], how='exhaustive fixture')
+    return MessageGraphInbox(FakeLegacy([]), Tracker(), legacy_read=False)
+
+
+def test_counted_snapshot_is_measured_and_cannot_satisfy_exhaustive_read(wire):
+    box = native_box(wire)
+    assert box.unread_count('reader') == 100
+    assert wire.calls == ['http://example.test/watermark', 'native',
+                          'http://example.test/watermark']
+    wire.calls.clear()
+    assert box.unread_count('reader') == 100
+    assert wire.calls == ['http://example.test/watermark']
+    wire.calls.clear()
+    assert box.unread('reader') == []
+    assert wire.calls == ['http://example.test/watermark', 'native', 'list',
+                          'http://example.test/watermark']
+
+
+def test_counted_snapshot_watermark_failure_stays_unknown(wire):
+    box = native_box(wire)
+    assert box.unread_count('reader') == 100
+    wire.calls.clear()
+    wire.failure = TimeoutError('unavailable')
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        box.unread_count('reader')
+    assert wire.calls == ['http://example.test/watermark']
+
+
+def test_counted_snapshot_movement_stays_unknown(wire):
+    box = native_box(wire)
+    original = box._tracker.message_inbox
+    def moving(recipient):
+        wire.tx += 1
+        return original(recipient)
+    box._tracker.message_inbox = moving
+    with pytest.raises(RuntimeError, match='watermark moved'):
+        box.unread_count('reader')
