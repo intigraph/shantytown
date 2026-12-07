@@ -5069,7 +5069,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if (not inside or (policy.require_verified_identity and actor != inside)
                     or claimed and claimed != inside):
                 raise eph.Refused("--read requires this source job's own verified identity")
-            print(job_reads.read(eph.read(a.root, inside), a.read, a.read_id))
+            record = eph.read(a.root, inside)
+            options = {'root': a.root} if record.get('forge') == 'forgejo' else {}
+            print(job_reads.read(record, a.read, a.read_id, **options))
             return OK
         if getattr(a, "publish", False):
             from . import task_publication
