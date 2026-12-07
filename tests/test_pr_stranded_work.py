@@ -52,10 +52,18 @@ def test_command_json_carries_the_failing_call(monkeypatch, capsys, tmp_path):
     assert "exit 4" in out.err
 
 
-def test_unpushed_branch_is_a_push_refusal_not_unverified(tmp_path):
+def test_unpushed_branch_is_a_push_refusal_not_unverified(tmp_path, monkeypatch):
     world = World(tmp_path)
+    original_git = p.git
+
+    def git(checkout, *args):
+        if args[:2] == ("ls-remote", "--heads"):
+            return ""
+        return original_git(checkout, *args)
+
+    monkeypatch.setattr(p, "git", git)
     def api(path, body=None):
-        if path.endswith("/commits/feature"):
+        if path.endswith("/git/ref/heads/feature"):
             raise p.GitHubError("GET", path, 1, 422, "No commit found for SHA: feature")
         return world(path, body)
     with pytest.raises(p.Refused, match="push the exact candidate branch") as error:
@@ -66,7 +74,7 @@ def test_unpushed_branch_is_a_push_refusal_not_unverified(tmp_path):
 def test_commit_lookup_outage_still_fails_as_github_error(tmp_path):
     world = World(tmp_path)
     def api(path, body=None):
-        if path.endswith("/commits/feature"):
+        if path.endswith("/git/ref/heads/feature"):
             raise p.GitHubError("GET", path, 1, 502, "Bad Gateway")
         return world(path, body)
     with pytest.raises(p.GitHubError, match="HTTP 502"):
