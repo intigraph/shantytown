@@ -14,6 +14,10 @@ remains the normal startup context surface.
 
 ## `st anchor` — the anchor
 
+Each invocation reuses one exact crew roster for identity, lead and administrator
+resolution. The roster is discarded when the invocation ends; partial reads
+remain UNKNOWN.
+
 The anchor answers **"who am I and what do I do next"** in one call, at session start, with no
 arguments. It is the single most-used thing in any agent harness — Gas Town's equivalent ran 21 times
 in our measurement window — and it is the highest-leverage surface in this CLI, because *every session

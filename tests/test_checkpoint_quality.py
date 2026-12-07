@@ -117,11 +117,30 @@ def test_hung_server_is_bounded_and_descendants_are_killed(tmp_path, monkeypatch
     script = tmp_path / 'hang.py'
     child_pid = tmp_path / 'child.pid'
     script.write_text("import subprocess,sys,time\nfrom pathlib import Path\np=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\nPath(" + repr(str(child_pid)) + ").write_text(str(p.pid))\ntime.sleep(60)\n")
+    popen = q.subprocess.Popen
+    started = []
+
+    def ready_worker(*args, **kwargs):
+        # Starting Python under CI contention can exceed the timeout under test.
+        # Use a ready worker so this measures group cleanup after a hang.
+        process = popen([sys.executable, str(script)], **kwargs)
+        deadline = time.monotonic() + 10
+        while not child_pid.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        if not child_pid.exists():
+            import os
+            import signal
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            pytest.fail('positive control: server must have launched its child')
+        started.append(time.monotonic())
+        return process
+
+    monkeypatch.setattr(q.subprocess, 'Popen', ready_worker)
     monkeypatch.setattr(q, 'BUDGET_SECONDS', .3)
-    start = time.monotonic()
     result = q.judge('checkpoint', shlex.join([sys.executable, str(script)]))
     assert result['outcome'] == 'unknown' and 'budget exhausted' in result['reason']
-    assert time.monotonic() - start < 2
+    assert time.monotonic() - started[0] < 2
     assert child_pid.exists(), 'positive control: server must have launched its child'
     pid = int(child_pid.read_text())
     from pathlib import Path

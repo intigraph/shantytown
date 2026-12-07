@@ -273,6 +273,15 @@ def _panes(a):
 
 
 def _registry(a):
+    if getattr(a, "cmd", None) == "start":
+        from .routing_identity import RosterRead
+        if not hasattr(a, "_start_registry"):
+            a._start_registry = RosterRead(_raw_registry(a))
+        return a._start_registry
+    return _raw_registry(a)
+
+
+def _raw_registry(a):
     """Identity backend for this invocation, selected by --registry.
 
     quipu is the SOURCE OF TRUTH (Stiwi: "quipu should be the source of truth");
@@ -8176,8 +8185,8 @@ def _cmd_start(a) -> int:
         print(f"  refused: {refusal}", file=sys.stderr)
         return REFUSED
 
-    reg = _registry(a)
-    cards = [reg.get(n) for n in names]
+    by_name = {agent.name: agent for agent in agents}
+    cards = [by_name[n] for n in names]
     if label == EXPLICIT:
         print(f"  {len(cards)} agent(s) named on the command line: {', '.join(names)}")
     else:
@@ -10533,8 +10542,8 @@ def _lead_status(registry, panes):
 def _resolve_anchor(a, me, *, require_complete=False, display=None):
     """Shared startup read; publication and startup decorations stay in anchor's CLI."""
     registry, panes = _registry(a), _panes(a)
-    from .routing_identity import with_remote_lead
-    registry = with_remote_lead(registry, me, a.root)
+    from .routing_identity import RosterRead, with_remote_lead
+    registry = RosterRead(with_remote_lead(registry, me, a.root))
     # Which program this agent runs. Resolved HERE, not inside anchor(),
     # whose docstring makes "reads only" a promise — and resolved
     # defensively: an unknown harness must render nothing rather than
@@ -10657,7 +10666,7 @@ def _cmd_anchor(a) -> int:
         from . import settings_drift
         try:
             stale = "\n".join(settings_drift.admin_notices(
-                _registry(a).all().exact(), _launches(a)))
+                registry.all().exact(), _launches(a)))
         except Exception as exc:  # noqa: BLE001 — the anchor must still render
             stale = f"{settings_drift.SETTINGS_STALE}: UNKNOWN ({type(exc).__name__})"
         p.orphan_directives = "\n".join(
@@ -10696,7 +10705,7 @@ def _cmd_anchor(a) -> int:
         for line in _eph.render(_eph.live(a.root), time.time()):
             print(f"  ephemeral: {line}")
     from . import context_hint
-    if context_label := context_hint.crew_label(a.root, registry.get(me)):
+    if context_label := context_hint.crew_label(a.root, p.me):
         print(f"  {me}: {context_label}")
     print()
     return OK
