@@ -60,13 +60,16 @@ def publish(rec, head, *, api, git=eph._git):
     if (rec.get('job') != 'task' or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
         raise eph.Refused('draft checkpoint requires a live attended task job')
+    item = rec.get('item')
+    if not isinstance(item, str) or not preflight.BEAD.fullmatch(item):
+        raise eph.Refused('checkpoint item must be a concrete work-item ID')
     ws = rec.get('workspace')
     if not ws or preflight.git(ws, 'rev-parse', 'HEAD') != head:
         raise eph.Refused('checkpoint HEAD differs from tested commit')
     branch = preflight.git(ws, 'symbolic-ref', '--short', 'HEAD')
     if branch != f"wt/{rec['name']}":
         raise eph.Refused('checkpoint source branch differs from job binding')
-    result = preflight.run(ws, rec['repo'], 'main', '',
+    result = preflight.run(ws, rec['repo'], 'main', item,
                            'Work in progress. Focused checks and remaining validation are recorded separately.',
                            'wip(task): preserve source progress', [], create=True, draft=True, api=api)
     info = api(f"repos/{rec['repo']}/pulls/{result['number']}")

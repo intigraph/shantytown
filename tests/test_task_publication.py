@@ -299,7 +299,7 @@ def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, j
     monkeypatch.setenv('SHANTY_AGENT', rec['name'])
     monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
     monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
-    monkeypatch.setattr(cli, '_gh_json', lambda _: info)
+    monkeypatch.setattr(cli, '_publication_api', lambda _: lambda path: info)
     publish = pub.publish
     monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
     if readonly_controller:
