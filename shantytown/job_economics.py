@@ -136,6 +136,9 @@ def summarize(records, start, end, *, now, baselines=()):
                 value = None
             attempts.append(dict(name=rec['name'], job=key[0],
                                  wall_minutes=(finish-rec['spawned_at'])/60 if is_ended else None,
+                                 first_commit_at=rec.get('first_commit_at'),
+                                 terminal_turns=rec.get('terminal_turns'),
+                                 delivery=(rec.get('delivery') or {}).get('state', 'unknown'),
                                  tokens=value, outcome=category,
                                  verdict=str(result.get('verdict') or 'UNKNOWN')))
         baseline = percentile(baseline_samples[key[0]], .5)
@@ -165,7 +168,7 @@ def render(snapshot):
         daily += '<tr><th>'+escape(day)+'</th>' + ''.join('<td>'+show(counts.get(kind, 0))+'</td>' for kind in types) + '</tr>'
     daily += '</table>'
     rows = ''.join('<tr>' + ''.join('<td>'+show(r[k])+'</td>' for k in columns)+'</tr>' for r in snapshot['cohorts'])
-    attempt_columns = ('name', 'job', 'wall_minutes', 'tokens', 'outcome', 'verdict')
+    attempt_columns = ('name', 'job', 'wall_minutes', 'first_commit_at', 'terminal_turns', 'delivery', 'tokens', 'outcome', 'verdict')
     attempt_rows = ''.join('<tr>'+''.join('<td>'+show(row[k])+'</td>' for k in attempt_columns)+'</tr>'
                            for row in snapshot['attempts'])
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
@@ -192,6 +195,7 @@ def main():
     parser.add_argument('ledger', type=Path)
     parser.add_argument('start', help='inclusive ISO UTC timestamp')
     parser.add_argument('end', help='exclusive ISO UTC timestamp')
+    parser.add_argument('--json', action='store_true', help='print outcome mix and per-job fields as JSON; null means UNKNOWN')
     parser.add_argument('--baseline', type=Path, help='JSON list of measured crew work samples')
     args = parser.parse_args()
     def utc(value):
@@ -209,7 +213,8 @@ def main():
         snapshot = summarize(records, utc(args.start), utc(args.end), now=time.time(), baselines=baselines)
         snapshot.update(coverage_errors=errors, source_sha256=digest, reader_version=1,
                         baseline_samples=baselines, scanned_records=len(records))
-        print(render(snapshot))
+        snapshot['outcome_mix'] = dict(Counter(row['outcome'] for row in snapshot['attempts']))
+        print(json.dumps(snapshot, ensure_ascii=False) if args.json else render(snapshot))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
