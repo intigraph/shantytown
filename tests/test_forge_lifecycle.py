@@ -40,8 +40,26 @@ def test_forgejo_own_pr_reads(job):
     foreign['head']['repo'] = {'full_name': 'fork/repo'}
     with pytest.raises(eph.Refused, match='binding'):
         job_reads.read(rec, 'pr', request=lambda path: json.dumps(foreign))
-    with pytest.raises(eph.Refused, match='action-run'):
-        job_reads.read(rec, 'ci-run', '1', request=lambda path: pytest.fail(path))
+    run = dict(id=1, index_in_repo=1, commit_sha=SHA,
+               repository={'full_name': 'owner/repo'}, prettyref='#7',
+               trigger_event='pull_request', is_fork_pull_request=False)
+    responses = {
+        'repos/owner/repo/pulls/7': pull(),
+        'repos/owner/repo/actions/runs/1': run,
+        'repos/owner/repo/actions/tasks?limit=50&page=1': {
+            'workflow_runs': [dict(id=2, run_number=1, head_sha=SHA,
+                                   name='tests', status='failure')],
+            'total_count': 1,
+        },
+    }
+    def request(path):
+        return json.dumps(responses[path])
+    result = json.loads(job_reads.read(rec, 'ci-run', '1', request=request))
+    assert result['complete'] is True
+    assert result['jobs'] == [dict(id=2, name='tests', status='failure')]
+    run['commit_sha'] = 'b' * 40
+    with pytest.raises(eph.Refused, match='not bound'):
+        job_reads.read(rec, 'ci-run', '1', request=request)
 
 
 @pytest.mark.parametrize('bad', ['pending', 'failure', 'empty', 'head', 'hold', 'fork'])
