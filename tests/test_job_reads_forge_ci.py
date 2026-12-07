@@ -10,6 +10,10 @@ SHA = 'a' * 40
 PREFIX = 'repos/owner/repo'
 
 
+def task_page(tasks, total=None):
+    return {'workflow_runs': tasks, 'total_count': len(tasks) if total is None else total}
+
+
 @pytest.fixture
 def bound():
     rec = dict(name='eph-task-abc123', job='task', harness='codex', forge='forgejo',
@@ -23,7 +27,7 @@ def bound():
     responses = {
         f'{PREFIX}/pulls/7': pr,
         f'{PREFIX}/actions/runs/34': run,
-        f'{PREFIX}/actions/tasks?limit=50&page=1': [task],
+        f'{PREFIX}/actions/tasks?limit=50&page=1': task_page([task]),
         f'{PREFIX}/actions/runs?head_sha={SHA}&limit=50&page=1': {'workflow_runs': [run]},
     }
     calls = []
@@ -75,7 +79,7 @@ def test_run_binding_refused(bound, monkeypatch, kind, identifier, field, value)
 @pytest.mark.parametrize('field,value', [('head_sha', 'b' * 40), ('run_number', 8)])
 def test_task_binding_refused(bound, kind, identifier, field, value):
     rec, responses, _, request = bound
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'][0][field] = value
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1']['workflow_runs'][0][field] = value
     with pytest.raises(eph.Refused):
         reads.read(rec, kind, identifier, request=request)
 
@@ -102,8 +106,8 @@ def test_head_moved(bound, kind, identifier):
 def test_exhausted_tasks_unknown(bound, monkeypatch, kind, identifier):
     rec, responses, _, request = bound
     monkeypatch.setattr(reads, 'CI_MAX_PAGES', 1)
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = [
-        dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)]
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
+        dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)], total=51)
     with pytest.raises(eph.Refused, match='bound exhausted; response UNKNOWN'):
         reads.read(rec, kind, identifier, request=request)
 
@@ -111,9 +115,9 @@ def test_exhausted_tasks_unknown(bound, monkeypatch, kind, identifier):
 def test_task_pages_strictly_decrease(bound, monkeypatch):
     rec, responses, _, request = bound
     monkeypatch.setattr(reads, 'CI_MAX_PAGES', 2)
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = [
-        dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)]
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = [dict(id=51, run_number=9, head_sha=SHA)]
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
+        dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)], total=51)
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([dict(id=51, run_number=9, head_sha=SHA)], total=51)
     with pytest.raises(eph.Refused, match='ordering'):
         reads.read(rec, 'ci-run', '34', request=request)
 
@@ -186,12 +190,12 @@ def test_forge_main_red_remains_refused(bound, kind, identifier):
 
 def test_run_task_scan_crosses_pages(bound):
     rec, responses, _, request = bound
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = [
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
         dict(id=100-i, run_number=10, head_sha=SHA) for i in range(49)
-    ] + [dict(id=51, run_number=9, head_sha=SHA, name='one', status='failure')]
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = [
+    ] + [dict(id=51, run_number=9, head_sha=SHA, name='one', status='failure')], total=52)
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([
         dict(id=50, run_number=9, head_sha=SHA, name='two', status='success'),
-        dict(id=49, run_number=8, head_sha='b'*40)]
+        dict(id=49, run_number=8, head_sha='b'*40)], total=52)
     result = json.loads(reads.read(rec, 'ci-run', '34', request=request))
     assert [job['id'] for job in result['jobs']] == [51, 50]
 
@@ -232,7 +236,7 @@ def test_reader_invalid_executable(monkeypatch, value):
 
 def test_log_missing_task(bound):
     rec, responses, _, request = bound
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'][0]['id'] = 11
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1']['workflow_runs'][0]['id'] = 11
     with pytest.raises(eph.Refused, match='not in the bound run'):
         reads.read(rec, 'ci-log', '12', request=request)
 
@@ -244,3 +248,38 @@ def test_run_page_cap_unknown(bound, monkeypatch):
         'workflow_runs': [dict(index_in_repo=i+10) for i in range(50)]}
     with pytest.raises(eph.Refused, match='run page bound exhausted; response UNKNOWN'):
         reads.read(rec, 'ci-log', '12', request=request)
+
+
+@pytest.mark.parametrize('body', [[], {}, {'workflow_runs': []},
+    {'workflow_runs': [], 'total_count': True},
+    {'workflow_runs': [], 'total_count': -1},
+    {'workflow_runs': [], 'total_count': 1}])
+@pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12')])
+def test_task_response_shape_refused(bound, body, kind, identifier):
+    rec, responses, _, request = bound
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = body
+    with pytest.raises(eph.Refused, match='tasks malformed; response UNKNOWN'):
+        reads.read(rec, kind, identifier, request=request)
+
+
+def test_run_scan_interleaved_rerun(bound):
+    rec, responses, calls, request = bound
+    tasks = [dict(id=100-i, run_number=10, head_sha=SHA) for i in range(48)]
+    tasks += [dict(id=52, run_number=8, head_sha=SHA),
+              dict(id=51, run_number=9, head_sha=SHA)]
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page(tasks, total=51)
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([
+        dict(id=50, run_number=9, head_sha=SHA)], total=51)
+    result = json.loads(reads.read(rec, 'ci-run', '34', request=request))
+    assert [job['id'] for job in result['jobs']] == [51, 50]
+    assert f'{PREFIX}/actions/tasks?limit=50&page=2' in calls
+
+
+def test_run_scan_interleaved_rerun_exhausted_unknown(bound, monkeypatch):
+    rec, responses, _, request = bound
+    monkeypatch.setattr(reads, 'CI_MAX_PAGES', 1)
+    tasks = [dict(id=100-i, run_number=9, head_sha=SHA) for i in range(49)]
+    tasks.append(dict(id=51, run_number=8, head_sha=SHA))
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page(tasks, total=51)
+    with pytest.raises(eph.Refused, match='page bound exhausted; response UNKNOWN'):
+        reads.read(rec, 'ci-run', '34', request=request)

@@ -210,10 +210,18 @@ def forge_ci(rec, kind, identifier, head, request, *, root=None):
         raise eph.Refused('forge CI run identity is unproved')
     selected = []
     previous = None
+    total = None
+    scanned = 0
     for number in range(1, CI_MAX_PAGES + 1):
-        tasks = load(f'{prefix}/actions/tasks?limit=50&page={number}')
-        if not isinstance(tasks, list) or len(tasks) > 50:
+        body = load(f'{prefix}/actions/tasks?limit=50&page={number}')
+        tasks = body.get('workflow_runs') if isinstance(body, dict) else None
+        observed = body.get('total_count') if isinstance(body, dict) else None
+        if (not isinstance(tasks, list) or type(observed) is not int or observed < 0
+                or total is not None and observed != total
+                or len(tasks) != min(50, observed - scanned)):
             raise eph.Refused('forge CI tasks malformed; response UNKNOWN')
+        total = observed
+        scanned += len(tasks)
         older = False
         for task in tasks:
             if (not isinstance(task, dict) or type(task.get('id')) is not int
@@ -226,8 +234,10 @@ def forge_ci(rec, kind, identifier, head, request, *, root=None):
                 if task.get('head_sha') != head['sha']:
                     raise eph.Refused('forge CI task head mismatch')
                 selected.append(task)
-            older |= (task['run_number'] < run['index_in_repo'] if run else task['id'] < int(identifier))
-        if len(tasks) < 50 or older:
+            older |= run is None and task['id'] < int(identifier)
+        # Reruns interleave run numbers in task-ID order, so only an exhausted
+        # collection proves the complete job list for a run.
+        if scanned == total or older:
             break
     else:
         raise eph.Refused('forge CI task page bound exhausted; response UNKNOWN')
