@@ -4141,6 +4141,29 @@ def _request_forge(req, policy=None):
     return "github" if remote else req.forge
 
 
+def _spawn_drop_landed_resume(rec):
+    """Forget a resumed draft PR that is no longer open, so the job starts fresh.
+
+    task_checkpoint.resume() adopts the latest earlier job's published PR for
+    the same item without reading its state. Once that PR merged or closed,
+    pr_binding refused every later task spawn on the item with "actual
+    internal in-repository PR head branch is unproved", even without --pr.
+    Only a RESUMED PR is dropped: an explicit --pr or an item-linked PR keeps
+    the strict binding. An unreadable state keeps the PR and its refusal."""
+    from .task_publication import binding_read_failure
+    from .ephemeral import Refused
+    if not rec.get('resumed_from'):
+        return
+    try:
+        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+    except (RuntimeError, ValueError, OSError) as error:
+        raise Refused(binding_read_failure(error)) from error
+    if (isinstance(info, dict) and info.get('number') == rec['pr']
+            and (info.get('state') == 'closed' or info.get('merged') is True)):
+        rec['resume_skipped'] = {'pr': rec.pop('pr'), 'from': rec.pop('resumed_from'),
+                                 'reason': 'merged' if info.get('merged') else 'closed'}
+
+
 def _spawn_task_publication_binding(rec):
     from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
@@ -5522,6 +5545,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 from .task_checkpoint import resume
                 resume(a.root, rec)
             rec['task_publish_first'] = policy.task_publish_first
+            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+                _spawn_drop_landed_resume(rec)
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
                 if adopted_pr is not None:
