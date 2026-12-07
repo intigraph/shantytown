@@ -262,6 +262,10 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     from urllib.parse import parse_qs, urlsplit
     from shantytown import cli, pr_preflight as p
     root, ws, rec = source
+    # Preflight refreshes the base before scanning; keep that fetch real and local.
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
     from types import SimpleNamespace
     from shantytown import publication_text as guard
     visibility, payload = guard_case or ('private', 'clean')
