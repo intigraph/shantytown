@@ -38,9 +38,11 @@ def item_checker():
         if not prefix:
             return False
         from types import SimpleNamespace
-        from .cli import _raw_tracker
+        from .cli import _default_root, _raw_tracker
         from .tracker_result import ItemNotFound
-        tracker = _raw_tracker(SimpleNamespace(root=None))
+        # Resolve the store exactly as the CLI does. root=None made deployment
+        # config unreadable, so every candidate token refused as unreadable.
+        tracker = _raw_tracker(SimpleNamespace(root=_default_root()))
         identifier = prefix + token
         try:
             # Native Seeds has a typed absence; legacy ambiguous misses refuse.

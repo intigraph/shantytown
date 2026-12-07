@@ -500,3 +500,17 @@ def test_configured_digest_still_applies_to_workflow_checksum(publication_policy
 def test_unknown_prefix_never_reads_tracker(parts):
     guard.scan([("added lines", "-".join(parts))],
                item_exists=lambda _: pytest.fail("unexpected tracker read"))
+
+
+def test_item_checker_resolves_the_store_root(publication_policy, monkeypatch):
+    # root=None made the deployment unreadable, so every candidate refused.
+    from types import SimpleNamespace
+    from shantytown import cli
+    from shantytown.tracker_result import ItemNotFound
+    roots = []
+    def raw(args):
+        roots.append(args.root)
+        return SimpleNamespace(get=lambda identifier: (_ for _ in ()).throw(ItemNotFound('absent')))
+    monkeypatch.setattr(cli, '_raw_tracker', raw)
+    assert guard.item_checker()('absent') is False
+    assert roots == [publication_policy]
