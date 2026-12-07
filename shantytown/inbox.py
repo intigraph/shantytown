@@ -994,14 +994,15 @@ class MessageGraphInbox:
             raise RuntimeError("exact message recipient/marker UNKNOWN")
         return self._as_message(name, value)
 
-    def _unread_parts(self, me):
+    def _unread_parts(self, me, *, include_legacy=True):
         from dataclasses import asdict
+        legacy_read = self._legacy_read and include_legacy
         def fetch():
             return {'legacy': [asdict(m) for m in self._legacy.unread(me)]
-                    if self._legacy_read else [],
+                    if legacy_read else [],
                     'window': [asdict(m) for m in self._window_unread(me)]}
         reader = getattr(self._tracker, 'inbox_snapshot', None)
-        rows = reader(me, self._legacy_read, fetch) if callable(reader) else fetch()
+        rows = reader(me, legacy_read, fetch) if callable(reader) else fetch()
         return ([Message(**row) for row in rows['legacy']],
                 [Message(**row) for row in rows['window']])
 
@@ -1013,11 +1014,15 @@ class MessageGraphInbox:
         return len(self.unread(me))
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
-        legacy, window = self._unread_parts(me)
+        # Legacy metadata has a whole-queue field budget; a page must keep
+        # using its counted bounded reader even when native rows are cached.
+        total, legacy = (self._legacy.unread_view(
+            me, limit=limit, oldest_first=oldest_first) if self._legacy_read else (0, []))
+        _, window = self._unread_parts(me, include_legacy=False)
         if not oldest_first:
             window.reverse()
         merged = (legacy + window) if oldest_first else (window + legacy)
-        return len(merged), merged[:limit]
+        return total + len(window), merged[:limit]
 
     def unread_selected(self, me: str, ids: list[str]) -> list[Message]:
         legacy_ids = [i for i in ids if not self._is_window(i)]

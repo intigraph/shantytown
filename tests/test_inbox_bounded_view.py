@@ -5,7 +5,7 @@ import pytest
 from rdflib import Literal, URIRef
 
 from shantytown import cli, seeds_inbox, seeds_inbox_window as window
-from shantytown.inbox import TrackerInbox
+from shantytown.inbox import TrackerInbox, MessageGraphInbox
 from shantytown.sd import SdTracker
 from test_inbox_read_progress import args
 from test_seeds_inbox_single_observation import wire, add, PROOF, G
@@ -132,3 +132,31 @@ def test_inbox_windows_put_undated_last_with_stable_ties(wire, oldest_first, lim
     expected = dated + ['demo-undated-a', 'demo-undated-b']
     assert window.page_ids(PROOF, 'worker', limit=limit,
                            oldest_first=oldest_first).exact() == expected[:limit]
+
+
+@pytest.mark.parametrize('oldest_first', [False, True])
+def test_message_graph_page_keeps_large_legacy_queue_bounded(wire, monkeypatch, oldest_first):
+    from test_message_graph_inbox import FakeMsgTracker
+
+    data, queries = wire
+    count = 1700
+    for i in range(count):
+        graph, subject = add(data, f'demo-{i:04}', title=f'inbox: payload-{i}')
+        graph.add((subject, URIRef(window.sp.SCHEMA+'dateCreated'),
+                   Literal('2026-01-01T00:00:00Z')))
+    assert not seeds_inbox.read(PROOF, 'worker').complete
+    t = tracker(monkeypatch)
+    legacy = TrackerInbox(t, lambda: pytest.fail('whole inbox listing'), items_for=t.inbox_items)
+    native = FakeMsgTracker()
+    native.msgs = [dict(id='msg-new', to='worker', text='native', read_at=None)]
+    box = MessageGraphInbox(legacy, native)
+    queries.clear()
+    total, selected = box.unread_view('worker', limit=15, oldest_first=oldest_first)
+    assert total == count + 1
+    assert len(selected) == 15
+    if oldest_first:
+        assert all(not message.id.startswith('msg-') for message in selected)
+    else:
+        assert selected[0].id == 'msg-new'
+    assert all('COUNT(DISTINCT ?s)' in q or 'LIMIT 15' in q
+               or 'LIMIT 10000' in q for q in queries)

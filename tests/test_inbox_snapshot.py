@@ -168,3 +168,27 @@ def test_clock_expiry_refreshes_even_without_writes(wire, monkeypatch):
     wire.calls.clear()
     assert box.unread('worker') == []
     assert wire.calls.count('list') == 1
+
+
+@pytest.mark.parametrize('oldest_first', [False, True])
+def test_legacy_pages_remain_bounded_across_cached_and_changed_windows(wire, oldest_first):
+    from shantytown.inbox import Message
+
+    box, tracker = box_for(wire, count=2)
+    calls = []
+    class Legacy:
+        def unread(self, me):
+            pytest.fail('legacy metadata must stay bounded')
+        def unread_view(self, me, *, limit, oldest_first):
+            calls.append((me, limit, oldest_first))
+            return 1700, [Message(f'seed-{i}', me, 'legacy') for i in range(limit)]
+    box = MessageGraphInbox(Legacy(), tracker)
+    for changed in (False, False, True):
+        if changed:
+            wire.tx += 1
+        total, page = box.unread_view('worker', limit=3, oldest_first=oldest_first)
+        assert total == 1702
+        assert [m.id for m in page] == (['seed-0', 'seed-1', 'seed-2'] if oldest_first
+                                      else ['msg-1', 'msg-0', 'seed-0'])
+    assert calls == [('worker', 3, oldest_first)] * 3
+    assert len(tracker.list_calls) == 2

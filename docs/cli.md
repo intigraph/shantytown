@@ -898,8 +898,10 @@ priority; no setting is added to crew panes or shell profiles.
 - With the native message store, listing and internal unread checks share a local
   snapshot keyed by server, graph, recipient, legacy-read setting and the store's
   watermark. Each list first reads a fresh watermark; an unchanged snapshot costs
-  exactly one remote request, independent of message count. Snapshots expire after
-  60 seconds so time-based message expiry is revisited even without a write.
+  exactly one remote request when legacy reads are disabled, independent of message
+  count. With legacy reads enabled, page listings retain a separate counted, bounded
+  legacy read so large legacy queues do not exceed the metadata budget. Snapshots
+  expire after 60 seconds so time-based message expiry is revisited even without a write.
   A miss retains the existing SDK reads and adds a before/after watermark fence;
   it is not yet a bounded two-request view. Refused, timed-out or moving reads
   report UNKNOWN and never use stale rows or widen their scope as recovery.
