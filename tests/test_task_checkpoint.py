@@ -212,6 +212,7 @@ def test_timeout_publication_receives_declared_job_credentials(source, monkeypat
     monkeypatch.setattr(pr_preflight.urllib.request, 'build_opener',
                         lambda *a: type('Opener', (), {'open': staticmethod(open_request)})())
     def publish(record, head, *, api):
+        assert isinstance(api, pr_preflight.ForgejoAPI)
         assert api('repos/owner/repo') == {'id': 1}
         return dict(repo=record['repo'], pr=7, branch=f"wt/{record['name']}", head=head, verified=True)
 

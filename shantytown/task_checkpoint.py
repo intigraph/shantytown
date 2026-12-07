@@ -1,4 +1,5 @@
 """Draft publication and durable recovery for source task jobs."""
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import ephemeral as eph, pr_preflight as preflight
@@ -77,7 +78,7 @@ def publish(rec, head, *, api, git=eph._git):
     return {**binding, 'verified': True, 'url': result['created']}
 
 
-def preserve(root, rec, *, api):
+def preserve(root, rec, *, api=None, api_context=None):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if (rec.get('job') != 'task' or rec.get('uid_binding') or not rec.get('workspace')
             or not rec.get('repo') or not Path(rec['workspace']).is_dir()):
@@ -103,7 +104,8 @@ def preserve(root, rec, *, api):
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
                 rec['publication_binding'] = {key: receipt[key] for key in ('repo', 'pr', 'branch', 'head')}
-            receipt = publish(rec, head, api=api)
+            with (api_context() if api_context else nullcontext(api)) as request:
+                receipt = publish(rec, head, api=request)
             rec['publication'] = receipt
             rec['pr'] = receipt['pr']
             rec['publication_binding'] = {key: receipt[key] for key in ('repo', 'pr', 'branch', 'head')}
