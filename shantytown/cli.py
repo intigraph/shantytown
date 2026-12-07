@@ -4970,7 +4970,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 evidence, posted = _spawn_post_review_comment(job, a.verdict, a.head, summary)
                 if posted:
                     summary = (summary.rstrip() + "\n\n" + posted).strip()
-            if a.verdict in ("blocked", "failed"):
+            if a.verdict in ("blocked", "failed") and (job.get('job') != 'task' or not policy.task_publish_first):
                 recovery = {**job, "name": me}
                 if pushed := eph.push_stranded_work(recovery, gh=_gh_json):
                     summary = (summary.rstrip() + "\n\n" + pushed).strip()
@@ -5039,7 +5039,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
             try:
-                result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
+                if rec.get('job') == 'task' and not rec.get('pr') and policy.task_publish_first:
+                    from .task_checkpoint import publish
+                    result = publish(rec, a.head, api=_lifecycle_api(rec))
+                else:
+                    result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
             except eph.Refused as error:
                 with eph.lock(a.root):
                     current = eph.read(a.root, me)
@@ -5466,6 +5470,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if workflow is not None and head != req.head:
                     raise eph.Refused('workflow focus head moved during admission')
                 rec['head'] = head
+            if policy.task_publish_first:
+                from .task_checkpoint import resume
+                resume(a.root, rec)
+            rec['task_publish_first'] = policy.task_publish_first
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
                 if adopted_pr is not None:

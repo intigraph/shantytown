@@ -14,6 +14,25 @@ pytestmark = pytest.mark.real_store
 
 @pytest.fixture
 def receipt_seam(tmp_path, monkeypatch):
+    from shantytown import inbox_snapshot
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+
+    class WatermarkReply:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, size):
+            return json.dumps({'store_id': 'receipt-test', 'watermark_tx': 1}).encode()
+
+    # The native inbox now certifies its list through HTTP as well as the SDK.
+    # Keep both transports local so receipt tests reach the exact-ID checks.
+    monkeypatch.setattr(inbox_snapshot, 'urlopen', lambda *a, **k: WatermarkReply())
     panes, calls, card, reg, legacy = fixtures(tmp_path, monkeypatch, state=None)
     tracker = sd.SdTracker(quipu='https://example.test', prefix='test')
     monkeypatch.setattr(tracker, 'prove_store', lambda: sd.StoreProof(

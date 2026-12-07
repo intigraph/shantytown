@@ -37,7 +37,9 @@ now records them itself:
   reported UNKNOWN, never deleted. The hook and `st inbox` never wait on
   Quipu: they spool and hand the write to a detached flush. A failed write leaves
   the statement owed and the text on disk; `st work directive flush` retries
-  idempotently.
+  idempotently. Writer setup is attempted at most once per flush, even when it
+  fails; every pending statement stays spooled. The next flush checks the served
+  profiles and authentication afresh, honoring any session credential refusal.
 - The persistent shape source is
   [`knowledge/operator-message.shapes.ttl`](knowledge/operator-message.shapes.ttl).
   Deployments must pin it in their Quipu shape set with the writer's ontology

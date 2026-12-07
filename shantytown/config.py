@@ -167,6 +167,7 @@ class Ephemeral:
     # None = inherit the administrator card's `dangerous` posture.
     unattended: bool | None = None
     require_verified_identity: bool = False
+    task_publish_first: bool = True
     unattended_uid_ready: bool = False
     # Independent activation gate for the signed controller launch bridge.
     recruitment_launch_ready: bool = False
@@ -1369,7 +1370,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"forge_by_repo", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"forge_by_repo", "task_publish_first", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1382,6 +1383,10 @@ EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
     values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    publish_first = tbl.get('task_publish_first', True)
+    if type(publish_first) is not bool:
+        raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
+    values['task_publish_first'] = publish_first
     if 'forgejo_token_ref' in tbl:
         from .deployment_values import deprecated
         deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')

@@ -7,6 +7,7 @@ import pytest
 
 from shantytown import operator_capture as oc
 from shantytown import runtime
+from shantytown.quipu_auth import CredentialRefused
 
 AT = datetime(2026, 11, 27, 4, 45, 12, 345000, tzinfo=timezone.utc)
 TEXT = 'Ya good idea! Do that for auto directives / St is the right place fkr it too "quoted"\n\\ ünïcode'
@@ -33,6 +34,44 @@ class Writer:
 def capture(root, writer, text=TEXT, at=AT, channel="inbox"):
     return oc.capture(root, text, recipient="sattler", session="sess-1",
                       channel=channel, received_at=at, writer=writer)
+
+
+@pytest.mark.parametrize("failure", [OSError("profile unavailable"),
+    oc.CaptureRefused("unserved vocabulary"), CredentialRefused("writes disabled")])
+def test_failed_writer_setup_is_once_per_drain(tmp_path, monkeypatch, failure):
+    pending = []
+    for index in range(5):
+        record = oc.capture(tmp_path, f"instruction {index}", recipient="admin",
+                            session="test", channel="pane-prompt", received_at=AT,
+                            deliver=False)
+        record.directive = True
+        record.tracked_by = [SEED]
+        oc._save(tmp_path, record)
+        pending.append(record)
+    current = oc.capture(tmp_path, "already delivered", recipient="admin",
+                         session="test", channel="pane-prompt", received_at=AT,
+                         writer=Writer())
+    before = {r.key: oc._path(tmp_path, r.key).read_bytes() for r in pending + [current]}
+    attempts = []
+
+    def setup(root):
+        attempts.append(root)
+        raise failure
+
+    monkeypatch.setattr(oc, "_default_writer", setup)
+    done, failed = oc.flush(tmp_path)
+    assert len(attempts) == 1
+    assert done == 0 and len(failed) == len(pending)
+    for record in pending:
+        assert any(record.key + " message:" in detail for detail in failed)
+        assert oc.load(tmp_path, record.key).owed() == ["message", "directive", "tracked:" + SEED]
+    assert {k: oc._path(tmp_path, k).read_bytes() for k in before} == before
+
+    writer = Writer()
+    monkeypatch.setattr(oc, "_default_writer", lambda root: writer)
+    assert oc.flush(tmp_path) == (15, [])
+    assert all(not oc.load(tmp_path, r.key).owed() for r in pending)
+    assert oc.flush(tmp_path) == (0, [])
 
 
 def test_one_message_one_node_verbatim_with_real_utc(tmp_path):

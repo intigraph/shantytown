@@ -303,6 +303,15 @@ class SdTracker(BrTracker):
     # board read sees. Exit 8 (indeterminate) is never retried blindly: a keyed
     # resend is safe, but the caller decides.
 
+    def inbox_snapshot(self, recipient, legacy_read, fetch):
+        """Cache only a proven remote store; local stores retain their SDK path."""
+        proof = self.prove_store()
+        if not proof.quipu_url:
+            return fetch()
+        from .inbox_snapshot import read
+        return read(proof.quipu_url, proof.graph, recipient, legacy_read,
+                    self.timeout, fetch)
+
     def send_message(self, to: str, body: str, *, key: str, frm: str | None = None,
                      kind: str = "note") -> Answer[dict]:
         from .inbox import validate_delivery_key
