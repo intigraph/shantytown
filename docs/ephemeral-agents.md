@@ -1929,7 +1929,10 @@ unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
 At launch, an attended task job with an existing PR records its internal,
-same-repository head branch and SHA as its publication binding. The job starts
+same-repository head branch and SHA as its publication binding. The forge API
+must identify both head and base repositories as the requested repository;
+author association is not proof of branch ownership. An explicit `--head`
+must equal the API head SHA. Fork heads and base branches remain refused. The job starts
 the repair from that SHA in its own worktree. The local branch name carries no
 authority (aegis-js1): any branch except a local `main`/`master`, or a detached
 HEAD, may hold the repair. Publication is decided by the worktree, the tested

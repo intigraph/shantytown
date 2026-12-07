@@ -89,7 +89,7 @@ def test_a_self_named_or_detached_job_branch_publishes_the_tested_ff(repair, how
 
 
 @pytest.mark.parametrize('fault', ['missing-pin', 'wrong-repo', 'wrong-pr', 'local-main',
-                                 'external', 'moved-ancestor', 'renamed'])
+                                 'fork', 'moved-ancestor', 'renamed'])
 def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fault):
     rec, head, info, run, calls, remote, _ = repair
     tip = info['head']['sha']
@@ -99,7 +99,7 @@ def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fau
     elif fault == 'local-main':
         assert git('-C', rec['workspace'], 'branch', '-f', 'main', head).returncode == 0
         assert git('-C', rec['workspace'], 'switch', 'main').returncode == 0
-    elif fault == 'external': info['author_association'] = 'CONTRIBUTOR'
+    elif fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
     elif fault == 'moved-ancestor':
         # Even an advanced remote tip already contained in tested HEAD is a
         # moved launch lease, not permission to overwrite another job's work.
@@ -111,16 +111,18 @@ def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fau
     assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == tip
 
 
-def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
+@pytest.mark.parametrize('association', ['MEMBER', 'CONTRIBUTOR', 'NONE', None])
+def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch, association):
     from shantytown import cli
     from test_ephemeral import _st
     root, _, launched = store
     _, _, info, _, _, remote, _ = repair
+    info['author_association'] = association
     assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
                         if path == 'repos/o/n' else info)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
-               '--item', 'it-1') == cli.OK
+               '--item', 'it-1', '--head', info['head']['sha']) == cli.OK
     rec, = eph.records(root)
     assert rec['publication_binding'] == dict(repo='o/n', pr=7, branch='feature/fix',
                                              head=info['head']['sha'])
@@ -128,20 +130,20 @@ def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
     assert len(launched) == 1
 
 
-@pytest.mark.parametrize('fault', ['external', 'fork', 'closed', 'base'])
+@pytest.mark.parametrize('fault', ['fork', 'closed', 'base', 'wrong-head'])
 def test_spawn_refuses_unsafe_publication_target_before_launch(store, repair, monkeypatch, fault):
     from shantytown import cli
     from test_ephemeral import _st
     root, _, launched = store
     _, _, info, _, _, _, _ = repair
-    if fault == 'external': info['author_association'] = 'NONE'
-    elif fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
+    if fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
     elif fault == 'closed': info['state'] = 'closed'
     elif fault == 'base': info['head']['ref'] = 'main'
     monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
                         if path == 'repos/o/n' else info)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
-               '--item', 'it-1') == cli.REFUSED
+               '--item', 'it-1', '--head',
+               'b' * 40 if fault == 'wrong-head' else info['head']['sha']) == cli.REFUSED
     assert launched == []
 
 
@@ -417,6 +419,7 @@ def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeyp
     from test_ephemeral import _st
     root, _, launched = store
     _, head, info, run, calls, remote, _ = repair
+    info['author_association'] = association
     assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     link = 'Repair https://github.com/o/n/pull/7'
     def context(a, item):
