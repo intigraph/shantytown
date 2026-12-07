@@ -628,7 +628,7 @@ def test_missing_branch_is_pushed_before_creation_preflight(candidate, monkeypat
     monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: calls.append('guard'))
     def git(checkout, *args):
         calls.append(args[0])
-        return {'rev-parse': HEAD, 'symbolic-ref': 'feature',
+        return {'rev-parse': HEAD, 'merge-base': BASE, 'symbolic-ref': 'feature',
                 'remote': 'https://example.test/example/project.git',
                 'ls-remote': f'{HEAD}\trefs/heads/feature'}.get(args[0], '')
     monkeypatch.setattr(p, 'git', git)
@@ -636,7 +636,7 @@ def test_missing_branch_is_pushed_before_creation_preflight(candidate, monkeypat
     if create_request:
         result = create(forge)
         assert result['created']
-        assert calls.index('guard') < calls.index('push') < calls.index('ls-remote')
+        assert calls.index('fetch') < calls.index('guard') < calls.index('push') < calls.index('ls-remote')
         assert calls.index('ls-remote') < len(calls) - 1
     else:
         with pytest.raises(p.MissingBranch):
@@ -648,7 +648,7 @@ def test_create_never_continues_after_mismatched_push_readback(candidate, monkey
     monkeypatch.setattr(p, 'candidate', lambda *a: (_ for _ in ()).throw(p.MissingBranch('feature')))
     monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: None)
     monkeypatch.setattr(p, 'git', lambda tree, *args: {
-        'symbolic-ref': 'feature', 'rev-parse': HEAD,
+        'symbolic-ref': 'feature', 'rev-parse': HEAD, 'merge-base': BASE,
         'remote': 'https://example.test/example/project.git', 'ls-remote': remote,
     }.get(args[0], ''))
     forge = Forge()

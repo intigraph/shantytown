@@ -697,8 +697,9 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             return 0, git(tree, *args)
         try:
             publication_text.scan([("PR title", title), ("PR body", body)], public=public)
-            publication_text.commits(lambda *args: git(checkout, *args),
-                                     git(checkout, "rev-parse", base), head, public=public)
+            read = lambda *args: git(checkout, *args)
+            scan_base = publication_text.scan_base(read, "origin", base)
+            publication_text.commits(read, scan_base, head, public=public)
         except publication_text.Refused as error:
             raise Refused(str(error)) from None
         publication_text.check_push(checkout, urls, head, head_ref, run=push_read)

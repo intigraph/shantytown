@@ -599,3 +599,51 @@ def test_direct_update_visibility_and_secret_matrix(repair, visibility, payload)
         assert not any(c[2] == 'push' for c in calls)
     else:
         assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
+@pytest.mark.parametrize('fault', ['clean', 'new-token', 'missing-base', 'fetch-failed'])
+def test_unpublished_branch_scans_fresh_public_base(tmp_path, fault):
+    remote, ws = tmp_path / 'remote.git', tmp_path / 'work'
+    def checked(*args):
+        result = git(*args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+    checked('init', '--bare', remote)
+    checked('clone', remote, ws)
+    checked('-C', ws, 'config', 'user.name', 'Fixture')
+    checked('-C', ws, 'config', 'user.email', 'fixture@example.invalid')
+    checked('-C', ws, 'switch', '-c', 'main')
+    checked('-C', ws, 'commit', '--allow-empty', '-m', 'initial')
+    stale = checked('-C', ws, 'rev-parse', 'HEAD')
+    checked('-C', ws, 'commit', '--allow-empty', '-m', 'legacy example-old123')
+    checked('-C', ws, 'push', 'origin', 'main')
+    checked('-C', ws, 'switch', '-c', 'topic')
+    checked('-C', ws, 'branch', '-f', 'main', stale)
+    for i in range(4):
+        checked('-C', ws, 'commit', '--allow-empty', '-m', f'fix: clean change {i}')
+    if fault == 'new-token':
+        checked('-C', ws, 'commit', '--allow-empty', '-m', 'fix: example-new123')
+    head = checked('-C', ws, 'rev-parse', 'HEAD')
+    calls = []
+    def read(*args):
+        calls.append(args)
+        if fault == 'fetch-failed' and args[0] == 'fetch':
+            raise RuntimeError('private transport details')
+        return checked('-C', ws, *args)
+    def scan():
+        base = guard.scan_base(read, 'origin', 'missing' if fault == 'missing-base' else 'main')
+        guard.commits(read, base, head)
+    if fault == 'clean':
+        with pytest.raises(guard.Refused, match='configured-item-id'):
+            guard.commits(read, stale, head)
+        calls.clear()
+        scan()
+        messages = next(args for args in calls if '--format=%B%x00' in args)
+        assert len(read(*messages).split('\0')) == 5
+        checked('-C', ws, 'push', 'origin', 'topic')
+        assert checked('--git-dir', remote, 'rev-parse', 'topic') == head
+    else:
+        with pytest.raises(guard.Refused, match='configured-item-id' if fault == 'new-token' else 'scan base unresolved'):
+            scan()
+        if fault != 'new-token':
+            assert not any(args[0] == 'log' for args in calls)

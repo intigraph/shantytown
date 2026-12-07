@@ -189,6 +189,20 @@ def inventory_digests(read, commit):
         return ()
 
 
+def scan_base(read, remote, base):
+    """Resolve a freshly fetched target branch, never a stale local namesake."""
+    try:
+        read("check-ref-format", "refs/heads/" + base)
+        ref = "refs/remotes/origin/" + base
+        read("fetch", "--no-tags", remote, "+refs/heads/" + base + ":" + ref)
+        tip = read("rev-parse", "--verify", ref + "^{commit}").strip()
+        if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", tip):
+            raise ValueError("missing commit")
+        return tip
+    except Exception:
+        raise Refused("publication refused: scan base unresolved") from None
+
+
 def commits(read, base, head, *, item_exists=None, public=True):
     """Scan branch-authored messages and additions, excluding imported history."""
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"

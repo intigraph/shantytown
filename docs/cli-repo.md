@@ -19,6 +19,9 @@ exact read of the corresponding prefixed ID from the selected tracker: a proven
 item refuses, a proven absence allows ordinary terms such as `utf8`, and an
 unreadable or ambiguous result refuses. Each candidate is read at most once per
 publication attempt, shared across metadata, commit messages and additions.
+Before the first branch push for PR creation, the target branch is fetched
+from origin and resolved through its remote tracking ref. A stale local branch
+is never used; failed fetch or resolution refuses with `scan base unresolved`.
 The commit scan starts at the unique merge base and follows first parents,
 excluding merge commits and imported history. Only added hunks of those commits
 are scanned; inherited content, context and removed lines are excluded. Each
