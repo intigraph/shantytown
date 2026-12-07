@@ -1749,7 +1749,8 @@ def ensure_worktree(repo: Path | str, agent: str, base: str = "origin/main",
 
 def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
                      remove: WorktreeRemove = git_worktree_remove,
-                     holds_work: WorktreeHoldsWork = git_worktree_holds_work
+                     holds_work: WorktreeHoldsWork = git_worktree_holds_work,
+                     root=None
                      ) -> bool:
     """Remove agent's worktree IFF it is unchanged; return whether it was removed.
 
@@ -1775,9 +1776,19 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
             f"changed. Retire it deliberately: remove the target with its owner, "
             f"then `git worktree prune` and the link."
         )
+    from .ephemeral import is_ephemeral_name
+    if is_ephemeral_name(agent):
+        if root is None:
+            return False
+        from .event_cleanup import git
+        from .workspace_preservation import guard, retire
+        if guard(root, agent, dest, run=git):
+            return False
     if holds_work(dest, base):
         return False                     # holds work — keep it, never discard
     remove(_shared_repo(repo), dest)
+    if is_ephemeral_name(agent) and not dest.exists():
+        retire(root, agent, dest)
     return True
 
 

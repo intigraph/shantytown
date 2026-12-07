@@ -605,3 +605,6 @@ with omitted counts disclosed; totals include omitted owners. These are advisory
 observations of current board state, not a historical dispatch audit or an admission
 gate. Ready P0 items within focus precede other P0 items in the stop nudge while
 retaining their existing order within each group.
+
+`ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
+workspace preservation metrics (default: `administrator`). See lifecycle cleanup.

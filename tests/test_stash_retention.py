@@ -51,7 +51,7 @@ def stash(tree, *, staged=False, source=False, untracked=False):
 
 
 @pytest.mark.parametrize('staged', [False, True])
-def test_export_restores_every_stash_after_worktree_release(project, staged, tmp_path):
+def test_reaper_retains_stashes_and_explicit_export_restores_every_stash(project, staged, tmp_path):
     root, primary, tree = project
     oids = [stash(tree, staged=staged)]
     # Reflog older stashes are not ancestors of refs/stash: both need export.
@@ -60,12 +60,12 @@ def test_export_restores_every_stash_after_worktree_release(project, staged, tmp
     oids.insert(0, git(tree, 'rev-parse', 'refs/stash'))
     listing = git(primary, 'stash', 'list')
     preview = ew.reap_worktrees(root, pane_alive=lambda _: False, dry_run=True)
-    assert 'retain kit-only stash bundle' in preview[0]
+    assert 'workspace retained: stashes' in preview[0]
     assert not (root / 'retained-stashes').exists()
     results = ew.reap_worktrees(root, pane_alive=lambda _: False)
-    assert ': removed;' in results[0] and not tree.exists()
+    assert 'workspace retained: stashes' in results[0] and tree.exists()
     assert git(primary, 'stash', 'list') == listing
-    bundle = next((root / 'retained-stashes').glob('*/stashes.bundle'))
+    bundle = Path(sr.retain_stashes(root, tree, sr.kit_stashes(tree)))
     recovery = tmp_path / 'recovered.git'
     recovery.mkdir()
     git(recovery, 'init', '--bare', '-q')
