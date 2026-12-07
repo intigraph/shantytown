@@ -27,7 +27,7 @@ def source(tmp_path):
     base = git(ws, 'rev-parse', 'HEAD')
     name = 'eph-task-abc123'
     git(ws, 'checkout', '-qb', f'wt/{name}')
-    rec = dict(name=name, job='task', state=eph.LIVE, item='sample', repo='owner/repo',
+    rec = dict(name=name, job='task', state=eph.LIVE, item='project-sample', repo='owner/repo',
                forge='github', workspace=str(ws), spawned_at=1, worktree_base_sha=base)
     root = tmp_path / 'state'
     eph.write(root, rec)
@@ -154,6 +154,7 @@ def test_new_checkpoint_uses_draft_preflight_and_checks_actual_head(source, monk
     head = git(ws, 'rev-parse', 'HEAD')
     seen = []
     def create(*args, **kwargs):
+        assert args[3] == rec['item']
         seen.append(kwargs)
         return {'number': 7, 'created': 'https://github.com/owner/repo/pull/7'}
     monkeypatch.setattr(checkpoint.preflight, 'run', create)
@@ -240,3 +241,167 @@ def test_timeout_publication_receives_declared_job_credentials(source, monkeypat
     assert all(not path.exists() for path in files)
     assert dict(os.environ) == before
     assert 'synthetic-job-token' not in json.dumps(saved)
+
+
+@pytest.mark.parametrize('item', [None, '', 'invalid', 'project-one two', 42])
+def test_checkpoint_rejects_invalid_item_before_io(source, monkeypatch, item):
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    rec['item'] = item
+    monkeypatch.setattr(checkpoint.preflight, 'git', lambda *a: pytest.fail('Git before item validation'))
+    with pytest.raises(eph.Refused, match='concrete work-item ID'):
+        checkpoint.publish(rec, head, api=lambda *a: pytest.fail('forge before validation'))
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('ending', [False, True])
+@pytest.mark.parametrize('item', ['project-new', 'project-new.2'])
+@pytest.mark.parametrize('fault', [None, 'existing', 'auth', 'forbidden', 'rate', 'transport', 'malformed', 'base', 'origin', 'repo', 'changed', 'lost'])
+def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault):
+    import json
+    from urllib.parse import parse_qs, urlsplit
+    from shantytown import cli, pr_preflight as p
+    root, ws, rec = source
+    (ws / 'module.py').write_text('changed\n')
+    head = checkpoint.snapshot(rec)
+    base = rec['worktree_base_sha']
+    branch = f"wt/{rec['name']}"
+    rec.update(item=item, forge=forge)
+    eph.write(root, rec)
+    calls, writes, pushes = [], [], []
+    visible = fault in ('base', 'changed', 'existing')
+    repo = rec['repo']
+    origin = f'https://github.com/{repo}.git' if forge == 'github' else f'git@git.lan:{repo}.git'
+    if fault == 'origin':
+        origin = f'https://undeclared.example/{repo}.git'
+    if fault == 'repo':
+        origin = origin.replace(repo, 'other/repo')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://forge.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.lan')
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'test-token')
+    info = dict(number=7, state='open', draft=True, author_association='OWNER',
+                html_url=f'https://github.com/{repo}/pull/7' if forge == 'github'
+                else f'http://forge.example/{repo}/pulls/7',
+                head=dict(ref=branch, sha=head, repo={'full_name': repo}),
+                base=dict(ref='main', sha=base, repo={'full_name': repo}))
+
+    def read_git(tree, *args):
+        nonlocal visible
+        if args[0] == 'push':
+            pushes.append(args)
+            visible = True
+            return ''
+        if args[0] == 'ls-remote':
+            return f'{head}\trefs/heads/{branch}'
+        if args[0] == 'remote':
+            return origin
+        return p_git(tree, *args)
+
+    p_git = p.git
+    monkeypatch.setattr(p, 'git', read_git)
+    monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: None)
+
+    def request(path, body=None, *, method=None):
+        calls.append(path)
+        tail = urlsplit(path).path.removeprefix(f'repos/{repo}/')
+        if path == f'repos/{repo}':
+            return dict(id=123, full_name=repo, visibility='private')
+        if tail.startswith(('commits/', 'branches/')):
+            assert tail.startswith('commits/' if forge == 'github' else 'branches/')
+            if fault in ('auth', 'forbidden', 'rate'):
+                raise p.GitHubError('GET', path, 1, {'auth': 401, 'forbidden': 403, 'rate': 429}[fault], 'refused')
+            if fault == 'transport':
+                raise OSError('transport unavailable')
+            if fault == 'malformed':
+                return {}
+            if fault == 'base' and tail.endswith('/main'):
+                raise p.GitHubError('GET', path, 1, 404, 'missing base')
+            if not tail.endswith('/main') and not visible:
+                raise p.GitHubError('GET', path, 1, 422 if forge == 'github' else 404, 'missing branch')
+            sha = base if tail.endswith('/main') or fault == 'changed' else head
+            return {'sha': sha} if forge == 'github' else {'commit': {'id': sha}}
+        if body is not None:
+            assert tail == 'pulls' and method in (None, 'POST')
+            writes.append(body)
+            return None if fault == 'lost' else info
+        if tail == 'pulls/7':
+            return None if fault == 'lost' else info
+        if tail == 'pulls':
+            return [info] if writes and parse_qs(urlsplit(path).query)['page'] == ['1'] else []
+        if tail.startswith('labels'):
+            return []
+        raise AssertionError(path)
+
+    if forge == 'github':
+        real_run = subprocess.run
+        def run(argv, **kwargs):
+            if argv[:2] != ['gh', 'api']:
+                return real_run(argv, **kwargs)
+            method, path = argv[3:5] if argv[2] == '--method' else ('GET', argv[2])
+            body = json.loads(kwargs['input']) if kwargs.get('input') else None
+            try:
+                value = request(path, body, method=method)
+            except p.GitHubError as error:
+                return subprocess.CompletedProcess(argv, 1, '', f'not found (HTTP {error.status})')
+            return subprocess.CompletedProcess(argv, 0, json.dumps(value), '')
+        monkeypatch.setattr(p.subprocess, 'run', run)
+    else:
+        monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    def publish():
+        if ending:
+            result, _ = eph.finish(root, rec['name'], 'done', '', 'report',
+                                   persist_event=lambda *a: None, comment=lambda *a: None,
+                                   schedule_teardown=lambda *a: None, now=2)
+            assert result['result']['verdict'] == 'done'
+            if fault in (None, 'existing'):
+                assert result['end_publication']['state'] == 'published', result['end_publication']
+            return result
+        return checkpoint.publish(rec, head, api=cli._publication_api(rec))
+
+    if fault not in (None, 'existing'):
+        if ending:
+            result = publish()
+            assert result['end_publication']['state'] == 'unpublished'
+            first = result['end_publication']
+            assert checkpoint.preserve(root, result, api=None) == ''
+            assert eph.read(root, rec['name'])['end_publication'] == first
+        else:
+            with pytest.raises((p.Refused, eph.Refused, OSError)):
+                publish()
+        assert len(writes) == (1 if fault == 'lost' else 0)
+        assert len(pushes) == (1 if fault == 'lost' else 0)
+        return
+    result = publish()
+    receipt = result['publication'] if ending else result
+    assert receipt['verified'] and receipt['head'] == head
+    assert receipt['branch'] == branch and receipt['pr'] == 7
+    assert len(writes) == 1
+    assert len(pushes) == (0 if fault == 'existing' else 1)
+    if pushes:
+        assert pushes[0] == ('push', 'origin', f'{head}:refs/heads/{branch}')
+    assert writes[0]['draft'] is True and writes[0]['base'] == 'main'
+    assert ('Bead: ' + item) in writes[0]['body']
+    assert writes[0]['title'].startswith('WIP:') == (forge == 'forgejo')
+    assert any('wt%2F' in path for path in calls)
+
+
+def test_ending_adapter_construction_failure_still_records_result_and_teardown(source, monkeypatch):
+    from shantytown import forge_lifecycle
+    root, ws, rec = source
+    # Real unfinished work, so the ending path reaches adapter construction.
+    (ws / 'module.py').write_text('unfinished\n')
+    def unavailable(*args, **kwargs):
+        raise eph.Refused('authentication unavailable')
+    monkeypatch.setattr(forge_lifecycle, 'api', unavailable)
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    teardown = []
+    result, _ = eph.finish(root, rec['name'], 'blocked', 'original result', 'report',
+                           persist_event=lambda *a: None, comment=lambda *a: None,
+                           schedule_teardown=teardown.append, now=2)
+    assert result['result']['verdict'] == 'blocked'
+    # Missing forge credentials are a known refusal, recorded as unpublished.
+    assert 'end publication: unpublished; Refused' in result['result']['summary']
+    assert teardown == [rec['name']]
