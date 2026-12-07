@@ -4148,7 +4148,10 @@ def _spawn_task_publication_binding(rec):
         info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
-    return pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
+    binding = pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
+    if rec.get('head') and rec['head'] != binding['head']:
+        raise Refused('task PR head moved; nothing launched')
+    return binding
 
 
 def _spawn_quipu(a):

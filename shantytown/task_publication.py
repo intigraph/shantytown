@@ -44,11 +44,12 @@ def binding_read_failure(error):
 
 def pr_binding(repo, pr, info, *, forge="github"):
     """The launch-time publication lease, also checked against fresh forge reads."""
+    # Author association describes membership, not ownership of the head ref.
+    # The forge's head/base repository identities prove where publication goes.
     source, base = info.get('head') or {}, info.get('base') or {}
     branch, tip = source.get('ref'), source.get('sha')
     if (type(info.get('number')) is not int or info['number'] != pr
             or info.get('state') != 'open' or info.get('merged')
-            or forge != 'forgejo' and info.get('author_association') not in eph.INSIDE
             or (source.get('repo') or {}).get('full_name') != repo
             or (base.get('repo') or {}).get('full_name') != repo
             or not isinstance(branch, str) or not branch or branch == base.get('ref')
