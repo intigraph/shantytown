@@ -112,7 +112,7 @@ def test_push_checks_target_visibility_and_range(monkeypatch):
         return 0, ('b' * 40 if args[0] == 'merge-base' else 'a' * 40 if args[0] == 'rev-parse' else 'fix: node.example.test\0' if args[0] == 'log' else '')
     with pytest.raises(guard.Refused, match='internal-host'):
         guard.check_push('unused', ['https://github.com/example/project.git'], 'topic', 'topic', run=run)
-    assert ('log', '--first-parent', '--no-merges', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
+    assert ('log', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
 
 
 def test_peer_push_refuses_before_dispatch(two_remotes, monkeypatch):
@@ -152,7 +152,7 @@ def test_new_branch_uses_target_default_history(monkeypatch, status):
         calls.append(args)
         return 0, 'b' * 40 if args[0] == 'merge-base' else 'a' * 40 if args[0] == 'rev-parse' else 'safe\0'
     guard.check_push('unused', ['https://github.com/example/project.git'], 'HEAD', 'topic', run=run)
-    assert ('log', '--first-parent', '--no-merges', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
+    assert ('log', '--format=%B%x00', 'b' * 40 + '..' + 'a' * 40) in calls
 
 
 @pytest.fixture
@@ -599,3 +599,72 @@ def test_direct_update_visibility_and_secret_matrix(repair, visibility, payload)
         assert not any(c[2] == 'push' for c in calls)
     else:
         assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
+@pytest.mark.parametrize('leak', ['inherited', 'message', 'addition', 'merged-message', 'merged-addition'])
+def test_commit_range_excludes_base_ancestors_and_checks_all_new_commits(repair, leak):
+    from pathlib import Path
+    rec, _, _, _, _, _, _ = repair
+    ws = rec['workspace']
+
+    def read(*args):
+        result = git('-C', ws, *args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    token = 'example-' + 'ticket123'
+    read('commit', '--allow-empty', '-m', 'old ' + token)
+    base = read('rev-parse', 'HEAD')
+    read('switch', '-c', 'range-topic')
+    read('commit', '--allow-empty', '-m', 'clean topic')
+    if leak.startswith('merged-'):
+        read('switch', '-c', 'range-side')
+    if leak.endswith('message'):
+        read('commit', '--allow-empty', '-m', 'new ' + token)
+    elif leak.endswith('addition'):
+        (Path(ws) / 'new-file').write_text(token + '\n')
+        read('add', 'new-file')
+        read('commit', '-m', 'new content')
+    if leak.startswith('merged-'):
+        read('switch', 'range-topic')
+        read('merge', '--no-ff', 'range-side', '-m', 'merge side')
+    head = read('rev-parse', 'HEAD')
+    if leak == 'inherited':
+        guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='configured-item-id'):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+
+
+def test_publication_accepts_clean_work_after_base_with_tracker_history(repair):
+    from pathlib import Path
+    from shantytown import task_publication as pub
+    rec, _, info, run, _, remote, _ = repair
+    ws = rec['workspace']
+
+    def read(*args):
+        result = git('-C', ws, *args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    read('switch', 'main')
+    (Path(ws) / 'inherited').write_text('example-' + 'ticket123\n')
+    read('add', 'inherited')
+    read('commit', '-m', 'old example-' + 'ticket123')
+    base = read('rev-parse', 'HEAD')
+    read('switch', 'wt/eph-task-abc123')
+    read('merge', '--no-ff', 'main', '-m', 'refresh base')
+    tip = read('rev-parse', 'HEAD')
+    read('push', 'origin', 'main', tip + ':refs/heads/feature/fix')
+    info['head']['sha'] = tip
+    rec['publication_binding']['head'] = tip
+    read('commit', '--allow-empty', '-m', 'fix: clean publication')
+    head = read('rev-parse', 'HEAD')
+    guard.commits(read, base, head, item_exists=lambda _: False)
+
+    def api(path):
+        return {'visibility': 'public'} if path == 'repos/o/n' else info
+
+    result = pub.publish(rec, head, gh=api, git=run)
+    assert result['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head

@@ -543,9 +543,11 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 ### Public publication text policy
 
 Before publishing to a proven public GitHub or Forgejo target, job-authored PR titles, bodies and
-branch commit messages and added hunks are checked from the unique merge base.
-First-parent traversal excludes merge commits and imported history; inherited
-content is not scanned. Git's binary file summaries are skipped; binary assets
+branch commit messages and added hunks are checked in exactly
+`merge-base(base, head)..head`. All parents are traversed, so new commits on
+merged side branches are checked, while ancestors already on the base are excluded.
+Merge messages are checked; added hunks come from non-merge commits, avoiding
+re-scanning inherited content through merge patches. Git's binary file summaries are skipped; binary assets
 are not forced through text decoding. An unreadable delta refuses with
 `delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication

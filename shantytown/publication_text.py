@@ -190,7 +190,7 @@ def inventory_digests(read, commit):
 
 
 def commits(read, base, head, *, item_exists=None, public=True):
-    """Scan branch-authored messages and additions, excluding imported history."""
+    """Scan only commits reachable from head but not its unique merge base."""
     sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
         raise Refused("publication refused: commit range unproved")
@@ -199,12 +199,11 @@ def commits(read, base, head, *, item_exists=None, public=True):
         if not re.fullmatch(sha, ancestor):
             raise ValueError("ambiguous or missing merge base")
         span = ancestor + ".." + head
-        # Following all parents imports main's messages and additions through a
-        # merge-forward. Only the branch's non-merge commits introduce work.
-        options = ("--first-parent", "--no-merges")
-        messages = read("log", *options, "--format=%B%x00", span)
+        # The negative revision excludes every base ancestor. First-parent
+        # traversal would also hide new work merged from a topic side branch.
+        messages = read("log", "--format=%B%x00", span)
         # Forcing text makes binary assets fail the caller's UTF-8 decode.
-        patch = read("log", *options, "--format=%H", "--patch", "--unified=0",
+        patch = read("log", "--no-merges", "--format=%H", "--patch", "--unified=0",
                      "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
