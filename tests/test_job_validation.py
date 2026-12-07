@@ -173,3 +173,74 @@ def test_base_failure_superset_is_publication_eligible(repo, capfd):
     output = capfd.readouterr().out
     assert 'pre-existing on base: test_example.py::test_shared' in output
     assert 'publication eligible' in output
+
+
+def collection_repo(repo, *, broken=False):
+    (repo / 'pyproject.toml').write_text(
+        '[tool.shantytown.validation]\nprepare = ". ./prepare.sh"\n')
+    (repo / 'requirements.txt').write_text('example.tools==1.2.3\n')
+    (repo / 'prepare.sh').write_text(
+        'mkdir -p .collections/ansible_collections/example/tools\n'
+        'cp requirements.txt .collections/ansible_collections/example/tools/version\n'
+        'export ANSIBLE_COLLECTIONS_PATH="$PWD/.collections"\n'
+        + ('exit 7\n' if broken else ''))
+    (repo / 'check.py').write_text(
+        'import os\nfrom pathlib import Path\n'
+        'root = Path(os.environ["ANSIBLE_COLLECTIONS_PATH"])\n'
+        'assert root == Path.cwd() / ".collections"\n'
+        'assert (root / "ansible_collections/example/tools/version").read_text() == '
+        'Path("requirements.txt").read_text()\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'declare pinned check dependencies')
+    return [sys.executable, 'check.py']
+
+
+def test_repository_preparation_exports_pinned_collections(repo, monkeypatch):
+    monkeypatch.delenv('ANSIBLE_COLLECTIONS_PATH', raising=False)
+    command = collection_repo(repo)
+    assert validate(repo, command) == 0
+    assert not (repo / '.collections').exists()
+
+
+def test_failed_preparation_cannot_pass_validation(repo):
+    command = collection_repo(repo, broken=True)
+    assert validate(repo, command) == 7
+
+
+def test_preparation_repeated_for_base_checkout(repo, capfd):
+    command = collection_repo(repo)
+    commit_test(repo, 'def test_shared():\n    assert False\n')
+    git(repo, 'branch', 'target')
+    (repo / 'requirements.txt').write_text('example.tools==2.0.0\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'update pinned dependency')
+    wrapper = [sys.executable, '-c',
+               'import subprocess, sys; subprocess.run([sys.executable, "check.py"], check=True); '
+               'subprocess.run([sys.executable, "-m", "pytest", "-q"], check=True)']
+    assert validate(repo, wrapper, base_ref='target') == 0
+    assert 'pre-existing on base: test_example.py::test_shared' in capfd.readouterr().out
+
+
+def test_preparation_cannot_skip_checks_with_successful_exit(repo):
+    with pytest.raises(Refused, match='preparation did not export'):
+        validate(repo, [sys.executable, '-c', 'raise SystemExit(9)'], prepare='exit 0')
+
+
+@pytest.mark.parametrize('value', ['42', '""', '[]'])
+def test_invalid_preparation_is_refused(repo, value):
+    (repo / 'pyproject.toml').write_text('[tool.shantytown.validation]\nprepare = ' + value + '\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'invalid preparation')
+    with pytest.raises(Refused, match='nonempty shell command'):
+        validate(repo, [sys.executable, '-c', 'pass'])
+
+
+def test_explicit_preparation_overrides_repository_default(repo):
+    command = collection_repo(repo, broken=True)
+    assert validate(repo, command, prepare='eval "$(sed \'/exit 7/d\' prepare.sh)"') == 0
+
+
+def test_inherited_collection_path_reaches_checks(repo, monkeypatch, tmp_path):
+    monkeypatch.setenv('ANSIBLE_COLLECTIONS_PATH', str(tmp_path))
+    assert validate(repo, [sys.executable, '-c',
+                          'import os, pathlib; assert pathlib.Path(os.environ["ANSIBLE_COLLECTIONS_PATH"]).is_dir()']) == 0
