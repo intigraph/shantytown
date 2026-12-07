@@ -520,7 +520,7 @@ _TMUX_KEYS = {"socket"}
 _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
               "peer_census_max_age", "admission_hold_seconds"}
 _HOST_PEER_KEYS = {"ssh", "root"}
-_DREAM_KEYS = {"class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains"}
+_DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -761,10 +761,29 @@ def _dream(path: Path, tbl: dict) -> DreamPolicy:
     if (not isinstance(domains, list) or not domains
             or any(not isinstance(x, str) or not x.strip() for x in domains)):
         raise ConfigError(f"{path}: dream.domains must be a non-empty string array")
+    lead_stop = tbl.get("lead_stop", False)
+    priority = tbl.get("priority", 1)
+    lanes = tbl.get("lanes", {})
+    if type(lead_stop) is not bool:
+        raise ConfigError(f"{path}: dream.lead_stop must be a boolean")
+    if type(priority) is not int or not 0 <= priority <= 4:
+        raise ConfigError(f"{path}: dream.priority must be 0-4")
+    if not isinstance(lanes, dict):
+        raise ConfigError(f"{path}: dream.lanes must be a table")
+    rotations = {}
+    for name, lane in lanes.items():
+        if not isinstance(lane, dict) or set(lane) != {"domains"}:
+            raise ConfigError(f"{path}: dream.lanes.{name} requires only domains")
+        rotation = lane["domains"]
+        if (not isinstance(rotation, list) or not rotation
+                or any(not isinstance(x, str) or not x.strip() for x in rotation)):
+            raise ConfigError(f"{path}: dream.lanes.{name}.domains must be a non-empty string array")
+        rotations[name] = tuple(x.strip() for x in rotation)
     label = tbl.get("class_label", DreamPolicy.class_label)
     if not isinstance(label, str) or not label.strip() or "," in label:
         raise ConfigError(f"{path}: dream.class_label must be a non-empty single label")
-    return DreamPolicy(class_label=label.strip(), enabled=enabled, interval_minutes=interval,
+    return DreamPolicy(lead_stop=lead_stop, priority=priority, lanes=rotations,
+                       class_label=label.strip(), enabled=enabled, interval_minutes=interval,
                        min_headroom_pct=headroom,
                        domains=tuple(x.strip() for x in domains))
 
