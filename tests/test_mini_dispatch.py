@@ -58,6 +58,8 @@ class Native:
                 value.update(outcome='HELD', holds=[dict(subject='urn:item', predicate='urn:status',
                                                        base=['open'], ours=['assigned'], theirs=['closed'])])
         if verb == 'receipt':
+            value['descriptor'] = dict(self.descriptor, outcome='UNKNOWN', mini_head=None)
+            value['mini_head'] = None
             value['receipt'] = dict(merge_id='merge', incoming='mini@mini-epoch#2', held=0,
                                     rows=[], receive_tx=[8], decide_tx=[9], carried=None)
             if self.foreign:
@@ -173,3 +175,27 @@ def test_home_environment_removes_selectors_without_mutating_parent():
     env = dict(SD_MINI='foreign.db', SD_MINI_DESCRIPTOR='foreign.json', PATH='/bin')
     assert mini.home_environment(env) == dict(PATH='/bin')
     assert env['SD_MINI'] == 'foreign.db'
+
+
+def test_spawn_publishes_binding_before_launch(store, monkeypatch):
+    from shantytown import cli, ephemeral, plate_publish
+    from test_ephemeral import _st
+    root, panes, launched = store
+    with (root / 'shantytown.toml').open('a') as stream:
+        stream.write('\n[ephemeral.mini]\nenabled = true\nowner = "fixture-owner"\n'
+                     'directory = "/private/minis"\nwritable = ["urn:renamed:board"]\n'
+                     'references = ["urn:renamed:reference"]\n')
+    native = Native()
+    enroll = mini.enroll
+    def enrolled(root, rec, policy):
+        native.descriptor['fork_name'] = rec['name']
+        return enroll(root, rec, policy, run=native)
+    monkeypatch.setattr(mini, 'enroll', enrolled)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    (rec,) = ephemeral.records(root)
+    data = json.loads(plate_publish.plate_path(root, rec['name']).read_text())
+    assert data['mini']['identity'] == identity('mini')
+    assert launched
+
+
+from test_ephemeral import store  # noqa: E402, F401

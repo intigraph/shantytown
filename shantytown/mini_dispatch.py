@@ -78,16 +78,18 @@ def _cursor(value, identity):
             and type(value['tx']) is int and value['tx'] >= 0)
 
 
-def descriptor(value, journal):
+def descriptor(value, journal, *, require_head=True):
     keys = {'schema', 'outcome', 'fork_name', 'owner', 'home', 'mini', 'base',
             'writable', 'references', 'mini_head', 'merged_head', 'holds',
             'remainder', 'merge_id', 'receipt', 'error'}
     if (not isinstance(value, dict) or set(value) != keys
-            or value['schema'] != 'quipu-mini-descriptor/v1' or value['outcome'] != 'OK'
+            or value['schema'] != 'quipu-mini-descriptor/v1'
+            or value['outcome'] != ('OK' if require_head else 'UNKNOWN')
             or value['fork_name'] != journal['name'] or value['owner'] != journal['owner']
             or not _identity(value['home']) or not _identity(value['mini'])
             or value['home']['store_id'] == value['mini']['store_id']
-            or not _cursor(value['mini_head'], value['mini']) or value['error'] is not None):
+            or (not _cursor(value['mini_head'], value['mini']) if require_head else value['mini_head'] is not None)
+            or value['error'] is not None):
         raise Refused('mini descriptor identity or schema unproven')
     base = value['base']
     if (not isinstance(base, dict) or set(base) != {'local_tx', 'catalog_revision', 'owner_generation',
@@ -172,7 +174,7 @@ def _result(value, journal, verb):
     if (value.get('schema') != 'quipu-mini-result/v1' or value.get('verb') != verb
             or value.get('fork_name') != journal['name'] or value.get('owner') != journal['owner']):
         raise Refused('mini result binding unproven')
-    observed = descriptor(value.get('descriptor'), journal)
+    observed = descriptor(value.get('descriptor'), journal, require_head=verb != 'receipt')
     if any(observed[k] != journal[k] for k in ('home', 'base')) or observed['mini'] != journal['identity']:
         raise Refused('mini result identity or base changed')
     return value
@@ -213,7 +215,9 @@ def settle(root, rec, *, run=None):
                     _save(path, journal)
                     return journal
                 if code or merged.get('outcome') not in ('OK', 'ALREADY_APPLIED'):
-                    raise Refused('mini merge refused or UNKNOWN')
+                    journal.update(phase='unknown', diagnostic='native merge refused or UNKNOWN')
+                    _save(path, journal)
+                    return journal
             except (OSError, subprocess.SubprocessError, Refused):
                 pass  # A lost reply is reconciled by incoming, never another merge.
         if journal['phase'] == 'merging':
@@ -226,8 +230,7 @@ def settle(root, rec, *, run=None):
                     or native.get('incoming') != journal['incoming']
                     or not isinstance(native.get('merge_id'), str) or not native['merge_id']
                     or receipt.get('merge_id') != native['merge_id']
-                    or receipt.get('remainder') is not None
-                    or receipt.get('mini_head') != journal['selected_head']):
+                    or receipt.get('remainder') is not None):
                 raise Refused('mini receipt incomplete, foreign or pending')
             journal.update(phase='retiring', receipt=receipt)
             _save(path, journal)
