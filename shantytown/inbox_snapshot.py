@@ -30,8 +30,8 @@ def invalidate():
         scope.clear()
 
 
-def read(server, graph, recipient, legacy_read, timeout, fetch):
-    identity = json.dumps(['inbox-snapshot-v1', server, graph, recipient, legacy_read])
+def read(server, graph, recipient, legacy_read, timeout, fetch, *, counted=False):
+    identity = json.dumps(['inbox-snapshot-v1', server, graph, recipient, legacy_read, counted])
     scope = _SCOPE.get()
     if scope is not None and identity in scope:
         result = scope[identity]
@@ -51,9 +51,14 @@ def read(server, graph, recipient, legacy_read, timeout, fetch):
 
 
 def _validate(value):
-    if not isinstance(value, dict) or set(value) != {'legacy', 'window'}:
+    if not isinstance(value, dict) or set(value) not in ({'legacy', 'window'}, {'legacy', 'window', 'total', 'has_more'}):
         raise ValueError('invalid inbox snapshot')
-    for rows in value.values():
+    if 'total' in value:
+        if (type(value['total']) is not int or type(value['has_more']) is not bool
+                or value['total'] < len(value['window'])
+                or value['has_more'] != (value['total'] > len(value['window']))):
+            raise ValueError('invalid counted snapshot')
+    for rows in (value['legacy'], value['window']):
         if not isinstance(rows, list):
             raise ValueError('invalid inbox rows')
         for row in rows:
