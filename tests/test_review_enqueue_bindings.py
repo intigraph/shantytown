@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
+from threading import Barrier, Event, Lock, local
 
 import pytest
 
@@ -124,7 +125,32 @@ def test_lost_process_reply_never_repeats_budget_or_mutation(prepared,phase):
     assert kinds(prepared)==expected
 
 
-def test_parallel_delivery_has_one_exclusive_preparation(prepared):
+def test_parallel_delivery_has_one_exclusive_preparation(prepared, monkeypatch):
+    # Custody reads use a nonblocking lock and may safely refuse both deliveries
+    # when one overlaps the winner's final read. Isolate the preparation claim
+    # by completing both initial reads before either delivery starts preparing.
+    checked = producer.adapter.checked_attempt
+    reads = Lock()
+    ready = Barrier(2, timeout=10)
+    delivery = local()
+    def checked_attempt(*args, **kwargs):
+        with reads:
+            result = checked(*args, **kwargs)
+        if not getattr(delivery, 'started', False):
+            delivery.started = True
+            ready.wait()
+        return result
+    monkeypatch.setattr(producer.adapter, 'checked_attempt', checked_attempt)
+    claim = producer._claim
+    contested = Event()
+    def competing_claim(*args):
+        try:
+            claim(*args)
+        except FileExistsError:
+            contested.set()
+            raise
+        assert contested.wait(10), 'second delivery did not lose the preparation claim'
+    monkeypatch.setattr(producer, '_claim', competing_claim)
     def invoke(_):
         try:return prepared.execute()['state']
         except (IdentityError,OSError):return 'refused'

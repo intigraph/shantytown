@@ -16142,6 +16142,12 @@ def _refresh_clone(path) -> str | None:
             r = run_with_group_timeout(
                 ["git", "-C", str(path), "pull", "--ff-only"], 60,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r.returncode and "There is no tracking information" in (r.stderr or r.stdout):
+                # Worktree branches need no upstream; use the remote default
+                # explicitly rather than leaving every launch on a stale tree.
+                r = run_with_group_timeout(
+                    ["git", "-C", str(path), "pull", "--ff-only", "origin", "HEAD"], 60,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             err = None if r.returncode == 0 else (r.stderr or r.stdout).strip()
         except Exception as e:
             err = str(e)

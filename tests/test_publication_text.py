@@ -1,5 +1,6 @@
 """Publication guards fail before external writes and do not echo private tokens."""
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -599,3 +600,41 @@ def test_direct_update_visibility_and_secret_matrix(repair, visibility, payload)
         assert not any(c[2] == 'push' for c in calls)
     else:
         assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
+@pytest.mark.parametrize('private_change', [False, True])
+def test_unpublished_branch_scans_fresh_remote_base(repair, monkeypatch, private_change):
+    rec, _, _, run, calls, remote, base = repair
+    ws = rec['workspace']
+    # Published history contains a token, but the local main still predates it.
+    assert git('-C', ws, 'switch', 'feature/fix').returncode == 0
+    assert git('-C', ws, 'commit', '--allow-empty', '-m', 'example-old123').returncode == 0
+    published = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'push', 'origin', 'HEAD:main').returncode == 0
+    assert git('-C', ws, 'switch', '-c', 'new-work').returncode == 0
+    (Path(ws) / 'change').write_text('new work\n')
+    assert git('-C', ws, 'add', 'change').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'example-new123' if private_change else 'Clean change').returncode == 0
+    assert git('-C', ws, 'rev-parse', 'main').stdout.strip() == base
+    def local_git(checkout, *args):
+        result = run('-C', checkout, *args)
+        if result.returncode:
+            raise p.Refused('Git failed: ' + args[0])
+        return result.stdout.strip() if args[0] not in ('log', 'show') else result.stdout
+    monkeypatch.setattr(p, 'git', local_git)
+    attempts = []
+    def candidate(*args):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise p.MissingBranch('new-work')
+        raise RuntimeError('publication passed')
+    monkeypatch.setattr(p, 'candidate', candidate)
+    monkeypatch.setattr(guard, 'check_push', lambda *a, **kw: None)
+    def api(path, body=None):
+        return {'id': 123, 'full_name': 'o/n', 'visibility': 'public'}
+    expected, message = (p.Refused, 'item-id') if private_change else (RuntimeError, 'publication passed')
+    with pytest.raises(expected, match=message):
+        p.run(ws, 'o/n', 'main', '', 'Concrete change', 'fix: refresh base', [], create=True, api=api)
+    pushes = [c for c in calls if c[2] == 'push']
+    assert bool(pushes) is not private_change
+    assert git('-C', ws, 'rev-parse', 'FETCH_HEAD').stdout.strip() == published
