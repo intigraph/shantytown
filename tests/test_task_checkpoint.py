@@ -176,3 +176,66 @@ def test_unchanged_task_does_not_open_empty_pr(source, monkeypatch):
     monkeypatch.setattr(checkpoint, 'publish', lambda *a, **k: pytest.fail('empty draft'))
     assert checkpoint.preserve(root, rec, api=None) == 'end publication: no-work'
     assert eph.read(root, rec['name'])['end_publication']['state'] == 'no-work'
+
+
+@pytest.mark.parametrize('delivery', ['env', 'file'])
+@pytest.mark.parametrize('available', [True, False])
+def test_timeout_publication_receives_declared_job_credentials(source, monkeypatch, delivery, available):
+    import json
+    import os
+    from pathlib import Path
+    from shantytown import pr_preflight
+
+    root, ws, rec = source
+    root.joinpath('shantytown.toml').write_text(
+        '[env]\nSHANTY_FORGE_URL="https://forge.example"\n'
+        '[[credentials]]\n'
+        f'name="SHANTY_FORGE_TOKEN{"_FILE" if delivery == "file" else ""}"\n'
+        f'source="env:EXAMPLE_JOB_TOKEN"\ndeliver="{delivery}"\nto=["jobs"]\n'
+        '[[credentials]]\nname="CREW_ONLY"\nsource="env:MISSING_CREW_SOURCE"\n'
+        'deliver="env"\nto=["crew"]\n')
+    if available:
+        monkeypatch.setenv('EXAMPLE_JOB_TOKEN', 'synthetic-job-token')
+    rec['forge'] = 'forgejo'
+    eph.write(root, rec)
+    (ws / 'module.py').write_text('unfinished\n')
+    requests = []
+    files = []
+
+    def open_request(request, **kwargs):
+        from io import BytesIO
+        assert request.get_header('Authorization') == 'token synthetic-job-token'
+        assert request.full_url == 'https://forge.example/api/v1/repos/owner/repo'
+        requests.append(request)
+        return BytesIO(json.dumps({'id': 1}).encode())
+
+    monkeypatch.setattr(pr_preflight.urllib.request, 'build_opener',
+                        lambda *a: type('Opener', (), {'open': staticmethod(open_request)})())
+    def publish(record, head, *, api):
+        assert api('repos/owner/repo') == {'id': 1}
+        return dict(repo=record['repo'], pr=7, branch=f"wt/{record['name']}", head=head, verified=True)
+
+    # Observe file delivery at the real token reader, while the request is live.
+    from shantytown import forgejo_auth
+    read_token = forgejo_auth.token
+    def token(env):
+        assert 'CREW_ONLY' not in env
+        if delivery == 'file':
+            path = Path(env['SHANTY_FORGE_TOKEN_FILE'])
+            assert path.stat().st_mode & 0o777 == 0o600
+            files.append(path)
+        return read_token(env)
+    monkeypatch.setattr(forgejo_auth, 'token', token)
+    monkeypatch.setattr(checkpoint, 'publish', publish)
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **k: [])
+    before = dict(os.environ)
+    eph.finish(root, rec['name'], 'blocked', '', 'timeout',
+               persist_event=lambda *a: None, comment=lambda *a: None,
+               schedule_teardown=lambda *a: None, now=2)
+    saved = eph.read(root, rec['name'])
+    assert saved['end_publication']['state'] == ('published' if available else 'unpublished')
+    assert len(requests) == int(available)
+    assert all(not path.exists() for path in files)
+    assert dict(os.environ) == before
+    assert 'synthetic-job-token' not in json.dumps(saved)

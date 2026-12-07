@@ -232,11 +232,11 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
         assert path == 'repos/owner/repo/pulls/7'
         return info
     if forge == 'forgejo':
-        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host: request)
+        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: request)
         monkeypatch.setattr(cli, '_gh_json', lambda *a: pytest.fail('GitHub API called'))
     else:
         monkeypatch.setattr(cli, '_gh_json', request)
-        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host: pytest.fail('Forgejo API called'))
+        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: pytest.fail('Forgejo API called'))
     monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo: repo)
     monkeypatch.setattr(cli, '_spawn_item_context', lambda *a: '')
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',

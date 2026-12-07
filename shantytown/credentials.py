@@ -6,6 +6,7 @@ private files. Launch strings and diagnostic messages never contain payloads.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -141,6 +142,16 @@ def protected_payloads(spec, target="jobs"):
     if response.returncode or len(response.stdout) > 16 * LIMIT:
         raise DeliveryError('credential resolution unavailable')
     return json.loads(response.stdout)
+
+
+@contextmanager
+def delivery_environment(root, target, *, environ=None):
+    """Keep controller-side file deliveries private and bounded to one operation."""
+    env = dict(os.environ if environ is None else environ)
+    payloads = resolve(root, target)
+    with tempfile.TemporaryDirectory(prefix='shantytown-credentials-') as home:
+        env.update(materialize(payloads, home))
+        yield env
 
 
 def wrap(card, launch, root):
