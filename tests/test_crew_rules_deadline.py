@@ -104,12 +104,32 @@ def test_slow_progress_cannot_extend_total_deadline(tmp_path, endpoint, mode):
 
 
 @pytest.mark.parametrize("mode", ["stall_body", "stall_headers"])
-def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode):
+def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
+    from shantytown import _deadline_http
+    original = _deadline_http.subprocess.Popen
+    children = []
+    timeouts = []
+
+    def spawn(*args, **kwargs):
+        child = original(*args, **kwargs)
+        children.append(child)
+        communicate = child.communicate
+
+        def bounded(*args, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
+            return communicate(*args, **kwargs)
+
+        monkeypatch.setattr(child, "communicate", bounded)
+        return child
+
+    monkeypatch.setattr(_deadline_http.subprocess, "Popen", spawn)
     endpoint(mode)
-    start = time.monotonic()
     with pytest.raises(TimeoutError):
         crew_rules.ask(tmp_path, "fixture", {}, timeout=.2)
-    assert time.monotonic() - start < .65
+    # Inspect the blocking wait's budget rather than runner scheduling latency.
+    assert 0 < timeouts[0] <= .2
+    assert timeouts[1:] == [None]
+    assert len(children) == 1 and children[0].returncode is not None
 
 
 def test_response_cap_survives_transport_change(tmp_path, endpoint):

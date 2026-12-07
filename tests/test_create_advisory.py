@@ -81,14 +81,26 @@ def test_unconfigured_is_skip_not_no_match(agent, monkeypatch):
 @pytest.mark.parametrize('stat_error', [None, FileNotFoundError, ProcessLookupError])
 def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path, stat_error):
     original = subprocess.Popen
+    children = []
+    timeouts = []
     pidfile = tmp_path / 'pid'
     def hung(*args, **kwargs):
         code = "import subprocess,time; p=subprocess.Popen(['sleep','30']); open(%r,'w').write(str(p.pid)); time.sleep(30)" % str(pidfile)
-        return original([sys.executable, '-c', code], **kwargs)
+        child = original([sys.executable, '-c', code], **kwargs)
+        children.append(child)
+        communicate = child.communicate
+
+        def bounded(*args, **kwargs):
+            timeouts.append(kwargs.get('timeout'))
+            return communicate(*args, **kwargs)
+
+        monkeypatch.setattr(child, 'communicate', bounded)
+        return child
     monkeypatch.setattr(a.subprocess, 'Popen', hung)
-    started = time.monotonic()
     assert 'time budget' in a.advise(dict(title='foo'))
-    assert time.monotonic() - started < 2
+    # Scheduler delays do not change the required wait budget or cleanup.
+    assert timeouts == [a.BUDGET]
+    assert len(children) == 1 and children[0].returncode == -9
     # A killed child may be a zombie until its subreaper reaps it; it cannot run.
     stat = Path('/proc') / pidfile.read_text() / 'stat'
     if stat_error is not None:
