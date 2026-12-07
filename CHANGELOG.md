@@ -23,6 +23,20 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.33.3](https://github.com/intigraph/shantytown/compare/v0.33.2...v0.33.3) (2026-12-07)
+
+
+### Bug Fixes
+
+* **publication:** honor declared Forgejo origin aliases ([#1104](https://github.com/intigraph/shantytown/issues/1104)) ([b616350](https://github.com/intigraph/shantytown/commit/b616350e9903b7769f8c595e6b858a286a83c724))
+* **publication:** preserve refusals with a read-only controller ([#1103](https://github.com/intigraph/shantytown/issues/1103)) ([88eed01](https://github.com/intigraph/shantytown/commit/88eed01c0c1580c8e37b1e5a10082d70de7fbd20))
+
+
+### Performance Improvements
+
+* **tend:** reuse bounded candidate reads within one pass ([#1099](https://github.com/intigraph/shantytown/issues/1099)) ([8e54c49](https://github.com/intigraph/shantytown/commit/8e54c494c087727c89d7928c08dedd6a6068bf5f))
+* **tend:** reuse identical bounded candidate reads within a pass ([8e54c49](https://github.com/intigraph/shantytown/commit/8e54c494c087727c89d7928c08dedd6a6068bf5f))
+
 ## [0.33.2](https://github.com/intigraph/shantytown/compare/v0.33.1...v0.33.2) (2026-12-07)
 
 
