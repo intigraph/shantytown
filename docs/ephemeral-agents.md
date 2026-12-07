@@ -2399,6 +2399,13 @@ failure leaves the recorded admission intact and reports delivery as unproved.
 
 ## Draft checkpoints
 
+Controller end-of-job forge publication resolves the same job-targeted credential
+declarations used at launch, including environment and private file deliveries.
+Temporary controller credential files remain available for the entire publication
+operation, including branch lookup and draft read-back, then are removed. Values
+are never copied into the job ledger or the controller's process environment. Missing
+declared sources leave publication unpublished with its reason retained.
+
 With `[ephemeral] task_publish_first = true` (the default), commit the focused
 change and run `python -m shantytown.job_validation --focused -- <test command>`.
 Passing checks immediately invoke the job's identity-bound `--publish --head`

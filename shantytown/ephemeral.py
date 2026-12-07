@@ -3975,9 +3975,21 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 and current.get('job') == 'task' and current.get('workspace')):
             from .forge_lifecycle import api
             from .pr_preflight import github
+            from contextlib import contextmanager
+            @contextmanager
+            def request():
+                from .credentials import delivery_environment
+                from .job_forgejo_auth import environment
+                env = environment(root, current, environ={**os.environ, **policy.env})
+                # Explicit delivery supersedes legacy resolution, as at launch.
+                if any('jobs' in row['to'] and row['name'] in
+                       {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
+                       for row in policy.credentials):
+                    env.pop('SHANTY_FORGE_AUTH_ERROR', None)
+                with delivery_environment(root, 'jobs', environ=env) as delivered:
+                    yield api(current, github, environ=delivered)
             try:
-                request = api(current, github)
-                if note := task_checkpoint.preserve(root, current, api=request):
+                if note := task_checkpoint.preserve(root, current, api_context=request):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
