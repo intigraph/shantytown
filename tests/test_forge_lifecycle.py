@@ -45,7 +45,7 @@ def test_forgejo_own_pr_reads(job):
                trigger_event='pull_request', is_fork_pull_request=False)
     responses = {
         'repos/owner/repo/pulls/7': pull(),
-        'repos/owner/repo/actions/runs/1': run,
+        f'repos/owner/repo/actions/runs?head_sha={SHA}&limit=50&page=1': {'workflow_runs': [run]},
         'repos/owner/repo/actions/tasks?limit=50&page=1': {
             'workflow_runs': [dict(id=2, run_number=1, head_sha=SHA,
                                    name='tests', status='failure')],

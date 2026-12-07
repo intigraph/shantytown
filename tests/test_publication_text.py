@@ -1,5 +1,6 @@
 """Publication guards fail before external writes and do not echo private tokens."""
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -301,15 +302,15 @@ def test_policy_reloaded_between_publications(publication_policy):
         guard.scan([("PR body", "new.example.invalid")])
 
 
-def test_private_target_ignores_invalid_policy(candidate, monkeypatch, publication_policy):
+def test_private_target_refuses_invalid_policy(candidate, monkeypatch, publication_policy):
     (publication_policy / "shantytown.toml").write_text("[publication]\ndenylist = []\n")
     forge = Forge()
     def api(path, body=None):
         if path == f"repos/{REPO}":
             return {"id": 123, "full_name": REPO, "visibility": "private"}
         return forge(path, body)
-    assert p.run("unused", REPO, "main", "example-new", "body", "title", [],
-                 create=True, api=api)["created"]
+    with pytest.raises(p.Refused, match="configuration unreadable"):
+        p.run("unused", REPO, "main", "example-new", "body", "title", [], create=True, api=api)
 
 
 def test_missing_prefix_does_not_contact_tracker(publication_policy, monkeypatch):
@@ -514,3 +515,126 @@ def test_item_checker_resolves_the_store_root(publication_policy, monkeypatch):
     monkeypatch.setattr(cli, '_raw_tracker', raw)
     assert guard.item_checker()('absent') is False
     assert roots == [publication_policy]
+
+
+COMPATIBILITY_LINES = ['          tambo plan --profile kg --intent "$GITHUB_WORKSPACE/examples/caboodle-intent.toml" --output bootstrap-plan.toml', '          cat "$GITHUB_WORKSPACE/tests/fixtures/yupana-guard.toml" >> caboodle-plan.toml']
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong-count', 'wrong-path', 'wrong-version', 'token', 'key', 'opaque', 'duplicate'])
+def test_committed_inventory_requires_schema_and_source_proof(repair, fault):
+    import hashlib
+    import json
+    from pathlib import Path
+    rec, base, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    path = Path(ws) / guard._INVENTORY
+    path.parent.mkdir(parents=True)
+    lines = COMPATIBILITY_LINES
+    source = Path(ws) / 'contract.yml'
+    source.write_text('\n'.join(lines) + '\n')
+    counts = {hashlib.sha256(line.encode()).hexdigest(): 1 for line in lines}
+    document = dict(version=1, files={'contract.yml': dict(reason='Compatibility contract', lines=counts)})
+    if fault == 'wrong-count':
+        counts[next(iter(counts))] = 2
+    if fault == 'wrong-version':
+        document['version'] = 2
+    if fault == 'token':
+        document['token'] = 'gh' + 'p_' + 'A' * 30
+    if fault == 'key':
+        document['key'] = '-----BEGIN ' + 'PRIVATE KEY-----'
+    if fault == 'opaque':
+        document['secret'] = 'ab' * 32
+    encoded = json.dumps(document, indent=2)
+    if fault == 'duplicate':
+        encoded = encoded.replace('"version": 1', '"version": 1, "version": 1')
+    if fault == 'wrong-path':
+        path = path.with_name('other.json')
+    path.write_text(encoded + '\n')
+    assert git('-C', ws, 'add', '.').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'fix: refresh compatibility contracts').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    def read(*args):
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if fault:
+        with pytest.raises(guard.Refused):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        guard.commits(read, base, head, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('public', [False, True])
+@pytest.mark.parametrize('secret', ['token', 'private-key', 'digest', 'configured'])
+def test_secret_controls_apply_at_every_visibility(publication_policy, public, secret):
+    values = {'token': 'gh' + 'p_' + 'A' * 30,
+              'private-key': '-----BEGIN ' + 'PRIVATE KEY-----',
+              'digest': 'ab' * 32, 'configured': 'synthetic-sensitive-value'}
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("credential = 'synthetic-sensitive-value'\n")
+    with pytest.raises(guard.Refused):
+        guard.scan([('added lines', values[secret])], public=public)
+
+
+def test_digest_exception_preserves_overlapping_denylist(publication_policy):
+    digest = 'ab' * 32
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("credential = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-credential'):
+        guard.scan([('added lines', '"' + digest + '": 1')], content_digests={digest})
+
+
+@pytest.mark.parametrize('visibility', ['public', 'private', 'internal'])
+@pytest.mark.parametrize('payload', ['tracker', 'secret'])
+def test_direct_update_visibility_and_secret_matrix(repair, visibility, payload):
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, run, calls, _, _ = repair
+    message = 'fix: ' + ('example-ticket123' if payload == 'tracker' else 'gh' + 'p_' + 'A' * 30)
+    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m', message).returncode == 0
+    head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
+    def api(path):
+        return dict(full_name=rec['repo'], visibility=visibility) if path == 'repos/o/n' else info
+    if payload == 'secret' or visibility == 'public':
+        with pytest.raises(eph.Refused):
+            pub.publish(rec, head, gh=api, git=run)
+        assert not any(c[2] == 'push' for c in calls)
+    else:
+        assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
+@pytest.mark.parametrize('private_change', [False, True])
+def test_unpublished_branch_scans_fresh_remote_base(repair, monkeypatch, private_change):
+    rec, _, _, run, calls, remote, base = repair
+    ws = rec['workspace']
+    # Published history contains a token, but the local main still predates it.
+    assert git('-C', ws, 'switch', 'feature/fix').returncode == 0
+    assert git('-C', ws, 'commit', '--allow-empty', '-m', 'example-old123').returncode == 0
+    published = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'push', 'origin', 'HEAD:main').returncode == 0
+    assert git('-C', ws, 'switch', '-c', 'new-work').returncode == 0
+    (Path(ws) / 'change').write_text('new work\n')
+    assert git('-C', ws, 'add', 'change').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'example-new123' if private_change else 'Clean change').returncode == 0
+    assert git('-C', ws, 'rev-parse', 'main').stdout.strip() == base
+    def local_git(checkout, *args):
+        result = run('-C', checkout, *args)
+        if result.returncode:
+            raise p.Refused('Git failed: ' + args[0])
+        return result.stdout.strip() if args[0] not in ('log', 'show') else result.stdout
+    monkeypatch.setattr(p, 'git', local_git)
+    attempts = []
+    def candidate(*args):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise p.MissingBranch('new-work')
+        raise RuntimeError('publication passed')
+    monkeypatch.setattr(p, 'candidate', candidate)
+    monkeypatch.setattr(guard, 'check_push', lambda *a, **kw: None)
+    def api(path, body=None):
+        return {'id': 123, 'full_name': 'o/n', 'visibility': 'public'}
+    expected, message = (p.Refused, 'item-id') if private_change else (RuntimeError, 'publication passed')
+    with pytest.raises(expected, match=message):
+        p.run(ws, 'o/n', 'main', '', 'Concrete change', 'fix: refresh base', [], create=True, api=api)
+    pushes = [c for c in calls if c[2] == 'push']
+    assert bool(pushes) is not private_change
+    assert git('-C', ws, 'rev-parse', 'FETCH_HEAD').stdout.strip() == published

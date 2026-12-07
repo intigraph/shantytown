@@ -4148,7 +4148,10 @@ def _spawn_task_publication_binding(rec):
         info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
-    return pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
+    binding = pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
+    if rec.get('head') and rec['head'] != binding['head']:
+        raise Refused('task PR head moved; nothing launched')
+    return binding
 
 
 def _spawn_quipu(a):
@@ -4397,7 +4400,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
         if (review_job.get("job") != "review" or review_job.get("repo") != repo
                 or review_job.get("pr") != pr or not reviewer or not author
                 or reviewer.lower() == author.lower()
-                or review_job.get("head") not in (None, head)):
+                or review_job.get("head") != head
+                or (info.get("head", {}).get("repo") or {}).get("full_name") != repo
+                or (info.get("base", {}).get("repo") or {}).get("full_name") != repo):
             raise pr_auto_merge.eph.Refused("non-author exact-head review job is unproved")
         # The controller has this attended report; signer registration must not
         # strand an approval. Existing vetoes still pass through the merge gate.
@@ -16137,6 +16142,12 @@ def _refresh_clone(path) -> str | None:
             r = run_with_group_timeout(
                 ["git", "-C", str(path), "pull", "--ff-only"], 60,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r.returncode and "There is no tracking information" in (r.stderr or r.stdout):
+                # Worktree branches need no upstream; use the remote default
+                # explicitly rather than leaving every launch on a stale tree.
+                r = run_with_group_timeout(
+                    ["git", "-C", str(path), "pull", "--ff-only", "origin", "HEAD"], 60,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             err = None if r.returncode == 0 else (r.stderr or r.stdout).strip()
         except Exception as e:
             err = str(e)

@@ -44,11 +44,12 @@ def binding_read_failure(error):
 
 def pr_binding(repo, pr, info, *, forge="github"):
     """The launch-time publication lease, also checked against fresh forge reads."""
+    # Author association describes membership, not ownership of the head ref.
+    # The forge's head/base repository identities prove where publication goes.
     source, base = info.get('head') or {}, info.get('base') or {}
     branch, tip = source.get('ref'), source.get('sha')
     if (type(info.get('number')) is not int or info['number'] != pr
             or info.get('state') != 'open' or info.get('merged')
-            or forge != 'forgejo' and info.get('author_association') not in eph.INSIDE
             or (source.get('repo') or {}).get('full_name') != repo
             or (base.get('repo') or {}).get('full_name') != repo
             or not isinstance(branch, str) or not branch or branch == base.get('ref')
@@ -110,7 +111,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
         result = git('-C', workspace, *args)
         if result.returncode:
             raise eph.Refused('task publication Git precondition failed: ' + args[0])
-        return result.stdout.strip()
+        return result.stdout if args[0] in {"show", "log"} else result.stdout.strip()
 
     lease = rec.get('publication_binding')
     if (not isinstance(lease, dict) or lease.get('repo') != repo or lease.get('pr') != pr
@@ -173,8 +174,9 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     item_exists = publication_text.item_checker()
     warnings = []
     try:
-        if publication_text.public_target(gh, repo, forge=rec.get("forge", "github")):
-            publication_text.commits(read, tip, head, item_exists=item_exists)
+        public = publication_text.public_target(gh, repo, forge=rec.get("forge", "github"))
+        publication_text.commits(read, tip, head, item_exists=item_exists, public=public)
+        if public:
             # Existing metadata is already public and this repair does not edit it.
             # Keep cleanup visible without stranding a clean commit-only repair.
             for field in ("PR title", "PR body"):

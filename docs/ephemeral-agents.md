@@ -29,7 +29,9 @@ An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report; they do not gate this handoff. The author agent must still be proved,
 and exact-head checks, standing change requests, outside-contributor exclusion,
-hold labels and GitHub admission requirements still apply. A valid current-head
+hold labels and GitHub admission requirements still apply. Both head and base
+repositories must match the review job repository; a fork cannot use this
+attended approval handoff. A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
@@ -835,7 +837,16 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
-  current PR head; action-run and log reads remain unavailable. Publication reads
+  current PR head. `ci-run` looks up the numeric global run ID in the
+  repository's head-SHA-filtered run list (up to three pages of 50 runs).
+  Internal push runs and PR runs are admitted only with matching repository,
+  commit and non-fork evidence. `ci-log` takes a numeric task ID, verifies its
+  head and repository run number, and resolves that run through the same lookup.
+  Task discovery scans up to 100 pages of 50 tasks, sharing the 4 MiB metadata
+  budget and 1 MiB response bound. Exhausted bounds remain UNKNOWN; run job lists
+  with observed matches may return `complete: false`. Both reads recheck the PR
+  head before returning; logs require the declared controller log reader.
+  Publication reads
   Forgejo repository `private` and `internal` flags and requires explicit boolean
   values and matching repository identity before applying public metadata checks.
   This GitHub read requires the job's own PR and current head, returns metadata only,
@@ -1929,7 +1940,10 @@ unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
 At launch, an attended task job with an existing PR records its internal,
-same-repository head branch and SHA as its publication binding. The job starts
+same-repository head branch and SHA as its publication binding. The forge API
+must identify both head and base repositories as the requested repository;
+author association is not proof of branch ownership. An explicit `--head`
+must equal the API head SHA. Fork heads and base branches remain refused. The job starts
 the repair from that SHA in its own worktree. The local branch name carries no
 authority (aegis-js1): any branch except a local `main`/`master`, or a detached
 HEAD, may hold the repair. Publication is decided by the worktree, the tested
@@ -2127,7 +2141,13 @@ Sandbox write permissions are unchanged. An existing worktree at another head
 refuses with `head-move-needs-controller`; it is never reset or switched in
 place. PR repair prompts require a fresh controller launch for later head
 moves, and attended Codex rules refuse `git switch` and `git checkout` with that
-named reason. The job can commit its source changes on top of the selected head.
+named reason. This does not prohibit merging the current base into the repair
+branch. Fetch origin, merge the base, resolve conflicted paths by editing or
+`git restore --ours --worktree -- <paths>` (or `--theirs`), then stage and commit
+the merge. This keeps the leased PR head as an ancestor without switching
+branches. Publication still requires the unchanged remote lease and a tested
+fast-forward descendant. Fork and outside-contributor PRs remain excluded
+from automatic repair discovery.
 
 ## Unobserved Codex job start (aegis-js1)
 
@@ -2222,7 +2242,9 @@ worktree teardown entries. It does not delete branches.
 digest-pinned Shuttle start and folds its exported transition history. The next
 step must name the packaged `st:review` performer. The bound `focus` is a
 Camayoc GitHubPullRequest: its repository and number select the current GitHub
-PR, whose exact head must match the latest graph observation. The PR body must
+PR, whose exact head must match the latest graph observation. Conflicting heads
+at the latest timestamp refuse, including when duplicate observations exist.
+The PR body must
 have exactly one `Bead: <item>` line, as in the existing PR binding contract.
 Explicit job/item/repo/PR/head flags must agree with this derivation.
 

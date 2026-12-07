@@ -542,7 +542,7 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 
 ### Public publication text policy
 
-Before publishing to a public GitHub target, job-authored PR titles, bodies and
+Before publishing to a proven public GitHub or Forgejo target, job-authored PR titles, bodies and
 branch commit messages and added hunks are checked from the unique merge base.
 First-parent traversal excludes merge commits and imported history; inherited
 content is not scanned. Git's binary file summaries are skipped; binary assets
@@ -550,7 +550,12 @@ are not forced through text decoding. An unreadable delta refuses with
 `delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
-refuses publication. Private and internal repositories are exempt.
+refuses publication before a first branch push or PR mutation. Forgejo visibility
+requires matching repository identity and explicit private/internal booleans;
+conflicting visibility refuses. Private and internal repositories omit public
+tracker, host, path and crew-name hygiene checks. Generic private-key, token and
+opaque digest checks still apply, as do configured classes other than `item-id`,
+`tracker-id`, `internal-host`, `internal-path` and `crew-name`.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:
 
@@ -580,7 +585,16 @@ to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
 `--check`, is treated as a public checksum. Other digests, including ones in
 comments or PR metadata, still refuse. Configured denylist patterns still apply
 to checksum lines.
-Invalid or unreadable policy refuses public publication. Refusals report token
+Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
+SHA-256 line hashes. The committed document must have exactly `version: 1` and
+`files`, whose relative paths contain `reason` and `lines` hash/count mappings.
+Each hash and positive occurrence count is recomputed from that commit's source
+lines. Duplicate keys, invalid schemas, missing source or mismatched counts grant
+no exception. Only hash keys on standalone inventory entry lines are exempt;
+other token classes and configured patterns still apply. Imported history and
+previously refused jobs are not replayed.
+
+Invalid or unreadable policy refuses publication. Refusals report token
 classes and line/column positions without echoing matched values. Configured
 classes appear with a `configured-` prefix; they cannot replace the digest check.
 

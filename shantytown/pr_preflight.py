@@ -304,7 +304,7 @@ def git(checkout, *args):
                        text=True, timeout=_push_timeout() if args and args[0] == "push" else 30)
     if r.returncode:
         raise Refused("git candidate could not be verified: " + args[0])
-    return r.stdout if "-z" in args else r.stdout.strip()
+    return r.stdout if "-z" in args or args[0] in {"show", "log"} else r.stdout.strip()
 
 
 def verify_origin(checkout, repo, api):
@@ -489,6 +489,7 @@ def candidate(checkout, repo, base, api):
     base_sha = branch_head(base)
     if head != remote_head or not isinstance(base_sha, str):
         raise Refused("push the exact candidate branch and fetch its base before preflight")
+    git(checkout, "fetch", "--no-tags", "origin", base_sha)
     git(checkout, "cat-file", "-e", base_sha + "^{commit}")
     files = git(checkout, "diff", "--no-renames", "--name-only", "-z", base_sha + "..." + head)
     names = sorted(name for name in files.split("\0") if name)
@@ -672,6 +673,12 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
+    from . import publication_text
+    forge = "forgejo" if isinstance(api, ForgejoAPI) else "github"
+    try:
+        public = publication_text.public_target(api, repo, forge=forge)
+    except publication_text.Refused as error:
+        raise Refused(str(error)) from None
     try:
         first_candidate = candidate(checkout, repo, base, api)
     except MissingBranch as error:
@@ -689,6 +696,16 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             raise Refused("publication push URLs unreadable")
         def push_read(tree, *args):
             return 0, git(tree, *args)
+        try:
+            publication_text.scan([("PR title", title), ("PR body", body)], public=public)
+            # Local base branches can lag behind already published history.
+            git(checkout, "check-ref-format", "--branch", base)
+            git(checkout, "fetch", "--no-tags", "origin", "refs/heads/" + base)
+            fresh_base = git(checkout, "rev-parse", "FETCH_HEAD^{commit}")
+            publication_text.commits(lambda *args: git(checkout, *args),
+                                     fresh_base, head, public=public)
+        except publication_text.Refused as error:
+            raise Refused(str(error)) from None
         publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
         git(checkout, "push", "origin", f"{head}:refs/heads/{head_ref}")
         remote = git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{head_ref}")
@@ -730,11 +747,9 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     from . import publication_text
     item_exists = publication_text.item_checker()
     try:
-        public = not isinstance(api, ForgejoAPI) and publication_text.public_target(api, repo)
-        if public:
-            publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists)
-            publication_text.commits(lambda *args: git(checkout, *args),
-                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists)
+        publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists, public=public)
+        publication_text.commits(lambda *args: git(checkout, *args),
+                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists, public=public)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
     primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
@@ -762,14 +777,16 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                             for old in lineage]}
     if canonical_identity(api, repo) != repository_id:
         raise Refused("repository identity changed; no PR creation attempted")
-    if not isinstance(api, ForgejoAPI):
-        try:
-            if publication_text.public_target(api, repo):
-                publication_text.scan([("PR title", title), ("PR body", body + appendix)], item_exists=item_exists)
-                publication_text.commits(lambda *args: git(checkout, *args),
-                                         final_candidate["base"], final_candidate["head"], item_exists=item_exists)
-        except publication_text.Refused as error:
-            raise Refused(str(error)) from None
+    try:
+        if publication_text.public_target(api, repo, forge=forge) != public:
+            raise publication_text.Refused("publication refused: target visibility changed")
+        publication_text.scan([("PR title", title), ("PR body", body + appendix.replace(review["inventory_digest"], ""))],
+                              item_exists=item_exists, public=public)
+        publication_text.commits(lambda *args: git(checkout, *args),
+                                 final_candidate["base"], final_candidate["head"],
+                                 item_exists=item_exists, public=public)
+    except publication_text.Refused as error:
+        raise Refused(str(error)) from None
     if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
         title = "WIP: " + title
     try:

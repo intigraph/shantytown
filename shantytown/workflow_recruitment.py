@@ -112,7 +112,8 @@ def resolve(run, *, quipu, gh):
             or info.get('head', {}).get('repo', {}).get('full_name') != repo
             or not eph._SHA.fullmatch(head or '')):
         raise eph.Refused('workflow focus is not a current open in-repository PR')
-    rows = quipu.query(f'SELECT ?head ?at WHERE {{ GRAPH ?g {{ ?activity <{ontology_base()}aboutGitHubEntity> {focus_term} ; '
+    # Repeated observations must not crowd a conflicting latest head out of the limit.
+    rows = quipu.query(f'SELECT DISTINCT ?head ?at WHERE {{ GRAPH ?g {{ ?activity <{ontology_base()}aboutGitHubEntity> {focus_term} ; '
                        f'<{ontology_base()}commitSha> ?head ; <{ontology_base()}occurredAt> ?at ; <{ontology_base()}githubEventKind> ?kind . '
                        'FILTER(STRSTARTS(?kind, "pull_request.")) } } ORDER BY DESC(?at) LIMIT 2')
     latest = [r for r in rows if r.get('at') == rows[0].get('at')] if rows else []
