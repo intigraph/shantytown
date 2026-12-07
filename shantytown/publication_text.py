@@ -27,7 +27,7 @@ def policy():
         raise Refused("publication refused: configuration unreadable") from None
 
 
-_BARE_ITEM = re.compile(r"(?<![\w-])(?=[a-z0-9]{4}\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]{4}(?!\w|\.[0-9])", re.I)
+_BARE_ITEM = re.compile(r"(?<![\w-])(?=[a-z0-9]{4}\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]{4}(?![\w-]|\.[0-9])", re.I)
 
 
 def item_checker():
@@ -72,7 +72,17 @@ def public_target(api, repo, *, forge="github"):
     return visibility == "public"
 
 
-def findings(fields, *, item_exists=None):
+# Workflow release pins are public integrity values, unlike opaque digests in
+# metadata. Match the whole command and exempt only its checksum, not comments.
+_CHECKSUM_ASSIGNMENT = re.compile(
+    r"^\s*(?:-\s*)?[\w]*sha256[\w]*\s*[:=]\s*[\"']?"
+    r"([a-f0-9]{64})[\"']?\s*(?:#.*)?$", re.I)
+_CHECKSUM_VERIFY = re.compile(
+    r"^\s*(?:-\s*run:\s*)?echo\s+[\"']([a-f0-9]{64})\s+[^\"']+"
+    r"[\"']\s*\|\s*sha256sum\s+(?:-c|--check)(?:\s+-)?\s*$", re.I)
+
+
+def findings(fields, *, item_exists=None, workflow_checksums=False):
     """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
@@ -96,14 +106,22 @@ def findings(fields, *, item_exists=None):
                 hits.append((field, "item-id", line, column))
         for kind, pattern in patterns.items():
             for match in pattern.finditer(text):
+                if kind == "digest" and workflow_checksums:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    checksum_line = text[start:end if end >= 0 else len(text)]
+                    checksum = (_CHECKSUM_ASSIGNMENT.fullmatch(checksum_line)
+                                or _CHECKSUM_VERIFY.fullmatch(checksum_line))
+                    if checksum and checksum.span(1) == (match.start() - start, match.end() - start):
+                        continue
                 line = text.count("\n", 0, match.start()) + 1
                 column = match.start() - text.rfind("\n", 0, match.start())
                 hits.append((field, kind, line, column))
     return hits
 
 
-def scan(fields, *, item_exists=None):
-    hits = findings(fields, item_exists=item_exists)
+def scan(fields, *, item_exists=None, workflow_checksums=False):
+    hits = findings(fields, item_exists=item_exists, workflow_checksums=workflow_checksums)
     if hits:
         raise Refused("public publication refused: " + "; ".join(
             f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
@@ -123,22 +141,36 @@ def commits(read, base, head, *, item_exists=None):
         # merge-forward. Only the branch's non-merge commits introduce work.
         options = ("--first-parent", "--no-merges")
         messages = read("log", *options, "--format=%B%x00", span)
+        # Forcing text makes binary assets fail the caller's UTF-8 decode.
         patch = read("log", *options, "--format=", "--patch", "--unified=0",
-                     "--no-ext-diff", "--no-textconv", "--no-renames", "--text", span)
+                     "--no-ext-diff", "--no-textconv", "--no-renames", span)
     except Exception:
         raise Refused("publication refused: delta-unreadable") from None
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists)
     additions = []
     in_hunk = False
+    workflow = False
+
+    def flush():
+        scan([("added lines", "\n".join(additions))], item_exists=item_exists,
+             workflow_checksums=workflow)
+        additions.clear()
+
     for line in patch.splitlines():
         if line.startswith("diff --git "):
+            flush()
             in_hunk = False
+            workflow = False
+        elif not in_hunk and line.startswith("+++ b/"):
+            path = line[6:]
+            workflow = (path.startswith(".github/workflows/")
+                        and path.endswith((".yml", ".yaml")))
         elif line.startswith("@@ "):
             in_hunk = True
         elif in_hunk and line.startswith("+"):
             additions.append(line[1:])
-    scan([("added lines", "\n".join(additions))], item_exists=item_exists)
+    flush()
 
 
 def check_push(checkout, urls, src, dst, *, run):
