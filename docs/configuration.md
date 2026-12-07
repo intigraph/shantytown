@@ -451,7 +451,11 @@ Exit 0 means the complete log is on stdout; nonzero means unavailable or not yet
 flushed (UNKNOWN). Stderr is discarded. Execution is limited to 15 seconds and
 1 MiB of stdout; exceeding either bound refuses with UNKNOWN. The reader runs
 in the controller, never in the job. Forgejo `ci-run` returns bound run metadata
-and task IDs for subsequent `ci-log` reads. Main-red Forgejo reads stay refused.
+and task IDs for subsequent `ci-log` reads. Its `complete` flag is true only
+when the task collection was exhausted without growth during the scan. Bounded
+scans with matching tasks return `complete: false`; zero matches at the page
+bound refuse as UNKNOWN. New dispatches may shift page offsets; repeated task
+IDs are skipped, while decreasing totals and malformed pages refuse. Main-red Forgejo reads stay refused.
 
 Task publication preflight accepts the configured API hostname and these exact
 aliases as one Forgejo identity. Hostnames are case-insensitive; list no schemes,

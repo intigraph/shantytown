@@ -43,6 +43,7 @@ def test_run_success(bound):
     rec, _, calls, request = bound
     result = json.loads(reads.read(rec, 'ci-run', '34', request=request))
     assert result['id'] == 34
+    assert result['complete'] is True
     assert result['jobs'] == [dict(id=12, name='tests', status='failure')]
     assert calls[-1] == f'{PREFIX}/pulls/7'
 
@@ -112,12 +113,12 @@ def test_exhausted_tasks_unknown(bound, monkeypatch, kind, identifier):
         reads.read(rec, kind, identifier, request=request)
 
 
-def test_task_pages_strictly_decrease(bound, monkeypatch):
+def test_task_page_order_malformed(bound, monkeypatch):
     rec, responses, _, request = bound
     monkeypatch.setattr(reads, 'CI_MAX_PAGES', 2)
     responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
         dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)], total=51)
-    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([dict(id=51, run_number=9, head_sha=SHA)], total=51)
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([dict(id=50, run_number=9, head_sha=SHA), dict(id=51, run_number=9, head_sha=SHA)], total=52)
     with pytest.raises(eph.Refused, match='ordering'):
         reads.read(rec, 'ci-run', '34', request=request)
 
@@ -275,11 +276,40 @@ def test_run_scan_interleaved_rerun(bound):
     assert f'{PREFIX}/actions/tasks?limit=50&page=2' in calls
 
 
-def test_run_scan_interleaved_rerun_exhausted_unknown(bound, monkeypatch):
+def test_run_scan_interleaved_rerun_partial(bound, monkeypatch):
     rec, responses, _, request = bound
     monkeypatch.setattr(reads, 'CI_MAX_PAGES', 1)
     tasks = [dict(id=100-i, run_number=9, head_sha=SHA) for i in range(49)]
     tasks.append(dict(id=51, run_number=8, head_sha=SHA))
     responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page(tasks, total=51)
-    with pytest.raises(eph.Refused, match='page bound exhausted; response UNKNOWN'):
+    result = json.loads(reads.read(rec, 'ci-run', '34', request=request))
+    assert result['complete'] is False
+    assert len(result['jobs']) == 49
+
+
+@pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12')])
+def test_task_scan_growing_shifted_page(bound, monkeypatch, kind, identifier):
+    rec, responses, _, request = bound
+    monkeypatch.setattr(reads, 'forge_log', lambda *a, **k: 'log')
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
+        dict(id=62-i, run_number=9, head_sha=SHA) for i in range(50)], total=51)
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([
+        dict(id=13, run_number=9, head_sha=SHA),
+        dict(id=12, run_number=9, head_sha=SHA)], total=52)
+    result = reads.read(rec, kind, identifier, request=request)
+    if kind == 'ci-log':
+        assert result == 'log'
+    else:
+        body = json.loads(result)
+        assert [job['id'] for job in body['jobs']] == list(range(62, 11, -1))
+        assert body['complete'] is False
+
+
+def test_task_scan_decreasing_total_refused(bound):
+    rec, responses, _, request = bound
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
+        dict(id=100-i, run_number=9, head_sha=SHA) for i in range(50)], total=52)
+    responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([
+        dict(id=50, run_number=9, head_sha=SHA)], total=51)
+    with pytest.raises(eph.Refused, match='tasks malformed; response UNKNOWN'):
         reads.read(rec, 'ci-run', '34', request=request)

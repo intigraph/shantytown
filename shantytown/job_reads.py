@@ -211,23 +211,30 @@ def forge_ci(rec, kind, identifier, head, request, *, root=None):
     selected = []
     previous = None
     total = None
-    scanned = 0
+    complete = False
+    grew = False
     for number in range(1, CI_MAX_PAGES + 1):
         body = load(f'{prefix}/actions/tasks?limit=50&page={number}')
         tasks = body.get('workflow_runs') if isinstance(body, dict) else None
         observed = body.get('total_count') if isinstance(body, dict) else None
         if (not isinstance(tasks, list) or type(observed) is not int or observed < 0
-                or total is not None and observed != total
-                or len(tasks) != min(50, observed - scanned)):
+                or total is not None and observed < total
+                or len(tasks) != min(50, max(0, observed - 50 * (number - 1)))):
             raise eph.Refused('forge CI tasks malformed; response UNKNOWN')
+        grew |= total is not None and observed > total
         total = observed
-        scanned += len(tasks)
         older = False
+        page_previous = None
+        floor = previous
         for task in tasks:
             if (not isinstance(task, dict) or type(task.get('id')) is not int
-                    or task['id'] < 1 or previous is not None and task['id'] >= previous
+                    or task['id'] < 1 or page_previous is not None and task['id'] >= page_previous
                     or type(task.get('run_number')) is not int):
                 raise eph.Refused('forge CI task ordering unproved; response UNKNOWN')
+            page_previous = task['id']
+            # New dispatches shift offsets, repeating IDs from earlier pages.
+            if floor is not None and task['id'] >= floor:
+                continue
             previous = task['id']
             matches = (task['run_number'] == run['index_in_repo'] if run else task['id'] == int(identifier))
             if matches:
@@ -237,10 +244,14 @@ def forge_ci(rec, kind, identifier, head, request, *, root=None):
             older |= run is None and task['id'] < int(identifier)
         # Reruns interleave run numbers in task-ID order, so only an exhausted
         # collection proves the complete job list for a run.
-        if scanned == total or older:
+        if 50 * (number - 1) + len(tasks) == total:
+            complete = not grew
+            break
+        if run is None and (selected or older):
             break
     else:
-        raise eph.Refused('forge CI task page bound exhausted; response UNKNOWN')
+        if run is None or not selected:
+            raise eph.Refused('forge CI task page bound exhausted; response UNKNOWN')
     if not selected:
         raise eph.Refused('forge CI task is not in the bound run')
     if run is None:
@@ -270,6 +281,7 @@ def forge_ci(rec, kind, identifier, head, request, *, root=None):
     if kind == 'ci-log':
         return forge_log(repo, identifier, root=root)
     result = {key: run.get(key) for key in ('id', 'index_in_repo', 'commit_sha', 'status', 'workflow_id')}
+    result['complete'] = complete
     result['jobs'] = [{key: task.get(key) for key in ('id', 'name', 'status')} for task in selected]
     return json.dumps(result)
 
