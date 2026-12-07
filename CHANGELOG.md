@@ -23,6 +23,29 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.35.0](https://github.com/intigraph/shantytown/compare/v0.34.0...v0.35.0) (2026-12-07)
+
+
+### Features
+
+* **dispatch:** mini-Quipu lifecycle for ephemeral jobs, default off ([#1111](https://github.com/intigraph/shantytown/issues/1111)) ([6a887a4](https://github.com/intigraph/shantytown/commit/6a887a4487164937fb1641cae975f7dc0aa174e4))
+
+
+### Bug Fixes
+
+* **governance:** count active spawn bindings as tracked work ([af3f33c](https://github.com/intigraph/shantytown/commit/af3f33c0cff44107aff1998b4720062e02694f0c))
+* **governance:** recognize spawn-bound work in tracking checks ([#1042](https://github.com/intigraph/shantytown/issues/1042)) ([af3f33c](https://github.com/intigraph/shantytown/commit/af3f33c0cff44107aff1998b4720062e02694f0c))
+* **publication:** deliver declared job credentials at controller finish ([#1108](https://github.com/intigraph/shantytown/issues/1108)) ([845ff7e](https://github.com/intigraph/shantytown/commit/845ff7e04d94988ef835d9b5227ba3e423ada612))
+* **publication:** separate visibility hygiene from credential checks ([#1116](https://github.com/intigraph/shantytown/issues/1116)) ([7d75abd](https://github.com/intigraph/shantytown/commit/7d75abdf3f5df0bf90cf86f4f9213d206972650b))
+* **publish:** resolve job branches with slashes in the GitHub preflight ([#1112](https://github.com/intigraph/shantytown/issues/1112)) ([4dc5423](https://github.com/intigraph/shantytown/commit/4dc542328ad296b674ebe338aeb7ed51ea1dd83e))
+* **spawn:** prove PR head binding from repository identity ([#1115](https://github.com/intigraph/shantytown/issues/1115)) ([6e070f5](https://github.com/intigraph/shantytown/commit/6e070f5b817c88ea5a9534a9e6e2796ffb8fb216))
+* **workflow:** refuse ambiguous latest focus observations ([#1059](https://github.com/intigraph/shantytown/issues/1059)) ([ccfe03a](https://github.com/intigraph/shantytown/commit/ccfe03a3bbe589c9cb73acf44a3af2115a93fc25))
+
+
+### Tests
+
+* **deadlines:** assert bounded waits and process cleanup ([#1114](https://github.com/intigraph/shantytown/issues/1114)) ([5b362ec](https://github.com/intigraph/shantytown/commit/5b362ecee0c5db267a08c771e64bfc56e70aecd3))
+
 ## [0.34.0](https://github.com/intigraph/shantytown/compare/v0.33.3...v0.34.0) (2026-12-07)
 
 
