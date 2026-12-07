@@ -109,23 +109,43 @@ def test_stalled_response_is_bounded_too(tmp_path, endpoint, mode, monkeypatch):
     original = _deadline_http.subprocess.Popen
     children = []
     timeouts = []
+    kills = []
 
     def spawn(*args, **kwargs):
         child = original(*args, **kwargs)
         children.append(child)
         communicate = child.communicate
+        kill = child.kill
 
         def bounded(*args, **kwargs):
-            timeouts.append(kwargs.get("timeout"))
+            timeout = kwargs.get("timeout")
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                assert timeout is not None and 0 < timeout <= .2
+            else:
+                assert kills, "cleanup must kill before draining the pipes"
+                kwargs["timeout"] = 5
             return communicate(*args, **kwargs)
 
+        def killed():
+            kills.append(child.pid)
+            kill()
+
+        monkeypatch.setattr(child, "kill", killed)
         monkeypatch.setattr(child, "communicate", bounded)
         return child
 
     monkeypatch.setattr(_deadline_http.subprocess, "Popen", spawn)
     endpoint(mode)
-    with pytest.raises(TimeoutError):
-        crew_rules.ask(tmp_path, "fixture", {}, timeout=.2)
+    try:
+        with pytest.raises(TimeoutError):
+            crew_rules.ask(tmp_path, "fixture", {}, timeout=.2)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    assert kills == [children[0].pid]
     # Inspect the blocking wait's budget rather than runner scheduling latency.
     assert 0 < timeouts[0] <= .2
     assert timeouts[1:] == [None]
