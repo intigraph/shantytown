@@ -5081,18 +5081,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec = eph.read(a.root, me)
             if a.dry_run:
                 raise eph.Refused("--publish has no dry-run mutation; inspect the PR head read-only")
-            try:
-                if rec.get('job') == 'task' and not rec.get('pr') and policy.task_publish_first:
-                    from .task_checkpoint import publish
-                    result = publish(rec, a.head, api=_lifecycle_api(rec))
-                else:
-                    result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
-            except eph.Refused as error:
-                with eph.lock(a.root):
-                    current = eph.read(a.root, me)
-                    current["publication_refusal"] = str(error)
-                    eph.write(a.root, current)
-                raise
+            if rec.get('job') == 'task' and not rec.get('pr') and policy.task_publish_first:
+                from .task_checkpoint import publish
+                result = publish(rec, a.head, api=_lifecycle_api(rec))
+            else:
+                result = task_publication.publish(rec, a.head, gh=_lifecycle_api(rec))
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
             from .publication_receipt import submit
