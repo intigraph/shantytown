@@ -203,7 +203,7 @@ def live(root) -> list[dict]:
 
 def source_job(rec: dict) -> bool:
     """PR triage repairs source; protected alert triage never gains this authority."""
-    return (rec.get("job") == "task" or rec.get("job") == "triage"
+    return rec.get("work_class") != "dream" and (rec.get("job") == "task" or rec.get("job") == "triage"
             and bool(rec.get("repo") and rec.get("pr")) and not rec.get("uid_binding"))
 
 
@@ -2543,6 +2543,11 @@ def prompt(rec: dict) -> str:
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
+    if rec.get("work_class") == "dream":
+        job_prompt = """JOB: complete the bounded dream cycle described on the item.
+Produce measurements, proposals and at most one artifact in this scratch workspace.
+No repository edits, PRs, pushes, apply actions or configuration changes are authorized.
+Report once through the guarded report command when the cycle is complete."""
     if rec.get("forge") == "forgejo" and rec["job"] == "review":
         job_prompt = """JOB: independently review {repo}#{pr}. Read with st agent spawn --read pr,
 --read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
