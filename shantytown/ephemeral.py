@@ -2330,8 +2330,10 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
    Read through `st agent spawn --read pr|pr-comments|review-comments|reviews`, `--read ci-runs --read-id <exact-full-PR-head-SHA>` for bounded run/job discovery, then `--read commit|ci-run|ci-log --read-id <id>`
    (inline review comments are `review-comments`); direct `gh api` is forbidden.
-2. Work ONLY in your own source worktree. Fetch the PR head and merge it into your own
-   branch, then merge the current base branch to resolve conflicts; never rebase or force-push.
+2. Work ONLY in your own source worktree, already at the leased PR head. Fetch origin
+   and merge the current base branch into this branch to resolve conflicts; never rebase or force-push.
+   Resolve conflicted paths by editing them or with `git restore --ours --worktree -- <paths>`
+   (or `--theirs`), then `git add` and commit the merge. Do not switch branches.
    Fix red checks and address standing change requests. Run focused tests before publishing.
 3. Publish the tested commit to the EXISTING PR with:
      st agent spawn --publish --head <full tested commit SHA>
@@ -2512,8 +2514,11 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "The controller has already checked out that head before provisioning. "
-                   "Do not switch or check out another head: head-move-needs-controller; "
-                   "report blocked for a fresh controller launch if a head move is needed. "
+                   "Do not switch or check out another head: head-move-needs-controller. "
+                   "You may fetch origin and merge the current base branch into this branch, "
+                   "resolve conflicts, and commit a descendant of the leased PR head. "
+                   "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
+                   "(or `--theirs`), then `git add` and commit; no branch switch is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
     from .mini_dispatch import proposal_instructions
     source += proposal_instructions(rec)

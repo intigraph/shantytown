@@ -113,6 +113,12 @@ def test_pr_repair_head_moves_have_a_named_exec_policy_refusal(tmp_path):
                                 capture_output=True, text=True, check=True)
         assert json.loads(result.stdout)['decision'] == 'forbidden'
         assert 'head-move-needs-controller' in result.stdout
+    for command in (['git', 'merge', 'origin/main'],
+                    ['git', 'restore', '--ours', '--worktree', '--', 'source'],
+                    ['git', 'restore', '--theirs', '--worktree', '--', 'source']):
+        result = subprocess.run([codex, 'execpolicy', 'check', '-r', str(rules), *command],
+                                capture_output=True, text=True, check=True)
+        assert json.loads(result.stdout).get('decision') != 'forbidden'
 
 
 def test_approved_checkout_does_not_make_skills_writable(store, tmp_path):
@@ -134,3 +140,14 @@ def test_approved_checkout_does_not_make_skills_writable(store, tmp_path):
                             cwd=ws, capture_output=True, timeout=30)
     assert result.returncode != 0
     assert skill.read_text() == 'approved skill\n'
+
+
+@pytest.mark.parametrize('job', ['task', 'triage'])
+def test_repair_prompt_allows_merge_and_path_resolution_without_head_switch(job):
+    rec = dict(record('a' * 40), job=job, item='it-1', harness='codex',
+               worktree_of='/example/repo', workspace='/example/work', deadline=1800000000,
+               administrator='admin', max_turns=40)
+    prompt = eph.prompt(rec)
+    assert 'merge the current base branch into this branch' in prompt
+    assert 'git restore --ours --worktree -- <paths>' in prompt
+    assert 'fresh controller launch if a head move is needed' not in prompt
