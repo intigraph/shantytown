@@ -211,6 +211,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
 | `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
@@ -442,6 +443,15 @@ Declare SSH/web host aliases explicitly in st configuration, for example:
 SHANTY_FORGE_URL = "https://api.example"
 SHANTY_FORGE_HOST_ALIASES = "git.example,ssh.example"
 ```
+
+Declare `[env] SHANTY_FORGE_LOG_READER` as an absolute executable path to enable
+Forgejo `ci-log` reads. The controller invokes `[reader, "owner/repo", "task_id"]`
+without a shell, after binding the task and run to the fresh job PR head.
+Exit 0 means the complete log is on stdout; nonzero means unavailable or not yet
+flushed (UNKNOWN). Stderr is discarded. Execution is limited to 15 seconds and
+1 MiB of stdout; exceeding either bound refuses with UNKNOWN. The reader runs
+in the controller, never in the job. Forgejo `ci-run` returns bound run metadata
+and task IDs for subsequent `ci-log` reads. Main-red Forgejo reads stay refused.
 
 Task publication preflight accepts the configured API hostname and these exact
 aliases as one Forgejo identity. Hostnames are case-insensitive; list no schemes,
