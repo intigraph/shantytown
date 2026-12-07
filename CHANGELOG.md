@@ -23,6 +23,26 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.33.0](https://github.com/intigraph/shantytown/compare/v0.32.0...v0.33.0) (2026-12-07)
+
+
+### Features
+
+* **jobs:** capture terminal observations and report delivery outcomes ([e6271a0](https://github.com/intigraph/shantytown/commit/e6271a0acef5498beb625cbfbc3cfc8272146f67))
+* **jobs:** record terminal observations and delivery outcomes ([#1090](https://github.com/intigraph/shantytown/issues/1090)) ([e6271a0](https://github.com/intigraph/shantytown/commit/e6271a0acef5498beb625cbfbc3cfc8272146f67))
+
+
+### Bug Fixes
+
+* **cli:** reuse one exact roster per anchor and start invocation ([#1087](https://github.com/intigraph/shantytown/issues/1087)) ([85570f2](https://github.com/intigraph/shantytown/commit/85570f26855482b44bd0a3be7c39a9fb97411710))
+* **publication:** allow binary assets and workflow checksum pins ([#1092](https://github.com/intigraph/shantytown/issues/1092)) ([66db891](https://github.com/intigraph/shantytown/commit/66db891073281fb5935c8b29cca60ff53492fddc))
+* **validation:** prepare repository dependencies before checks ([#1085](https://github.com/intigraph/shantytown/issues/1085)) ([1723cab](https://github.com/intigraph/shantytown/commit/1723cabab847b48511b8082061013e4d0b24b17b))
+
+
+### Tests
+
+* **advisory:** handle descendant reaping during procfs reads ([#1083](https://github.com/intigraph/shantytown/issues/1083)) ([d079d5e](https://github.com/intigraph/shantytown/commit/d079d5e69dc852ed886fb07f22dc0b6155afc69d))
+
 ## [0.32.0](https://github.com/intigraph/shantytown/compare/v0.31.1...v0.32.0) (2026-12-06)
 
 

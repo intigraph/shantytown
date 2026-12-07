@@ -190,3 +190,91 @@ def test_request_forge_without_configuration_retains_github(monkeypatch):
     monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: pytest.fail('unexpected probe'))
     assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', pr=7)) == 'github'
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('job', ['review', 'triage', 'task'])
+def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
+    from test_ephemeral import _st
+    from shantytown import workspace
+    root, _, launched = store
+    with (root / 'shantytown.toml').open('a') as stream:
+        stream.write(f'\n[ephemeral.forge_by_repo]\n"owner/repo" = "{forge}"\n')
+    host = 'github.com' if forge == 'github' else 'forge.example'
+    monkeypatch.setattr(workspace, 'git_origin', lambda path: f'https://{host}/owner/repo.git')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    info = dict(pull(), author_association='MEMBER',
+                head=dict(sha=SHA, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    if forge == 'forgejo':
+        info.pop('author_association')
+    calls = []
+    def request(path):
+        calls.append(path)
+        assert path == 'repos/owner/repo/pulls/7'
+        return info
+    if forge == 'forgejo':
+        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host: request)
+        monkeypatch.setattr(cli, '_gh_json', lambda *a: pytest.fail('GitHub API called'))
+    else:
+        monkeypatch.setattr(cli, '_gh_json', request)
+        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host: pytest.fail('Forgejo API called'))
+    monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo: repo)
+    monkeypatch.setattr(cli, '_spawn_item_context', lambda *a: '')
+    assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
+               '--item', 'item-1', '--head', SHA, '--harness', 'claude', '-n') == cli.OK
+    assert bool(calls) == (job != "review" or forge == "forgejo")
+    assert not launched
+
+
+@pytest.mark.parametrize('value', ['unknown', '42', '{}'])
+def test_config_refuses_unknown_forge(tmp_path, value):
+    from shantytown import config
+    (tmp_path / 'shantytown.toml').write_text(
+        '[ephemeral.forge_by_repo]\n"owner/repo" = ' + json.dumps(value) + '\n')
+    with pytest.raises(config.ConfigError, match='forge_by_repo'):
+        config.load(tmp_path)
+
+
+def test_request_refuses_unknown_forge_before_read(monkeypatch):
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: pytest.fail('checkout read'))
+    with pytest.raises(eph.Refused, match='unknown job forge'):
+        cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo', forge='unknown'))
+
+
+@pytest.mark.parametrize('fault', ['draft', 'hold', 'fork', 'closed', 'unknown'])
+def test_triage_forgejo_still_refuses_unsafe_pr(fault):
+    from shantytown.pr_triage import eligible
+    info = pull()
+    if fault == 'draft':
+        info['draft'] = True
+    elif fault == 'hold':
+        info['labels'] = [{'name': 'hold'}]
+    elif fault == 'fork':
+        info['head']['repo'] = {'full_name': 'outside/repo'}
+    elif fault == 'closed':
+        info['state'] = 'closed'
+    assert not eligible(info, 'owner/repo', forge='unknown' if fault == 'unknown' else 'forgejo')
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_configured_repository_without_checkout_never_probes_other_forge(monkeypatch, forge):
+    from shantytown import config
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: None)
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: pytest.fail('unexpected probe'))
+    policy = config.Ephemeral(forge_by_repo={'owner/repo': forge})
+    assert cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo'), policy) == forge
+
+
+def test_configured_forge_checkout_mismatch_refuses(monkeypatch, tmp_path):
+    from shantytown import config, workspace
+    monkeypatch.setattr(cli, '_spawn_checkout', lambda rec: tmp_path)
+    monkeypatch.setattr(workspace, 'git_origin', lambda path: 'https://github.com/owner/repo.git')
+    with pytest.raises(eph.Refused, match='configured forge'):
+        cli._request_forge(eph.Request('task', 'item-1', repo='owner/repo'),
+                           config.Ephemeral(forge_by_repo={'owner/repo': 'forgejo'}))
+
+
+def test_lifecycle_unknown_forge_refuses_before_transport():
+    with pytest.raises(eph.Refused, match='unknown job forge'):
+        lifecycle.api({'forge': 'unknown'}, lambda path: pytest.fail('GitHub called'))

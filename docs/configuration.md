@@ -435,7 +435,14 @@ and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
 reference scheme remain read aliases for one release and log a one-line
 deprecation naming their replacement. Neutral names take precedence.
 Self-hosted forge lifecycle reads use the same neutral URL setting and alias resolver.
-Without a readable checkout origin, job dispatch retains the requested forge kind.
+`[ephemeral.forge_by_repo]` maps quoted `"owner/name"` keys to `"github"` or
+`"forgejo"` for review, triage and task PR jobs. Unknown kinds and checkout
+mismatches refuse before launch. Forgejo metadata, publication leases and
+publication rechecks use the configured API URL and credentials. In-repository
+Forgejo heads establish internal ownership; GitHub retains its author-association
+check. Drafts and holds still refuse triage. Without a mapping, dispatch uses the
+checkout origin, or probes the configured self-hosted API when no checkout exists;
+only a confirmed repository 404 permits fallback to GitHub.
 
 See the [provider-neutral configuration migration](migration/provider-neutral-config.md)
 for the deprecated spellings and upgrade steps.

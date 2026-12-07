@@ -150,6 +150,7 @@ class Ephemeral:
     job, spend without limit and fan out unseen. Defaults are deliberately
     small; `max_agents = 0` turns spawning off. docs/ephemeral-agents.md.
     """
+    forge_by_repo: dict = field(default_factory=dict)
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
@@ -1369,7 +1370,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"task_publish_first", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"forge_by_repo", "task_publish_first", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1396,6 +1397,12 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             validate_credential_ref(ref, 'ephemeral.forge_token_ref')
         except AccountError as error:
             raise ConfigError(f'{path}: {error}') from None
+    forges = tbl.get('forge_by_repo', {})
+    if (not isinstance(forges, dict) or any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
+        raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
+    values['forge_by_repo'] = dict(forges)
     values['forge_token_ref'] = ref
     values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",

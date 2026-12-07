@@ -2250,6 +2250,10 @@ def test_forgejo_merge_routes_to_native_landing_before_github(
 def test_a_review_on_a_forgejo_repo_uses_native_reads(store, monkeypatch, capsys, tmp_path):
     root, panes, launched = store
     checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
+    info = dict(number=7, state='open',
+                head=dict(sha='a' * 40, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: info)
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("no GitHub probe"))
     assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
