@@ -552,16 +552,19 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         ew.reap_worktrees(root, pane_alive=lambda _: False)
     assert tree.exists() == (state != 'clean')
     body = c.metrics(root)
-    assert 'st_eph_workspace_unpushed_work{' in body
-    assert 'item="example-task"' in body
     if state == 'clean':
         assert not (root / 'cleanup/preservation-alerts.jsonl').exists()
+        assert not json.loads((root / 'cleanup/preservation.json').read_text())['workspaces']
+        assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
     else:
+        assert 'st_eph_workspace_unpushed_work{' in body
+        assert 'item="example-task"' in body
         alerts = [json.loads(line) for line in (root / 'cleanup/preservation-alerts.jsonl').read_text().splitlines()]
         assert alerts[-1]['job'] == tree.name
         assert alerts[-1]['repo'] == 'example/project'
         assert alerts[-1]['path'] == str(tree)
         assert alerts[-1][state if state != 'stash' else 'stashes']
+    assert 'st_eph_workspace_metrics_timestamp_seconds ' in body
     if state == 'unpushed':
         assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == git('-C', tree, 'rev-parse', 'HEAD')
         assert 'st_eph_workspace_rescues_total 1' in body
@@ -617,3 +620,25 @@ def test_uncertain_rescue_is_not_retried_and_corrupt_receipts_refuse(repo):
     (root / 'cleanup/preservation.json').write_text('corrupt')
     assert 'UNKNOWN' in guard(root, 'worker', tree, run=c.git)
     assert tree.exists()
+
+
+def test_retirement_preserves_counters_and_requires_deleted_path(repo):
+    from shantytown.workspace_preservation import guard, retire, metrics
+    root, _, tree = repo
+    (tree / 'source').write_text('keep this work')
+    assert guard(root, 'worker', tree, run=c.git, attempt_rescue=False)
+    with pytest.raises(ValueError, match='deletion unproved'):
+        retire(root, 'worker', tree)
+    assert 'st_eph_workspace_refusals_total 1' in metrics(root)
+    (tree / 'source').write_text('work\n')
+    sweep(repo)
+    body = metrics(root)
+    assert not tree.exists()
+    assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
+    assert 'st_eph_workspace_refusals_total 1' in body
+
+
+def test_empty_preservation_exporter_has_fresh_heartbeat(tmp_path, monkeypatch):
+    from shantytown import workspace_preservation as preservation
+    monkeypatch.setattr(preservation.time, 'time', lambda: 1200)
+    assert preservation.metrics(tmp_path) == 'st_eph_workspace_metrics_timestamp_seconds 1200\n'

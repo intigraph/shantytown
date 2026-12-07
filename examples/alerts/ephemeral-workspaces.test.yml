@@ -4,6 +4,8 @@ evaluation_interval: 1m
 tests:
   - interval: 1m
     input_series:
+      - series: 'st_eph_workspace_metrics_timestamp_seconds'
+        values: '0+60x30'
       - series: 'st_eph_workspace_unpushed_work{job="example",repo="project",item="task",path="/tmp/tree",keeper="administrator"}'
         values: '1+0x30'
       - series: 'st_eph_workspace_state_unknown{job="example",repo="project",item="task",path="/tmp/tree",keeper="administrator"}'
@@ -23,6 +25,8 @@ tests:
               description: Repository project at /tmp/tree contains local work; keeper administrator. Inspect preservation receipts before recovery.
   - interval: 1m
     input_series:
+      - series: 'st_eph_workspace_metrics_timestamp_seconds'
+        values: '0+60x30'
       - series: 'st_eph_workspace_unpushed_work{job="example"}'
         values: '0+0x30'
       - series: 'st_eph_workspace_state_unknown{job="example"}'
@@ -38,6 +42,8 @@ tests:
         exp_alerts: []
   - interval: 1m
     input_series:
+      - series: 'st_eph_workspace_metrics_timestamp_seconds'
+        values: '0+60x30'
       - series: 'st_eph_workspace_unpushed_work{job="example"}'
         values: '1+0x30'
       - series: 'st_eph_workspace_state_unknown{job="example"}'
@@ -52,5 +58,33 @@ tests:
         alertname: EphemeralWorkspaceStateUnknown
         exp_alerts:
           - exp_labels: {job: example, severity: warning}
+            exp_annotations:
+              summary: Ephemeral workspace preservation state UNKNOWN
+  - interval: 1m
+    input_series:
+      - series: 'st_eph_workspace_metrics_timestamp_seconds'
+        values: '0+60x30'
+      - series: 'st_eph_workspace_checked_timestamp_seconds{job="deleted"}'
+        values: '0 stale'
+      - series: 'st_eph_workspace_state_unknown{job="deleted"}'
+        values: '0 stale'
+      - series: 'st_eph_workspace_unpushed_work{job="deleted"}'
+        values: '0 stale'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EphemeralWorkspaceStateUnknown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: EphemeralWorkspaceUnpublishedWork
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'st_eph_workspace_metrics_timestamp_seconds'
+        values: '0+0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: EphemeralWorkspaceStateUnknown
+        exp_alerts:
+          - exp_labels: {severity: warning}
             exp_annotations:
               summary: Ephemeral workspace preservation state UNKNOWN

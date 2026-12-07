@@ -129,7 +129,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                     raise ValueError('pane termination uncertain')
                 if (Path(root) / 'crew' / (tree.name + '.json')).exists():
                     raise ValueError('crew card present')
-                from .workspace_preservation import guard
+                from .workspace_preservation import guard, retire
                 refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec,
                                 attempt_rescue=not dry_run)
                 if refusal:
@@ -158,6 +158,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                 result = event_cleanup.git('-C', primary, 'worktree', 'remove', '--force', tree)
                 if result.returncode or tree.exists():
                     raise ValueError('git removal unproved')
+                retire(root, tree.name, tree)
                 pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
                 if pruned.returncode:
                     out.append(label + ': removed; prune unproved')

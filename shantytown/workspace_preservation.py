@@ -142,13 +142,27 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data):
     return ('workspace retained: ' + reason) if reason else ''
 
 
+def retire(root, owner, tree):
+    """Retire only a confirmed deletion; counters remain cumulative."""
+    if Path(tree).exists():
+        raise ValueError('workspace deletion unproved')
+    state = Path(root) / 'cleanup'
+    with (state / 'preservation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = state / 'preservation.json'
+        data = json.loads(path.read_text())
+        data['workspaces'].pop(json.dumps([owner, str(tree)]), None)
+        _save(path, data)
+
+
 def metrics(root):
     path = Path(root) / 'cleanup' / 'preservation.json'
+    producer = f'st_eph_workspace_metrics_timestamp_seconds {time.time()}\n'
     if not path.exists():
-        return ''
+        return producer
     try:
         data = json.loads(path.read_text())
-        lines = []
+        lines = [producer.rstrip()]
         for row in data['workspaces'].values():
             labels = ','.join(k + '="' + str(row[k]).replace('\\', '\\\\').replace('\n', '\\n').replace('"', '\\"') + '"'
                               for k in ('job', 'repo', 'item', 'path', 'keeper'))
