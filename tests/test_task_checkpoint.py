@@ -309,6 +309,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             visible = True
             return ''
         if args[0] == 'ls-remote':
+            if args[-1] != f'refs/heads/{branch}' or not visible:
+                return ''
             return f'{head}\trefs/heads/{branch}'
         if args[0] == 'remote':
             return origin
@@ -323,8 +325,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         tail = urlsplit(path).path.removeprefix(f'repos/{repo}/')
         if path == f'repos/{repo}':
             return dict(id=123, full_name=repo, visibility=visibility, private=visibility == 'private', internal=visibility == 'internal')
-        if tail.startswith(('commits/', 'branches/')):
-            assert tail.startswith('commits/' if forge == 'github' else 'branches/')
+        if tail.startswith(('git/ref/heads/', 'branches/')):
+            assert tail.startswith('git/ref/heads/' if forge == 'github' else 'branches/')
             if fault in ('auth', 'forbidden', 'rate'):
                 raise p.GitHubError('GET', path, 1, {'auth': 401, 'forbidden': 403, 'rate': 429}[fault], 'refused')
             if fault == 'transport':
@@ -336,7 +338,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             if not tail.endswith('/main') and not visible:
                 raise p.GitHubError('GET', path, 1, 422 if forge == 'github' else 404, 'missing branch')
             sha = base if tail.endswith('/main') or fault == 'changed' else head
-            return {'sha': sha} if forge == 'github' else {'commit': {'id': sha}}
+            return {'object': {'sha': sha}} if forge == 'github' else {'commit': {'id': sha}}
         if body is not None:
             assert tail == 'pulls' and method in (None, 'POST')
             writes.append(body)

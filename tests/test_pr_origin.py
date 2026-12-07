@@ -60,14 +60,14 @@ class Forge:
         self.calls.append((path, body))
         assert body is None, "read-only preflight must not post"
         if path == f"repos/{CURRENT}":
-            return {"id": 123, "full_name": CURRENT}
+            return {"id": 123, "full_name": CURRENT, "visibility": "private"}
         if path == f"repos/{LEGACY}":
             self.alias_reads += 1
             return self.alias
-        if path.endswith("/commits/feature"):
-            return {"sha": self.head}
-        if path.endswith("/commits/main"):
-            return {"sha": self.base}
+        if path.endswith("/git/ref/heads/feature"):
+            return {"object": {"sha": self.head}}
+        if path.endswith("/git/ref/heads/main"):
+            return {"object": {"sha": self.base}}
         assert path.startswith(f"repos/{CURRENT}/pulls?"), path
         return []
 

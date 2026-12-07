@@ -28,7 +28,10 @@ class Forgejo(p.ForgejoAPI):
             if self.lost:
                 raise p.Refused('lost reply')
             return result
-        return self.world(path)
+        result = self.world(path)
+        if path == f"repos/{REPO}":
+            result.update(private=True, internal=False)
+        return result
 
 
 @pytest.mark.parametrize('lost', [False, True])

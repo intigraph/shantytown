@@ -462,16 +462,28 @@ def candidate(checkout, repo, base, api):
     forgejo = isinstance(api, ForgejoAPI)
 
     def branch_head(ref):
-        # Forgejo resolves branch names through branches, including slashes;
-        # its git/commits endpoint only resolves commit objects.
-        endpoint = "branches" if forgejo else "commits"
+        # GitHub's commits endpoint can reject encoded slashes in branch names.
+        # Resolve the branch itself, preserving its path below heads/.
+        endpoint = "branches" if forgejo else "git/ref/heads"
+        encoded = quote(ref, safe="" if forgejo else "/")
         try:
-            row = api(f"repos/{repo}/{endpoint}/{quote(ref, safe='')}")
+            row = api(f"repos/{repo}/{endpoint}/{encoded}")
         except GitHubError as error:
             if error.status == 404 or (not forgejo and error.status == 422):
+                if not forgejo:
+                    # A just-pushed ref can reach Git before the API. Exact Git
+                    # read-back proves publication without retrying a write.
+                    expected = f"refs/heads/{ref}"
+                    remote = git(checkout, "ls-remote", "--heads", "origin", expected).split()
+                    if (len(remote) == 2 and remote[1] == expected
+                            and re.fullmatch(r"[a-f0-9]{40}", remote[0])):
+                        return remote[0]
+                    if remote:
+                        raise Refused("publication remote SHA unverified") from error
                 raise MissingBranch(ref) from error
             raise
-        return (row.get("commit") or {}).get("id") if forgejo else row.get("sha")
+        return ((row.get("commit") or {}).get("id") if forgejo
+                else (row.get("object") or {}).get("sha"))
 
     remote_head = branch_head(head_ref)
     base_sha = branch_head(base)
