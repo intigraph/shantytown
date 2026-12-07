@@ -415,6 +415,15 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     ev = events.persist(to=routing.to, frm=me, reason=reason, rose=routing.rose,
                         shells=shells, item=item, item_status=item_status,
                         context_k=context_k, detail=detail)
+    if root is not None:
+        try:
+            from .lead_dream import produce
+            created = produce(root, reg, me, ev.id)
+            if created:
+                print(f"lead-stop dream queued: {created}", file=sys.stderr)
+        except Exception as error:
+            # Losing a proposal opportunity must not lose the durable stop.
+            print(f"lead-stop dream UNKNOWN: {type(error).__name__}", file=sys.stderr)
     if outcome["label"] == "finished-unclosed":
         try:
             if stop_outcome.close_prompt(root, me, item, payload):
