@@ -144,7 +144,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     def binding(info):
         if rec.get('job') == 'triage':
             from .pr_triage import eligible
-            if not eligible(info, repo) or info['head']['sha'] != rec.get('head'):
+            if not eligible(info, repo, forge=rec.get("forge", "github")) or info['head']['sha'] != rec.get('head'):
                 raise eph.Refused('PR triage ownership, holds or observed head changed')
         current = pr_binding(repo, pr, info, forge=rec.get("forge", "github"))
         if current != lease:
