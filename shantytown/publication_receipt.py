@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 
 from . import ephemeral as eph
@@ -106,7 +107,8 @@ def merge(root, name, *, api=None):
     head = info['head']
     if (info.get('number') != receipt['pr'] or head.get('sha') != receipt['head']
             or head.get('ref') != branch or (head.get('repo') or {}).get('full_name') != rec['repo']
-            or preflight.git(workspace, 'rev-parse', 'HEAD') != receipt['head']):
+            or subprocess.run(['git', '-C', workspace, 'merge-base', '--is-ancestor',
+                               receipt['head'], 'HEAD'], capture_output=True, timeout=60).returncode):
         raise eph.Refused('publication receipt remote head read-back differs')
     eph.record_publication(root, name, receipt, workspace)
     return 'publication recorded'

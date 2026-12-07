@@ -88,9 +88,9 @@ def preserve(root, rec, *, api):
     rec['end_publication'] = outcome
     _save(root, rec)
     try:
+        head = snapshot(rec)
         if rec.get('publication_refusal'):
             raise eph.Refused(rec['publication_refusal'])
-        head = snapshot(rec)
         base = rec.get('worktree_base_sha')
         if base == head and not rec.get('pr'):
             rec['end_publication'] = {'state': 'no-work', 'head': head}

@@ -2519,6 +2519,7 @@ def prompt(rec: dict) -> str:
         metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
                      "`" + validation_command() + " --focused -- <focused test command>`. "
                      "A passing check publishes a draft immediately through --publish; continue broad "
+                     "validation on later commits without --focused and reuse that draft; never create a second PR. Continue broad "
                      "validation afterward as CI. A draft checkpoint preserves unfinished work and "
                      "does not claim broad validation passed. Keep the PR draft until validation is complete. "
                      "On every ending the controller attempts a source WIP commit and draft publication; "
