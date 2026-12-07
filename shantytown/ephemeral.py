@@ -3733,38 +3733,6 @@ def record_publication(root, name, receipt, workspace):
         write(root, rec)
 
 
-def clear_ignored_cargo_targets(dest: Path, git=_git) -> list[str]:
-    """Delete gitignored cargo target/ dirs in a worktree kept for its work.
-
-    historical incident: ~30 GB of a 36 GB storage loss was target/ dirs left in ended
-    eph-job worktrees that were kept because they held a dirty file, so their
-    rebuildable debris outlived the job. Only a directory git itself reports as
-    wholly ignored (never one holding a tracked or merely-untracked path), named
-    target, carrying cargo's CACHEDIR.TAG or sitting beside a Cargo.toml, and
-    resolving inside the worktree without a symlink is removed. Uncertain = keep."""
-    listed = git("-C", str(dest), "ls-files", "-z", "--others", "--ignored",
-                 "--exclude-standard", "--directory")
-    if listed.returncode != 0:
-        return []
-    root = dest.resolve()
-    cleared = []
-    for rel in listed.stdout.split("\0"):
-        rel = rel.rstrip("/")
-        if not rel or Path(rel).name != "target":
-            continue
-        path = dest / rel
-        if any(p.is_symlink() for p in [path, *path.parents] if p != dest and dest in p.parents):
-            continue
-        if not path.is_dir() or root not in path.resolve().parents:
-            continue
-        if not ((path / "CACHEDIR.TAG").is_file() or (path.parent / "Cargo.toml").is_file()):
-            continue
-        shutil.rmtree(path, ignore_errors=True)
-        if not path.exists():
-            cleared.append(rel)
-    return cleared
-
-
 def remove_workspace(rec: dict, root, git=_git) -> str:
     """'removed', 'kept (holds work)' or 'none'. Never discards output."""
     ws = rec.get("workspace")
@@ -3785,7 +3753,7 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
-    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git)
+    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec)
     if not dest.exists():
         return 'removed'
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
@@ -3905,7 +3873,6 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     # with the stale spawn record read at the beginning of teardown.
     with lock(root):
         rec = read(root, name)
-        rec["tmpdir_teardown"] = remove_job_tmpdir(rec)
         rec["workspace_teardown"] = _try_remove_workspace(rec, root, git=git)
         if rec.get("codex_trust_config"):
             rec["codex_trust_teardown"] = untrust_codex_workspace(rec)
@@ -3916,13 +3883,18 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if dest in seen:
                 continue
             seen.add(dest)
-            owned = dict(entry, name=name)
+            owned = dict(rec)
+            owned.update(entry, name=name)
             results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
         rec['worktree_teardowns'] = results
+        retained = any(r['result'] not in ('removed', 'none') for r in results)
+        rec['tmpdir_teardown'] = (remove_job_tmpdir(rec)
+            if not retained and rec['workspace_teardown'] in ('removed', 'none')
+            else 'kept (workspace retained)')
         # Exact external owner declarations also apply to scratch-only jobs.
         from . import event_cleanup
         try:
-            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git)
+            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             rec['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
         rec["state"] = DONE
