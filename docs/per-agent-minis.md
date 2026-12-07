@@ -122,3 +122,48 @@ mixed home/mini launches. Repeat with renamed graph IRIs. Demonstrate that ancho
 plate, inbox and stop digest cannot be redirected by the mini environment, and that
 an isolated job teardown preserves a held mini. Measure lifecycle time and home
 read/write traffic against home mode before enabling enrollment.
+
+## Default-off controller adapter
+
+Ephemeral dispatch has an opt-in `[ephemeral.mini]` adapter. Enrollment is off
+when the table is absent or `enabled = false`. Controller state lives under
+`<controller-state>/minis/<launch-id>/`, outside the disposable worktree.
+
+```toml
+[ephemeral.mini]
+enabled = false
+owner = "board-owner"
+directory = "/private/controller/minis"
+writable = ["urn:project:board"]
+references = ["urn:project:reference"]
+```
+
+`owner` selects Quipu's protected local owner map. `directory` must match that
+owner's private mini directory; it is used only for the explicit Seeds file
+selector, never as a Quipu home override. The controller calls `quipu mini
+register` once: the released command registers **and materializes**. It journals
+the attempt before calling Quipu and retains uncertain registration outcomes.
+The launch ledger and spawn plate carry the identity, base cut and descriptor.
+The prompt supplies explicit `sd --mini ... --mini-descriptor ...` arguments for
+proposal work. No owner map or credential is copied into the descriptor or prompt.
+The controller's Seeds adapter removes inherited mini selectors for both store
+proof and commands, keeping dispatch, anchor, inbox and report reads at home.
+
+On report or terminal stop, the controller selects the final local head, journals
+its incoming cursor and uses atomic merge. It reads the native receipt before
+retirement and reads status afterward to verify both fencing and home closure.
+Lost merge replies use receipt lookup by the frozen incoming cursor, without
+resending the merge. Holds, pending remainders, mismatched receipts and unknown
+retirement outcomes retain the journal and mini; they change the job verdict to
+blocked and put the native evidence in the durable result delivered to the lead.
+A repeated stop reuses settled evidence. Neither stop nor teardown deletes minis.
+Recovery of an unknown or held journal requires controller reconciliation; it
+never automatically retries an uncertain write or abandons a proposal.
+
+This first adapter does **not** enroll isolated UID jobs: it refuses before
+registration until their protected descriptor/file projection is implemented.
+Existing home launches are unchanged. This is source support, not authorization
+to enable enrollment. Credential separation, writer fencing during handoff,
+contention and conflict semantics against the released home-visible reservation
+backend, isolated custody, and lifecycle traffic measurements remain rollout
+acceptance gates. Keep enrollment disabled until those gates are demonstrated.

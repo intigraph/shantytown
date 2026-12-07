@@ -564,6 +564,8 @@ class SdTracker(BrTracker):
         pinned_config = config_environment()
         if pinned_config:
             proof_options['env'] = dict(proof_options.get('env') or os.environ, **pinned_config)
+        from .mini_dispatch import home_environment
+        proof_options['env'] = home_environment(proof_options.get('env'))
         try:
             r = subprocess.run([self._bin, *loc, "where", "--json"], cwd=self.repo,
                                capture_output=True, text=True, timeout=self.timeout,
@@ -1442,6 +1444,8 @@ class SdTracker(BrTracker):
         pinned_config = config_environment()
         if pinned_config:
             options['env'] = dict(options.get('env') or os.environ, **pinned_config)
+        from .mini_dispatch import home_environment
+        options['env'] = home_environment(options.get('env'))
         # aegis-jve J3: inside stale_ok(), sd list/ready answers are shared per
         # host for at most stale_ttl() seconds; any non-read through st bumps
         # the generation so no earlier answer is served again.

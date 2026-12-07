@@ -635,3 +635,14 @@ retaining their existing order within each group.
 
 `ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
+
+### Ephemeral mini proposals
+
+`[ephemeral.mini]` defaults to disabled. Its `enabled` boolean is the enrollment
+switch. When enabled, `owner` names the protected Quipu owner-map key,
+`directory` names that owner's absolute mini directory, `writable` is a nonempty
+list of exact graph IRIs and `references` is an optional disjoint list of
+same-owner reference graph IRIs. Duplicate members and unsupported settings
+refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)
+for custody, receipt verification and rollout gates. Isolated UID jobs refuse
+mini enrollment until protected projection is available.
