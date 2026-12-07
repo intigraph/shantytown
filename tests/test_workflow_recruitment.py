@@ -4,13 +4,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from rdflib import Graph, RDF, URIRef
+from rdflib import Dataset, Graph, Literal, RDF, URIRef
 from rdflib.namespace import SH
 from pyshacl import validate
 
 from shantytown import agent_types as at, ephemeral as eph, workflow_recruitment as wr
 from shantytown.config import Ephemeral
 from shantytown import job_runs
+from test_ephemeral import _rec, _st, codex_store, store  # noqa: F401
 
 FIXTURES = Path(__file__).parent / 'fixtures/recruitment'
 HEAD = 'a' * 40
@@ -50,6 +51,49 @@ def test_unhosted_performer_refuses_before_github():
     with pytest.raises(eph.Refused, match='not a hosted'):
         wr.resolve('urn:shuttle:run:recruit', quipu=quipu,
                    gh=lambda _: pytest.fail('must not read GitHub'))
+
+
+def test_duplicate_observations_cannot_hide_ambiguous_head():
+    quipu, info, _ = fixture()
+    read = quipu.query
+    dataset = Dataset()
+    graph = dataset.graph(URIRef('urn:observations'))
+    for index, head in enumerate((HEAD, HEAD, 'b' * 40)):
+        activity = URIRef(f'urn:activity:{index}')
+        for predicate, value in (
+                ('aboutGitHubEntity', URIRef('urn:github:pr:1')),
+                ('commitSha', Literal(head)),
+                ('occurredAt', Literal('2026-01-01T00:00:00Z')),
+                ('githubEventKind', Literal('pull_request.synchronize'))):
+            graph.add((activity, URIRef(wr.ontology_base() + predicate), value))
+    def query(text):
+        if 'SELECT ?head ?at' in text or 'SELECT DISTINCT ?head ?at' in text:
+            read(text)
+            return [{str(key): str(value) for key, value in row.asdict().items()}
+                    for row in dataset.query(text)]
+        return read(text)
+    quipu.query = query
+    with pytest.raises(eph.Refused, match='head missing or ambiguous'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
+
+
+@pytest.mark.parametrize('rows', [[], [{'repo': 'o/n'}], [{'pr': '1'}],
+    [{'repo': 'o/n', 'pr': '1'}, {'repo': 'o/other', 'pr': '1'}],
+    [{'repo': 'o/n', 'pr': '1'}, {'repo': 'o/n', 'pr': '2'}]])
+def test_missing_or_ambiguous_focus_fields_refuse(rows):
+    quipu, _, replies = fixture()
+    replies[4] = rows
+    with pytest.raises(eph.Refused, match='missing or ambiguous'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu,
+                   gh=lambda _: pytest.fail('invalid focus must refuse'))
+
+
+@pytest.mark.parametrize('body', ['', 'Bead: it-1\nBead: it-2'])
+def test_missing_or_ambiguous_item_refuses(body):
+    quipu, info, _ = fixture()
+    info['body'] = body
+    with pytest.raises(eph.Refused, match='exactly one primary'):
+        wr.resolve('urn:shuttle:run:recruit', quipu=quipu, gh=lambda _: info)
 
 
 def test_moved_head_refuses():
@@ -195,3 +239,32 @@ def test_projection_reads_served_class():
                      profile='st:review-kit', verdict='st:review-verdict')]
     at.project(Ephemeral(), command=['governed-writer'], quipu=SimpleNamespace(query=query),
                runner=lambda *a, **kw: SimpleNamespace(returncode=0))
+
+
+@pytest.mark.parametrize('brake', ['cap', 'governor'])
+def test_capacity_refusal_preserves_recruiting_run(codex_store, monkeypatch, capsys, brake):
+    from shantytown import cli
+    from shantytown.fleet_governor import CapacityWait
+    root = codex_store[0]
+    quipu, info, replies = fixture()
+    replies[4] = [{'repo': 'o/n', 'pr': '1'}]
+    for side in ('head', 'base'):
+        info[side]['repo']['full_name'] = 'o/n'
+    exported = list(replies)
+    original = json.dumps(exported, sort_keys=True)
+    monkeypatch.setattr(cli, '_spawn_quipu', lambda a: quipu)
+    monkeypatch.setattr(cli, '_gh_json', lambda path: info)
+    if brake == 'cap':
+        _rec(root, name='eph-task-000001', state=eph.LIVE)
+    else:
+        monkeypatch.setattr(cli, '_spawn_governor_refusal',
+                            lambda *a: CapacityWait('fixture capacity refused'))
+    before = eph.records(root)
+    assert _st(root, '--ephemeral', '--workflow-run',
+               'urn:shuttle:run:recruit') == cli.REFUSED
+    assert ('over cap' if brake == 'cap' else 'fixture capacity refused') in capsys.readouterr().err
+    assert eph.records(root) == before
+    assert not eph.tickets(root)
+    # The reader exposes no write method, and consumes only the exported facts.
+    assert not replies
+    assert json.dumps(exported, sort_keys=True) == original
