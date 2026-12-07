@@ -136,10 +136,11 @@ jobs:
   # copies of the same answer for four times the runtime. 3.14 is the version
   # the consuming hosts actually run.
   # Keep the complete serial baseline and every isolated file; run the two
-  # modes on separate runners so the 17-minute baseline does not serialize A.
+  # modes on separate runners so the serial baseline does not serialize A.
   order-whole:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # The serial run exhausted 20 minutes before producing comparison evidence.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -153,6 +154,7 @@ jobs:
           ORDERCHECK_OUTDIR: ${{ runner.temp }}/order-results
         run: bash scripts/check-test-order-independence.sh
       - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
         with:
           name: order-whole
           path: ${{ runner.temp }}/order-results/
