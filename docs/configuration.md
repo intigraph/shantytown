@@ -505,7 +505,9 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 Before publishing to a public GitHub target, job-authored PR titles, bodies and
 branch commit messages and added hunks are checked from the unique merge base.
 First-parent traversal excludes merge commits and imported history; inherited
-content is not scanned. An unreadable delta refuses with `delta-unreadable`. Repairs to existing PRs check new commits
+content is not scanned. Git's binary file summaries are skipped; binary assets
+are not forced through text decoding. An unreadable delta refuses with
+`delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
 refuses publication. Private and internal repositories are exempt.
@@ -528,9 +530,16 @@ with a letter) to Python regular expressions. Patterns are case sensitive unless
 they include `(?i)`. Configure child identifier shapes as needed. An optional
 `item_prefix` enables exact tracker proof for bare four-character candidates;
 unreadable proof refuses publication and lookups are cached per attempt.
+Hyphenated words and paths such as `fixtures/named-sprites.pxl` are not bare
+item candidates. Full identifiers are matched by configured prefix patterns.
 
 Without a denylist or item prefix, only the built-in generic 64-hex digest check
 runs. Short commit SHAs remain allowed. Deployment names have no built-in defaults.
+In added `.github/workflows/*.yml` and `*.yaml` content, a 64-hex value assigned
+to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
+`--check`, is treated as a public checksum. Other digests, including ones in
+comments or PR metadata, still refuse. Configured denylist patterns still apply
+to checksum lines.
 Invalid or unreadable policy refuses public publication. Refusals report token
 classes and line/column positions without echoing matched values. Configured
 classes appear with a `configured-` prefix; they cannot replace the digest check.
