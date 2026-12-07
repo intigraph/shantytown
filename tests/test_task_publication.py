@@ -419,7 +419,6 @@ def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeyp
     from test_ephemeral import _st
     root, _, launched = store
     _, head, info, run, calls, remote, _ = repair
-    info['author_association'] = association
     assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     link = 'Repair https://github.com/o/n/pull/7'
     def context(a, item):
