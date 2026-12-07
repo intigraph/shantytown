@@ -29,7 +29,9 @@ An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report; they do not gate this handoff. The author agent must still be proved,
 and exact-head checks, standing change requests, outside-contributor exclusion,
-hold labels and GitHub admission requirements still apply. A valid current-head
+hold labels and GitHub admission requirements still apply. Both head and base
+repositories must match the review job repository; a fork cannot use this
+attended approval handoff. A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
@@ -2130,7 +2132,13 @@ Sandbox write permissions are unchanged. An existing worktree at another head
 refuses with `head-move-needs-controller`; it is never reset or switched in
 place. PR repair prompts require a fresh controller launch for later head
 moves, and attended Codex rules refuse `git switch` and `git checkout` with that
-named reason. The job can commit its source changes on top of the selected head.
+named reason. This does not prohibit merging the current base into the repair
+branch. Fetch origin, merge the base, resolve conflicted paths by editing or
+`git restore --ours --worktree -- <paths>` (or `--theirs`), then stage and commit
+the merge. This keeps the leased PR head as an ancestor without switching
+branches. Publication still requires the unchanged remote lease and a tested
+fast-forward descendant. Fork and outside-contributor PRs remain excluded
+from automatic repair discovery.
 
 ## Unobserved Codex job start (aegis-js1)
 
