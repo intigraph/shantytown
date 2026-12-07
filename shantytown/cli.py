@@ -4075,11 +4075,21 @@ def _lifecycle_api(rec):
     return api(rec, _gh_json)
 
 
-def _request_forge(req):
+def _request_forge(req, policy=None):
+    from .ephemeral import Refused
+    configured = (policy.forge_by_repo if policy else {}).get(req.repo)
+    if req.forge not in ('github', 'forgejo') or configured is not None and configured not in ('github', 'forgejo'):
+        raise Refused('unknown job forge')
     from .forgejo import parse_remote
     from .workspace import git_origin
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
+    if configured:
+        if remote:
+            actual = 'github' if remote[0].lower() in ('github.com', 'www.github.com') else 'forgejo'
+            if actual != configured or "/".join(remote[1:]).lower() != (req.repo or '').lower():
+                raise Refused('configured forge does not match checkout repository')
+        return configured
     if remote and remote[0].lower() not in ("github.com", "www.github.com"):
         if "/".join(remote[1:]).lower() != (req.repo or "").lower():
             from .ephemeral import Refused
@@ -5171,7 +5181,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             import dataclasses
-            req = dataclasses.replace(req, forge=_request_forge(req))
+            req = dataclasses.replace(req, forge=_request_forge(req, policy))
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
@@ -5230,10 +5240,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused(refusal)
         if req.job == "merge":
             raise eph.Refused("merge jobs are retired; a successful review enables forge auto-merge")
+        if req.job == "review" and req.forge == "forgejo":
+            binding = _spawn_task_publication_binding(
+                {"forge": req.forge, "repo": req.repo, "pr": req.pr})
+            if req.head and req.head != binding['head']:
+                raise eph.Refused('review head moved; nothing launched')
+            import dataclasses
+            req = dataclasses.replace(req, head=binding['head'])
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _gh_json(f"repos/{req.repo}/pulls/{req.pr}")
-            if not pr_triage.eligible(info, req.repo):
+            info = _lifecycle_api({"forge": req.forge})(f"repos/{req.repo}/pulls/{req.pr}")
+            if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
                 raise eph.Refused("PR triage head is unproved or moved; nothing launched")

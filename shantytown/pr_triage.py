@@ -13,10 +13,11 @@ OLD_AFTER_S = 24 * 3600
 RED = {"failure", "timed_out", "action_required"}
 
 
-def eligible(info, repo):
+def eligible(info, repo, *, forge="github"):
     """Only internal, open, non-held PRs with an in-repository head are repairable."""
     return (info.get("state") == "open" and not info.get("merged")
-            and not info.get("draft") and info.get("author_association") in eph.INSIDE
+            and not info.get("draft") and forge in ("github", "forgejo")
+            and (forge == "forgejo" or info.get("author_association") in eph.INSIDE)
             and (info.get("head", {}).get("repo") or {}).get("full_name") == repo
             and (info.get("base", {}).get("repo") or {}).get("full_name") == repo
             and not {x.get("name") for x in info.get("labels", [])} & {"hold", "do-not-merge"})

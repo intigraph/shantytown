@@ -573,3 +573,21 @@ def test_public_guard_judges_only_branch_additions(repair, monkeypatch, scenario
     else:
         assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
         assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('job', ['task', 'triage'])
+def test_forgejo_publication_rechecks_real_pr_branch(repair, job):
+    rec, head, info, run, calls, remote, base = repair
+    rec.update(forge='forgejo', job=job, head=info['head']['sha'])
+    info.pop('author_association')
+    def request(path):
+        if path == 'repos/o/n':
+            return dict(full_name='o/n', private=True, internal=False)
+        return info
+    def forge_git(*args):
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, 'https://forge.example/o/n.git\n', '')
+        return run(*args)
+    assert pub.publish(rec, head, gh=request, git=forge_git)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/main').stdout.strip() == base
