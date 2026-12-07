@@ -950,7 +950,9 @@ refuse the launch instead of silently switching forges. An available checkout's
 origin takes precedence.
 Review and task jobs use controller-bound
 `st agent spawn --read` PR, diff, commits, combined-status, comment, review and commit reads against the configured
-`SHANTY_FORGEJO_URL`; Forgejo action-run and log discovery remains unadmitted.
+`SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
+identities through repository-scoped head-SHA lookup, bounded task pagination and
+fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
 status. The helper retains review, holds and serialization policy. This never
