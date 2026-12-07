@@ -120,7 +120,8 @@ class ForgejoAPI:
                     for label in alias.split("."))):
                 raise Refused("SHANTY_FORGE_HOST_ALIASES requires exact hostnames without ports or wildcards")
         # Aliases authorize origin identity only; requests retain the configured base.
-        if host.lower() not in [urlsplit(self.base).hostname, *aliases]:
+        self.origin_hosts = frozenset([urlsplit(self.base).hostname, *aliases])
+        if host.lower() not in self.origin_hosts:
             raise Refused("forge API URL does not match origin host")
 
     def __call__(self, path, body=None, *, method=None, raw=False):
@@ -310,7 +311,10 @@ def verify_origin(checkout, repo, api):
     """A mapped owner move still needs the forge's same-ID redirect proof."""
     parsed = parse_remote(git(checkout, "remote", "get-url", "origin"))
     if isinstance(api, ForgejoAPI):
-        if parsed != (api.host, *repo.split("/")):
+        # Lifecycle clients use the canonical API host, while SSH checkouts can
+        # use a declared alias. Reuse the same validated identity set here.
+        if (parsed is None or parsed[0].lower() not in api.origin_hosts
+                or parsed[1:] != tuple(repo.split("/"))):
             raise Refused("candidate origin does not match requested forge repository")
         return
     if parsed == ("github.com", *repo.split("/")):

@@ -435,6 +435,19 @@ and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
 reference scheme remain read aliases for one release and log a one-line
 deprecation naming their replacement. Neutral names take precedence.
 Self-hosted forge lifecycle reads use the same neutral URL setting and alias resolver.
+Declare SSH/web host aliases explicitly in st configuration, for example:
+
+```toml
+[env]
+SHANTY_FORGE_URL = "https://api.example"
+SHANTY_FORGE_HOST_ALIASES = "git.example,ssh.example"
+```
+
+Task publication preflight accepts the configured API hostname and these exact
+aliases as one Forgejo identity. Hostnames are case-insensitive; list no schemes,
+ports or wildcards (a web remote may still include its port). Owner and repository
+must still match exactly. Undeclared hosts refuse, and GitHub verification is
+unchanged. API requests and credentials always stay on `SHANTY_FORGE_URL`.
 `[ephemeral.forge_by_repo]` maps quoted `"owner/name"` keys to `"github"` or
 `"forgejo"` for review, triage and task PR jobs. Unknown kinds and checkout
 mismatches refuse before launch. Forgejo metadata, publication leases and
