@@ -137,3 +137,26 @@ def test_exhaustion_bounds_and_per_job_observations():
     assert live['wall_minutes'] is None
     assert live['tokens'] is None
     assert 'Per-job observations' in render(snapshot)
+
+
+def test_per_job_instrumentation_and_legacy_unknown():
+    rows = [record('observed', first_commit_at=120, terminal_turns=4,
+                   delivery={'state': 'verified'}), record('legacy')]
+    snapshot = summarize(rows, 0, 1000, now=1000)
+    observed, legacy = snapshot['attempts']
+    assert observed['first_commit_at'] == 120
+    assert observed['terminal_turns'] == 4 and observed['delivery'] == 'verified'
+    assert legacy['first_commit_at'] is None and legacy['terminal_turns'] is None
+    assert legacy['tokens'] is None and legacy['delivery'] == 'unknown'
+    assert 'first_commit_at' in render(snapshot)
+
+
+def test_json_command_prints_window_outcomes(tmp_path, monkeypatch, capsys):
+    from shantytown import job_economics
+    (tmp_path/'eph-task-a.json').write_text(json.dumps(record('eph-task-a')))
+    monkeypatch.setattr('sys.argv', ['job_economics', str(tmp_path),
+                        '1970-01-01T00:00:00Z', '1970-01-02T00:00:00Z', '--json'])
+    job_economics.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result['outcome_mix'] == {'verdict': 1}
+    assert result['attempts'][0]['first_commit_at'] is None

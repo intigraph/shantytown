@@ -82,3 +82,46 @@ def test_first_result_records_usage_once_and_a_capture_error_never_fails_it(tmp_
     out = eph.record_result(tmp_path, other["name"], "failed", "x", "timeout", time.time())
     assert out["result"]["verdict"] == "failed"
     assert eph.read(tmp_path, other["name"])["usage"]["state"] == "unknown"
+
+
+def test_terminal_observations_survive_second_ending(tmp_path, monkeypatch):
+    rec = dict(name='eph-task-observed', state=eph.LAUNCHING, turns=3)
+    eph.write(tmp_path, rec)
+    eph.record_delivery(tmp_path, rec['name'], True, 10)
+    monkeypatch.setattr(eph, 'first_commit_at', lambda rec, now: 12)
+    monkeypatch.setattr(job_usage, 'collect', lambda rec, now: {'state': 'unknown'})
+    got = eph.record_result(tmp_path, rec['name'], 'done', 'ok', 'report', 20)
+    assert got['delivery'] == {'state': 'verified', 'at': 10}
+    assert got['first_commit_at'] == 12
+    assert got['terminal_turns'] == 3
+    got = eph.record_result(tmp_path, rec['name'], 'failed', 'late', 'timeout', 30)
+    assert got['first_commit_at'] == 12 and got['terminal_turns'] == 3
+
+
+def test_delivery_failure_and_unobserved_turns(tmp_path):
+    rec = dict(name='eph-task-failed', state=eph.LAUNCHING, turns=0)
+    eph.write(tmp_path, rec)
+    eph.record_delivery(tmp_path, rec['name'], False, 10)
+    got = eph.record_result(tmp_path, rec['name'], 'failed', 'no prompt', 'launch failed', 20)
+    assert got['delivery']['state'] == 'failed'
+    assert got['terminal_turns'] is None and got['first_commit_at'] is None
+
+
+def test_first_commit_uses_baseline_and_first_parent(tmp_path):
+    import subprocess
+    def git(*args):
+        return subprocess.run(['git', '-C', str(tmp_path), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git('init')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'test@example.com')
+    git('commit', '--allow-empty', '-m', 'baseline')
+    base = git('rev-parse', 'HEAD')
+    rec = dict(workspace=str(tmp_path), worktree_base_sha=base, spawned_at=0)
+    assert eph.first_commit_at(rec, time.time()+1) is None
+    git('commit', '--allow-empty', '-m', 'first')
+    stamp = int(git('show', '-s', '--format=%ct', 'HEAD'))
+    git('commit', '--allow-empty', '-m', 'second')
+    assert eph.first_commit_at(rec, time.time()+1) == stamp
+    assert eph.first_commit_at(dict(rec, spawned_at=stamp+1), time.time()+1) is None
+    assert eph.first_commit_at(dict(rec, worktree_base_sha='missing'), time.time()+1) is None
