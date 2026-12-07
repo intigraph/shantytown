@@ -627,3 +627,39 @@ def test_forgejo_publication_rechecks_real_pr_branch(repair, job):
     assert pub.publish(rec, head, gh=request, git=forge_git)['verified']
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/main').stdout.strip() == base
+
+
+@pytest.mark.parametrize('job', ['task', 'triage'])
+def test_five_path_conflict_merge_publishes_descendant_without_switching(repair, tmp_path, job):
+    rec, _, info, run, calls, remote, _ = repair
+    rec.update(job=job, head=info['head']['sha'])
+    ws = Path(rec['workspace'])
+    main = tmp_path / 'main-writer'
+    assert git('clone', '--branch', 'main', remote, main).returncode == 0
+    for key, value in [('user.name', 'Fixture'), ('user.email', 'fixture@example.invalid')]:
+        assert git('-C', main, 'config', key, value).returncode == 0
+    paths = [f'conflict-{i}' for i in range(5)]
+    for path in paths:
+        (main / path).write_text('current main\n')
+        (ws / path).write_text('repair branch\n')
+    for tree in (main, ws):
+        assert git('-C', tree, 'add', *paths).returncode == 0
+        assert git('-C', tree, 'commit', '-m', 'Add source files').returncode == 0
+    assert git('-C', main, 'push', 'origin', 'main').returncode == 0
+    current_main = git('-C', main, 'rev-parse', 'HEAD').stdout.strip()
+    branch = git('-C', ws, 'symbolic-ref', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'fetch', 'origin').returncode == 0
+    assert git('-C', ws, 'merge', 'origin/main').returncode == 1
+    assert set(git('-C', ws, 'diff', '--name-only', '--diff-filter=U').stdout.split()) == set(paths)
+    assert git('-C', ws, 'restore', '--ours', '--worktree', '--', *paths).returncode == 0
+    (ws / paths[0]).write_text('combined resolution\n')
+    assert git('-C', ws, 'add', *paths).returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'Merge current base and resolve conflicts').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'symbolic-ref', 'HEAD').stdout.strip() == branch
+    for ancestor in (info['head']['sha'], current_main):
+        assert git('-C', ws, 'merge-base', '--is-ancestor', ancestor, head).returncode == 0
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    assert git('--git-dir', remote, 'rev-parse', 'main').stdout.strip() == current_main
+    assert len([call for call in calls if call[2] == 'push']) == 1

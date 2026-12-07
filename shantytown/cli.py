@@ -4400,7 +4400,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
         if (review_job.get("job") != "review" or review_job.get("repo") != repo
                 or review_job.get("pr") != pr or not reviewer or not author
                 or reviewer.lower() == author.lower()
-                or review_job.get("head") not in (None, head)):
+                or review_job.get("head") != head
+                or (info.get("head", {}).get("repo") or {}).get("full_name") != repo
+                or (info.get("base", {}).get("repo") or {}).get("full_name") != repo):
             raise pr_auto_merge.eph.Refused("non-author exact-head review job is unproved")
         # The controller has this attended report; signer registration must not
         # strand an approval. Existing vetoes still pass through the merge gate.
