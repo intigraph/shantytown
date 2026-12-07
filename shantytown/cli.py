@@ -2173,7 +2173,11 @@ def build_parser() -> argparse.ArgumentParser:
                          help="lead approval for one exact .github/ PR head; requires --head")
     sp_mode.add_argument("--publish", action="store_true",
                          help="run BY an attended task job after tests: publish --head to its existing PR head branch")
-    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log'),
+    # The parser once listed only the GitHub reads, so a Forgejo review job
+    # told to --read pr-diff/pr-commits/pr-status was refused by argparse and
+    # reviewed blind. job_reads owns the list; the parser mirrors it.
+    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log',
+                                            'pr-diff', 'pr-commits', 'pr-status'),
                          help="controller-built GET for this source job's own PR")
     sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA for --read")
     sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
