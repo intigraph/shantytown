@@ -895,6 +895,25 @@ priority; no setting is added to crew panes or shell profiles.
 
 ## What's deliberately absent
 
+- With the native message store, listing and internal unread checks share a local
+  snapshot keyed by server, graph, recipient, legacy-read setting and the store's
+  watermark. Each list first reads a fresh watermark; an unchanged snapshot costs
+  exactly one remote request when legacy reads are disabled, independent of message
+  count. With legacy reads enabled, page listings retain a separate counted, bounded
+  legacy read so large legacy queues do not exceed the metadata budget. Counts
+  likewise use the bounded legacy counter plus the cached native message count. Snapshots
+  expire after 60 seconds so time-based message expiry is revisited even without a write.
+  A miss retains the existing SDK reads and adds a before/after watermark fence;
+  it is not yet a bounded two-request view. Refused, timed-out or moving reads
+  report UNKNOWN and never use stale rows or widen their scope as recovery.
+  Stop and haul commands share one observation per recipient across their inbox
+  consumers, including failures. Local writes invalidate that command observation.
+  The counting test models two consumers at 60 stops/hour: previously 120 inbox
+  observations/hour, now 60 watermark requests/hour on unchanged snapshots.
+  This is a synthetic rate, not a production measurement. Durable sends retain
+  their single SDK send; named acknowledgments retain exact ownership reads plus
+  the SDK mark-read call. Their internal server call budgets are unchanged.
+  The status-bar `--count` TTL cache remains separate.
 - **`st inbox` is thin, not a bus.** The default send is still one line — a tmux send-keys to an
   agent's pane. `-d/--durable` adds a *store*, and only a store: the inbox is three methods
   (deliver / unread / mark_read), with no queue, no threads, no routing, no retry, and no delivery
