@@ -7710,7 +7710,8 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 typed,
                 type_text=lambda t: panes.type_text(session, t),
                 submit=lambda: panes.submit(session),
-                capture=lambda: panes.capture(session, history=200, attrs=True),
+                capture=lambda: panes.capture(
+                    session, history=_eph.composer_history(typed), attrs=True),
                 alive=lambda: _agent_foreground(panes, session))
         except Exception as e:  # noqa: BLE001 -- ends as "launch failed", loudly
             started, why = False, f"{type(e).__name__}: {str(e)[:120]}"

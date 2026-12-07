@@ -224,6 +224,36 @@ def test_box_state_reads_the_placeholder_as_empty_and_the_token_as_ours():
     assert eph.box_state("no frame here\n", _job()) == eph.UNSEEN
 
 
+def _long_job(rows=260):
+    return "\n".join(f"Step {i}: do the next part of the work and record it." for i in range(rows))
+
+
+def _unfolded_screen(job, history):
+    """A Claude Code 2.1.337 screen: the job filled the composer row by row
+    (no paste token), then `history` rows of scrollback plus the 24-row view."""
+    rows = ["Claude Code v2", ""] + ["\u276f " + job.splitlines()[0]]
+    rows += ["  " + line for line in job.splitlines()[1:]] + [BORDER, "  footer"]
+    return "\n".join(rows[-(history + 24):]) + "\n"
+
+
+def test_a_long_unfolded_job_keeps_its_prompt_row_in_the_sized_capture():
+    # At a fixed 200-row capture the prompt glyph scrolled off the top
+    # and every look read UNSEEN, so Enter was withheld on a box holding exactly
+    # the job. The capture sized by composer_history keeps it, and reads OURS.
+    job = _long_job()
+    assert eph.box_state(_unfolded_screen(job, 200), job) == eph.UNSEEN
+    history = eph.composer_history(job)
+    assert history >= len(job.splitlines())
+    assert eph.box_state(_unfolded_screen(job, history), job) == eph.OURS
+
+
+def test_composer_history_never_shrinks_below_the_old_window_and_is_bounded():
+    assert eph.composer_history("one line") == eph.COMPOSER_HISTORY
+    assert eph.composer_history("x" * 76 * 10000) == 4000
+    # A long line wraps: 400 characters at 80 columns is six rows, not one.
+    assert eph.composer_history("y" * 400 + "\n" + "z\n" * 190) >= 190 + 6
+
+
 def test_the_claude_paste_placeholder_now_reads_as_stranded():
     from shantytown.runtime import input_stranded
     assert input_stranded("❯ [Pasted text #1 +41 lines]\n" + BORDER + "\n")
