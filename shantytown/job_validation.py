@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 from .pr_preflight import Refused, require_clean_source
 
@@ -42,12 +43,35 @@ def pytest_sessionfinish(session, exitstatus):
 '''
 
 
-def _run_checks(command, checkout, scratch, *, ids=None, timeout=900):
+def _run_checks(command, checkout, scratch, *, ids=None, timeout=900, prepare=None):
+    env = dict(os.environ)
+    if prepare is None:
+        manifest = checkout / "pyproject.toml"
+        if manifest.exists():
+            try:
+                prepare = tomllib.loads(manifest.read_text()).get("tool", {}).get(
+                    "shantytown", {}).get("validation", {}).get("prepare")
+            except (ValueError, AttributeError) as error:
+                raise Refused(f"invalid repository validation configuration: {error}") from error
+    if prepare is not None:
+        if not isinstance(prepare, str) or not prepare.strip():
+            raise Refused("validation prepare must be a nonempty shell command")
+        environment = scratch / "environment.json"
+        # A separate receipt prevents an early `exit 0` from skipping the checks.
+        dump = "import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)))"
+        prepared = subprocess.run(
+            ["sh", "-ec", prepare + '\nexec "$@"', "validation-prepare",
+             sys.executable, "-c", dump, str(environment)],
+            cwd=checkout, env=env, timeout=timeout)
+        if prepared.returncode:
+            return prepared.returncode, set(), set(), False
+        if not environment.is_file():
+            raise Refused("validation UNKNOWN: preparation did not export its environment")
+        env = json.loads(environment.read_text())
     receipts = scratch / "receipts"
     receipts.mkdir()
     plugin = scratch / "st_validation_receipt.py"
     plugin.write_text(_PYTEST_PLUGIN)
-    env = dict(os.environ)
     env["PYTHONPATH"] = str(scratch) + os.pathsep + env.get("PYTHONPATH", "")
     env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS"), "st_validation_receipt"]))
     env["ST_VALIDATION_RECEIPTS"] = str(receipts)
@@ -65,7 +89,7 @@ def _run_checks(command, checkout, scratch, *, ids=None, timeout=900):
     return result.returncode, failures, calls, proved
 
 
-def validate(workspace, command, *, base_ref=None, timeout=900):
+def validate(workspace, command, *, base_ref=None, timeout=900, prepare=None):
     """Validate the exact candidate in a disposable local clone, preserving failures.
 
     Provisioned hooks may be read-only and instruction blocks need not satisfy
@@ -95,7 +119,8 @@ def validate(workspace, command, *, base_ref=None, timeout=900):
         print(f"Validating committed source {head} (projected kit excluded)", flush=True)
         candidate_scratch = Path(directory) / "candidate-receipts"
         candidate_scratch.mkdir()
-        code, failures, _, proved = _run_checks(command, checkout, candidate_scratch, timeout=timeout)
+        options = {"prepare": prepare} if prepare is not None else {}
+        code, failures, _, proved = _run_checks(command, checkout, candidate_scratch, timeout=timeout, **options)
         if code:
             return code
         if not proved:
@@ -117,7 +142,7 @@ def validate(workspace, command, *, base_ref=None, timeout=900):
             base_scratch.mkdir()
             print(f"Comparing exact failing test IDs on base {base}", flush=True)
             base_code, base_failures, calls, base_proved = _run_checks(
-                command, base_checkout, base_scratch, ids=sorted(failures), timeout=timeout)
+                command, base_checkout, base_scratch, ids=sorted(failures), timeout=timeout, **options)
             base_dirty = subprocess.run(
                 ["git", "-C", str(base_checkout), "status", "--porcelain", "--untracked-files=no"],
                 capture_output=True, text=True, check=True)
@@ -141,6 +166,7 @@ def validate(workspace, command, *, base_ref=None, timeout=900):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ref", help="PR base/target branch (compare at merge-base)")
+    parser.add_argument("--prepare", help="shell command to prepare dependencies and export check environment")
     parser.add_argument("--timeout", type=float, default=900, help="seconds per validation run")
     parser.add_argument('--focused', action='store_true',
                         help='publish a draft checkpoint immediately after passing focused checks')
@@ -150,7 +176,8 @@ def main(argv=None):
     if command[:1] == ["--"]:
         command.pop(0)
     try:
-        status = validate(Path.cwd(), command, base_ref=args.base_ref, timeout=args.timeout)
+        status = validate(Path.cwd(), command, base_ref=args.base_ref,
+                          timeout=args.timeout, prepare=args.prepare)
         if status == 0 and args.focused:
             head = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True,
                                   text=True, check=True).stdout.strip()

@@ -1900,6 +1900,26 @@ their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
 
+Repositories that need dependency preparation can declare a shell command in
+their committed `pyproject.toml`:
+
+```toml
+[tool.shantytown.validation]
+prepare = ". ./scripts/prepare-checks.sh"
+```
+
+The command runs with `sh -e` in each disposable checkout before checks. Source
+a repository script to retain its exported environment, such as
+`ANSIBLE_COLLECTIONS_PATH`, or export variables directly in the command. The
+repository owns dependency pins, installation and integrity checks; the runner
+does not guess collection versions or cache paths. Existing shell environment
+variables are inherited. `--prepare '<shell command>'` overrides the declaration
+for one invocation, including when the repository has no declaration yet.
+Preparation runs separately on candidate and base so each uses its own committed
+pins and checkout paths. Nonzero preparation exits, timeouts, malformed declarations
+and an early exit without an environment receipt cannot establish success.
+The `--timeout` limit applies separately to preparation and checks for each checkout.
+
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
@@ -2245,7 +2265,21 @@ The page shows daily attempts by work type, nearest-rank median/p90 wall minutes
 complete captured tokens per covered job, verdicts, launch failures, budget
 exhaustion share (and an upper bound including unknown causes), retries, and
 coverage. Per-job rows show wall minutes, captured tokens, ending cause category
-and verdict. It groups harness, model and stored
+and verdict. They also show `first_commit_at` (Unix UTC seconds),
+`terminal_turns`, and prompt `delivery` (`verified`, `failed`, or `unknown`).
+First-commit time is captured at the first ending from the earliest first-parent
+commit after the stored worktree baseline, using its committer timestamp. Missing
+worktrees, invalid ancestry, no commits, or timestamps outside the job lifetime
+remain UNKNOWN. It is not an observation of when Git first wrote the commit;
+rewritten history can remove that evidence. Terminal turns are the positive count
+observed by the harness Stop hooks/mailbox at ending, excluding a current turn
+whose Stop has not arrived; zero without an observed Stop stays UNKNOWN. Token
+usage remains the harness transcript snapshot at first ending. Delivery records
+the launcher's prompt/turn-start verification, independently of the job verdict;
+it does not prove delivery of the resulting work. Historical records are not backfilled.
+
+Add `--json` to the same command to print the outcome mix and per-job observations
+for the selected window. JSON `null` means UNKNOWN. It groups harness, model and stored
 budgets separately. Live attempts are censored; absent or partial usage is
 UNKNOWN, never zero. Governor utilization percentages are not token counts;
 tokens come from the existing per-job harness usage capture described above.

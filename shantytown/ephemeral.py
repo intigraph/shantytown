@@ -565,6 +565,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
+        "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
 
     if req.job == "triage":
@@ -3335,6 +3336,33 @@ def record_merge_gate_decision(root, name: str, why: str, repo, pr, head: str) -
         pass
 
 
+def record_delivery(root, name: str, verified: bool, now: float) -> None:
+    """Persist the launcher's observed prompt delivery, independently of result."""
+    with lock(root):
+        rec = read(root, name)
+        if rec is not None:
+            rec["delivery"] = {"state": "verified" if verified else "failed", "at": now}
+            write(root, rec)
+
+
+def first_commit_at(rec: dict, now: float) -> float | None:
+    """First-parent commit time after the recorded baseline; absent proof is unknown."""
+    base, workspace = rec.get("worktree_base_sha"), rec.get("workspace")
+    if not base or not workspace:
+        return None
+    try:
+        if _git("merge-base", "--is-ancestor", base, "HEAD", cwd=workspace).returncode:
+            return None
+        result = _git("log", "--first-parent", "--reverse", "--format=%ct",
+                      f"{base}..HEAD", cwd=workspace)
+        if result.returncode or not result.stdout.strip():
+            return None
+        stamp = float(result.stdout.splitlines()[0])
+        return stamp if int(rec.get("spawned_at", now)) <= stamp <= now else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
                   now: float) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
@@ -3349,6 +3377,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
         except Exception as error:  # noqa: BLE001 - capture must never fail an ending
             usage = {"captured_at": now, "state": "unknown",
                      "reason": f"usage capture failed: {type(error).__name__}"}
+    commit_at = (first_commit_at(prior, now)
+                 if prior and prior.get("result") is None else None)
     repair_bundle = None
     if prior and prior.get("job") == "triage" and verdict in ("blocked", "failed"):
         from .triage_repair import preserve
@@ -3360,6 +3390,10 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
         if rec.get("result") is None:
             if repair_bundle:
                 rec["repair_bundle"] = repair_bundle
+            rec["first_commit_at"] = commit_at
+            turns = rec.get("turns")
+            rec["terminal_turns"] = (turns if isinstance(turns, int)
+                                     and not isinstance(turns, bool) and turns > 0 else None)
             if usage is not None:
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary[:1500],

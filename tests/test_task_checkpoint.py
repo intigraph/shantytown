@@ -123,14 +123,21 @@ def test_respawn_resumes_only_same_item_repository_and_forge(source):
 @pytest.mark.parametrize('status', [0, 7])
 def test_focused_validation_publishes_only_on_success(monkeypatch, status):
     calls = []
-    monkeypatch.setattr(job_validation, 'validate', lambda *a, **k: status)
+    def validate(workspace, command, **kwargs):
+        assert command == ['pytest', '-q']
+        assert kwargs['prepare'] == 'export CHECK_READY=yes'
+        calls.append('validate')
+        return status
+    monkeypatch.setattr(job_validation, 'validate', validate)
     def run(argv, **kwargs):
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout='a' * 40 + '\n')
     monkeypatch.setattr(job_validation.subprocess, 'run', run)
-    assert job_validation.main(['--focused', '--', 'pytest', '-q']) == status
-    assert bool(calls) == (status == 0)
-    if calls:
+    assert job_validation.main(['--focused', '--prepare', 'export CHECK_READY=yes',
+                                '--', 'pytest', '-q']) == status
+    assert calls[0] == 'validate'
+    assert len(calls) == (3 if status == 0 else 1)
+    if status == 0:
         assert calls[-1] == ['st', 'agent', 'spawn', '--publish', '--head', 'a' * 40]
 
 
