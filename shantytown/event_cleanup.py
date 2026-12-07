@@ -277,7 +277,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if common.returncode == 0 and common.stdout.strip():
                         groups.setdefault(common.stdout.strip(), []).append(p)
                         registered.add(p)
-            from .workspace_preservation import guard
+            from .workspace_preservation import guard, retire
             blocked = set()
             candidates = []
             for tree in trees:
@@ -379,9 +379,10 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
                     continue
                 result = run('-C', tree, 'worktree', 'remove', '--force', str(tree))
-                if result.returncode:
+                if result.returncode or tree.exists():
                     rows.append(dict(path=str(tree), bytes=0, reason='git removal refused'))
                     continue
+                retire(root, owner, tree)
                 run('--git-dir', common.stdout.strip(), 'worktree', 'prune')
                 rows.append(dict(path=str(tree), bytes=size, reason='clean remote-backed worktree'))
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:

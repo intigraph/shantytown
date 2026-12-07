@@ -142,14 +142,29 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data):
     return ('workspace retained: ' + reason) if reason else ''
 
 
+def retire(root, owner, tree):
+    """Retire freshness evidence only after the caller proves removal."""
+    state = Path(root) / 'cleanup'
+    with (state / 'preservation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = state / 'preservation.json'
+        data = json.loads(path.read_text())
+        row = data['workspaces'][json.dumps([owner, str(tree)])]
+        row['deleted'] = time.time()
+        _save(path, data)
+
+
 def metrics(root):
     path = Path(root) / 'cleanup' / 'preservation.json'
+    heartbeat = f'st_eph_workspace_preservation_timestamp_seconds {time.time()}\n'
     if not path.exists():
-        return ''
+        return heartbeat
     try:
         data = json.loads(path.read_text())
-        lines = []
+        lines = [heartbeat.rstrip()]
         for row in data['workspaces'].values():
+            if 'deleted' in row:
+                continue
             labels = ','.join(k + '="' + str(row[k]).replace('\\', '\\\\').replace('\n', '\\n').replace('"', '\\"') + '"'
                               for k in ('job', 'repo', 'item', 'path', 'keeper'))
             value = int(bool(row['reason']))

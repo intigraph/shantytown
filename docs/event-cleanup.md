@@ -85,7 +85,10 @@ monitoring plane.
 
 `examples/alerts/ephemeral-workspaces.yml` provides Alertmanager-bound Prometheus
 rules: retained work fires after 10 minutes of fresh evidence, zero stays quiet,
-and observations older than 15 minutes or missing observations report UNKNOWN.
+and observations older than 15 minutes report UNKNOWN. Successful worktree
+removal retires its observation; deleted workspaces have no active metric series.
+The exporter emits `st_eph_workspace_preservation_timestamp_seconds` even when
+there are no workspaces; a missing or stale producer heartbeat reports UNKNOWN.
 Install the rules and configure Alertmanager routing in the deployment; source
 publication does not install monitoring. Run their executable fixtures with
 `promtool test rules examples/alerts/ephemeral-workspaces.test.yml`.
