@@ -59,6 +59,9 @@ def service(tmp_path, monkeypatch):
                 state["tx"] += 1
                 state["value"] = "after"
                 state["mutate"] = False
+            if "response" in state:
+                self.answer(state["response"])
+                return
             self.answer({"result": False} if query.startswith("ASK") else
                         {"rows": [{"value": value, "query": query}], "count": 1,
                          "truncated": False})
@@ -572,10 +575,12 @@ def test_failed_generation_write_drops_entries_and_unwritable_cache_disables(ser
         def broken(*_a, **_k):
             raise OSError("disk full")
 
-        monkeypatch.setattr(seeds_read_cache.tempfile, "mkstemp", broken)
-        seeds_read_cache.invalidate_stale()
-        assert seeds_read_cache.stale_lookup(["k"], lambda v: v)[0] is None
-        monkeypatch.undo()
+        # Restore only the simulated disk failure; undoing the fixture's cache
+        # environment would chmod the operator's real cache directory.
+        with monkeypatch.context() as patch:
+            patch.setattr(seeds_read_cache.tempfile, "mkstemp", broken)
+            seeds_read_cache.invalidate_stale()
+            assert seeds_read_cache.stale_lookup(["k"], lambda v: v)[0] is None
         directory = seeds_read_cache._directory()
         directory.chmod(0o500)
         try:

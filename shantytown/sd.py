@@ -801,15 +801,17 @@ class SdTracker(BrTracker):
     def _candidate_ready(self, rows, proof=None):
         """aegis-jve: readiness for a candidate SCAN (plates, tend, haul, ranking).
 
-        Every batch query still runs live; inside stale_ok() the batches share
+        Outside one tend pass every batch runs live; inside stale_ok() batches share
         one recent /watermark observation (at most stale_ttl() old, dropped by
         own writes) instead of an exact before/after fence per 125-row batch.
+        Within tend, identical candidate queries share a pass-local observation.
         Never a claim proof: claim_ranked_pickup re-reads readiness under
         exact_reads(), and release gates are exact projections.
         """
         from .seeds_plate import unblocked_ids
         from .seeds_read_cache import stale_ok
-        with stale_ok():
+        from .tend_read_reuse import candidate_scan
+        with stale_ok(), candidate_scan():
             return unblocked_ids(proof or self.prove_store(), rows, timeout=self.timeout)
 
     def prepare_roster(self, agents):

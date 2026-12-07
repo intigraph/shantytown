@@ -108,6 +108,14 @@ def _iri(value: str) -> str:
 
 
 def _query(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
+    from .tend_read_reuse import query as reuse_query
+    if verbose:
+        return _query_live(proof, query, timeout, verbose=True)
+    return reuse_query(proof, query, timeout,
+                       lambda: _query_live(proof, query, timeout))
+
+
+def _query_live(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
     timeout = seeds_read_cache.projection_timeout(timeout)
     if not seeds_read_cache.primary_reads_required() and seeds_push_read.enabled():
         if verbose:
