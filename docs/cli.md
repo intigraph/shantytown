@@ -956,3 +956,8 @@ Forgejo landing is synchronous through the installed native `pr-risk.py merge
 status. The helper retains review, holds and serialization policy. This never
 arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
 exact-main CI verification remains a handoff.
+
+Publication preflight fetches the remote base before scanning unpublished commits,
+so stale local base branches do not make already published history part of the scan.
+Launch refresh uses the remote default branch explicitly when a workspace branch
+has no upstream; updates still require a fast-forward and preserve local work.

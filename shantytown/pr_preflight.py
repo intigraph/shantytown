@@ -489,6 +489,7 @@ def candidate(checkout, repo, base, api):
     base_sha = branch_head(base)
     if head != remote_head or not isinstance(base_sha, str):
         raise Refused("push the exact candidate branch and fetch its base before preflight")
+    git(checkout, "fetch", "--no-tags", "origin", base_sha)
     git(checkout, "cat-file", "-e", base_sha + "^{commit}")
     files = git(checkout, "diff", "--no-renames", "--name-only", "-z", base_sha + "..." + head)
     names = sorted(name for name in files.split("\0") if name)
@@ -697,8 +698,12 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             return 0, git(tree, *args)
         try:
             publication_text.scan([("PR title", title), ("PR body", body)], public=public)
+            # Local base branches can lag behind already published history.
+            git(checkout, "check-ref-format", "--branch", base)
+            git(checkout, "fetch", "--no-tags", "origin", "refs/heads/" + base)
+            fresh_base = git(checkout, "rev-parse", "FETCH_HEAD^{commit}")
             publication_text.commits(lambda *args: git(checkout, *args),
-                                     git(checkout, "rev-parse", base), head, public=public)
+                                     fresh_base, head, public=public)
         except publication_text.Refused as error:
             raise Refused(str(error)) from None
         publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
