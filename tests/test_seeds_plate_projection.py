@@ -1089,6 +1089,13 @@ def test_refill_observation_ignores_unused_large_notes_but_keeps_park_gate(
 
     monkeypatch.setattr(seeds_plate, '_query', query)
     monkeypatch.setattr(tracker, '_bd', lambda *a: pytest.fail('SDK hydration escaped'))
+    # Pending custody work keeps this projection test on the observation path
+    # even when no worker is free to accept another dispatch.
+    directory = tmp_path / 'refill'
+    directory.mkdir()
+    (directory / 'state.json').write_text(json.dumps({
+        'pending': {'worker': {'item': 'test-held', 'at': 999}},
+    }))
     feeder = Refiller(tmp_path, None, None, None,
                       snapshot=lambda: ([], tracker.active_rows(['worker']).exact()),
                       preview=lambda *a: pytest.fail('no free worker'),

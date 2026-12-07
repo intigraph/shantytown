@@ -15,6 +15,14 @@ Only the existing fleet-owner sweep performs refill. Known local capacity can
 continue when a peer census fails, but coverage is reported as unknown. No new
 daemon, schedule or peer feeder is started.
 
+When no members are free and no dispatch intents are pending, refill returns
+before reading the candidate board. The tick explicitly records
+`skipped: no-free-members` and logs that board/lane metrics were skipped.
+It clears old queue/lane observations and omits the owned-queue idle metric;
+`st_refill_observation_known` remains zero because no board was observed.
+Pending intents still take the existing observation path even with no free
+members. Ranking proposals and dispatch reconciliation run as before.
+
 ## Uncertain outcomes
 
 `refill/state.json` reserves a worker and item before a dispatch. An indeterminate
