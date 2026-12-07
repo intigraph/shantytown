@@ -2515,6 +2515,14 @@ def prompt(rec: dict) -> str:
                    "report blocked for a fresh controller launch if a head move is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
+    if rec['job'] == 'task' and rec.get('task_publish_first', True):
+        metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
+                     "`" + validation_command() + " --focused -- <focused test command>`. "
+                     "A passing check publishes a draft immediately through --publish; continue broad "
+                     "validation afterward as CI. A draft checkpoint preserves unfinished work and "
+                     "does not claim broad validation passed. Keep the PR draft until validation is complete. "
+                     "On every ending the controller attempts a source WIP commit and draft publication; "
+                     "refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("resume_repair"):
         saved = rec["resume_repair"]
         metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
@@ -3927,6 +3935,21 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary = (summary + "\n" + note).strip()
     except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
         summary += "\npublication receipt retained: " + str(error)[:180]
+    from . import config, task_checkpoint
+    policy, _error = config.load_or_default(Path(root))
+    with run_lock(root, name):
+        current = read(root, name)
+        if (current and current.get('result') is None and policy.ephemeral.task_publish_first
+                and current.get('job') == 'task' and current.get('workspace')):
+            from .forge_lifecycle import api
+            from .pr_preflight import github
+            def request(*args, **kwargs):
+                return api(current, github)(*args, **kwargs)
+            try:
+                if note := task_checkpoint.preserve(root, current, api=request):
+                    summary = (summary + '\n' + note).strip()
+            except Exception as error:  # A checkpoint failure must never suppress the result.
+                summary += '\nend publication UNKNOWN: ' + type(error).__name__
     rec = record_result(root, name, verdict, summary, cause, now)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
