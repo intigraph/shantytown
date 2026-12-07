@@ -553,9 +553,9 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
     assert tree.exists() == (state != 'clean')
     body = c.metrics(root)
     if state == 'clean':
-        assert not (root / 'cleanup/preservation-alerts.jsonl').exists()
-        assert not json.loads((root / 'cleanup/preservation.json').read_text())['workspaces']
         assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
+        assert 'st_eph_workspace_unpushed_work{' not in body
+        assert not (root / 'cleanup/preservation-alerts.jsonl').exists()
     else:
         assert 'st_eph_workspace_unpushed_work{' in body
         assert 'item="example-task"' in body
@@ -564,7 +564,6 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         assert alerts[-1]['repo'] == 'example/project'
         assert alerts[-1]['path'] == str(tree)
         assert alerts[-1][state if state != 'stash' else 'stashes']
-    assert 'st_eph_workspace_metrics_timestamp_seconds ' in body
     if state == 'unpushed':
         assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == git('-C', tree, 'rev-parse', 'HEAD')
         assert 'st_eph_workspace_rescues_total 1' in body
@@ -622,23 +621,34 @@ def test_uncertain_rescue_is_not_retried_and_corrupt_receipts_refuse(repo):
     assert tree.exists()
 
 
-def test_retirement_preserves_counters_and_requires_deleted_path(repo):
-    from shantytown.workspace_preservation import guard, retire, metrics
-    root, _, tree = repo
-    (tree / 'source').write_text('keep this work')
-    assert guard(root, 'worker', tree, run=c.git, attempt_rescue=False)
-    with pytest.raises(ValueError, match='deletion unproved'):
-        retire(root, 'worker', tree)
-    assert 'st_eph_workspace_refusals_total 1' in metrics(root)
-    (tree / 'source').write_text('work\n')
-    sweep(repo)
-    body = metrics(root)
-    assert not tree.exists()
-    assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
-    assert 'st_eph_workspace_refusals_total 1' in body
-
-
-def test_empty_preservation_exporter_has_fresh_heartbeat(tmp_path, monkeypatch):
+def test_deleted_observations_retire_while_retained_observations_age(repo, monkeypatch):
     from shantytown import workspace_preservation as preservation
-    monkeypatch.setattr(preservation.time, 'time', lambda: 1200)
-    assert preservation.metrics(tmp_path) == 'st_eph_workspace_metrics_timestamp_seconds 1200\n'
+    root, primary, tree = repo
+    monkeypatch.setattr(preservation.time, 'time', lambda: 1000)
+    sweep(repo)
+    assert not tree.exists()
+    (primary / 'source').write_text('retained work')
+    assert preservation.guard(root, 'retained', primary, run=c.git)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 2200)
+    body = preservation.metrics(root)
+    assert 'job="worker"' not in body
+    assert 'job="retained"' in body
+    assert ' 1000' in body
+    assert 'st_eph_workspace_preservation_timestamp_seconds 2200' in body
+    data = json.loads((root / 'cleanup/preservation.json').read_text())
+    assert data['refusals'] == 1
+    assert any('deleted' in row for row in data['workspaces'].values())
+
+
+def test_successful_exit_without_removal_does_not_retire_observation(repo):
+    root, primary, tree = repo
+    def no_removal(*args):
+        if 'remove' in args:
+            return subprocess.CompletedProcess(args, 0, '', '')
+        return c.git(*args)
+    rows = sweep(repo, run=no_removal)
+    assert tree.exists()
+    assert any(row['reason'] == 'git removal refused' for row in rows)
+    data = json.loads((root / 'cleanup/preservation.json').read_text())
+    assert all('deleted' not in row for row in data['workspaces'].values())
+    assert 'st_eph_workspace_checked_timestamp_seconds{' in c.metrics(root)

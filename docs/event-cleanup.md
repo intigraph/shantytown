@@ -77,9 +77,7 @@ Observations and rescue/refusal counters persist atomically under
 `st_eph_workspace_unpushed_work{job,repo,item,path,keeper}` (1 for retained work
 or unknown Git state), `st_eph_workspace_state_unknown`,
 `st_eph_workspace_checked_timestamp_seconds`, `st_eph_workspace_rescues_total`
-and `st_eph_workspace_refusals_total`. Confirmed worktree deletions retire their
-observations while preserving cumulative counters. The exporter also emits
-`st_eph_workspace_metrics_timestamp_seconds` even with no active workspaces. Set `ST_EPH_WORKSPACE_KEEPER` in the
+and `st_eph_workspace_refusals_total`. Set `ST_EPH_WORKSPACE_KEEPER` in the
 producer environment to the deployment's responsible keeper. Job records supply
 the item and repository labels; callers without a job record use an empty item.
 These labels and receipts contain operational data: keep them on the private
@@ -87,8 +85,10 @@ monitoring plane.
 
 `examples/alerts/ephemeral-workspaces.yml` provides Alertmanager-bound Prometheus
 rules: retained work fires after 10 minutes of fresh evidence, zero stays quiet,
-and retained observations older than 15 minutes report UNKNOWN. Deleted
-workspaces stay quiet; a stale or absent exporter timestamp reports UNKNOWN.
+and observations older than 15 minutes report UNKNOWN. Successful worktree
+removal retires its observation; deleted workspaces have no active metric series.
+The exporter emits `st_eph_workspace_preservation_timestamp_seconds` even when
+there are no workspaces; a missing or stale producer heartbeat reports UNKNOWN.
 Install the rules and configure Alertmanager routing in the deployment; source
 publication does not install monitoring. Run their executable fixtures with
 `promtool test rules examples/alerts/ephemeral-workspaces.test.yml`.

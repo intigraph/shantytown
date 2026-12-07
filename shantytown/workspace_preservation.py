@@ -143,27 +143,28 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data):
 
 
 def retire(root, owner, tree):
-    """Retire only a confirmed deletion; counters remain cumulative."""
-    if Path(tree).exists():
-        raise ValueError('workspace deletion unproved')
+    """Retire freshness evidence only after the caller proves removal."""
     state = Path(root) / 'cleanup'
     with (state / 'preservation.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = state / 'preservation.json'
         data = json.loads(path.read_text())
-        data['workspaces'].pop(json.dumps([owner, str(tree)]), None)
+        row = data['workspaces'][json.dumps([owner, str(tree)])]
+        row['deleted'] = time.time()
         _save(path, data)
 
 
 def metrics(root):
     path = Path(root) / 'cleanup' / 'preservation.json'
-    producer = f'st_eph_workspace_metrics_timestamp_seconds {time.time()}\n'
+    heartbeat = f'st_eph_workspace_preservation_timestamp_seconds {time.time()}\n'
     if not path.exists():
-        return producer
+        return heartbeat
     try:
         data = json.loads(path.read_text())
-        lines = [producer.rstrip()]
+        lines = [heartbeat.rstrip()]
         for row in data['workspaces'].values():
+            if 'deleted' in row:
+                continue
             labels = ','.join(k + '="' + str(row[k]).replace('\\', '\\\\').replace('\n', '\\n').replace('"', '\\"') + '"'
                               for k in ('job', 'repo', 'item', 'path', 'keeper'))
             value = int(bool(row['reason']))

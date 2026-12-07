@@ -1781,12 +1781,14 @@ def cleanup_worktree(repo: Path | str, agent: str, base: str = "origin/main",
         if root is None:
             return False
         from .event_cleanup import git
-        from .workspace_preservation import guard
+        from .workspace_preservation import guard, retire
         if guard(root, agent, dest, run=git):
             return False
     if holds_work(dest, base):
         return False                     # holds work — keep it, never discard
     remove(_shared_repo(repo), dest)
+    if is_ephemeral_name(agent) and not dest.exists():
+        retire(root, agent, dest)
     return True
 
 
