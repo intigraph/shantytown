@@ -2405,6 +2405,10 @@ Passing checks immediately invoke the job's identity-bound `--publish --head`
 path. A new task opens a draft PR; an existing PR receives a normal fast-forward
 update through its publication binding. Broad validation continues afterward;
 a draft is preservation evidence, not proof that broad checks passed.
+New drafts require the concrete item from the job record before any publication
+write. Focused and ending publication retain the native forge adapter: GitHub
+missing-branch responses use the guarded first-push flow, and Forgejo retains
+its declared origin aliases, branch lookup and draft read-back checks.
 
 All task endings, including timeouts, turn limits, holds and blocked reports,
 attempt a WIP source commit and draft publication before result recording and

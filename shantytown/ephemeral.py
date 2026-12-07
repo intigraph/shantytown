@@ -3956,9 +3956,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 and current.get('job') == 'task' and current.get('workspace')):
             from .forge_lifecycle import api
             from .pr_preflight import github
-            def request(*args, **kwargs):
-                return api(current, github)(*args, **kwargs)
             try:
+                request = api(current, github)
                 if note := task_checkpoint.preserve(root, current, api=request):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
