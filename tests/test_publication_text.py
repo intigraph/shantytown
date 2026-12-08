@@ -42,6 +42,68 @@ def test_public_commit_sha_is_allowed():
     guard.scan([('PR body', 'Commit ' + 'a1' * 20 + ' (a1b2c3d)')])
 
 
+@pytest.mark.parametrize('line,allowed', [
+    ('  --sha256 HASH', True),
+    ('  --sha256 HASH \\', True),
+    ("printf '%s  %s\\n' HASH \"tool.tar.gz\" | sha256sum --check", True),
+    ("printf '%s  %s\\n' HASH \"tool\" | sha256sum --check --status", True),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");', True),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH",\n);', True),
+    ('HASH', False),
+    ('The checksum is HASH', False),
+    ('// HASH', False),
+    ('  --sha256 HASH extra', False),
+    ('  --sha256 HASH # comment', False),
+    ("printf '%s  %s\\n' HASH \"tool\"", False),
+    ("printf '%s  %s\\n' HASH \"tool\" | sha256sum --check; echo ok", False),
+    ('let expected = "HASH";', False),
+    ('assert_eq!(value, "HASH");', False),
+    ('assert_eq!(format!("{:x}", Other::digest(bytes)), "HASH");', False),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), value, "HASH");', False),
+    ('// assert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");', False),
+    ('/*\nassert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");\n*/', False),
+    ('/* nested /* comment */\nassert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");\n*/', False),
+    ('let text = "\nassert_eq!(format!(\\"{:x}\\", Sha256::digest(bytes)), \\"HASH\\");\n";', False),
+])
+def test_release_checksum_forms(line, allowed):
+    patch = ('diff --git a/tests/pins.rs b/tests/pins.rs\n+++ b/tests/pins.rs\n'
+             '@@ -0,0 +1 @@\n' + '\n'.join('+' + part for part in
+             line.replace('HASH', 'ab' * 32).splitlines()) + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    if allowed:
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_release_checksum_assertion_cannot_cross_hunks():
+    patch = ('diff --git a/pins.rs b/pins.rs\n+++ b/pins.rs\n'
+             '@@ -1 +1 @@\n+assert_eq!(format!("{:x}", Sha256::digest(bytes)),\n'
+             '@@ -20 +20 @@\n+"' + 'ab' * 32 + '");\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_release_checksum_exception_never_applies_to_metadata():
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.scan([('PR body', '--sha256 ' + 'ab' * 32)])
+
+
+def test_release_checksum_keeps_configured_digest_check(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest'):
+        guard.scan([('added lines', '--sha256 ' + 'ab' * 32)], release_checksums=True)
+
+
 @pytest.mark.parametrize('visibility', ['public', 'private'])
 def test_pr_body_internal_item_refused_only_on_public(candidate, monkeypatch, visibility):
     forge = Forge()

@@ -590,7 +590,14 @@ In added `.github/workflows/*.yml` and `*.yaml` content, a 64-hex value assigned
 to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
 `--check`, is treated as a public checksum. Other digests, including ones in
 comments or PR metadata, still refuse. Configured denylist patterns still apply
-to checksum lines.
+to checksum lines. In added source content, standalone `--sha256 HEX` lines
+(optionally ending in a continuation backslash) and
+`printf '%s  %s\n' HEX "path" | sha256sum --check` (optionally with `--status`)
+also admit the checksum. A standalone Rust `assert_eq!` comparing
+`format!("{:x}", Sha256::digest(...))` with an expected checksum string admits
+that literal when the complete assertion is in the same added hunk. These
+exceptions do not apply to commit messages or PR metadata; other assignments,
+prose, comments and configured denylist matches still refuse.
 Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
 SHA-256 line hashes. The committed document must have exactly `version: 1` and
 `files`, whose relative paths contain `reason` and `lines` hash/count mappings.
