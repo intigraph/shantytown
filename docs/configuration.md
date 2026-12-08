@@ -556,10 +556,10 @@ conflicting visibility refuses. A Forgejo repository is internal unless
 `publication.public_forgejo_repos` names it: a forge on a LAN host reports
 `private = false` for repositories only the estate can reach, so that flag
 alone does not prove world visibility. GitHub visibility is read as reported.
-Private and internal repositories omit public
-tracker, host, path and crew-name hygiene checks. Generic private-key, token and
-opaque digest checks still apply, as do configured classes other than `item-id`,
-`tracker-id`, `internal-host`, `internal-path` and `crew-name`.
+Private and internal repositories skip every configured denylist class, whatever
+its name, because those classes name estate-internal detail, and they skip the
+bare tracker-item proof. Generic private-key, token and opaque digest checks still
+apply on every target. Public repositories enforce every configured class.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:
 

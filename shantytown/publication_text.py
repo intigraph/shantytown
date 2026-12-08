@@ -116,9 +116,14 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
-    for kind, pattern in policy().publication_denylist.items():
-        if not public and kind in {"item-id", "tracker-id", "internal-host", "internal-path", "crew-name"}:
-            continue
+    # Every configured denylist class names estate-internal detail, so none of
+    # them guards an internal target. A hardcoded allowlist of kinds let the
+    # deployed host-name and fleet-path classes refuse internal Forgejo repos.
+    # Built-in credential and digest classes stay enforced on every target.
+    # The policy is still read on internal targets: unreadable configuration
+    # refuses everywhere rather than passing silently.
+    denylist = policy().publication_denylist
+    for kind, pattern in (denylist.items() if public else ()):
         # Reusing a class must not weaken the built-in digest check.
         patterns["configured-" + kind] = re.compile(pattern)
     hits = []
