@@ -6316,6 +6316,21 @@ def _spawn_drain_events(a) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        if not a.dry_run and (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() in ("1", "true", "yes"):
+            from . import ci_red_notify
+            try:
+                fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
+                if not isinstance(fallbacks, dict):
+                    raise ValueError("expected a repository-to-lead object")
+                ci_red_notify.drain(
+                    a.root, events, registry=_registry(a), jobs=eph.records(a.root),
+                    assignee=lambda item: _tracker(a).get(item).assignee,
+                    fallbacks=fallbacks, api_for=_lifecycle_api,
+                    deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+                        owner, text, key, frm="pr-events"))
+            except (ValueError, OSError, RuntimeError) as error:
+                print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
+                rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
           f"pending {counts['pending']}, expired {counts['expired']}, "

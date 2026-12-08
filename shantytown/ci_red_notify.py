@@ -1,0 +1,146 @@
+"""Opt-in, durable CI notices after PR event admission has finished."""
+import json
+import time
+
+from . import ephemeral as eph, pr_events as pe
+
+
+def recipient(ev, info, *, registry, jobs, assignee, fallbacks):
+    def resolve(name):
+        if not isinstance(name, str) or not name:
+            return None
+        if eph.is_ephemeral_name(name):
+            job = next((j for j in jobs if j.get('name') == name), {})
+            name = job.get('reports_to')
+        if not isinstance(name, str) or not name or eph.is_ephemeral_name(name):
+            return None
+        try:
+            return registry.get(name).name
+        except (LookupError, ValueError, OSError):
+            return None
+
+    try:
+        owner = resolve(assignee(ev['item'])) if ev.get('item') else None
+    except (LookupError, ValueError, OSError, RuntimeError):
+        owner = None
+    branch = (info.get('head') or {}).get('ref', '')
+    if branch.startswith('wt/'):
+        branch = branch[3:]
+    return owner or resolve(branch.split('/')[0]) or resolve(fallbacks.get(ev['repo']))
+
+
+def checks(ev, api):
+    """One bounded status read; None means the read cannot establish names."""
+    if ev.get('forge', 'github') == 'forgejo':
+        status = api(f"repos/{ev['repo']}/commits/{ev['head']}/status")
+        if status.get('sha') != ev['head']:
+            raise ValueError('status head unproved')
+        rows = status['statuses']
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise ValueError('status coverage unknown')
+        return sorted({r['context'] for r in rows if r.get('state') in ('failure', 'error')})
+    owner, name = ev['repo'].split('/')
+    query = ('query { repository(owner:' + json.dumps(owner) + ',name:' + json.dumps(name)
+             + ') { object(oid:' + json.dumps(ev['head']) + ') { ... on Commit { oid '
+             + 'statusCheckRollup { contexts(first:100) { pageInfo { hasNextPage } nodes { '
+             + '__typename ... on CheckRun { name status conclusion } '
+             + '... on StatusContext { context state } } } } } } } }')
+    raw = api('graphql', '-f', 'query=' + query)
+    if raw.get('errors'):
+        raise ValueError('status query failed')
+    commit = raw['data']['repository']['object']
+    if commit['oid'] != ev['head']:
+        raise ValueError('status head unproved')
+    contexts = commit['statusCheckRollup']['contexts']
+    if contexts['pageInfo']['hasNextPage']:
+        raise ValueError('status coverage incomplete')
+    names = []
+    for row in contexts['nodes']:
+        if row['__typename'] == 'CheckRun':
+            if row['status'] == 'COMPLETED' and row['conclusion'] in (
+                    'FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'):
+                names.append(row['name'])
+        elif row['__typename'] == 'StatusContext':
+            if row['state'] in ('FAILURE', 'ERROR'):
+                names.append(row['context'])
+        else:
+            raise ValueError('unknown check type')
+    return sorted(set(names))
+
+
+def bounded(value, limit):
+    return ' '.join(str(value).split()).encode('utf-8')[:limit].decode('utf-8', errors='ignore')
+
+
+def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver):
+    """Caller holds the PR-event lock. Failed delivery gets one later attempt."""
+    ledger = pe._ledger(root)
+    notices, outcomes = {}, {}
+    for row in ledger:
+        if row.get('outcome', '').startswith('notify-'):
+            notices[row['event_id']] = row
+        else:
+            outcomes[row['event_id']] = row
+    candidates = {e['event_id']: e for e in events if e.get('reason') == 'ci-red'
+                  and not pe.is_main_red(e)}
+    candidates.update({eid: r['event'] for eid, r in notices.items()
+                       if r['outcome'] == 'notify-failed' and r['attempts'] < 2})
+
+    def record(ev, outcome, attempts=0, detail=''):
+        row = dict(ev, outcome='notify-' + outcome, attempts=attempts,
+                   detail=bounded(detail, 300), event=ev, at=time.time())
+        with pe.ledger_path(root).open('a') as stream:
+            stream.write(json.dumps(row, sort_keys=True) + '\n')
+
+    for eid, ev in candidates.items():
+        previous = notices.get(eid, {})
+        if previous and (previous['outcome'] != 'notify-failed' or previous['attempts'] >= 2):
+            continue
+        outcome = outcomes.get(eid, {})
+        if not outcome or outcome.get('outcome') == 'spawning':
+            continue
+        if outcome.get('outcome') == 'superseded':
+            record(ev, 'superseded')
+            continue
+        attempts = previous.get('attempts', 0)
+        try:
+            api = api_for(ev)
+            info = api(f"repos/{ev['repo']}/pulls/{ev['pr']}")
+            if pe.pr_state(ev, info):
+                record(ev, 'superseded')
+                continue
+            if (info.get('head') or {}).get('sha') != ev['head']:
+                raise ValueError('head UNKNOWN')
+            owner = recipient(ev, info, registry=registry, jobs=jobs,
+                              assignee=assignee, fallbacks=fallbacks)
+            if not owner:
+                record(ev, 'owner-unknown', detail='owner UNKNOWN')
+                continue
+            try:
+                names = checks(ev, api)
+            except (RuntimeError, ValueError, OSError, KeyError, TypeError):
+                names = None
+            if names == []:
+                record(ev, 'not-red', detail='current checks do not prove red')
+                continue
+            failing = ('checks UNKNOWN' if names is None else
+                       ', '.join(bounded(n, 40) for n in names[:5])
+                       + (f' +{len(names) - 5}' if len(names) > 5 else ''))
+            matched = [j for j in jobs if (j.get('repo'), j.get('pr'), j.get('head'),
+                       j.get('job'), j.get('forge', 'github')) ==
+                       (ev['repo'], ev['pr'], ev['head'], ev['job'], ev.get('forge', 'github'))]
+            job = (matched[-1]['name'] if matched and outcome.get('outcome') == 'admitted'
+                   else 'refused: ' + bounded(outcome.get('detail') or outcome['outcome'], 70))
+            text = (f"CI RED {ev['repo']}#{ev['pr']} head {ev['head'][:12]}: failing {failing}"
+                    f" | job {job} | event {eid[:12]}")
+            fresh = api(f"repos/{ev['repo']}/pulls/{ev['pr']}")
+            if pe.pr_state(ev, fresh):
+                record(ev, 'superseded')
+                continue
+            if (fresh.get('head') or {}).get('sha') != ev['head']:
+                raise ValueError('delivery head UNKNOWN')
+            attempts += 1
+            deliver(owner, text, 'ci-red:' + eid)
+            record(ev, 'sent', attempts, owner)
+        except Exception as error:  # noqa: BLE001 -- a broken inbox must not stop the drain
+            record(ev, 'failed', max(attempts, previous.get('attempts', 0) + 1), str(error))

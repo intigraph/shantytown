@@ -212,6 +212,8 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
+| `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
+| `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
 | `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
@@ -675,6 +677,21 @@ retaining their existing order within each group.
 
 `ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
+
+CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`
+to notify after the existing PR-event drain settles a spawn decision, including
+refusals and caps. The durable inbox uses the same backend as `st inbox -d`.
+The recipient is the item's crew assignee (an ephemeral assignee resolves to its
+job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
+`[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
+slugs to configured leads, for example `'{"example/project":"lead"}'`.
+Without a proven recipient the event ledger records `owner UNKNOWN`.
+
+Each event receives at most one keyed notice. A failed delivery is recorded and
+retried once on the next drain. Notices include up to five failing check names,
+the spawn outcome and a short event identifier. An unavailable status read says
+`checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
+`SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 
 ### Ephemeral mini proposals
 
