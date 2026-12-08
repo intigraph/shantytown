@@ -294,6 +294,7 @@ class Config:
     escalation_poller_carrier_enabled: bool = False
     publication_denylist: dict[str, str] = field(default_factory=dict)
     publication_item_prefix: str = ""
+    publication_public_forgejo_repos: tuple[str, ...] = ()
     haul_frozen_items: tuple[str, ...] = ()
     haul_frozen_labels: tuple[str, ...] = ("hold", "ceremony", "revision-pinned")
     haul_frozen_label_prefixes: tuple[str, ...] = ("hold:", "ceremony:", "revision-pinned:")
@@ -601,7 +602,7 @@ def _resolve(data: dict, path: Path) -> Config:
     if type(spec_changes) is not bool:
         raise ConfigError(f"{path}: overdue.spec_changes must be boolean")
     publication = _table(path, data, "publication")
-    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix"})
+    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos"})
     denylist = _table(path, publication, "denylist")
     for kind, pattern in denylist.items():
         if not re.fullmatch(r"[a-z][a-z0-9-]*", kind) or not isinstance(pattern, str) or not pattern:
@@ -613,6 +614,11 @@ def _resolve(data: dict, path: Path) -> Config:
     prefix = publication.get("item_prefix", "")
     if not isinstance(prefix, str) or (prefix and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*-", prefix)):
         raise ConfigError("publication.item_prefix must be empty or an identifier prefix ending in a hyphen")
+    public_forgejo = publication.get("public_forgejo_repos", [])
+    if (not isinstance(public_forgejo, list)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value)
+                   for value in public_forgejo)):
+        raise ConfigError("publication.public_forgejo_repos must be a list of owner/name repositories")
     launch = _table(path, data, "launch")
     _refuse_unknown(path, "launch", launch, {"forbidden_env_prefixes"})
     prefixes = launch.get("forbidden_env_prefixes", list(Config().launch_forbidden_env_prefixes))
@@ -637,6 +643,7 @@ def _resolve(data: dict, path: Path) -> Config:
             raise ConfigError(f"{path}: haul.{key} must be a list of nonempty labels")
         frozen["haul_" + key] = tuple(values)
     return Config(**frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+                  publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),

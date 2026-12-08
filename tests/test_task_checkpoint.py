@@ -270,7 +270,9 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     from shantytown import publication_text as guard
     visibility, payload = guard_case or ('private', 'clean')
     monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
-        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix=''))
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix='',
+        # The matrix's public Forgejo rows are a deployment-declared public repository.
+        publication_public_forgejo_repos=(rec['repo'].lower(),)))
     content = {'inventory': 'changed', 'clean': 'changed', 'tracker': 'example-ticket',
                'secret': 'gh' + 'p_' + 'A' * 30}[payload]
     (ws / 'module.py').write_text(content + '\n')
