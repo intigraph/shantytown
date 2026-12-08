@@ -166,6 +166,8 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
             raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
                               'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
+    elif kind == 'review-comments' and rec.get('forge') == 'forgejo':
+        return forge_review_comments(prefix, pr, request)
     else:
         # review-comments: the inline review comments on the job's OWN PR
         # PR-triage jobs need it to answer standing inline review findings.
@@ -173,6 +175,44 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
                 'review-comments': f'{prefix}/pulls/{pr}/comments',
                 'reviews': f'{prefix}/pulls/{pr}/reviews'}[kind]
     return request(path)
+
+
+def forge_review_comments(prefix, pr, request):
+    """Forgejo has no pulls/{n}/comments; its 404 left review jobs blind.
+
+    Inline comments hang off each review, so collect them review by review and
+    refuse a page that is malformed or a comment bound to another review.
+    """
+    import json
+
+    def load(path):
+        try:
+            return json.loads(request(path))
+        except (ValueError, TypeError):
+            raise eph.Refused('forge review comments malformed; response UNKNOWN') from None
+
+    reviews = []
+    for number in range(1, CI_MAX_PAGES + 1):
+        page = load(f'{prefix}/pulls/{pr}/reviews?limit=50&page={number}')
+        if not isinstance(page, list) or len(page) > 50:
+            raise eph.Refused('forge reviews malformed; response UNKNOWN')
+        reviews.extend(page)
+        if len(page) < 50:
+            break
+    else:
+        raise eph.Refused('forge review page bound exhausted; response UNKNOWN')
+    comments = []
+    for review in reviews:
+        rid = review.get('id') if isinstance(review, dict) else None
+        if type(rid) is not int or rid < 1:
+            raise eph.Refused('forge review identity unproved; response UNKNOWN')
+        rows = load(f'{prefix}/pulls/{pr}/reviews/{rid}/comments')
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or row.get('pull_request_review_id') != rid
+                for row in rows):
+            raise eph.Refused('forge review comment is not bound to its review')
+        comments.extend(rows)
+    return json.dumps(comments)
 
 
 def forge_ci(rec, kind, identifier, head, request, *, root=None):
