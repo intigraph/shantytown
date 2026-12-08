@@ -40,7 +40,9 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
     argv = [str(helper), 'merge', '--forge', 'forgejo', '--repo', repo,
             '--pr', str(pr), '--expected-head', head]
     if dry_run:
-        return 'preview', f'would land forge {repo}#{pr}@{head} through pr-risk'
+        # The drain admits only dry-run among preview states; any other name
+        # made every Forgejo landing preview look like a refusal.
+        return 'dry-run', f'would land forge {repo}#{pr}@{head} through pr-risk'
     result = run([*argv, '--execute'], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise eph.Refused('forge native landing refused or UNKNOWN; inspect helper result')
