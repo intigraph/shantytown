@@ -468,7 +468,7 @@ def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatc
         source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
 
 
-def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None):
+def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public'):
     """A job PR already published as the WIP draft, at the tested head."""
     from types import SimpleNamespace
     from shantytown import publication_text as guard, task_publication
@@ -493,7 +493,8 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None):
 
     def api(path, body=None, *, method=None):
         if path == f"repos/{rec['repo']}":
-            return dict(id=1, full_name=rec['repo'], visibility='public', private=False, internal=False)
+            return dict(id=1, full_name=rec['repo'], visibility=visibility,
+                        private=visibility == 'private', internal=False)
         if path == 'graphql':
             writes.append(('graphql', body))
             pull['draft'] = False
@@ -594,3 +595,10 @@ def test_done_finalization_read_back_must_match(source, monkeypatch, readback):
     with pytest.raises(eph.Refused, match='read-back UNKNOWN|binding moved'):
         checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_on_private_target_keeps_item_link_in_final_body(source, monkeypatch, forge):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, visibility='private')
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes[0][1]['body'] == SUMMARY + '\n\n' + 'Be' + 'ad: ' + rec['item']

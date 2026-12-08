@@ -97,8 +97,10 @@ def finalize(rec, receipt, title, body, *, api):
                               item_exists=publication_text.item_checker(), public=public)
     except publication_text.Refused as error:
         raise eph.Refused(str(error)) from None
-    if not public and not re.search(r'^Bead:\s*\S+\s*$', body, re.M):
-        body += '\n\nBead: ' + rec['item']
+    try:
+        body += preflight.item_trailer(body, rec['item'], public)
+    except preflight.Refused as error:
+        raise eph.Refused(str(error)) from None
     path = f'repos/{repo}/pulls/{pr}'
 
     def bound(info):
