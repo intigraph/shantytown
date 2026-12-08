@@ -552,7 +552,11 @@ and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
 refuses publication before a first branch push or PR mutation. Forgejo visibility
 requires matching repository identity and explicit private/internal booleans;
-conflicting visibility refuses. Private and internal repositories omit public
+conflicting visibility refuses. A Forgejo repository is internal unless
+`publication.public_forgejo_repos` names it: a forge on a LAN host reports
+`private = false` for repositories only the estate can reach, so that flag
+alone does not prove world visibility. GitHub visibility is read as reported.
+Private and internal repositories omit public
 tracker, host, path and crew-name hygiene checks. Generic private-key, token and
 opaque digest checks still apply, as do configured classes other than `item-id`,
 `tracker-id`, `internal-host`, `internal-path` and `crew-name`.
@@ -563,6 +567,8 @@ Configure deployment-specific names in `.shanty/shantytown.toml`:
 [publication]
 # Optional: prove bare mixed letter/digit four-character tokens with exact tracker reads.
 item_prefix = "example-"
+# Optional: Forgejo repositories (owner/name) that are world-public.
+public_forgejo_repos = ["example/project"]
 
 [publication.denylist]
 item-id = '\bexample-[a-z0-9]+(?:\.[a-z0-9]+)*\b'
