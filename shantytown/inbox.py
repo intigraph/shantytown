@@ -994,17 +994,32 @@ class MessageGraphInbox:
             raise RuntimeError("exact message recipient/marker UNKNOWN")
         return self._as_message(name, value)
 
-    def _unread_parts(self, me, *, include_legacy=True):
+    def _unread_parts(self, me, *, include_legacy=True, counted=False):
         from dataclasses import asdict
         legacy_read = self._legacy_read and include_legacy
+        counted_native = counted and callable(getattr(self._tracker, "message_inbox", None))
         def fetch():
-            return {'legacy': [asdict(m) for m in self._legacy.unread(me)]
-                    if legacy_read else [],
-                    'window': [asdict(m) for m in self._window_unread(me)]}
+            native = getattr(self._tracker, 'message_inbox', None)
+            page = native(me.split('/')[-1]) if callable(native) else None
+            if page is not None and (counted or not page['has_more']):
+                window = [self._as_message(me.split('/')[-1], row) for row in page['messages']]
+                total, more = page['total'], page['has_more']
+            else:
+                window = self._window_unread(me)
+                total, more = len(window), False
+            result = {'legacy': [asdict(m) for m in self._legacy.unread(me)]
+                      if legacy_read else [], 'window': [asdict(m) for m in window]}
+            if counted_native:
+                result.update(total=total, has_more=more)
+            return result
         reader = getattr(self._tracker, 'inbox_snapshot', None)
+        # A bounded snapshot must never satisfy an exhaustive unread reader.
+        if counted_native:
+            reader = getattr(self._tracker, 'counted_inbox_snapshot', None)
         rows = reader(me, legacy_read, fetch) if callable(reader) else fetch()
-        return ([Message(**row) for row in rows['legacy']],
-                [Message(**row) for row in rows['window']])
+        parts = ([Message(**row) for row in rows['legacy']],
+                 [Message(**row) for row in rows['window']])
+        return (*parts, rows.get('total', len(parts[1])), rows.get('has_more', False)) if counted else parts
 
     def unread(self, me: str) -> list[Message]:
         legacy, window = self._unread_parts(me)
@@ -1013,19 +1028,22 @@ class MessageGraphInbox:
     def unread_count(self, me: str) -> int:
         # Counting legacy mail must not hydrate its field-budgeted metadata.
         total = self._legacy.unread_count(me) if self._legacy_read else 0
-        _, window = self._unread_parts(me, include_legacy=False)
-        return total + len(window)
+        _, window, count, _ = self._unread_parts(me, include_legacy=False, counted=True)
+        return total + count
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
         # Legacy metadata has a whole-queue field budget; a page must keep
         # using its counted bounded reader even when native rows are cached.
         total, legacy = (self._legacy.unread_view(
             me, limit=limit, oldest_first=oldest_first) if self._legacy_read else (0, []))
-        _, window = self._unread_parts(me, include_legacy=False)
+        _, window, count, more = self._unread_parts(me, include_legacy=False, counted=True)
+        if more and (not oldest_first or limit > len(window)):
+            _, window = self._unread_parts(me, include_legacy=False)
+            count = len(window)
         if not oldest_first:
             window.reverse()
         merged = (legacy + window) if oldest_first else (window + legacy)
-        return total + len(window), merged[:limit]
+        return total + count, merged[:limit]
 
     def unread_selected(self, me: str, ids: list[str]) -> list[Message]:
         legacy_ids = [i for i in ids if not self._is_window(i)]
