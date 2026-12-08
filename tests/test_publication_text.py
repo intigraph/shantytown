@@ -1,4 +1,5 @@
 """Publication guards fail before external writes and do not echo private tokens."""
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -40,6 +41,103 @@ def test_token_classes_have_positions_without_values(text, kind):
 
 def test_public_commit_sha_is_allowed():
     guard.scan([('PR body', 'Commit ' + 'a1' * 20 + ' (a1b2c3d)')])
+
+
+@pytest.mark.parametrize('line,allowed', [
+    ('  --sha256 HASH', True),
+    ('  --sha256 HASH \\', True),
+    ("printf '%s  %s\\n' HASH \"tool.tar.gz\" | sha256sum --check", True),
+    ("printf '%s  %s\\n' HASH \"tool\" | sha256sum --check --status", True),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");', True),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH",\n);', True),
+    ('HASH', False),
+    ('The checksum is HASH', False),
+    ('// HASH', False),
+    ('  --sha256 HASH extra', False),
+    ('  --sha256 HASH # comment', False),
+    ("printf '%s  %s\\n' HASH \"tool\"", False),
+    ("printf '%s  %s\\n' HASH \"tool\" | sha256sum --check; echo ok", False),
+    ('let expected = "HASH";', False),
+    ('assert_eq!(value, "HASH");', False),
+    ('assert_eq!(format!("{:x}", Other::digest(bytes)), "HASH");', False),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), value, "HASH");', False),
+    ('// assert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");', False),
+    ('/*\nassert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");\n*/', False),
+    ('/* nested /* comment */\nassert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");\n*/', False),
+    ('let text = "\nassert_eq!(format!(\\"{:x}\\", Sha256::digest(bytes)), \\"HASH\\");\n";', False),
+])
+def test_release_checksum_forms(line, allowed):
+    patch = ('diff --git a/src/pins.rs b/src/pins.rs\n+++ b/src/pins.rs\n'
+             '@@ -0,0 +1 @@\n' + '\n'.join('+' + part for part in
+             line.replace('HASH', 'ab' * 32).splitlines()) + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    if allowed:
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+
+@pytest.mark.parametrize('surrounding,allowed', [
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(fs::read(&path).expect("pinned binary"))),\n    "HASH"\n);', True),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH",\n);', True),
+    ('assert_eq!(\n    value,\n    "HASH"\n);', False),
+    ('/*\nassert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH"\n);\n*/', False),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    expected,\n    "HASH"\n);', False),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), "NEW");\nlet unrelated = [\n    "HASH"\n];', False),
+])
+def test_one_line_checksum_pin_uses_post_image(repair, surrounding, allowed):
+    rec, _, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    source = Path(ws) / 'pins.rs'
+    original = surrounding.replace('NEW', 'ab' * 32).replace('HASH', 'cd' * 32)
+    source.write_text('fn check() {\n' + original + '\n}\n')
+    assert git('-C', ws, 'add', 'pins.rs').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'test: original pin').returncode == 0
+    base = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    source.write_text(source.read_text().replace('cd' * 32, 'ab' * 32))
+    assert git('-C', ws, 'commit', '-am', 'test: update pin').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    reads = []
+    def read(*args):
+        reads.append(args)
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if allowed:
+        guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    assert ('show', head + ':pins.rs') in reads
+
+
+def test_release_checksum_assertion_cannot_cross_hunks():
+    patch = ('diff --git a/pins.rs b/pins.rs\n+++ b/pins.rs\n'
+             '@@ -1 +1 @@\n+assert_eq!(format!("{:x}", Sha256::digest(bytes)),\n'
+             '@@ -20 +20 @@\n+"' + 'ab' * 32 + '");\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_release_checksum_exception_never_applies_to_metadata():
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.scan([('PR body', '--sha256 ' + 'ab' * 32)])
+
+
+def test_release_checksum_keeps_configured_digest_check(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest'):
+        guard.scan([('added lines', '--sha256 ' + 'ab' * 32)], release_checksums=True)
 
 
 @pytest.mark.parametrize('visibility', ['public', 'private'])
@@ -619,6 +717,11 @@ def test_secret_controls_apply_at_every_visibility(publication_policy, public, s
               'digest': 'ab' * 32, 'configured': 'synthetic-sensitive-value'}
     with (publication_policy / 'shantytown.toml').open('a') as stream:
         stream.write("credential = 'synthetic-sensitive-value'\n")
+    if secret == 'configured' and not public:
+        # Configured classes name estate-internal detail; internal targets
+        # skip them. Built-in credential classes are the cross-target guard.
+        guard.scan([('added lines', values[secret])], public=public)
+        return
     with pytest.raises(guard.Refused):
         guard.scan([('added lines', values[secret])], public=public)
 
@@ -685,3 +788,160 @@ def test_unpublished_branch_scans_fresh_remote_base(repair, monkeypatch, private
     pushes = [c for c in calls if c[2] == 'push']
     assert bool(pushes) is not private_change
     assert git('-C', ws, 'rev-parse', 'FETCH_HEAD').stdout.strip() == published
+
+
+def _added(path, line):
+    patch = ('diff --git a/' + path + ' b/' + path + '\n+++ b/' + path
+             + '\n@@ -0,0 +1 @@\n+' + line + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'test: add shared vectors\0'
+    return read
+
+
+VECTOR = '    "expected": "' + hashlib.sha256(b'abc').hexdigest() + '",'
+
+
+@pytest.mark.parametrize('path', ['tests/vectors.json', 'crates/core/tests/vectors.rs',
+                                  'tests/data/sha256.txt'])
+def test_sha256_vector_under_tests_is_admitted(path):
+    guard.commits(_added(path, VECTOR), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path', ['shantytown/vectors.py', 'tests.py', 'docs/tests.md',
+                                  'contests/vectors.json', 'tests', '../tests/vectors.json'])
+def test_same_vector_outside_tests_is_refused(path):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, VECTOR), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line,kind', [
+    ('token = "' + 'q' * 24 + '"', 'token'),
+    ('-----BEGIN ' + 'PRIVATE KEY-----', 'private-key'),
+    ('host = "node.example.test"', 'configured-internal-host'),
+])
+def test_other_classes_under_tests_still_refused(line, kind):
+    with pytest.raises(guard.Refused, match=kind + ' at'):
+        guard.commits(_added('tests/vectors.py', line), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_vector_under_tests(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('tests/vectors.json', VECTOR), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_vector_in_commit_message_still_refused():
+    read = _added('tests/vectors.json', VECTOR)
+    def message(*args):
+        return 'test: vector ' + 'ab' * 32 + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
+    with pytest.raises(guard.Refused, match='commit 1: digest at'):
+        guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+_DEPLOYED_KINDS = {
+    'tracker-id': ('example-private123', r'\bexample-[a-z0-9]+\b'),
+    'internal-host': ('node.example.test', r'\b[a-z0-9.-]+\.example\.test\b'),
+    'fleet-path': ('/fleet/example/repo', r'/fleet/example(?=/|\b)'),
+    'host-name': ('saturnine', r'\bsaturnine\b'),
+    # A class name no code knows about: the guard must not depend on a list.
+    'brand-new-kind': ('zq-unlisted-zq', r'zq-unlisted-zq'),
+}
+
+
+@pytest.fixture
+def deployed_denylist(publication_policy):
+    (publication_policy / "shantytown.toml").write_text(
+        "[publication.denylist]\n" + "".join(
+            f"{kind} = '{pattern}'\n" for kind, (_, pattern) in _DEPLOYED_KINDS.items()))
+    return publication_policy
+
+
+@pytest.mark.parametrize('kind', sorted(_DEPLOYED_KINDS))
+def test_internal_target_skips_every_configured_kind(deployed_denylist, kind):
+    text = 'safe\n' + _DEPLOYED_KINDS[kind][0]
+    assert guard.findings([('PR body', text)], public=False) == []
+    guard.scan([('PR body', text)], public=False)
+
+
+@pytest.mark.parametrize('kind', sorted(_DEPLOYED_KINDS))
+def test_public_target_refuses_every_configured_kind(deployed_denylist, kind):
+    text = 'safe\n' + _DEPLOYED_KINDS[kind][0]
+    with pytest.raises(guard.Refused) as error:
+        guard.scan([('PR body', text)], public=True)
+    assert 'configured-' + kind + ' at 2:1' in str(error.value)
+    assert _DEPLOYED_KINDS[kind][0] not in str(error.value)
+
+
+@pytest.mark.parametrize('text,kind', [
+    ('ghp_' + 'A1b2' * 9, 'token'), ('a1' * 32, 'digest'),
+    ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private-key'),
+])
+def test_internal_target_still_refuses_builtin_classes(deployed_denylist, text, kind):
+    with pytest.raises(guard.Refused) as error:
+        guard.scan([('PR body', 'safe\n' + text)], public=False)
+    assert kind + ' at 2:1' in str(error.value)
+    assert text not in str(error.value)
+
+
+LOCK_SUM = hashlib.sha256(b'crate').hexdigest()
+LOCK_LINE = 'checksum = "' + LOCK_SUM + '"'
+
+
+@pytest.mark.parametrize('path', ['Cargo.lock', 'crates/core/Cargo.lock', 'a/b/c/Cargo.lock'])
+def test_cargo_lock_checksum_line_is_admitted(path):
+    guard.commits(_added(path, LOCK_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path', ['Cargo.toml', 'crates/core/Cargo.toml', 'Cargo.lock.bak',
+                                  'NotCargo.lock', 'docs/lock.md', 'Cargo.lock/x',
+                                  '../Cargo.lock'])
+def test_cargo_lock_checksum_line_elsewhere_is_refused(path):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, LOCK_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line', [
+    'foo = "' + LOCK_SUM + '"',
+    ' checksum = "' + LOCK_SUM + '"',
+    'checksum = "' + LOCK_SUM + '" ',
+    'checksum = "' + LOCK_SUM.upper() + '"',
+    'checksum = ' + LOCK_SUM,
+    'checksum = "' + LOCK_SUM + '" # ' + LOCK_SUM,
+    'checksum="' + LOCK_SUM + '"',
+    LOCK_SUM,
+])
+def test_other_line_shapes_in_cargo_lock_are_refused(line):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added('Cargo.lock', line), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line,kind', [
+    ('token = "' + 'q' * 24 + '"', 'token'),
+    ('-----BEGIN ' + 'PRIVATE KEY-----', 'private-key'),
+    ('source = "node.example.test"', 'configured-internal-host'),
+])
+def test_other_classes_in_cargo_lock_still_refused(line, kind):
+    with pytest.raises(guard.Refused, match=kind + ' at'):
+        guard.commits(_added('Cargo.lock', line), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_cargo_lock_checksum(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('Cargo.lock', LOCK_LINE), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_cargo_lock_checksum_in_commit_message_still_refused():
+    read = _added('Cargo.lock', LOCK_LINE)
+    def message(*args):
+        return 'chore: ' + LOCK_LINE + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
+    with pytest.raises(guard.Refused, match='commit 1: digest at'):
+        guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)

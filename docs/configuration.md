@@ -556,10 +556,10 @@ conflicting visibility refuses. A Forgejo repository is internal unless
 `publication.public_forgejo_repos` names it: a forge on a LAN host reports
 `private = false` for repositories only the estate can reach, so that flag
 alone does not prove world visibility. GitHub visibility is read as reported.
-Private and internal repositories omit public
-tracker, host, path and crew-name hygiene checks. Generic private-key, token and
-opaque digest checks still apply, as do configured classes other than `item-id`,
-`tracker-id`, `internal-host`, `internal-path` and `crew-name`.
+Private and internal repositories skip every configured denylist class, whatever
+its name, because those classes name estate-internal detail, and they skip the
+bare tracker-item proof. Generic private-key, token and opaque digest checks still
+apply on every target. Public repositories enforce every configured class.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:
 
@@ -590,7 +590,27 @@ In added `.github/workflows/*.yml` and `*.yaml` content, a 64-hex value assigned
 to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
 `--check`, is treated as a public checksum. Other digests, including ones in
 comments or PR metadata, still refuse. Configured denylist patterns still apply
-to checksum lines.
+to checksum lines. In added source content, standalone `--sha256 HEX` lines
+(optionally ending in a continuation backslash) and
+`printf '%s  %s\n' HEX "path" | sha256sum --check` (optionally with `--status`)
+also admit the checksum. A standalone Rust `assert_eq!` comparing
+`format!("{:x}", Sha256::digest(...))` with an expected checksum string admits
+that literal when the complete assertion is in the same added hunk. A change
+to only a quoted checksum line (optionally followed by a comma) is also admitted
+when its exact position in the committed post-image is the expected argument
+of that complete assertion. Unreadable post-images grant no exception. These
+exceptions do not apply to commit messages or PR metadata; other assignments,
+prose, comments and configured denylist matches still refuse.
+Added lines in a file under a directory named `tests` (at any depth, such as
+`tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
+so shared SHA-256 test vectors can publish. The same value in any other file, a
+commit message or PR metadata still refuses, and credential, private-key and
+configured denylist classes still apply under `tests`.
+In an added file named `Cargo.lock` (in any directory), a line that is exactly
+`checksum = "<64 lowercase hex>"` is admitted, so dependency changes can publish.
+Any other line shape in `Cargo.lock`, the same line in any other file, a commit
+message or PR metadata still refuses, and credential, private-key and configured
+denylist classes still apply to `Cargo.lock`.
 Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
 SHA-256 line hashes. The committed document must have exactly `version: 1` and
 `files`, whose relative paths contain `reason` and `lines` hash/count mappings.

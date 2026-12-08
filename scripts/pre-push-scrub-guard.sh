@@ -799,6 +799,10 @@ PUBLIC_ARTIFACT_RECORD='  {"name": "nvidia-curand-cu12", "sha256": "b32331d4f4df
       out=$(printf 'refs/heads/topic %s refs/heads/topic %s\n' "$head" "$base" |
         SCRUB_PATTERNS_FILE="$cf" BASH_ENV="$fault_env" bash "$SELF" origin "$destination" 2>&1)
       rc=$?
+      # Long diagnostics exposed an early-exiting matcher/SIGPIPE race in CI.
+      if [ "$arm" = message_address ]; then
+        out="$out$(printf '%131072s' '')"
+      fi
       want=1
       needle='10.255.255.1'
       case "$arm" in

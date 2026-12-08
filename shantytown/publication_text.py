@@ -102,21 +102,122 @@ _CHECKSUM_ASSIGNMENT = re.compile(
 _CHECKSUM_VERIFY = re.compile(
     r"^\s*(?:-\s*run:\s*)?echo\s+[\"']([a-f0-9]{64})\s+[^\"']+"
     r"[\"']\s*\|\s*sha256sum\s+(?:-c|--check)(?:\s+-)?\s*$", re.I)
+_CHECKSUM_FLAG = re.compile(r"^\s*--sha256\s+([a-f0-9]{64})(?:\s+\\)?\s*$", re.I)
+_CHECKSUM_PRINTF = re.compile(
+    r"^\s*printf '%s  %s\\n' ([a-f0-9]{64}) \"[^\"\n]+\""
+    r"\s*\|\s*sha256sum --check(?: --status)?\s*$", re.I)
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=()):
+def _call_arguments(text, name):
+    """Parse one complete Rust call, preserving argument offsets in the input."""
+    opening = re.match(r"\s*" + re.escape(name) + r"\s*\(", text)
+    if not opening:
+        return None
+    stack = [')']
+    start = pos = opening.end()
+    arguments = []
+    while pos < len(text):
+        char = text[pos]
+        if text.startswith(('//', '/*'), pos):
+            return None
+        if char == '"':
+            string = re.match(r'"(?:[^"\\]|\\.)*"', text[pos:], re.S)
+            if not string:
+                return None
+            pos += string.end()
+            continue
+        if char in '([{':
+            stack.append({'(': ')', '[': ']', '{': '}'}[char])
+        elif char in ')]}':
+            if char != stack.pop():
+                return None
+            if not stack:
+                if text[pos + 1:].strip():
+                    return None
+                if text[start:pos].strip():
+                    arguments.append((start, pos))
+                return arguments
+        elif char == ',' and len(stack) == 1:
+            arguments.append((start, pos))
+            start = pos + 1
+        pos += 1
+    return None
+
+
+def _asserted_checksums(text):
+    """Only standalone, complete assertions prove an expected checksum literal.
+
+    Balancing calls keeps a nearby digest operation from blessing an unrelated
+    string, or a diagnostic message supplied as a third assertion argument.
+    """
+    spans = set()
+    tokens = re.finditer(
+        r'//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:[^"\\]|\\.)*(?:"|\Z)'
+        r'|(?P<assertion>^[ \t]*assert_eq!\s*\([\s\S]*?\)\s*;)', text, re.M)
+    for statement in tokens:
+        if statement.group().startswith('/*') and '/*' in statement.group()[2:]:
+            return set()
+        if statement.lastgroup != 'assertion':
+            continue
+        call = statement.group().rstrip().removesuffix(';')
+        args = _call_arguments(call, 'assert_eq!')
+        if not args or len(args) != 2:
+            continue
+        actual = call[slice(*args[0])]
+        formatted = _call_arguments(actual, 'format!')
+        if not formatted or len(formatted) != 2:
+            continue
+        if actual[slice(*formatted[0])].strip() != '"{:x}"':
+            continue
+        digest = _call_arguments(actual[slice(*formatted[1])], 'Sha256::digest')
+        if not digest or len(digest) != 1:
+            continue
+        expected = re.fullmatch(r'\s*"([a-f0-9]{64})"\s*', call[slice(*args[1])], re.I)
+        if expected:
+            offset = statement.start() + args[1][0]
+            spans.add((offset + expected.start(1), offset + expected.end(1)))
+    return spans
+
+
+# Every Cargo.lock dependency entry carries a public registry sha256, so a
+# dependency bump was refused as an opaque digest. Admit only the exact
+# lockfile line shape, and only in a file named Cargo.lock.
+_CARGO_LOCK_CHECKSUM = re.compile(r'checksum = "([a-f0-9]{64})"')
+
+
+def cargo_lock_path(path):
+    """A repository path whose file name is Cargo.lock, in any directory."""
+    name = PurePosixPath(path)
+    return (bool(path) and not path.startswith("/") and ".." not in name.parts
+            and name.name == "Cargo.lock")
+
+
+def test_path(path):
+    """A repository path inside a directory named tests, at any depth."""
+    parts = PurePosixPath(path).parts
+    return (bool(path) and not path.startswith("/") and ".." not in parts
+            and "tests" in parts[:-1])
+
+
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False):
     """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
-    for kind, pattern in policy().publication_denylist.items():
-        if not public and kind in {"item-id", "tracker-id", "internal-host", "internal-path", "crew-name"}:
-            continue
+    # Every configured denylist class names estate-internal detail, so none of
+    # them guards an internal target. A hardcoded allowlist of kinds let the
+    # deployed host-name and fleet-path classes refuse internal Forgejo repos.
+    # Built-in credential and digest classes stay enforced on every target.
+    # The policy is still read on internal targets: unreadable configuration
+    # refuses everywhere rather than passing silently.
+    denylist = policy().publication_denylist
+    for kind, pattern in (denylist.items() if public else ()):
         # Reusing a class must not weaken the built-in digest check.
         patterns["configured-" + kind] = re.compile(pattern)
     hits = []
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
+        asserted = _asserted_checksums(text) if release_checksums else set()
         for match in (_BARE_ITEM.finditer(text) if public else ()):
             line = text.count("\n", 0, match.start()) + 1
             column = match.start() - text.rfind("\n", 0, match.start())
@@ -129,12 +230,33 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
             if exists:
                 hits.append((field, "item-id", line, column))
         for kind, pattern in patterns.items():
+            # Shared cross-repo sha256 test vectors are public fixtures, not
+            # opaque operational digests; refusing them blocked every repo
+            # that pins the same vectors. Only the built-in digest class is
+            # relaxed: credentials and configured classes still refuse.
+            if kind == "digest" and test_vectors:
+                continue
             for match in pattern.finditer(text):
+                if kind == 'digest' and release_checksums:
+                    if match.span() in asserted:
+                        continue
+                    start = text.rfind('\n', 0, match.start()) + 1
+                    end = text.find('\n', match.end())
+                    value = text[start:end if end >= 0 else len(text)]
+                    pin = _CHECKSUM_FLAG.fullmatch(value) or _CHECKSUM_PRINTF.fullmatch(value)
+                    if pin and pin.span(1) == (match.start() - start, match.end() - start):
+                        continue
                 if kind == "digest" and match.group() in content_digests:
                     start = text.rfind("\n", 0, match.start()) + 1
                     end = text.find("\n", match.end())
                     value = text[start:end if end >= 0 else len(text)]
                     if re.fullmatch(r'\s*"[a-f0-9]{64}": [1-9][0-9]*,?\s*', value):
+                        continue
+                if kind == "digest" and lockfile_checksums:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    pin = _CARGO_LOCK_CHECKSUM.fullmatch(text[start:end if end >= 0 else len(text)])
+                    if pin and pin.span(1) == (match.start() - start, match.end() - start):
                         continue
                 if kind == "digest" and workflow_checksums:
                     start = text.rfind("\n", 0, match.start()) + 1
@@ -150,9 +272,9 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     return hits
 
 
-def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=()):
+def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False):
     hits = findings(fields, item_exists=item_exists, workflow_checksums=workflow_checksums,
-                    public=public, content_digests=content_digests)
+                    public=public, content_digests=content_digests, release_checksums=release_checksums, test_vectors=test_vectors)
     if hits:
         raise Refused("public publication refused: " + "; ".join(
             f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
@@ -223,12 +345,40 @@ def commits(read, base, head, *, item_exists=None, public=True):
     workflow = False
     path = ""
     commit = head
+    new_line = 0
+    proven_literals = set()
+    post_images = {}
+
+    def prove_literal(value, number):
+        literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
+        if not literal:
+            return
+        key = (commit, path)
+        if key not in post_images:
+            try:
+                text = read("show", f"{commit}:{path}")
+                post_images[key] = (text.splitlines(keepends=True), _asserted_checksums(text))
+            except Exception:
+                post_images[key] = ([], set())
+        lines, spans = post_images[key]
+        if not 1 <= number <= len(lines) or lines[number - 1].rstrip('\r\n') != value:
+            return
+        offset = sum(map(len, lines[:number - 1]))
+        if (offset + literal.start(1), offset + literal.end(1)) in spans:
+            proven_literals.add((len(additions), literal.start(1) + 1))
 
     def flush():
-        scan([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow, public=public,
+        hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
+             workflow_checksums=workflow, release_checksums=True, public=public, test_vectors=test_path(path),
+             lockfile_checksums=cargo_lock_path(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
+        hits = [hit for hit in hits
+                if not (hit[1] == "digest" and (hit[2], hit[3]) in proven_literals)]
+        if hits:
+            raise Refused("public publication refused: " + "; ".join(
+                f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
         additions.clear()
+        proven_literals.clear()
 
     for line in patch.splitlines():
         if re.fullmatch(sha, line):
@@ -245,9 +395,16 @@ def commits(read, base, head, *, item_exists=None, public=True):
             workflow = (path.startswith(".github/workflows/")
                         and path.endswith((".yml", ".yaml")))
         elif line.startswith("@@ "):
+            flush()
+            hunk = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", line)
+            new_line = int(hunk[1]) if hunk else 0
             in_hunk = True
         elif in_hunk and line.startswith("+"):
             additions.append(line[1:])
+            prove_literal(line[1:], new_line)
+            new_line += 1
+        elif in_hunk and line.startswith(" "):
+            new_line += 1
     flush()
 
 
