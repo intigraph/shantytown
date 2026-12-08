@@ -104,7 +104,15 @@ _CHECKSUM_VERIFY = re.compile(
     r"[\"']\s*\|\s*sha256sum\s+(?:-c|--check)(?:\s+-)?\s*$", re.I)
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=()):
+def test_path(path):
+    """A repository path inside a directory named tests, at any depth."""
+    parts = PurePosixPath(path).parts
+    return (bool(path) and not path.startswith("/") and ".." not in parts
+            and "tests" in parts[:-1])
+
+
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(),
+             test_vectors=False):
     """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
@@ -129,6 +137,12 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
             if exists:
                 hits.append((field, "item-id", line, column))
         for kind, pattern in patterns.items():
+            # Shared cross-repo sha256 test vectors are public fixtures, not
+            # opaque operational digests; refusing them blocked every repo
+            # that pins the same vectors. Only the built-in digest class is
+            # relaxed: credentials and configured classes still refuse.
+            if kind == "digest" and test_vectors:
+                continue
             for match in pattern.finditer(text):
                 if kind == "digest" and match.group() in content_digests:
                     start = text.rfind("\n", 0, match.start()) + 1
@@ -150,9 +164,10 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     return hits
 
 
-def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=()):
+def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(),
+         test_vectors=False):
     hits = findings(fields, item_exists=item_exists, workflow_checksums=workflow_checksums,
-                    public=public, content_digests=content_digests)
+                    public=public, content_digests=content_digests, test_vectors=test_vectors)
     if hits:
         raise Refused("public publication refused: " + "; ".join(
             f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
@@ -226,7 +241,7 @@ def commits(read, base, head, *, item_exists=None, public=True):
 
     def flush():
         scan([("added lines", "\n".join(additions))], item_exists=item_exists,
-             workflow_checksums=workflow, public=public,
+             workflow_checksums=workflow, public=public, test_vectors=test_path(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         additions.clear()
 

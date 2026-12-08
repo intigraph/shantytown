@@ -1,4 +1,5 @@
 """Publication guards fail before external writes and do not echo private tokens."""
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -685,3 +686,56 @@ def test_unpublished_branch_scans_fresh_remote_base(repair, monkeypatch, private
     pushes = [c for c in calls if c[2] == 'push']
     assert bool(pushes) is not private_change
     assert git('-C', ws, 'rev-parse', 'FETCH_HEAD').stdout.strip() == published
+
+
+def _added(path, line):
+    patch = ('diff --git a/' + path + ' b/' + path + '\n+++ b/' + path
+             + '\n@@ -0,0 +1 @@\n+' + line + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'test: add shared vectors\0'
+    return read
+
+
+VECTOR = '    "expected": "' + hashlib.sha256(b'abc').hexdigest() + '",'
+
+
+@pytest.mark.parametrize('path', ['tests/vectors.json', 'crates/core/tests/vectors.rs',
+                                  'tests/data/sha256.txt'])
+def test_sha256_vector_under_tests_is_admitted(path):
+    guard.commits(_added(path, VECTOR), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path', ['shantytown/vectors.py', 'tests.py', 'docs/tests.md',
+                                  'contests/vectors.json', 'tests', '../tests/vectors.json'])
+def test_same_vector_outside_tests_is_refused(path):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, VECTOR), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line,kind', [
+    ('token = "' + 'q' * 24 + '"', 'token'),
+    ('-----BEGIN ' + 'PRIVATE KEY-----', 'private-key'),
+    ('host = "node.example.test"', 'configured-internal-host'),
+])
+def test_other_classes_under_tests_still_refused(line, kind):
+    with pytest.raises(guard.Refused, match=kind + ' at'):
+        guard.commits(_added('tests/vectors.py', line), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_vector_under_tests(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('tests/vectors.json', VECTOR), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_vector_in_commit_message_still_refused():
+    read = _added('tests/vectors.json', VECTOR)
+    def message(*args):
+        return 'test: vector ' + 'ab' * 32 + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
+    with pytest.raises(guard.Refused, match='commit 1: digest at'):
+        guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
