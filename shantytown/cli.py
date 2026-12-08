@@ -6686,6 +6686,11 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
         lines += _spawn_disk_kick(a, dry_run=dry_run)
     except Exception as error:  # noqa: BLE001 — a disk read must never stop the reap
         problems.append(f"disk floor check unproved ({type(error).__name__})")
+    # After the reap, so a job it just ended settles its own mini first.
+    try:
+        lines += _spawn_mini_recovery(a, dry_run=dry_run)
+    except Exception as error:  # noqa: BLE001 — recovery must never stop the reap
+        problems.append(f"stranded-mini recovery unproved ({type(error).__name__})")
     for line in lines:
         print(f"  ephemeral: {line}", file=sys.stderr)
     for problem in problems:
@@ -6693,6 +6698,35 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     if not lines and not quiet:
         print("  ephemeral: nothing to reap")
     return CANNOT_TELL if problems else OK
+
+
+def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
+    """Merge or fence open mini registrations whose job is gone; tell the lead."""
+    from . import ephemeral as eph
+    from . import mini_dispatch
+    cfg, _err = config.load_or_default(Path(a.root))
+    policy = getattr(cfg.ephemeral, 'mini', None) or {}   # absent table: enrollment off
+    if not policy.get('enabled', False):
+        return []
+    if dry_run:
+        return ['would recover stranded minis with no live job']
+    records = {r['name']: r for r in eph.records(a.root)}
+    live = {r['name'] for r in eph.live(a.root)}
+    admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    persist = FilesEvents(Path(a.root) / "events").persist
+
+    def report(finding):
+        lead = records.get(finding['name'], {}).get('administrator') or admin
+        if not lead:
+            return False
+        # Keyed: a retried report after a lost acknowledgement writes nothing new.
+        persist(to=lead, frm=finding['name'], reason='mini-stranded', rose=True,
+                item=finding.get('item'), item_status=None,
+                detail=mini_dispatch.finding_text(finding)[:2000],
+                key=f"mini-stranded:{finding['name']}")
+        return True
+    findings = mini_dispatch.recover(a.root, policy, live=live, report=report, run=run)
+    return [mini_dispatch.finding_text(f) for f in findings]
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
