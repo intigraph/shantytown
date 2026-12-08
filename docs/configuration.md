@@ -606,6 +606,11 @@ Added lines in a file under a directory named `tests` (at any depth, such as
 so shared SHA-256 test vectors can publish. The same value in any other file, a
 commit message or PR metadata still refuses, and credential, private-key and
 configured denylist classes still apply under `tests`.
+In an added file named `Cargo.lock` (in any directory), a line that is exactly
+`checksum = "<64 lowercase hex>"` is admitted, so dependency changes can publish.
+Any other line shape in `Cargo.lock`, the same line in any other file, a commit
+message or PR metadata still refuses, and credential, private-key and configured
+denylist classes still apply to `Cargo.lock`.
 Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
 SHA-256 line hashes. The committed document must have exactly `version: 1` and
 `files`, whose relative paths contain `reason` and `lines` hash/count mappings.

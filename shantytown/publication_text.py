@@ -179,6 +179,19 @@ def _asserted_checksums(text):
     return spans
 
 
+# Every Cargo.lock dependency entry carries a public registry sha256, so a
+# dependency bump was refused as an opaque digest. Admit only the exact
+# lockfile line shape, and only in a file named Cargo.lock.
+_CARGO_LOCK_CHECKSUM = re.compile(r'checksum = "([a-f0-9]{64})"')
+
+
+def cargo_lock_path(path):
+    """A repository path whose file name is Cargo.lock, in any directory."""
+    name = PurePosixPath(path)
+    return (bool(path) and not path.startswith("/") and ".." not in name.parts
+            and name.name == "Cargo.lock")
+
+
 def test_path(path):
     """A repository path inside a directory named tests, at any depth."""
     parts = PurePosixPath(path).parts
@@ -186,7 +199,7 @@ def test_path(path):
             and "tests" in parts[:-1])
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False):
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False):
     """Return token locations without retaining matched text."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
@@ -238,6 +251,12 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
                     end = text.find("\n", match.end())
                     value = text[start:end if end >= 0 else len(text)]
                     if re.fullmatch(r'\s*"[a-f0-9]{64}": [1-9][0-9]*,?\s*', value):
+                        continue
+                if kind == "digest" and lockfile_checksums:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    pin = _CARGO_LOCK_CHECKSUM.fullmatch(text[start:end if end >= 0 else len(text)])
+                    if pin and pin.span(1) == (match.start() - start, match.end() - start):
                         continue
                 if kind == "digest" and workflow_checksums:
                     start = text.rfind("\n", 0, match.start()) + 1
@@ -351,6 +370,7 @@ def commits(read, base, head, *, item_exists=None, public=True):
     def flush():
         hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
              workflow_checksums=workflow, release_checksums=True, public=public, test_vectors=test_path(path),
+             lockfile_checksums=cargo_lock_path(path),
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
         hits = [hit for hit in hits
                 if not (hit[1] == "digest" and (hit[2], hit[3]) in proven_literals)]
