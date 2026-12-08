@@ -23,6 +23,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.36.0](https://github.com/intigraph/shantytown/compare/v0.35.2...v0.36.0) (2026-12-08)
+
+
+### Features
+
+* **dream:** queue next-sprint proposals at lead stops ([#1125](https://github.com/intigraph/shantytown/issues/1125)) ([553b3db](https://github.com/intigraph/shantytown/commit/553b3db2595a42b0c5207a2b88e501d639681272))
+
+
+### Bug Fixes
+
+* **spawn:** start fresh when a resumed draft PR has already landed ([#1126](https://github.com/intigraph/shantytown/issues/1126)) ([b3336a9](https://github.com/intigraph/shantytown/commit/b3336a9c55764f6d926b6922b6dfd35df0a96cde))
+
 ## [0.35.2](https://github.com/intigraph/shantytown/compare/v0.35.1...v0.35.2) (2026-12-07)
 
 
