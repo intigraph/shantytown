@@ -23,6 +23,19 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.37.0](https://github.com/intigraph/shantytown/compare/v0.36.0...v0.37.0) (2026-12-08)
+
+
+### Features
+
+* **tend:** recover stranded mini stores (merge, or hold and report) ([#1129](https://github.com/intigraph/shantytown/issues/1129)) ([f28ce10](https://github.com/intigraph/shantytown/commit/f28ce104492e898a60ba38ddfd63a55ef1ad8da1))
+
+
+### Bug Fixes
+
+* **publication:** treat Forgejo repositories as internal unless configured public ([#1130](https://github.com/intigraph/shantytown/issues/1130)) ([4afb91a](https://github.com/intigraph/shantytown/commit/4afb91aca6c25910ec37353c4e39f23789a3f593))
+* **publication:** treat Forgejo repositories as internal unless declared public ([4afb91a](https://github.com/intigraph/shantytown/commit/4afb91aca6c25910ec37353c4e39f23789a3f593))
+
 ## [0.36.0](https://github.com/intigraph/shantytown/compare/v0.35.2...v0.36.0) (2026-12-08)
 
 
