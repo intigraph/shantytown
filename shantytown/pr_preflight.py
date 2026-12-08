@@ -655,6 +655,14 @@ def record_overlap(api, repo, number, review, *, item_exists):
     return warnings
 
 
+def item_trailer(body, bead, public):
+    """The private item link a non-public PR body carries, unless it names it already."""
+    primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
+    if primary and primary != [bead]:
+        raise Refused("body must identify exactly the requested primary item")
+    return "" if public or primary else "\n\nBead: " + bead
+
+
 def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         create=False, draft=False, dry_run=False, api=None, patch_api=None):
     from . import pr_lineage
@@ -752,10 +760,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                                      final_candidate["base"], final_candidate["head"], item_exists=item_exists, public=public)
     except publication_text.Refused as error:
         raise Refused(str(error)) from None
-    primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
-    if primary and primary != [bead]:
-        raise Refused("body must identify exactly the requested primary item")
-    appendix = ("" if public or primary else "\n\nBead: " + bead)
+    appendix = item_trailer(body, bead, public)
     appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
     for overlap in review["overlaps"]:
         appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
