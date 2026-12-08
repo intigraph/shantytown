@@ -782,6 +782,10 @@ PUBLIC_ARTIFACT_RECORD='  {"name": "nvidia-curand-cu12", "sha256": "b32331d4f4df
       out=$(printf 'refs/heads/topic %s refs/heads/topic %s\n' "$head" "$base" |
         SCRUB_PATTERNS_FILE="$cf" BASH_ENV="$fault_env" bash "$SELF" origin "$destination" 2>&1)
       rc=$?
+      # Long diagnostics exposed an early-exiting matcher/SIGPIPE race in CI.
+      if [ "$arm" = message_address ]; then
+        out="$out$(printf '%131072s' '')"
+      fi
       want=1
       needle='10.255.255.1'
       case "$arm" in
@@ -793,7 +797,7 @@ PUBLIC_ARTIFACT_RECORD='  {"name": "nvidia-curand-cu12", "sha256": "b32331d4f4df
       esac
       case "$arm" in nested_wheel|nested_wheel_pair|nested_tar|nested_tar_pair|valid|other_repo|checksum|other_file|filename|filename_build|filename_long_version|tar|tar_underscore|path_version|message_version) want=0 ;; esac
       if { [ "$want" -eq 0 ] && [ "$rc" -eq 0 ]; } ||
-         { [ "$want" -ne 0 ] && [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q '✗ REFUSED' && printf '%s' "$out" | grep -F "$needle" >/dev/null; }; then
+         { [ "$want" -ne 0 ] && [ "$rc" -ne 0 ] && [[ "$out" == *'✗ REFUSED'* && "$out" == *"$needle"* ]]; }; then
         echo "ok   version/address context: $arm (hook_exit=$rc)"
       else
         echo "FAIL version/address context: $arm (rc=$rc) $out"
