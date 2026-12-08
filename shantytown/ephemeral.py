@@ -3773,6 +3773,13 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
         return 'kept (not git-backed): ' + str(dest)
     if dest.is_symlink():
         return f"kept (symlink): {dest}"
+    from .mini_dispatch import unmerged
+    binding = rec.get('mini') or {}
+    if unmerged(root, rec) and any(
+            Path(p).resolve() == dest.resolve() or dest.resolve() in Path(p).resolve().parents
+            for p in (binding.get('file'), binding.get('descriptor')) if p):
+        # The mini file is the only copy of proposals home has not admitted.
+        return f"kept (unmerged mini proposals): {dest}"
     common = git('-C', str(dest), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     source = git('-C', str(shared), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     branch = git('-C', str(dest), 'symbolic-ref', '--quiet', '--short', 'HEAD')

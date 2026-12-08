@@ -268,3 +268,173 @@ def proposal_instructions(rec):
     return ('\n\nMini mode: item edits and draft closes are LOCAL PROPOSALS. Use ' + command
             + ' for proposal exploration and edits. Controller dispatch, plate, inbox and stop '
               'remain home-authoritative. Do not merge or retire the mini yourself.\n')
+
+
+# Stranded-mini recovery. A job that dies before a clean stop leaves an open
+# home registration whose proposals home has not admitted; deleting or ignoring
+# it drops that work silently. Tend reuses settle() for the merge, and anything
+# it cannot prove merged is fenced with a recovery lease, given a durable hold
+# receipt and reported to the lead. Nothing here ever retires as "abandoned".
+
+def unmerged(root, rec):
+    """True unless this job's mini is proven retired, or it never had one."""
+    if not rec.get('mini'):
+        return False
+    try:
+        journal = json.loads((Path(root) / 'minis' / rec['name'] / 'journal.json').read_text())
+    except (OSError, ValueError, KeyError, TypeError):
+        return True     # An unreadable journal is UNKNOWN, never "nothing to keep".
+    return journal.get('phase') != 'retired'
+
+
+def _control(owner, name, verb, *args, run):
+    argv = ['quipu', 'mini', verb, '--owner', owner] + (['--name', name] if name else [])
+    result = run(argv + list(args), capture_output=True, text=True, timeout=60,
+                 env=home_environment())
+    try:
+        value = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        raise Refused(f'mini {verb} reply UNKNOWN: invalid JSON') from None
+    if not isinstance(value, dict):
+        raise Refused(f'mini {verb} reply UNKNOWN: invalid object')
+    return result.returncode, value
+
+
+def registrations(owner, *, run=None):
+    """Every registration for owner from one complete native listing.
+
+    A partial, truncated or foreign listing refuses: recovering from part of
+    the registry would read an unlisted stranded mini as absent.
+    """
+    code, value = _control(owner, None, 'list', run=run or subprocess.run)
+    listing = value.get('listing')
+    rows = listing.get('registrations') if isinstance(listing, dict) else None
+    if (code or value.get('outcome') != 'OK' or value.get('owner') != owner
+            or not isinstance(rows, list) or listing.get('schema') != 'quipu-mini-list/v1'
+            or listing.get('complete') is not True or listing.get('truncated') is not False
+            or type(listing.get('total')) is not int or listing['total'] != len(rows)):
+        raise Refused('mini listing incomplete, truncated or foreign; nothing recovered')
+    return rows
+
+
+def _held_rows(journal):
+    return {k: journal[k] for k in ('holds', 'rows', 'diagnostic') if journal.get(k) is not None}
+
+
+def _fence(root, owner, name, journal, *, run):
+    """Lease, then a durable hold receipt; the record stays in controller custody."""
+    path = Path(root) / 'minis' / name / 'recovery.json'
+    try:
+        record = json.loads(path.read_text())
+    except FileNotFoundError:
+        record = None
+    except (OSError, ValueError):
+        record = {}
+    if record and record.get('phase') == 'held':
+        return record
+    code, value = _control(owner, name, 'recover', run=run)
+    lease = value.get('recovery')
+    if (code or value.get('outcome') != 'OK' or not isinstance(lease, dict)
+            or lease.get('schema') != 'quipu-mini-recovery-lease/v1' or lease.get('name') != name
+            or not isinstance(lease.get('token'), str) or not lease['token']):
+        # Exit 44 is a fence another recoverer holds: theirs to finish, not ours.
+        return dict(phase='fenced-elsewhere' if code == 44 else 'unknown',
+                    diagnostic=str(value.get('error') or 'recovery lease refused or UNKNOWN')[:200])
+    # The token is a spent capability once held; persist only its evidence.
+    record = dict(schema='shantytown-mini-recovery/v1', name=name, phase='leased',
+                  lease=dict(principal=lease.get('principal'), expires_at=lease.get('expires_at')),
+                  journal_phase=(journal or {}).get('phase'), held=_held_rows(journal or {}))
+    _save(path, record)
+    code, value = _control(owner, name, 'hold', '--lease-token', lease['token'], run=run)
+    receipt = value.get('recovery')
+    if (code or value.get('outcome') != 'OK' or not isinstance(receipt, dict)
+            or receipt.get('schema') != 'quipu-mini-recovery-hold/v1' or receipt.get('name') != name):
+        record.update(phase='unknown', diagnostic='hold receipt refused or UNKNOWN')
+    else:
+        record.update(phase='held', receipt=receipt)
+    _save(path, record)
+    return record
+
+
+def recover(root, policy, *, live, report=None, run=None):
+    """Recover every open registration with no live owner; one finding each.
+
+    `live` is the set of job names whose owner may still write or settle.
+    `report(finding)` tells the lead and returns True once delivered; delivery
+    is recorded so a held mini is reported once, not on every tend pass.
+    """
+    settings = configuration(policy)
+    if not settings.get('enabled', False):
+        return []
+    from .ephemeral import is_ephemeral_name, run_lock
+    run = run or subprocess.run
+    owner, findings = settings['owner'], []
+    for row in registrations(owner, run=run):
+        entry = row.get('entry') if isinstance(row, dict) else None
+        name = entry.get('name') if isinstance(entry, dict) else None
+        if not isinstance(name, str) or row.get('state') == 'retired' or name in live:
+            continue
+        if not is_ephemeral_name(name):
+            # Another writer's registration: no journal here proves it is dead.
+            findings.append(dict(name=name[:128], outcome='foreign', state=row.get('state')))
+            continue
+        with run_lock(root, name):
+            findings.append(_recover_one(root, owner, name, row, run, report))
+    return findings
+
+
+def _recover_one(root, owner, name, row, run, report):
+    path = Path(root) / 'minis' / name / 'journal.json'
+    try:
+        journal = json.loads(path.read_text())
+    except FileNotFoundError:
+        journal = None
+    except (OSError, ValueError):
+        journal = {}
+    finding = dict(name=name, state=row.get('state'), item=(journal or {}).get('item'))
+    if journal and journal.get('phase') in ('active', 'merging', 'retiring'):
+        rec = dict(name=name, item=journal.get('item'),
+                   mini=dict(identity=journal.get('identity'), base=journal.get('base')))
+        try:
+            journal = settle(root, rec, run=run)
+        except (OSError, ValueError, KeyError, TypeError, Refused, subprocess.SubprocessError) as error:
+            journal = dict(journal, phase='unknown', diagnostic=type(error).__name__)
+        if journal.get('phase') == 'retired':
+            return dict(finding, outcome='retired',
+                        merge_id=(journal.get('receipt') or {}).get('merge_id'))
+    try:
+        record = _fence(root, owner, name, journal, run=run)
+    except (OSError, ValueError, Refused, subprocess.SubprocessError) as error:
+        record = dict(phase='unknown', diagnostic=type(error).__name__)
+    finding.update(outcome='held' if record.get('phase') == 'held' else record.get('phase', 'unknown'),
+                   journal='missing' if journal is None else (journal or {}).get('phase', 'unreadable'),
+                   held=_held_rows(journal or {}))
+    if record.get('diagnostic'):
+        finding['diagnostic'] = record['diagnostic']
+    if finding['outcome'] == 'fenced-elsewhere' or report is None or record.get('reported_at'):
+        return finding
+    try:
+        delivered = report(finding)
+    except Exception:  # noqa: BLE001 — undelivered stays unmarked and is retried next pass
+        delivered = False
+    finding['reported'] = bool(delivered)
+    if delivered and record.get('schema'):
+        record['reported_at'] = datetime.now(timezone.utc).isoformat()
+        _save(Path(root) / 'minis' / name / 'recovery.json', record)
+    return finding
+
+
+def finding_text(finding):
+    if finding['outcome'] == 'retired':
+        return f"stranded mini {finding['name']} merged and retired (merge {finding.get('merge_id')})"
+    if finding['outcome'] == 'foreign':
+        return f"open mini {finding['name']} is not an ephemeral job's; left untouched"
+    text = (f"stranded mini {finding['name']} ({finding.get('item') or 'item UNKNOWN'}): "
+            f"{finding['outcome']}; journal {finding.get('journal')}. Proposals are NOT admitted; "
+            "the mini file and journal are retained. Decide recovery into the merge path or an "
+            "explicitly authorized abandonment.")
+    if finding.get('diagnostic'):
+        text += f" Diagnostic: {finding['diagnostic']}."
+    if finding.get('held'):
+        text += ' Held rows: ' + json.dumps(finding['held'], sort_keys=True)
+    return text
