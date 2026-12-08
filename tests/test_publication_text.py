@@ -717,6 +717,11 @@ def test_secret_controls_apply_at_every_visibility(publication_policy, public, s
               'digest': 'ab' * 32, 'configured': 'synthetic-sensitive-value'}
     with (publication_policy / 'shantytown.toml').open('a') as stream:
         stream.write("credential = 'synthetic-sensitive-value'\n")
+    if secret == 'configured' and not public:
+        # Configured classes name estate-internal detail; internal targets
+        # skip them. Built-in credential classes are the cross-target guard.
+        guard.scan([('added lines', values[secret])], public=public)
+        return
     with pytest.raises(guard.Refused):
         guard.scan([('added lines', values[secret])], public=public)
 
@@ -836,3 +841,48 @@ def test_vector_in_commit_message_still_refused():
         return 'test: vector ' + 'ab' * 32 + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
     with pytest.raises(guard.Refused, match='commit 1: digest at'):
         guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+_DEPLOYED_KINDS = {
+    'tracker-id': ('example-private123', r'\bexample-[a-z0-9]+\b'),
+    'internal-host': ('node.example.test', r'\b[a-z0-9.-]+\.example\.test\b'),
+    'fleet-path': ('/fleet/example/repo', r'/fleet/example(?=/|\b)'),
+    'host-name': ('saturnine', r'\bsaturnine\b'),
+    # A class name no code knows about: the guard must not depend on a list.
+    'brand-new-kind': ('zq-unlisted-zq', r'zq-unlisted-zq'),
+}
+
+
+@pytest.fixture
+def deployed_denylist(publication_policy):
+    (publication_policy / "shantytown.toml").write_text(
+        "[publication.denylist]\n" + "".join(
+            f"{kind} = '{pattern}'\n" for kind, (_, pattern) in _DEPLOYED_KINDS.items()))
+    return publication_policy
+
+
+@pytest.mark.parametrize('kind', sorted(_DEPLOYED_KINDS))
+def test_internal_target_skips_every_configured_kind(deployed_denylist, kind):
+    text = 'safe\n' + _DEPLOYED_KINDS[kind][0]
+    assert guard.findings([('PR body', text)], public=False) == []
+    guard.scan([('PR body', text)], public=False)
+
+
+@pytest.mark.parametrize('kind', sorted(_DEPLOYED_KINDS))
+def test_public_target_refuses_every_configured_kind(deployed_denylist, kind):
+    text = 'safe\n' + _DEPLOYED_KINDS[kind][0]
+    with pytest.raises(guard.Refused) as error:
+        guard.scan([('PR body', text)], public=True)
+    assert 'configured-' + kind + ' at 2:1' in str(error.value)
+    assert _DEPLOYED_KINDS[kind][0] not in str(error.value)
+
+
+@pytest.mark.parametrize('text,kind', [
+    ('ghp_' + 'A1b2' * 9, 'token'), ('a1' * 32, 'digest'),
+    ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private-key'),
+])
+def test_internal_target_still_refuses_builtin_classes(deployed_denylist, text, kind):
+    with pytest.raises(guard.Refused) as error:
+        guard.scan([('PR body', 'safe\n' + text)], public=False)
+    assert kind + ' at 2:1' in str(error.value)
+    assert text not in str(error.value)
