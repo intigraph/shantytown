@@ -996,7 +996,12 @@ Illegal steps are refused in st before any signer is asked, and again by
 shuttle. The run is recorded on the ledger as `shuttle_run` (definition,
 state, steps, signer, last error). Ordinary ledger updates preserve the persisted
 run; only the serialized run helpers replace it, so stale spawn or teardown
-snapshots cannot erase a run or regress its signed steps.
+snapshots cannot erase a run or regress its signed steps. A report stores each
+ending step as soon as shuttle signs it, and teardown ends the run again on the
+recorded result after the pane is gone: a report killed mid-ending used to leave
+the ledger at `claimed` while shuttle had already signed `work`. Before ending,
+st adopts shuttle's own `status` when the ledger lags it (`resynced_from` names
+the state it caught up from), so a step shuttle already holds is never re-signed.
 Recording never blocks a job: a host with no
 `shuttle`, no administrator, or a refused step still launches, reports and
 tears down, and the entry says why it has no run. That holds for ANY failure,

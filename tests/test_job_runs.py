@@ -201,6 +201,20 @@ def test_registered_key_signer_surfaces_a_refusal():
         jr.RegisteredKeySigner(identity="sattler", run=run).advance("r", "claim")
 
 
+def test_registered_key_signer_reads_shuttle_status():
+    def run(argv, **kw):
+        out = "eph-task-abc123\tst-ephemeral-task-v1\tworked\topen\t2 events\n"
+        return subprocess.CompletedProcess(argv, 0, out, "")
+    assert jr.RegisteredKeySigner(identity="sattler", run=run).status("eph-task-abc123") == "worked"
+
+
+def test_registered_key_signer_refuses_an_unreadable_status():
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, "other-run\tdef\tworked\n", "")
+    with pytest.raises(jr.RunRefused, match="unreadable"):
+        jr.RegisteredKeySigner(identity="sattler", run=run).status("eph-task-abc123")
+
+
 def test_each_shuttle_call_is_bounded_and_the_signer_has_a_total_budget():
     t = [0.0]
     timeouts = []

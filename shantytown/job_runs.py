@@ -199,6 +199,13 @@ class RegisteredKeySigner:
     def verify(self, run: str) -> str:
         return self._call("verify", run)
 
+    def status(self, run: str) -> str:
+        """Shuttle's own folded state for `run` (`run<TAB>def<TAB>state<TAB>...`)."""
+        fields = self._call("status", run).splitlines()[-1].split("\t")
+        if len(fields) < 3 or fields[0] != run:
+            raise RunRefused(f"unreadable shuttle status for {run}")
+        return fields[2]
+
 
 def signer_for(rec: dict) -> Signer | None:
     """The configured signer for a job, or None when job runs are off.
@@ -278,6 +285,10 @@ def step(rec: dict, name: str, signer: Signer | None) -> dict:
         rec['shuttle_run'] = entry
         raise
     if signer is None:
+        # Recorded, not only raised: an ending that silently stopped here left
+        # ledgers at `claimed` with no error, indistinguishable from a cut-off.
+        entry["error"] = f"{name} refused: no signer configured"
+        rec["shuttle_run"] = entry
         raise RunRefused("no signer configured")
     try:
         signer.advance(entry["run"], name)
@@ -292,9 +303,52 @@ def step(rec: dict, name: str, signer: Signer | None) -> dict:
     return entry
 
 
-def end(rec: dict, verdict: str, signer: Signer | None) -> dict:
+def _path_between(defn: dict, start: str, goal: str) -> list[str] | None:
+    """The steps from `start` to `goal` along the definition's edges, if any."""
+    frontier, seen = [(start, [])], {start}
+    while frontier:
+        state, path = frontier.pop(0)
+        if state == goal:
+            return path
+        for t in defn["transitions"]:
+            if t["from"] == state and t["to"] not in seen:
+                seen.add(t["to"])
+                frontier.append((t["to"], [*path, t["step"]]))
+    return None
+
+
+def resync(rec: dict, defn: dict, signer: Signer | None) -> None:
+    """Adopt shuttle's state when the ledger lags it.
+
+    The reporting process can be killed after shuttle signed a step and before
+    the ledger stored it; live ledgers sat at `claimed` while shuttle said
+    `worked` or `reported`, and re-signing `work` from the ledger's stale state
+    is refused by shuttle. Shuttle owns the truth, so a lagging entry catches
+    up along the definition's own edges. A signer without `status`, a read
+    failure or a state the edges cannot reach leaves the entry untouched.
+    """
+    entry = _entry(rec)
+    status = getattr(signer, "status", None)
+    if status is None or entry["state"] in defn["terminal"]:
+        return
+    try:
+        actual = status(entry["run"])
+    except RunRefused:
+        return
+    path = _path_between(defn, entry["state"], actual)
+    if not path:
+        return
+    entry["resynced_from"] = entry["state"]
+    entry["state"] = actual
+    entry["steps"] = [*entry.get("steps", []), *path]
+    rec["shuttle_run"] = entry
+
+
+def end(rec: dict, verdict: str, signer: Signer | None, on_step=None) -> dict:
     """Walk the run to a terminal state for this result. Stops at the first
-    refusal and leaves it on the entry; never raises (the job must still end)."""
+    refusal and leaves it on the entry; never raises (the job must still end).
+    `on_step(entry)` is called after each signed step so the caller can store
+    it at once: one store at the very end lost every step of a killed ending."""
     entry = _entry(rec)
     if not entry.get("state"):
         return entry
@@ -304,6 +358,10 @@ def end(rec: dict, verdict: str, signer: Signer | None) -> dict:
         entry["error"] = f"end refused: {e}"
         rec["shuttle_run"] = entry
         return entry
+    resync(rec, defn, signer)
+    entry = _entry(rec)
+    if on_step is not None and "resynced_from" in entry:
+        on_step(entry)
     # No job step reports "I opened a PR" to st yet, so a task's ending never
     # claims `open-pr` on the job's say-so; the edge exists for that wiring.
     for name in ending_steps(defn, entry["state"], verdict):
@@ -311,4 +369,6 @@ def end(rec: dict, verdict: str, signer: Signer | None) -> dict:
             step(rec, name, signer)
         except RunRefused:
             break
+        if on_step is not None:
+            on_step(_entry(rec))
     return _entry(rec)

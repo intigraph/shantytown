@@ -601,6 +601,11 @@ when its exact position in the committed post-image is the expected argument
 of that complete assertion. Unreadable post-images grant no exception. These
 exceptions do not apply to commit messages or PR metadata; other assignments,
 prose, comments and configured denylist matches still refuse.
+Added lines in a file under a directory named `tests` (at any depth, such as
+`tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
+so shared SHA-256 test vectors can publish. The same value in any other file, a
+commit message or PR metadata still refuses, and credential, private-key and
+configured denylist classes still apply under `tests`.
 Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
 SHA-256 line hashes. The committed document must have exactly `version: 1` and
 `files`, whose relative paths contain `reason` and `lines` hash/count mappings.

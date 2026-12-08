@@ -382,3 +382,16 @@ The standalone Seeds default still uses its documented two-week window unless
 bound. It creates no graph, changes no configuration and archives no messages.
 This source fix alone does not authorize the production storage flip or satisfy
 the later 24-hour no-new-inbox-seeds acceptance check.
+
+### Counted inbox compatibility
+
+The message window reader probes `sd msg inbox --help` before using the native
+counted unread page. It retains the native total and `has_more` independently
+of the returned rows. Counts and bounded oldest-first views can use that page;
+exhaustive reads and newest-first views enumerate when the page is incomplete.
+The configured message TTL remains owned by `sd`. Legacy seed mail still joins
+the view until `legacy_read` is disabled. Counted snapshots retain the fresh
+watermark checks and have separate cache identities from exhaustive snapshots.
+Older binaries and native HTTP 408 query timeouts use the existing message list
+path; other failures and malformed pages remain UNKNOWN. This adapter does not
+establish a performance improvement while the native query can time out.

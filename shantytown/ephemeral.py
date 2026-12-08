@@ -3342,7 +3342,8 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
             rec = read(root, name)
             if rec is None or not (rec.get("shuttle_run") or {}).get("state"):
                 return None
-            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec))
+            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec),
+                                 on_step=lambda e: _store_run(root, name, e))
             _store_run(root, name, entry)
             return entry
     return _run_guarded(root, name, "end", go)
@@ -3904,6 +3905,13 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    # The report ends the run from inside the job's pane, after the result is
+    # recorded; a pane killed mid-ending left the run open (ledger `claimed`,
+    # shuttle `worked`). With the pane gone nothing else can race it, so end it
+    # again on the recorded result. run_end is a no-op for a terminal run.
+    ended = read(root, name) or rec
+    if ended.get("result") and (ended.get("shuttle_run") or {}).get("state"):
+        run_end(root, name, ended["result"]["verdict"])
     # A provisioner may have held the ledger lock while the pane was killed.
     # Re-read AFTER that lock is released: never overwrite its new destinations
     # with the stale spawn record read at the beginning of teardown.
