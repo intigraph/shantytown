@@ -113,6 +113,10 @@ So something looks. A `PreToolUse` hook runs before every **acting** tool call (
 | still empty after 12 acting calls **and** 10 minutes | **escalate once** to `reports_to` (`route_stop` picks it) |
 | something lands on the hook | the record **resets** — a later stretch gets the full ladder again |
 
+For ephemeral jobs, an item bound to an active spawn receipt also counts as work on the hook,
+even when the item's assignee remains the lead. Finished or unbound jobs still use the ordinary
+assignment check; unreadable spawn receipts leave the verdict unknown and silent.
+
 Four rules make it a governance signal rather than noise:
 
 - **It is a nudge, never a block.** Untracked work is sometimes legitimate — setup, orientation, a

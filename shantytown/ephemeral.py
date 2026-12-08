@@ -2330,8 +2330,10 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
    Read through `st agent spawn --read pr|pr-comments|review-comments|reviews`, `--read ci-runs --read-id <exact-full-PR-head-SHA>` for bounded run/job discovery, then `--read commit|ci-run|ci-log --read-id <id>`
    (inline review comments are `review-comments`); direct `gh api` is forbidden.
-2. Work ONLY in your own source worktree. Fetch the PR head and merge it into your own
-   branch, then merge the current base branch to resolve conflicts; never rebase or force-push.
+2. Work ONLY in your own source worktree, already at the leased PR head. Fetch origin
+   and merge the current base branch into this branch to resolve conflicts; never rebase or force-push.
+   Resolve conflicted paths by editing them or with `git restore --ours --worktree -- <paths>`
+   (or `--theirs`), then `git add` and commit the merge. Do not switch branches.
    Fix red checks and address standing change requests. Run focused tests before publishing.
 3. Publish the tested commit to the EXISTING PR with:
      st agent spawn --publish --head <full tested commit SHA>
@@ -2512,9 +2514,14 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "The controller has already checked out that head before provisioning. "
-                   "Do not switch or check out another head: head-move-needs-controller; "
-                   "report blocked for a fresh controller launch if a head move is needed. "
+                   "Do not switch or check out another head: head-move-needs-controller. "
+                   "You may fetch origin and merge the current base branch into this branch, "
+                   "resolve conflicts, and commit a descendant of the leased PR head. "
+                   "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
+                   "(or `--theirs`), then `git add` and commit; no branch switch is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
+    from .mini_dispatch import proposal_instructions
+    source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
     if rec['job'] == 'task' and rec.get('task_publish_first', True):
         metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
@@ -2616,17 +2623,36 @@ _CTX_LEFT = re.compile(r"(\d{1,3})% left")
 EMPTY, OURS, PARTIAL, FOREIGN, UNSEEN = "empty", "ours", "partial", "foreign", "unseen"
 
 
+#: Rows of scrollback a delivery capture reads at minimum.
+COMPOSER_HISTORY = 200
+
+
+def composer_history(text: str, width: int = 80) -> int:
+    """Scrollback rows a delivery capture needs to keep the composer's prompt row.
+
+    Claude Code 2.1.337 no longer folds st's chunked typing into a
+    `[Pasted text #1 +N lines]` token, so a long job fills the composer row by
+    row. At st's 80 columns a startup job wraps to about 200 rows. A fixed
+    200-row capture then lost the prompt glyph above its top, every look read
+    UNSEEN, and Enter was withheld on a box holding exactly the job. 
+    Size the capture to the job's wrapped height plus margin, bounded."""
+    usable = max(20, width - 4)
+    rows = sum(max(1, -(-len(line) // usable)) for line in text.splitlines() or [""])
+    return max(COMPOSER_HISTORY, min(rows + 60, 4000))
+
+
 def _composer(screen: str):
     """(raw prompt line, plain body lines, plain lines above) of the LAST
     composer frame on screen, or None. A frame is a line opening with the
     prompt glyph and closed by a border row below it; transcript echoes of
-    earlier messages carry the glyph but no border under them."""
+    earlier messages carry the glyph but no border under them. The whole
+    capture is scanned: its height is the caller's bound (composer_history)."""
     from .triage import strip_attrs
     raw = screen.splitlines()
     while raw and not strip_attrs(raw[-1]).strip():
         raw.pop()
     plain = [strip_attrs(line) for line in raw]
-    for i in range(len(plain) - 1, max(-1, len(plain) - 200), -1):
+    for i in range(len(plain) - 1, -1, -1):
         if not plain[i].lstrip().startswith(_PROMPT):
             continue
         body = []
@@ -3316,7 +3342,8 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
             rec = read(root, name)
             if rec is None or not (rec.get("shuttle_run") or {}).get("state"):
                 return None
-            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec))
+            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec),
+                                 on_step=lambda e: _store_run(root, name, e))
             _store_run(root, name, entry)
             return entry
     return _run_guarded(root, name, "end", go)
@@ -3424,6 +3451,8 @@ def report_head(rec: dict) -> str:
 def report_text(rec: dict) -> str:
     r = rec["result"]
     text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    if mini := rec.get('mini_outcome'):
+        text += '\n\nMini lifecycle: ' + json.dumps(mini, sort_keys=True)
     if diagnostic := rec.get('exit_diagnostics'):
         text += (f"\n\nExit observation: {diagnostic['state']}; "
                  f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
@@ -3745,6 +3774,13 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
         return 'kept (not git-backed): ' + str(dest)
     if dest.is_symlink():
         return f"kept (symlink): {dest}"
+    from .mini_dispatch import unmerged
+    binding = rec.get('mini') or {}
+    if unmerged(root, rec) and any(
+            Path(p).resolve() == dest.resolve() or dest.resolve() in Path(p).resolve().parents
+            for p in (binding.get('file'), binding.get('descriptor')) if p):
+        # The mini file is the only copy of proposals home has not admitted.
+        return f"kept (unmerged mini proposals): {dest}"
     common = git('-C', str(dest), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     source = git('-C', str(shared), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     branch = git('-C', str(dest), 'symbolic-ref', '--quiet', '--short', 'HEAD')
@@ -3869,6 +3905,13 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    # The report ends the run from inside the job's pane, after the result is
+    # recorded; a pane killed mid-ending left the run open (ledger `claimed`,
+    # shuttle `worked`). With the pane gone nothing else can race it, so end it
+    # again on the recorded result. run_end is a no-op for a terminal run.
+    ended = read(root, name) or rec
+    if ended.get("result") and (ended.get("shuttle_run") or {}).get("state"):
+        run_end(root, name, ended["result"]["verdict"])
     # A provisioner may have held the ledger lock while the pane was killed.
     # Re-read AFTER that lock is released: never overwrite its new destinations
     # with the stale spawn record read at the beginning of teardown.
@@ -3942,6 +3985,21 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
            assignee_of=None) -> tuple[dict, list[str]]:
+    from .mini_dispatch import settle
+    with run_lock(root, name):
+        current = read(root, name)
+        if current and current.get('mini') and current.get('result') is None:
+            try:
+                outcome = settle(root, current)
+                current['mini_outcome'] = outcome
+            except (OSError, ValueError, KeyError, TypeError, Refused) as error:
+                outcome = {'phase': 'unknown', 'diagnostic': type(error).__name__}
+                current['mini_outcome'] = outcome
+            with lock(root):
+                write(root, current)
+            summary += '\nMini lifecycle: ' + outcome['phase']
+            if outcome['phase'] != 'retired':
+                verdict = 'blocked'
     from .publication_receipt import merge
     try:
         if note := merge(root, name):
@@ -3956,10 +4014,21 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 and current.get('job') == 'task' and current.get('workspace')):
             from .forge_lifecycle import api
             from .pr_preflight import github
-            def request(*args, **kwargs):
-                return api(current, github)(*args, **kwargs)
+            from contextlib import contextmanager
+            @contextmanager
+            def request():
+                from .credentials import delivery_environment
+                from .job_forgejo_auth import environment
+                env = environment(root, current, environ={**os.environ, **policy.env})
+                # Explicit delivery supersedes legacy resolution, as at launch.
+                if any('jobs' in row['to'] and row['name'] in
+                       {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
+                       for row in policy.credentials):
+                    env.pop('SHANTY_FORGE_AUTH_ERROR', None)
+                with delivery_environment(root, 'jobs', environ=env) as delivered:
+                    yield api(current, github, environ=delivered)
             try:
-                if note := task_checkpoint.preserve(root, current, api=request):
+                if note := task_checkpoint.preserve(root, current, api_context=request):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__

@@ -23,6 +23,110 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.37.3](https://github.com/intigraph/shantytown/compare/v0.37.2...v0.37.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* **publication:** skip every configured denylist class on internal targets ([#1138](https://github.com/intigraph/shantytown/issues/1138)) ([64954e0](https://github.com/intigraph/shantytown/commit/64954e0749ea10ad23275ed44d2bafbeb4097be6))
+
+## [0.37.2](https://github.com/intigraph/shantytown/compare/v0.37.1...v0.37.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **inbox:** read counted native inbox pages with a compatible fallback ([#1117](https://github.com/intigraph/shantytown/issues/1117)) ([4c97ee4](https://github.com/intigraph/shantytown/commit/4c97ee435e7a8406884b84596f21bc5be81ea481))
+* **publication:** admit sha256 test vectors in added lines under tests/ ([0cfbee0](https://github.com/intigraph/shantytown/commit/0cfbee0dc8115c50a41205760382b55649fb3996))
+* **publication:** admit sha256 test vectors under tests/ only ([#1136](https://github.com/intigraph/shantytown/issues/1136)) ([0cfbee0](https://github.com/intigraph/shantytown/commit/0cfbee0dc8115c50a41205760382b55649fb3996))
+
+## [0.37.1](https://github.com/intigraph/shantytown/compare/v0.37.0...v0.37.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **ephemeral:** end a job's Shuttle run even when its report is cut off ([58c7868](https://github.com/intigraph/shantytown/commit/58c7868b2f4378bcd8b067ef6b129f78deb01782))
+* **runs:** persist each signed ending step and finish the run at teardown ([#1134](https://github.com/intigraph/shantytown/issues/1134)) ([58c7868](https://github.com/intigraph/shantytown/commit/58c7868b2f4378bcd8b067ef6b129f78deb01782))
+
+## [0.37.0](https://github.com/intigraph/shantytown/compare/v0.36.0...v0.37.0) (2026-12-08)
+
+
+### Features
+
+* **tend:** recover stranded mini stores (merge, or hold and report) ([#1129](https://github.com/intigraph/shantytown/issues/1129)) ([f28ce10](https://github.com/intigraph/shantytown/commit/f28ce104492e898a60ba38ddfd63a55ef1ad8da1))
+
+
+### Bug Fixes
+
+* **publication:** treat Forgejo repositories as internal unless configured public ([#1130](https://github.com/intigraph/shantytown/issues/1130)) ([4afb91a](https://github.com/intigraph/shantytown/commit/4afb91aca6c25910ec37353c4e39f23789a3f593))
+* **publication:** treat Forgejo repositories as internal unless declared public ([4afb91a](https://github.com/intigraph/shantytown/commit/4afb91aca6c25910ec37353c4e39f23789a3f593))
+
+## [0.36.0](https://github.com/intigraph/shantytown/compare/v0.35.2...v0.36.0) (2026-12-08)
+
+
+### Features
+
+* **dream:** queue next-sprint proposals at lead stops ([#1125](https://github.com/intigraph/shantytown/issues/1125)) ([553b3db](https://github.com/intigraph/shantytown/commit/553b3db2595a42b0c5207a2b88e501d639681272))
+
+
+### Bug Fixes
+
+* **spawn:** start fresh when a resumed draft PR has already landed ([#1126](https://github.com/intigraph/shantytown/issues/1126)) ([b3336a9](https://github.com/intigraph/shantytown/commit/b3336a9c55764f6d926b6922b6dfd35df0a96cde))
+
+## [0.35.2](https://github.com/intigraph/shantytown/compare/v0.35.1...v0.35.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **ephemeral:** size the delivery capture to the job so long Claude jobs are seen ([#1123](https://github.com/intigraph/shantytown/issues/1123)) ([6f26ef5](https://github.com/intigraph/shantytown/commit/6f26ef58555a7d82667a93a1be3303dd84978d98))
+
+## [0.35.1](https://github.com/intigraph/shantytown/compare/v0.35.0...v0.35.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **ci:** bind Forgejo reads to repository and current head ([#1120](https://github.com/intigraph/shantytown/issues/1120)) ([d454f60](https://github.com/intigraph/shantytown/commit/d454f60dd9d13c45df3c9a53a5387301a7427368))
+* **landing:** clarify conflict repair and bind attended approvals ([#1119](https://github.com/intigraph/shantytown/issues/1119)) ([40c4277](https://github.com/intigraph/shantytown/commit/40c42778ac6860bd240d2f1ab137ba6dd13e7779))
+
+
+### Tests
+
+* **codex:** capture hung readiness process from parent ([#1118](https://github.com/intigraph/shantytown/issues/1118)) ([22fcf6f](https://github.com/intigraph/shantytown/commit/22fcf6f953f1840a46d57887895ada9428b764cb))
+
+## [0.35.0](https://github.com/intigraph/shantytown/compare/v0.34.0...v0.35.0) (2026-12-07)
+
+
+### Features
+
+* **dispatch:** mini-Quipu lifecycle for ephemeral jobs, default off ([#1111](https://github.com/intigraph/shantytown/issues/1111)) ([6a887a4](https://github.com/intigraph/shantytown/commit/6a887a4487164937fb1641cae975f7dc0aa174e4))
+
+
+### Bug Fixes
+
+* **governance:** count active spawn bindings as tracked work ([af3f33c](https://github.com/intigraph/shantytown/commit/af3f33c0cff44107aff1998b4720062e02694f0c))
+* **governance:** recognize spawn-bound work in tracking checks ([#1042](https://github.com/intigraph/shantytown/issues/1042)) ([af3f33c](https://github.com/intigraph/shantytown/commit/af3f33c0cff44107aff1998b4720062e02694f0c))
+* **publication:** deliver declared job credentials at controller finish ([#1108](https://github.com/intigraph/shantytown/issues/1108)) ([845ff7e](https://github.com/intigraph/shantytown/commit/845ff7e04d94988ef835d9b5227ba3e423ada612))
+* **publication:** separate visibility hygiene from credential checks ([#1116](https://github.com/intigraph/shantytown/issues/1116)) ([7d75abd](https://github.com/intigraph/shantytown/commit/7d75abdf3f5df0bf90cf86f4f9213d206972650b))
+* **publish:** resolve job branches with slashes in the GitHub preflight ([#1112](https://github.com/intigraph/shantytown/issues/1112)) ([4dc5423](https://github.com/intigraph/shantytown/commit/4dc542328ad296b674ebe338aeb7ed51ea1dd83e))
+* **spawn:** prove PR head binding from repository identity ([#1115](https://github.com/intigraph/shantytown/issues/1115)) ([6e070f5](https://github.com/intigraph/shantytown/commit/6e070f5b817c88ea5a9534a9e6e2796ffb8fb216))
+* **workflow:** refuse ambiguous latest focus observations ([#1059](https://github.com/intigraph/shantytown/issues/1059)) ([ccfe03a](https://github.com/intigraph/shantytown/commit/ccfe03a3bbe589c9cb73acf44a3af2115a93fc25))
+
+
+### Tests
+
+* **deadlines:** assert bounded waits and process cleanup ([#1114](https://github.com/intigraph/shantytown/issues/1114)) ([5b362ec](https://github.com/intigraph/shantytown/commit/5b362ecee0c5db267a08c771e64bfc56e70aecd3))
+
+## [0.34.0](https://github.com/intigraph/shantytown/compare/v0.33.3...v0.34.0) (2026-12-07)
+
+
+### Features
+
+* **ci:** admit PR-bound Forgejo run and log reads ([#1105](https://github.com/intigraph/shantytown/issues/1105)) ([cd370ba](https://github.com/intigraph/shantytown/commit/cd370baa9574e9979029ab7679f2de0286c7e778))
+
+
+### Bug Fixes
+
+* **publication:** retain task binding and native forge adapters ([#1109](https://github.com/intigraph/shantytown/issues/1109)) ([6f5b817](https://github.com/intigraph/shantytown/commit/6f5b81772bf2a5acdf76340500061d4ca24fb6cd))
+
 ## [0.33.3](https://github.com/intigraph/shantytown/compare/v0.33.2...v0.33.3) (2026-12-07)
 
 

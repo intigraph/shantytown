@@ -45,7 +45,7 @@ def test_forgejo_own_pr_reads(job):
                trigger_event='pull_request', is_fork_pull_request=False)
     responses = {
         'repos/owner/repo/pulls/7': pull(),
-        'repos/owner/repo/actions/runs/1': run,
+        f'repos/owner/repo/actions/runs?head_sha={SHA}&limit=50&page=1': {'workflow_runs': [run]},
         'repos/owner/repo/actions/tasks?limit=50&page=1': {
             'workflow_runs': [dict(id=2, run_number=1, head_sha=SHA,
                                    name='tests', status='failure')],
@@ -232,11 +232,11 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
         assert path == 'repos/owner/repo/pulls/7'
         return info
     if forge == 'forgejo':
-        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host: request)
+        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: request)
         monkeypatch.setattr(cli, '_gh_json', lambda *a: pytest.fail('GitHub API called'))
     else:
         monkeypatch.setattr(cli, '_gh_json', request)
-        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host: pytest.fail('Forgejo API called'))
+        monkeypatch.setattr(lifecycle, 'ForgejoAPI', lambda host, **kwargs: pytest.fail('Forgejo API called'))
     monkeypatch.setattr(cli, '_spawn_canonical_repo', lambda repo: repo)
     monkeypatch.setattr(cli, '_spawn_item_context', lambda *a: '')
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
@@ -296,3 +296,36 @@ def test_configured_forge_checkout_mismatch_refuses(monkeypatch, tmp_path):
 def test_lifecycle_unknown_forge_refuses_before_transport():
     with pytest.raises(eph.Refused, match='unknown job forge'):
         lifecycle.api({'forge': 'unknown'}, lambda path: pytest.fail('GitHub called'))
+
+
+@pytest.mark.parametrize('kind', job_reads.KINDS)
+def test_cli_admits_every_job_read_kind(kind):
+    # Forgejo review jobs are told to read pr-diff, pr-commits and pr-status;
+    # a parser that rejects any job read leaves the reviewer blind.
+    assert cli._parse_args(['agent', 'spawn', '--read', kind]).read == kind
+
+
+def test_cli_still_refuses_unknown_read_kind():
+    with pytest.raises(SystemExit):
+        cli._parse_args(['agent', 'spawn', '--read', 'pr-everything'])
+
+
+def test_landing_dry_run_is_admitted_by_the_drain(store, monkeypatch, tmp_path, capsys):
+    from test_ephemeral import _st
+    from shantytown import pr_triage
+    root, _, _ = store
+    stream = tmp_path / 'events.jsonl'
+    stream.write_text(json.dumps(event()) + '\n')
+    status = dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+    real = lifecycle.land
+    monkeypatch.setattr(pr_triage, 'discover', lambda events, **kwargs: ([], []))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: pull())
+    monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a, **k: pytest.fail('GitHub landing'))
+    monkeypatch.setattr(lifecycle, 'land', lambda *a, **k: real(
+        *a, **k, request=lambda path: status if path.endswith('/status') else pull(),
+        run=lambda *a, **k: pytest.fail('dry run executed the helper')))
+    assert _st(root, '--drain-events', str(stream), '--dry-run') == cli.OK
+    out = capsys.readouterr().out
+    assert 'would land forge owner/repo#7' in out
+    assert 'would admit 1' in out and 'pending 0' in out
+    assert pe.settled(root) == {}

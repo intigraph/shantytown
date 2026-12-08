@@ -62,7 +62,7 @@ def test_log_success(bound, monkeypatch):
 @pytest.mark.parametrize('field,value', [
     ('id', 35), ('commit_sha', 'b' * 40), ('prettyref', '#8'),
     ('is_fork_pull_request', True), ('is_fork_pull_request', None),
-    ('repository', {'full_name': 'other/repo'}), ('trigger_event', 'push'),
+    ('repository', {'full_name': 'other/repo'}), ('trigger_event', 'schedule'),
     ('index_in_repo', '9'), ('index_in_repo', True),
 ])
 def test_run_binding_refused(bound, monkeypatch, kind, identifier, field, value):
@@ -106,7 +106,7 @@ def test_head_moved(bound, kind, identifier):
 @pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12')])
 def test_exhausted_tasks_unknown(bound, monkeypatch, kind, identifier):
     rec, responses, _, request = bound
-    monkeypatch.setattr(reads, 'CI_MAX_PAGES', 1)
+    monkeypatch.setattr(reads, 'FORGE_TASK_MAX_PAGES', 1)
     responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
         dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)], total=51)
     with pytest.raises(eph.Refused, match='bound exhausted; response UNKNOWN'):
@@ -115,7 +115,7 @@ def test_exhausted_tasks_unknown(bound, monkeypatch, kind, identifier):
 
 def test_task_page_order_malformed(bound, monkeypatch):
     rec, responses, _, request = bound
-    monkeypatch.setattr(reads, 'CI_MAX_PAGES', 2)
+    monkeypatch.setattr(reads, 'FORGE_TASK_MAX_PAGES', 2)
     responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page([
         dict(id=100-i, run_number=10, head_sha=SHA) for i in range(50)], total=51)
     responses[f'{PREFIX}/actions/tasks?limit=50&page=2'] = task_page([dict(id=50, run_number=9, head_sha=SHA), dict(id=51, run_number=9, head_sha=SHA)], total=52)
@@ -278,7 +278,7 @@ def test_run_scan_interleaved_rerun(bound):
 
 def test_run_scan_interleaved_rerun_partial(bound, monkeypatch):
     rec, responses, _, request = bound
-    monkeypatch.setattr(reads, 'CI_MAX_PAGES', 1)
+    monkeypatch.setattr(reads, 'FORGE_TASK_MAX_PAGES', 1)
     tasks = [dict(id=100-i, run_number=9, head_sha=SHA) for i in range(49)]
     tasks.append(dict(id=51, run_number=8, head_sha=SHA))
     responses[f'{PREFIX}/actions/tasks?limit=50&page=1'] = task_page(tasks, total=51)
@@ -313,3 +313,38 @@ def test_task_scan_decreasing_total_refused(bound):
         dict(id=50, run_number=9, head_sha=SHA)], total=51)
     with pytest.raises(eph.Refused, match='tasks malformed; response UNKNOWN'):
         reads.read(rec, 'ci-run', '34', request=request)
+
+
+@pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12')])
+@pytest.mark.parametrize('older_pages', [3, 7])
+def test_internal_push_log_beyond_recent_tasks(bound, monkeypatch, kind, identifier, older_pages):
+    rec, responses, calls, request = bound
+    run = responses[f'{PREFIX}/actions/runs/34']
+    run.update(trigger_event='push', event='push', prettyref='feature')
+    for page in range(1, older_pages + 2):
+        tasks = ([dict(id=12 + (older_pages - page + 2) * 50 - i,
+                       run_number=10, head_sha='b' * 40) for i in range(50)]
+                 if page <= older_pages else
+                 [dict(id=12, run_number=9, head_sha=SHA, name='tests', status='failure')])
+        responses[f'{PREFIX}/actions/tasks?limit=50&page={page}'] = task_page(
+            tasks, total=older_pages * 50 + 1)
+    monkeypatch.setattr(reads, 'forge_log', lambda repo, task, **kw: f'failing log {task}')
+    result = reads.read(rec, kind, identifier, request=request)
+    assert f'{PREFIX}/actions/runs/34' not in calls
+    if kind == 'ci-log':
+        assert result == 'failing log 12'
+    else:
+        assert json.loads(result)['jobs'] == [dict(id=12, name='tests', status='failure')]
+        assert json.loads(result)['complete'] is True
+
+
+@pytest.mark.parametrize('field,value', [('commit_sha', 'b' * 40),
+    ('repository', {'full_name': 'other/repo'}), ('is_fork_pull_request', True)])
+@pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12')])
+def test_internal_push_foreign_binding_refused(bound, monkeypatch, field, value, kind, identifier):
+    rec, responses, _, request = bound
+    responses[f'{PREFIX}/actions/runs/34'].update(
+        trigger_event='push', prettyref='feature', **{field: value})
+    monkeypatch.setattr(reads, 'forge_log', lambda *a, **kw: pytest.fail('foreign log read'))
+    with pytest.raises(eph.Refused):
+        reads.read(rec, kind, identifier, request=request)

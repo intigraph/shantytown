@@ -312,6 +312,55 @@ class SdTracker(BrTracker):
         return read(proof.quipu_url, proof.graph, recipient, legacy_read,
                     self.timeout, fetch)
 
+    def counted_inbox_snapshot(self, recipient, legacy_read, fetch):
+        proof = self.prove_store()
+        if not proof.quipu_url:
+            return fetch()
+        from .inbox_snapshot import read
+        return read(proof.quipu_url, proof.graph, recipient, legacy_read,
+                    self.timeout, fetch, counted=True)
+
+    def message_inbox(self, to: str, *, limit: int = 50):
+        """Counted live page, or None when the compatibility reader is needed."""
+        if getattr(self, '_message_inbox_supported', None) is None:
+            probe = self._bd('msg', 'inbox', '--help')
+            reason = _failure_reason(probe)
+            if probe.returncode and "unrecognized subcommand 'inbox'" not in reason:
+                raise RuntimeError(f'sd msg inbox probe UNKNOWN: {reason}')
+            self._message_inbox_supported = probe.returncode == 0
+        if not self._message_inbox_supported:
+            return None
+        result = self._bd('msg', 'inbox', '--to', to, '--limit', str(limit), '--json')
+        if result.returncode:
+            # Native query timeouts permit the compatibility enumeration;
+            # other failures retain their refusal rather than widen reads.
+            if re.search(r'HTTP 408\b', _failure_reason(result)):
+                return None
+            raise RuntimeError(f'sd msg inbox UNKNOWN: {_failure_reason(result)}')
+        try:
+            value = json.loads(result.stdout)
+            rows, total, more = value['messages'], value['total'], value['has_more']
+            if (not isinstance(rows, list) or type(total) is not int or total < 0
+                    or type(more) is not bool or value.get('to') != to
+                    or type(value.get('returned')) is not int
+                    or value['returned'] != len(rows) or len(rows) != min(total, limit)
+                    or more != (total > len(rows))
+                    or not isinstance(value.get('since'), str) or not value['since']
+                    or not isinstance(value.get('windows'), list)):
+                raise ValueError('invalid counted page')
+            ids = set()
+            for row in rows:
+                if (not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                        or not row['id'].startswith('msg-') or row['id'] in ids
+                        or row.get('to') != to or row.get('read_at') is not None
+                        or not isinstance(row.get('text'), str)
+                        or row.get('window') not in value['windows']):
+                    raise ValueError('invalid unread recipient row')
+                ids.add(row['id'])
+        except (ValueError, KeyError, TypeError) as error:
+            raise RuntimeError('sd msg inbox answer UNKNOWN') from error
+        return value
+
     def send_message(self, to: str, body: str, *, key: str, frm: str | None = None,
                      kind: str = "note") -> Answer[dict]:
         from .inbox import validate_delivery_key
@@ -564,6 +613,8 @@ class SdTracker(BrTracker):
         pinned_config = config_environment()
         if pinned_config:
             proof_options['env'] = dict(proof_options.get('env') or os.environ, **pinned_config)
+        from .mini_dispatch import home_environment
+        proof_options['env'] = home_environment(proof_options.get('env'))
         try:
             r = subprocess.run([self._bin, *loc, "where", "--json"], cwd=self.repo,
                                capture_output=True, text=True, timeout=self.timeout,
@@ -1433,7 +1484,7 @@ class SdTracker(BrTracker):
         verb = translated[0] if translated else ""
         read_only = verb in _READ_VERBS or (
             verb in ("msg", "comments") and len(translated) > 1
-            and translated[1] in ("list", "show"))
+            and translated[1] in ("list", "show", "inbox"))
         cmd = [self._bin, *self._location(), *identity, *translated]
         options = dict(cwd=repo, capture_output=True, text=True,
                               timeout=self.timeout, **sdk_subprocess_options(
@@ -1442,6 +1493,8 @@ class SdTracker(BrTracker):
         pinned_config = config_environment()
         if pinned_config:
             options['env'] = dict(options.get('env') or os.environ, **pinned_config)
+        from .mini_dispatch import home_environment
+        options['env'] = home_environment(options.get('env'))
         # aegis-jve J3: inside stale_ok(), sd list/ready answers are shared per
         # host for at most stale_ttl() seconds; any non-read through st bumps
         # the generation so no earlier answer is served again.

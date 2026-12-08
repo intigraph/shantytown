@@ -1,5 +1,7 @@
 """Publication guards fail before external writes and do not echo private tokens."""
+import hashlib
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -39,6 +41,103 @@ def test_token_classes_have_positions_without_values(text, kind):
 
 def test_public_commit_sha_is_allowed():
     guard.scan([('PR body', 'Commit ' + 'a1' * 20 + ' (a1b2c3d)')])
+
+
+@pytest.mark.parametrize('line,allowed', [
+    ('  --sha256 HASH', True),
+    ('  --sha256 HASH \\', True),
+    ("printf '%s  %s\\n' HASH \"tool.tar.gz\" | sha256sum --check", True),
+    ("printf '%s  %s\\n' HASH \"tool\" | sha256sum --check --status", True),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");', True),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH",\n);', True),
+    ('HASH', False),
+    ('The checksum is HASH', False),
+    ('// HASH', False),
+    ('  --sha256 HASH extra', False),
+    ('  --sha256 HASH # comment', False),
+    ("printf '%s  %s\\n' HASH \"tool\"", False),
+    ("printf '%s  %s\\n' HASH \"tool\" | sha256sum --check; echo ok", False),
+    ('let expected = "HASH";', False),
+    ('assert_eq!(value, "HASH");', False),
+    ('assert_eq!(format!("{:x}", Other::digest(bytes)), "HASH");', False),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), value, "HASH");', False),
+    ('// assert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");', False),
+    ('/*\nassert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");\n*/', False),
+    ('/* nested /* comment */\nassert_eq!(format!("{:x}", Sha256::digest(bytes)), "HASH");\n*/', False),
+    ('let text = "\nassert_eq!(format!(\\"{:x}\\", Sha256::digest(bytes)), \\"HASH\\");\n";', False),
+])
+def test_release_checksum_forms(line, allowed):
+    patch = ('diff --git a/src/pins.rs b/src/pins.rs\n+++ b/src/pins.rs\n'
+             '@@ -0,0 +1 @@\n' + '\n'.join('+' + part for part in
+             line.replace('HASH', 'ab' * 32).splitlines()) + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    if allowed:
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+
+@pytest.mark.parametrize('surrounding,allowed', [
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(fs::read(&path).expect("pinned binary"))),\n    "HASH"\n);', True),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH",\n);', True),
+    ('assert_eq!(\n    value,\n    "HASH"\n);', False),
+    ('/*\nassert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH"\n);\n*/', False),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    expected,\n    "HASH"\n);', False),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), "NEW");\nlet unrelated = [\n    "HASH"\n];', False),
+])
+def test_one_line_checksum_pin_uses_post_image(repair, surrounding, allowed):
+    rec, _, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    source = Path(ws) / 'pins.rs'
+    original = surrounding.replace('NEW', 'ab' * 32).replace('HASH', 'cd' * 32)
+    source.write_text('fn check() {\n' + original + '\n}\n')
+    assert git('-C', ws, 'add', 'pins.rs').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'test: original pin').returncode == 0
+    base = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    source.write_text(source.read_text().replace('cd' * 32, 'ab' * 32))
+    assert git('-C', ws, 'commit', '-am', 'test: update pin').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    reads = []
+    def read(*args):
+        reads.append(args)
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if allowed:
+        guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    assert ('show', head + ':pins.rs') in reads
+
+
+def test_release_checksum_assertion_cannot_cross_hunks():
+    patch = ('diff --git a/pins.rs b/pins.rs\n+++ b/pins.rs\n'
+             '@@ -1 +1 @@\n+assert_eq!(format!("{:x}", Sha256::digest(bytes)),\n'
+             '@@ -20 +20 @@\n+"' + 'ab' * 32 + '");\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_release_checksum_exception_never_applies_to_metadata():
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.scan([('PR body', '--sha256 ' + 'ab' * 32)])
+
+
+def test_release_checksum_keeps_configured_digest_check(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest'):
+        guard.scan([('added lines', '--sha256 ' + 'ab' * 32)], release_checksums=True)
 
 
 @pytest.mark.parametrize('visibility', ['public', 'private'])
@@ -301,15 +400,15 @@ def test_policy_reloaded_between_publications(publication_policy):
         guard.scan([("PR body", "new.example.invalid")])
 
 
-def test_private_target_ignores_invalid_policy(candidate, monkeypatch, publication_policy):
+def test_private_target_refuses_invalid_policy(candidate, monkeypatch, publication_policy):
     (publication_policy / "shantytown.toml").write_text("[publication]\ndenylist = []\n")
     forge = Forge()
     def api(path, body=None):
         if path == f"repos/{REPO}":
             return {"id": 123, "full_name": REPO, "visibility": "private"}
         return forge(path, body)
-    assert p.run("unused", REPO, "main", "example-new", "body", "title", [],
-                 create=True, api=api)["created"]
+    with pytest.raises(p.Refused, match="configuration unreadable"):
+        p.run("unused", REPO, "main", "example-new", "body", "title", [], create=True, api=api)
 
 
 def test_missing_prefix_does_not_contact_tracker(publication_policy, monkeypatch):
@@ -370,12 +469,59 @@ def test_job_authored_metadata_still_refused(candidate, monkeypatch, field):
     assert not forge.writes
 
 
-@pytest.mark.parametrize('private,internal,public', [
-    (False, False, True), (True, False, False), (False, True, False),
-])
-def test_forgejo_visibility(private, internal, public):
+@pytest.mark.parametrize('declared', [False, True])
+@pytest.mark.parametrize('private,internal', [(False, False), (True, False), (False, True)])
+def test_forgejo_visibility(publication_policy, private, internal, declared):
+    # A LAN forge's "public" flag is estate-visible, not world-visible: only
+    # a deployment declaration proves a Forgejo repository world-public.
+    if declared:
+        path = publication_policy / "shantytown.toml"
+        path.write_text(path.read_text().replace(
+            "[publication]\n", "[publication]\npublic_forgejo_repos = ['Owner/Repo']\n", 1))
     info = dict(full_name='owner/repo', private=private, internal=internal)
+    public = declared and not (private or internal)
     assert guard.public_target(lambda path: info, 'owner/repo', forge='forgejo') is public
+
+
+@pytest.mark.parametrize('declaration', ["public_forgejo_repos = 'owner/repo'",
+                                         "public_forgejo_repos = ['owner']",
+                                         "public_forgejo_repos = [42]"])
+def test_forgejo_public_declaration_must_be_valid(publication_policy, declaration):
+    (publication_policy / "shantytown.toml").write_text("[publication]\n" + declaration + "\n")
+    info = dict(full_name='owner/repo', private=False, internal=False)
+    with pytest.raises(guard.Refused, match='configuration unreadable'):
+        guard.public_target(lambda path: info, 'owner/repo', forge='forgejo')
+
+
+@pytest.mark.parametrize('forge', ['forgejo', 'github'])
+def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_refuses(repair, forge):
+    # Before: a Forgejo repository whose private and internal flags were both
+    # false was classified public, so a LAN repository's commit naming its own
+    # tracker id was refused with configured-item-id and stranded unpublished.
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, git_run, calls, _, _ = repair
+    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m',
+               'fix: close example-ticket123').returncode == 0
+    head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
+    origin = 'https://git.example.test/o/n.git\n' if forge == 'forgejo' else 'https://github.com/o/n.git\n'
+    def run(*args):
+        calls.append(args)
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, origin, '')
+        return git(*args)
+    if forge == 'forgejo':
+        rec['forge'] = 'forgejo'
+        visibility = dict(full_name='o/n', private=False, internal=False)
+    else:
+        visibility = dict(full_name='o/n', visibility='public')
+    def api(path):
+        return visibility if path == 'repos/o/n' else info
+    if forge == 'forgejo':
+        assert pub.publish(rec, head, gh=api, git=run)['verified']
+    else:
+        with pytest.raises(eph.Refused, match='configured-item-id'):
+            pub.publish(rec, head, gh=api, git=run)
+        assert not any(c[2] == 'push' for c in calls)
 
 
 @pytest.mark.parametrize('info', [
@@ -514,3 +660,288 @@ def test_item_checker_resolves_the_store_root(publication_policy, monkeypatch):
     monkeypatch.setattr(cli, '_raw_tracker', raw)
     assert guard.item_checker()('absent') is False
     assert roots == [publication_policy]
+
+
+COMPATIBILITY_LINES = ['          tambo plan --profile kg --intent "$GITHUB_WORKSPACE/examples/caboodle-intent.toml" --output bootstrap-plan.toml', '          cat "$GITHUB_WORKSPACE/tests/fixtures/yupana-guard.toml" >> caboodle-plan.toml']
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong-count', 'wrong-path', 'wrong-version', 'token', 'key', 'opaque', 'duplicate'])
+def test_committed_inventory_requires_schema_and_source_proof(repair, fault):
+    import hashlib
+    import json
+    from pathlib import Path
+    rec, base, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    path = Path(ws) / guard._INVENTORY
+    path.parent.mkdir(parents=True)
+    lines = COMPATIBILITY_LINES
+    source = Path(ws) / 'contract.yml'
+    source.write_text('\n'.join(lines) + '\n')
+    counts = {hashlib.sha256(line.encode()).hexdigest(): 1 for line in lines}
+    document = dict(version=1, files={'contract.yml': dict(reason='Compatibility contract', lines=counts)})
+    if fault == 'wrong-count':
+        counts[next(iter(counts))] = 2
+    if fault == 'wrong-version':
+        document['version'] = 2
+    if fault == 'token':
+        document['token'] = 'gh' + 'p_' + 'A' * 30
+    if fault == 'key':
+        document['key'] = '-----BEGIN ' + 'PRIVATE KEY-----'
+    if fault == 'opaque':
+        document['secret'] = 'ab' * 32
+    encoded = json.dumps(document, indent=2)
+    if fault == 'duplicate':
+        encoded = encoded.replace('"version": 1', '"version": 1, "version": 1')
+    if fault == 'wrong-path':
+        path = path.with_name('other.json')
+    path.write_text(encoded + '\n')
+    assert git('-C', ws, 'add', '.').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'fix: refresh compatibility contracts').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    def read(*args):
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if fault:
+        with pytest.raises(guard.Refused):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        guard.commits(read, base, head, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('public', [False, True])
+@pytest.mark.parametrize('secret', ['token', 'private-key', 'digest', 'configured'])
+def test_secret_controls_apply_at_every_visibility(publication_policy, public, secret):
+    values = {'token': 'gh' + 'p_' + 'A' * 30,
+              'private-key': '-----BEGIN ' + 'PRIVATE KEY-----',
+              'digest': 'ab' * 32, 'configured': 'synthetic-sensitive-value'}
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("credential = 'synthetic-sensitive-value'\n")
+    if secret == 'configured' and not public:
+        # Configured classes name estate-internal detail; internal targets
+        # skip them. Built-in credential classes are the cross-target guard.
+        guard.scan([('added lines', values[secret])], public=public)
+        return
+    with pytest.raises(guard.Refused):
+        guard.scan([('added lines', values[secret])], public=public)
+
+
+def test_digest_exception_preserves_overlapping_denylist(publication_policy):
+    digest = 'ab' * 32
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("credential = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-credential'):
+        guard.scan([('added lines', '"' + digest + '": 1')], content_digests={digest})
+
+
+@pytest.mark.parametrize('visibility', ['public', 'private', 'internal'])
+@pytest.mark.parametrize('payload', ['tracker', 'secret'])
+def test_direct_update_visibility_and_secret_matrix(repair, visibility, payload):
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, run, calls, _, _ = repair
+    message = 'fix: ' + ('example-ticket123' if payload == 'tracker' else 'gh' + 'p_' + 'A' * 30)
+    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m', message).returncode == 0
+    head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
+    def api(path):
+        return dict(full_name=rec['repo'], visibility=visibility) if path == 'repos/o/n' else info
+    if payload == 'secret' or visibility == 'public':
+        with pytest.raises(eph.Refused):
+            pub.publish(rec, head, gh=api, git=run)
+        assert not any(c[2] == 'push' for c in calls)
+    else:
+        assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
+@pytest.mark.parametrize('private_change', [False, True])
+def test_unpublished_branch_scans_fresh_remote_base(repair, monkeypatch, private_change):
+    rec, _, _, run, calls, remote, base = repair
+    ws = rec['workspace']
+    # Published history contains a token, but the local main still predates it.
+    assert git('-C', ws, 'switch', 'feature/fix').returncode == 0
+    assert git('-C', ws, 'commit', '--allow-empty', '-m', 'example-old123').returncode == 0
+    published = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'push', 'origin', 'HEAD:main').returncode == 0
+    assert git('-C', ws, 'switch', '-c', 'new-work').returncode == 0
+    (Path(ws) / 'change').write_text('new work\n')
+    assert git('-C', ws, 'add', 'change').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'example-new123' if private_change else 'Clean change').returncode == 0
+    assert git('-C', ws, 'rev-parse', 'main').stdout.strip() == base
+    def local_git(checkout, *args):
+        result = run('-C', checkout, *args)
+        if result.returncode:
+            raise p.Refused('Git failed: ' + args[0])
+        return result.stdout.strip() if args[0] not in ('log', 'show') else result.stdout
+    monkeypatch.setattr(p, 'git', local_git)
+    attempts = []
+    def candidate(*args):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise p.MissingBranch('new-work')
+        raise RuntimeError('publication passed')
+    monkeypatch.setattr(p, 'candidate', candidate)
+    monkeypatch.setattr(guard, 'check_push', lambda *a, **kw: None)
+    def api(path, body=None):
+        return {'id': 123, 'full_name': 'o/n', 'visibility': 'public'}
+    expected, message = (p.Refused, 'item-id') if private_change else (RuntimeError, 'publication passed')
+    with pytest.raises(expected, match=message):
+        p.run(ws, 'o/n', 'main', '', 'Concrete change', 'fix: refresh base', [], create=True, api=api)
+    pushes = [c for c in calls if c[2] == 'push']
+    assert bool(pushes) is not private_change
+    assert git('-C', ws, 'rev-parse', 'FETCH_HEAD').stdout.strip() == published
+
+
+def _added(path, line):
+    patch = ('diff --git a/' + path + ' b/' + path + '\n+++ b/' + path
+             + '\n@@ -0,0 +1 @@\n+' + line + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'test: add shared vectors\0'
+    return read
+
+
+VECTOR = '    "expected": "' + hashlib.sha256(b'abc').hexdigest() + '",'
+
+
+@pytest.mark.parametrize('path', ['tests/vectors.json', 'crates/core/tests/vectors.rs',
+                                  'tests/data/sha256.txt'])
+def test_sha256_vector_under_tests_is_admitted(path):
+    guard.commits(_added(path, VECTOR), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path', ['shantytown/vectors.py', 'tests.py', 'docs/tests.md',
+                                  'contests/vectors.json', 'tests', '../tests/vectors.json'])
+def test_same_vector_outside_tests_is_refused(path):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, VECTOR), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line,kind', [
+    ('token = "' + 'q' * 24 + '"', 'token'),
+    ('-----BEGIN ' + 'PRIVATE KEY-----', 'private-key'),
+    ('host = "node.example.test"', 'configured-internal-host'),
+])
+def test_other_classes_under_tests_still_refused(line, kind):
+    with pytest.raises(guard.Refused, match=kind + ' at'):
+        guard.commits(_added('tests/vectors.py', line), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_vector_under_tests(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('tests/vectors.json', VECTOR), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_vector_in_commit_message_still_refused():
+    read = _added('tests/vectors.json', VECTOR)
+    def message(*args):
+        return 'test: vector ' + 'ab' * 32 + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
+    with pytest.raises(guard.Refused, match='commit 1: digest at'):
+        guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+_DEPLOYED_KINDS = {
+    'tracker-id': ('example-private123', r'\bexample-[a-z0-9]+\b'),
+    'internal-host': ('node.example.test', r'\b[a-z0-9.-]+\.example\.test\b'),
+    'fleet-path': ('/fleet/example/repo', r'/fleet/example(?=/|\b)'),
+    'host-name': ('saturnine', r'\bsaturnine\b'),
+    # A class name no code knows about: the guard must not depend on a list.
+    'brand-new-kind': ('zq-unlisted-zq', r'zq-unlisted-zq'),
+}
+
+
+@pytest.fixture
+def deployed_denylist(publication_policy):
+    (publication_policy / "shantytown.toml").write_text(
+        "[publication.denylist]\n" + "".join(
+            f"{kind} = '{pattern}'\n" for kind, (_, pattern) in _DEPLOYED_KINDS.items()))
+    return publication_policy
+
+
+@pytest.mark.parametrize('kind', sorted(_DEPLOYED_KINDS))
+def test_internal_target_skips_every_configured_kind(deployed_denylist, kind):
+    text = 'safe\n' + _DEPLOYED_KINDS[kind][0]
+    assert guard.findings([('PR body', text)], public=False) == []
+    guard.scan([('PR body', text)], public=False)
+
+
+@pytest.mark.parametrize('kind', sorted(_DEPLOYED_KINDS))
+def test_public_target_refuses_every_configured_kind(deployed_denylist, kind):
+    text = 'safe\n' + _DEPLOYED_KINDS[kind][0]
+    with pytest.raises(guard.Refused) as error:
+        guard.scan([('PR body', text)], public=True)
+    assert 'configured-' + kind + ' at 2:1' in str(error.value)
+    assert _DEPLOYED_KINDS[kind][0] not in str(error.value)
+
+
+@pytest.mark.parametrize('text,kind', [
+    ('ghp_' + 'A1b2' * 9, 'token'), ('a1' * 32, 'digest'),
+    ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private-key'),
+])
+def test_internal_target_still_refuses_builtin_classes(deployed_denylist, text, kind):
+    with pytest.raises(guard.Refused) as error:
+        guard.scan([('PR body', 'safe\n' + text)], public=False)
+    assert kind + ' at 2:1' in str(error.value)
+    assert text not in str(error.value)
+
+
+LOCK_SUM = hashlib.sha256(b'crate').hexdigest()
+LOCK_LINE = 'checksum = "' + LOCK_SUM + '"'
+
+
+@pytest.mark.parametrize('path', ['Cargo.lock', 'crates/core/Cargo.lock', 'a/b/c/Cargo.lock'])
+def test_cargo_lock_checksum_line_is_admitted(path):
+    guard.commits(_added(path, LOCK_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path', ['Cargo.toml', 'crates/core/Cargo.toml', 'Cargo.lock.bak',
+                                  'NotCargo.lock', 'docs/lock.md', 'Cargo.lock/x',
+                                  '../Cargo.lock'])
+def test_cargo_lock_checksum_line_elsewhere_is_refused(path):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, LOCK_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line', [
+    'foo = "' + LOCK_SUM + '"',
+    ' checksum = "' + LOCK_SUM + '"',
+    'checksum = "' + LOCK_SUM + '" ',
+    'checksum = "' + LOCK_SUM.upper() + '"',
+    'checksum = ' + LOCK_SUM,
+    'checksum = "' + LOCK_SUM + '" # ' + LOCK_SUM,
+    'checksum="' + LOCK_SUM + '"',
+    LOCK_SUM,
+])
+def test_other_line_shapes_in_cargo_lock_are_refused(line):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added('Cargo.lock', line), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line,kind', [
+    ('token = "' + 'q' * 24 + '"', 'token'),
+    ('-----BEGIN ' + 'PRIVATE KEY-----', 'private-key'),
+    ('source = "node.example.test"', 'configured-internal-host'),
+])
+def test_other_classes_in_cargo_lock_still_refused(line, kind):
+    with pytest.raises(guard.Refused, match=kind + ' at'):
+        guard.commits(_added('Cargo.lock', line), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_cargo_lock_checksum(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('Cargo.lock', LOCK_LINE), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_cargo_lock_checksum_in_commit_message_still_refused():
+    read = _added('Cargo.lock', LOCK_LINE)
+    def message(*args):
+        return 'chore: ' + LOCK_LINE + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
+    with pytest.raises(guard.Refused, match='commit 1: digest at'):
+        guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)

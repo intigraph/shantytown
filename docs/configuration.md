@@ -544,7 +544,7 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 
 ### Public publication text policy
 
-Before publishing to a public GitHub target, job-authored PR titles, bodies and
+Before publishing to a proven public GitHub or Forgejo target, job-authored PR titles, bodies and
 branch commit messages and added hunks are checked from the unique merge base.
 First-parent traversal excludes merge commits and imported history; inherited
 content is not scanned. Git's binary file summaries are skipped; binary assets
@@ -552,7 +552,16 @@ are not forced through text decoding. An unreadable delta refuses with
 `delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
-refuses publication. Private and internal repositories are exempt.
+refuses publication before a first branch push or PR mutation. Forgejo visibility
+requires matching repository identity and explicit private/internal booleans;
+conflicting visibility refuses. A Forgejo repository is internal unless
+`publication.public_forgejo_repos` names it: a forge on a LAN host reports
+`private = false` for repositories only the estate can reach, so that flag
+alone does not prove world visibility. GitHub visibility is read as reported.
+Private and internal repositories skip every configured denylist class, whatever
+its name, because those classes name estate-internal detail, and they skip the
+bare tracker-item proof. Generic private-key, token and opaque digest checks still
+apply on every target. Public repositories enforce every configured class.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:
 
@@ -560,6 +569,8 @@ Configure deployment-specific names in `.shanty/shantytown.toml`:
 [publication]
 # Optional: prove bare mixed letter/digit four-character tokens with exact tracker reads.
 item_prefix = "example-"
+# Optional: Forgejo repositories (owner/name) that are world-public.
+public_forgejo_repos = ["example/project"]
 
 [publication.denylist]
 item-id = '\bexample-[a-z0-9]+(?:\.[a-z0-9]+)*\b'
@@ -581,8 +592,37 @@ In added `.github/workflows/*.yml` and `*.yaml` content, a 64-hex value assigned
 to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
 `--check`, is treated as a public checksum. Other digests, including ones in
 comments or PR metadata, still refuse. Configured denylist patterns still apply
-to checksum lines.
-Invalid or unreadable policy refuses public publication. Refusals report token
+to checksum lines. In added source content, standalone `--sha256 HEX` lines
+(optionally ending in a continuation backslash) and
+`printf '%s  %s\n' HEX "path" | sha256sum --check` (optionally with `--status`)
+also admit the checksum. A standalone Rust `assert_eq!` comparing
+`format!("{:x}", Sha256::digest(...))` with an expected checksum string admits
+that literal when the complete assertion is in the same added hunk. A change
+to only a quoted checksum line (optionally followed by a comma) is also admitted
+when its exact position in the committed post-image is the expected argument
+of that complete assertion. Unreadable post-images grant no exception. These
+exceptions do not apply to commit messages or PR metadata; other assignments,
+prose, comments and configured denylist matches still refuse.
+Added lines in a file under a directory named `tests` (at any depth, such as
+`tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
+so shared SHA-256 test vectors can publish. The same value in any other file, a
+commit message or PR metadata still refuses, and credential, private-key and
+configured denylist classes still apply under `tests`.
+In an added file named `Cargo.lock` (in any directory), a line that is exactly
+`checksum = "<64 lowercase hex>"` is admitted, so dependency changes can publish.
+Any other line shape in `Cargo.lock`, the same line in any other file, a commit
+message or PR metadata still refuses, and credential, private-key and configured
+denylist classes still apply to `Cargo.lock`.
+Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
+SHA-256 line hashes. The committed document must have exactly `version: 1` and
+`files`, whose relative paths contain `reason` and `lines` hash/count mappings.
+Each hash and positive occurrence count is recomputed from that commit's source
+lines. Duplicate keys, invalid schemas, missing source or mismatched counts grant
+no exception. Only hash keys on standalone inventory entry lines are exempt;
+other token classes and configured patterns still apply. Imported history and
+previously refused jobs are not replayed.
+
+Invalid or unreadable policy refuses publication. Refusals report token
 classes and line/column positions without echoing matched values. Configured
 classes appear with a `configured-` prefix; they cannot replace the digest check.
 
@@ -652,3 +692,14 @@ retried once on the next drain. Notices include up to five failing check names,
 the spawn outcome and a short event identifier. An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
+
+### Ephemeral mini proposals
+
+`[ephemeral.mini]` defaults to disabled. Its `enabled` boolean is the enrollment
+switch. When enabled, `owner` names the protected Quipu owner-map key,
+`directory` names that owner's absolute mini directory, `writable` is a nonempty
+list of exact graph IRIs and `references` is an optional disjoint list of
+same-owner reference graph IRIs. Duplicate members and unsupported settings
+refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)
+for custody, receipt verification and rollout gates. Isolated UID jobs refuse
+mini enrollment until protected projection is available.

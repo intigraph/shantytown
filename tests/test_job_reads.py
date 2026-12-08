@@ -654,3 +654,45 @@ def test_forgejo_status_read_refuses_head_movement(discovery):
         return raw
     with pytest.raises(eph.Refused, match='head moved'):
         reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=moving)
+
+
+def _forge_reviews(responses, reviews, comments):
+    prefix = 'repos/owner/repo/pulls/7/reviews'
+    responses[f'{prefix}?limit=50&page=1'] = reviews
+    for rid, rows in comments.items():
+        responses[f'{prefix}/{rid}/comments'] = rows
+
+
+def test_forgejo_review_comments_collects_per_review(bound):
+    # Forgejo has no pulls/{n}/comments: the GitHub path 404s and blinds review jobs.
+    rec, responses, calls, request = bound
+    _forge_reviews(responses, [dict(id=3), dict(id=5)], {
+        3: [dict(id=30, pull_request_review_id=3, body='fix this')],
+        5: [dict(id=50, pull_request_review_id=5, body='and this')]})
+    result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
+    assert [c['id'] for c in result] == [30, 50]
+    assert 'repos/owner/repo/pulls/7/comments' not in calls
+
+
+@pytest.mark.parametrize('reviews,comments', [
+    ([dict(id=3)], {3: [dict(id=30, pull_request_review_id=4)]}),
+    ([dict(id='3')], {}),
+    ({'message': 'not found'}, {}),
+    ([dict(id=3)], {3: {'message': 'not found'}}),
+])
+def test_forgejo_review_comments_refuses_unbound(bound, reviews, comments):
+    rec, responses, _, request = bound
+    _forge_reviews(responses, reviews, comments)
+    with pytest.raises(eph.Refused):
+        reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request)
+
+
+def test_forgejo_review_comments_pages_reviews(bound):
+    rec, responses, _, request = bound
+    first = [dict(id=i) for i in range(1, 51)]
+    _forge_reviews(responses, first, {i: [] for i in range(1, 52)})
+    responses['repos/owner/repo/pulls/7/reviews?limit=50&page=2'] = [dict(id=51)]
+    responses['repos/owner/repo/pulls/7/reviews/51/comments'] = [
+        dict(id=510, pull_request_review_id=51)]
+    result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
+    assert [c['id'] for c in result] == [510]

@@ -275,3 +275,10 @@ def test_a_failed_resolution_falls_back_to_ambient_never_invents(tmp_path, monke
                         lambda a: (_ for _ in ()).throw(RuntimeError("no registry")))
     a = SimpleNamespace(root=tmp_path, backend="beads", repo=None, registry="files")
     assert cli._tracker(a).repo is None, "fail toward today's default, not a guess"
+
+
+def test_untracked_worktree_branch_refreshes_from_remote_default(repo_pair):
+    _origin, clone = repo_pair
+    _git(clone, "switch", "-c", "work")
+    assert cli._refresh_clone(clone) is None
+    assert (clone / "a.txt").read_text() == "two\n"
