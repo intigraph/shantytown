@@ -2454,6 +2454,18 @@ the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
+A `done` ending finalizes instead of leaving a WIP draft. The title is the job's
+head commit subject, which must be a conventional `type(scope): summary`; any
+other subject, including the automatic `wip(task)` snapshot commit, refuses with
+that reason rather than inventing a title. The body is the result summary, checked
+by the same public text guard as every other PR body. A new PR is created ready
+for review; an existing job PR (including one already published at this head) has
+its title and body replaced and is marked ready for review, then read back. On
+GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows
+must listen on both so CI runs on the final title. On Forgejo the final title has
+no `WIP:` prefix. Blocked, partial and interrupted endings keep the WIP draft and
+its placeholder body. A finalized ending records `final: true` on `end_publication`.
+
 A respawn selects the latest verified publication for the same item, repository
 and forge, then admission re-reads the PR and leases its current head. An explicit
 PR takes precedence. Closed or moved bindings remain subject to admission gates.

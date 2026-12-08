@@ -1,4 +1,5 @@
 """Draft publication and durable recovery for source task jobs."""
+import re
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -53,11 +54,88 @@ def snapshot(rec, *, git=eph._git):
     return read('rev-parse', 'HEAD').strip()
 
 
-def publish(rec, head, *, api, git=eph._git):
-    """Use the existing publication gates, including metadata and remote read-back."""
+WIP_TITLE = 'wip(task): preserve source progress'
+WIP_BODY = 'Work in progress. Focused checks and remaining validation are recorded separately.'
+# Conventional Commits types. 'wip' is deliberately absent: the snapshot commit
+# is a recovery marker, and a DONE PR carrying it fails every title check.
+CONVENTIONAL = re.compile(r'(feat|fix|perf|refactor|docs|test|chore|ci|build|style|revert)'
+                          r'(\([^()\s][^()\r\n]*\))?!?: \S.*')
+
+
+def final_metadata(rec, head, summary):
+    """Title and body for a DONE ending, taken from the job's own record.
+
+    DONE jobs whose own --publish never landed ended as WIP drafts that no title
+    check accepts, so CI never ran and each PR needed a hand retitle. Refuse
+    rather than invent a title: the head subject is what the author chose.
+    """
+    ws = rec.get('workspace')
+    if not ws or preflight.git(ws, 'rev-parse', 'HEAD') != head:
+        raise eph.Refused('checkpoint HEAD differs from tested commit')
+    title = preflight.git(ws, 'log', '-1', '--format=%s', head).strip()
+    if not CONVENTIONAL.fullmatch(title):
+        raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
+                          'type(scope): summary title; commit the finished change with one')
+    body = (summary or '').strip()
+    if not body:
+        raise eph.Refused('DONE publication refused: the result summary is empty')
+    return title, body
+
+
+def finalize(rec, receipt, title, body, *, api):
+    """Bring an existing job PR to its DONE state: real title/body, not draft.
+
+    GitHub does not re-run checks when a draft is merely undrafted after a stale
+    title failed them. The PATCH emits `edited` and markPullRequestReadyForReview
+    emits `ready_for_review`; CI workflows must listen on both to see the final title.
+    """
+    from . import publication_text, task_publication
+    repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
+    try:
+        public = publication_text.public_target(api, repo, forge=forge)
+        publication_text.scan([('PR title', title), ('PR body', body)],
+                              item_exists=publication_text.item_checker(), public=public)
+    except publication_text.Refused as error:
+        raise eph.Refused(str(error)) from None
+    if not public and not re.search(r'^Bead:\s*\S+\s*$', body, re.M):
+        body += '\n\nBead: ' + rec['item']
+    path = f'repos/{repo}/pulls/{pr}'
+
+    def bound(info):
+        current = task_publication.pr_binding(repo, pr, info, forge=forge)
+        if current['head'] != receipt['head'] or current['branch'] != receipt['branch']:
+            raise eph.Refused('final publication binding moved; inspect before retrying')
+        return info
+
+    info = bound(api(path))
+    api(path, {'title': title, 'body': body}, method='PATCH')
+    if forge != 'forgejo' and info.get('draft'):
+        node = info.get('node_id')
+        if not isinstance(node, str) or not node:
+            raise eph.Refused('PR node identity missing; draft state unchanged')
+        api('graphql', {'query': 'mutation($id:ID!){markPullRequestReadyForReview('
+                                 'input:{pullRequestId:$id}){pullRequest{id isDraft}}}',
+                        'variables': {'id': node}})
+    info = bound(api(path))
+    if info.get('title') != title or info.get('draft') or (info.get('body') or '').strip() != body.strip():
+        raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
+    return {**receipt, 'final': True}
+
+
+def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
+    """Use the existing publication gates, including metadata and remote read-back.
+
+    Only a DONE verdict finalizes; every other ending keeps the WIP draft.
+    """
     from . import task_publication
+    final = verdict == 'done'
+    if final:
+        title, body = final_metadata(rec, head, summary)
+    else:
+        title, body = WIP_TITLE, WIP_BODY
     if rec.get('pr'):
-        return task_publication.publish(rec, head, gh=api, git=git)
+        receipt = task_publication.publish(rec, head, gh=api, git=git)
+        return finalize(rec, receipt, title, body, api=api) if final else receipt
     if (rec.get('job') != 'task' or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)):
         raise eph.Refused('draft checkpoint requires a live attended task job')
@@ -70,18 +148,18 @@ def publish(rec, head, *, api, git=eph._git):
     branch = preflight.git(ws, 'symbolic-ref', '--short', 'HEAD')
     if branch != f"wt/{rec['name']}":
         raise eph.Refused('checkpoint source branch differs from job binding')
-    result = preflight.run(ws, rec['repo'], 'main', item,
-                           'Work in progress. Focused checks and remaining validation are recorded separately.',
-                           'wip(task): preserve source progress', [], create=True, draft=True, api=api)
+    result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
+                           create=True, draft=not final, api=api)
     info = api(f"repos/{rec['repo']}/pulls/{result['number']}")
     binding = task_publication.pr_binding(rec['repo'], result['number'], info,
                                           forge=rec.get('forge', 'github'))
     if binding['head'] != head or binding['branch'] != branch:
         raise eph.Refused('draft publication read-back UNKNOWN')
-    return {**binding, 'verified': True, 'url': result['created']}
+    receipt = {**binding, 'verified': True, 'url': result['created']}
+    return {**receipt, 'final': True} if final else receipt
 
 
-def preserve(root, rec, *, api=None, api_context=None):
+def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if (rec.get('job') != 'task' or rec.get('uid_binding') or not rec.get('workspace')
             or not rec.get('repo') or not Path(rec['workspace']).is_dir()):
@@ -101,18 +179,21 @@ def preserve(root, rec, *, api=None, api_context=None):
             _save(root, rec)
             return 'end publication: no-work'
         receipt = rec.get('publication') or {}
-        if receipt.get('verified') is True and receipt.get('head') == head and receipt.get('pr'):
+        if (receipt.get('verified') is True and receipt.get('head') == head and receipt.get('pr')
+                and verdict != 'done'):
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
                 rec['publication_binding'] = {key: receipt[key] for key in ('repo', 'pr', 'branch', 'head')}
             with (api_context() if api_context else nullcontext(api)) as request:
-                receipt = publish(rec, head, api=request)
+                receipt = publish(rec, head, api=request, verdict=verdict, summary=summary)
             rec['publication'] = receipt
             rec['pr'] = receipt['pr']
             rec['publication_binding'] = {key: receipt[key] for key in ('repo', 'pr', 'branch', 'head')}
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
+            if receipt.get('final'):
+                outcome['final'] = True
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
     rec['end_publication'] = outcome

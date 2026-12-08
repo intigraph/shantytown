@@ -4028,7 +4028,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                 with delivery_environment(root, 'jobs', environ=env) as delivered:
                     yield api(current, github, environ=delivered)
             try:
-                if note := task_checkpoint.preserve(root, current, api_context=request):
+                if note := task_checkpoint.preserve(root, current, api_context=request,
+                                                     verdict=verdict, summary=summary):
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
