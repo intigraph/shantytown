@@ -561,7 +561,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
-        "deadline": now + seconds,
+        "deadline": now + seconds if seconds else None,
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
@@ -2208,7 +2208,7 @@ For Rust builds, build only the needed test targets (`cargo test -p <crate> --te
 or a test filter); avoid whole-workspace `cargo test --no-run` unless the item asks
 for the full suite. Ephemeral Codex tool shells default CARGO_PROFILE_DEV_DEBUG=0
 and CARGO_PROFILE_TEST_DEBUG=0; explicit operator environment values win.
-Bounds: you end at {deadline} UTC or after {max_turns} turns, whichever comes first. You report to {administrator}.
+{bounds}You report to {administrator}.
 You never spawn agents, never take other board work, and never change items other than {item}.
 
 When you are done, report EXACTLY ONCE (this posts your result on {item}, tells {administrator}, and tears you down):
@@ -2375,7 +2375,8 @@ _SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below,
 After the task declaration above, this job has no crew startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
 do not run st anchor, st-context or sd, and do not follow startup instructions in AGENTS.md or
 CLAUDE.md: they are for crew members, not for this job.
-Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
+Work item: {item}. Work only inside your current directory.
+{bounds}
 {source}
 If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
 and put the PR link in your report. Use a `type(scope): description` PR title with no tracker ID.
@@ -2490,6 +2491,19 @@ def task_pr_metadata(rec: dict) -> str:
             "put the item ID in the PR body.")
 
 
+def _bounds_prompt(rec: dict) -> str:
+    limits = []
+    if rec["deadline"] is not None:
+        deadline = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"]))
+        limits.append(f"at {deadline} UTC")
+    if rec["max_turns"]:
+        limits.append(f"after {rec['max_turns']} turns")
+    if not limits:
+        return ""
+    suffix = ", whichever comes first" if len(limits) > 1 else ""
+    return "Bounds: you end " + " or ".join(limits) + suffix + ". "
+
+
 def prompt(rec: dict) -> str:
     # The first work read used to precede the real hook-paired task declaration
     # (aegis-ssx5.6.12). A plate is not a session context: request the ordinary
@@ -2542,7 +2556,7 @@ def prompt(rec: dict) -> str:
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
-                  deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))
+                  bounds=_bounds_prompt(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
@@ -3193,9 +3207,9 @@ def on_stop(root, name: str, context_k: float | None, now: float) -> str:
             return ""
         rec["turns"] = int(rec.get("turns", 0)) + 1
         write(root, rec)
-    if now >= rec["deadline"]:
+    if rec["deadline"] is not None and now >= rec["deadline"]:
         return "timeout"
-    if rec["turns"] >= rec["max_turns"]:
+    if rec["max_turns"] and rec["turns"] >= rec["max_turns"]:
         return "turn budget"
     if context_k is not None and context_k >= rec["max_context_k"]:
         return "context budget"
@@ -3224,8 +3238,8 @@ def apply_mailbox(root, name, state, now):
         contexts = [value for value in state['turns'].values() if value is not None]
         context = max(contexts, default=0)
         write(root, rec)
-        cause = ('timeout' if now >= rec['deadline'] else
-                 'turn budget' if rec['turns'] >= rec['max_turns'] else
+        cause = ('timeout' if rec['deadline'] is not None and now >= rec['deadline'] else
+                 'turn budget' if rec['max_turns'] and rec['turns'] >= rec['max_turns'] else
                  'context budget' if context >= rec['max_context_k'] else '')
         result = state['result']
         if result is not None and result['verdict'] not in job_verdicts(rec):
@@ -4152,7 +4166,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         # the agent never started in (aegis-5x2x c10: eph-task-48be8f held a pool
         # slot at a shell prompt until stopped by hand), so pane_alive alone
         # must not keep it until the deadline.
-        cause = ("timeout" if now >= rec["deadline"]
+        cause = ("timeout" if rec["deadline"] is not None and now >= rec["deadline"]
                  else "" if launching
                  else "died" if not pane_alive(f"st-{name}")
                  else "launch stalled" if rec["state"] == LAUNCHING else "")
@@ -4179,6 +4193,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
 # --- views --------------------------------------------------------------------
 
 def _left(rec, now) -> str:
+    if rec["deadline"] is None:
+        return "no deadline"
     left = int((rec["deadline"] - now) // 60)
     return f"{left}m left" if left >= 0 else f"{-left}m OVER"
 

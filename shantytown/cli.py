@@ -4665,8 +4665,9 @@ def _spawn_governor_refusal(a, card) -> str:
                 return refusal
             rec["work_class"] = "dream"
             rec["dream_admission"] = explanation
-            rec["max_turns"] = min(rec["max_turns"], cfg.governor.dream.turn_bound)
-            rec["deadline"] = min(rec["deadline"], rec["spawned_at"] + cfg.governor.dream.lifetime_minutes * 60)
+            rec["max_turns"] = min(rec["max_turns"] or cfg.governor.dream.turn_bound, cfg.governor.dream.turn_bound)
+            rec["deadline"] = min(rec["deadline"] if rec["deadline"] is not None else float("inf"),
+                                  rec["spawned_at"] + cfg.governor.dream.lifetime_minutes * 60)
         elif item is not None and rec.get("job") == "task":
             return verdict.admits(item, card.name)
         return ""
@@ -5744,7 +5745,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}")
         print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
               f"({rec['harness']}), reports to {rec['administrator']}, "
-              f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}")
+              + (f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}"
+               if rec["deadline"] is not None else "no deadline"))
         # Delivered is what spawn promises. Unverifiable hooks (every macOS
         # launch) are a note, not a failure: tend enforces the deadline.
         return OK

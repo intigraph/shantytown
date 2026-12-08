@@ -64,10 +64,11 @@ def test_non_admin_assignment_is_refused_before_tracker_write(root):
         grants.command(args, None, role='worker')
 
 
-def test_failed_resolver_falls_back_without_stopping_job_and_file_is_private(root):
+@pytest.mark.parametrize("deadline", [1800000000, None])
+def test_failed_resolver_falls_back_without_stopping_job_and_file_is_private(root, deadline):
     def broken(*args, **kwargs):
         raise ValueError('private seed data')
-    rec = {'name': 'eph-task-123abc', 'item': 'test-1', 'deadline': 1800000000}
+    rec = {'name': 'eph-task-123abc', 'item': 'test-1', 'deadline': deadline}
     grant = grants.bind_job(root, rec, {}, resolver=broken)
     assert grant['rule'] == 5 and grant['error'] == 'ValueError'
     assert 'private seed data' not in grants.briefing(grant)

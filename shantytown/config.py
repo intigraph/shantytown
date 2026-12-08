@@ -1443,11 +1443,9 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
-        # max_agents and spacing may be 0 (off / no gap), and a zero queue TTL
-        # means no TTL; a zero lifetime or budget would end every job at its
-        # first stop, which is a typo.
+        # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb") else 1
+                             "disk_floor_gb", "lifetime_minutes", "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
@@ -1551,9 +1549,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         _refuse_unknown(path, f"ephemeral.limits.{job}", bounds,
                         {"lifetime_minutes", "max_turns", "max_concurrent"})
         for key, value in bounds.items():
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            floor = 1 if key == "max_concurrent" else 0
+            if isinstance(value, bool) or not isinstance(value, int) or value < floor:
                 raise ConfigError(f"{path}: ephemeral.limits.{job}.{key} must be an "
-                                  f"integer >= 1, got {value!r}")
+                                  f"integer >= {floor}, got {value!r}")
         parsed_limits[job] = dict(bounds)
     values["limits"] = parsed_limits
     repo_limits = tbl.get("repo_limits", {})
@@ -1580,9 +1579,9 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             _refuse_unknown(path, f"ephemeral.repo_limits.{repo}.{job}", bounds,
                             {"lifetime_minutes", "max_turns"})
             for key, value in bounds.items():
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise ConfigError(f"{path}: ephemeral.repo_limits.{repo}.{job}.{key} must be an "
-                                      f"integer >= 1, got {value!r}")
+                                      f"integer >= 0, got {value!r}")
             parsed_repo_limits[repo][job] = dict(bounds)
     values["repo_limits"] = parsed_repo_limits
     by_harness = tbl.get("max_agents_by_harness", {})
