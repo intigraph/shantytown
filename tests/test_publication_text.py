@@ -886,3 +886,62 @@ def test_internal_target_still_refuses_builtin_classes(deployed_denylist, text, 
         guard.scan([('PR body', 'safe\n' + text)], public=False)
     assert kind + ' at 2:1' in str(error.value)
     assert text not in str(error.value)
+
+
+LOCK_SUM = hashlib.sha256(b'crate').hexdigest()
+LOCK_LINE = 'checksum = "' + LOCK_SUM + '"'
+
+
+@pytest.mark.parametrize('path', ['Cargo.lock', 'crates/core/Cargo.lock', 'a/b/c/Cargo.lock'])
+def test_cargo_lock_checksum_line_is_admitted(path):
+    guard.commits(_added(path, LOCK_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path', ['Cargo.toml', 'crates/core/Cargo.toml', 'Cargo.lock.bak',
+                                  'NotCargo.lock', 'docs/lock.md', 'Cargo.lock/x',
+                                  '../Cargo.lock'])
+def test_cargo_lock_checksum_line_elsewhere_is_refused(path):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, LOCK_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line', [
+    'foo = "' + LOCK_SUM + '"',
+    ' checksum = "' + LOCK_SUM + '"',
+    'checksum = "' + LOCK_SUM + '" ',
+    'checksum = "' + LOCK_SUM.upper() + '"',
+    'checksum = ' + LOCK_SUM,
+    'checksum = "' + LOCK_SUM + '" # ' + LOCK_SUM,
+    'checksum="' + LOCK_SUM + '"',
+    LOCK_SUM,
+])
+def test_other_line_shapes_in_cargo_lock_are_refused(line):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added('Cargo.lock', line), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('line,kind', [
+    ('token = "' + 'q' * 24 + '"', 'token'),
+    ('-----BEGIN ' + 'PRIVATE KEY-----', 'private-key'),
+    ('source = "node.example.test"', 'configured-internal-host'),
+])
+def test_other_classes_in_cargo_lock_still_refused(line, kind):
+    with pytest.raises(guard.Refused, match=kind + ' at'):
+        guard.commits(_added('Cargo.lock', line), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_cargo_lock_checksum(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('Cargo.lock', LOCK_LINE), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_cargo_lock_checksum_in_commit_message_still_refused():
+    read = _added('Cargo.lock', LOCK_LINE)
+    def message(*args):
+        return 'chore: ' + LOCK_LINE + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
+    with pytest.raises(guard.Refused, match='commit 1: digest at'):
+        guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
