@@ -152,7 +152,7 @@ def _asserted_checksums(text):
     """
     spans = set()
     tokens = re.finditer(
-        r'//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:[^"\\]|\\.)*(?:"|$)'
+        r'//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:[^"\\]|\\.)*(?:"|\Z)'
         r'|(?P<assertion>^[ \t]*assert_eq!\s*\([\s\S]*?\)\s*;)', text, re.M)
     for statement in tokens:
         if statement.group().startswith('/*') and '/*' in statement.group()[2:]:
