@@ -80,6 +80,41 @@ def test_release_checksum_forms(line, allowed):
             guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
 
 
+
+@pytest.mark.parametrize('surrounding,allowed', [
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(fs::read(&path).expect("pinned binary"))),\n    "HASH"\n);', True),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH",\n);', True),
+    ('assert_eq!(\n    value,\n    "HASH"\n);', False),
+    ('/*\nassert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    "HASH"\n);\n*/', False),
+    ('assert_eq!(\n    format!("{:x}", Sha256::digest(bytes)),\n    expected,\n    "HASH"\n);', False),
+    ('assert_eq!(format!("{:x}", Sha256::digest(bytes)), "NEW");\nlet unrelated = [\n    "HASH"\n];', False),
+])
+def test_one_line_checksum_pin_uses_post_image(repair, surrounding, allowed):
+    rec, _, _, _, _, _, _ = repair
+    ws = rec['workspace']
+    source = Path(ws) / 'pins.rs'
+    original = surrounding.replace('NEW', 'ab' * 32).replace('HASH', 'cd' * 32)
+    source.write_text('fn check() {\n' + original + '\n}\n')
+    assert git('-C', ws, 'add', 'pins.rs').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'test: original pin').returncode == 0
+    base = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    source.write_text(source.read_text().replace('cd' * 32, 'ab' * 32))
+    assert git('-C', ws, 'commit', '-am', 'test: update pin').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    reads = []
+    def read(*args):
+        reads.append(args)
+        result = git('-C', ws, *args)
+        assert result.returncode == 0
+        return result.stdout
+    if allowed:
+        guard.commits(read, base, head, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest'):
+            guard.commits(read, base, head, item_exists=lambda _: False)
+    assert ('show', head + ':pins.rs') in reads
+
+
 def test_release_checksum_assertion_cannot_cross_hunks():
     patch = ('diff --git a/pins.rs b/pins.rs\n+++ b/pins.rs\n'
              '@@ -1 +1 @@\n+assert_eq!(format!("{:x}", Sha256::digest(bytes)),\n'

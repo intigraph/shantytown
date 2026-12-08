@@ -308,12 +308,39 @@ def commits(read, base, head, *, item_exists=None, public=True):
     workflow = False
     path = ""
     commit = head
+    new_line = 0
+    proven_literals = set()
+    post_images = {}
+
+    def prove_literal(value, number):
+        literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
+        if not literal:
+            return
+        key = (commit, path)
+        if key not in post_images:
+            try:
+                text = read("show", f"{commit}:{path}")
+                post_images[key] = (text.splitlines(keepends=True), _asserted_checksums(text))
+            except Exception:
+                post_images[key] = ([], set())
+        lines, spans = post_images[key]
+        if not 1 <= number <= len(lines) or lines[number - 1].rstrip('\r\n') != value:
+            return
+        offset = sum(map(len, lines[:number - 1]))
+        if (offset + literal.start(1), offset + literal.end(1)) in spans:
+            proven_literals.add((len(additions), literal.start(1) + 1))
 
     def flush():
-        scan([("added lines", "\n".join(additions))], item_exists=item_exists,
+        hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
              workflow_checksums=workflow, release_checksums=True, public=public,
              content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
+        hits = [hit for hit in hits
+                if not (hit[1] == "digest" and (hit[2], hit[3]) in proven_literals)]
+        if hits:
+            raise Refused("public publication refused: " + "; ".join(
+                f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
         additions.clear()
+        proven_literals.clear()
 
     for line in patch.splitlines():
         if re.fullmatch(sha, line):
@@ -331,9 +358,15 @@ def commits(read, base, head, *, item_exists=None, public=True):
                         and path.endswith((".yml", ".yaml")))
         elif line.startswith("@@ "):
             flush()
+            hunk = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", line)
+            new_line = int(hunk[1]) if hunk else 0
             in_hunk = True
         elif in_hunk and line.startswith("+"):
             additions.append(line[1:])
+            prove_literal(line[1:], new_line)
+            new_line += 1
+        elif in_hunk and line.startswith(" "):
+            new_line += 1
     flush()
 
 

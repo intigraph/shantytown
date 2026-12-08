@@ -595,7 +595,10 @@ to checksum lines. In added source content, standalone `--sha256 HEX` lines
 `printf '%s  %s\n' HEX "path" | sha256sum --check` (optionally with `--status`)
 also admit the checksum. A standalone Rust `assert_eq!` comparing
 `format!("{:x}", Sha256::digest(...))` with an expected checksum string admits
-that literal when the complete assertion is in the same added hunk. These
+that literal when the complete assertion is in the same added hunk. A change
+to only a quoted checksum line (optionally followed by a comma) is also admitted
+when its exact position in the committed post-image is the expected argument
+of that complete assertion. Unreadable post-images grant no exception. These
 exceptions do not apply to commit messages or PR metadata; other assignments,
 prose, comments and configured denylist matches still refuse.
 Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
