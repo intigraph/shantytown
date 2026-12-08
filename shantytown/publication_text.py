@@ -63,7 +63,10 @@ def item_checker():
 
 
 def public_target(api, repo, *, forge="github"):
-    """Only a fresh explicit private/internal visibility exempts a target."""
+    """GitHub: only a fresh explicit private/internal visibility exempts a target.
+
+    Forgejo: internal unless the deployment declares the repository public.
+    """
     try:
         info = api(f"repos/{repo}")
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
@@ -73,11 +76,16 @@ def public_target(api, repo, *, forge="github"):
                 or type(info.get("private")) is not bool
                 or type(info.get("internal")) is not bool):
             raise Refused("publication refused: target visibility unreadable")
-        public = not (info["private"] or info["internal"])
         if "visibility" in info and info["visibility"] != (
                 "private" if info["private"] else "internal" if info["internal"] else "public"):
             raise Refused("publication refused: target visibility unreadable")
-        return public
+        if info["private"] or info["internal"]:
+            return False
+        # A Forgejo instance is usually on a LAN host, where "public" means
+        # visible inside the estate. Treating that flag as world-public refused
+        # an internal repository's commit for carrying a tracker id. Only a
+        # deployment declaration proves a Forgejo repository is world-public.
+        return repo.lower() in policy().publication_public_forgejo_repos
     if isinstance(info, dict) and info.get("full_name", repo) != repo:
         raise Refused("publication refused: target visibility unreadable")
     visibility = info.get("visibility") if isinstance(info, dict) else None

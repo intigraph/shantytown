@@ -2173,7 +2173,11 @@ def build_parser() -> argparse.ArgumentParser:
                          help="lead approval for one exact .github/ PR head; requires --head")
     sp_mode.add_argument("--publish", action="store_true",
                          help="run BY an attended task job after tests: publish --head to its existing PR head branch")
-    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log'),
+    # The parser once listed only the GitHub reads, so a Forgejo review job
+    # told to --read pr-diff/pr-commits/pr-status was refused by argparse and
+    # reviewed blind. job_reads owns the list; the parser mirrors it.
+    sp_mode.add_argument("--read", choices=('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log',
+                                            'pr-diff', 'pr-commits', 'pr-status'),
                          help="controller-built GET for this source job's own PR")
     sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA for --read")
     sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
@@ -4141,6 +4145,29 @@ def _request_forge(req, policy=None):
     return "github" if remote else req.forge
 
 
+def _spawn_drop_landed_resume(rec):
+    """Forget a resumed draft PR that is no longer open, so the job starts fresh.
+
+    task_checkpoint.resume() adopts the latest earlier job's published PR for
+    the same item without reading its state. Once that PR merged or closed,
+    pr_binding refused every later task spawn on the item with "actual
+    internal in-repository PR head branch is unproved", even without --pr.
+    Only a RESUMED PR is dropped: an explicit --pr or an item-linked PR keeps
+    the strict binding. An unreadable state keeps the PR and its refusal."""
+    from .task_publication import binding_read_failure
+    from .ephemeral import Refused
+    if not rec.get('resumed_from'):
+        return
+    try:
+        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+    except (RuntimeError, ValueError, OSError) as error:
+        raise Refused(binding_read_failure(error)) from error
+    if (isinstance(info, dict) and info.get('number') == rec['pr']
+            and (info.get('state') == 'closed' or info.get('merged') is True)):
+        rec['resume_skipped'] = {'pr': rec.pop('pr'), 'from': rec.pop('resumed_from'),
+                                 'reason': 'merged' if info.get('merged') else 'closed'}
+
+
 def _spawn_task_publication_binding(rec):
     from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
@@ -5523,6 +5550,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 resume(a.root, rec)
             rec['task_publish_first'] = policy.task_publish_first
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+                _spawn_drop_landed_resume(rec)
+            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
                 rec['publication_binding'] = _spawn_task_publication_binding(rec)
                 if adopted_pr is not None:
                     rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
@@ -6657,6 +6686,11 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
         lines += _spawn_disk_kick(a, dry_run=dry_run)
     except Exception as error:  # noqa: BLE001 — a disk read must never stop the reap
         problems.append(f"disk floor check unproved ({type(error).__name__})")
+    # After the reap, so a job it just ended settles its own mini first.
+    try:
+        lines += _spawn_mini_recovery(a, dry_run=dry_run)
+    except Exception as error:  # noqa: BLE001 — recovery must never stop the reap
+        problems.append(f"stranded-mini recovery unproved ({type(error).__name__})")
     for line in lines:
         print(f"  ephemeral: {line}", file=sys.stderr)
     for problem in problems:
@@ -6664,6 +6698,35 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     if not lines and not quiet:
         print("  ephemeral: nothing to reap")
     return CANNOT_TELL if problems else OK
+
+
+def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
+    """Merge or fence open mini registrations whose job is gone; tell the lead."""
+    from . import ephemeral as eph
+    from . import mini_dispatch
+    cfg, _err = config.load_or_default(Path(a.root))
+    policy = getattr(cfg.ephemeral, 'mini', None) or {}   # absent table: enrollment off
+    if not policy.get('enabled', False):
+        return []
+    if dry_run:
+        return ['would recover stranded minis with no live job']
+    records = {r['name']: r for r in eph.records(a.root)}
+    live = {r['name'] for r in eph.live(a.root)}
+    admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    persist = FilesEvents(Path(a.root) / "events").persist
+
+    def report(finding):
+        lead = records.get(finding['name'], {}).get('administrator') or admin
+        if not lead:
+            return False
+        # Keyed: a retried report after a lost acknowledgement writes nothing new.
+        persist(to=lead, frm=finding['name'], reason='mini-stranded', rose=True,
+                item=finding.get('item'), item_status=None,
+                detail=mini_dispatch.finding_text(finding)[:2000],
+                key=f"mini-stranded:{finding['name']}")
+        return True
+    findings = mini_dispatch.recover(a.root, policy, live=live, report=report, run=run)
+    return [mini_dispatch.finding_text(f) for f in findings]
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
@@ -7710,7 +7773,8 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
                 typed,
                 type_text=lambda t: panes.type_text(session, t),
                 submit=lambda: panes.submit(session),
-                capture=lambda: panes.capture(session, history=200, attrs=True),
+                capture=lambda: panes.capture(
+                    session, history=_eph.composer_history(typed), attrs=True),
                 alive=lambda: _agent_foreground(panes, session))
         except Exception as e:  # noqa: BLE001 -- ends as "launch failed", loudly
             started, why = False, f"{type(e).__name__}: {str(e)[:120]}"

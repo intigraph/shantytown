@@ -167,3 +167,32 @@ to enable enrollment. Credential separation, writer fencing during handoff,
 contention and conflict semantics against the released home-visible reservation
 backend, isolated custody, and lifecycle traffic measurements remain rollout
 acceptance gates. Keep enrollment disabled until those gates are demonstrated.
+
+## Stranded-mini recovery in `st fleet tend`
+
+When `[ephemeral.mini]` is enabled, every tend pass (after the ephemeral reap)
+reads `quipu mini list --owner <owner>`. It acts only on a complete,
+untruncated `quipu-mini-list/v1` listing whose total matches its rows. A
+partial or foreign listing recovers nothing and the pass reports the fault.
+
+For each open registration whose ephemeral job is no longer live:
+
+1. If the controller journal is `active`, `merging` or `retiring`, tend resumes
+   the same settle path as a clean stop: atomic merge, receipt lookup by the
+   frozen incoming cursor, retirement and fence verification.
+2. If that path does not end in a verified retirement, or the journal is held,
+   UNKNOWN or missing, tend takes `quipu mini recover` (an exclusive recovery
+   lease that refuses a stale owner's merge) and records `quipu mini hold` with
+   the lease token. The hold receipt is kept in `minis/<job>/recovery.json`.
+   The lease token itself is never stored.
+3. The held rows go to the job's lead as a keyed `mini-stranded` event, once.
+   An undelivered report stays unmarked and is retried on the next pass.
+
+A lease that another recoverer already holds (exit 44) is left alone. A
+registration whose name is not an ephemeral job's is listed as foreign and
+left untouched, because no local journal proves its writer is dead. Recovery
+never retires a mini as abandoned. Only the lead's explicit decision does that.
+
+Worktree cleanup keeps a workspace when the job's mini file or descriptor is
+inside it and its journal does not prove retirement. An unreadable journal
+counts as unmerged.

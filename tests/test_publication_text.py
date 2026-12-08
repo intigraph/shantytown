@@ -371,12 +371,59 @@ def test_job_authored_metadata_still_refused(candidate, monkeypatch, field):
     assert not forge.writes
 
 
-@pytest.mark.parametrize('private,internal,public', [
-    (False, False, True), (True, False, False), (False, True, False),
-])
-def test_forgejo_visibility(private, internal, public):
+@pytest.mark.parametrize('declared', [False, True])
+@pytest.mark.parametrize('private,internal', [(False, False), (True, False), (False, True)])
+def test_forgejo_visibility(publication_policy, private, internal, declared):
+    # A LAN forge's "public" flag is estate-visible, not world-visible: only
+    # a deployment declaration proves a Forgejo repository world-public.
+    if declared:
+        path = publication_policy / "shantytown.toml"
+        path.write_text(path.read_text().replace(
+            "[publication]\n", "[publication]\npublic_forgejo_repos = ['Owner/Repo']\n", 1))
     info = dict(full_name='owner/repo', private=private, internal=internal)
+    public = declared and not (private or internal)
     assert guard.public_target(lambda path: info, 'owner/repo', forge='forgejo') is public
+
+
+@pytest.mark.parametrize('declaration', ["public_forgejo_repos = 'owner/repo'",
+                                         "public_forgejo_repos = ['owner']",
+                                         "public_forgejo_repos = [42]"])
+def test_forgejo_public_declaration_must_be_valid(publication_policy, declaration):
+    (publication_policy / "shantytown.toml").write_text("[publication]\n" + declaration + "\n")
+    info = dict(full_name='owner/repo', private=False, internal=False)
+    with pytest.raises(guard.Refused, match='configuration unreadable'):
+        guard.public_target(lambda path: info, 'owner/repo', forge='forgejo')
+
+
+@pytest.mark.parametrize('forge', ['forgejo', 'github'])
+def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_refuses(repair, forge):
+    # Before: a Forgejo repository whose private and internal flags were both
+    # false was classified public, so a LAN repository's commit naming its own
+    # tracker id was refused with configured-item-id and stranded unpublished.
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, git_run, calls, _, _ = repair
+    assert git('-C', rec['workspace'], 'commit', '--allow-empty', '-m',
+               'fix: close example-ticket123').returncode == 0
+    head = git('-C', rec['workspace'], 'rev-parse', 'HEAD').stdout.strip()
+    origin = 'https://git.example.test/o/n.git\n' if forge == 'forgejo' else 'https://github.com/o/n.git\n'
+    def run(*args):
+        calls.append(args)
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, origin, '')
+        return git(*args)
+    if forge == 'forgejo':
+        rec['forge'] = 'forgejo'
+        visibility = dict(full_name='o/n', private=False, internal=False)
+    else:
+        visibility = dict(full_name='o/n', visibility='public')
+    def api(path):
+        return visibility if path == 'repos/o/n' else info
+    if forge == 'forgejo':
+        assert pub.publish(rec, head, gh=api, git=run)['verified']
+    else:
+        with pytest.raises(eph.Refused, match='configured-item-id'):
+            pub.publish(rec, head, gh=api, git=run)
+        assert not any(c[2] == 'push' for c in calls)
 
 
 @pytest.mark.parametrize('info', [

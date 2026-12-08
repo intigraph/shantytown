@@ -63,3 +63,43 @@ a free slot. The local `dream-admission-counts.json` counts admitted and refused
 class evaluations at launch after the existing fleet gates. These counters count
 verdicts, not completed cycles. Read-mostly outputs are measurements, proposal
 items and at most one scratch artifact; implementation needs separate work.
+
+Lead stops can optionally produce next-sprint proposal work:
+
+```toml
+[dream]
+lead_stop = false
+priority = 1
+
+[dream.lanes.designer]
+domains = ["retro", "non-functional", "functional"]
+```
+
+Set `lead_stop = true` and enable `[governor.dream]` to admit this producer.
+At a lead's existing stop-event boundary, a complete ready-plate read must show
+no ready P0 work assigned to that lead. Blocked, gated and held work does not
+count. Workers and administrators do not produce these cycles. No timer is
+added. The producer creates at most one open dream cycle per lead, assigned to
+that lead at `priority`; it is visible as ordinary haul work in tend. It does
+not send a pane message or execute the cycle itself.
+
+Each lead rotates independently through `retro`, `non-functional`, `functional`
+unless its lane specifies a different nonempty rotation. Retro examines sprint
+stalls, CI waits, failed jobs and refusals. Non-functional work examines knowledge
+load, CI throughput and cost per item; functional work examines capabilities and
+tool gaps. The brief requests ranked, reviewable proposal items for the next
+sprint at credit refresh, with evidence, benefit, cost and acceptance checks.
+Implementation requires separate ordinary work.
+
+Cycle provenance records `lead-stop` and the durable stop-event identifier.
+Repeated processing of the same event cannot create another cycle. A complete
+cycle-status read must prove previous cycles closed before another is produced;
+a lapsed timestamp alone is insufficient. Unreadable state or a failed queue
+read creates nothing. A pending receipt in `dream-lead-stops.json` blocks the
+lane after an uncertain create until controller reconciliation establishes its
+outcome; automatic stops never retry that write blindly. Rotation advances only
+after an observed creation and assignment receipt.
+
+Queue production does not launch work or promise spare budget. Execution still
+requires the protected scratch dream job and the full existing governor rules,
+including drain, freeze, usage signal, ceiling, concurrency and fleet caps.
