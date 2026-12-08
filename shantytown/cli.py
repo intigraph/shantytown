@@ -6701,7 +6701,8 @@ def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
     from . import ephemeral as eph
     from . import mini_dispatch
     cfg, _err = config.load_or_default(Path(a.root))
-    if not cfg.ephemeral.mini.get('enabled', False):
+    policy = getattr(cfg.ephemeral, 'mini', None) or {}   # absent table: enrollment off
+    if not policy.get('enabled', False):
         return []
     if dry_run:
         return ['would recover stranded minis with no live job']
@@ -6720,7 +6721,7 @@ def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
                 detail=mini_dispatch.finding_text(finding)[:2000],
                 key=f"mini-stranded:{finding['name']}")
         return True
-    findings = mini_dispatch.recover(a.root, cfg.ephemeral.mini, live=live, report=report, run=run)
+    findings = mini_dispatch.recover(a.root, policy, live=live, report=report, run=run)
     return [mini_dispatch.finding_text(f) for f in findings]
 
 
