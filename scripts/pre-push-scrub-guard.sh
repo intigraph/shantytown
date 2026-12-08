@@ -302,6 +302,13 @@ if [ "${1:-}" = "--selftest" ]; then
   tmp=$(mktemp -d) || { echo "FAIL selftest temporary allocation" >&2; exit 1; }
   [ -n "$tmp" ] && [ -d "$tmp" ] || { echo "FAIL selftest temporary directory" >&2; exit 1; }
   trap 'rm -rf "$tmp"' EXIT
+  # Substring test on the captured guard output, done in the shell itself. These were
+  # `printf '%s' "$out" | grep -q X`, and under this file's `pipefail` that pipe can
+  # report a MISS on output that contains X: bash's printf writes one line per write(),
+  # grep -q exits at the first match, and if printf is descheduled before its last line
+  # the next write dies of SIGPIPE, so the pipeline returns 141. That made case 4 fail
+  # intermittently in CI while every rerun passed. With no pipe, there is no race.
+  out_has() { [[ $out == *"$1"* ]]; }
   # All fixtures belong to the checked allocation. Setup commands need explicit
   # checks: these subshells are followed by `|| fail=1`, which suppresses errexit.
   # A failed clone/cd must never leave Git commands in the invoking checkout.
@@ -486,7 +493,7 @@ if [ "${1:-}" = "--selftest" ]; then
       # can only pass for the reason it is testing.
       if [ "$rc" -eq 0 ]; then
         echo "FAIL empty internal_host_re let a public leak through (the guard was OFF)"; exit 1
-      elif printf '%s' "$out" | grep -q '✗ REFUSED' && printf '%s' "$out" | grep -q '192.168.255.1'; then
+      elif out_has '✗ REFUSED' && out_has '192.168.255.1'; then
         echo "ok   empty internal_host_re still scans as public"
       else echo "FAIL exited non-zero without refusing on the address — a crash, not a decision"; exit 1; fi
 
@@ -495,7 +502,7 @@ if [ "${1:-}" = "--selftest" ]; then
       cf="$r/c1b"; printf 'internal_host_re=forge\\.invalid\npatterns=%s\n' "$GOOD" > "$cf"
       out=$(echo "$LINE" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" internal 'ssh://git@forge.invalid/x/y.git' 2>&1); rc=$?
       if [ "$rc" -ne 0 ]; then echo "FAIL a named internal forge was refused"; exit 1
-      elif printf '%s' "$out" | grep -q 'ENFORCING LESS'; then
+      elif out_has 'ENFORCING LESS'; then
         echo "FAIL a sound config was reported as degraded"; exit 1
       else echo "ok   a named internal forge is still exempt, and stays quiet"; fi
 
@@ -504,9 +511,9 @@ if [ "${1:-}" = "--selftest" ]; then
       cf="$r/c2"; printf 'internal_host_re=forge\\.invalid\npatterns=192\\.168\\.(\n' > "$cf"
       out=$(echo "$LINE" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
       if [ "$rc" -eq 0 ]; then echo "FAIL an unparseable patterns= let a leak through"; exit 1
-      elif printf '%s' "$out" | grep -q 'ENFORCING LESS' \
-           && printf '%s' "$out" | grep -q '✗ REFUSED' \
-           && printf '%s' "$out" | grep -q '192.168.255.1'; then
+      elif out_has 'ENFORCING LESS' \
+           && out_has '✗ REFUSED' \
+           && out_has '192.168.255.1'; then
         echo "ok   an unparseable patterns= falls back and says so"
       else echo "FAIL refused, but not on the address and/or without naming the broken config"; exit 1; fi
 
@@ -515,9 +522,9 @@ if [ "${1:-}" = "--selftest" ]; then
       cf="$r/c3"; printf 'internal_host_re=forge\\.invalid\npatterns=192\\.168\\.\\d{1,3}\\.\\d{1,3}\n' > "$cf"
       out=$(echo "$LINE" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
       if [ "$rc" -eq 0 ]; then echo "FAIL the \\d break still lets a private address through"; exit 1
-      elif printf '%s' "$out" | grep -q 'ENFORCING LESS' \
-           && printf '%s' "$out" | grep -q '✗ REFUSED' \
-           && printf '%s' "$out" | grep -q '192.168.255.1'; then
+      elif out_has 'ENFORCING LESS' \
+           && out_has '✗ REFUSED' \
+           && out_has '192.168.255.1'; then
         echo "ok   a vacuous private-address arm is rebuilt and reported"
       else echo "FAIL refused, but not on the address and/or without naming the vacuous arm"; exit 1; fi
 
@@ -579,7 +586,7 @@ if [ "${1:-}" = "--selftest" ]; then
       out=$(echo "refs/heads/chg $(git rev-parse chg) refs/heads/chg $Z" | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
       if [ "$rc" -ne 0 ]; then
         echo "FAIL ticket in a CHANGELOG was REFUSED — warn tier regressed to block (aegis-krlog)"; exit 1
-      elif printf '%s' "$out" | grep -q 'bead references'; then
+      elif out_has 'bead references'; then
         echo "ok   ticket in a CHANGELOG is allowed AND warned about"
       else
         echo "FAIL ticket in a CHANGELOG was allowed SILENTLY — the rule stopped firing"; exit 1
@@ -604,7 +611,10 @@ if [ "${1:-}" = "--selftest" ]; then
       git checkout -q -b shared; mkdir -p pkg
       echo '# talks to other-host.invalid' > pkg/shared.py
       git add pkg/shared.py; git commit -qm "somebody else's leak"
-      shared_sha=$(git rev-parse --short shared)
+      # The full SHA, matched on its first 7 characters. The guard prints `%h`,
+      # which is at least 7 characters and always a prefix of the full SHA, so this
+      # cannot disagree with the guard's own abbreviation length.
+      shared_sha=$(git rev-parse shared); shared_sha=${shared_sha:0:7}
       git push -q internal shared:main; git fetch -q internal 2>/dev/null
       # A LATER commit of the pusher's own, clean, riding the same range.
       echo 'nothing to see' > pkg/mine.py
@@ -613,12 +623,19 @@ if [ "${1:-}" = "--selftest" ]; then
             | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
       if [ "$rc" -eq 0 ]; then
         echo "FAIL a leak already on another remote was ALLOWED — the guard must still refuse"; exit 1
-      elif printf '%s' "$out" | grep -q 'NOT YOUR CHANGE' \
-           && printf '%s' "$out" | grep -q "$shared_sha" \
-           && printf '%s' "$out" | grep -q "already on 'internal'"; then
+      elif out_has 'NOT YOUR CHANGE' \
+           && out_has "$shared_sha" \
+           && out_has "already on 'internal'"; then
         echo "ok   a pre-existing leak refuses AND is named as somebody else's"
       else
-        echo "FAIL pre-existing leak was refused without saying so or without naming the commit"; exit 1
+        echo "FAIL pre-existing leak was refused without saying so or without naming the commit"
+        # Name the check that missed and show what the guard said, so a failure here
+        # is diagnosable from the CI log alone.
+        out_has 'NOT YOUR CHANGE' || echo "     missing: 'NOT YOUR CHANGE'"
+        out_has "$shared_sha" || echo "     missing: the commit $shared_sha"
+        out_has "already on 'internal'" || echo "     missing: \"already on 'internal'\""
+        printf '%s\n' "$out" | sed 's/^/     | /'
+        exit 1
       fi
 
       # ...and the control: the pusher's OWN leak must NOT get that excuse.
@@ -630,9 +647,9 @@ if [ "${1:-}" = "--selftest" ]; then
             | SCRUB_PATTERNS_FILE="$cf" bash "$SELF" origin "$r/pub.git" 2>&1); rc=$?
       if [ "$rc" -eq 0 ]; then
         echo "FAIL the pusher's own leak was allowed"; exit 1
-      elif printf '%s' "$out" | grep -q 'NOT YOUR CHANGE'; then
+      elif out_has 'NOT YOUR CHANGE'; then
         echo "FAIL the pusher's own leak was excused as pre-existing"; exit 1
-      elif printf '%s' "$out" | grep -q 'yours: this push adds it'; then
+      elif out_has 'yours: this push adds it'; then
         echo "ok   the pusher's own leak is named as theirs"
       else
         echo "FAIL own leak refused without attributing the commit"; exit 1
@@ -797,7 +814,7 @@ PUBLIC_ARTIFACT_RECORD='  {"name": "nvidia-curand-cu12", "sha256": "b32331d4f4df
       esac
       case "$arm" in nested_wheel|nested_wheel_pair|nested_tar|nested_tar_pair|valid|other_repo|checksum|other_file|filename|filename_build|filename_long_version|tar|tar_underscore|path_version|message_version) want=0 ;; esac
       if { [ "$want" -eq 0 ] && [ "$rc" -eq 0 ]; } ||
-         { [ "$want" -ne 0 ] && [ "$rc" -ne 0 ] && [[ "$out" == *'✗ REFUSED'* && "$out" == *"$needle"* ]]; }; then
+         { [ "$want" -ne 0 ] && [ "$rc" -ne 0 ] && out_has '✗ REFUSED' && out_has "$needle"; }; then
         echo "ok   version/address context: $arm (hook_exit=$rc)"
       else
         echo "FAIL version/address context: $arm (rc=$rc) $out"
