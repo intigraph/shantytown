@@ -225,7 +225,8 @@ def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True, a
         # seed metadata in the public briefing.
         grant = dict(schema=SCHEMA, mode='observe', signed=False, item=rec['item'],
             job=rec['name'], principal=rec['name'], resolved_at=datetime.now(timezone.utc).isoformat(),
-            expires=datetime.fromtimestamp(rec['deadline'], timezone.utc).isoformat(),
+            expires=(datetime.fromtimestamp(rec['deadline'], timezone.utc).isoformat()
+                     if rec['deadline'] is not None else None),
             rule=5, rule_name='default', template=None, assigned_by=None,
             commands=[], removed=[], knowledge=[], asks=[], heuristic='not-used',
             error=type(error).__name__)

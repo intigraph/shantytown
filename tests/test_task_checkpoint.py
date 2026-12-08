@@ -59,7 +59,8 @@ def test_snapshot_refuses_staged_kit_without_commit(source):
     assert git(ws, 'rev-parse', 'HEAD') == rec['worktree_base_sha']
 
 
-@pytest.mark.parametrize('cause', ['timeout', 'turn-bound', 'hold-refusal', 'blocked', 'done'])
+@pytest.mark.parametrize('cause', ['timeout', 'turn-bound', 'hold-refusal', 'blocked', 'done', 'died', 'launch stalled',
+                                   'approval prompt unanswered'])
 def test_every_finish_path_checkpoints_before_teardown(source, monkeypatch, cause):
     root, ws, rec = source
     (ws / 'module.py').write_text('unfinished\n')

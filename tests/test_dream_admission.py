@@ -86,11 +86,12 @@ def test_dream_job_has_no_source_authority():
     assert not ephemeral.source_job({'job': 'task', 'work_class': 'dream'})
 
 
-def test_real_spawn_gate_binds_dream_bounds_and_refuses_plain_p1(monkeypatch, tmp_path):
+@pytest.mark.parametrize("turns,deadline", [(40, 3700), (0, None)])
+def test_real_spawn_gate_binds_dream_bounds_and_refuses_plain_p1(monkeypatch, tmp_path, turns, deadline):
     from shantytown import cli, config
     args = SimpleNamespace(root=tmp_path, _spawn_item_snapshot=item(),
-        _spawn_candidate_record=dict(job='task', item='cycle-item', max_turns=40,
-                                     spawned_at=100, deadline=3700))
+        _spawn_candidate_record=dict(job='task', item='cycle-item', max_turns=turns,
+                                     spawned_at=100, deadline=deadline))
     cfg = config.Config()
     cfg = replace(cfg, governor=replace(cfg.governor, dream=da.Policy(enabled=True)))
     state = dream.State(tmp_path)

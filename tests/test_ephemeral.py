@@ -51,7 +51,7 @@ def test_config_reads_and_refuses_the_ephemeral_table(tmp_path):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agent = 1\n")
     with pytest.raises(config.ConfigError, match="unknown key"):
         config.load(tmp_path)
-    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nlifetime_minutes = 0\n")
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nlifetime_minutes = -1\n")
     with pytest.raises(config.ConfigError, match="lifetime_minutes"):
         config.load(tmp_path)
     (tmp_path / "shantytown.toml").write_text("[ephemeral.harness_by_job]\nreveiw = \"codex\"\n")
@@ -4231,3 +4231,15 @@ def test_public_triage_prompt_explains_own_commit_repair_up_front(tmp_path, monk
     assert 'OWN unpublished commit' in text
     assert 'retry --publish ONCE' in text
     assert 'Never amend the leased PR head' in text
+
+
+@pytest.mark.parametrize("deadline,turns,context,expected", [
+    (None, 0, 1, ""), (None, 1, 1, "turn budget"),
+    (NOW, 0, 1, "timeout"), (None, 0, 999, "context budget"),
+])
+def test_mailbox_respects_disabled_limits(tmp_path, deadline, turns, context, expected):
+    rec = _rec(tmp_path, deadline=deadline, max_turns=turns,
+               uid_binding={'uid': 51001, 'sha256': 'a' * 64})
+    state = {'version': 1, 'uid': 51001, 'sha256': 'a' * 64,
+             'turns': {'b' * 64: context}, 'result': None}
+    assert eph.apply_mailbox(tmp_path, rec['name'], state, NOW)[1] == expected

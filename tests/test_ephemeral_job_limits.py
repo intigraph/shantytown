@@ -31,7 +31,7 @@ def test_task_limits_override_only_the_task_job(tmp_path):
 @pytest.mark.parametrize("body", [
     "[ephemeral.limits.nope]\nmax_turns = 3\n",
     "[ephemeral.limits.task]\nbudget = 3\n",
-    "[ephemeral.limits.task]\nmax_turns = 0\n",
+    "[ephemeral.limits.task]\nmax_turns = -1\n",
     "[ephemeral.limits.task]\nmax_turns = true\n",
     "[ephemeral]\nlimits = 3\n",
 ])
@@ -74,7 +74,7 @@ def test_a_repo_limit_may_set_one_bound_and_inherit_the_other(tmp_path):
     '[ephemeral.repo_limits."not a repo".task]\nmax_turns = 3\n',
     '[ephemeral.repo_limits."o/n".nope]\nmax_turns = 3\n',
     '[ephemeral.repo_limits."o/n".task]\nmax_concurrent = 3\n',
-    '[ephemeral.repo_limits."o/n".task]\nmax_turns = 0\n',
+    '[ephemeral.repo_limits."o/n".task]\nmax_turns = -1\n',
     '[ephemeral.repo_limits."o/n"]\ntask = 3\n',
     "[ephemeral]\nrepo_limits = 3\n",
 ])
@@ -83,3 +83,49 @@ def test_bad_repo_limits_refuse_at_load(tmp_path, body):
         body = "[ephemeral]\n" + body
     with pytest.raises(config_mod.ConfigError):
         _load(tmp_path, body)
+
+
+@pytest.mark.parametrize("scope", ["ephemeral", "ephemeral.limits.task",
+                                   'ephemeral.repo_limits."owner/repo".task'])
+@pytest.mark.parametrize("minutes,turns", [(0, 0), (0, 2), (10, 0)])
+def test_zero_disables_only_selected_limits(tmp_path, scope, minutes, turns):
+    policy = _load(tmp_path, f"[{scope}]\nlifetime_minutes = {minutes}\nmax_turns = {turns}\n")
+    rec = eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
+                   root=tmp_path, policy=policy, actor=None, administrator="boss",
+                   host=None, now=1000.0, role_of=lambda _: "administrator")
+    assert rec["deadline"] == (1000.0 + minutes * 60 if minutes else None)
+    assert rec["max_turns"] == turns
+    eph.write(tmp_path, rec)
+    assert eph.on_stop(tmp_path, rec["name"], 1, 1001) == ""
+    if minutes:
+        assert eph.on_stop(tmp_path, rec["name"], 1, rec["deadline"]) == "timeout"
+    elif turns:
+        assert eph.on_stop(tmp_path, rec["name"], 1, 10**10) == "turn budget"
+    else:
+        assert eph.on_stop(tmp_path, rec["name"], 1, 10**10) == ""
+        assert eph.on_stop(tmp_path, rec["name"], rec["max_context_k"], 10**10) == "context budget"
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "opencode"])
+@pytest.mark.parametrize("deadline,turns", [(None, 0), (None, 2), (1600, 0), (1600, 2)])
+def test_prompts_describe_only_enabled_bounds(harness, deadline, turns):
+    rec = dict(job="task", item="work-1", name="worker", administrator="boss",
+               harness=harness, deadline=deadline, max_turns=turns, repo="owner/repo")
+    text = eph.prompt(rec)
+    assert ("Bounds: you end" in text) == (deadline is not None or turns > 0)
+    assert ("after 2 turns" in text) == (turns > 0)
+    assert ("1970-01-01T00:26 UTC" in text) == (deadline is not None)
+
+
+def test_unlimited_job_survives_reaping_but_dead_pane_still_ends(tmp_path):
+    policy = _load(tmp_path, "[ephemeral]\nlifetime_minutes = 0\nmax_turns = 0\n")
+    rec = eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
+                   root=tmp_path, policy=policy, actor=None, administrator="boss",
+                   host=None, now=1000.0, role_of=lambda _: "administrator")
+    rec["state"] = eph.LIVE
+    eph.write(tmp_path, rec)
+    ended = []
+    assert eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a), now=10**10) == []
+    assert "no deadline" in " ".join(eph.render([rec], 10**10))
+    eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: ended.append(a), now=10**10)
+    assert ended == [(rec["name"], "failed", "died")]
