@@ -238,6 +238,15 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
 ```
 
 The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
+
+Each ending creates one linked child item containing the full report, exit
+observation and publication receipts. The parent receives one summary comment of
+at most 600 characters: verdict, PR/SHA when available, and the evidence item ID.
+Read that child with `st work item show <evidence-id>`. The stop event carries the
+same evidence pointer. The ledger records each write before sending it; repeated
+endings reuse the receipt. A refused or uncertain write is retained as UNKNOWN,
+without resending or falling back to a full parent comment. Teardown still runs;
+an operator must inspect the recorded write before recovery.
 Legacy guarded merge attempts append `merge_gate_decisions` to that record,
 with the allowed/refused decision, exact refusal reason, repository, PR, head
 and timestamp. These observations use the atomic ledger writer; a recording

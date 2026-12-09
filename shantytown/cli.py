@@ -4735,15 +4735,32 @@ def _forge_full_name(slug: str) -> str | None:
 
 
 def _spawn_item_comment(a):
-    from .work_item import _comments, exact
+    from .work_item import _comments, exact, comment_verified
 
     def comment(item_id, body):
         # Built HERE, not before: a tracker that cannot be reached must cost
         # only the comment leg, never the event or the teardown (notify()).
         tracker = _tracker(a)
         exact(tracker, item_id)
-        _comments(tracker, item_id, body)
+        receipt = _comments(tracker, item_id, body)
+        if not comment_verified(tracker, item_id, body, receipt):
+            raise RuntimeError("item comment readback unproven")
     return comment
+
+
+def _spawn_result_evidence(a):
+    from .work_item import exact
+
+    def create(rec, body):
+        tracker = _tracker(a)
+        exact(tracker, rec['item'])
+        child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                               parent=rec['item'], description=body)
+        observed = exact(tracker, child.id)
+        if observed.description != body:
+            raise RuntimeError('report evidence readback unproven')
+        return child.id
+    return create
 
 
 def _spawn_item_assignee(a):
@@ -4866,6 +4883,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                persist_event=events.persist,
                                comment=_spawn_item_comment(a),
+                               create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
                                card_of=card_of, is_up=is_up, wake=wake if wake_result else None,
                                assignee_of=_spawn_item_assignee(a))
