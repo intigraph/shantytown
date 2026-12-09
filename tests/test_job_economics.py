@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from shantytown.job_economics import read_ledger, render, summarize
+from shantytown.job_economics import read_ledger, render, summarize, text
 
 
 def record(name, cause='report', verdict='done', **extra):
@@ -160,3 +160,23 @@ def test_json_command_prints_window_outcomes(tmp_path, monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result['outcome_mix'] == {'verdict': 1}
     assert result['attempts'][0]['first_commit_at'] is None
+
+
+def test_text_report_counts_unknown_fields_and_never_as_zero():
+    """n27d.8.1: the window report prints the outcome mix and the coverage of
+    first_commit_at, terminal_turns (with source) and tokens; missing is UNKNOWN."""
+    records = [
+        record('a', first_commit_at=130, terminal_turns=4, terminal_turns_source='transcript',
+               delivery=dict(state='verified'), usage=dict(state='known', totals=dict(total_tokens=1000))),
+        record('b', verdict='blocked', terminal_turns=2, terminal_turns_source='stop_hook',
+               delivery=dict(state='verified'), usage=dict(state='unknown')),
+        record('c', cause='launch failed', delivery=dict(state='failed')),
+    ]
+    out = text(summarize(records, 0, 86400, now=86400, baselines=[]))
+    assert 'jobs 3 (terminal 3, live 0)' in out
+    assert 'outcomes: launch failed 1, verdict 2' in out
+    assert 'verdicts: blocked 1, done 1' in out
+    assert 'delivery: failed 1, verified 2' in out
+    assert 'first_commit_at: 1/3 observed, 2 UNKNOWN or no commit' in out
+    assert 'terminal_turns: 2/3 observed (stop_hook 1, transcript 1); median 2, 1 UNKNOWN' in out
+    assert 'tokens: 1/3 known; median 1,000, total 1,000, 2 UNKNOWN' in out

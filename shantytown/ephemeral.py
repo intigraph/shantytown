@@ -3480,7 +3480,7 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
     if prior is not None and prior.get("result") is None:
         try:
             from . import job_usage
-            usage = job_usage.collect(prior, now=now)
+            usage = job_usage.collect(prior, now=now, root=root)
         except Exception as error:  # noqa: BLE001 - capture must never fail an ending
             usage = {"captured_at": now, "state": "unknown",
                      "reason": f"usage capture failed: {type(error).__name__}"}
@@ -3498,9 +3498,18 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             if repair_bundle:
                 rec["repair_bundle"] = repair_bundle
             rec["first_commit_at"] = commit_at
+            # The Stop-hook counter is authoritative when it counted. A job whose
+            # hook never counted (0) falls back to the turns its own transcript
+            # shows; neither observed stays UNKNOWN (None), never 0 (n27d.8.1).
             turns = rec.get("turns")
-            rec["terminal_turns"] = (turns if isinstance(turns, int)
-                                     and not isinstance(turns, bool) and turns > 0 else None)
+            transcript = (usage or {}).get("turns") if isinstance(usage, dict) else None
+            if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+                rec["terminal_turns"], rec["terminal_turns_source"] = turns, "stop_hook"
+            elif (isinstance(transcript, int) and not isinstance(transcript, bool)
+                  and transcript > 0):
+                rec["terminal_turns"], rec["terminal_turns_source"] = transcript, "transcript"
+            else:
+                rec["terminal_turns"], rec["terminal_turns_source"] = None, None
             if usage is not None:
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary,

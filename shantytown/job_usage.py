@@ -5,9 +5,12 @@ teardown). Reading never fails the ending: an unreadable or absent transcript is
 recorded as ``state: "unknown"`` with the reason, never as zero usage.
 
 Where the transcripts are:
-- codex jobs: ``$XDG_STATE_HOME/shantytown/codex/<job>/sessions`` (the durable
-  sessions link the launcher makes), filtered to rollouts whose ``session_meta``
-  cwd is the job workspace.
+- codex jobs: the job's own ``CODEX_HOME``, ``<root>/settings/codex/agent-<job>/sessions``,
+  and ``$XDG_STATE_HOME/shantytown/codex/<job>/sessions`` (the durable link the
+  Remote Control daemon makes), filtered to rollouts whose ``session_meta`` cwd is
+  the job workspace. Ephemeral jobs write only to the first; reading only the
+  second recorded every codex job as UNKNOWN (aegis-n27d.8.1, 267 of 267 codex
+  jobs in the 2026-12 ledger).
 - claude jobs: ``~/.claude/projects/<encoded workspace>/*.jsonl``. Each job has
   its own workspace, so this directory is the job's alone.
 """
@@ -24,9 +27,13 @@ _FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
            "output_tokens", "reasoning_output_tokens", "total_tokens")
 
 
-def _codex_meta(path: Path) -> tuple[str | None, str | None, str | None]:
-    """(session id, cwd, last model) from a codex rollout."""
+def _codex_meta(path: Path) -> tuple[str | None, str | None, str | None, int]:
+    """(session id, cwd, last model, turns) from a codex rollout.
+
+    Codex writes one ``turn_context`` record per turn, so their count is the
+    transcript's turn count. Zero means none was observed, never "no turns"."""
     sid = cwd = model = None
+    turns = 0
     with path.open(encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if '"session_meta"' not in line and '"turn_context"' not in line:
@@ -41,9 +48,11 @@ def _codex_meta(path: Path) -> tuple[str | None, str | None, str | None]:
             if rec.get("type") == "session_meta":
                 sid = payload.get("id") if isinstance(payload.get("id"), str) else sid
                 cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else cwd
-            elif rec.get("type") == "turn_context" and isinstance(payload.get("model"), str):
-                model = payload["model"]
-    return sid, cwd, model
+            elif rec.get("type") == "turn_context":
+                turns += 1
+                if isinstance(payload.get("model"), str):
+                    model = payload["model"]
+    return sid, cwd, model, turns
 
 
 def _claude_model(path: Path) -> str | None:
@@ -61,7 +70,15 @@ def _claude_model(path: Path) -> str | None:
     return model
 
 
-def _sessions(rec: dict, home: Path, state_base: Path):
+def _codex_bases(rec: dict, state_base: Path, root) -> list[Path]:
+    bases = []
+    if root is not None:
+        bases.append(Path(root) / "settings" / "codex" / f"agent-{rec['name']}" / "sessions")
+    bases.append(state_base / "shantytown" / "codex" / rec["name"] / "sessions")
+    return bases
+
+
+def _sessions(rec: dict, home: Path, state_base: Path, root=None):
     from .harness import get as harness_get
     from .stats import _claude_project_dir
     harness, workspace = rec.get("harness"), rec.get("workspace")
@@ -69,38 +86,53 @@ def _sessions(rec: dict, home: Path, state_base: Path):
         raise LookupError(f"usage capture does not support harness {harness!r}")
     reader = harness_get(harness)
     if harness == "codex":
-        base = state_base / "shantytown" / "codex" / rec["name"] / "sessions"
-        for path in sorted(base.glob("*/*/*/*.jsonl")):
-            sid, cwd, model = _codex_meta(path)
-            if cwd == str(workspace):
-                yield sid or path.stem, model, reader.read_usage(path)
+        seen = set()
+        for base in _codex_bases(rec, state_base, root):
+            for path in sorted(base.glob("*/*/*/*.jsonl")):
+                real = path.resolve()
+                if real in seen:        # the durable link can name the same file
+                    continue
+                seen.add(real)
+                sid, cwd, model, turns = _codex_meta(path)
+                if cwd == str(workspace):
+                    yield sid or path.stem, model, reader.read_usage(path), turns
     else:
         base = home / ".claude" / "projects" / _claude_project_dir(str(workspace))
         for path in sorted(base.glob("*.jsonl")):
-            yield path.stem, _claude_model(path), reader.read_usage(path)
+            yield path.stem, _claude_model(path), reader.read_usage(path), None
 
 
 def collect(rec: dict, *, home: Path | None = None, state_base: Path | None = None,
-            now: float | None = None) -> dict:
+            now: float | None = None, root=None) -> dict:
     home = Path(home) if home is not None else Path.home()
     state_base = Path(state_base) if state_base is not None else Path(
         os.environ.get("XDG_STATE_HOME", home / ".local" / "state"))
     out = {"captured_at": time.time() if now is None else now, "harness": rec.get("harness")}
     try:
-        found = list(_sessions(rec, home, state_base))
+        found = list(_sessions(rec, home, state_base, root))
     except (LookupError, OSError, ValueError) as error:
         return dict(out, state="unknown", reason=str(error)[:200])
     if not found:
         return dict(out, state="unknown", reason="no transcript found for the job workspace")
     sessions, totals, unknown = [], dict.fromkeys(_FIELDS, 0), 0
-    for sid, model, usage in found[:MAX_SESSIONS]:
+    turn_counts = []
+    for sid, model, usage, turns in found[:MAX_SESSIONS]:
         values = asdict(usage) if usage is not None else None
-        sessions.append({"id": sid, "model": model, "usage": values})
+        session = {"id": sid, "model": model, "usage": values}
+        if turns is not None:
+            session["turns"] = turns
+        turn_counts.append(turns)
+        sessions.append(session)
         if values is None:
             unknown += 1
             continue
         for key in _FIELDS:
             totals[key] += values[key]
+    # Transcript turns are reported only when every session counted at least
+    # one and nothing was truncated; otherwise UNKNOWN (None), never zero.
+    turns = (sum(turn_counts) if turn_counts and len(found) <= MAX_SESSIONS
+             and all(isinstance(t, int) and t > 0 for t in turn_counts) else None)
+    out["turns"] = turns
     if unknown == len(sessions):
         # A transcript with no usage record is UNKNOWN usage, never zero.
         return dict(out, state="unknown", reason="transcripts carry no usage record",
