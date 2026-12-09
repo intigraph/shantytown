@@ -3442,7 +3442,7 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                                      and not isinstance(turns, bool) and turns > 0 else None)
             if usage is not None:
                 rec["usage"] = usage
-            rec["result"] = {"verdict": verdict, "summary": summary[:1500],
+            rec["result"] = {"verdict": verdict, "summary": summary,
                              "cause": cause, "at": now}
             rec["state"] = ENDING
             rec["ended_at"] = now
@@ -3471,6 +3471,9 @@ def report_text(rec: dict) -> str:
         text += (f"\n\nExit observation: {diagnostic['state']}; "
                  f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
                  "Bounded diagnostic labels and timestamps are in the job ledger.")
+    for field, label in (('publication', 'Publication'), ('end_publication', 'End publication')):
+        if rec.get(field):
+            text += '\n\n' + label + ': ' + json.dumps(rec[field], sort_keys=True)
     return text
 
 
@@ -3478,7 +3481,7 @@ def wake_text(rec: dict) -> str:
     """The live wake typed into a spawner's pane: a pointer, never the summary.
     The summary is the job agent's own words (for a review job, shaped by the
     PR it read); the wake is signed by st, so it must hold only what st wrote.
-    The summary stays in the durable event and the item comment, unsigned."""
+    The full summary stays in the linked evidence item, unsigned."""
     return (f"{report_head(rec)} for {rec['item']}. Read the result in your "
             f"stop events or on the item comment.")
 
@@ -3573,7 +3576,11 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     wake returns True (delivered), False (not typed) or None (typed, submit
     unconfirmed); the text it is given is wake_text, never the summary."""
     problems = []
-    text = report_text(rec)
+    if rec.get('report_evidence', {}).get('item'):
+        from .job_evidence import summary
+        text = summary(rec, rec['report_evidence']['item'])
+    else:
+        text = report_text(rec)
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     detail = (f"({why}) " if why else "") + text
@@ -3601,7 +3608,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
-        comment(rec["item"], text)
+        if not rec.get("report_evidence"):
+            comment(rec["item"], text)
     except Exception as exc:  # noqa: BLE001
         problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
     return problems
@@ -3998,7 +4006,7 @@ def _wake_once(root, name: str, wake):
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None) -> tuple[dict, list[str]]:
+           assignee_of=None, create_evidence=None) -> tuple[dict, list[str]]:
     from .mini_dispatch import settle
     with run_lock(root, name):
         current = read(root, name)
@@ -4052,7 +4060,15 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     run_end(root, name, rec["result"]["verdict"])
     if wake is not None:
         wake = _wake_once(root, name, wake)
-    problems = notify(rec, persist_event=persist_event, comment=comment,
+    evidence_problems = []
+    if create_evidence is not None:
+        from .job_evidence import deliver
+        try:
+            rec = deliver(root, name, create=create_evidence, comment=comment)
+        except Exception as error:
+            rec = read(root, name)
+            evidence_problems.append(f"report evidence UNKNOWN ({type(error).__name__}); inspect before retrying")
+    problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
     schedule_teardown(name)
