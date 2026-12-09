@@ -138,6 +138,7 @@ def summarize(records, start, end, *, now, baselines=()):
                                  wall_minutes=(finish-rec['spawned_at'])/60 if is_ended else None,
                                  first_commit_at=rec.get('first_commit_at'),
                                  terminal_turns=rec.get('terminal_turns'),
+                                 terminal_turns_source=rec.get('terminal_turns_source'),
                                  delivery=(rec.get('delivery') or {}).get('state', 'unknown'),
                                  tokens=value, outcome=category,
                                  verdict=str(result.get('verdict') or 'UNKNOWN')))
@@ -190,12 +191,42 @@ def render(snapshot):
             'are not deducted; net time savings is UNKNOWN without that evidence. Missing baselines remain UNKNOWN.</p></html>')
 
 
+def text(snapshot):
+    """Plain-text window report: outcome mix and per-field coverage.
+
+    Every field is reported as observed/total; a missing value is UNKNOWN and is
+    never counted as zero (n27d.8.1)."""
+    attempts = snapshot['attempts']
+    terminal = [a for a in attempts if a['outcome'] != 'live']
+    lines = [f"jobs {len(attempts)} (terminal {len(terminal)}, live {len(attempts) - len(terminal)})"]
+    mix = Counter(a['outcome'] for a in attempts)
+    lines.append('outcomes: ' + ', '.join(f'{k} {v}' for k, v in sorted(mix.items())) if mix else 'outcomes: none')
+    verdicts = Counter(a['verdict'] for a in terminal if a['outcome'] == 'verdict')
+    if verdicts:
+        lines.append('verdicts: ' + ', '.join(f'{k} {v}' for k, v in sorted(verdicts.items())))
+    delivery = Counter(a['delivery'] for a in terminal)
+    lines.append('delivery: ' + ', '.join(f'{k} {v}' for k, v in sorted(delivery.items())))
+    n = len(terminal)
+    def seen(key):
+        return [a[key] for a in terminal if a.get(key) is not None]
+    commits = [a for a in terminal if a.get('first_commit_at') is not None]
+    lines.append(f"first_commit_at: {len(commits)}/{n} observed, {n - len(commits)} UNKNOWN or no commit")
+    turns = seen('terminal_turns')
+    sources = Counter(a.get('terminal_turns_source') for a in terminal if a.get('terminal_turns') is not None)
+    src = ', '.join(f'{k or "legacy"} {v}' for k, v in sorted(sources.items(), key=lambda kv: str(kv[0])))
+    lines.append(f"terminal_turns: {len(turns)}/{n} observed" + (f" ({src}); median {percentile(turns, .5):g}" if turns else '') + f", {n - len(turns)} UNKNOWN")
+    tokens = seen('tokens')
+    lines.append(f"tokens: {len(tokens)}/{n} known" + (f"; median {percentile(tokens, .5):,.0f}, total {sum(tokens):,.0f}" if tokens else '') + f", {n - len(tokens)} UNKNOWN")
+    return '\n'.join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ledger', type=Path)
     parser.add_argument('start', help='inclusive ISO UTC timestamp')
     parser.add_argument('end', help='exclusive ISO UTC timestamp')
     parser.add_argument('--json', action='store_true', help='print outcome mix and per-job fields as JSON; null means UNKNOWN')
+    parser.add_argument('--text', action='store_true', help='print a plain-text outcome mix and field coverage summary')
     parser.add_argument('--baseline', type=Path, help='JSON list of measured crew work samples')
     args = parser.parse_args()
     def utc(value):
@@ -214,7 +245,8 @@ def main():
         snapshot.update(coverage_errors=errors, source_sha256=digest, reader_version=1,
                         baseline_samples=baselines, scanned_records=len(records))
         snapshot['outcome_mix'] = dict(Counter(row['outcome'] for row in snapshot['attempts']))
-        print(json.dumps(snapshot, ensure_ascii=False) if args.json else render(snapshot))
+        print(json.dumps(snapshot, ensure_ascii=False) if args.json else
+              text(snapshot) if args.text else render(snapshot))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
