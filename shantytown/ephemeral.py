@@ -224,6 +224,67 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     return held
 
 
+#: How long a blocked task report holds its item against a fresh spawn.
+AFTER_REPORT_WINDOW_S = 2 * 3600
+
+
+def recent_blocked_end(root, item: str, now: float,
+                       window_s: float = AFTER_REPORT_WINDOW_S) -> dict | None:
+    """The newest finished task job on `item` that reported `blocked` within the window.
+
+    One item got three task jobs in 15 minutes from two leads, each
+    re-attempting what the job before it had just reported as blocked. A job
+    that died or failed is not a report and never holds the item."""
+    best = None
+    for rec in records(root):
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        ended = rec.get("ended_at")
+        if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
+                or result.get("verdict") != "blocked" or not isinstance(ended, (int, float))
+                or now - ended > window_s or ended > now):
+            continue
+        if best is None or ended > best["ended_at"]:
+            best = rec
+    return best
+
+
+def _comment_time(value) -> float | None:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
+                         after_report: str | None, now: float) -> str | None:
+    """Why a fresh task spawn on `item` must not launch, or None.
+
+    A crew comment after the blocked report is a human disposition and lifts the
+    hold. An unreadable comment history lifts nothing. The refusal quotes the
+    report and the exact override, so a deliberate re-spawn costs one copy-paste."""
+    if prior is None:
+        return None
+    name, ended = prior["name"], prior["ended_at"]
+    if after_report is not None:
+        if after_report.strip() == name:
+            return None
+        return (f"--after-report names {after_report.strip()!r}, but the blocked report on "
+                f"{item} is {name}; nothing was launched. Re-run with: --after-report {name}")
+    for row in (comments or {}).get("rows") or []:
+        author = str(row.get("author") or "").rsplit("/", 1)[-1]
+        when = _comment_time(row.get("when"))
+        if author and not is_ephemeral_name(author) and when is not None and when > ended:
+            return None
+    summary = str((prior.get("result") or {}).get("summary") or "").strip()
+    first = (summary.splitlines() or ["(no summary)"])[0][:300]
+    minutes = max(0, int((now - ended) // 60))
+    return (f"{item}: {name} ended {minutes} min ago with verdict blocked, and nobody has "
+            f"commented on the item since. Its report: \"{first}\". Another job would "
+            f"re-attempt what it just reported; nothing was launched or queued. If the "
+            f"situation has changed, re-run with: --after-report {name}")
+
+
 def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
                   superseded: str | None = None) -> list[str]:
     """Live merge jobs and queued or claimed merge tickets already on repo#pr

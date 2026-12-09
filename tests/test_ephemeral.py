@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -4243,3 +4244,101 @@ def test_mailbox_respects_disabled_limits(tmp_path, deadline, turns, context, ex
     state = {'version': 1, 'uid': 51001, 'sha256': 'a' * 64,
              'turns': {'b' * 64: context}, 'result': None}
     assert eph.apply_mailbox(tmp_path, rec['name'], state, NOW)[1] == expected
+
+
+# --- a fresh task spawn after a blocked report ---------------------------------
+
+def _blocked(root, name, *, ago=60.0, verdict="blocked",
+             summary="Item still blocked by its prerequisite.\nmore detail"):
+    rec = eph.read(root, name)
+    now = time.time()
+    rec.update(state=eph.DONE, ended_at=now - ago,
+               result={"at": now - ago, "cause": "report", "verdict": verdict,
+                       "summary": summary})
+    eph.write(root, rec)
+    return rec
+
+
+def test_after_report_refusal_pure_cases():
+    now = 10_000.0
+    prior = {"name": "eph-task-aaaaaa", "ended_at": now - 600,
+             "result": {"summary": "blocked by X\nsecond line"}}
+    why = eph.after_report_refusal("it-1", prior, None, None, now)
+    assert "eph-task-aaaaaa ended 10 min ago" in why
+    assert '"blocked by X"' in why and "second line" not in why
+    assert why.endswith("re-run with: --after-report eph-task-aaaaaa")
+    assert eph.after_report_refusal("it-1", None, None, None, now) is None
+    assert eph.after_report_refusal("it-1", prior, None, "eph-task-aaaaaa", now) is None
+    wrong = eph.after_report_refusal("it-1", prior, None, "eph-task-bbbbbb", now)
+    assert "--after-report eph-task-aaaaaa" in wrong
+    later = "1970-01-01T02:50:00Z"   # 10_200 s, after the report
+    earlier = "1970-01-01T02:30:00Z"   # 9_000 s, before the report
+    crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
+    assert eph.after_report_refusal("it-1", prior, crew, None, now) is None
+    old = {"rows": [{"author": "sattler", "when": earlier}]}
+    assert eph.after_report_refusal("it-1", prior, old, None, now)
+    job = {"rows": [{"author": "eph-task-aaaaaa", "when": later}]}
+    assert eph.after_report_refusal("it-1", prior, job, None, now)
+    unknown = {"state": "UNKNOWN", "rows": []}
+    assert eph.after_report_refusal("it-1", prior, unknown, None, now)
+
+
+def test_recent_blocked_end_window_and_verdicts(store, monkeypatch):
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (rec,) = eph.live(root)
+    _blocked(root, rec["name"], ago=60)
+    assert eph.recent_blocked_end(root, "it-1", time.time())["name"] == rec["name"]
+    assert eph.recent_blocked_end(root, "it-2", time.time()) is None
+    _blocked(root, rec["name"], ago=eph.AFTER_REPORT_WINDOW_S + 60)
+    assert eph.recent_blocked_end(root, "it-1", time.time()) is None
+    for verdict in ("done", "failed"):
+        _blocked(root, rec["name"], ago=60, verdict=verdict)
+        assert eph.recent_blocked_end(root, "it-1", time.time()) is None
+
+
+def test_a_fresh_spawn_after_a_blocked_report_refuses_with_the_override(
+        store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _blocked(root, first["name"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "Item still blocked by its prerequisite." in err
+    assert f"--after-report {first['name']}" in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert _task(root, "it-1", "--after-report", "eph-task-ffffff") == cli.REFUSED
+    assert _task(root, "it-1", "--after-report", first["name"]) == cli.OK
+    assert len(launched) == 2
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    assert second["after_report"] == {"job": first["name"], "by": "boss"}
+
+
+def test_a_crew_comment_after_the_report_lifts_the_hold(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _blocked(root, first["name"], ago=120)
+    from datetime import datetime, timezone
+    when = datetime.now(timezone.utc).isoformat()
+    from shantytown import job_context
+    monkeypatch.setattr(job_context, "current_comments", lambda tracker, item, timeout=2: {
+        "state": "PARTIAL", "rows": [{"author": "sattler", "when": when}]})
+    assert _task(root, "it-1") == cli.OK and len(launched) == 2
+
+
+def test_an_old_blocked_report_or_a_finished_job_never_refuses(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _blocked(root, first["name"], ago=eph.AFTER_REPORT_WINDOW_S + 60)
+    assert _task(root, "it-1") == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    _blocked(root, second["name"], verdict="done")
+    assert _task(root, "it-1") == cli.OK and len(launched) == 3

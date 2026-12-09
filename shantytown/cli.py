@@ -2208,6 +2208,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="launch a task job although the item already has a live or "
                          "queued task job (a deliberate parallel slice); the reason is "
                          "recorded on the job")
+    sp.add_argument("--after-report", default=None, metavar="JOB",
+                    help="launch a task job although JOB, the item's last task job, "
+                         "reported blocked within 2 h and nobody has commented since "
+                         "; recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="claude | codex (default per job; review: codex)")
@@ -5459,6 +5463,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     f"{req.item} already has a task job: {', '.join(held)}; nothing was "
                     "launched or queued. Wait for it to end, or pass --despite-live "
                     "REASON for a deliberate parallel slice")
+            # A fresh task spawn on an item whose last job just
+            # reported blocked. A retry names its job and a drained ticket was
+            # admitted at enqueue, so neither is checked again.
+            after_report = None
+            if req.job == "task" and not a.retry and ticket is None:
+                prior = eph.recent_blocked_end(a.root, req.item, time.time())
+                why = eph.after_report_refusal(req.item, prior, graph_ctx.get("comments"),
+                                               getattr(a, "after_report", None), time.time())
+                if why:
+                    raise eph.Refused(why)
+                after_report = prior["name"] if prior is not None else None
             # aegis-1jtb: one merge job per PR and one review per (item, PR,
             # head), live or queued. #753 got three merge jobs; aegis-1i5h1j.5
             # got five review tickets in two minutes.
@@ -5503,6 +5518,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+            if after_report:
+                rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite:
                 rec["despite_live"] = {"reason": despite, "by": actor or "operator",
                                        "held": held}
