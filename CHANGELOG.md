@@ -23,6 +23,13 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.38.1](https://github.com/intigraph/shantytown/compare/v0.38.0...v0.38.1) (2026-12-09)
+
+
+### Documentation
+
+* **ephemeral:** clarify bounded run result delivery ([#1145](https://github.com/intigraph/shantytown/issues/1145)) ([94996ec](https://github.com/intigraph/shantytown/commit/94996ecc000ccf463bcf0d37b77643137f61f390))
+
 ## [0.38.0](https://github.com/intigraph/shantytown/compare/v0.37.4...v0.38.0) (2026-12-08)
 
 
