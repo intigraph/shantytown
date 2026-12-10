@@ -19,7 +19,7 @@ DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
 
 
 def git(*args):
-    return subprocess.run(['git', *map(str, args)], capture_output=True, text=True, timeout=30)
+    return subprocess.run(['git', '--no-optional-locks', *map(str, args)], capture_output=True, text=True, timeout=30)
 
 
 def inside(path, root):
@@ -259,7 +259,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     """
     busy = in_use if busy is None else busy
     rows = []
-    state = Path(root) / 'cleanup'
+    protected = Path(root).absolute()
+    state = protected / 'cleanup'
     if not dry_run:
         state.mkdir(parents=True, exist_ok=True)
     with (nullcontext() if dry_run else (state / 'lock').open('a')) as lock:
@@ -337,7 +338,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if refusal:
                     rows.append(dict(path=str(path), bytes=0, reason=refusal))
                     continue
-                if inside(state.absolute(), path) or inside(path, state.absolute()):
+                if inside(protected, path) or inside(path, protected):
                     rows.append(dict(path=str(path), bytes=0, reason='cleanup receipts retained'))
                     continue
                 if any(inside(path, k) or inside(k, path) for k in keep):
@@ -369,7 +370,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     continue
                 if tree in blocked:
                     continue
-                if inside(state.absolute(), tree) or inside(tree, state.absolute()):
+                if inside(protected, tree) or inside(tree, protected):
                     rows.append(dict(path=str(tree), bytes=0, reason='cleanup receipts retained'))
                     continue
                 if tree in primary or not (tree / '.git').is_file():

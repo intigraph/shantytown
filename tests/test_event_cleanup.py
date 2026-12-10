@@ -711,9 +711,13 @@ def test_apply_retains_cleanup_receipts_inside_derived_output(repo):
     (root / 'cleanup').mkdir(parents=True)
     receipt = root / 'cleanup/events.jsonl'
     receipt.write_text('retained receipt\n')
+    log = root / 'logs/build/session.log'
+    log.parent.mkdir(parents=True)
+    log.write_text('retained log\n')
     rows = c.cleanup(root, 'worker', [tree], trigger='cycle', dry_run=False,
                      busy=lambda p: False, log=lambda s: None)
     assert receipt.read_text().startswith('retained receipt\n')
+    assert log.read_text() == 'retained log\n'
     assert tree.is_dir()
     assert not any(row['bytes'] for row in rows)
     assert any(row['reason'] == 'cleanup receipts retained' for row in rows)

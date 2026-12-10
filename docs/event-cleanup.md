@@ -16,8 +16,8 @@ are listed with zero planned bytes. Preview does not authorize later removal.
 
 The `cleanup()` API also previews by default. Lifecycle hooks explicitly pass
 `dry_run=False` to apply their existing event-bound cleanup. The command only
-previews. Paths containing the st cleanup receipt directory, and paths inside
-that directory, are retained during application as well as preview.
+previews. Paths containing the st state root (including receipts and logs), and paths inside
+that root, are retained during application as well as preview.
 
 A successful crew cycle and an ephemeral completion invoke cleanup for that
 agent's declared worktrees. There is no cleanup timer. Primary crew checkouts
