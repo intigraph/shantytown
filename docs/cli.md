@@ -963,3 +963,10 @@ Publication preflight fetches the remote base before scanning unpublished commit
 so stale local base branches do not make already published history part of the scan.
 Launch refresh uses the remote default branch explicitly when a workspace branch
 has no upstream; updates still require a fast-forward and preserve local work.
+
+
+Ephemeral spawn readiness overrides accept a nonempty reason:
+`--despite-credential`, `--despite-publication`, `--despite-governor`, and
+`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+for the checked declarations, UNKNOWN results, retained boundaries and ledger
+attribution. An override changes readiness admission, not the job's authority.

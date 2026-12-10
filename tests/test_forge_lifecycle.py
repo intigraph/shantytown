@@ -229,6 +229,9 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     calls = []
     def request(path):
         calls.append(path)
+        if path == 'repos/owner/repo':
+            return dict(full_name='owner/repo', archived=False, mirror=False,
+                        permissions={'push': True})
         assert path == 'repos/owner/repo/pulls/7'
         return info
     if forge == 'forgejo':
