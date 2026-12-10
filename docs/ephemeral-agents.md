@@ -2288,6 +2288,75 @@ complete successfully and the AgentType's singleton fields must read back exactl
 A failed read-back is an unknown write outcome: inspect before retrying. Publishing this data live
 is a separate operator action; a dry run writes nothing.
 
+### Deterministic spawn preflight
+
+Before queueing, cutting a worktree or launching a job, spawn checks the
+credential sources declared with `[[credentials]]` and `to = ["jobs"]`.
+Environment sources must be nonempty; file sources must exist as nonempty regular
+files, without following symlinks. This check never opens a credential file,
+prints its contents or runs a resolver. A command source is checked only for its
+executable; its payload remains explicitly UNKNOWN. Credentials not declared for
+job delivery cannot be inferred from item prose. Presence does not prove validity,
+access rights or that a remote service will accept the credential; ordinary
+credential delivery still resolves and validates it at launch.
+
+For source jobs, the target-repository publication preflight loads the selected
+store's publication policy and reads the target's metadata once. An archived or
+mirror target, explicit lack of push permission, or unreadable guard configuration
+refuses before allocation. Target visibility or transport failure is reported as
+UNKNOWN rather than mistaken for a deterministic content violation. Preflight
+cannot clear unwritten changes: normal publication still checks the actual
+introduced commits, content, metadata, target and lease. In particular, it must
+not scan historical ancestors or the private item prompt as new public content.
+
+The usage governor already runs before launch. A measured usage exclusion can be
+explicitly overridden; unknown accounting, account identity and capacity waits
+retain their existing handling. The existing red-default-branch CI check also runs
+on retries and queue drains, before releasing the retried job. Unknown CI is
+reported, not called green. Dry runs perform local presence and publication
+readiness checks but retain the existing no-base-CI-query behavior.
+
+Each preflight has a reasoned override, validated as nonempty:
+`--despite-credential REASON`, `--despite-publication REASON`,
+`--despite-governor REASON`, and the existing `--despite-red-base REASON`.
+Reasons and the requesting actor are recorded on the job; queued tickets and
+retries retain them while re-running the checks. These flags grant no credentials,
+publish capability, broader job scope or exemption from downstream guards.
+An operator repairing the readiness check itself can therefore record that slice
+without silently disabling the publication or credential policy.
+
+### Measuring refusal reduction
+
+Compare the first natural verdict cohort after installation with the recorded
+197 blocked verdicts out of 416 (47.36%). Report the installed revision, exact
+cohort bounds, verdict denominator, coverage errors, and delivered-with-residuals
+counts. A historical separately classified sample contains 194 blocked reports,
+35.37 recorded elapsed hours, and 29 delivered-but-blocked flags; it is not the
+same denominator and must not be silently substituted for the baseline. The
+classifications are judgments from reports, not fresh runtime measurements.
+
+The highest-count classes in that sample were:
+
+| Primary class | Jobs | Recorded hours | Routine-work disposition |
+|---|---:|---:|---|
+| New branch publication lookup failed | 17 | 2.25 | Source fix/removal candidate |
+| PR title/body edit failed | 15 | 4.64 | Source fix/removal candidate |
+| Own PR CI evidence read refused | 14 | 1.00 | Source fix/removal candidate |
+| Historical tracker identifiers scanned as new content | 13 | 1.65 | Narrow guard to introduced commits |
+| Empty item/origin mismatch in preflight | 13 | 1.04 | Source fix/removal candidate |
+| Validation exceeded its bound after publication | 13 | 2.65 | Budget/baseline issue, not a permission gate |
+| Job provisioning mismatch | 11 | 0.43 | Correct request and preflight known inputs |
+| Open prerequisite | 11 | 0.30 | Retain prerequisite check |
+| Turn/time budget exhausted | 10 | 1.93 | Budget issue, not a permission gate |
+| Candidate push/base fetch ordered incorrectly | 8 | 3.04 | Source fix/removal candidate |
+| Job's own publish invalidated its binding | 7 | 7.42 | Source fix/removal candidate |
+| Opaque digest check caught lockfile checksums | 6 | 0.50 | Exempt structured lockfile checksum fields |
+
+Human authorization (7 jobs) and operations outside a source job's scope (6)
+remain real boundaries. Routine-work candidates call for source corrections,
+never routing around a refusal. Installed fixes and their natural post-install
+outcome are separate receipts from this historical ranking.
+
 ## Private job economics snapshot
 
 Generate a single standalone HTML page from an explicitly selected ephemeral

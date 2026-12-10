@@ -916,6 +916,10 @@ priority; no setting is added to crew panes or shell profiles.
   their single SDK send; named acknowledgments retain exact ownership reads plus
   the SDK mark-read call. Their internal server call budgets are unchanged.
   The status-bar `--count` TTL cache remains separate.
+- Codex haul continuation backoff is keyed by anchor and item revision. During
+  backoff, a lightweight revision probe replaces full active-item hydration.
+  A revision change resets the delay; missing or unreadable revision evidence
+  falls through to the normal read. Session ceilings still take precedence.
 - **`st inbox` is thin, not a bus.** The default send is still one line — a tmux send-keys to an
   agent's pane. `-d/--durable` adds a *store*, and only a store: the inbox is three methods
   (deliver / unread / mark_read), with no queue, no threads, no routing, no retry, and no delivery
@@ -983,3 +987,10 @@ both cases: three warm stops cost six observed wire requests (three watermark,
 three change-feed) before this field cache, and three watermark requests after it.
 This local measurement excludes initialization and does not establish fleet-wide
 request rates or the one-hour acceptance target.
+
+
+Ephemeral spawn readiness overrides accept a nonempty reason:
+`--despite-credential`, `--despite-publication`, `--despite-governor`, and
+`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+for the checked declarations, UNKNOWN results, retained boundaries and ledger
+attribution. An override changes readiness admission, not the job's authority.
