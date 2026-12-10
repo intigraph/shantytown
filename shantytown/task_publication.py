@@ -122,6 +122,23 @@ def pending_receipt(rec, workspace):
     return None
 
 
+def adopt_pending_pr(rec):
+    """The record bound to the task job's own pending draft, or the record unchanged.
+
+    aegis-n27d.8.2 P3/C1: after a job creates its draft, the read-only ledger
+    inside the sandbox shows no PR until the supervisor merges the receipt.
+    Only a receipt from this same job and repository, on its own wt/<job>
+    branch, is adopted. The adopted record carries 'pr_from_receipt' so that
+    callers re-prove the forge's head ref, not just the number."""
+    if rec.get('pr') or rec.get('job') != 'task' or not rec.get('workspace'):
+        return rec
+    own = pending_receipt(rec, rec['workspace'])
+    if own is None or own['branch'] != f"wt/{rec.get('name')}":
+        return rec
+    return {**rec, 'pr': own['pr'], 'pr_from_receipt': True,
+            'publication_binding': {key: own[key] for key in ('repo', 'pr', 'branch', 'head')}}
+
+
 def own_published_heads(rec, workspace) -> set:
     """Heads this job itself published and read back.
 
