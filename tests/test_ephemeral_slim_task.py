@@ -96,3 +96,12 @@ def test_task_prompt_requires_proven_base_comparison(harness):
     assert 'PR body' in text
     assert 'UNKNOWN/missing/timed-out base evidence block publication' in text
     assert 'CI stays the judge' in text
+
+
+@pytest.mark.parametrize('harness', ['opencode', 'codex', 'claude', 'agy'])
+def test_task_prompt_routes_pr_body_through_publication(harness):
+    """aegis-n27d.8.2 M1: the prompt required a PR body section that no job
+    command could write (gh pr edit and gh api are forbidden to jobs)."""
+    text = eph.prompt(dict(REC, harness=harness))
+    assert '--pr-body-file <file>' in text
+    assert '`gh pr edit` and `gh api` are not available to jobs.' in text

@@ -663,3 +663,57 @@ def test_five_path_conflict_merge_publishes_descendant_without_switching(repair,
     assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
     assert git('--git-dir', remote, 'rev-parse', 'main').stdout.strip() == current_main
     assert len([call for call in calls if call[2] == 'push']) == 1
+
+
+@pytest.mark.parametrize('outcome', ['updated', 'guard-refused'])
+def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatch, capsys, tmp_path, outcome):
+    """aegis-n27d.8.2 M1: --publish carries the PR body a job may not gh-edit."""
+    from types import SimpleNamespace
+    from shantytown import cli, publication_receipt, publication_text as guard
+    from test_ephemeral import _st
+    rec, head, info, run, calls, remote, _ = repair
+    rec.update(head=info['head']['sha'], item='it-1')
+    info.update(labels=[], draft=True, title='wip(task): x', body='old')
+    root = Path(rec['workspace']).parent / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    eph.write(root, rec)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix='',
+        publication_public_forgejo_repos=()))
+    monkeypatch.setattr(guard, 'item_checker', lambda: None)
+    patches = []
+
+    def api(path, body=None, *, method=None):
+        if path == 'repos/o/n':
+            visibility = 'private' if outcome == 'updated' else 'public'
+            return dict(id=1, full_name='o/n', visibility=visibility,
+                        private=visibility == 'private', internal=False)
+        if body is not None:
+            patches.append(body)
+            info.update(body)
+        # Like the forge, report the branch's real current tip.
+        info['head']['sha'] = git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip()
+        return info
+    monkeypatch.setattr(cli, '_publication_api', lambda _: api)
+    publish = pub.publish
+    monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
+    text = ('Pre-existing failures\n\n- t::x pre-existing on base' if outcome == 'updated'
+            else 'Fixed example-ticket.')
+    body_file = tmp_path / 'body.md'
+    body_file.write_text(text)
+    capsys.readouterr()
+    assert _st(root, '--publish', '--head', head, '--pr-title', 'fix(module): finish it',
+               '--pr-body-file', str(body_file)) == cli.OK
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    receipt = json.loads((Path(rec['workspace']) / publication_receipt.FILE).read_text())
+    assert receipt['publication'] == dict(repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+    if outcome == 'updated':
+        assert printed['metadata'] == ['body', 'title']
+        assert info['title'] == 'fix(module): finish it' and info['body'].startswith(text)
+        assert info['draft'] is True                         # draft state untouched
+    else:
+        assert 'public publication refused' in printed['metadata_refused'] and patches == []

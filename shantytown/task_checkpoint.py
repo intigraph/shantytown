@@ -82,6 +82,58 @@ def final_metadata(rec, head, summary):
     return title, body
 
 
+METADATA_BODY_MAX = 60000
+
+
+def update_metadata(rec, receipt, title, body, *, api):
+    """Set the job's own PR title and/or body after a verified publication.
+
+    Task jobs may not run `gh pr edit` or `gh api` (exec policy), yet the task
+    prompt requires a "Pre-existing failures" section in the PR body and CI
+    rejects the WIP title. 15 jobs in three days ended blocked on exactly that
+    (aegis-n27d.8.2 M1). The update runs the same gates as finalize(): the
+    public-text guard, the item trailer, the head still being the published
+    head, and a read-back. It never changes draft state; a DONE ending still
+    finalizes."""
+    from . import publication_text, task_publication
+    if title is None and body is None:
+        return receipt
+    if title is not None and not CONVENTIONAL.fullmatch(title):
+        raise eph.Refused('PR title must be a conventional type(scope): summary title')
+    if body is not None and (not body.strip() or len(body.encode()) > METADATA_BODY_MAX):
+        raise eph.Refused('PR body must be nonempty and at most 60000 bytes')
+    repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
+    fields = [(name, value) for name, value in (('PR title', title), ('PR body', body)) if value is not None]
+    try:
+        public = publication_text.public_target(api, repo, forge=forge)
+        publication_text.scan(fields, item_exists=publication_text.item_checker(), public=public)
+    except publication_text.Refused as error:
+        raise eph.Refused(str(error)) from None
+    patch = {}
+    if title is not None:
+        patch['title'] = title
+    if body is not None:
+        try:
+            patch['body'] = body + preflight.item_trailer(body, rec['item'], public)
+        except preflight.Refused as error:
+            raise eph.Refused(str(error)) from None
+    path = f'repos/{repo}/pulls/{pr}'
+
+    def bound(info):
+        current = task_publication.pr_binding(repo, pr, info, forge=forge)
+        if current['head'] != receipt['head'] or current['branch'] != receipt['branch']:
+            raise eph.Refused('PR head moved after publication; metadata unchanged')
+        return info
+
+    bound(api(path))
+    api(path, patch, method='PATCH')
+    info = bound(api(path))
+    if ('title' in patch and info.get('title') != patch['title']
+            or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
+        raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
+    return {**receipt, 'metadata': sorted(patch)}
+
+
 def finalize(rec, receipt, title, body, *, api):
     """Bring an existing job PR to its DONE state: real title/body, not draft.
 

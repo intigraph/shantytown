@@ -603,3 +603,42 @@ def test_done_on_private_target_keeps_item_link_in_final_body(source, monkeypatc
     _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, visibility='private')
     checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes[0][1]['body'] == SUMMARY + '\n\n' + 'Be' + 'ad: ' + rec['item']
+
+
+# --- a job sets its own PR title/body through publication (aegis-n27d.8.2 M1) ---
+
+BODY = 'Pre-existing failures\n\n- tests/test_x.py::test_y pre-existing on base'
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_metadata_update_sets_body_and_title_without_touching_draft(source, monkeypatch, forge):
+    """15 jobs in three days ended blocked because gh pr edit is forbidden to
+    jobs while the prompt required a PR body section."""
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, 'fix(module): finish the change', BODY, api=api)
+    assert got['metadata'] == ['body', 'title'] and got['head'] == head
+    assert [w[0] for w in writes] == ['patch']                     # no ready-for-review mutation
+    assert writes[0][1]['title'] == 'fix(module): finish the change'
+    assert writes[0][1]['body'].startswith(BODY)
+
+
+def test_metadata_update_runs_the_guard_and_title_rule_before_any_write(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    with pytest.raises(eph.Refused):
+        checkpoint.update_metadata(rec, receipt, None, 'Fixed example-ticket today.', api=api)
+    with pytest.raises(eph.Refused, match='conventional'):
+        checkpoint.update_metadata(rec, receipt, 'wip(task): more', None, api=api)
+    with pytest.raises(eph.Refused, match='nonempty'):
+        checkpoint.update_metadata(rec, receipt, None, '   ', api=api)
+    assert writes == []
+    assert checkpoint.update_metadata(rec, receipt, None, None, api=api) is receipt
+
+
+def test_metadata_update_refuses_when_the_head_moved(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head='d' * 40, verified=True)
+    with pytest.raises(eph.Refused, match='head moved'):
+        checkpoint.update_metadata(rec, receipt, None, BODY, api=api)
+    assert writes == []

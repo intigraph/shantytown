@@ -2180,6 +2180,10 @@ def build_parser() -> argparse.ArgumentParser:
                                             'pr-diff', 'pr-commits', 'pr-status'),
                          help="controller-built GET for this source job's own PR")
     sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA for --read")
+    sp.add_argument("--pr-title", default=None,
+                    help="with --publish: set the job's own PR title (conventional type(scope): summary)")
+    sp.add_argument("--pr-body-file", default=None, type=Path,
+                    help="with --publish: set the job's own PR body from this file (- for stdin)")
     sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
                          help="PR triage only: close its own head with a proved merged replacement and --summary reason")
     sp_mode.add_argument("--merge", action="store_true",
@@ -5149,10 +5153,24 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 result = publish(rec, a.head, api=_publication_api(rec))
             else:
                 result = task_publication.publish(rec, a.head, gh=_publication_api(rec))
+            title = getattr(a, "pr_title", None)
+            body_file = getattr(a, "pr_body_file", None)
+            if title is not None or body_file is not None:
+                from .task_checkpoint import update_metadata
+                body = None
+                if body_file is not None:
+                    raw = sys.stdin.read(70000) if str(body_file) == "-" else body_file.read_text(encoding="utf-8")[:70000]
+                    body = raw
+                try:
+                    result = update_metadata(rec, result, title, body, api=_publication_api(rec))
+                except eph.Refused as error:
+                    # The push itself is published and verified; only metadata failed.
+                    result = {**result, "metadata_refused": str(error)[:300]}
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
             from .publication_receipt import submit
-            result["publication_record"] = submit(a.root, me, result, rec["workspace"])
+            receipt = {k: v for k, v in result.items() if k not in ("metadata", "metadata_refused")}
+            result["publication_record"] = submit(a.root, me, receipt, rec["workspace"])
             print(json.dumps(result))
             return OK
         if a.merge:
