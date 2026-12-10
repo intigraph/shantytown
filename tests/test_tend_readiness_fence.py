@@ -45,6 +45,8 @@ def test_multi_batch_candidate_scan_pays_one_watermark_not_one_fence_per_batch(s
 
 
 def _tracker(monkeypatch, seen):
+    from shantytown import haul_snapshot
+    monkeypatch.setattr(haul_snapshot, "read", lambda proof, owner, timeout, fetch: fetch())
     tracker = object.__new__(SdTracker)
     tracker.timeout = 1
     tracker.prove_store = lambda: PROOF

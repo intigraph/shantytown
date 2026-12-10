@@ -210,3 +210,19 @@ def test_legacy_counts_stay_bounded_across_cached_and_changed_windows(wire):
         assert box.unread_count('worker') == 1702
     assert calls == ['worker'] * 3
     assert len(tracker.list_calls) == 2
+
+
+def test_changed_watermark_refreshes_once_for_two_stop_consumers(wire, monkeypatch):
+    box, _ = box_for(wire)
+    box.unread('worker')
+    wire.tx += 1
+    wire.calls.clear()
+    def consume(args):
+        for _ in range(2):
+            current, _ = box_for(wire)
+            assert len(current.unread('worker')) == 1
+        return 0
+    monkeypatch.setattr(stop_event, '_main', consume)
+    assert stop_event.main(['haul']) == 0
+    assert wire.calls == ['http://example.test/watermark', 'list',
+                          'http://example.test/watermark']

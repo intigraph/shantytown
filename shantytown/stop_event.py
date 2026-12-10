@@ -73,8 +73,9 @@ from .tmux import Tmux, declared_socket
 # emitted from every Stop hook.  Without a rate limit a standing drain anchor
 # turns ordinary turn boundaries into coordinator churn (six stops in 70s,
 # aegis-nvz3s).  The first prompt is always immediate; subsequent prompts for
-# the *same* anchor back off exponentially.  A new anchor is a new piece of
-# work and starts fresh.
+# the same (anchor, item revision) back off exponentially. A changed item
+# may carry a new ruling or evidence and must resume immediately. The existing
+# owner projection supplies the revision; no exact item read is added.
 HAUL_RESUME_INITIAL_BACKOFF_S = 60.0
 HAUL_RESUME_MAX_BACKOFF_S = 15 * 60.0
 
@@ -84,18 +85,19 @@ def _haul_resume_marker(root: Path, agent: str) -> Path:
 
 
 def _allow_haul_resume(root: Path | None, agent: str, nid: str,
-                       now: float | None = None) -> bool:
+                       now: float | None = None, *, revision: int | None = None) -> bool:
     """Whether this active anchor may emit a continuation prompt now.
 
     The marker is advisory only: unreadable state, a failed write, or a test
     with no root all allow the prompt.  A limiter must never strand a Codex
     worker merely because its small local state file is unavailable.
     """
-    if root is None:
+    if root is None or type(revision) is not int or revision < 1:
         return True
     try:
         d = json.loads(_haul_resume_marker(root, agent).read_text(encoding="utf-8"))
-        if d.get("anchor") != nid:
+        if (d.get("anchor") != nid or type(d.get("revision")) is not int
+                or d["revision"] != revision):
             return True
         last = float(d["at"])
         prompts = max(1, int(d.get("prompts", 1)))
@@ -111,21 +113,22 @@ def _allow_haul_resume(root: Path | None, agent: str, nid: str,
 
 
 def _mark_haul_resume(root: Path | None, agent: str, nid: str,
-                      now: float | None = None) -> None:
+                      now: float | None = None, *, revision: int | None = None) -> None:
     """Best-effort record of an emitted resume prompt; never blocks the hook."""
-    if root is None:
+    if root is None or type(revision) is not int or revision < 1:
         return
     try:
         p = _haul_resume_marker(root, agent)
         prompts = 1
         try:
             old = json.loads(p.read_text(encoding="utf-8"))
-            if old.get("anchor") == nid:
+            if (old.get("anchor") == nid and type(old.get("revision")) is int
+                    and old["revision"] == revision):
                 prompts = max(1, int(old.get("prompts", 1))) + 1
         except Exception:                # noqa: BLE001
             pass
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"anchor": nid,
+        p.write_text(json.dumps({"anchor": nid, "revision": revision,
                                  "at": time.time() if now is None else now,
                                  "prompts": prompts}), encoding="utf-8")
     except Exception:                    # noqa: BLE001
@@ -829,9 +832,9 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
             rid = resume.get("id", "?")
             if _ceiling_took_the_stop(root, me, rid)[0]:
                 return 0
-            if not _allow_haul_resume(root, me, rid):
+            if not _allow_haul_resume(root, me, rid, revision=resume.get("revision")):
                 return 0
-            _mark_haul_resume(root, me, rid)
+            _mark_haul_resume(root, me, rid, revision=resume.get("revision"))
             title = resume.get("title") or ""
             from .tracker_examples import for_deployment
             examples = for_deployment(root, reg)

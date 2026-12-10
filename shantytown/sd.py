@@ -1094,8 +1094,10 @@ class SdTracker(BrTracker):
             return None
         from .seeds_plate import owner_rows
         proof = self.prove_store()
-        rows = owner_rows(proof, None, feed_owners=(owner,),
-                          active_only=True, include_waits=True, timeout=self.timeout).exact()
+        from .haul_snapshot import read
+        rows = read(proof, owner, self.timeout, lambda: owner_rows(
+            proof, None, feed_owners=(owner,), active_only=True,
+            include_waits=True, timeout=self.timeout).exact())
         # Active status proves neither closed dependencies nor a lapsed external
         # gate. The shared readiness projection reobserves both each pass.
         ready = self._candidate_ready(rows, proof)
