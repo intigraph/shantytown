@@ -81,6 +81,48 @@ def test_release_checksum_forms(line, allowed):
             guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
 
 
+@pytest.mark.parametrize('line,allowed', [
+    ('file: tool.tar.gz\nref: v1.0\nsha256: HASH', True),
+    ('{"file": "tool.tar.gz", "sha256": "HASH"}', True),
+    ('url: https://example.org/releases/v1/tool.tar.gz\nsha256: HASH', True),
+    ('https://example.org/releases/download/v1/tool.tar.gz\nsha256: HASH', True),
+    ('tool_sha256: HASH\ntag: v1', True),
+    ('artifact: tool.tar.gz\nchecksum: HASH', True),
+    ('HASH', False),
+    ('file: tool.tar.gz\nHASH', False),
+    ('file: tool.tar.gz\nsha256: HASH', True),
+    ('file: tool.tar.gz\n\nsha256: HASH', False),
+    ('file: tool.tar.gz\nmode: binary\nsha256: HASH', False),
+    ('file: tool.tar.gz\ntoken: HASH', False),
+    ('file: tool.tar.gz\nsecret: HASH', False),
+    ('file: tool.tar.gz\nkey: HASH', False),
+    ('file: tool.tar.gz\nsecret_sha256: HASH', False),
+    ('# file: tool.tar.gz\nsha256: HASH', False),
+    ('sha256: HASH # file: tool.tar.gz', False),
+    ('sha256: HASH', False),
+    ('{"file": "tool.tar.gz", "key": "HASH"}', False),
+    ('file: tool.tar.gz\nsha256: HASH # OTHER', False),
+    ('file: tool.tar.gz\ntoken: SHORT', False),
+    ('file: tool.tar.gz\ntoken: BASE64', False),
+])
+def test_artifact_checksum_pins(line, allowed):
+    # Credential checks must still reject shorter hex and base64 values.
+    text = (line.replace('HASH', 'ab' * 32).replace('OTHER', 'cd' * 32)
+            .replace('SHORT', 'ab' * 20).replace('BASE64', 'QmFzZTY0' * 8))
+    patch = ('diff --git a/pins.yaml b/pins.yaml\n+++ b/pins.yaml\n'
+             '@@ -0,0 +1,10 @@\n' +
+             '\n'.join('+' + part for part in text.splitlines()) + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    if allowed:
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+    else:
+        with pytest.raises(guard.Refused, match='digest|token'):
+            guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
 
 @pytest.mark.parametrize('surrounding,allowed', [
     ('assert_eq!(\n    format!("{:x}", Sha256::digest(fs::read(&path).expect("pinned binary"))),\n    "HASH"\n);', True),
@@ -987,3 +1029,25 @@ def test_configured_digest_class_still_refuses_uv_lock_hash(publication_policy):
         stream.write("digest = '[a-f0-9]{64}'\n")
     with pytest.raises(guard.Refused, match='configured-digest at'):
         guard.commits(_added('uv.lock', UV_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_artifact_checksum_context_cannot_cross_hunks():
+    patch = ('diff --git a/pins.yaml b/pins.yaml\n+++ b/pins.yaml\n'
+             '@@ -1 +1 @@\n+file: tool.tar.gz\n'
+             '@@ -20 +20 @@\n+sha256: ' + 'ab' * 32 + '\n')
+    def read(*args):
+        if args[0] == 'merge-base':
+            return 'b' * 40
+        return patch if '--patch' in args else 'fix: pin release\0'
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.commits(read, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_artifact_checksum_exception_keeps_metadata_and_denylist(publication_policy):
+    text = 'file: tool.tar.gz\nsha256: ' + 'ab' * 32
+    with pytest.raises(guard.Refused, match='digest'):
+        guard.scan([('PR body', text)])
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest'):
+        guard.scan([('added lines', text)], release_checksums=True)
