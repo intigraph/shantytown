@@ -563,6 +563,13 @@ its name, because those classes name estate-internal detail, and they skip the
 bare tracker-item proof. Generic private-key, token and opaque digest checks still
 apply on every target. Public repositories enforce every configured class.
 
+Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
+`*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
+field (or a release URL) occurs on the same or immediately adjacent line in
+that hunk. Bare digests, credential fields and more distant artifact context
+remain refused. This exception applies only to the built-in digest class;
+configured denylist patterns and PR metadata checks remain enforced.
+
 Configure deployment-specific names in `.shanty/shantytown.toml`:
 
 ```toml

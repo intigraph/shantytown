@@ -108,6 +108,36 @@ _CHECKSUM_PRINTF = re.compile(
     r"\s*\|\s*sha256sum --check(?: --status)?\s*$", re.I)
 
 
+# Structured release pins are public integrity data. Require a named checksum
+# field and nearby artifact evidence so unrelated opaque values still refuse.
+_ARTIFACT_FIELD = re.compile(
+    r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
+    r'(?:artifact|file|url|tag|ref|version)["\']?\s*[:=]\s*[^\s#},]+', re.I)
+_RELEASE_URL = re.compile(r'^\s*https://[^\s/]+/[^\s]*releases/[^\s]+\s*$', re.I)
+_ARTIFACT_CHECKSUM = re.compile(
+    r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
+    r'(?P<key>sha256|checksum|[a-z][a-z0-9_]*_sha256)["\']?\s*[:=]\s*'
+    r'["\']?(?P<digest>[a-f0-9]{64})["\']?(?=\s*(?:[,}#]|$))', re.I)
+
+
+def _artifact_checksums(text):
+    spans = set()
+    lines = text.split('\n')
+    offset = 0
+    for index, line in enumerate(lines):
+        nearby = lines[max(0, index - 1):index + 2]
+        # Comments cannot supply the evidence for admitting an opaque value.
+        if any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
+               or _RELEASE_URL.fullmatch(part) for part in nearby):
+            for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
+                if re.search(r'(?:^|_)(?:token|secret|key|password|api_key)(?:_|$)',
+                             pin['key'], re.I):
+                    continue
+                spans.add((offset + pin.start('digest'), offset + pin.end('digest')))
+        offset += len(line) + 1
+    return spans
+
+
 def _call_arguments(text, name):
     """Parse one complete Rust call, preserving argument offsets in the input."""
     opening = re.match(r"\s*" + re.escape(name) + r"\s*\(", text)
@@ -230,7 +260,8 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
-        asserted = _asserted_checksums(text) if release_checksums else set()
+        asserted = (_asserted_checksums(text) | _artifact_checksums(text)
+                    if release_checksums else set())
         for match in (_BARE_ITEM.finditer(text) if public else ()):
             line = text.count("\n", 0, match.start()) + 1
             column = match.start() - text.rfind("\n", 0, match.start())
