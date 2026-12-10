@@ -1004,6 +1004,14 @@ class MessageGraphInbox:
             if page is not None and (counted or not page['has_more']):
                 window = [self._as_message(me.split('/')[-1], row) for row in page['messages']]
                 total, more = page['total'], page['has_more']
+            elif counted_native:
+                # aegis-n1lu: a counted read (the status bar's --count, the
+                # bounded list view) never falls back to the unbounded
+                # `sd msg list --all-windows`. Without `sd msg inbox` (an older
+                # sd) or after its 408, that listing outgrew quipu's 10 s query
+                # timeout and timed out on every status refresh. UNKNOWN instead.
+                raise RuntimeError('unread count UNKNOWN: bounded `sd msg inbox` is unavailable '
+                                   'or timed out; the unbounded message listing is not used for counts')
             else:
                 window = self._window_unread(me)
                 total, more = len(window), False

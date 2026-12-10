@@ -133,3 +133,48 @@ def test_counted_snapshot_movement_stays_unknown(wire):
     box._tracker.message_inbox = moving
     with pytest.raises(RuntimeError, match='watermark moved'):
         box.unread_count('reader')
+
+
+# --- aegis-n1lu: counts never fall back to the unbounded message listing ------
+
+@pytest.mark.parametrize('reader', ['count', 'view'])
+def test_count_without_native_inbox_is_unknown_never_the_unbounded_list(reader):
+    """Stiwi's Mac (sd 0.30.2, no `sd msg inbox`) fell back to `sd msg list
+    --all-windows` on every status refresh; it outgrew quipu's 10 s query
+    timeout (HTTP 408 every ~75 s, QuipuRepeatedTimeouts)."""
+    listed = []
+    trk = SimpleNamespace(message_inbox=lambda _: None,          # missing, or 408
+                          list_messages=lambda *a, **k: listed.append(k) or pytest.fail('unbounded list'))
+    box = MessageGraphInbox(FakeLegacy([]), trk)
+    with pytest.raises(RuntimeError, match='unread count UNKNOWN'):
+        box.unread_count('reader') if reader == 'count' else box.unread_view('reader', limit=100)
+    assert listed == []
+
+
+def test_old_sd_answers_408_as_none_and_the_count_is_unknown():
+    trk, _ = tracker([ok({}), SimpleNamespace(returncode=1, stdout='', stderr='HTTP 408 query timeout')])
+    assert trk.message_inbox('reader') is None                   # the native timeout, as before
+    box = MessageGraphInbox(FakeLegacy([]), SimpleNamespace(message_inbox=lambda _: None,
+                            list_messages=lambda *a, **k: pytest.fail('unbounded list')))
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        box.unread_count('reader')
+
+
+def test_cli_count_prints_nothing_and_exits_cannot_tell(monkeypatch, capsys, tmp_path):
+    from shantytown import cli, inbox_count_cache
+    box = MessageGraphInbox(FakeLegacy([]), SimpleNamespace(
+        message_inbox=lambda _: None, list_messages=lambda *a, **k: pytest.fail('unbounded list')))
+    monkeypatch.setattr(cli, '_inbox', lambda a, default=None: box)
+    monkeypatch.setattr(inbox_count_cache, 'get', lambda me: None)
+    a = SimpleNamespace(count=True, read_id=[], read=False)
+    assert cli._inbox_read(a, 'reader') == cli.CANNOT_TELL
+    out = capsys.readouterr()
+    assert out.out == '' and 'UNKNOWN' in out.err
+
+
+def test_exhaustive_unread_still_uses_the_compatibility_list():
+    """Only counted reads change; an explicit full read keeps its listing."""
+    from shantytown.answer import Answer
+    trk = SimpleNamespace(message_inbox=lambda _: None, list_messages=lambda *a, **k:
+                          Answer.complete_read([], how='compatibility fixture'))
+    assert MessageGraphInbox(FakeLegacy([]), trk).unread('reader') == []
