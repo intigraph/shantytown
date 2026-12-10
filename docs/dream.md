@@ -103,3 +103,40 @@ after an observed creation and assignment receipt.
 Queue production does not launch work or promise spare budget. Execution still
 requires the protected scratch dream job and the full existing governor rules,
 including drain, freeze, usage signal, ceiling, concurrency and fleet caps.
+
+## Sprint boundary
+
+The sprint report starts from a sprint-boundary event. It is off by default:
+
+```toml
+[dream.sprint]
+enabled = false
+provider = "codex"     # the governor whose usage reading defines the sprint
+window = "seven_day"
+pct = 60               # the sprint tier; raise it to lengthen the sprint
+length_hours = 168     # the window length, for the digest's date range
+lanes = []             # default: every lead card
+administrator = ""     # default: the administrator card
+```
+
+The event is observed at the existing stop boundary; there is no timer. A
+sprint is keyed by `(window, reset epoch)` and emits at most once: when the
+window's usage crosses `pct` upward, or, for a sprint that never crossed, when
+the window resets. Staying above the line, a reset timestamp that drifts by
+less than an hour, a first observation and an unreadable or reset-less reading
+emit nothing.
+
+On the event st creates one lane-report dream item per lead (labels
+`dream`, `dream-cycle`, `sprint-report` and the class label, recorded as a
+cycle with event `sprint-boundary`). Each carries a bounded factual digest:
+the lead's closed items in the sprint and current in-progress items (at most 50
+read each, truncation stated) and the ephemeral jobs the lead requested in the
+sprint, by outcome. A failed read is written as UNKNOWN, never as zero. It
+also creates one compile item for the administrator, listing the lane reports.
+The administrator writes the report to Quipu through governed graph-extract;
+st writes no shapes and no Quipu facts.
+
+State lives in `<root>/dream-sprint.json`. A pending receipt is written before
+the first create and lists each item created; an uncertain write leaves it in
+place and blocks every later event. Establish what was created, then remove
+`pending` and add its key to `emitted` by hand.

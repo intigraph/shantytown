@@ -26,6 +26,18 @@ CYCLE_IDLE_LIMIT_S = 12 * 3600
 
 
 @dataclass(frozen=True)
+class SprintPolicy:
+    """[dream.sprint]: the sprint-boundary event (aegis-n27d.6). Off by default."""
+    enabled: bool = False
+    provider: str = "codex"
+    window: str = "seven_day"
+    pct: float = 60.0
+    length_hours: int = 168
+    lanes: tuple[str, ...] = ()
+    administrator: str = ""
+
+
+@dataclass(frozen=True)
 class Policy:
     lead_stop: bool = False
     priority: int = 1
@@ -35,6 +47,7 @@ class Policy:
     interval_minutes: int = 360
     min_headroom_pct: int = 20
     domains: tuple[str, ...] = ("ontology", "infra", "codebases", "fleet-config")
+    sprint: SprintPolicy = field(default_factory=SprintPolicy)
 
 
 @dataclass(frozen=True)

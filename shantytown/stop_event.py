@@ -424,6 +424,14 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
         except Exception as error:
             # Losing a proposal opportunity must not lose the durable stop.
             print(f"lead-stop dream UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        try:
+            from .sprint_boundary import run as sprint_boundary
+            produced = sprint_boundary(root, reg)
+            if produced:
+                print(f"sprint-boundary reports queued: {produced}", file=sys.stderr)
+        except Exception as error:
+            # The sprint report is an opportunity; the durable stop must not depend on it.
+            print(f"sprint-boundary UNKNOWN: {type(error).__name__}", file=sys.stderr)
     if outcome["label"] == "finished-unclosed":
         try:
             if stop_outcome.close_prompt(root, me, item, payload):
