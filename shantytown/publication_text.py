@@ -151,7 +151,9 @@ def _iri_checksums(text):
         if re.search(r'\s', value) or not re.match(r'[a-z][a-z0-9+.-]*:', value, re.I):
             continue
         for digest in _PATTERNS['digest'].finditer(iri):
-            if digest.start() and iri[digest.start() - 1] in '-:/':
+            # '-' and ':' only: a hash after '/' is the shape of a secret path token
+            # (for example a webhook URL), so path segments keep refusing.
+            if digest.start() and iri[digest.start() - 1] in '-:':
                 spans.add((match.start() + digest.start(), match.start() + digest.end()))
     return spans
 

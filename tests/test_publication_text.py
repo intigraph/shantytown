@@ -1059,8 +1059,8 @@ def test_artifact_checksum_exception_keeps_metadata_and_denylist(publication_pol
     '"release_digest": "HASH",',
     "release_sha256 = 'HASH'",
     '"template": "SELECT ?p WHERE { <http://example.org/ontology/owned-work-head-HASH> a ex:Fact ; ex:source \\"urn:example:owned-work:HASH\\" }"',
-    '<custom:artifact/HASH>',
-    'https://example.org/artifacts/HASH',
+    '<custom:artifact-HASH>',
+    '<urn:example:object:HASH>',
 ])
 def test_named_pins_and_content_addressed_iris(line):
     assert guard.findings([('added lines', line.replace('HASH', 'a' * 64))],
@@ -1073,6 +1073,9 @@ def test_named_pins_and_content_addressed_iris(line):
     'credential_sha: HASH', 'file: tool.tar.gz\nauth_sha256: HASH',
     'key_sha256: HASH', 'password_digest: HASH', 'mytoken_sha256: HASH',
     '<http://example.org/has space/HASH>', 'plain-prefix-HASH',
+    'https://hooks.example.org/services/HASH', '<https://example.org/hook/HASH>',
+    'https://example.org/artifacts/HASH', '<custom:artifact/HASH>',
+    'https://example.org/x?token=HASH',
 ])
 def test_named_pin_exceptions_keep_sensitive_values_refused(line):
     assert guard.findings([('added lines', line.replace('HASH', 'a' * 64))],
