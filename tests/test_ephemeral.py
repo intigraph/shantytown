@@ -4342,3 +4342,66 @@ def test_an_old_blocked_report_or_a_finished_job_never_refuses(store, monkeypatc
     (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
     _blocked(root, second["name"], verdict="done")
     assert _task(root, "it-1") == cli.OK and len(launched) == 3
+
+
+# --- a task job on an item that cannot be advanced (aegis-n27d.8) --------------
+
+def _item_reads(monkeypatch, **fields):
+    """Make spawn's item read return a snapshot with these fields."""
+    from types import SimpleNamespace
+    snap = SimpleNamespace(**{"id": "it-1", "status": "open", "open_blockers": (),
+                              "assignee": None, **fields})
+
+    def read(a, item):
+        a._spawn_item_snapshot = snap
+        return f"item {item}"
+    monkeypatch.setattr(cli, "_spawn_item_context", read)
+
+
+def test_item_state_refusal_pure_cases():
+    from types import SimpleNamespace as S
+    assert eph.item_state_refusal("it-1", None, None) is None             # unreadable: UNKNOWN launches
+    assert eph.item_state_refusal("it-1", S(status="open", open_blockers=()), None) is None
+    assert eph.item_state_refusal("it-1", S(status="in_progress"), None) is None   # no dep data
+    assert "is closed" in eph.item_state_refusal("it-1", S(status="closed", open_blockers=()), None)
+    assert "status blocked" in eph.item_state_refusal("it-1", S(status="blocked", open_blockers=()), None)
+    why = eph.item_state_refusal("it-1", S(status="open", open_blockers=tuple(f"b-{i}" for i in range(7))), None)
+    assert "b-0, b-1, b-2, b-3, b-4 (+2 more)" in why and why.endswith("--despite-blocker REASON")
+    assert eph.item_state_refusal("it-1", S(status="closed"), "slice X needs no blocker") is None
+    assert eph.item_state_refusal("it-1", S(status="closed"), "   ") is not None
+
+
+def test_a_task_spawn_on_a_gated_item_refuses_until_overridden(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _item_reads(monkeypatch, open_blockers=("it-0",))
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "it-1 is gated by open blocker(s) it-0" in err
+    assert launched == [] and eph.tickets(root) == [] and eph.live(root) == []
+    assert _task(root, "it-1", "--despite-blocker", "docs slice, independent of it-0") == cli.OK
+    (rec,) = eph.live(root)
+    assert rec["despite_blocker"] == {"reason": "docs slice, independent of it-0", "by": "boss"}
+
+
+def test_closed_and_blocked_items_refuse_and_an_over_cap_spawn_queues_nothing(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _item_reads(monkeypatch, status="open")
+    assert _task(root, "it-9") == cli.OK                     # fills the single slot
+    for status in ("closed", "blocked"):
+        _item_reads(monkeypatch, status=status)
+        assert _task(root, "it-1") == cli.REFUSED            # would otherwise queue a ticket
+    assert len(launched) == 1 and eph.tickets(root) == []
+
+
+def test_an_open_ungated_item_and_an_unreadable_item_launch_as_before(store, monkeypatch):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _item_reads(monkeypatch, status="in_progress", open_blockers=())
+    assert _task(root, "it-1") == cli.OK
+    monkeypatch.setattr(cli, "_spawn_item_context", lambda a, item: setattr(a, "_spawn_item_snapshot", None) or "")
+    assert _task(root, "it-2") == cli.OK and len(launched) == 2
+    assert all("despite_blocker" not in r for r in eph.live(root))
