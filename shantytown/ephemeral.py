@@ -3498,13 +3498,24 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             if repair_bundle:
                 rec["repair_bundle"] = repair_bundle
             rec["first_commit_at"] = commit_at
-            # The Stop-hook counter is authoritative when it counted. A job whose
-            # hook never counted (0) falls back to the turns its own transcript
-            # shows; neither observed stays UNKNOWN (None), never 0 (n27d.8.1).
+            # rec["turns"] counts COMPLETED turns: on_stop runs at each turn's
+            # Stop and ignores a job that is no longer LAUNCHING/LIVE. A job
+            # reports from INSIDE its last turn, so that turn ends after the
+            # result moved the job to ENDING and was never counted. A codex job
+            # usually does all its work in one turn, so it recorded 0 (244 of
+            # 267 codex jobs, n27d.8.1.1). A report therefore adds the
+            # reporting turn. Other endings (timeout, teardown, launch failure)
+            # add nothing, because no turn is known to be in progress. With
+            # neither observation, the transcript count is used; with none of
+            # these, UNKNOWN (None), never 0.
             turns = rec.get("turns")
+            completed = (turns if isinstance(turns, int) and not isinstance(turns, bool)
+                         and turns >= 0 else None)
+            hook = (completed + 1 if completed is not None and cause == "report"
+                    else completed if completed else None)
             transcript = (usage or {}).get("turns") if isinstance(usage, dict) else None
-            if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
-                rec["terminal_turns"], rec["terminal_turns_source"] = turns, "stop_hook"
+            if hook:
+                rec["terminal_turns"], rec["terminal_turns_source"] = hook, "stop_hook"
             elif (isinstance(transcript, int) and not isinstance(transcript, bool)
                   and transcript > 0):
                 rec["terminal_turns"], rec["terminal_turns_source"] = transcript, "transcript"

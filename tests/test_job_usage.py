@@ -93,9 +93,9 @@ def test_terminal_observations_survive_second_ending(tmp_path, monkeypatch):
     got = eph.record_result(tmp_path, rec['name'], 'done', 'ok', 'report', 20)
     assert got['delivery'] == {'state': 'verified', 'at': 10}
     assert got['first_commit_at'] == 12
-    assert got['terminal_turns'] == 3
+    assert got['terminal_turns'] == 4          # 3 completed + the reporting turn
     got = eph.record_result(tmp_path, rec['name'], 'failed', 'late', 'timeout', 30)
-    assert got['first_commit_at'] == 12 and got['terminal_turns'] == 3
+    assert got['first_commit_at'] == 12 and got['terminal_turns'] == 4
 
 
 def test_delivery_failure_and_unobserved_turns(tmp_path):
@@ -179,14 +179,14 @@ def test_terminal_turns_fall_back_to_the_transcript_only_when_the_hook_never_cou
     monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
     monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "known", "turns": 4})
     eph.write(tmp_path, dict(name="eph-task-hookless", state=eph.LAUNCHING, turns=0))
-    got = eph.record_result(tmp_path, "eph-task-hookless", "done", "ok", "report", 20)
+    got = eph.record_result(tmp_path, "eph-task-hookless", "failed", "late", "timeout", 20)
     assert (got["terminal_turns"], got["terminal_turns_source"]) == (4, "transcript")
     eph.write(tmp_path, dict(name="eph-task-hooked", state=eph.LAUNCHING, turns=6))
     got = eph.record_result(tmp_path, "eph-task-hooked", "done", "ok", "report", 20)
-    assert (got["terminal_turns"], got["terminal_turns_source"]) == (6, "stop_hook")
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (7, "stop_hook")   # 6 + reporting turn
     monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "unknown"})
     eph.write(tmp_path, dict(name="eph-task-blind", state=eph.LAUNCHING, turns=0))
-    got = eph.record_result(tmp_path, "eph-task-blind", "done", "ok", "report", 20)
+    got = eph.record_result(tmp_path, "eph-task-blind", "failed", "late", "timeout", 20)
     assert (got["terminal_turns"], got["terminal_turns_source"]) == (None, None)
 
 
@@ -198,3 +198,31 @@ def test_record_result_passes_the_ledger_root_to_usage_capture(tmp_path, monkeyp
     eph.write(tmp_path, dict(name="eph-task-rooted", state=eph.LAUNCHING))
     eph.record_result(tmp_path, "eph-task-rooted", "done", "ok", "report", 20)
     assert seen["root"] == tmp_path
+
+
+def test_a_single_turn_job_that_reports_counts_its_reporting_turn(tmp_path, monkeypatch):
+    """n27d.8.1.1: codex usually works in ONE turn and reports from inside it.
+    The turn's Stop arrives after the result, when on_stop ignores the job, so
+    the completed-turn counter stays 0. Measured: 244 of 267 codex jobs."""
+    monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
+    monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "unknown"})
+    name = "eph-task-oneturn"
+    eph.write(tmp_path, dict(name=name, state=eph.LIVE, turns=0, deadline=None,
+                             max_turns=40, max_context_k=500))
+    got = eph.record_result(tmp_path, name, "done", "ok", "report", 20)   # inside turn 1
+    assert eph.on_stop(tmp_path, name, None, 21) == ""                   # turn 1 ends: ignored
+    assert eph.read(tmp_path, name)["turns"] == 0                        # before: recorded 0
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (1, "stop_hook")
+
+
+def test_endings_outside_a_report_do_not_invent_a_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
+    monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "unknown"})
+    for i, cause in enumerate(("timeout", "launch failed", "turn budget")):
+        name = f"eph-task-end{i}"
+        eph.write(tmp_path, dict(name=name, state=eph.LIVE, turns=0))
+        got = eph.record_result(tmp_path, name, "failed", "x", cause, 20)
+        assert (got["terminal_turns"], got["terminal_turns_source"]) == (None, None)
+    eph.write(tmp_path, dict(name="eph-task-end9", state=eph.LIVE, turns=7))
+    got = eph.record_result(tmp_path, "eph-task-end9", "failed", "x", "timeout", 20)
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (7, "stop_hook")
