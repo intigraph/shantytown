@@ -52,9 +52,9 @@ def test_sd_request_carries_job_task(tmp_path):
             self.wfile.write(b'{"status":"ok"}')
 
         def do_POST(self):
-            headers.append(dict(self.headers))
+            headers.append({key.lower(): value for key, value in self.headers.items()})
             self.rfile.read(int(self.headers.get('Content-Length', 0)))
-            self.send_response(503)
+            self.send_response(400)
             self.end_headers()
 
         def log_message(self, *args):
@@ -74,6 +74,6 @@ def test_sd_request_carries_job_task(tmp_path):
         server.server_close()
         thread.join()
     assert headers
-    assert all(h.get('X-Quipu-Client') == 'seeds' for h in headers)
-    assert all(h.get('X-Quipu-Task') == 'eph-task:sample-1' for h in headers)
-    assert all(h.get('X-Quipu-Agent') == name for h in headers)
+    assert all(h.get('x-quipu-client') == 'seeds' for h in headers)
+    assert all(h.get('x-quipu-task') == 'eph-task:sample-1' for h in headers)
+    assert all(h.get('x-quipu-agent') == name for h in headers)
