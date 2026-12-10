@@ -4405,3 +4405,62 @@ def test_an_open_ungated_item_and_an_unreadable_item_launch_as_before(store, mon
     monkeypatch.setattr(cli, "_spawn_item_context", lambda a, item: setattr(a, "_spawn_item_snapshot", None) or "")
     assert _task(root, "it-2") == cli.OK and len(launched) == 2
     assert all("despite_blocker" not in r for r in eph.live(root))
+
+
+# --- a task job cut from a red base (aegis-n27d.8.2) ----------------------------
+
+BASE = "c" * 40
+
+
+def _forge(monkeypatch, failing_rows):
+    """A GitHub fixture answering the default branch, its head and its checks."""
+    def gh(*args):
+        if args[0] == "repos/o/n":
+            return {"full_name": "o/n", "default_branch": "main"}
+        if args[0] == "repos/o/n/commits/main":
+            return {"sha": BASE}
+        if args[0] == "graphql":
+            nodes = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED",
+                      "conclusion": c} for n, c in failing_rows]
+            return {"data": {"repository": {"object": {"oid": BASE, "statusCheckRollup": {
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}}}}}}
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", gh)
+
+
+def test_base_ci_refusal_pure_cases():
+    assert eph.base_ci_refusal("o/n", "main", BASE, None, None) is None      # UNKNOWN launches
+    assert eph.base_ci_refusal("o/n", "main", BASE, (), None) is None        # green launches
+    why = eph.base_ci_refusal("o/n", "main", BASE, ("unit", "lint"), None)
+    assert why.startswith("o/n main is red at cccccccccccc: unit, lint.")
+    assert why.endswith("--despite-red-base REASON")
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), "docs only") is None
+
+
+def test_a_task_spawn_on_a_red_base_refuses_until_overridden(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("test (3.12)", "FAILURE"), ("lint", "SUCCESS")])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "o/n main is red at cccccccccccc: test (3.12)." in capsys.readouterr().err
+    assert launched == [] and eph.tickets(root) == []
+    assert _task(root, "it-1", "--despite-red-base", "fixing the red test itself") == cli.OK
+    (rec,) = eph.live(root)
+    assert rec["despite_red_base"] == {"reason": "fixing the red test itself", "by": "boss",
+                                       "head": BASE, "failing": ["test (3.12)"]}
+
+
+def test_a_green_or_unreadable_base_launches_as_before(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("unit", "SUCCESS")])
+    assert _task(root, "it-1") == cli.OK
+    def down(*args):
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", down)
+    capsys.readouterr()
+    assert _task(root, "it-2") == cli.OK and len(launched) == 2
+    assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
+    assert all("despite_red_base" not in r for r in eph.live(root))

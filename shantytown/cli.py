@@ -2215,6 +2215,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--despite-blocker", default=None, metavar="REASON",
                     help="launch a task job although the item is closed, blocked or "
                          "gated by an open blocker; the reason is recorded on the job")
+    sp.add_argument("--despite-red-base", default=None, metavar="REASON",
+                    help="launch a task job although CI on the repository's default "
+                         "branch head is failing; the reason is recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="claude | codex (default per job; review: codex)")
@@ -4294,6 +4297,33 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
+def _spawn_base_ci(req):
+    """(branch, head, failing check names) for the repo's default branch, or None.
+
+    One bounded forge read. Any failure is UNKNOWN and the spawn proceeds as
+    before, with a note; it never blocks on a forge outage."""
+    from . import ci_red_notify
+    from .ephemeral import _SHA
+    try:
+        api = _lifecycle_api({"forge": req.forge})
+        info = api(f"repos/{req.repo}") or {}
+        branch = info.get("default_branch") or ""
+        if not branch:
+            raise ValueError("default branch unknown")
+        if req.forge == "forgejo":
+            head = ((api(f"repos/{req.repo}/branches/{branch}") or {}).get("commit") or {}).get("id")
+        else:
+            head = (api(f"repos/{req.repo}/commits/{branch}") or {}).get("sha")
+        if not _SHA.fullmatch(head or ""):
+            raise ValueError("base head unproved")
+        failing = ci_red_notify.checks({"repo": req.repo, "head": head, "forge": req.forge}, api)
+        return branch, head, tuple(failing)
+    except Exception as error:  # noqa: BLE001 — UNKNOWN base CI never blocks a spawn
+        print(f"  note: base CI UNKNOWN for {req.repo} ({type(error).__name__}); not checked",
+              file=sys.stderr)
+        return None
+
+
 def _spawn_item_context(a, item) -> str:
     """The job's item, bounded, for its prompt; "" when unreadable (the prompt
     then says UNKNOWN). The job itself cannot read it from its sandbox."""
@@ -5432,6 +5462,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                        "retried", detached=False, drain=False)
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
+        despite_red_base = (getattr(a, "despite_red_base", None) or "").strip() or None
+        red_base = None
+        if req.job == "task" and not a.retry and ticket is None and req.repo and not a.dry_run:
+            red_base = _spawn_base_ci(req)
+            if red_base is not None:
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                if why:
+                    raise eph.Refused(why)
         adopted_pr = None
         if not unattended:
             req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
@@ -5527,6 +5565,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["ticket"] = ticket["id"]
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
+            if despite_red_base and red_base is not None and red_base[2]:
+                rec["despite_red_base"] = {"reason": despite_red_base, "by": actor or "operator",
+                                           "head": red_base[1], "failing": list(red_base[2])[:20]}
             if despite_blocker and req.job == "task":
                 rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:

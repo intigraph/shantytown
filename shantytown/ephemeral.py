@@ -312,6 +312,22 @@ def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
             f"with: --despite-blocker REASON")
 
 
+def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None) -> str | None:
+    """Why a fresh task job must not launch on a red base, or None.
+
+    `failing` is the list of failed check names on the base head, or None when
+    the read could not establish them; UNKNOWN launches. A job cut from a red
+    base inherits that red, cannot show its own change green, and reports
+    blocked (aegis-n27d.8.2). --despite-red-base REASON is the override."""
+    if not failing or (despite or "").strip():
+        return None
+    names = list(failing)
+    shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+    return (f"{repo} {branch} is red at {head[:12]}: {shown}. A task job cut from it cannot "
+            f"show its own change green. Nothing was launched or queued. Fix the base, or, "
+            f"for work that does not need green CI, re-run with: --despite-red-base REASON")
+
+
 def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
                   superseded: str | None = None) -> list[str]:
     """Live merge jobs and queued or claimed merge tickets already on repo#pr
