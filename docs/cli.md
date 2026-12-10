@@ -904,8 +904,10 @@ priority; no setting is added to crew panes or shell profiles.
   likewise use the bounded legacy counter plus the cached native message count. Snapshots
   expire after 60 seconds so time-based message expiry is revisited even without a write.
   A miss retains the existing SDK reads and adds a before/after watermark fence;
-  it is not yet a bounded two-request view. Refused, timed-out or moving reads
-  report UNKNOWN and never use stale rows or widen their scope as recovery.
+  it is not yet a bounded two-request view. An unreadable watermark disables
+  reuse and performs the original full read without publishing a snapshot.
+  HTTP/quota refusals and moving reads retain UNKNOWN; a failed full read
+  remains UNKNOWN and never becomes a cached empty inbox.
   Stop and haul commands share one observation per recipient across their inbox
   consumers, including failures. Local writes invalidate that command observation.
   The counting test models two consumers at 60 stops/hour: previously 120 inbox
