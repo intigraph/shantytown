@@ -259,8 +259,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     """
     busy = in_use if busy is None else busy
     rows = []
-    protected = Path(root).absolute()
-    state = protected / 'cleanup'
+    state = Path(root) / 'cleanup'
+    protected = [(Path(root) / name).resolve() for name in ('cleanup', 'logs', 'log')]
     if not dry_run:
         state.mkdir(parents=True, exist_ok=True)
     with (nullcontext() if dry_run else (state / 'lock').open('a')) as lock:
@@ -338,8 +338,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if refusal:
                     rows.append(dict(path=str(path), bytes=0, reason=refusal))
                     continue
-                if inside(protected, path) or inside(path, protected):
-                    rows.append(dict(path=str(path), bytes=0, reason='cleanup receipts retained'))
+                if any(inside(p, path) or inside(path, p) for p in protected):
+                    rows.append(dict(path=str(path), bytes=0, reason='cleanup receipts or logs retained'))
                     continue
                 if any(inside(path, k) or inside(k, path) for k in keep):
                     rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
@@ -370,8 +370,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     continue
                 if tree in blocked:
                     continue
-                if inside(protected, tree) or inside(tree, protected):
-                    rows.append(dict(path=str(tree), bytes=0, reason='cleanup receipts retained'))
+                if any(inside(p, tree) or inside(tree, p) for p in protected):
+                    rows.append(dict(path=str(tree), bytes=0, reason='cleanup receipts or logs retained'))
                     continue
                 if tree in primary or not (tree / '.git').is_file():
                     rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))

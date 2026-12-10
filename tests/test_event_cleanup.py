@@ -705,7 +705,8 @@ def test_preview_preserves_work_without_rescue_or_receipt_changes(repo, case):
     assert any(case in row['reason'] or (case == 'busy' and 'in use' in row['reason']) for row in rows)
 
 
-def test_apply_retains_cleanup_receipts_inside_derived_output(repo):
+@pytest.mark.parametrize('alias', [False, True])
+def test_apply_retains_cleanup_receipts_inside_derived_output(repo, alias):
     _, _, tree = repo
     root = tree / 'build/state'
     (root / 'cleanup').mkdir(parents=True)
@@ -714,13 +715,17 @@ def test_apply_retains_cleanup_receipts_inside_derived_output(repo):
     log = root / 'logs/build/session.log'
     log.parent.mkdir(parents=True)
     log.write_text('retained log\n')
+    if alias:
+        link = tree.parent / 'state-alias'
+        link.symlink_to(root, target_is_directory=True)
+        root = link
     rows = c.cleanup(root, 'worker', [tree], trigger='cycle', dry_run=False,
                      busy=lambda p: False, log=lambda s: None)
     assert receipt.read_text().startswith('retained receipt\n')
     assert log.read_text() == 'retained log\n'
     assert tree.is_dir()
     assert not any(row['bytes'] for row in rows)
-    assert any(row['reason'] == 'cleanup receipts retained' for row in rows)
+    assert any(row['reason'] == 'cleanup receipts or logs retained' for row in rows)
 
 
 def test_preview_command_lists_without_creating_state(repo, monkeypatch, capsys):
@@ -729,3 +734,15 @@ def test_preview_command_lists_without_creating_state(repo, monkeypatch, capsys)
     assert c.main(['--root', str(root), '--owner', 'worker', '--tree', str(tree)]) == 0
     assert 'would remove clean remote-backed worktree' in capsys.readouterr().out
     assert tree.is_dir() and not root.exists()
+
+
+def test_apply_retains_derived_directory_inside_log_storage(repo):
+    root, _, tree = repo
+    (tree / 'build').mkdir()
+    (tree / 'build/session.log').write_text('retained log')
+    root.mkdir()
+    (root / 'logs').symlink_to(tree / 'build', target_is_directory=True)
+    rows = c.cleanup(root, 'worker', [tree], trigger='cycle', dry_run=False,
+                     busy=lambda p: False, log=lambda s: None)
+    assert (tree / 'build/session.log').read_text() == 'retained log'
+    assert any(row['reason'] == 'cleanup receipts or logs retained' for row in rows)
