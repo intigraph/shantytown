@@ -603,3 +603,53 @@ def test_done_on_private_target_keeps_item_link_in_final_body(source, monkeypatc
     _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, visibility='private')
     checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
     assert writes[0][1]['body'] == SUMMARY + '\n\n' + 'Be' + 'ad: ' + rec['item']
+
+
+# --- the second publish continues on the job's own draft (aegis-n27d.8.2 P3) ---
+
+def _pending(ws, rec, *, pr=7, branch=None, head, job=None):
+    import json
+    path = ws / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or rec['name'], 'publication': dict(
+        repo=rec['repo'], pr=pr, branch=branch or f"wt/{rec['name']}", head=head, verified=True)}))
+
+
+def test_second_publish_continues_on_the_jobs_own_draft(source, monkeypatch):
+    """8 jobs (3.0 h) re-entered PR creation for their second publish because the
+    sandbox ledger did not yet show their own draft, and preflight refused."""
+    from shantytown import task_publication
+    _, ws, rec = source
+    first = git(ws, 'rev-parse', 'HEAD')
+    _pending(ws, rec, head=first)
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish')
+    final = git(ws, 'rev-parse', 'HEAD')
+    seen = []
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('re-entered PR creation'))
+    monkeypatch.setattr(task_publication, 'publish', lambda r, h, **k: seen.append(r) or dict(
+        repo=r['repo'], pr=r['pr'], branch=r['publication_binding']['branch'], head=h, verified=True))
+    got = checkpoint.publish(rec, final, api=lambda *a, **k: pytest.fail('forge'), verdict=None)
+    assert got['pr'] == 7 and got['head'] == final
+    assert seen[0]['publication_binding'] == dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=first)
+    assert 'pr' not in rec                                   # the caller's record is not mutated
+
+
+@pytest.mark.parametrize('fault', ['other-job', 'other-branch', 'no-receipt'])
+def test_a_foreign_or_missing_receipt_still_creates_through_preflight(source, monkeypatch, fault):
+    from shantytown import task_publication
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    if fault == 'other-job':
+        _pending(ws, rec, head=head, job='eph-task-ffffff')
+    elif fault == 'other-branch':
+        _pending(ws, rec, head=head, branch='feature/someone-else')
+    created = []
+    monkeypatch.setattr(task_publication, 'publish', lambda *a, **k: pytest.fail('took the existing-PR path'))
+    def create(*a, **k):
+        created.append(a)
+        raise checkpoint.preflight.Refused('push the exact candidate branch and fetch its base before preflight')
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    with pytest.raises(checkpoint.preflight.Refused):
+        checkpoint.publish(rec, head, api=lambda *a, **k: {}, verdict=None)
+    assert len(created) == 1

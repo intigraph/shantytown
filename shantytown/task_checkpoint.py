@@ -135,6 +135,19 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
         title, body = final_metadata(rec, head, summary)
     else:
         title, body = WIP_TITLE, WIP_BODY
+    if not rec.get('pr') and rec.get('job') == 'task' and rec.get('workspace'):
+        # aegis-n27d.8.2 P3: this job already created its draft, but the ledger
+        # inside the sandbox does not show the PR until the supervisor merges
+        # the receipt. Without this, the next --publish re-entered PR creation,
+        # whose preflight refused because the new tested commit is not the
+        # draft branch head ("push the exact candidate branch ...": 8 jobs,
+        # 3.0 h in three days). Continue on the job's own draft instead: the
+        # existing-PR path re-proves the branch, head, ancestry and lease
+        # against the forge before it pushes.
+        own = task_publication.pending_receipt(rec, rec['workspace'])
+        if own is not None and own['branch'] == f"wt/{rec['name']}":
+            rec = {**rec, 'pr': own['pr'],
+                   'publication_binding': {key: own[key] for key in ('repo', 'pr', 'branch', 'head')}}
     if rec.get('pr'):
         receipt = task_publication.publish(rec, head, gh=api, git=git)
         return finalize(rec, receipt, title, body, api=api) if final else receipt
