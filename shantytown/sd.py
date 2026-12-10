@@ -1084,6 +1084,25 @@ class SdTracker(BrTracker):
         ready, active = result
         return self._tend_order(ready), self._tend_order(active)
 
+    def haul_resume_revision(self, identifier):
+        """Read only the held item's revision before stop-time hydration."""
+        if not self.quipu:
+            return None
+        from .seeds_plate import _iri, _query, SCHEMA, SEEDS
+        proof = self.prove_store()
+        if not proof.graph:
+            return None
+        branches = [
+            f'{{ GRAPH {_iri(graph)} {{ '
+            f'?s <{SCHEMA}identifier> {json.dumps(identifier)} . '
+            f'?s <{SEEDS}ontology/revision> ?revision }} }}'
+            for graph in (proof.graph, proof.graph + '#seeds-ephemeral')]
+        query = 'SELECT ?revision WHERE { ' + ' UNION '.join(branches) + ' } LIMIT 2'
+        rows = _query(proof, query, self.timeout)['rows']
+        if len(rows) != 1 or type(rows[0].get('revision')) is not int or rows[0]['revision'] < 0:
+            return None
+        return rows[0]['revision']
+
     def haul_active_rows(self, owner: str) -> Answer[list[dict]] | None:
         """The stop hook's own anchors, including future-dated held work.
 
