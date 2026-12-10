@@ -94,6 +94,34 @@ def linked_pr(repo, texts, *, gh, host="github.com"):
     return opened[0] if opened else None
 
 
+def pending_receipt(rec, workspace):
+    """The job's own pending publication receipt file, or None.
+
+    The ledger is read-only inside the sandbox, so a job's verified push is
+    recorded here first and merged by the supervisor later. Only shape and
+    identity are checked here; callers still prove the head against the forge
+    and the workspace before trusting it."""
+    from .publication_receipt import FILE
+    path = Path(workspace) / FILE
+    try:
+        if path.parent.is_symlink():
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as stream:
+            raw = stream.read(16385)
+        doc = json.loads(raw) if len(raw) <= 16384 else None
+    except (OSError, ValueError):
+        return None
+    receipt = doc.get('publication') if isinstance(doc, dict) and doc.get('job') == rec.get('name') else None
+    if (isinstance(receipt, dict) and receipt.get('verified') is True
+            and receipt.get('repo') == rec.get('repo')
+            and type(receipt.get('pr')) is int and receipt['pr'] > 0
+            and isinstance(receipt.get('branch'), str) and receipt['branch']
+            and eph._SHA.fullmatch(receipt.get('head') or '')):
+        return receipt
+    return None
+
+
 def own_published_heads(rec, workspace) -> set:
     """Heads this job itself published and read back.
 
@@ -107,21 +135,8 @@ def own_published_heads(rec, workspace) -> set:
     if (isinstance(pub, dict) and pub.get('verified') is True and pub.get('pr') == rec.get('pr')
             and eph._SHA.fullmatch(pub.get('head') or '')):
         heads.add(pub['head'])
-    from .publication_receipt import FILE
-    path = Path(workspace) / FILE
-    try:
-        if path.parent.is_symlink():
-            return heads
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd) as stream:
-            raw = stream.read(16385)
-        doc = json.loads(raw) if len(raw) <= 16384 else None
-    except (OSError, ValueError):
-        return heads
-    receipt = doc.get('publication') if isinstance(doc, dict) and doc.get('job') == rec.get('name') else None
-    if (isinstance(receipt, dict) and receipt.get('verified') is True
-            and receipt.get('repo') == rec.get('repo') and receipt.get('pr') == rec.get('pr')
-            and eph._SHA.fullmatch(receipt.get('head') or '')):
+    receipt = pending_receipt(rec, workspace)
+    if receipt is not None and receipt['pr'] == rec.get('pr'):
         heads.add(receipt['head'])
     return heads
 
