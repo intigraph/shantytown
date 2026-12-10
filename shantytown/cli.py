@@ -5163,7 +5163,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if (not inside or (policy.require_verified_identity and actor != inside)
                     or claimed and claimed != inside):
                 raise eph.Refused("--read requires this source job's own verified identity")
-            record = eph.read(a.root, inside)
+            from . import task_publication
+            # aegis-n27d.8.2 C1: a job that created its own draft can read that
+            # PR's CI before the supervisor merges its receipt into the ledger.
+            record = task_publication.adopt_pending_pr(eph.read(a.root, inside))
             options = {'root': a.root} if record.get('forge') == 'forgejo' else {}
             print(job_reads.read(record, a.read, a.read_id, **options))
             return OK

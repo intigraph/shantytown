@@ -144,10 +144,7 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
         # 3.0 h in three days). Continue on the job's own draft instead: the
         # existing-PR path re-proves the branch, head, ancestry and lease
         # against the forge before it pushes.
-        own = task_publication.pending_receipt(rec, rec['workspace'])
-        if own is not None and own['branch'] == f"wt/{rec['name']}":
-            rec = {**rec, 'pr': own['pr'],
-                   'publication_binding': {key: own[key] for key in ('repo', 'pr', 'branch', 'head')}}
+        rec = task_publication.adopt_pending_pr(rec)
     if rec.get('pr'):
         receipt = task_publication.publish(rec, head, gh=api, git=git)
         return finalize(rec, receipt, title, body, api=api) if final else receipt

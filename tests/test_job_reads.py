@@ -696,3 +696,79 @@ def test_forgejo_review_comments_pages_reviews(bound):
         dict(id=510, pull_request_review_id=51)]
     result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
     assert [c['id'] for c in result] == [510]
+
+
+# --- a job reads its own draft's CI before the ledger shows the PR (aegis-n27d.8.2 C1) ---
+
+def _receipt(ws, name, *, pr=7, branch=None, job=None, repo='owner/repo'):
+    path = ws / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or name, 'publication': dict(
+        repo=repo, pr=pr, branch=branch or f'wt/{name}', head=SHA, verified=True)}))
+
+
+@pytest.fixture
+def drafted(bound, tmp_path):
+    rec, responses, calls, request = bound
+    rec = {**rec, 'pr': None, 'workspace': str(tmp_path / 'ws')}
+    responses['repos/owner/repo/pulls/7']['head']['ref'] = f"wt/{rec['name']}"
+    return rec, responses, calls, request, tmp_path / 'ws'
+
+
+def test_job_reads_its_own_drafts_ci_from_the_pending_receipt(drafted):
+    """Without a ledger PR, every read refused 'bound to its own PR', including the
+    job's own draft that it had just created."""
+    from shantytown import task_publication
+    rec, _, calls, request, ws = drafted
+    with pytest.raises(eph.Refused, match='bound to its own PR'):
+        reads.read(task_publication.adopt_pending_pr(rec), 'ci-run', '34', request=request)
+    _receipt(ws, rec['name'])
+    adopted = task_publication.adopt_pending_pr(rec)
+    reads.read(adopted, 'ci-run', '34', request=request)
+    assert calls[-1] == 'repos/owner/repo/actions/runs/34/jobs'
+    assert rec['pr'] is None                                   # the caller's record is not mutated
+
+
+@pytest.mark.parametrize('kw', [dict(job='eph-task-other1'), dict(branch='wt/eph-task-other1'),
+                                dict(repo='owner/other'), dict(pr=0)])
+def test_foreign_receipts_are_not_adopted(drafted, kw):
+    from shantytown import task_publication
+    rec, _, _, request, ws = drafted
+    _receipt(ws, rec['name'], **kw)
+    with pytest.raises(eph.Refused, match='bound to its own PR'):
+        reads.read(task_publication.adopt_pending_pr(rec), 'pr', request=request)
+
+
+def test_adopted_pr_must_still_be_on_the_jobs_branch_at_the_forge(drafted):
+    from shantytown import task_publication
+    rec, responses, calls, request, ws = drafted
+    _receipt(ws, rec['name'])
+    responses['repos/owner/repo/pulls/7']['head']['ref'] = 'someone-else'
+    with pytest.raises(eph.Refused, match="not this job's own published branch"):
+        reads.read(task_publication.adopt_pending_pr(rec), 'ci-run', '34', request=request)
+    assert calls == ['repos/owner/repo/pulls/7']               # nothing past the PR proof
+
+
+def test_a_ledger_pr_is_never_replaced_by_a_receipt(bound, tmp_path):
+    from shantytown import task_publication
+    rec, *_ = bound
+    rec = {**rec, 'workspace': str(tmp_path / 'ws')}
+    _receipt(tmp_path / 'ws', rec['name'], pr=99)
+    assert task_publication.adopt_pending_pr(rec) is rec
+
+
+def test_cli_read_adopts_the_jobs_own_draft(drafted, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, _, calls, request, ws = drafted
+    _receipt(ws, rec['name'])
+    root = tmp_path / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(eph, 'read', lambda *a: rec)
+    original = reads.read
+    monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
+    assert _st(root, '--read', 'ci-run', '--read-id', '34') == cli.OK
+    assert calls[-1].endswith('/actions/runs/34/jobs')

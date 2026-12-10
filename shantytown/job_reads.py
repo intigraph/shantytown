@@ -106,6 +106,10 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
                 or (head.get('repo') or {}).get('full_name') != repo
                 or not eph._SHA.fullmatch(head.get('sha') or '')):
             raise eph.Refused('PR repository/head binding is unproved; forks are not admitted')
+        if rec.get('pr_from_receipt') and head.get('ref') != (rec.get('publication_binding') or {}).get('branch'):
+            # A PR number adopted from the job's own receipt must still be on
+            # the job's own branch at the forge.
+            raise eph.Refused('PR head ref is not this job\'s own published branch')
     if rec.get('forge') == 'forgejo' and kind in ('ci-run', 'ci-log'):
         return forge_ci(rec, kind, identifier, head, request, root=root)
     if kind == 'ci-runs':
