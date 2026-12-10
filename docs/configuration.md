@@ -566,8 +566,12 @@ apply on every target. Public repositories enforce every configured class.
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
 field (or a release URL) occurs on the same or immediately adjacent line in
-that hunk. Bare digests, credential fields and more distant artifact context
-remain refused. This exception applies only to the built-in digest class;
+that hunk. Fields ending in `_sha256`, `_sha` or `_digest` need no nearby
+artifact evidence, unless the field name contains `token`, `secret`, `key`,
+`password`, `credential` or `auth`. Content-addressed IRIs also admit a digest
+immediately after `-`, `:` or `/`: angle-bracketed IRIs with a scheme, URNs
+and HTTP(S) URLs must contain no whitespace. Bare digests and credential
+fields remain refused. This exception applies only to the built-in digest class;
 configured denylist patterns and PR metadata checks remain enforced.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:

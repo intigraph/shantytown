@@ -1051,3 +1051,35 @@ def test_artifact_checksum_exception_keeps_metadata_and_denylist(publication_pol
         stream.write("digest = '[a-f0-9]{64}'\n")
     with pytest.raises(guard.Refused, match='configured-digest'):
         guard.scan([('added lines', text)], release_checksums=True)
+
+
+@pytest.mark.parametrize('line', [
+    'brief_static_artifact_src: /srv/artifacts/tool-dist.tar.gz\nbrief_static_artifact_sha256: HASH',
+    'release_sha: HASH',
+    '"release_digest": "HASH",',
+    "release_sha256 = 'HASH'",
+    '"template": "SELECT ?p WHERE { <http://example.org/ontology/owned-work-head-HASH> a ex:Fact ; ex:source \\"urn:example:owned-work:HASH\\" }"',
+    '<custom:artifact/HASH>',
+    'https://example.org/artifacts/HASH',
+])
+def test_named_pins_and_content_addressed_iris(line):
+    assert guard.findings([('added lines', line.replace('HASH', 'a' * 64))],
+                          release_checksums=True, item_exists=lambda _: False) == []
+
+
+@pytest.mark.parametrize('line', [
+    'The digest is HASH', 'token: HASH', 'api_key = "HASH"',
+    'Authorization: Bearer HASH', 'secret_sha256: HASH', 'auth_digest: HASH',
+    'credential_sha: HASH', 'file: tool.tar.gz\nauth_sha256: HASH',
+    'key_sha256: HASH', 'password_digest: HASH', 'mytoken_sha256: HASH',
+    '<http://example.org/has space/HASH>', 'plain-prefix-HASH',
+])
+def test_named_pin_exceptions_keep_sensitive_values_refused(line):
+    assert guard.findings([('added lines', line.replace('HASH', 'a' * 64))],
+                          release_checksums=True, item_exists=lambda _: False)
+
+
+def test_bare_python_checksum_assertion_under_tests():
+    line = "                         '" + 'a' * 64 + "')"
+    guard.commits(_added('tests/test_pins.py', line), 'b' * 40, 'a' * 40,
+                  item_exists=lambda _: False)
