@@ -332,3 +332,24 @@ def test_http_error_detail_never_raises_on_a_broken_body(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     with pytest.raises(QuipuQueryRejected):   # still a rejection, no crash
         reg._query("SELECT ?s WHERE { ?s ?p ?o }")
+
+
+@pytest.mark.parametrize("operation", [None, "reconcile"])
+def test_declared_read_operation_preserves_query_and_client(monkeypatch, operation):
+    import io
+    import json
+    seen = []
+
+    def receive(request, **_kwargs):
+        seen.append(request)
+        return io.BytesIO(b'{"rows": []}')
+
+    monkeypatch.setattr("urllib.request.urlopen", receive)
+    registry = QuipuRegistry(server="http://test.invalid", onto="https://example.test/ns/",
+                             client_label="test-client", read_operation=operation)
+    assert registry._query("SELECT ?s WHERE { ?s ?p ?o } LIMIT 1") == []
+    request = seen[0]
+    assert request.get_header("X-quipu-operation") == operation
+    assert request.get_header("X-quipu-client") == "test-client"
+    assert json.loads(request.data) == {"query": "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+                                       "verbose": True}
