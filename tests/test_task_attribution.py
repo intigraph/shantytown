@@ -28,7 +28,7 @@ def test_launch_task_environment(tmp_path, program, job):
     launch = get(program).launch(card, str(tmp_path / 'settings.json'), root=root)
     assignments = dict(token.split('=', 1) for token in shlex.split(launch)
                        if '=' in token and not token.startswith('-'))
-    task = f'eph-{job}:sample-1' if job else 'worker'
+    task = f'eph-{job}-sample-1' if job else 'worker'
     assert {key: assignments[key] for key in ('SHANTY_TASK', 'QUIPU_TASK', 'QUIPU_AGENT')} == {
         'SHANTY_TASK': task, 'QUIPU_TASK': task, 'QUIPU_AGENT': name}
 
@@ -74,6 +74,6 @@ def test_sd_request_carries_job_task(tmp_path):
         server.server_close()
         thread.join()
     assert headers
-    assert all(h.get('x-quipu-client') == 'seeds' for h in headers)
-    assert all(h.get('x-quipu-task') == 'eph-task:sample-1' for h in headers)
+    assert all(h.get('x-quipu-client') == 'seeds/show' for h in headers)
+    assert all(h.get('x-quipu-task') == 'eph-task-sample-1' for h in headers)
     assert all(h.get('x-quipu-agent') == name for h in headers)

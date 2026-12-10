@@ -9,7 +9,7 @@ def environment(card, root=None):
     if root is not None and ephemeral.is_ephemeral_name(card.name):
         rec = ephemeral.read(root, card.name)
         if rec is not None:
-            task = f"eph-{rec['job']}:{rec['item']}"
+            task = f"eph-{rec['job']}-{rec['item']}"
     return {'SHANTY_TASK': task, 'QUIPU_TASK': task, 'QUIPU_AGENT': card.name}
 
 
