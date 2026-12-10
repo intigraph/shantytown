@@ -2324,6 +2324,21 @@ UNKNOWN, never zero. Governor utilization percentages are not token counts;
 tokens come from the existing per-job harness usage capture described above.
 A report verdict is not proof of delivered or installed work.
 
+Use `--text` for a plain-text comparison. It prints reader `coverage_errors`
+(`PARTIAL` when nonempty), invalid-record counts, terminal token coverage, and
+known/total token coverage for each harness/model/budget cohort. Missing reader
+coverage is UNKNOWN. Cohort token denominators include all attempts; terminal
+coverage excludes live attempts. Neither missing nor partial usage counts as zero.
+
+The reader parses one bounded record at a time and retains only jobs spawned in
+`[start,end)`. Unrelated history does not consume the 32 MiB retained-record
+budget. Individual files remain capped at 64 KiB, and the scan retains its
+10,000-entry and three-second bounds; reaching any bound remains visible as a
+coverage error. Corrupt or unreadable files cannot be classified outside the
+window and therefore remain errors. The source digest covers validated records
+examined, including outside-window records; it is not a claim that the whole
+ledger was read when coverage errors are present.
+
 Optional `--baseline crew-samples.json` accepts a JSON list of measured crew
 active-time observations, each with `job`, `active_minutes`, `source`, and
 `observed_at`. Select comparable work before supplying these samples; the reader

@@ -15,7 +15,7 @@ import time
 
 MAX_FILES = 10000
 MAX_BYTES = 64 * 1024
-MAX_TOTAL = 32 * 1024 * 1024
+MAX_TOTAL = 32 * 1024 * 1024  # retained record bytes, not unrelated ledger history
 BUDGET_CAUSES = {"timeout", "turn budget", "context budget"}
 
 
@@ -34,9 +34,18 @@ def percentile(values, p):
     return sorted(values)[max(0, math.ceil(len(values) * p) - 1)] if values else None
 
 
-def read_ledger(directory):
-    """Bound reads and disclose loss; never silently discard unreadable records."""
-    records, errors, digest, total = [], Counter(), hashlib.sha256(), 0
+def read_ledger(directory, *, start=None, end=None):
+    """Stream bounded records and retain only the optional spawn cohort.
+
+    Every candidate must be parsed: file mtimes change after a job spawns and
+    cannot establish membership. Unclassifiable records still disclose loss.
+    The digest covers all validated records examined, including outside-window
+    records; the memory budget applies only to retained records.
+    """
+    if start is not None or end is not None:
+        if not number(start) or not number(end) or not start < end:
+            raise ValueError('require both finite spawn window bounds with start < end')
+    records, errors, digest, retained = [], Counter(), hashlib.sha256(), 0
     started = time.monotonic()
     with os.scandir(directory) as entries:
         for index, entry in enumerate(entries):
@@ -53,10 +62,6 @@ def read_ledger(directory):
                         raise ValueError('not a bounded regular record')
                     data = stream.read(MAX_BYTES + 1)
                     after = os.fstat(stream.fileno())
-                total += len(data)
-                if total > MAX_TOTAL:
-                    errors['byte bound reached'] += 1
-                    break
                 current = os.stat(entry.path, follow_symlinks=False)
                 identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
                 if len(data) > MAX_BYTES or identity(before) != identity(after) or identity(after) != identity(current):
@@ -65,6 +70,16 @@ def read_ledger(directory):
                 if not isinstance(rec, dict) or rec.get('name') != entry.name[:-5]:
                     raise ValueError('record identity mismatch')
                 digest.update(entry.name.encode() + b'\0' + data + b'\0')
+                if start is not None:
+                    spawned = rec.get('spawned_at')
+                    if not number(spawned):
+                        raise ValueError('unclassifiable spawn timestamp')
+                    if not start <= spawned < end:
+                        continue
+                retained += len(data)
+                if retained > MAX_TOTAL:
+                    errors['byte bound reached'] += 1
+                    break
                 records.append(rec)
             except (OSError, ValueError, RecursionError):
                 errors['unreadable or invalid record'] += 1
@@ -206,6 +221,14 @@ def text(snapshot):
     attempts = snapshot['attempts']
     terminal = [a for a in attempts if a['outcome'] != 'live']
     lines = [f"jobs {len(attempts)} (terminal {len(terminal)}, live {len(attempts) - len(terminal)})"]
+    errors = snapshot.get('coverage_errors')
+    if errors is None:
+        lines.append('coverage_errors: UNKNOWN (reader coverage not supplied)')
+    elif errors:
+        lines.append('coverage_errors: ' + json.dumps(errors, sort_keys=True) + ' — PARTIAL counts')
+    else:
+        lines.append('coverage_errors: none')
+    lines.append(f"invalid_records: {snapshot['invalid_records']}")
     mix = Counter(a['outcome'] for a in attempts)
     lines.append('outcomes: ' + ', '.join(f'{k} {v}' for k, v in sorted(mix.items())) if mix else 'outcomes: none')
     verdicts = Counter(a['verdict'] for a in terminal if a['outcome'] == 'verdict')
@@ -224,6 +247,10 @@ def text(snapshot):
     lines.append(f"terminal_turns: {len(turns)}/{n} observed" + (f" ({src}); median {percentile(turns, .5):g}" if turns else '') + f", {n - len(turns)} UNKNOWN")
     tokens = seen('tokens')
     lines.append(f"tokens: {len(tokens)}/{n} known" + (f"; median {percentile(tokens, .5):,.0f}, total {sum(tokens):,.0f}" if tokens else '') + f", {n - len(tokens)} UNKNOWN")
+    for cohort in snapshot['cohorts']:
+        known, jobs = cohort['token_n'], cohort['jobs']
+        lines.append('cohort ' + json.dumps(cohort['cohort'], ensure_ascii=False)
+                     + f": tokens {known}/{jobs} known, {jobs - known} UNKNOWN (all attempts)")
     return '\n'.join(lines)
 
 
@@ -242,15 +269,18 @@ def main():
             raise ValueError('timestamps must be UTC with an explicit offset')
         return parsed.timestamp()
     try:
-        records, errors, digest = read_ledger(args.ledger)
+        start, end, now = utc(args.start), utc(args.end), time.time()
+        if not all(number(v) for v in (start, end, now)) or not start < end <= now or end - start > 31 * 86400:
+            raise ValueError('require a past UTC window of at most 31 days')
+        records, errors, digest = read_ledger(args.ledger, start=start, end=end)
         if args.baseline and args.baseline.stat().st_size > MAX_BYTES:
             raise ValueError('baseline exceeds 64 KiB')
         baselines = json.loads(args.baseline.read_text()) if args.baseline else []
         if not isinstance(baselines, list):
             raise ValueError('baseline must be a list')
-        snapshot = summarize(records, utc(args.start), utc(args.end), now=time.time(), baselines=baselines)
-        snapshot.update(coverage_errors=errors, source_sha256=digest, reader_version=1,
-                        baseline_samples=baselines, scanned_records=len(records))
+        snapshot = summarize(records, start, end, now=now, baselines=baselines)
+        snapshot.update(coverage_errors=errors, source_sha256=digest, reader_version=2,
+                        baseline_samples=baselines, retained_records=len(records))
         snapshot['outcome_mix'] = dict(Counter(row['outcome'] for row in snapshot['attempts']))
         print(json.dumps(snapshot, ensure_ascii=False) if args.json else
               text(snapshot) if args.text else render(snapshot))
