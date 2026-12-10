@@ -717,3 +717,66 @@ def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatc
         assert info['draft'] is True                         # draft state untouched
     else:
         assert 'public publication refused' in printed['metadata_refused'] and patches == []
+
+
+# --- a job's own earlier publish moves the head past the lease (aegis-n27d.8.2 P4)
+
+def _receipt(rec, head, *, job=None):
+    path = Path(rec['workspace']) / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or rec['name'], 'publication': dict(
+        repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)}))
+
+
+def _checkpoint_then_commit(rec, head, info, run, remote):
+    """First publish (the focused checkpoint), then more tested work locally."""
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['head'] == head
+    info['head']['sha'] = head                       # the forge now shows our checkpoint
+    ws = Path(rec['workspace'])
+    (ws / 'source').write_text('final tested fix')
+    assert git('-C', ws, 'commit', '-am', 'final').returncode == 0
+    return git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+
+
+@pytest.mark.parametrize('evidence', ['pending-receipt-file', 'ledger-receipt'])
+def test_a_second_publish_after_the_jobs_own_checkpoint_publishes(repair, evidence):
+    """Measured: 7 jobs (7.4 h) refused their own final --publish because their
+    automatic checkpoint had moved the PR past the launch lease."""
+    rec, head, info, run, calls, remote, _ = repair
+    final = _checkpoint_then_commit(rec, head, info, run, remote)
+    if evidence == 'pending-receipt-file':
+        _receipt(rec, head)
+    else:
+        rec['publication'] = dict(repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
+    assert pub.publish(rec, final, gh=lambda _: info, git=run)['head'] == final
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == final
+    pushes = [c for c in calls if c[2] == 'push']
+    assert '--force-with-lease=refs/heads/feature/fix:' + head in pushes[-1]   # leases the observed tip
+
+
+def test_without_own_receipt_a_moved_head_still_refuses(repair):
+    rec, head, info, run, calls, remote, _ = repair
+    final = _checkpoint_then_commit(rec, head, info, run, remote)
+    with pytest.raises(eph.Refused, match='binding moved since task launch'):
+        pub.publish(rec, final, gh=lambda _: info, git=run)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('fault', ['other-job', 'not-local', 'renamed-branch'])
+def test_a_receipt_never_admits_someone_elses_head(repair, fault):
+    rec, head, info, run, calls, remote, base = repair
+    final = _checkpoint_then_commit(rec, head, info, run, remote)
+    if fault == 'other-job':
+        _receipt(rec, head, job='eph-task-ffffff')
+    elif fault == 'not-local':
+        foreign = 'f' * 40                            # named by a receipt, never in this workspace
+        info['head']['sha'] = foreign
+        _receipt(rec, foreign)
+    else:
+        _receipt(rec, head)
+        info['head']['ref'] = 'feature/renamed'
+    pushes = len([c for c in calls if c[2] == 'push'])
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, final, gh=lambda _: info, git=run)
+    assert len([c for c in calls if c[2] == 'push']) == pushes
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head

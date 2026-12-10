@@ -2216,6 +2216,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="launch a task job although JOB, the item's last task job, "
                          "reported blocked within 2 h and nobody has commented since "
                          "; recorded on the job")
+    sp.add_argument("--despite-blocker", default=None, metavar="REASON",
+                    help="launch a task job although the item is closed, blocked or "
+                         "gated by an open blocker; the reason is recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="claude | codex (default per job; review: codex)")
@@ -5485,7 +5488,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # reported blocked. A retry names its job and a drained ticket was
             # admitted at enqueue, so neither is checked again.
             after_report = None
+            despite_blocker = (getattr(a, "despite_blocker", None) or "").strip() or None
             if req.job == "task" and not a.retry and ticket is None:
+                why = eph.item_state_refusal(req.item, snapshot, despite_blocker)
+                if why:
+                    raise eph.Refused(why)
                 prior = eph.recent_blocked_end(a.root, req.item, time.time())
                 why = eph.after_report_refusal(req.item, prior, graph_ctx.get("comments"),
                                                getattr(a, "after_report", None), time.time())
@@ -5538,6 +5545,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 rec["ticket"] = ticket["id"]
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
+            if despite_blocker and req.job == "task":
+                rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:
                 rec["despite_live"] = {"reason": despite, "by": actor or "operator",
                                        "held": held}

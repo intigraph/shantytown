@@ -285,6 +285,33 @@ def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
             f"situation has changed, re-run with: --after-report {name}")
 
 
+def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
+    """Why a fresh task job on `item` must not launch, judged from the item itself.
+
+    The crew dispatch path already refuses a CLOSED or BLOCKED item and one gated
+    by an open `blocks` dependency (dispatch.plan). Task jobs never asked, and
+    reported back "still blocked by X": 22 of 1,444 terminal jobs over seven days
+    (aegis-n27d.8). Only a POSITIVE reading refuses. An unreadable item (snapshot
+    None), an unknown status, or no dependency data launches as before, because
+    UNKNOWN is not a refusal. --despite-blocker REASON is the deliberate override."""
+    if snapshot is None or (despite or "").strip():
+        return None
+    status = str(getattr(snapshot, "status", "") or "")
+    blockers = tuple(getattr(snapshot, "open_blockers", ()) or ())
+    if status == "closed":
+        why = "is closed"
+    elif status == "blocked":
+        why = "has status blocked"
+    elif blockers:
+        shown = ", ".join(blockers[:5]) + (f" (+{len(blockers) - 5} more)" if len(blockers) > 5 else "")
+        why = f"is gated by open blocker(s) {shown}"
+    else:
+        return None
+    return (f"{item} {why}; a task job would only report that back. Nothing was launched "
+            f"or queued. Work the blocker, or, for a slice that does not need it, re-run "
+            f"with: --despite-blocker REASON")
+
+
 def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
                   superseded: str | None = None) -> list[str]:
     """Live merge jobs and queued or claimed merge tickets already on repo#pr
