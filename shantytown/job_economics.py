@@ -19,6 +19,13 @@ MAX_TOTAL = 32 * 1024 * 1024
 BUDGET_CAUSES = {"timeout", "turn budget", "context budget"}
 
 
+
+def _verdict(result):
+    """aegis-n27d.8.2.7: delivered work that reported blocked stays visible."""
+    if result.get('delivered_with_residuals') is True:
+        return 'done (delivered with residuals)'
+    return str(result.get('verdict') or 'UNKNOWN')
+
 def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
@@ -121,7 +128,7 @@ def summarize(records, start, end, *, now, baselines=()):
                         'verdict' if cause == 'report' else 'other/unknown')
             outcomes[category] += 1
             if category == 'verdict':
-                verdicts[str(result.get('verdict') or 'UNKNOWN')] += 1
+                verdicts[_verdict(result)] += 1
                 if str(result.get('verdict')) in {'done', 'approve', 'merged'} and is_ended:
                     # A successful retry is another attempt at the same work.
                     target = (rec.get('item'), rec.get('repo'), rec.get('pr'))
@@ -141,7 +148,7 @@ def summarize(records, start, end, *, now, baselines=()):
                                  terminal_turns_source=rec.get('terminal_turns_source'),
                                  delivery=(rec.get('delivery') or {}).get('state', 'unknown'),
                                  tokens=value, outcome=category,
-                                 verdict=str(result.get('verdict') or 'UNKNOWN')))
+                                 verdict=_verdict(result)))
         baseline = percentile(baseline_samples[key[0]], .5)
         terminal = sum(outcomes.values()) - outcomes['live']
         rows.append(dict(cohort=key, jobs=len(jobs), retries=retries, ended=ended,

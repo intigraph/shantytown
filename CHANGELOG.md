@@ -23,6 +23,29 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.38.7](https://github.com/intigraph/shantytown/compare/v0.38.6...v0.38.7) (2026-12-10)
+
+
+### Bug Fixes
+
+* **eph:** record delivered work that reported blocked as done with residuals ([#1162](https://github.com/intigraph/shantytown/issues/1162)) ([8fd39ec](https://github.com/intigraph/shantytown/commit/8fd39ece6a9865544618fb4d6a2a91a3669d7b14))
+
+## [0.38.6](https://github.com/intigraph/shantytown/compare/v0.38.5...v0.38.6) (2026-12-10)
+
+
+### Bug Fixes
+
+* **publication:** admit uv.lock and poetry.lock sha256 hash fields ([#1159](https://github.com/intigraph/shantytown/issues/1159)) ([d5c019d](https://github.com/intigraph/shantytown/commit/d5c019dceeffd4e0339ac389d181e4e688d20828))
+* **publish:** a task job's second publish continues on its own draft ([#1158](https://github.com/intigraph/shantytown/issues/1158)) ([7a7c797](https://github.com/intigraph/shantytown/commit/7a7c797fe77bb807216c804bea313b4254e82ef7))
+* **spawn:** refuse a task job cut from a red default branch ([#1154](https://github.com/intigraph/shantytown/issues/1154)) ([9bcbe78](https://github.com/intigraph/shantytown/commit/9bcbe78838c4ce23a0329105518dd0525d4ea646))
+
+## [0.38.5](https://github.com/intigraph/shantytown/compare/v0.38.4...v0.38.5) (2026-12-10)
+
+
+### Bug Fixes
+
+* **spawn:** refuse a task job on a closed, blocked or blocker-gated item ([#1153](https://github.com/intigraph/shantytown/issues/1153)) ([685126c](https://github.com/intigraph/shantytown/commit/685126ce265dcc4297f9d33e497a37f9d919d615))
+
 ## [0.38.4](https://github.com/intigraph/shantytown/compare/v0.38.3...v0.38.4) (2026-12-10)
 
 

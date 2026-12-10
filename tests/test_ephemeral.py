@@ -4405,3 +4405,134 @@ def test_an_open_ungated_item_and_an_unreadable_item_launch_as_before(store, mon
     monkeypatch.setattr(cli, "_spawn_item_context", lambda a, item: setattr(a, "_spawn_item_snapshot", None) or "")
     assert _task(root, "it-2") == cli.OK and len(launched) == 2
     assert all("despite_blocker" not in r for r in eph.live(root))
+
+
+# --- a task job cut from a red base (aegis-n27d.8.2) ----------------------------
+
+BASE = "c" * 40
+
+
+def _forge(monkeypatch, failing_rows):
+    """A GitHub fixture answering the default branch, its head and its checks."""
+    def gh(*args):
+        if args[0] == "repos/o/n":
+            return {"full_name": "o/n", "default_branch": "main"}
+        if args[0] == "repos/o/n/commits/main":
+            return {"sha": BASE}
+        if args[0] == "graphql":
+            nodes = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED",
+                      "conclusion": c} for n, c in failing_rows]
+            return {"data": {"repository": {"object": {"oid": BASE, "statusCheckRollup": {
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}}}}}}
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", gh)
+
+
+def test_base_ci_refusal_pure_cases():
+    assert eph.base_ci_refusal("o/n", "main", BASE, None, None) is None      # UNKNOWN launches
+    assert eph.base_ci_refusal("o/n", "main", BASE, (), None) is None        # green launches
+    why = eph.base_ci_refusal("o/n", "main", BASE, ("unit", "lint"), None)
+    assert why.startswith("o/n main is red at cccccccccccc: unit, lint.")
+    assert why.endswith("--despite-red-base REASON")
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), "docs only") is None
+
+
+def test_a_task_spawn_on_a_red_base_refuses_until_overridden(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("test (3.12)", "FAILURE"), ("lint", "SUCCESS")])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "o/n main is red at cccccccccccc: test (3.12)." in capsys.readouterr().err
+    assert launched == [] and eph.tickets(root) == []
+    assert _task(root, "it-1", "--despite-red-base", "fixing the red test itself") == cli.OK
+    (rec,) = eph.live(root)
+    assert rec["despite_red_base"] == {"reason": "fixing the red test itself", "by": "boss",
+                                       "head": BASE, "failing": ["test (3.12)"]}
+
+
+def test_a_green_or_unreadable_base_launches_as_before(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("unit", "SUCCESS")])
+    assert _task(root, "it-1") == cli.OK
+    def down(*args):
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", down)
+    capsys.readouterr()
+    assert _task(root, "it-2") == cli.OK and len(launched) == 2
+    assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
+    assert all("despite_red_base" not in r for r in eph.live(root))
+
+
+# --- delivered work reported blocked (aegis-n27d.8.2.7) -------------------------
+
+def _delivered_ws(tmp_path):
+    import subprocess as sp
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    run = lambda *a: sp.run(["git", "-C", str(ws), *a], check=True, capture_output=True, text=True).stdout.strip()
+    run("init", "-q")
+    run("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "fix")
+    return ws, run("rev-parse", "HEAD"), run
+
+
+def _delivered(tmp_path, **pub):
+    ws, head, run = _delivered_ws(tmp_path)
+    publication = dict(repo="o/n", pr=7, branch="wt/x", head=head, verified=True)
+    publication.update(pub)
+    rec = _rec(tmp_path, repo="o/n", workspace=str(ws), publication=publication)
+    return rec, ws, head, run
+
+
+def _finish(tmp_path, rec, verdict="blocked", cause="report", monkeypatch=None):
+    from shantytown import publication_receipt, task_checkpoint
+    monkeypatch.setattr(publication_receipt, "merge", lambda *a, **k: None)
+    monkeypatch.setattr(task_checkpoint, "preserve", lambda *a, **k: None)
+    return eph.finish(tmp_path, rec["name"], verdict, "PR verified; CI and merge remain.", cause,
+                      persist_event=FilesEvents(tmp_path / "events").persist,
+                      comment=lambda *a: None, schedule_teardown=lambda n: None, now=NOW)[0]
+
+
+def test_delivered_blocked_report_is_recorded_done_with_residuals(tmp_path, monkeypatch):
+    """eph-task-537773/b11414/a1b067: PR verified at the final tested commit, yet
+    recorded blocked, so blocked counted work that was delivered."""
+    rec, *_ = _delivered(tmp_path)
+    ended = _finish(tmp_path, rec, monkeypatch=monkeypatch)
+    assert ended["result"]["verdict"] == "done"
+    assert ended["result"]["delivered_with_residuals"] is True
+    assert ended["result"]["reported_verdict"] == "blocked"
+    assert eph.report_head(ended).endswith("DONE (delivered with residuals)")
+    assert "CI and merge remain" in eph.report_text(ended)        # the residuals stay in the report
+
+
+@pytest.mark.parametrize("case", ["unverified", "foreign-repo", "no-pr", "later-commit", "dirty",
+                                  "no-publication", "timeout", "done"])
+def test_unproved_delivery_stays_as_reported(tmp_path, monkeypatch, case):
+    rec, ws, head, run = _delivered(tmp_path, **{
+        "unverified": dict(verified=False), "foreign-repo": dict(repo="o/other"),
+        "no-pr": dict(pr=None)}.get(case, {}))
+    if case == "later-commit":
+        run("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "more")
+    if case == "dirty":
+        (ws / "tracked").write_text("a")
+        run("add", "tracked")
+    if case == "no-publication":
+        rec = {**rec, "publication": None}
+        eph.write(tmp_path, rec)
+    verdict, cause = {"timeout": ("blocked", "timeout"), "done": ("done", "report")}.get(case, ("blocked", "report"))
+    ended = _finish(tmp_path, rec, verdict, cause, monkeypatch=monkeypatch)
+    assert ended["result"]["verdict"] == verdict
+    assert "delivered_with_residuals" not in ended["result"]
+
+
+def test_economics_counts_delivered_with_residuals_apart():
+    from shantytown.job_economics import summarize, text
+    def rec(name, **result):
+        return dict(name=name, job="task", spawned_at=100, ended_at=160,
+                    result=dict(cause="report", **result))
+    out = text(summarize([rec("a", verdict="done"), rec("b", verdict="blocked"),
+                          rec("c", verdict="done", delivered_with_residuals=True, reported_verdict="blocked")],
+                         0, 86400, now=86400, baselines=[]))
+    assert "verdicts: blocked 1, done 1, done (delivered with residuals) 1" in out

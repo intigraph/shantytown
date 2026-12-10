@@ -945,3 +945,45 @@ def test_cargo_lock_checksum_in_commit_message_still_refused():
         return 'chore: ' + LOCK_LINE + '\0' if args[0] == 'log' and '--patch' not in args else read(*args)
     with pytest.raises(guard.Refused, match='commit 1: digest at'):
         guard.commits(message, 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+# --- uv.lock / poetry.lock hash fields (aegis-n27d.8.2 G2) ----------------------
+
+UV_LINE = ('    { url = "https://files.pythonhosted.org/packages/pkg-1.0-py3-none-any.whl", hash = "sha256:'
+           + LOCK_SUM + '", size = 25335 },')
+POETRY_LINE = '    {file = "pkg-1.0.tar.gz", hash = "sha256:' + LOCK_SUM + '"},'
+
+
+@pytest.mark.parametrize('path,line', [
+    ('uv.lock', UV_LINE), ('tools/uv.lock', UV_LINE),
+    ('poetry.lock', POETRY_LINE), ('svc/poetry.lock', POETRY_LINE),
+    ('uv.lock', 'sdist = { url = "u", hash = "sha256:' + LOCK_SUM + '", size = 1 }'),
+])
+def test_lockfile_hash_fields_are_admitted(path, line):
+    guard.commits(_added(path, line), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+@pytest.mark.parametrize('path,line', [
+    ('pyproject.toml', UV_LINE),                                   # not a lockfile
+    ('uv.lock.bak', UV_LINE), ('../uv.lock', UV_LINE),
+    ('uv.lock', 'note = "' + LOCK_SUM + '"'),                      # not a hash field
+    ('uv.lock', 'hash = "sha512:' + LOCK_SUM + '"'),               # not the sha256 field shape
+    ('uv.lock', 'hash = "sha256:' + LOCK_SUM + '" # ' + LOCK_SUM),  # a second, bare digest
+    ('poetry.lock', 'checksum = "' + LOCK_SUM + '"'),              # Cargo shape, other file
+])
+def test_other_digests_in_lockfiles_still_refuse(path, line):
+    with pytest.raises(guard.Refused, match='added lines: digest at'):
+        guard.commits(_added(path, line), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
+
+
+def test_other_classes_in_uv_lock_still_refuse():
+    with pytest.raises(guard.Refused, match='token at'):
+        guard.commits(_added('uv.lock', 'token = "' + 'q' * 24 + '"'), 'b' * 40, 'a' * 40,
+                      item_exists=lambda _: False)
+
+
+def test_configured_digest_class_still_refuses_uv_lock_hash(publication_policy):
+    with (publication_policy / 'shantytown.toml').open('a') as stream:
+        stream.write("digest = '[a-f0-9]{64}'\n")
+    with pytest.raises(guard.Refused, match='configured-digest at'):
+        guard.commits(_added('uv.lock', UV_LINE), 'b' * 40, 'a' * 40, item_exists=lambda _: False)
