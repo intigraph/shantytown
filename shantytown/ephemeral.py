@@ -3513,8 +3513,35 @@ def first_commit_at(rec: dict, now: float) -> float | None:
         return None
 
 
+def delivered_with_residuals(rec: dict | None, verdict: str, cause: str) -> bool:
+    """A task job that reported blocked but already delivered its work.
+
+    aegis-n27d.8.2.7: 29 of 194 blocked task jobs in three days had published
+    and verified a PR at their final tested commit; only metadata, CI, merge,
+    deploy or out-of-bound validation remained. Counting them as blocked hid
+    the real blocks. Delivered means: the job's own verified publication on
+    this repository, and a workspace whose HEAD is exactly that published head
+    with no uncommitted tracked changes. Anything unproved stays blocked."""
+    if (verdict != "blocked" or cause != "report" or not rec or rec.get("job") != "task"
+            or rec.get("result") is not None or rec.get("mini") or not rec.get("workspace")):
+        return False
+    pub = rec.get("publication")
+    if not (isinstance(pub, dict) and pub.get("verified") is True
+            and type(pub.get("pr")) is int and pub["pr"] > 0
+            and pub.get("repo") == rec.get("repo")
+            and _SHA.fullmatch(pub.get("head") or "")):
+        return False
+    try:
+        head = _git("rev-parse", "HEAD", cwd=rec["workspace"])
+        dirty = _git("status", "--porcelain", "--untracked-files=no", cwd=rec["workspace"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return (not head.returncode and head.stdout.strip() == pub["head"]
+            and not dirty.returncode and not dirty.stdout.strip())
+
+
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
-                  now: float) -> dict:
+                  now: float, *, residuals: bool = False) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
     the first result, so the administrator never hears two different stories."""
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
@@ -3568,6 +3595,8 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["usage"] = usage
             rec["result"] = {"verdict": verdict, "summary": summary,
                              "cause": cause, "at": now}
+            if residuals:
+                rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
             rec["state"] = ENDING
             rec["ended_at"] = now
             write(root, rec)
@@ -3581,6 +3610,8 @@ def report_head(rec: dict) -> str:
     target = f" {rec['repo']}#{rec['pr']}" if rec.get("pr") else ""
     head = (f"[ephemeral {rec['job']}{target}] {rec['name']} ({rec['harness']}, "
             f"attempt {rec.get('attempt', 1)}): {r['verdict'].upper()}")
+    if r.get("delivered_with_residuals"):
+        head += " (delivered with residuals)"
     if r["cause"] != "report":
         head += f" — ended by {r['cause']}"
     return head
@@ -4152,6 +4183,11 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             summary = (summary + "\n" + note).strip()
     except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
         summary += "\npublication receipt retained: " + str(error)[:180]
+    # Delivery is judged on the job's OWN publication, before end publication
+    # can checkpoint a blocked job's work as a WIP draft. End publication then
+    # still runs on the job's own verdict, so a delivered draft keeps its
+    # residuals visible; only the recorded verdict changes.
+    residuals = delivered_with_residuals(read(root, name), verdict, cause)
     from . import config, task_checkpoint
     policy, _error = config.load_or_default(Path(root))
     with run_lock(root, name):
@@ -4179,7 +4215,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
-    rec = record_result(root, name, verdict, summary, cause, now)
+    if residuals:
+        verdict = "done"
+    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
     if wake is not None:
