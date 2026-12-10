@@ -1,4 +1,6 @@
 """Explicit publication by a live task job; no non-fast-forward updates or test bypasses."""
+import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -92,6 +94,38 @@ def linked_pr(repo, texts, *, gh, host="github.com"):
     return opened[0] if opened else None
 
 
+def own_published_heads(rec, workspace) -> set:
+    """Heads this job itself published and read back.
+
+    Two sources: the controller ledger's verified receipt, and the job's own
+    pending receipt file. The second matters because the ledger is read-only
+    inside the sandbox, and the supervisor merges a receipt only later. Either
+    one only NAMES a head; publish() still requires that head to exist locally
+    and to descend from the launch lease before it is accepted."""
+    heads = set()
+    pub = rec.get('publication')
+    if (isinstance(pub, dict) and pub.get('verified') is True and pub.get('pr') == rec.get('pr')
+            and eph._SHA.fullmatch(pub.get('head') or '')):
+        heads.add(pub['head'])
+    from .publication_receipt import FILE
+    path = Path(workspace) / FILE
+    try:
+        if path.parent.is_symlink():
+            return heads
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as stream:
+            raw = stream.read(16385)
+        doc = json.loads(raw) if len(raw) <= 16384 else None
+    except (OSError, ValueError):
+        return heads
+    receipt = doc.get('publication') if isinstance(doc, dict) and doc.get('job') == rec.get('name') else None
+    if (isinstance(receipt, dict) and receipt.get('verified') is True
+            and receipt.get('repo') == rec.get('repo') and receipt.get('pr') == rec.get('pr')
+            and eph._SHA.fullmatch(receipt.get('head') or '')):
+        heads.add(receipt['head'])
+    return heads
+
+
 def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     """Publish the tested commit to this existing PR's actual in-repo head ref.
 
@@ -142,13 +176,31 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
     if not origin or (origin[0].lower() not in ('github.com', 'www.github.com')) != (rec.get('forge', 'github') == 'forgejo') or '/'.join(origin[1:]).lower() != repo.lower():
         raise eph.Refused('publication origin does not match this task job\'s forge repository')
 
+    def advanced_by_own_publish(current):
+        # aegis-n27d.8.2 P4: a job's own earlier publish (the focused runner's
+        # automatic checkpoint, or an earlier --publish) moves the PR head past
+        # the launch lease. The receipt reaches the ledger only after the
+        # supervisor merges it, so the job's next --publish refused its own
+        # push (7 jobs, 7.4 h in 3 days). Accept the move only when the branch
+        # is unchanged, the new head is one this job published, the commit is
+        # already in this workspace, and it descends from the lease.
+        moved = current.get('head')
+        if ({k: current.get(k) for k in ('repo', 'pr', 'branch')}
+                != {k: lease.get(k) for k in ('repo', 'pr', 'branch')}):
+            return False
+        if moved not in own_published_heads(rec, workspace):
+            return False
+        if git('-C', workspace, 'cat-file', '-e', f'{moved}^{{commit}}').returncode:
+            return False
+        return not git('-C', workspace, 'merge-base', '--is-ancestor', lease['head'], moved).returncode
+
     def binding(info):
         if rec.get('job') == 'triage':
             from .pr_triage import eligible
             if not eligible(info, repo, forge=rec.get("forge", "github")) or info['head']['sha'] != rec.get('head'):
                 raise eph.Refused('PR triage ownership, holds or observed head changed')
         current = pr_binding(repo, pr, info, forge=rec.get("forge", "github"))
-        if current != lease:
+        if current != lease and not advanced_by_own_publish(current):
             raise eph.Refused('PR publication binding moved since task launch; inspect and re-test before publishing')
         branch, tip = current['branch'], current['head']
         if git('-C', workspace, 'check-ref-format', '--branch', branch).returncode:
@@ -204,7 +256,7 @@ def publish(rec, head, *, gh, git=_git, run=subprocess.run):
             raise eph.Refused("publication disarm is unproved: " + state)
     try:
         result = git('-C', workspace, 'push',
-                     f'--force-with-lease=refs/heads/{branch}:{lease["head"]}',
+                     f'--force-with-lease=refs/heads/{branch}:{tip}',
                      'origin', f'{head}:refs/heads/{branch}')
     except (OSError, subprocess.SubprocessError):
         raise eph.Refused('publication acknowledgement UNKNOWN; inspect the remote before any retry') from None
