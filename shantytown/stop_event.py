@@ -147,8 +147,10 @@ def _haul_resume_waiting(root, agent, tracker):
         if _allow_haul_resume(root, agent, anchor, revision=revision):
             return False
         current = reader(anchor)
-        return (type(current) is int and current == revision
-                and not _ceiling_took_the_stop(root, agent, anchor)[0])
+        if type(current) is not int or current != revision:
+            return False
+        _ceiling_took_the_stop(root, agent, anchor)
+        return True
     except Exception:  # Unreadable advisory state must not suppress continuation.
         return False
 

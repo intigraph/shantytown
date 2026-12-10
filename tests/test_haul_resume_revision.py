@@ -98,3 +98,16 @@ def test_haul_skips_full_store_read_until_revision_changes(tmp_path, monkeypatch
     row['revision'] += 1
     assert 'HAUL RESUME' in stop()
     assert calls == ['hydrate']
+
+
+def test_backoff_still_checks_ceiling_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(stop_event.time, 'time', lambda: 1001)
+    stop_event._mark_haul_resume(tmp_path, 'worker', 'task', now=1000, revision=1)
+    ceilings = []
+    def ceiling(*args):
+        ceilings.append(args)
+        return True, None
+    monkeypatch.setattr(stop_event, '_ceiling_took_the_stop', ceiling)
+    tracker = SimpleNamespace(haul_resume_revision=lambda identifier: 1)
+    assert stop_event._haul_resume_waiting(tmp_path, 'worker', tracker)
+    assert len(ceilings) == 1

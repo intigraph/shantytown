@@ -1092,9 +1092,12 @@ class SdTracker(BrTracker):
         proof = self.prove_store()
         if not proof.graph:
             return None
-        query = (f'SELECT ?revision WHERE {{ GRAPH {_iri(proof.graph)} {{ '
-                 f'?s <{SCHEMA}identifier> {json.dumps(identifier)} . '
-                 f'?s <{SEEDS}ontology/revision> ?revision }} }} LIMIT 2')
+        branches = [
+            f'{{ GRAPH {_iri(graph)} {{ '
+            f'?s <{SCHEMA}identifier> {json.dumps(identifier)} . '
+            f'?s <{SEEDS}ontology/revision> ?revision }} }}'
+            for graph in (proof.graph, proof.graph + '#seeds-ephemeral')]
+        query = 'SELECT ?revision WHERE { ' + ' UNION '.join(branches) + ' } LIMIT 2'
         rows = _query(proof, query, self.timeout)['rows']
         if len(rows) != 1 or type(rows[0].get('revision')) is not int or rows[0]['revision'] < 0:
             return None
