@@ -691,6 +691,11 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                              batch_size=field_batch_size, recover_timeouts=recovery_tokens > 3)
         if include_waits:
             field_options["fields"] = {**FIELDS, SEEDS + "ontology/notes": "notes"}
+        if active_only:
+            # Haul backoff needs the native revision in its existing field read,
+            # not an SDK show of every held item on every stop.
+            field_options["fields"] = {**field_options.get("fields", FIELDS),
+                                       SCHEMA + "version": "revision"}
         grouped = _project_fields(proof, selected, graphs, timeout, **field_options)
         while True:
             try:
@@ -967,6 +972,12 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
         subjects[subject] = g
         row = grouped.setdefault(subject, {"labels": []})
         key = fields[p]
+        if key == "revision":
+            # Revision is advisory for prompt backoff, never admission. Missing,
+            # malformed or ambiguous versions must allow a prompt, not hide work.
+            revision = value if type(value) is int and 1 <= value <= 2**64 - 1 else None
+            row[key] = revision if key not in row or row[key] == revision else None
+            continue
         if isinstance(value, dict):
             if set(value) != {"datatype", "value"} or key not in (
                 "updated_at",

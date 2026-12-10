@@ -78,7 +78,9 @@ def test_changed_revision_and_store_and_recipient_cannot_reuse(wire):
         assert wire.calls.count('list') == 1
 
 
-@pytest.mark.parametrize('failure', [snapshot.cache.ReadBudgetRefused('refused')])
+@pytest.mark.parametrize('failure', [snapshot.cache.ReadBudgetRefused('refused'),
+    snapshot.HTTPError('http://example.test/watermark', 403, 'refused', {}, None),
+    snapshot.HTTPError('http://example.test/watermark', 429, 'quota', {}, None)])
 def test_watermark_refusal_never_enumerates_or_serves_cached_rows(wire, failure):
     box, tracker = box_for(wire)
     box.unread('worker')
@@ -245,3 +247,18 @@ def test_fake_store_reads_per_stop(wire):
     wire.tx += 1
     stop()
     assert calls == ['/health', '/stats', '/query']
+
+def test_changed_watermark_refreshes_once_for_two_stop_consumers(wire, monkeypatch):
+    box, _ = box_for(wire)
+    box.unread('worker')
+    wire.tx += 1
+    wire.calls.clear()
+    def consume(args):
+        for _ in range(2):
+            current, _ = box_for(wire)
+            assert len(current.unread('worker')) == 1
+        return 0
+    monkeypatch.setattr(stop_event, '_main', consume)
+    assert stop_event.main(['haul']) == 0
+    assert wire.calls == ['http://example.test/watermark', 'list',
+                          'http://example.test/watermark']

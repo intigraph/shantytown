@@ -287,6 +287,10 @@ def test_field_from_other_graph_is_unknown(monkeypatch):
 
 
 def test_external_gate_readiness_and_lapse_in_actual_rdf(monkeypatch, tmp_path, capsys):
+    from shantytown import haul_snapshot
+    # This fixture changes gate RDF without changing the active item. Keep the
+    # field snapshot certified while proving readiness is re-read on a hit.
+    monkeypatch.setattr(haul_snapshot.cache, '_watermark_once', lambda *a: ('fixture', 1))
     from rdflib import Dataset, URIRef, Literal, RDF
     from shantytown import feed_check, stop_event, stop_policy
     from shantytown.answer import Answer

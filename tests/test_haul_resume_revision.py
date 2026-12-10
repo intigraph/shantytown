@@ -66,6 +66,8 @@ def test_native_probe_is_exact_and_bounded(monkeypatch, rows, expected):
     assert tracker.haul_resume_revision('task-1') == expected
     assert len(queries) == 1
     assert 'GRAPH <urn:board>' in queries[0]
+    assert '<https://schema.org/version>' in queries[0]
+    assert 'ontology/revision' not in queries[0]
     assert 'identifier> "task-1"' in queries[0]
     assert queries[0].endswith('LIMIT 2')
 

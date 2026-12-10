@@ -906,7 +906,7 @@ priority; no setting is added to crew panes or shell profiles.
   A miss retains the existing SDK reads and adds a before/after watermark fence;
   it is not yet a bounded two-request view. An unreadable watermark disables
   reuse and performs the original full read without publishing a snapshot.
-  Policy/quota refusals and moving reads report UNKNOWN; a failed full read
+  HTTP/quota refusals and moving reads retain UNKNOWN; a failed full read
   remains UNKNOWN and never becomes a cached empty inbox.
   Stop and haul commands share one observation per recipient across their inbox
   consumers, including failures. Local writes invalidate that command observation.
@@ -969,6 +969,24 @@ Publication preflight fetches the remote base before scanning unpublished commit
 so stale local base branches do not make already published history part of the scan.
 Launch refresh uses the remote default branch explicitly when a workspace branch
 has no upstream; updates still require a fast-forward and preserve local work.
+
+Active haul fields also share a watermark-certified snapshot across stops, scoped
+by server, board, owner and `ST_*` read settings, with a 60-second expiry. An
+unchanged stop reads one fresh watermark and reuses the fields; a changed store,
+watermark, owner or settings refreshes the complete owner projection. Dependency
+and external-gate readiness still run on every pass. Unreadable observations
+never serve cached rows. `ST_SEEDS_READ_CACHE=0` disables this acceleration.
+Codex continuation backoff is keyed by the anchor and its native item revision.
+A revision change resets the delay; a missing or unreadable revision permits the
+prompt. The existing field projection supplies the revision without an SDK item
+`show`. The fake-store regression models three identical stops: three active-field
+projection calls without acceleration become one initial call plus two cache hits;
+all three readiness checks remain. These counts do not establish production rates.
+The isolated native-store control keeps the underlying query caches enabled in
+both cases: three warm stops cost six observed wire requests (three watermark,
+three change-feed) before this field cache, and three watermark requests after it.
+This local measurement excludes initialization and does not establish fleet-wide
+request rates or the one-hour acceptance target.
 
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
