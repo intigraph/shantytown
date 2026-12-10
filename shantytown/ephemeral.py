@@ -3973,7 +3973,7 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
-    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec)
+    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec, dry_run=False)
     if not dest.exists():
         return 'removed'
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
@@ -4121,7 +4121,7 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         # Exact external owner declarations also apply to scratch-only jobs.
         from . import event_cleanup
         try:
-            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
+            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec, dry_run=False)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             rec['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
         rec["state"] = DONE

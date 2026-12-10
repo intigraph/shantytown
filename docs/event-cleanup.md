@@ -1,5 +1,24 @@
 # Lifecycle cleanup
 
+For a read-only listing of an owner's declared trees and configured targets:
+
+```bash
+python3 -m shantytown.event_cleanup --root /path/to/st-state --owner worker \
+  --tree /path/to/worker-worktree --primary /path/to/primary-checkout
+```
+
+Repeat `--tree` for additional own worktrees. The listing is a preview: it does
+not fetch or push, remove files, create state, update receipts or increment
+counters. `planned_bytes` estimates allocated bytes from current local remote
+refs; application refreshes those refs and repeats preservation and process
+checks. Overlapping output and worktree estimates are counted once. Refusals
+are listed with zero planned bytes. Preview does not authorize later removal.
+
+The `cleanup()` API also previews by default. Lifecycle hooks explicitly pass
+`dry_run=False` to apply their existing event-bound cleanup. The command only
+previews. Paths containing the st cleanup receipt directory, and paths inside
+that directory, are retained during application as well as preview.
+
 A successful crew cycle and an ephemeral completion invoke cleanup for that
 agent's declared worktrees. There is no cleanup timer. Primary crew checkouts
 are retained. A linked worktree is removed through Git only after a successful
