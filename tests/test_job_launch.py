@@ -339,6 +339,9 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
         assert current == {'uid': 51001, 'gid': 51001, 'groups': []}
         assert 'PRIVATE_CONTROLLER_CREDENTIAL' not in environment
         assert environment['SEEDS_PRIORITY'] == 'background'
+        assert environment['SHANTY_TASK'] == 'eph-task:sample-1'
+        assert environment['QUIPU_TASK'] == 'eph-task:sample-1'
+        assert environment['QUIPU_AGENT'] == 'eph-task-123abc'
         assert environment['HOME'] == '/private/job'
         assert environment['SHANTY_ROOT'] == '/private/job-store'
         assert '/private/control' not in environment.values()
@@ -347,7 +350,8 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     spec = dict(uid=51001, gid=51001, home='/private/job', username='_stjobs',
                 principal='eph-task-123abc', root='/private/job-store', controller_root='/private/control',
                 workspace='/private/job/work',
-                argv=['/usr/bin/true'], environment={})
+                argv=['/usr/bin/true'], environment={},
+                request={'job': 'task', 'item': 'sample-1'})
     if fails:
         with pytest.raises(PermissionError): jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid']

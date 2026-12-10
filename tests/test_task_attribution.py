@@ -1,0 +1,73 @@
+"""Tools inherit the launched card's task, never the controller's task."""
+import json
+import os
+import shlex
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from shantytown.harness import get
+from shantytown.protocols import Agent
+from shantytown.task_attribution import environment
+
+
+@pytest.mark.parametrize('program', ['claude', 'codex', 'opencode', 'agy'])
+@pytest.mark.parametrize('job', [None, 'task', 'triage', 'review', 'merge'])
+def test_launch_task_environment(tmp_path, program, job):
+    root = tmp_path / 'root'
+    root.mkdir()
+    name = 'eph-task-abcdef' if job else 'writer'
+    if job:
+        name = f'eph-{job}-abcdef'
+        (root / 'ephemeral').mkdir()
+        (root / 'ephemeral' / f'{name}.json').write_text(json.dumps({
+            'name': name, 'job': job, 'item': 'sample-1'}))
+    card = Agent(name, role='worker', harness=program, workspace=str(tmp_path))
+    launch = get(program).launch(card, str(tmp_path / 'settings.json'), root=root)
+    assignments = dict(token.split('=', 1) for token in shlex.split(launch)
+                       if '=' in token and not token.startswith('-'))
+    task = f'eph-{job}:sample-1' if job else 'worker'
+    assert {key: assignments[key] for key in ('SHANTY_TASK', 'QUIPU_TASK', 'QUIPU_AGENT')} == {
+        'SHANTY_TASK': task, 'QUIPU_TASK': task, 'QUIPU_AGENT': name}
+
+
+def test_sd_request_carries_job_task(tmp_path):
+    sd = os.environ.get('SEEDS_TEST_BINARY')
+    if not sd:
+        pytest.skip('set SEEDS_TEST_BINARY to a Seeds CLI admitted for fake transport tests')
+    root = tmp_path / 'root'
+    (root / 'ephemeral').mkdir(parents=True)
+    name = 'eph-task-abcdef'
+    (root / 'ephemeral' / f'{name}.json').write_text(json.dumps({
+        'name': name, 'job': 'task', 'item': 'sample-1'}))
+    headers = []
+
+    class Transport(BaseHTTPRequestHandler):
+        def do_POST(self):
+            headers.append(dict(self.headers))
+            self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            self.send_response(503)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Transport)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = {**os.environ, 'HOME': str(tmp_path),
+               **environment(Agent(name), root)}
+        subprocess.run([sd, '--quipu', f'http://127.0.0.1:{server.server_port}',
+                        '--graph', 'https://example.org/project/sample', 'show', 'sample-1', '--json'],
+                       env=env, cwd=tmp_path, capture_output=True, timeout=20)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert headers
+    assert all(h.get('X-Quipu-Client') == 'seeds' for h in headers)
+    assert all(h.get('X-Quipu-Task') == 'eph-task:sample-1' for h in headers)
+    assert all(h.get('X-Quipu-Agent') == name for h in headers)

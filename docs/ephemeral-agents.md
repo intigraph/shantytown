@@ -2508,3 +2508,8 @@ approval prompts, the controller attempts a source WIP commit and draft publicat
 before teardown. A refused or uncertain publication is recorded as such; it is
 not proof of a remote save. Local source and recovery evidence remain subject to
 the existing retention and resume path.
+
+Job launches export `SHANTY_TASK` and `QUIPU_TASK` as `eph-<kind>:<item>`
+for request attribution, plus `QUIPU_AGENT` as the job principal. The Seeds
+client keeps its `X-Quipu-Client: seeds` category and sends the task and agent
+through `X-Quipu-Task` and `X-Quipu-Agent`. These labels grant no authority.
