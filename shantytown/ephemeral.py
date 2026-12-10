@@ -2409,6 +2409,9 @@ before `--`. It replays the exact failing IDs at the merge-base in a disposable 
 If every candidate failure reproduces at merge-base (base may have additional failures),
 publish and report done, not blocked for those failures. Include a "Pre-existing failures"
 section in the result and PR body with the exact IDs marked "pre-existing on base".
+Set the PR body (and a conventional title) through publication itself:
+`st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
+`gh pr edit` and `gh api` are not available to jobs.
 New failures or UNKNOWN/missing/timed-out base evidence block publication.
 CI stays the judge; this does not waive CI or any publication gate.
 {pr_metadata}
@@ -2492,6 +2495,9 @@ It replays exact failing IDs at the merge-base. Publish only if every failure is
 pre-existing on base (base may have additional failures). Then publish and report done,
 not blocked for those failures. Include a "Pre-existing failures" section in the result
 and PR body with the exact IDs marked "pre-existing on base".
+Set the PR body (and a conventional title) through publication itself:
+`st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
+`gh pr edit` and `gh api` are not available to jobs.
 New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """
 
