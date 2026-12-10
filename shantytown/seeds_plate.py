@@ -78,6 +78,7 @@ FIELDS = {
     SEEDS + "ontology/agentContext": "agent_context",
     SEEDS + "ontology/status": "status",
     SEEDS + "ontology/priority": "priority",
+    SEEDS + "ontology/revision": "revision",
     SEEDS + "ontology/rank": "rank",
     SEEDS + "ontology/lane": "lane",
     SEEDS + "ontology/issueType": "issue_type",
