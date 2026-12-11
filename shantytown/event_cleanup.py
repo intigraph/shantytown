@@ -16,9 +16,10 @@ import time
 
 DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
 # Triggers that mark a job's end: its tree is never resumed in place, so build
-# output is reaped whatever the verdict. `pressure` replays it below the disk floor.
-ENDED = ('ephemeral', 'pressure')
-TRIGGERS = ('cycle', 'ephemeral', 'pressure')
+# output is reaped whatever the verdict. `pressure` replays it below the disk
+# floor; `sweep` replays it once a retained tree's diagnosis window closes.
+ENDED = ('ephemeral', 'pressure', 'sweep')
+TRIGGERS = ('cycle', 'ephemeral', 'pressure', 'sweep')
 
 
 def git(*args):
@@ -255,6 +256,7 @@ def policy(root, owner):
 
 def metrics(root):
     from .workspace_preservation import metrics as preservation_metrics
+    from .ephemeral import worktree_metrics
     path = Path(root) / 'cleanup' / 'bytes.json'
     try:
         totals = json.loads(path.read_text()) if path.exists() else {}
@@ -262,13 +264,15 @@ def metrics(root):
         if any(v < 0 for v in totals.values()):
             raise ValueError('negative total')
     except (OSError, ValueError, TypeError, AttributeError):
-        return preservation_metrics(root) + '# cleanup counter unavailable; totals unknown\n'
-    return preservation_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
+        return (preservation_metrics(root) + worktree_metrics(root)
+                + '# cleanup counter unavailable; totals unknown\n')
+    return preservation_metrics(root) + worktree_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
         f'st_cleanup_bytes_freed_total{{trigger="{t}"}} {int(totals.get(t, 0))}\n'
         for t in TRIGGERS)
 
 
-def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None):
+def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None,
+            retain_until=None):
     """Only caller-declared own trees, plus exact configured owner targets.
 
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
@@ -307,7 +311,12 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if listing.returncode or not entry or '\nlocked' in entry:
                         rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
                         continue
-                    refusal = guard(root, owner, tree, run=run, rec=rec)
+                    refusal = guard(root, owner, tree, run=run, rec=rec, release=trigger in ENDED)
+                    if not refusal and retain_until is not None and time.time() < retain_until:
+                        # A failed or blocked job's tree stays for diagnosis;
+                        # its caches do not, and the hold is not a refusal.
+                        refusal = 'retained for diagnosis until ' + time.strftime(
+                            '%Y-%m-%dT%H:%MZ', time.gmtime(retain_until))
                     if refusal:
                         blocked.add(tree)
                         rows.append(dict(path=str(tree), bytes=0, reason=refusal))

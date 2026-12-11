@@ -721,12 +721,31 @@ never a tracked directory, never output a process still uses). The edits and
 commits are the work; a cargo cache of up to 54G per tree is not. This runs
 whether or not a floor is set.
 
-**Pressure reaping.** Below the floor, before a spawn queues and before each
-drain claim, st reaps ended (`done`) jobs' storage oldest-first through the same
-cleanup: build output goes, clean remote-backed trees are removed, trees holding
-unsynced work stay. It stops as soon as the disk is back above the floor, never
-touches a live job, and appends `{at, bytes, removed}` to the job's
-`pressure_reaps` ledger entry.
+**Sync, then delete.** At job end, a tree whose only held work is unpushed
+commits is pushed to `wt/rescue/<job>` on origin (see
+[event cleanup](event-cleanup.md)). Once the remote SHA reads back and a fresh
+observation shows nothing dirty, stashed or unpushed, the tree is deleted. A
+push that fails or cannot be verified keeps the tree and records the rescue as
+refused or UNKNOWN. Dirty files and stashes are never committed or dropped.
+
+**Diagnosis retention.** A job that ended `failed` or `blocked` keeps its tree,
+minus its caches, for 24 hours (`DIAGNOSIS_RETENTION_S`). After that window the
+tree gets the same sync-then-delete rule as any other ended tree.
+
+**Sweep and pressure reaping.** Before each spawn, st sweeps ended (`done`) jobs
+whose trees are still on disk and whose retention has passed. It retries each
+tree at most once an hour and handles at most eight trees per spawn. Below the
+floor, before a spawn queues and before each drain claim, it also reaps every
+ended job's storage oldest-first through the same cleanup. Build output goes,
+synced trees are removed, trees holding unsynced work stay, and a tree inside
+its diagnosis window keeps everything except its caches. Pressure reaping stops
+as soon as the disk is back above the floor and never touches a live job. Each
+reap appends `{at, trigger, bytes, removed}` to the job's `reaps` ledger entry.
+A reap that frees bytes also posts a `[workspace reap]` comment on the job's
+item. Posting is best effort and never blocks a spawn.
+`st_eph_worktrees{state="live|retained|held"}` counts job trees on disk.
+`held` counts ended trees past their window that are still kept, and it should
+read zero.
 
 The reap sweep also inventories job worktree directories under configured storage
 roots, including orphans with no ledger record. It retains live jobs, panes,

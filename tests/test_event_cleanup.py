@@ -64,7 +64,14 @@ def test_work_is_retained(repo, case):
         git('-C', tree, 'stash', 'push')
     else:
         git('-C', primary, 'worktree', 'lock', tree)
+    head = git('-C', tree, 'rev-parse', 'HEAD')
     sweep(repo)
+    if case == 'unpushed':
+        # Job end syncs commits to a rescue branch, then nothing is left to keep.
+        assert git('-C', primary, 'ls-remote', '--heads', 'origin',
+                   'wt/rescue/worker').split()[0] == head
+        assert not tree.exists()
+        return
     assert tree.is_dir()
     if case == 'stash':
         assert git('-C', tree, 'stash', 'list')
@@ -91,6 +98,8 @@ def test_job_end_reaps_build_output_but_keeps_held_work(repo, trigger, case):
     else:
         (tree / 'source').write_text('valuable\n')
         git('-C', tree, 'commit', '-am', 'local-only')
+        # A rescue that cannot push keeps the commits, and the tree with them.
+        git('-C', primary, 'remote', 'set-url', 'origin', str(tree.parent / 'missing.git'))
     for name in ('target', 'node_modules', 'build'):
         (tree / name).mkdir()
         (tree / name / 'blob').write_bytes(b'x' * 8192)
@@ -199,7 +208,9 @@ def test_corrupt_counter_does_not_break_metrics(tmp_path):
     (tmp_path / 'cleanup').mkdir()
     (tmp_path / 'cleanup/bytes.json').write_text('bad')
     assert 'unknown' in c.metrics(tmp_path)
-    assert ' 0\n' not in c.metrics(tmp_path)
+    # Worktree counts come from the ledger, not the counter: a true zero there.
+    assert ' 0\n' not in ''.join(line + '\n' for line in c.metrics(tmp_path).splitlines()
+                                 if not line.startswith('st_eph_worktrees{'))
 
 
 def test_cycle_keeps_ignored_target_warm_and_receipt_persisted(repo):
@@ -587,6 +598,7 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         elif state == 'stash':
             git('-C', tree, 'stash', 'push')
     monkeypatch.setattr(c, 'in_use', lambda _: False)
+    head = git('-C', tree, 'rev-parse', 'HEAD')
     if route == 'lifecycle':
         c.cleanup(root, tree.name, [tree], trigger='ephemeral', rec=rec)
     elif route == 'spawn':
@@ -595,9 +607,12 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         monkeypatch.setattr(ew, 'inventory', lambda: iter([tree]))
         eph.write(root, rec)
         ew.reap_worktrees(root, pane_alive=lambda _: False)
-    assert tree.exists() == (state != 'clean')
+    # An ended job's verified rescue syncs its commits, so lifecycle cleanup
+    # deletes the tree; the orphan reaper and a record-less spawn path keep it.
+    released = state == 'unpushed' and route in ('lifecycle', 'spawn')
+    assert tree.exists() == (state != 'clean' and not released)
     body = c.metrics(root)
-    if state == 'clean':
+    if state == 'clean' or released:
         assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
         assert 'st_eph_workspace_unpushed_work{' not in body
         assert not (root / 'cleanup/preservation-alerts.jsonl').exists()
@@ -610,7 +625,7 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         assert alerts[-1]['path'] == str(tree)
         assert alerts[-1][state if state != 'stash' else 'stashes']
     if state == 'unpushed':
-        assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == git('-C', tree, 'rev-parse', 'HEAD')
+        assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == head
         assert 'st_eph_workspace_rescues_total 1' in body
 
 

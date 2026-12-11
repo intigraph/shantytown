@@ -73,8 +73,12 @@ def rescue(tree, owner, run):
     return 'rescued' if result.returncode == 0 else 'rescued: verified after uncertain push'
 
 
-def guard(root, owner, tree, *, run, rec=None, attempt_rescue=True):
-    """Serialize rescue attempts and retain the path if receipts cannot be saved."""
+def guard(root, owner, tree, *, run, rec=None, attempt_rescue=True, release=False):
+    """Serialize rescue attempts and retain the path if receipts cannot be saved.
+
+    `release` lets a verified rescue clear the refusal. Only an ended job's
+    cleanup asks for it: its tree is never resumed in place, so once its
+    commits are on the remote nothing unsynced is left to keep."""
     try:
         state = Path(root) / 'cleanup'
         state.mkdir(parents=True, exist_ok=True)
@@ -88,12 +92,12 @@ def guard(root, owner, tree, *, run, rec=None, attempt_rescue=True):
                     or any(type(data[k]) is not int or data[k] < 0 for k in ('rescues', 'refusals'))):
                 raise ValueError('invalid preservation receipt')
             return _guard(root, owner, tree, run=run, rec=rec,
-                          attempt_rescue=attempt_rescue, data=data)
+                          attempt_rescue=attempt_rescue, release=release, data=data)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return 'workspace retained: preservation receipt UNKNOWN'
 
 
-def _guard(root, owner, tree, *, run, rec, attempt_rescue, data):
+def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
     """Persist an observation before permitting deletion; return a refusal reason."""
     tree, root = Path(tree), Path(root)
     state = root / 'cleanup'
@@ -120,6 +124,15 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data):
                     row['rescue'] = rescue(tree, owner, run)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 row['rescue'] = 'refused or UNKNOWN: ' + str(error)
+            # 2026-12-11 ended jobs kept every tree holding commits, rescued or
+            # not, and the pool filled the disk. A verified push syncs the
+            # commits; a fresh observation, not the push's word, must then
+            # show nothing dirty, stashed or unpushed before the tree may go.
+            if release and row['rescue'].startswith('rescued'):
+                observed = inspect(tree, run)
+                row.update(observed)
+                reason = ', '.join(key for key, present in observed.items() if present)
+                row['released'] = not reason
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         reason = 'Git state UNKNOWN: ' + str(error)
         row['unknown'] = True

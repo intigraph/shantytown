@@ -6904,19 +6904,29 @@ def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
 
 
 def _pressure_reap(a, policy) -> list[str]:
-    """Reclaim ended jobs' storage before the disk floor queues a spawn.
+    """Sync and delete ended jobs' trees; reclaim space before the floor queues.
 
     Outside the ledger lock: cleanup takes it per record, and a queued spawn
     that could have launched on reclaimable space waited on a human before."""
     import subprocess
     from . import ephemeral as eph
     try:
-        lines = eph.pressure_reap(a.root, policy)
+        receipts = eph.reap_ended(a.root, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        lines = [f"pressure reap unknown: {type(error).__name__}"]
-    for line in lines:
-        print(f"  disk: {line}", file=sys.stderr)
-    return lines
+        receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
+    comment = _spawn_item_comment(a)
+    for r in receipts:
+        print(f"  disk: {r['line']}", file=sys.stderr)
+        if not r.get("bytes") or not r.get("item"):
+            continue
+        # The item is where a lead looks for what happened to a job's tree.
+        try:
+            comment(r["item"], f"[workspace reap] {r['name']} ({r['trigger']}): freed "
+                               f"{r['bytes']} bytes; removed {len(r['removed'])} path(s).")
+        except Exception as error:  # noqa: BLE001 - a receipt never blocks a spawn
+            print(f"  disk: {r['name']}: item receipt NOT written "
+                  f"({type(error).__name__})", file=sys.stderr)
+    return [r["line"] for r in receipts if r.get("bytes")]
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
