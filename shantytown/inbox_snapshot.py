@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import json
 from urllib.request import urlopen
+from urllib.error import HTTPError
 
 from . import seeds_read_cache as cache
 
@@ -71,9 +72,14 @@ def _validate(value):
 
 
 def _read(server, identity, timeout, fetch):
-    # A fresh watermark is mandatory even on hits. Never catch transport or
-    # quota failures here: those must not authorize a wider SDK enumeration.
-    before = cache._watermark_once(server, timeout, urlopen)
+    # Missing freshness evidence disables reuse, never the original full read.
+    # Policy/quota refusals retain their gate instead of taking another path.
+    try:
+        before = cache._watermark_once(server, timeout, urlopen)
+    except (cache.ReadBudgetRefused, HTTPError):
+        raise
+    except (OSError, ValueError):
+        return _validate(fetch())
     key = hashlib.sha256(identity.encode()).hexdigest()
     directory = path = None
     try:

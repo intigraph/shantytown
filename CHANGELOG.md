@@ -23,6 +23,69 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.40.4](https://github.com/intigraph/shantytown/compare/v0.40.3...v0.40.4) (2026-12-11)
+
+
+### Tests
+
+* **mini:** verify held binding on the spawn plate ([#1187](https://github.com/intigraph/shantytown/issues/1187)) ([e382f61](https://github.com/intigraph/shantytown/commit/e382f612056fbadc7b689d02a02b0d7b88f3a66f))
+
+## [0.40.3](https://github.com/intigraph/shantytown/compare/v0.40.2...v0.40.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ephemeral:** store run results as verified item comments ([#1185](https://github.com/intigraph/shantytown/issues/1185)) ([2cf6fba](https://github.com/intigraph/shantytown/commit/2cf6fbac3aa0952f48983fef4699ebe091e7af29))
+
+## [0.40.2](https://github.com/intigraph/shantytown/compare/v0.40.1...v0.40.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **recovery:** use cached exact IDs for main red mints ([#1183](https://github.com/intigraph/shantytown/issues/1183)) ([2c7fafd](https://github.com/intigraph/shantytown/commit/2c7fafd1891df0518204c8f71a2cd8d5fb3607ce))
+
+## [0.40.1](https://github.com/intigraph/shantytown/compare/v0.40.0...v0.40.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **tooling:** declare Quipu reconciliation reads ([#1181](https://github.com/intigraph/shantytown/issues/1181)) ([f6b809d](https://github.com/intigraph/shantytown/commit/f6b809d1f0c8d0610bfa42d2adccaaa184ed5a80))
+
+## [0.40.0](https://github.com/intigraph/shantytown/compare/v0.39.1...v0.40.0) (2026-12-10)
+
+
+### Features
+
+* **dream:** sprint boundary emits one lane report per lead and a compile item ([#1180](https://github.com/intigraph/shantytown/issues/1180)) ([c48159c](https://github.com/intigraph/shantytown/commit/c48159c4757ae787d110b23b096ebd309e9a58ea))
+
+
+### Bug Fixes
+
+* **delivery:** end custody after runtime replacement ([#1177](https://github.com/intigraph/shantytown/issues/1177)) ([e5a8bd5](https://github.com/intigraph/shantytown/commit/e5a8bd59cf10ec4263ed38034b8e64867d944798))
+* **publication:** admit named checksum pins and content-addressed IRIs ([#1176](https://github.com/intigraph/shantytown/issues/1176)) ([4f7a67a](https://github.com/intigraph/shantytown/commit/4f7a67a2a9684b97c0decb668124014d46cb6f30))
+
+## [0.39.1](https://github.com/intigraph/shantytown/compare/v0.39.0...v0.39.1) (2026-12-10)
+
+
+### Performance Improvements
+
+* **stop:** cache active fields and reset resume delay on revision changes ([#1173](https://github.com/intigraph/shantytown/issues/1173)) ([26a1a41](https://github.com/intigraph/shantytown/commit/26a1a4119b1ba3c70d1317e49699c0b5820e5937))
+
+## [0.39.0](https://github.com/intigraph/shantytown/compare/v0.38.10...v0.39.0) (2026-12-10)
+
+
+### Features
+
+* **spawn:** preflight deterministic launch failures ([#1169](https://github.com/intigraph/shantytown/issues/1169)) ([09968a8](https://github.com/intigraph/shantytown/commit/09968a8e972169de479f5379881caad70283c0e7))
+
+## [0.38.10](https://github.com/intigraph/shantytown/compare/v0.38.9...v0.38.10) (2026-12-10)
+
+
+### Bug Fixes
+
+* **economics:** report requested cohorts with explicit coverage ([#1168](https://github.com/intigraph/shantytown/issues/1168)) ([c7e138a](https://github.com/intigraph/shantytown/commit/c7e138ae4027e4718ca6b5452f9e6748d129c431))
+* **economics:** retain requested ledger cohorts and expose coverage ([c7e138a](https://github.com/intigraph/shantytown/commit/c7e138ae4027e4718ca6b5452f9e6748d129c431))
+
 ## [0.38.9](https://github.com/intigraph/shantytown/compare/v0.38.8...v0.38.9) (2026-12-10)
 
 

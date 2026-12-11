@@ -109,7 +109,7 @@ def test_codex_resume_backs_off_identical_standing_anchor(tmp_path, monkeypatch,
     clock = [1_000.0]
     monkeypatch.setattr(stop_event.time, "time", lambda: clock[0])
     kwargs = {"reg": _Reg([codex]),
-              "in_progress": [{"id": "aegis-1", "title": "drain",
+              "in_progress": [{"id": "aegis-1", "title": "drain", "revision": 1,
                                "assignee": "billy"}]}
     _rc, first = _haul_at(monkeypatch, capsys, tmp_path, **kwargs)
     _rc, repeated = _haul_at(monkeypatch, capsys, tmp_path, **kwargs)
@@ -816,3 +816,37 @@ def test_codex_recorded_ci_wait_quiets_and_wakes_actual_stop(monkeypatch, capsys
     if terminal:
         assert "HAUL RESUME" in block["reason"]
     assert item["status"] == "in_progress" and "defer_until" not in item
+
+
+def test_codex_resume_revision_change_resets_backoff(tmp_path, monkeypatch, capsys):
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    monkeypatch.setattr(stop_event.time, "time", lambda: 1000.0)
+    row = {"id": "aegis-1", "assignee": "billy", "revision": 4}
+    common = {"reg": _Reg([codex]), "in_progress": [row]}
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1]
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    row["revision"] = 5
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1]
+    marker = json.loads(stop_event._haul_resume_marker(tmp_path, "billy").read_text())
+    assert marker["revision"] == 5 and marker["prompts"] == 1
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+
+
+@pytest.mark.parametrize("revision", [None, True, 0, -1, "4", 1.5])
+def test_unknown_revision_never_suppresses_resume(tmp_path, monkeypatch, capsys, revision):
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    monkeypatch.setattr(stop_event.time, "time", lambda: 1000.0)
+    row = {"id": "aegis-1", "assignee": "billy", "revision": 4}
+    common = {"reg": _Reg([codex]), "in_progress": [row]}
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1]
+    row["revision"] = revision
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1]
+
+
+@pytest.mark.parametrize("old_revision", [None, True, "1"])
+def test_legacy_or_unreadable_marker_revision_allows_resume(tmp_path, old_revision):
+    marker = stop_event._haul_resume_marker(tmp_path, "billy")
+    marker.parent.mkdir()
+    marker.write_text(json.dumps(dict(anchor="test-1", revision=old_revision,
+                                      at=1000, prompts=10)))
+    assert stop_event._allow_haul_resume(tmp_path, "billy", "test-1", now=1001, revision=1)

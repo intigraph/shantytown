@@ -542,7 +542,8 @@ class QuipuRegistry:
     _ALL = None      # set below, from all_query()
 
     def __init__(self, server: str | None = None, timeout: float = 5.0,
-                 root=None, onto: str | None = None, client_label: str | None = None):
+                 root=None, onto: str | None = None, client_label: str | None = None,
+                 read_operation: str | None = None):
         # ONE resolver, shared with QuipuEvents: explicit -> [env] in toml ->
         # $QUIPU_SERVER -> DEFAULT_SERVER. Reading deployment config is the point — the
         # address survived only as long as some shell kept exporting it, so a cron
@@ -552,6 +553,7 @@ class QuipuRegistry:
         self.root = root
         self.timeout = timeout
         self.client_label = client_label
+        self.read_operation = read_operation
         # The NAMESPACE comes from the deployment too. A wrong one cannot be caught
         # by any wrong-service check: it asks the real quipu about entities that do
         # not exist, and gets a truthful empty answer.
@@ -581,7 +583,8 @@ class QuipuRegistry:
             # and silently corrupts crew names and hierarchy edges.
             data=json.dumps({"query": sparql, "verbose": True}).encode(),
             headers={**request_headers(), **(
-                {"X-Quipu-Client": self.client_label} if self.client_label else {})},
+                {"X-Quipu-Client": self.client_label} if self.client_label else {}),
+                **({"X-Quipu-Operation": self.read_operation} if self.read_operation else {})},
         )
         from .quipu_read_budget import open_read, ReadBudgetRefused
         try:

@@ -114,14 +114,18 @@ def test_counted_snapshot_is_measured_and_cannot_satisfy_exhaustive_read(wire):
                           'http://example.test/watermark']
 
 
-def test_counted_snapshot_watermark_failure_stays_unknown(wire):
+def test_counted_snapshot_watermark_failure_reads_full_native(wire):
     box = native_box(wire)
     assert box.unread_count('reader') == 100
     wire.calls.clear()
     wire.failure = TimeoutError('unavailable')
+    assert box.unread_count('reader') == 100
+    assert wire.calls == ['http://example.test/watermark', 'native']
+    def unavailable(*args, **kwargs):
+        raise RuntimeError('native inbox UNKNOWN')
+    box._tracker.message_inbox = unavailable
     with pytest.raises(RuntimeError, match='UNKNOWN'):
         box.unread_count('reader')
-    assert wire.calls == ['http://example.test/watermark']
 
 
 def test_counted_snapshot_movement_stays_unknown(wire):

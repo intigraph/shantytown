@@ -61,6 +61,7 @@ from pathlib import Path
 import os
 
 from .answer import Answer
+from .hygiene import Policy as HygienePolicy, configuration as hygiene_configuration
 
 from . import governor as governor_mod
 from . import hostmem as hostmem_mod
@@ -309,6 +310,7 @@ class Config:
     launch_forbidden_env_prefixes: tuple[str, ...] = ("SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_")
     accounts: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
+    hygiene: HygienePolicy = field(default_factory=HygienePolicy)
     # [env] — this deployment's plumbing, folded in from env.json (aegis-8calr).
     # KEYS ARE NOT VALIDATED, deliberately, and it is the one table here that
     # isn't: the set is open by construction (a deployment's own guard path, a
@@ -512,7 +514,7 @@ _TOP_KEYS = {"agents", "startup", "modes", "hibernate", "admin_wake_budget", "fl
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials"}
+             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -521,7 +523,8 @@ _TMUX_KEYS = {"socket"}
 _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
               "peer_census_max_age", "admission_hold_seconds"}
 _HOST_PEER_KEYS = {"ssh", "root"}
-_DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains"}
+_DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains", "sprint"}
+_SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -642,7 +645,11 @@ def _resolve(data: dict, path: Path) -> Config:
                        for value in values)):
             raise ConfigError(f"{path}: haul.{key} must be a list of nonempty labels")
         frozen["haul_" + key] = tuple(values)
-    return Config(**frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+    try:
+        hygiene = hygiene_configuration(_table(path, data, "hygiene"))
+    except ValueError as error:
+        raise ConfigError(f"{path}: {error}") from error
+    return Config(hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
@@ -792,7 +799,40 @@ def _dream(path: Path, tbl: dict) -> DreamPolicy:
     return DreamPolicy(lead_stop=lead_stop, priority=priority, lanes=rotations,
                        class_label=label.strip(), enabled=enabled, interval_minutes=interval,
                        min_headroom_pct=headroom,
-                       domains=tuple(x.strip() for x in domains))
+                       domains=tuple(x.strip() for x in domains),
+                       sprint=_dream_sprint(path, tbl.get("sprint", {})))
+
+
+def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
+    from .dream import SprintPolicy
+    if not isinstance(tbl, dict):
+        raise ConfigError(f"{path}: dream.sprint must be a table")
+    _refuse_unknown(path, "dream.sprint", tbl, _SPRINT_KEYS)
+    d = SprintPolicy()
+    enabled = tbl.get("enabled", d.enabled)
+    pct = tbl.get("pct", d.pct)
+    length = tbl.get("length_hours", d.length_hours)
+    lanes = tbl.get("lanes", list(d.lanes))
+    if type(enabled) is not bool:
+        raise ConfigError(f"{path}: dream.sprint.enabled must be a boolean")
+    for key in ("provider", "window"):
+        value = tbl.get(key, getattr(d, key))
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{path}: dream.sprint.{key} must be a non-empty string")
+    admin = tbl.get("administrator", d.administrator)
+    if not isinstance(admin, str):
+        raise ConfigError(f"{path}: dream.sprint.administrator must be a string")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 < pct <= 100:
+        raise ConfigError(f"{path}: dream.sprint.pct must be a number in (0, 100]")
+    if type(length) is not int or length < 1:
+        raise ConfigError(f"{path}: dream.sprint.length_hours must be a positive integer")
+    if (not isinstance(lanes, list)
+            or any(not isinstance(x, str) or not x.strip() for x in lanes)):
+        raise ConfigError(f"{path}: dream.sprint.lanes must be a string array")
+    return SprintPolicy(enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
+                        window=tbl.get("window", d.window).strip(), pct=float(pct),
+                        length_hours=length, lanes=tuple(x.strip() for x in lanes),
+                        administrator=admin.strip())
 
 
 def _cycle_advice(path: Path, tbl: dict) -> CycleAdvicePolicy:

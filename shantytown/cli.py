@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-two grouped commands: fifty, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-three grouped commands: fifty-one, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -11,7 +11,7 @@
             · window {plan|drain|clear|release|abort} · dashboard [admin]
             · watch [--peer|--metrics|--dry-run]
     repo  → worktree [--gc] · push [--branch] · context · pr [--create]
-    ops   → doctor [--install] · provision [agent] · subscribe · hooks <register|list|check> · help <topic>
+    ops   → hygiene [paths ...] [--roots|--json] · doctor [--install] · provision [agent] · subscribe · hooks <register|list|check> · help <topic>
 
 THE SURFACE WAS REGROUPED, and the count did not move (Stiwi, 2026-09-17). Six
 verbs stay top-level — the ones typed all day, and the ones an external status
@@ -1855,6 +1855,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_alias(name, p)
         return p
 
+    hy = leaf("hygiene", help="find work missing from repository remotes")
+    hy.add_argument("paths", nargs="*", type=Path)
+    hy.add_argument("--roots", action="store_true", help="scan configured roots and agent workspaces")
+    hy.add_argument("--json", action="store_true")
+
     an = sub.add_parser("anchor", help="who am I, what's on my plate")
     an.add_argument("me", nargs="?", help="defaults to $SHANTY_AGENT")
     # MACHINE-READABLE (aegis status bar). Each prints ONE value and nothing else
@@ -2219,6 +2224,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--despite-blocker", default=None, metavar="REASON",
                     help="launch a task job although the item is closed, blocked or "
                          "gated by an open blocker; the reason is recorded on the job")
+    for gate in ("credential", "publication", "governor"):
+        sp.add_argument("--despite-" + gate, default=None, metavar="REASON",
+                        help="override the " + gate + " spawn preflight; record the reason "
+                             "without changing downstream authority or delivery checks")
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
@@ -3223,6 +3232,9 @@ def _main(a, argv: list[str] | None = None) -> int:
 
 
 def _run_command(a) -> int:
+    if a.cmd == "hygiene":
+        from .hygiene import command
+        return command(a, _registry(a) if not a.paths else None)
     if a.cmd == "memory":
         from .memory_cli import command
         return command(a)
@@ -4681,7 +4693,8 @@ def _spawn_governor_refusal(a, card) -> str:
         if verdict is None:
             return ""
         if why := verdict.excludes(card, _catalog(a)):
-            return "governor: " + why
+            from .spawn_preflight import GovernorExclusion
+            return GovernorExclusion("governor: " + why)
         cap = verdict.max_agents
         if cap is not None:
             live = _live_by_governor(_registry(a).all().exact(), _panes(a), cfg,
@@ -4710,7 +4723,9 @@ def _spawn_governor_refusal(a, card) -> str:
             rec["deadline"] = min(rec["deadline"] if rec["deadline"] is not None else float("inf"),
                                   rec["spawned_at"] + cfg.governor.dream.lifetime_minutes * 60)
         elif item is not None and rec.get("job") == "task":
-            return verdict.admits(item, card.name)
+            why = verdict.admits(item, card.name)
+            from .spawn_preflight import GovernorExclusion
+            return GovernorExclusion("governor: " + why) if why else ""
         return ""
     except Exception as exc:  # noqa: BLE001
         return f"governor admission could not be established ({type(exc).__name__})"
@@ -4786,21 +4801,23 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
+        if type(receipt) is int:
+            return receipt
+        from .work_item import _comment_body
+        rows = _comments(tracker, item_id)
+        return next(index for index, row in enumerate(rows, 1)
+                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .work_item import exact
+    from .job_evidence import comment_parts
 
     def create(rec, body):
-        tracker = _tracker(a)
-        exact(tracker, rec['item'])
-        child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                               parent=rec['item'], description=body)
-        observed = exact(tracker, child.id)
-        if observed.description != body:
-            raise RuntimeError('report evidence readback unproven')
-        return child.id
+        comment = _spawn_item_comment(a)
+        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
+        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
+        return f"{rec['item']} comments {span}"
     return create
 
 
@@ -5339,6 +5356,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if req.forge == "github" and req.job == "task" and req.repo and recruiter_scope is None and recruitment is None:
                 import dataclasses
                 req = dataclasses.replace(req, repo=_spawn_canonical_repo(req.repo))
+        from . import spawn_preflight
+        inherited_preflight = (ticket or {}).get("preflight_overrides", {})
+        if a.retry:
+            inherited_preflight = old.get("preflight_overrides", {})
+        preflight_overrides = spawn_preflight.overrides(a, inherited_preflight)
+        a._spawn_preflight_overrides = preflight_overrides
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
@@ -5408,6 +5431,25 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
+        credential_reason, credential_unknown = spawn_preflight.credential_presence(cfg.credentials)
+        spawn_preflight.admit("credential", credential_reason, preflight_overrides)
+        if credential_unknown:
+            print("  note: credential resolver payload presence UNKNOWN for "
+                  + ", ".join(credential_unknown), file=sys.stderr)
+        if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
+            publication_reason, publication_unknown = spawn_preflight.publication_readiness(
+                req, api=lambda path: _lifecycle_api({"forge": req.forge})(path), root=a.root)
+            spawn_preflight.admit("publication", publication_reason, preflight_overrides)
+            if publication_unknown:
+                print("  note: " + publication_unknown, file=sys.stderr)
+        despite_red_base = preflight_overrides.get("red-base")
+        red_base = None
+        if req.job == "task" and req.repo and not a.dry_run:
+            red_base = _spawn_base_ci(req)
+            if red_base is not None:
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                if why:
+                    raise eph.Refused(why)
         if recruitment is not None:
             try:
                 recruitment.request(req)
@@ -5483,14 +5525,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                        "retried", detached=False, drain=False)
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
-        despite_red_base = (getattr(a, "despite_red_base", None) or "").strip() or None
-        red_base = None
-        if req.job == "task" and not a.retry and ticket is None and req.repo and not a.dry_run:
-            red_base = _spawn_base_ci(req)
-            if red_base is not None:
-                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
-                if why:
-                    raise eph.Refused(why)
         adopted_pr = None
         if not unattended:
             req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
@@ -5578,6 +5612,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if preflight_overrides:
+                rec["preflight_overrides"] = dict(preflight_overrides)
+                rec["preflight_override_by"] = actor or "operator"
             if workflow is not None:
                 rec.update(workflow.ledger())
                 if workflow_supersedes:
@@ -5626,7 +5663,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             a._spawn_candidate_record = rec
-            if refusal := _spawn_governor_refusal(a, probe):
+            governor_refusal = _spawn_governor_refusal(a, probe)
+            # Only a measured exclusion can be deliberately overridden. Account
+            # identity, UNKNOWN accounting and capacity waits keep their gates.
+            if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
+                    and "governor" in preflight_overrides):
+                rec["governor_preflight_refusal"] = str(governor_refusal)
+                governor_refusal = ""
+            if refusal := governor_refusal:
+                if isinstance(refusal, spawn_preflight.GovernorExclusion):
+                    raise eph.Refused(str(refusal) + "; --despite-governor REASON")
                 from .fleet_governor import CapacityWait
                 if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
                         and recruiter_scope is None and recruitment is None and workflow is None):
@@ -6008,6 +6054,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=priority,
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
+    if getattr(a, "_spawn_preflight_overrides", None):
+        ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
     if getattr(a, "_validated_main_red", None) is not None:
         from . import pr_events as pe
         ticket["main_red_event"] = pe.main_red_wire(a._validated_main_red)

@@ -2177,7 +2177,8 @@ def test_a_task_job_uses_the_forges_canonical_repo_slug(store, monkeypatch, caps
     seen = []
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: seen.append(name) or checkout)
     monkeypatch.setattr(cli, "_gh_json", lambda path: {"full_name": "neworg/n"}
-                        if path == "repos/oldorg/n" else pytest.fail(path))
+                        if path == "repos/oldorg/n" else {"full_name": "neworg/n", "visibility": "public"}
+                        if path == "repos/neworg/n" else pytest.fail(path))
     assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1", "--repo", "oldorg/n", "-n") == cli.OK
     out = capsys.readouterr()
     assert "it-1 — neworg/n" in out.out and "oldorg/n" not in out.out

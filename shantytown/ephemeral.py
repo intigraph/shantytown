@@ -3740,6 +3740,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     if rec.get('report_evidence', {}).get('item'):
         from .job_evidence import summary
         text = summary(rec, rec['report_evidence']['item'])
+    elif rec.get('report_evidence'):
+        text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
@@ -4181,7 +4183,11 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             with lock(root):
                 write(root, current)
             summary += '\nMini lifecycle: ' + outcome['phase']
-            if outcome['phase'] != 'retired':
+            if outcome['phase'] == 'held-unbound':
+                head = outcome['selected_head']
+                cursor = f"{head['store_id']}@{head['log_epoch']}#{head['tx']}"
+                summary += f'\nmerge held: proposals retained in mini {name} at head {cursor}'
+            elif outcome['phase'] != 'retired':
                 verdict = 'blocked'
     from .publication_receipt import merge
     try:

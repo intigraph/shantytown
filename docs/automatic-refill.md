@@ -182,7 +182,10 @@ remain separate from that source demonstration.
 
 ### Release terminal composer custody when native work is unheld
 
-An `orphaned` composer belongs to an ended session; a `dequeued` composer may
+An `orphaned` composer belongs to an ended session or a positively changed
+runtime within the same tmux session. Unknown runtime identities leave custody
+pending, and orphaning preserves the durable notice without resending its body
+across generations. A `dequeued` composer may
 have submitted **or discarded** its queued text. Neither state proves delivery.
 A separate explicit operator operation can release its refill reservation when
 a fresh exact read of the deployment's native tracker proves the item is

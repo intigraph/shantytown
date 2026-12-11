@@ -93,7 +93,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in a linked evidence child, adds one bounded summary pointer to the parent item, and sends one keyed `ephemeral-result` event with that pointer. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in verified comments on the job item, and sends one keyed `ephemeral-result` event with an item and comment pointer. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -239,13 +239,14 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
 
 The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
 
-Each ending creates one linked child item containing the full report, exit
-observation and publication receipts. The parent receives one summary comment of
-at most 600 characters: verdict, PR/SHA when available, and the evidence item ID.
-Read that child with `st work item show <evidence-id>`. The stop event carries the
-same evidence pointer. The ledger records each write before sending it; repeated
-endings reuse the receipt. A refused or uncertain write is retained as UNKNOWN,
-without resending or falling back to a full parent comment. Teardown still runs;
+Each ending posts the full report, exit observation and publication receipts
+as a verified comment on the job item.
+Bodies over 16,000 UTF-8 bytes split into numbered comments within that limit.
+The stop event carries a bounded pointer naming the item and comment positions.
+No child item is created; existing evidence children remain retained data.
+The ledger records the write before sending it; repeated endings reuse its
+receipt, and uncertain writes remain UNKNOWN without automatic resend.
+Teardown still runs;
 an operator must inspect the recorded write before recovery.
 Legacy guarded merge attempts append `merge_gate_decisions` to that record,
 with the allowed/refused decision, exact refusal reason, repository, PR, head
@@ -2188,9 +2189,16 @@ and branch. An itemless main-red event mints an unassigned triage item under
 `aegis-dja`, then follows normal main-red task admission. PR events without an
 item still stay pending. A durable `main-red-mints.json` beside `pr-events.jsonl`
 keys mints by repository and full head SHA, across ticks, restarts and replays.
-The item body retains the event evidence and recovery key. A crash after the
-tracker create is recovered by that key, including closed or deferred items;
-an uncertain write with no readable match stays pending for reconciliation.
+The item body retains the event evidence and recovery key. Successful creates
+atomically cache the item ID in the ledger. Seeds recovery reads only that exact
+ID and verifies the exact marker line, including after a retitle or closure;
+a missing item, mismatched marker, timeout or ambiguous response stays UNKNOWN.
+An interrupted Seeds create with no cached ID stays pending for reconciliation:
+there is no proven bounded exact-key lookup, so recovery never searches titles
+or retries an uncertain create. An operator can reconcile the reserved ledger
+entry with its exact item ID; the next drain verifies its marker before reuse.
+The files tracker can recover an interrupted create from its local marker rows
+and refuses duplicate markers. Recovery reads retain a five-second timeout.
 The mint path supports the Seeds and files trackers; other backends stay pending.
 
 At most three mint reservations per repository per UTC day are allowed. A
@@ -2287,6 +2295,75 @@ not in the data graph. There is no direct-write fallback. The command must
 complete successfully and the AgentType's singleton fields must read back exactly.
 A failed read-back is an unknown write outcome: inspect before retrying. Publishing this data live
 is a separate operator action; a dry run writes nothing.
+
+### Deterministic spawn preflight
+
+Before queueing, cutting a worktree or launching a job, spawn checks the
+credential sources declared with `[[credentials]]` and `to = ["jobs"]`.
+Environment sources must be nonempty; file sources must exist as nonempty regular
+files, without following symlinks. This check never opens a credential file,
+prints its contents or runs a resolver. A command source is checked only for its
+executable; its payload remains explicitly UNKNOWN. Credentials not declared for
+job delivery cannot be inferred from item prose. Presence does not prove validity,
+access rights or that a remote service will accept the credential; ordinary
+credential delivery still resolves and validates it at launch.
+
+For source jobs, the target-repository publication preflight loads the selected
+store's publication policy and reads the target's metadata once. An archived or
+mirror target, explicit lack of push permission, or unreadable guard configuration
+refuses before allocation. Target visibility or transport failure is reported as
+UNKNOWN rather than mistaken for a deterministic content violation. Preflight
+cannot clear unwritten changes: normal publication still checks the actual
+introduced commits, content, metadata, target and lease. In particular, it must
+not scan historical ancestors or the private item prompt as new public content.
+
+The usage governor already runs before launch. A measured usage exclusion can be
+explicitly overridden; unknown accounting, account identity and capacity waits
+retain their existing handling. The existing red-default-branch CI check also runs
+on retries and queue drains, before releasing the retried job. Unknown CI is
+reported, not called green. Dry runs perform local presence and publication
+readiness checks but retain the existing no-base-CI-query behavior.
+
+Each preflight has a reasoned override, validated as nonempty:
+`--despite-credential REASON`, `--despite-publication REASON`,
+`--despite-governor REASON`, and the existing `--despite-red-base REASON`.
+Reasons and the requesting actor are recorded on the job; queued tickets and
+retries retain them while re-running the checks. These flags grant no credentials,
+publish capability, broader job scope or exemption from downstream guards.
+An operator repairing the readiness check itself can therefore record that slice
+without silently disabling the publication or credential policy.
+
+### Measuring refusal reduction
+
+Compare the first natural verdict cohort after installation with the recorded
+197 blocked verdicts out of 416 (47.36%). Report the installed revision, exact
+cohort bounds, verdict denominator, coverage errors, and delivered-with-residuals
+counts. A historical separately classified sample contains 194 blocked reports,
+35.37 recorded elapsed hours, and 29 delivered-but-blocked flags; it is not the
+same denominator and must not be silently substituted for the baseline. The
+classifications are judgments from reports, not fresh runtime measurements.
+
+The highest-count classes in that sample were:
+
+| Primary class | Jobs | Recorded hours | Routine-work disposition |
+|---|---:|---:|---|
+| New branch publication lookup failed | 17 | 2.25 | Source fix/removal candidate |
+| PR title/body edit failed | 15 | 4.64 | Source fix/removal candidate |
+| Own PR CI evidence read refused | 14 | 1.00 | Source fix/removal candidate |
+| Historical tracker identifiers scanned as new content | 13 | 1.65 | Narrow guard to introduced commits |
+| Empty item/origin mismatch in preflight | 13 | 1.04 | Source fix/removal candidate |
+| Validation exceeded its bound after publication | 13 | 2.65 | Budget/baseline issue, not a permission gate |
+| Job provisioning mismatch | 11 | 0.43 | Correct request and preflight known inputs |
+| Open prerequisite | 11 | 0.30 | Retain prerequisite check |
+| Turn/time budget exhausted | 10 | 1.93 | Budget issue, not a permission gate |
+| Candidate push/base fetch ordered incorrectly | 8 | 3.04 | Source fix/removal candidate |
+| Job's own publish invalidated its binding | 7 | 7.42 | Source fix/removal candidate |
+| Opaque digest check caught lockfile checksums | 6 | 0.50 | Exempt structured lockfile checksum fields |
+
+Human authorization (7 jobs) and operations outside a source job's scope (6)
+remain real boundaries. Routine-work candidates call for source corrections,
+never routing around a refusal. Installed fixes and their natural post-install
+outcome are separate receipts from this historical ranking.
 
 ## Private job economics snapshot
 

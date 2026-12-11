@@ -62,7 +62,7 @@ def item_checker():
     return exists
 
 
-def public_target(api, repo, *, forge="github"):
+def public_target(api, repo, *, forge="github", configuration=None):
     """GitHub: only a fresh explicit private/internal visibility exempts a target.
 
     Forgejo: internal unless the deployment declares the repository public.
@@ -85,7 +85,7 @@ def public_target(api, repo, *, forge="github"):
         # visible inside the estate. Treating that flag as world-public refused
         # an internal repository's commit for carrying a tracker id. Only a
         # deployment declaration proves a Forgejo repository is world-public.
-        return repo.lower() in policy().publication_public_forgejo_repos
+        return repo.lower() in (configuration if configuration is not None else policy()).publication_public_forgejo_repos
     if isinstance(info, dict) and info.get("full_name", repo) != repo:
         raise Refused("publication refused: target visibility unreadable")
     visibility = info.get("visibility") if isinstance(info, dict) else None
@@ -109,14 +109,14 @@ _CHECKSUM_PRINTF = re.compile(
 
 
 # Structured release pins are public integrity data. Require a named checksum
-# field and nearby artifact evidence so unrelated opaque values still refuse.
+# field; generic checksum names also need nearby artifact evidence.
 _ARTIFACT_FIELD = re.compile(
     r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
     r'(?:artifact|file|url|tag|ref|version)["\']?\s*[:=]\s*[^\s#},]+', re.I)
 _RELEASE_URL = re.compile(r'^\s*https://[^\s/]+/[^\s]*releases/[^\s]+\s*$', re.I)
 _ARTIFACT_CHECKSUM = re.compile(
     r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
-    r'(?P<key>sha256|checksum|[a-z][a-z0-9_]*_sha256)["\']?\s*[:=]\s*'
+    r'(?P<key>sha256|checksum|[a-z][a-z0-9_]*_(?:sha256|sha|digest))["\']?\s*[:=]\s*'
     r'["\']?(?P<digest>[a-f0-9]{64})["\']?(?=\s*(?:[,}#]|$))', re.I)
 
 
@@ -127,14 +127,34 @@ def _artifact_checksums(text):
     for index, line in enumerate(lines):
         nearby = lines[max(0, index - 1):index + 2]
         # Comments cannot supply the evidence for admitting an opaque value.
-        if any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
-               or _RELEASE_URL.fullmatch(part) for part in nearby):
-            for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
-                if re.search(r'(?:^|_)(?:token|secret|key|password|api_key)(?:_|$)',
-                             pin['key'], re.I):
-                    continue
+        artifact = any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
+                       or _RELEASE_URL.fullmatch(part) for part in nearby)
+        for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
+            if re.search(r'token|secret|key|password|credential|auth', pin['key'], re.I):
+                continue
+            if artifact or pin['key'].lower().endswith(('_sha256', '_sha', '_digest')):
                 spans.add((offset + pin.start('digest'), offset + pin.end('digest')))
         offset += len(line) + 1
+    return spans
+
+
+# Consume angle brackets as a unit so malformed IRIs cannot admit URL suffixes.
+_CONTENT_IRI = re.compile(
+    r"<[^<>]*>|(?<![\w:])(?:urn:|https?://)[^\s<>\"'\\]+", re.I)
+
+
+def _iri_checksums(text):
+    spans = set()
+    for match in _CONTENT_IRI.finditer(text):
+        iri = match.group()
+        value = iri[1:-1] if iri.startswith('<') else iri
+        if re.search(r'\s', value) or not re.match(r'[a-z][a-z0-9+.-]*:', value, re.I):
+            continue
+        for digest in _PATTERNS['digest'].finditer(iri):
+            # '-' and ':' only: a hash after '/' is the shape of a secret path token
+            # (for example a webhook URL), so path segments keep refusing.
+            if digest.start() and iri[digest.start() - 1] in '-:':
+                spans.add((match.start() + digest.start(), match.start() + digest.end()))
     return spans
 
 
@@ -260,7 +280,7 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
-        asserted = (_asserted_checksums(text) | _artifact_checksums(text)
+        asserted = (_asserted_checksums(text) | _artifact_checksums(text) | _iri_checksums(text)
                     if release_checksums else set())
         for match in (_BARE_ITEM.finditer(text) if public else ()):
             line = text.count("\n", 0, match.start()) + 1

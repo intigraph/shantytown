@@ -78,8 +78,10 @@ def test_changed_revision_and_store_and_recipient_cannot_reuse(wire):
         assert wire.calls.count('list') == 1
 
 
-@pytest.mark.parametrize('failure', [TimeoutError('timed out'), ValueError('refused')])
-def test_watermark_failure_never_enumerates_or_serves_cached_rows(wire, failure):
+@pytest.mark.parametrize('failure', [snapshot.cache.ReadBudgetRefused('refused'),
+    snapshot.HTTPError('http://example.test/watermark', 403, 'refused', {}, None),
+    snapshot.HTTPError('http://example.test/watermark', 429, 'quota', {}, None)])
+def test_watermark_refusal_never_enumerates_or_serves_cached_rows(wire, failure):
     box, tracker = box_for(wire)
     box.unread('worker')
     wire.calls.clear()
@@ -135,7 +137,7 @@ def test_send_and_ack_keep_their_original_sdk_calls(wire):
 
 
 def test_failed_observation_is_shared_without_retry(wire):
-    wire.failure = TimeoutError('timed out')
+    wire.failure = snapshot.cache.ReadBudgetRefused('refused')
     with snapshot.observation():
         for _ in range(2):
             box, _ = box_for(wire)
@@ -210,3 +212,53 @@ def test_legacy_counts_stay_bounded_across_cached_and_changed_windows(wire):
         assert box.unread_count('worker') == 1702
     assert calls == ['worker'] * 3
     assert len(tracker.list_calls) == 2
+
+
+def test_unreadable_watermark_uses_full_read_without_cached_empty(wire):
+    box, tracker = box_for(wire, count=0)
+    assert box.unread('worker') == []
+    tracker.msgs = [dict(id='new', to='worker', text='new mail', read_at=None,
+                         **{'from': None})]
+    wire.calls.clear()
+    wire.failure = TimeoutError('unreadable watermark')
+    assert [m.id for m in box.unread('worker')] == ['new']
+    assert wire.calls == ['http://example.test/watermark', 'list']
+    def unknown(*args, **kwargs):
+        raise RuntimeError('store UNKNOWN')
+    tracker.list_messages = unknown
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        box.unread('worker')
+
+
+def test_fake_store_reads_per_stop(wire):
+    calls = []
+    def full_read():
+        calls.extend(['/health', '/stats', '/query'])
+        return {'legacy': [], 'window': []}
+    def stop():
+        with snapshot.observation():
+            return snapshot.read('http://example.test', 'board', 'worker', False,
+                                 2, full_read)
+    stop()
+    assert calls == ['/health', '/stats', '/query']
+    calls.clear()
+    stop()
+    assert calls == []
+    wire.tx += 1
+    stop()
+    assert calls == ['/health', '/stats', '/query']
+
+def test_changed_watermark_refreshes_once_for_two_stop_consumers(wire, monkeypatch):
+    box, _ = box_for(wire)
+    box.unread('worker')
+    wire.tx += 1
+    wire.calls.clear()
+    def consume(args):
+        for _ in range(2):
+            current, _ = box_for(wire)
+            assert len(current.unread('worker')) == 1
+        return 0
+    monkeypatch.setattr(stop_event, '_main', consume)
+    assert stop_event.main(['haul']) == 0
+    assert wire.calls == ['http://example.test/watermark', 'list',
+                          'http://example.test/watermark']

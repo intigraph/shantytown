@@ -73,8 +73,9 @@ from .tmux import Tmux, declared_socket
 # emitted from every Stop hook.  Without a rate limit a standing drain anchor
 # turns ordinary turn boundaries into coordinator churn (six stops in 70s,
 # aegis-nvz3s).  The first prompt is always immediate; subsequent prompts for
-# the *same* anchor back off exponentially.  A new anchor is a new piece of
-# work and starts fresh.
+# the same (anchor, item revision) back off exponentially. A changed item
+# may carry a new ruling or evidence and must resume immediately. The existing
+# owner projection supplies the revision; no exact item read is added.
 HAUL_RESUME_INITIAL_BACKOFF_S = 60.0
 HAUL_RESUME_MAX_BACKOFF_S = 15 * 60.0
 
@@ -84,18 +85,19 @@ def _haul_resume_marker(root: Path, agent: str) -> Path:
 
 
 def _allow_haul_resume(root: Path | None, agent: str, nid: str,
-                       now: float | None = None) -> bool:
+                       now: float | None = None, *, revision: int | None = None) -> bool:
     """Whether this active anchor may emit a continuation prompt now.
 
     The marker is advisory only: unreadable state, a failed write, or a test
     with no root all allow the prompt.  A limiter must never strand a Codex
     worker merely because its small local state file is unavailable.
     """
-    if root is None:
+    if root is None or type(revision) is not int or revision < 1:
         return True
     try:
         d = json.loads(_haul_resume_marker(root, agent).read_text(encoding="utf-8"))
-        if d.get("anchor") != nid:
+        if (d.get("anchor") != nid or type(d.get("revision")) is not int
+                or d["revision"] != revision):
             return True
         last = float(d["at"])
         prompts = max(1, int(d.get("prompts", 1)))
@@ -111,25 +113,49 @@ def _allow_haul_resume(root: Path | None, agent: str, nid: str,
 
 
 def _mark_haul_resume(root: Path | None, agent: str, nid: str,
-                      now: float | None = None) -> None:
+                      now: float | None = None, *, revision: int | None = None) -> None:
     """Best-effort record of an emitted resume prompt; never blocks the hook."""
-    if root is None:
+    if root is None or type(revision) is not int or revision < 1:
         return
     try:
         p = _haul_resume_marker(root, agent)
         prompts = 1
         try:
             old = json.loads(p.read_text(encoding="utf-8"))
-            if old.get("anchor") == nid:
+            if (old.get("anchor") == nid and type(old.get("revision")) is int
+                    and old["revision"] == revision):
                 prompts = max(1, int(old.get("prompts", 1))) + 1
         except Exception:                # noqa: BLE001
             pass
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"anchor": nid,
+        p.write_text(json.dumps({"anchor": nid, "revision": revision,
                                  "at": time.time() if now is None else now,
                                  "prompts": prompts}), encoding="utf-8")
     except Exception:                    # noqa: BLE001
         pass
+
+
+def _haul_resume_waiting(root, agent, tracker):
+    """Skip full active-item hydration only with a fresh matching revision."""
+    reader = getattr(tracker, "haul_resume_revision", None)
+    if root is None or not callable(reader):
+        return False
+    try:
+        marker = json.loads(_haul_resume_marker(root, agent).read_text(encoding="utf-8"))
+        anchor, revision = marker["anchor"], marker["revision"]
+        if not isinstance(anchor, str) or type(revision) is not int or revision < 0:
+            return False
+        # A due prompt already needs the full readiness read. Do not pay for a
+        # revision probe when it cannot save that read.
+        if _allow_haul_resume(root, agent, anchor, revision=revision):
+            return False
+        current = reader(anchor)
+        if type(current) is not int or current != revision:
+            return False
+        _ceiling_took_the_stop(root, agent, anchor)
+        return True
+    except Exception:  # Unreadable advisory state must not suppress continuation.
+        return False
 
 
 def _root(argv: list[str]) -> Path:
@@ -424,6 +450,14 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
         except Exception as error:
             # Losing a proposal opportunity must not lose the durable stop.
             print(f"lead-stop dream UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        try:
+            from .sprint_boundary import run as sprint_boundary
+            produced = sprint_boundary(root, reg)
+            if produced:
+                print(f"sprint-boundary reports queued: {produced}", file=sys.stderr)
+        except Exception as error:
+            # The sprint report is an opportunity; the durable stop must not depend on it.
+            print(f"sprint-boundary UNKNOWN: {type(error).__name__}", file=sys.stderr)
     if outcome["label"] == "finished-unclosed":
         try:
             if stop_outcome.close_prompt(root, me, item, payload):
@@ -606,10 +640,10 @@ def _bd_json(args: list[str], cwd: str | None, root=None, reg=None) -> list[dict
     return json.loads(r.stdout)
 
 
-def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None) -> list[dict]:
+def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None, tracker=None) -> list[dict]:
     if root is not None:
         from .feed_check import _br_tracker
-        tracker = _br_tracker(root, reg)
+        tracker = tracker if tracker is not None else _br_tracker(root, reg)
         project = getattr(tracker, "haul_active_rows", None)
         if project is not None:
             rows = project(me)
@@ -795,7 +829,12 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         # Resume only this owner's anchors: global SDK hydration made every
         # stop pay for other workers' active work (aegis-dnw).
         held_asks = []
-        active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks)
+        from .feed_check import _br_tracker
+        tracker = _br_tracker(root, reg) if root is not None else None
+        if harness_name == "codex" and _haul_resume_waiting(root, me, tracker):
+            return 0
+        active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks,
+                              tracker=tracker)
         from .frozen import eligible
         active = eligible(active, root=root)
         from .quiet_waits import ready as quiet_wait_ready
@@ -829,9 +868,9 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
             rid = resume.get("id", "?")
             if _ceiling_took_the_stop(root, me, rid)[0]:
                 return 0
-            if not _allow_haul_resume(root, me, rid):
+            if not _allow_haul_resume(root, me, rid, revision=resume.get("revision")):
                 return 0
-            _mark_haul_resume(root, me, rid)
+            _mark_haul_resume(root, me, rid, revision=resume.get("revision"))
             title = resume.get("title") or ""
             from .tracker_examples import for_deployment
             examples = for_deployment(root, reg)
