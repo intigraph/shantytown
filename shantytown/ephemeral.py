@@ -4148,10 +4148,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             owned.update(entry, name=name)
             results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
         rec['worktree_teardowns'] = results
-        retained = any(r['result'] not in ('removed', 'none') for r in results)
-        rec['tmpdir_teardown'] = (remove_job_tmpdir(rec)
-            if not retained and rec['workspace_teardown'] in ('removed', 'none')
-            else 'kept (workspace retained)')
+        # Workspace stashes preserve source, not unrelated database/test scratch.
+        # The job has ended; TMPDIR retains its own identity checks and receipt.
+        rec['tmpdir_teardown'] = remove_job_tmpdir(rec)
         # Exact external owner declarations also apply to scratch-only jobs.
         from . import event_cleanup
         try:

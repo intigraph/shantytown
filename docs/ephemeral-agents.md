@@ -779,6 +779,13 @@ never a tracked directory, never output a process still uses). The edits and
 commits are the work; a cargo cache of up to 54G per tree is not. This runs
 whether or not a floor is set.
 
+The ended job's private `TMPDIR` is cleaned independently of primary or companion
+worktree retention. Stashes, dirty files and retained source stay in their
+worktrees; they do not retain unrelated temporary databases or test scratch.
+The existing TMPDIR identity checks still refuse uncertain ownership, modes or
+symlinks, and the ledger records that separate cleanup result. Save any evidence
+needed after the job ends outside its disposable TMPDIR before reporting.
+
 **Sync, then delete.** At job end, a tree whose only held work is unpushed
 commits is pushed to `wt/rescue/<job>` on origin (see
 [event cleanup](event-cleanup.md)). Once the remote SHA reads back and a fresh

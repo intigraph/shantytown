@@ -1302,6 +1302,42 @@ def test_teardown_collects_multiple_job_created_trees_and_keeps_output(tmp_path,
     assert eph.read(tmp_path, rec['name']) == done
 
 
+@pytest.mark.parametrize('primary', [False, True])
+def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeypatch, primary):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
+    rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
+    scratch = eph.ledger_dir(tmp_path) / 'scratch' / rec['name']
+    scratch.mkdir(parents=True)
+    rec['workspace'] = str(scratch)
+    eph.write(tmp_path, rec)
+    repo, tree = _job_tree(tmp_path, rec['name'], 'project')
+    rec = eph.read(tmp_path, rec['name'])
+    if primary:
+        rec.update(rec['worktrees'][0])
+        rec['worktrees'] = []
+        eph.write(tmp_path, rec)
+    (tree / 'tracked.txt').write_text('saved source work\n')
+    _git('-c', 'user.email=test@example.org', '-c', 'user.name=Test',
+         'stash', 'push', '-qm', 'source work', cwd=tree)
+    stash = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'refs/stash'])
+    patch = subprocess.check_output(['git', '-C', str(repo), 'stash', 'show', '-p'])
+    eph.make_job_tmpdir(rec)
+    temp = eph.job_tmpdir(rec)
+    (temp / 'main.db').write_bytes(b'job-only database scratch')
+    try:
+        done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+        assert not temp.exists()
+        assert done['tmpdir_teardown'] == 'removed'
+        retained = done['workspace_teardown'] if primary else done['worktree_teardowns'][0]['result']
+        assert retained.startswith('kept (holds work)')
+        assert tree.exists() and (tree / 'tracked.txt').read_text() == 'base\n'
+        assert subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'refs/stash']) == stash
+        assert subprocess.check_output(['git', '-C', str(repo), 'stash', 'show', '-p']) == patch
+    finally:
+        eph.remove_job_tmpdir(rec)
+
+
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
 def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
