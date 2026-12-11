@@ -197,3 +197,22 @@ def test_tend_reports_a_held_mini_to_the_jobs_lead(tmp_path, monkeypatch):
     assert event['to'] == 'lead-a' and event['key'] == f'mini-stranded:{NAME}'
     assert 'assigned' in event['detail']
     assert cli._spawn_mini_recovery(a, dry_run=True) == ['would recover stranded minis with no live job']
+
+
+def test_recovery_skips_held_unbound_journal(stranded):
+    root, rec, native = stranded
+    path = root / 'minis' / NAME / 'journal.json'
+    journal = json.loads(path.read_text())
+    journal.update(phase='held-unbound', base='UNBOUND', merge='held')
+    mini._save(path, journal)
+    assert mini.recover(root, settings(), live=set(), run=native) == []
+    assert native.verbs() == ['list']
+
+
+def test_recovery_skips_native_standalone_listing(tmp_path):
+    def native(argv, **kwargs):
+        assert argv[2] == 'list'
+        return SimpleNamespace(returncode=0, stdout=json.dumps(dict(
+            outcome='OK', owner='fixture-owner', base='UNBOUND',
+            listing=[dict(name=NAME, owner='fixture-owner', store_id='mini', log_epoch='epoch')])) )
+    assert mini.recover(tmp_path, settings(), live=set(), run=native) == []

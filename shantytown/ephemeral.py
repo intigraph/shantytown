@@ -4183,7 +4183,11 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
             with lock(root):
                 write(root, current)
             summary += '\nMini lifecycle: ' + outcome['phase']
-            if outcome['phase'] != 'retired':
+            if outcome['phase'] == 'held-unbound':
+                head = outcome['selected_head']
+                cursor = f"{head['store_id']}@{head['log_epoch']}#{head['tx']}"
+                summary += f'\nmerge held: proposals retained in mini {name} at head {cursor}'
+            elif outcome['phase'] != 'retired':
                 verdict = 'blocked'
     from .publication_receipt import merge
     try:
