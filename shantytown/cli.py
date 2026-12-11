@@ -15470,7 +15470,7 @@ def _perform_cycle(a, card, agent_name: str, session: str, panes, runtime,
             try:
                 event_cleanup.cleanup(a.root, agent_name,
                     _agent_trees(a, card, sweep=True), primary=[card.workspace] if getattr(card, "workspace", None) else [],
-                    trigger='cycle')
+                    trigger='cycle', dry_run=False)
             except (OSError, ValueError, WorkspaceError) as error:
                 print(f"cleanup cycle retained storage: {type(error).__name__}")
             # Cleared INSIDE the lock, so a second server (tend and the --self

@@ -5,6 +5,7 @@ checkout is never removed. External targets require an explicit owner/repo row.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -18,7 +19,7 @@ DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
 
 
 def git(*args):
-    return subprocess.run(['git', *map(str, args)], capture_output=True, text=True, timeout=30)
+    return subprocess.run(['git', '--no-optional-locks', *map(str, args)], capture_output=True, text=True, timeout=30)
 
 
 def inside(path, root):
@@ -249,18 +250,22 @@ def metrics(root):
         for t in ('cycle', 'ephemeral'))
 
 
-def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None):
+def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None, dry_run=True):
     """Only caller-declared own trees, plus exact configured owner targets.
 
+    Preview by default; lifecycle callers explicitly request removal.
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
     Caller must prove the lifecycle boundary; no periodic caller is installed.
     """
     busy = in_use if busy is None else busy
     rows = []
     state = Path(root) / 'cleanup'
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / 'lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    protected = [(Path(root) / name).resolve() for name in ('cleanup', 'logs', 'log')]
+    if not dry_run:
+        state.mkdir(parents=True, exist_ok=True)
+    with (nullcontext() if dry_run else (state / 'lock').open('a')) as lock:
+        if not dry_run:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             cfg = policy(root, owner)
             trees = list(dict.fromkeys(Path(p).absolute() for p in trees if p))
@@ -277,7 +282,15 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if common.returncode == 0 and common.stdout.strip():
                         groups.setdefault(common.stdout.strip(), []).append(p)
                         registered.add(p)
-            from .workspace_preservation import guard, retire
+            from .workspace_preservation import guard as preserve, inspect, retire
+
+            def guard(root, owner, tree, **kwargs):
+                if dry_run:
+                    observed = inspect(tree, kwargs['run'])
+                    reason = ', '.join(key for key, present in observed.items() if present)
+                    return 'workspace retained: ' + reason if reason else ''
+                return preserve(root, owner, tree, **kwargs)
+
             blocked = set()
             candidates = []
             for tree in trees:
@@ -325,6 +338,9 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if refusal:
                     rows.append(dict(path=str(path), bytes=0, reason=refusal))
                     continue
+                if any(inside(p, path) or inside(path, p) for p in protected):
+                    rows.append(dict(path=str(path), bytes=0, reason='cleanup receipts or logs retained'))
+                    continue
                 if any(inside(path, k) or inside(k, path) for k in keep):
                     rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
                     continue
@@ -344,6 +360,9 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if busy(path) is not False:
                     rows.append(dict(path=str(path), bytes=0, reason='use changed or unknown'))
                     continue
+                if dry_run:
+                    rows.append(dict(path=str(path), bytes=0, planned_bytes=size, reason='would remove ' + reason))
+                    continue
                 shutil.rmtree(path)
                 rows.append(dict(path=str(path), bytes=size, reason=reason))
             for tree in trees:
@@ -351,11 +370,14 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     continue
                 if tree in blocked:
                     continue
+                if any(inside(p, tree) or inside(tree, p) for p in protected):
+                    rows.append(dict(path=str(tree), bytes=0, reason='cleanup receipts or logs retained'))
+                    continue
                 if tree in primary or not (tree / '.git').is_file():
                     rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))
                     continue
                 refusal = ('contains kept warm target' if any(inside(k, tree) for k in keep)
-                           else tree_refusal(tree, run))
+                           else tree_refusal(tree, run, fetch=not dry_run))
                 if not refusal and busy(tree) is not False:
                     refusal = 'worktree in use or process state unknown'
                 if refusal:
@@ -378,6 +400,13 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if refusal or busy(tree) is not False:
                     rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
                     continue
+                if dry_run:
+                    # Earlier output rows describe bytes already included in this tree.
+                    size -= sum(row.get('planned_bytes', 0) for row in rows
+                                if inside(Path(row['path']), tree))
+                    rows.append(dict(path=str(tree), bytes=0, planned_bytes=max(0, size),
+                                     reason='would remove clean remote-backed worktree'))
+                    continue
                 result = run('-C', tree, 'worktree', 'remove', '--force', str(tree))
                 if result.returncode or tree.exists():
                     rows.append(dict(path=str(tree), bytes=0, reason='git removal refused'))
@@ -387,6 +416,10 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 rows.append(dict(path=str(tree), bytes=size, reason='clean remote-backed worktree'))
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
             rows.append(dict(path=str(root), bytes=0, reason='cleanup unknown: ' + type(error).__name__))
+        if dry_run:
+            for row in rows:
+                log(f"cleanup preview: {row['path']} planned_bytes={row.get('planned_bytes', 0)} {row['reason']}")
+            return rows
         with (state / 'events.jsonl').open('a') as receipt:
             for row in rows:
                 receipt.write(json.dumps(dict(at=time.time(), trigger=trigger, owner=owner, **row)) + '\n')
@@ -405,3 +438,20 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
         except (OSError, ValueError, TypeError):
             log('cleanup counter unavailable; no invented total')
     return rows
+
+
+def main(argv=None):
+    """Read-only listing for explicitly declared paths; lifecycle hooks apply."""
+    import argparse
+    parser = argparse.ArgumentParser(description='Preview lifecycle cleanup without removing files or writing receipts')
+    parser.add_argument('--root', type=Path, required=True, help='st state root')
+    parser.add_argument('--owner', required=True)
+    parser.add_argument('--tree', type=Path, action='append', default=[], help='own declared worktree (repeatable)')
+    parser.add_argument('--primary', type=Path, action='append', default=[], help='primary checkout to retain')
+    args = parser.parse_args(argv)
+    cleanup(args.root, args.owner, args.tree, primary=args.primary, trigger='preview')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

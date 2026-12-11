@@ -34,7 +34,7 @@ def repo(tmp_path):
 
 def sweep(repo, **kw):
     root, primary, tree = repo
-    return c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+    return c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral', dry_run=False,
                      busy=lambda p: False, log=lambda s: None, **kw)
 
 
@@ -82,7 +82,7 @@ def test_dirty_tree_retains_ignored_derived_output(repo):
 
 def test_primary_is_retained(repo):
     root, primary, _ = repo
-    c.cleanup(root, 'worker', [primary], primary=[primary], trigger='cycle',
+    c.cleanup(root, 'worker', [primary], primary=[primary], trigger='cycle', dry_run=False,
               busy=lambda p: False, log=lambda s: None)
     assert primary.exists()
 
@@ -93,7 +93,7 @@ def test_in_use_and_unknown_are_retained(repo):
     output.mkdir()
     (output / 'output').write_text('derived')
     for result in (True, None):
-        c.cleanup(root, 'worker', [tree], trigger='ephemeral', busy=lambda p: result,
+        c.cleanup(root, 'worker', [tree], trigger='ephemeral', dry_run=False, busy=lambda p: result,
                   log=lambda s: None)
         assert output.is_dir() and tree.is_dir()
 
@@ -281,7 +281,7 @@ def test_live_worktree_process_is_in_use_and_preserved(repo):
     try:
         assert process.stdout.readline().strip() == 'ready'
         assert c.in_use(tree) is True
-        c.cleanup(root, 'worker', [tree], trigger='ephemeral', log=lambda s: None)
+        c.cleanup(root, 'worker', [tree], trigger='ephemeral', dry_run=False, log=lambda s: None)
         assert tree.is_dir()
     finally:
         process.communicate(timeout=10)
@@ -349,7 +349,7 @@ def test_non_manager_owned_denial_still_retains_folder(repo, monkeypatch):
         return original(path)
     monkeypatch.setattr(Path, 'iterdir', denied)
     assert c.in_use(tree, proc) is None
-    c.cleanup(repo[0], 'worker', [tree], primary=[repo[1]], trigger='ephemeral',
+    c.cleanup(repo[0], 'worker', [tree], primary=[repo[1]], trigger='ephemeral', dry_run=False,
               busy=lambda path: c.in_use(path, proc), log=lambda line: None)
     assert tree.is_dir()
 
@@ -435,7 +435,7 @@ def test_fourth_class_unreadable_crew_tool_keeps_folder(repo, monkeypatch, name)
     monkeypatch.setattr(Path, 'iterdir', denied)
     monkeypatch.setattr(os, 'readlink', link)
     assert c.in_use(tree, proc) is None
-    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral', dry_run=False,
               busy=lambda path: c.in_use(path, proc), log=lambda line: None)
     assert tree.is_dir()
 
@@ -514,7 +514,7 @@ def test_worktree_allocation_refusal_does_not_abort_next_tree(repo):
     other = tree.parent / 'other'
     git('-C', primary, 'worktree', 'add', '-b', 'other', other)
 
-    rows = c.cleanup(root, 'worker', [tree, other], trigger='ephemeral',
+    rows = c.cleanup(root, 'worker', [tree, other], trigger='ephemeral', dry_run=False,
                      busy=lambda p: False, log=lambda s: None)
 
     assert tree.is_dir() and blocked.is_dir() and outside.is_dir()
@@ -543,7 +543,7 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
             git('-C', tree, 'stash', 'push')
     monkeypatch.setattr(c, 'in_use', lambda _: False)
     if route == 'lifecycle':
-        c.cleanup(root, tree.name, [tree], trigger='ephemeral', rec=rec)
+        c.cleanup(root, tree.name, [tree], trigger='ephemeral', dry_run=False, rec=rec)
     elif route == 'spawn':
         eph.remove_workspace(rec, root)
     else:
@@ -652,3 +652,97 @@ def test_successful_exit_without_removal_does_not_retire_observation(repo):
     data = json.loads((root / 'cleanup/preservation.json').read_text())
     assert all('deleted' not in row for row in data['workspaces'].values())
     assert 'st_eph_workspace_checked_timestamp_seconds{' in c.metrics(root)
+
+
+def test_default_preview_keeps_clean_tree_and_has_no_side_effects(repo):
+    root, primary, tree = repo
+    output = tree / 'build'
+    output.mkdir()
+    (output / 'blob').write_bytes(b'x' * 19001)
+    before = c.allocated(tree)
+    commands = []
+
+    def read_only(*args):
+        commands.append(args)
+        assert not {'fetch', 'push', 'remove', 'prune'} & set(map(str, args))
+        return c.git(*args)
+
+    rows = c.cleanup(root, 'worker', [tree], trigger='preview', run=read_only,
+                     busy=lambda p: False, log=lambda s: None)
+    assert tree.is_dir() and (output / 'blob').read_bytes() == b'x' * 19001
+    assert not root.exists()
+    assert sum(row.get('planned_bytes', 0) for row in rows) == before
+    assert all(row['bytes'] == 0 for row in rows)
+    assert any(row['reason'].startswith('would remove') for row in rows)
+    assert commands
+    assert git('-C', primary, 'worktree', 'list')
+
+
+@pytest.mark.parametrize('case', ['dirty', 'unpushed', 'stash', 'busy'])
+def test_preview_preserves_work_without_rescue_or_receipt_changes(repo, case):
+    root, _, tree = repo
+    if case in ('dirty', 'unpushed', 'stash'):
+        (tree / 'source').write_text('valuable\n')
+    if case == 'unpushed':
+        git('-C', tree, 'commit', '-am', 'local-only')
+    if case == 'stash':
+        git('-C', tree, 'stash', 'push')
+    state = root / 'cleanup'
+    state.mkdir(parents=True)
+    for name in ('events.jsonl', 'bytes.json', 'preservation.json', 'preservation-alerts.jsonl'):
+        (state / name).write_text('retained receipt\n')
+    before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in state.iterdir()}
+
+    def read_only(*args):
+        assert not {'fetch', 'push', 'remove', 'prune'} & set(map(str, args))
+        return c.git(*args)
+
+    rows = c.cleanup(root, 'worker', [tree], trigger='preview', run=read_only,
+                     busy=lambda p: case == 'busy', log=lambda s: None)
+    assert tree.is_dir()
+    assert not any(row.get('planned_bytes') for row in rows)
+    assert {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in state.iterdir()} == before
+    assert any(case in row['reason'] or (case == 'busy' and 'in use' in row['reason']) for row in rows)
+
+
+@pytest.mark.parametrize('alias', [False, True])
+def test_apply_retains_cleanup_receipts_inside_derived_output(repo, alias):
+    _, _, tree = repo
+    root = tree / 'build/state'
+    (root / 'cleanup').mkdir(parents=True)
+    receipt = root / 'cleanup/events.jsonl'
+    receipt.write_text('retained receipt\n')
+    log = root / 'logs/build/session.log'
+    log.parent.mkdir(parents=True)
+    log.write_text('retained log\n')
+    if alias:
+        link = tree.parent / 'state-alias'
+        link.symlink_to(root, target_is_directory=True)
+        root = link
+    rows = c.cleanup(root, 'worker', [tree], trigger='cycle', dry_run=False,
+                     busy=lambda p: False, log=lambda s: None)
+    assert receipt.read_text().startswith('retained receipt\n')
+    assert log.read_text() == 'retained log\n'
+    assert tree.is_dir()
+    assert not any(row['bytes'] for row in rows)
+    assert any(row['reason'] == 'cleanup receipts or logs retained' for row in rows)
+
+
+def test_preview_command_lists_without_creating_state(repo, monkeypatch, capsys):
+    root, _, tree = repo
+    monkeypatch.setattr(c, 'in_use', lambda p: False)
+    assert c.main(['--root', str(root), '--owner', 'worker', '--tree', str(tree)]) == 0
+    assert 'would remove clean remote-backed worktree' in capsys.readouterr().out
+    assert tree.is_dir() and not root.exists()
+
+
+def test_apply_retains_derived_directory_inside_log_storage(repo):
+    root, _, tree = repo
+    (tree / 'build').mkdir()
+    (tree / 'build/session.log').write_text('retained log')
+    root.mkdir()
+    (root / 'logs').symlink_to(tree / 'build', target_is_directory=True)
+    rows = c.cleanup(root, 'worker', [tree], trigger='cycle', dry_run=False,
+                     busy=lambda p: False, log=lambda s: None)
+    assert (tree / 'build/session.log').read_text() == 'retained log'
+    assert any(row['reason'] == 'cleanup receipts or logs retained' for row in rows)
