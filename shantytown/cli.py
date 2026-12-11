@@ -5544,6 +5544,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += render_lead_comments(lead_comments(
             lambda: _tracker(a), req.item,
             [assignee, getattr(lead, "reports_to", None), admin]))
+        _pressure_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
                 workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
@@ -6710,6 +6711,8 @@ def _spawn_drain(a, policy) -> int:
         # Re-read every pass: each launch provisions a worktree, so the drain
         # that filled the disk to its floor must stop there (aegis-xa6w).
         disk_hold = disk_mod.read(policy, a.root).refusal()
+        if disk_hold and _pressure_reap(a, policy):
+            disk_hold = disk_mod.read(policy, a.root).refusal()
         with eph.lock(a.root):
             r = eph.routing(policy)
             ticket, notes = eph.claim_next(a.root, cap=r["cap"], now=time.time(),
@@ -6898,6 +6901,32 @@ def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
         return True
     findings = mini_dispatch.recover(a.root, policy, live=live, report=report, run=run)
     return [mini_dispatch.finding_text(f) for f in findings]
+
+
+def _pressure_reap(a, policy) -> list[str]:
+    """Sync and delete ended jobs' trees; reclaim space before the floor queues.
+
+    Outside the ledger lock: cleanup takes it per record, and a queued spawn
+    that could have launched on reclaimable space waited on a human before."""
+    import subprocess
+    from . import ephemeral as eph
+    try:
+        receipts = eph.reap_ended(a.root, policy)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
+    comment = _spawn_item_comment(a)
+    for r in receipts:
+        print(f"  disk: {r['line']}", file=sys.stderr)
+        if not r.get("bytes") or not r.get("item"):
+            continue
+        # The item is where a lead looks for what happened to a job's tree.
+        try:
+            comment(r["item"], f"[workspace reap] {r['name']} ({r['trigger']}): freed "
+                               f"{r['bytes']} bytes; removed {len(r['removed'])} path(s).")
+        except Exception as error:  # noqa: BLE001 - a receipt never blocks a spawn
+            print(f"  disk: {r['name']}: item receipt NOT written "
+                  f"({type(error).__name__})", file=sys.stderr)
+    return [r["line"] for r in receipts if r.get("bytes")]
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:

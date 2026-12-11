@@ -15,6 +15,11 @@ import tempfile
 import time
 
 DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
+# Triggers that mark a job's end: its tree is never resumed in place, so build
+# output is reaped whatever the verdict. `pressure` replays it below the disk
+# floor; `sweep` replays it once a retained tree's diagnosis window closes.
+ENDED = ('ephemeral', 'pressure', 'sweep')
+TRIGGERS = ('cycle', 'ephemeral', 'pressure', 'sweep')
 
 
 def git(*args):
@@ -186,6 +191,21 @@ def ignored_directories(tree, run=git):
         yield p
 
 
+# Beside held work only output whose name or mark proves it is a cache: `build`
+# and `dist` may hold something a job meant to keep, and an ignored `target/`
+# without cargo's mark is someone's output, not debris (#765).
+HELD_REBUILDABLE = {'target', 'node_modules', '.venv', '__pycache__'}
+
+
+def held_rebuildable(path):
+    if path.name not in HELD_REBUILDABLE:
+        return False
+    if path.name != 'target':
+        return True
+    tag = path / 'CACHEDIR.TAG'
+    return (tag.is_file() and not tag.is_symlink()) or (path.parent / 'Cargo.toml').is_file()
+
+
 def tree_refusal(tree, run=git, *, fetch=True):
     listing = run('-C', tree, 'worktree', 'list', '--porcelain')
     if listing.returncode:
@@ -236,20 +256,23 @@ def policy(root, owner):
 
 def metrics(root):
     from .workspace_preservation import metrics as preservation_metrics
+    from .ephemeral import worktree_metrics
     path = Path(root) / 'cleanup' / 'bytes.json'
     try:
         totals = json.loads(path.read_text()) if path.exists() else {}
-        totals = {t: int(totals.get(t, 0)) for t in ('cycle', 'ephemeral')}
+        totals = {t: int(totals.get(t, 0)) for t in TRIGGERS}
         if any(v < 0 for v in totals.values()):
             raise ValueError('negative total')
     except (OSError, ValueError, TypeError, AttributeError):
-        return preservation_metrics(root) + '# cleanup counter unavailable; totals unknown\n'
-    return preservation_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
+        return (preservation_metrics(root) + worktree_metrics(root)
+                + '# cleanup counter unavailable; totals unknown\n')
+    return preservation_metrics(root) + worktree_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
         f'st_cleanup_bytes_freed_total{{trigger="{t}"}} {int(totals.get(t, 0))}\n'
-        for t in ('cycle', 'ephemeral'))
+        for t in TRIGGERS)
 
 
-def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None):
+def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=print, rec=None,
+            retain_until=None):
     """Only caller-declared own trees, plus exact configured owner targets.
 
     Returns per-path dispositions. Refusals do not interrupt a cycle/teardown.
@@ -288,12 +311,29 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     if listing.returncode or not entry or '\nlocked' in entry:
                         rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
                         continue
-                    refusal = guard(root, owner, tree, run=run, rec=rec)
+                    refusal = guard(root, owner, tree, run=run, rec=rec, release=trigger in ENDED)
+                    if not refusal and retain_until is not None and time.time() < retain_until:
+                        # A failed or blocked job's tree stays for diagnosis;
+                        # its caches do not, and the hold is not a refusal.
+                        refusal = 'retained for diagnosis until ' + time.strftime(
+                            '%Y-%m-%dT%H:%MZ', time.gmtime(retain_until))
                     if refusal:
                         blocked.add(tree)
                         rows.append(dict(path=str(tree), bytes=0, reason=refusal))
-                        continue
-                    candidates.extend((p, 'ignored build output') for p in ignored_directories(tree, run))
+                        # 2026-12-11 ended jobs whose trees were held for work
+                        # kept their cargo targets (one 54G) until the disk
+                        # floor queued every spawn. Held work is the commits
+                        # and edits; ignored, untracked build output beside it
+                        # is always rebuildable, so a job-end reaps it anyway.
+                        if trigger not in ENDED:
+                            continue
+                    try:
+                        candidates.extend((p, 'ignored build output')
+                                          for p in ignored_directories(tree, run)
+                                          if tree not in blocked or held_rebuildable(p))
+                    except ValueError as error:
+                        # One unreadable inventory must not stop other trees.
+                        rows.append(dict(path=str(tree), bytes=0, reason=str(error)))
             for target in cfg['targets']:
                 p, repo = Path(target['path']), Path(target['repo'])
                 if (p in registered and real_directory(p) and real_directory(repo) and p != repo
@@ -306,7 +346,9 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                     candidates.append((p, 'declared cargo target'))
             # In-tree Cargo targets participate in the same per-repository
             # warm policy as external targets; other derived output is disposable.
-            for tree in trees:
+            # An ended job's tree is never resumed in place, so keeping its own
+            # target "warm" only kept the tree and its gigabytes alive.
+            for tree in (() if trigger in ENDED else trees):
                 if not real_directory(tree):
                     continue
                 common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
@@ -321,7 +363,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 repository = next((t for t in trees if inside(path, t)), None)
                 if repository is None:
                     repository = next(Path(t['repo']) for t in cfg['targets'] if Path(t['path']) == path)
-                refusal = guard(root, owner, repository, run=run, rec=rec, attempt_rescue=False)
+                refusal = ('' if repository in blocked
+                           else guard(root, owner, repository, run=run, rec=rec, attempt_rescue=False))
                 if refusal:
                     rows.append(dict(path=str(path), bytes=0, reason=refusal))
                     continue

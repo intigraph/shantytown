@@ -3975,10 +3975,30 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
-    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec)
+    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
+                                 retain_until=retain_until(rec))
     if not dest.exists():
         return 'removed'
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
+
+
+# A failed or blocked job's tree is the evidence of what went wrong; a day is
+# long enough for a lead to look and short enough that the pool cannot fill
+# the disk with trees nobody will open (2026-12-11).
+DIAGNOSIS_RETENTION_S = 24 * 3600
+# A kept tree is re-tried at most this often: each attempt fetches and pushes.
+SWEEP_INTERVAL_S = 3600
+# Trees swept per call. The sweep runs on the spawn path, and a first pass
+# over a full pool (63 trees on 2026-12-11) must not hold a launch for minutes.
+SWEEP_BATCH = 8
+
+
+def retain_until(rec: dict) -> float | None:
+    """When a failed or blocked job's tree may be reaped; None if now."""
+    if (rec.get('result') or {}).get('verdict') not in ('failed', 'blocked'):
+        return None
+    ended = rec.get('torn_down_at') or (rec.get('result') or {}).get('at') or time.time()
+    return float(ended) + DIAGNOSIS_RETENTION_S
 
 
 
@@ -4289,6 +4309,90 @@ def _prompt_clock(root, name: str, since: float | None) -> None:
             else:
                 rec["prompt_since"] = since
             write(root, rec)
+
+
+def _ended_trees(rec: dict) -> list[str]:
+    return [p for p in dict.fromkeys(
+        [rec.get("workspace")] + [e.get("workspace") for e in rec.get("worktrees", [])])
+        if p and Path(p).is_dir()]
+
+
+def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | None:
+    """One ended job's cleanup, receipted on its ledger record."""
+    from . import event_cleanup
+    try:
+        rows = event_cleanup.cleanup(root, rec["name"], _ended_trees(rec), trigger=trigger,
+                                     run=git, rec=rec, busy=busy, log=lambda _l: None,
+                                     retain_until=retain_until(rec))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return dict(name=rec["name"], item=rec.get("item"), trigger=trigger, bytes=0,
+                    removed=[], line=f"{rec['name']}: {trigger} reap unknown: {type(error).__name__}")
+    receipt = dict(at=now, trigger=trigger, bytes=sum(r.get("bytes", 0) for r in rows),
+                   removed=[r["path"] for r in rows if r.get("bytes")])
+    with lock(root):
+        current = read(root, rec["name"])
+        if current is not None and current.get("state") == DONE:
+            current["last_reap_at"] = now
+            current.setdefault("reaps", []).append(receipt)
+            write(root, current)
+    return dict(receipt, name=rec["name"], item=rec.get("item"),
+                line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
+
+
+def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> list[dict]:
+    """Sync, then delete, ended jobs' trees; reclaim oldest-first under the floor.
+
+    2026-12-11 the eph pool took /srv/fleet2 from 224G to 41G free in 1.5h and
+    the floor then queued every spawn until a human reaped 17 ended targets by
+    hand. Only DONE jobs are candidates; cleanup proves each path idle, pushes
+    unpushed commits before a tree goes, and never removes unsynced work.
+
+    A kept tree is re-tried once its diagnosis window has closed, at most once
+    per SWEEP_INTERVAL_S. Below the disk floor every ended tree is a candidate,
+    oldest first, until space is back. Returns one receipt per reaped job."""
+    from . import disk
+    now = time.time() if now is None else now
+    ended = sorted((r for r in records(root)
+                    if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
+                   key=lambda r: r.get("torn_down_at") or 0)
+    out = []
+    due = [r for r in ended
+           if (retain_until(r) is None or now >= retain_until(r))
+           and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S]
+    for rec in due[:SWEEP_BATCH]:
+        out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
+    if disk.read(policy, root, usage=usage).state != disk.LOW:
+        return out
+    swept = {r["name"] for r in out}
+    for rec in ended:
+        if rec["name"] in swept or not _ended_trees(rec):
+            continue
+        out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
+        if disk.read(policy, root, usage=usage).state != disk.LOW:
+            break
+    return out
+
+
+def worktree_metrics(root, now=None) -> str:
+    """Count job trees on disk by lifecycle state.
+
+    `held` is the number that must stay zero: an ended tree past its diagnosis
+    window that the sweep could not sync and delete (2026-12-11 there were 63)."""
+    now = time.time() if now is None else now
+    counts = dict(live=0, retained=0, held=0)
+    try:
+        for rec in records(root):
+            if not rec.get("worktree_of") or not _ended_trees(rec):
+                continue
+            if rec.get("state") != DONE:
+                counts["live"] += 1
+            else:
+                until = retain_until(rec)
+                counts["retained" if until is not None and now < until else "held"] += 1
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "# eph worktree counts UNKNOWN\n"
+    return "# TYPE st_eph_worktrees gauge\n" + "".join(
+        f'st_eph_worktrees{{state="{k}"}} {v}\n' for k, v in counts.items())
 
 
 def disk_build_caches() -> tuple[str, ...]:

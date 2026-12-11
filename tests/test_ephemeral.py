@@ -1317,7 +1317,17 @@ def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
         # Cleanup fetches before proving remote reachability, restoring a
         # deleted tracking ref. An unavailable remote exercises UNKNOWN.
         _git('remote', 'set-url', 'origin', str(tmp_path / 'missing.git'), cwd=repo)
+    head = subprocess.run(['git', '-C', str(tree), 'rev-parse', 'HEAD'],
+                          check=True, capture_output=True, text=True).stdout.strip()
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    if output == 'commit':
+        # Unpushed commits are pushed to a rescue branch, then the tree goes.
+        assert done['worktree_teardowns'][0]['result'] == 'removed'
+        assert not tree.exists()
+        rescued = subprocess.run(['git', '-C', str(repo), 'ls-remote', '--heads', 'origin',
+                                  'wt/rescue/' + rec['name']], check=True, capture_output=True, text=True)
+        assert rescued.stdout.split()[0] == head
+        return
     assert tree.is_dir()
     assert done['worktree_teardowns'][0]['result'].startswith('kept (')
     assert len(subprocess.run(['git', '-C', str(repo), 'worktree', 'list', '--porcelain'],
@@ -3085,7 +3095,7 @@ def _cargo_target(tree, rel='target'):
     return target
 
 
-def test_a_kept_worktree_retains_ignored_cargo_targets_and_its_work(tmp_path, monkeypatch):
+def test_a_kept_worktree_loses_ignored_cargo_targets_but_keeps_its_work(tmp_path, monkeypatch):
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
@@ -3099,7 +3109,7 @@ def test_a_kept_worktree_retains_ignored_cargo_targets_and_its_work(tmp_path, mo
     [entry] = done['worktree_teardowns']
     assert entry['result'].startswith('kept (holds work)')
     assert 'workspace retained: dirty' in entry['result']
-    assert all(p.exists() for p in (top, nested))
+    assert not any(p.exists() for p in (top, nested))
     assert (tree / 'tracked.txt').read_text() == 'output\n'
     assert (tree / 'notes.txt').read_text() == 'untracked work\n'
     assert (tree / '.gitignore').read_text() == 'target/\n'
@@ -4537,3 +4547,145 @@ def test_economics_counts_delivered_with_residuals_apart():
                           rec("c", verdict="done", delivered_with_residuals=True, reported_verdict="blocked")],
                          0, 86400, now=86400, baselines=[]))
     assert "verdicts: blocked 1, done 1, done (delivered with residuals) 1" in out
+
+
+def _held_worktree(tmp_path, name):
+    def git(*args):
+        subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
+    primary = tmp_path / "primary"
+    if not primary.exists():
+        git("init", "--bare", tmp_path / "remote.git")
+        git("clone", "-q", tmp_path / "remote.git", primary)
+        (primary / ".gitignore").write_text("target/\n")
+        (primary / "src").write_text("v1\n")
+        git("-C", primary, "add", ".")
+        git("-C", primary, "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+            "commit", "-qm", "fixture")
+        git("-C", primary, "push", "-q", "origin", "HEAD")
+    tree = tmp_path / name
+    git("-C", primary, "worktree", "add", "-q", "-b", f"wt/{name}", tree)
+    (tree / "src").write_text("held, unsynced work\n")
+    (tree / "target").mkdir()
+    (tree / "target" / "blob").write_bytes(b"x" * 8192)
+    (tree / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    return primary, tree
+
+
+def test_pressure_reap_frees_ended_build_output_oldest_first(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod
+    state = tmp_path / "st"
+    primary, old = _held_worktree(tmp_path, "eph-task-old")
+    _, new = _held_worktree(tmp_path, "eph-task-new")
+    _, live = _held_worktree(tmp_path, "eph-task-live")
+    now = time.time()
+    # Swept within the hour, so only pressure may touch them in this pass.
+    for name, tree, at, st in (("eph-task-old", old, 100.0, eph.DONE), ("eph-task-new", new, 200.0, eph.DONE),
+                               ("eph-task-live", live, None, eph.LIVE)):
+        _rec(state, name=name, state=st, workspace=str(tree), worktree_of=str(primary),
+             torn_down_at=at, last_reap_at=now)
+    G = disk_mod.GB
+    usage = lambda _p: SimpleNamespace(free=(10 if (old / "target").exists() else 90) * G,
+                                       total=500 * G)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    receipts = eph.reap_ended(state, policy, git=eph._git, usage=usage, busy=lambda p: False, now=now)
+    assert not (old / "target").exists()
+    assert (old / "src").read_text() == "held, unsynced work\n"   # work is never reaped
+    assert (new / "target").exists()                              # space back: stop
+    assert (live / "target").exists()                             # live jobs untouched
+    assert [r["line"].split(" freed ")[0] for r in receipts] == ["eph-task-old: pressure reap"]
+    assert eph.read(state, "eph-task-old")["reaps"][0]["bytes"] >= 8192
+    # Above the floor and inside the sweep interval nothing is reaped: the check says no.
+    assert eph.reap_ended(state, policy, git=eph._git, usage=usage, busy=lambda p: False, now=now) == []
+    assert (new / "target").exists()
+
+
+def _ample(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod
+    usage = lambda _p: SimpleNamespace(free=400 * disk_mod.GB, total=500 * disk_mod.GB)
+    return _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path)), usage
+
+
+def _ended(state, tree, primary, verdict, at):
+    name = tree.name
+    return _rec(state, name=name, state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+                torn_down_at=at, result=dict(verdict=verdict, summary="s", cause="report", at=at))
+
+
+def test_failed_job_keeps_tree_for_diagnosis_then_sweep_deletes_it(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _held_worktree(tmp_path, "eph-task-fail")
+    subprocess.run(["git", "-C", str(tree), "checkout", "--", "src"], check=True)   # synced
+    rec = _ended(state, tree, primary, "failed", time.time())
+    teardown = eph.remove_workspace(rec, state)
+    assert tree.exists() and not (tree / "target").exists()       # kept, minus its cache
+    assert "retained for diagnosis until" in teardown
+    policy, usage = _ample(tmp_path)
+    assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False) == []
+    assert tree.exists()                                          # window still open
+    assert 'st_eph_worktrees{state="retained"} 1' in eph.worktree_metrics(state)
+    day_ago = time.time() - eph.DIAGNOSIS_RETENTION_S - 60
+    _ended(state, tree, primary, "failed", day_ago)
+    assert 'st_eph_worktrees{state="held"} 1' in eph.worktree_metrics(state)   # the gauge says no
+    receipts = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False)
+    assert not tree.exists()
+    assert receipts[0]["trigger"] == "sweep" and receipts[0]["bytes"] > 0
+    assert receipts[0]["item"] == "it-1"
+    assert 'st_eph_worktrees{state="held"} 0' in eph.worktree_metrics(state)
+
+
+def test_ended_unpushed_work_is_pushed_then_deleted(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _held_worktree(tmp_path, "eph-task-done")
+    subprocess.run(["git", "-C", str(tree), "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                    "commit", "-qam", "unpublished work"], check=True)
+    head = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    rec = _ended(state, tree, primary, "done", time.time())
+    assert eph.remove_workspace(rec, state) == "removed"
+    remote = subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "rev-parse",
+                             "refs/heads/wt/rescue/eph-task-done"], capture_output=True, text=True)
+    assert remote.stdout.strip() == head                         # synced before it was deleted
+
+
+def test_ended_unpushed_work_is_kept_when_the_push_fails(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _held_worktree(tmp_path, "eph-task-nopush")
+    subprocess.run(["git", "-C", str(tree), "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                    "commit", "-qam", "unpublished work"], check=True)
+    subprocess.run(["git", "-C", str(primary), "remote", "set-url", "origin",
+                    str(tmp_path / "missing.git")], check=True)
+    rec = _ended(state, tree, primary, "done", time.time())
+    teardown = eph.remove_workspace(rec, state)
+    assert tree.exists() and teardown.startswith("kept (holds work)")
+    assert not (tree / "target").exists()                         # its cache still goes
+    data = json.loads((state / "cleanup/preservation.json").read_text())
+    assert "refused or UNKNOWN" in next(iter(data["workspaces"].values()))["rescue"]
+
+
+def test_spawn_reap_posts_a_receipt_on_the_job_item(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    posted = []
+    monkeypatch.setattr(eph, "reap_ended", lambda root, policy: [
+        dict(name="eph-task-a", item="it-1", trigger="sweep", bytes=4096, removed=["/t"],
+             line="eph-task-a: sweep reap freed 4096 bytes"),
+        dict(name="eph-task-b", item="it-2", trigger="sweep", bytes=0, removed=[],
+             line="eph-task-b: sweep reap freed 0 bytes")])
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a: lambda item, body: posted.append((item, body)))
+    lines = cli._pressure_reap(SimpleNamespace(root=tmp_path), None)
+    assert lines == ["eph-task-a: sweep reap freed 4096 bytes"]
+    assert posted == [("it-1", "[workspace reap] eph-task-a (sweep): freed 4096 bytes; removed 1 path(s).")]
+
+    def refused(item, body):
+        raise RuntimeError("tracker down")
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: refused)
+    cli._pressure_reap(SimpleNamespace(root=tmp_path), None)   # never blocks a spawn
+    assert "item receipt NOT written (RuntimeError)" in capsys.readouterr().err
