@@ -3740,6 +3740,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     if rec.get('report_evidence', {}).get('item'):
         from .job_evidence import summary
         text = summary(rec, rec['report_evidence']['item'])
+    elif rec.get('report_evidence'):
+        text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
