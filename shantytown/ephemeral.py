@@ -158,8 +158,16 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     p = _path(root, rec["name"])
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(rec, indent=2, sort_keys=True))
+    with tmp.open('w') as stream:
+        stream.write(json.dumps(rec, indent=2, sort_keys=True))
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(tmp, p)
+    directory = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
@@ -3605,6 +3613,10 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
             rec["state"] = ENDING
             rec["ended_at"] = now
+            from .terminal_reconciliation import request
+            outbox = request(rec)
+            if outbox is not None:
+                rec['terminal_reconciliation'] = outbox
             write(root, rec)
     return rec
 

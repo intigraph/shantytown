@@ -71,6 +71,64 @@ administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
 
+## Terminal reconciliation (staged, disabled by default)
+
+Item ownership and job execution are separate records. A task such as `task-1`
+keeps its permanent worker; `eph-task-abcdef` identifies an execution attempt.
+At admission the controller captures the exact item owner and revision when
+available. An unreadable or temporary owner leaves that capture unknown. It
+does not assign a guessed owner.
+
+The first terminal result now includes a reconciliation outbox in the same
+atomic, fsynced job-ledger write. Report, timeout, launch failure and stop use
+that shared result path. Duplicate endings keep the first result and request.
+Teardown retains the ledger and does not depend on tracker availability.
+No historical results are backfilled automatically.
+
+The existing tend recovery path consumes at most 20 pending requests per pass,
+oldest attempt first. Consumption is disabled unless the deployment explicitly
+provisions `ephemeral/reconciliation-enabled` containing exactly `v1` and a
+newline. Removing that file is rollback: results, prepared transactions and
+readbacks remain retained. This source change does not provision the marker.
+
+Recovery requires proven job termination and preserves another live local task.
+It reads the exact native item and revision, refuses ambiguous owners and leaves
+changed owners alone. Restoring an ended execution owner requires a captured
+permanent owner and a native proof that no active lease exists. The Seeds adapter
+currently cannot establish that cross-host lease proof, so repair remains
+pending rather than interpreting a local ledger as global liveness.
+
+A repair intent is persisted before submission. The adapter updates only the
+assignee using native revision CAS and a transaction comment. The revision
+binds the exact owner read; there is no unguarded fallback. Success requires an
+exact next revision, the transaction witness and preserved governed metadata.
+Lost replies and interrupted submissions are read back before any further
+action. An unproven submitted write remains unknown and is never blindly resent.
+Held source, checkpoints, blockers and Ask metadata are retained.
+
+The PR event drain can retain fresh merge observations only when repository,
+PR number, exact head, default base, merge commit and explicit item/job relation
+agree. Duplicate observations are idempotent; late observations retain the
+original terminal result. PR titles, URLs and webhook text are not acceptance.
+
+Automatic close is **not implemented or enabled** in this stage. An explicit
+`agent_context.terminal_acceptance` contract can produce a source-close
+recommendation only. Its version is `1`, scope is `source-only`, and it binds
+the current item revision, item ID, repository, PR, head, base and merge commit.
+It also requires `criteria_satisfied: true`, nonempty verification references,
+successful CI proof, no blockers, no hold and no Ask or epic classification.
+Missing contracts produce a legacy recommendation. Runtime acceptance and
+epics remain open with permanent ownership.
+
+Before enabling mutations, the native backend must expose authoritative lease
+coverage and revision-guarded close with reason. The installed close command
+does not expose a revision precondition; the controller must not emulate one
+with a read followed by an unconditional close. CI verification must also be
+connected to the exact merge proof. These are outstanding implementation gates.
+Rollout acceptance then requires a natural installed terminal event, a natural
+merge event, exact native readback and the same bounded before/after owner census.
+No installed-event, rollout or historical-cleanup claim follows from unit tests.
+
 ## Configurable names
 
 Set `[ephemeral] names = ["rex", "raptor", "trike"]` to allocate readable names

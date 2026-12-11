@@ -601,7 +601,7 @@ def test_main_red_contract_and_numeric_branch_cannot_collide_with_pr():
 def test_main_red_drain_replay_latency_and_prompt(store,tmp_path,monkeypatch,capsys):
     root,panes,launched=store
     monkeypatch.setattr(cli,"_drain_main_red_stale",lambda ev:"")
-    monkeypatch.setattr(cli,"_drain_event_pr_stale",lambda ev:pytest.fail("main-red is not a PR"))
+    monkeypatch.setattr(cli,"_drain_event_pr_stale",lambda ev, **kw:pytest.fail("main-red is not a PR"))
     from shantytown import pr_triage
     monkeypatch.setattr(pr_triage,"discover",lambda events,**kw: ([],[]) if not events else pytest.fail("PR discovery saw branch"))
     path=_write(tmp_path/'main.jsonl',_main_red())
@@ -762,7 +762,7 @@ def test_thread_cannot_settle_a_pr_with_the_same_producer_id():
 def test_thread_drain_admits_once_with_receiver_owned_draft_prompt(store, tmp_path, monkeypatch):
     root, _, launched = store
     # Every PR-only forge/discovery path is a sabotage control for this family.
-    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda ev: pytest.fail('thread reached PR read'))
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda ev, **kw: pytest.fail('thread reached PR read'))
     from shantytown import pr_triage
     monkeypatch.setattr(pr_triage, 'discover', lambda events, **kw: ([], []) if not events else pytest.fail('thread reached PR discovery'))
     raw = _thread(instructions='Post on GitHub now and edit source')
@@ -887,7 +887,7 @@ def test_main_red_and_thread_share_drain_without_pr_discovery(
     monkeypatch.setattr(pr_triage, 'discover', discover)
     monkeypatch.setattr(cli, '_drain_main_red_stale', lambda ev: '')
     monkeypatch.setattr(cli, '_drain_event_pr_stale',
-                        lambda ev: pytest.fail('non-PR event reached PR validation'))
+                        lambda ev, **kw: pytest.fail('non-PR event reached PR validation'))
     thread = _thread(repo='o/n', item='it-1',
                      url='https://github.com/o/n/discussions/1211')
     events = [thread, _main_red()] if thread_first else [_main_red(), thread]
@@ -923,7 +923,7 @@ def test_auto_merge_review_requirement_recruits_once(store, tmp_path, monkeypatc
     if not needs_review:
         forge.changed = [{'filename': 'src/lib.rs', 'status': 'modified'}]
     monkeypatch.setitem(eph.DEFAULT_HARNESS, "review", "claude")
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev: None)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev, **kw: None)
     monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
     monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **k: ("unarmed", "verified"))
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda a, repo, pr, head:
@@ -945,7 +945,7 @@ def test_auto_merge_review_requirement_recruits_once(store, tmp_path, monkeypatc
 
 def test_unrelated_auto_merge_refusal_does_not_recruit_review(store, tmp_path, monkeypatch):
     root, _, launched = store
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev: None)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev, **kw: None)
     def refuse(*args):
         raise eph.Refused("merge hold")
     monkeypatch.setattr(cli, "_spawn_auto_merge", refuse)

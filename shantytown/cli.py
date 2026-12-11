@@ -5653,6 +5653,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
             rec["item_context"] = item_ctx
+            from .terminal_reconciliation import capture
+            rec['item_ownership'] = capture(getattr(a, '_spawn_item_snapshot', None))
             if thread_action is not None:
                 rec["external_thread"] = pe.thread_wire(thread_action)
             rec["quipu_context"] = graph_ctx
@@ -6271,7 +6273,7 @@ def _spawn_drain_events(a) -> int:
                 print(f"  superseded {label}: the PR has a newer head")
                 continue
             if ev["job"] in ("merge", "auto-merge"):
-                stale = _drain_event_pr_stale(ev)
+                stale = _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
                 if stale:
                     if not a.dry_run:
                         pe.settle(a.root, ev, "superseded", time.time(), stale)
@@ -6406,7 +6408,7 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, "main-red state UNKNOWN: " + str(error)[:160])
                     continue
             else:
-                stale = None if thread else _drain_event_pr_stale(ev)
+                stale = None if thread else _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
             if stale:
                 # Re-read before every spawn (aegis-qi22): the emitter's last
                 # line is not the PR's state, and bobbin#259 had merged while
@@ -6561,7 +6563,7 @@ def _drain_event_job_item(root, ev):
         return None
 
 
-def _drain_event_pr_stale(ev) -> str:
+def _drain_event_pr_stale(ev, *, root=None) -> str:
     """Why the PR no longer wants this event's step ("pr-merged", "pr-closed",
     "head moved to ..."), or "" while it does. A forge that cannot be read
     keeps the event's old behaviour (offered, and the job re-verifies the PR
@@ -6576,6 +6578,13 @@ def _drain_event_pr_stale(ev) -> str:
         return ""
     if not isinstance(info, dict):
         return ""
+    if root is not None and info.get('merged') is True:
+        from .terminal_reconciliation import offer_merge
+        try:
+            offer_merge(root, ev, info)
+        except (ValueError, OSError, TypeError) as error:
+            print('  note: terminal merge observation UNKNOWN (' + type(error).__name__ + ')',
+                  file=sys.stderr)
     return pe.pr_state(ev, info) or ""
 
 
@@ -6836,6 +6845,14 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     from .submission_trace_retention import pane_snapshot
     lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes))
+    if not dry_run:
+        from .terminal_reconciliation import enabled, recover
+        try:
+            if enabled(a.root):
+                lines += [f'{name}: terminal reconciliation {state}'
+                          for name, state in recover(a.root, _tracker(a))]
+        except Exception as error:
+            problems.append('terminal reconciliation UNKNOWN (' + type(error).__name__ + ')')
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
