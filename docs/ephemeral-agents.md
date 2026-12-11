@@ -2588,6 +2588,7 @@ the existing retention and resume path.
 
 Task labels use hyphens because the client drops labels containing colons.
 Job launches export `SHANTY_TASK` and `QUIPU_TASK` as `eph-<kind>-<item>`
-for request attribution, plus `QUIPU_AGENT` as the job principal. The Seeds
+when an item is available, or `eph-<kind>` for records without an item,
+plus `QUIPU_AGENT` as the job principal. The Seeds
 client keeps its `X-Quipu-Client: seeds` category and sends the task and agent
 through `X-Quipu-Task` and `X-Quipu-Agent`. These labels grant no authority.

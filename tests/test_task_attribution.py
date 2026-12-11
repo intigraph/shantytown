@@ -15,20 +15,23 @@ from shantytown.task_attribution import environment
 
 @pytest.mark.parametrize('program', ['claude', 'codex', 'opencode', 'agy'])
 @pytest.mark.parametrize('job', [None, 'task', 'triage', 'review', 'merge'])
-def test_launch_task_environment(tmp_path, program, job):
+@pytest.mark.parametrize('item', ['sample-1', None])
+def test_launch_task_environment(tmp_path, program, job, item):
     root = tmp_path / 'root'
     root.mkdir()
     name = 'eph-task-abcdef' if job else 'writer'
     if job:
         name = f'eph-{job}-abcdef'
         (root / 'ephemeral').mkdir()
-        (root / 'ephemeral' / f'{name}.json').write_text(json.dumps({
-            'name': name, 'job': job, 'item': 'sample-1'}))
+        record = {'name': name, 'job': job}
+        if item:
+            record['item'] = item
+        (root / 'ephemeral' / f'{name}.json').write_text(json.dumps(record))
     card = Agent(name, role='worker', harness=program, workspace=str(tmp_path))
     launch = get(program).launch(card, str(tmp_path / 'settings.json'), root=root)
     assignments = dict(token.split('=', 1) for token in shlex.split(launch)
                        if '=' in token and not token.startswith('-'))
-    task = f'eph-{job}-sample-1' if job else 'worker'
+    task = f'eph-{job}' + (f'-{item}' if item else '') if job else 'worker'
     assert {key: assignments[key] for key in ('SHANTY_TASK', 'QUIPU_TASK', 'QUIPU_AGENT')} == {
         'SHANTY_TASK': task, 'QUIPU_TASK': task, 'QUIPU_AGENT': name}
 
