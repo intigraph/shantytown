@@ -49,6 +49,22 @@ def main_red_run(run, repo, head, branch):
             and run.get('event') == 'push' and run.get('head_branch') == branch)
 
 
+def pr_run(run, repo, pr, head, branch):
+    """Push CI has no PR association; prove its exact PR branch as well as SHA."""
+    if (not isinstance(run, dict) or run.get('head_sha') != head
+            or (run.get('repository') or {}).get('full_name') != repo
+            or (run.get('head_repository') or {}).get('full_name') != repo):
+        return False
+    associations = run.get('pull_requests')
+    if not isinstance(associations, list):
+        return False
+    if associations:
+        return any(isinstance(row, dict) and row.get('number') == pr for row in associations)
+    # Empty association alone proves nothing: another branch can share this SHA.
+    return (run.get('event') == 'push' and isinstance(branch, str) and bool(branch)
+            and run.get('head_branch') == branch)
+
+
 def read(rec, kind, identifier=None, *, request=get, root=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
@@ -127,7 +143,8 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
                     or (fresh.get("base", {}).get("repo") or {}).get("full_name") != repo):
                 raise eph.Refused("PR head moved during forge status read")
             return json.dumps(status)
-        return discover(prefix, repo, pr, identifier, request, branch=event['branch'] if event else None)
+        return discover(prefix, repo, pr, identifier, request, branch=event['branch'] if event else None,
+                        pr_branch=head.get('ref') if not event else None)
     if kind == 'pr':
         return body
     if kind in ('pr-diff', 'pr-commits', 'pr-status'):
@@ -151,7 +168,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
                 or (run.get('repository') or {}).get('full_name') != repo
                 or (run.get('head_repository') or {}).get('full_name') != repo
                 or (not main_red_run(run, repo, head['sha'], event['branch']) if event else
-                    not any(p.get('number') == pr for p in run.get('pull_requests', [])))):
+                    not pr_run(run, repo, pr, head['sha'], head.get('ref')))):
             raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
                               'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/runs/{identifier}/jobs'
@@ -166,7 +183,7 @@ def read(rec, kind, identifier=None, *, request=get, root=None):
                 or (run.get('repository') or {}).get('full_name') != repo
                 or (run.get('head_repository') or {}).get('full_name') != repo
                 or (not main_red_run(run, repo, head['sha'], event['branch']) if event else
-                    not any(p.get('number') == pr for p in run.get('pull_requests', [])))):
+                    not pr_run(run, repo, pr, head['sha'], head.get('ref')))):
             raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
                               'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
@@ -376,7 +393,7 @@ def forge_log(repo, identifier, *, root=None):
             child.wait()
 
 
-def discover(prefix, repo, pr, head, request, *, branch=None):
+def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
     """Bounded pages per collection; exhausted bounds are UNKNOWN, never absence.
 
     Run metadata must prove the PR or main-red binding before job metadata is read.
@@ -434,11 +451,7 @@ def discover(prefix, repo, pr, head, request, *, branch=None):
         if branch is not None:
             if not isinstance(run, dict) or not main_red_run(run, repo, head, branch):
                 continue
-        elif (not isinstance(run, dict) or run.get('head_sha') != head
-                or (run.get('repository') or {}).get('full_name') != repo
-                or (run.get('head_repository') or {}).get('full_name') != repo
-                or not any(isinstance(p, dict) and p.get('number') == pr
-                           for p in run.get('pull_requests', []))):
+        elif not pr_run(run, repo, pr, head, pr_branch):
             raise eph.Refused('CI discovery run is not bound to this repository and PR head')
         run_id = numeric(run.get('id'))
         jobs = page(f'{prefix}/actions/runs/{run_id}/jobs?filter=latest', 'jobs')
@@ -468,6 +481,7 @@ def discover(prefix, repo, pr, head, request, *, branch=None):
     # A concurrent head change invalidates the entire result.
     fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
     if (fresh.get('number') != pr or (fresh.get('head') or {}).get('sha') != head
+            or pr_branch is not None and (fresh.get('head') or {}).get('ref') != pr_branch
             or ((fresh.get('head') or {}).get('repo') or {}).get('full_name') != repo
             or ((fresh.get('base') or {}).get('repo') or {}).get('full_name') != repo):
         raise eph.Refused('PR head changed during CI discovery; response UNKNOWN')
