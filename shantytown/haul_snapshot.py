@@ -26,6 +26,9 @@ def read(proof, owner, timeout, fetch):
     """
     if os.environ.get('ST_SEEDS_READ_CACHE') == '0':
         return fetch()
+    from .seeds_push_read import serves
+    if serves(proof.quipu_url, proof.graph):
+        return _validate(fetch())
     server = proof.quipu_url
     before = cache._watermark_once(server, timeout, urlopen)
     identity = ['haul-active-v1', server, proof.graph, owner,

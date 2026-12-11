@@ -55,6 +55,20 @@ def refused(proof) -> str | None:
     return _REFUSED.get(_binding(proof))
 
 
+def serves(quipu_url, graph) -> bool:
+    """Whether board reads for this binding go to the projection first.
+
+    Snapshot caches fence their reuse with two direct /watermark reads. With
+    the projection serving the reads underneath, those fences were the st
+    inbox, stop and haul traffic left on Quipu, so they skip the fence while
+    this holds. A latched refusal or an explicit primary scope keeps it."""
+    if not enabled():
+        return False
+    from .seeds_read_cache import primary_reads_required
+    return (not primary_reads_required()
+            and (str(quipu_url or ""), str(graph or "")) not in _REFUSED)
+
+
 def fall_back(proof, refusal) -> None:
     """Say that the projection refused and a direct read follows.
 
