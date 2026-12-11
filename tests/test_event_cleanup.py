@@ -91,13 +91,15 @@ def test_job_end_reaps_build_output_but_keeps_held_work(repo, trigger, case):
     else:
         (tree / 'source').write_text('valuable\n')
         git('-C', tree, 'commit', '-am', 'local-only')
-    for name in ('target', 'node_modules'):
+    for name in ('target', 'node_modules', 'build'):
         (tree / name).mkdir()
         (tree / name / 'blob').write_bytes(b'x' * 8192)
+    (tree / 'target/CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
     rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger,
                      busy=lambda p: False, log=lambda s: None)
     assert tree.is_dir()
     assert not (tree / 'target').exists() and not (tree / 'node_modules').exists()
+    assert (tree / 'build/blob').exists()   # ambiguous output stays beside held work
     assert (tree / ('new-work' if case == 'untracked' else 'source')).read_text() == 'valuable\n'
     assert sum(row['bytes'] for row in rows) >= 2 * 8192
     assert any(row['reason'].startswith('workspace retained') for row in rows)

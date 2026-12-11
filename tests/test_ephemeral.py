@@ -3085,7 +3085,7 @@ def _cargo_target(tree, rel='target'):
     return target
 
 
-def test_a_kept_worktree_retains_ignored_cargo_targets_and_its_work(tmp_path, monkeypatch):
+def test_a_kept_worktree_loses_ignored_cargo_targets_but_keeps_its_work(tmp_path, monkeypatch):
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
@@ -3099,7 +3099,7 @@ def test_a_kept_worktree_retains_ignored_cargo_targets_and_its_work(tmp_path, mo
     [entry] = done['worktree_teardowns']
     assert entry['result'].startswith('kept (holds work)')
     assert 'workspace retained: dirty' in entry['result']
-    assert all(p.exists() for p in (top, nested))
+    assert not any(p.exists() for p in (top, nested))
     assert (tree / 'tracked.txt').read_text() == 'output\n'
     assert (tree / 'notes.txt').read_text() == 'untracked work\n'
     assert (tree / '.gitignore').read_text() == 'target/\n'
@@ -4557,6 +4557,7 @@ def _held_worktree(tmp_path, name):
     (tree / "src").write_text("held, unsynced work\n")
     (tree / "target").mkdir()
     (tree / "target" / "blob").write_bytes(b"x" * 8192)
+    (tree / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     return primary, tree
 
 

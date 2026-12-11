@@ -190,6 +190,21 @@ def ignored_directories(tree, run=git):
         yield p
 
 
+# Beside held work only output whose name or mark proves it is a cache: `build`
+# and `dist` may hold something a job meant to keep, and an ignored `target/`
+# without cargo's mark is someone's output, not debris (#765).
+HELD_REBUILDABLE = {'target', 'node_modules', '.venv', '__pycache__'}
+
+
+def held_rebuildable(path):
+    if path.name not in HELD_REBUILDABLE:
+        return False
+    if path.name != 'target':
+        return True
+    tag = path / 'CACHEDIR.TAG'
+    return (tag.is_file() and not tag.is_symlink()) or (path.parent / 'Cargo.toml').is_file()
+
+
 def tree_refusal(tree, run=git, *, fetch=True):
     listing = run('-C', tree, 'worktree', 'list', '--porcelain')
     if listing.returncode:
@@ -305,7 +320,8 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                             continue
                     try:
                         candidates.extend((p, 'ignored build output')
-                                          for p in ignored_directories(tree, run))
+                                          for p in ignored_directories(tree, run)
+                                          if tree not in blocked or held_rebuildable(p))
                     except ValueError as error:
                         # One unreadable inventory must not stop other trees.
                         rows.append(dict(path=str(tree), bytes=0, reason=str(error)))

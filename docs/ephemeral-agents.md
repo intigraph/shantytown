@@ -715,8 +715,8 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 held.
 
 Teardown that **keeps** a job's worktree because it holds work still removes the
-tree's git-ignored, untracked build output (`target/`, `node_modules/` and the
-other derived directories in [event cleanup](event-cleanup.md); never a symlink,
+tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`
+and the others in [event cleanup](event-cleanup.md); never a symlink,
 never a tracked directory, never output a process still uses). The edits and
 commits are the work; a cargo cache of up to 54G per tree is not. This runs
 whether or not a floor is set.
