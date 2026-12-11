@@ -67,6 +67,17 @@ def test_terminal_paths_record_one_outbox(tmp_path, cause):
     assert saved['result']['cause'] in (cause, 'reap')
 
 
+@pytest.mark.parametrize('item', [None, '', ['task-1']])
+def test_result_without_an_item_is_recorded_without_an_outbox(tmp_path, item):
+    rec = job(tmp_path)
+    rec.pop('item') if item is None else rec.update(item=item)
+    eph.write(tmp_path, rec)
+    eph.record_result(tmp_path, rec['name'], 'done', 'reviewed', 'report', 10)
+    saved = eph.read(tmp_path, rec['name'])
+    assert saved['result']['verdict'] == 'done'
+    assert 'terminal_reconciliation' not in saved
+
+
 def test_capture_does_not_guess_permanent_owner():
     assert tr.capture(None) is None
     assert tr.capture(dict(id='task-1', assignee=['worker', 'other'], revision=1)) is None

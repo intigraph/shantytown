@@ -26,6 +26,13 @@ def capture(item):
 
 
 def request(rec):
+    """The outbox entry for a first result, or None when no item is bound.
+
+    A job without a work item (a review or free-standing task) owns nothing to
+    reconcile; raising here would lose the terminal result itself.
+    """
+    if not isinstance(rec.get('item'), str) or not rec['item']:
+        return None
     payload = dict(job=rec['name'], item=rec['item'], result=rec['result'])
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     return dict(version=1, key=key, state='pending', created_at=rec['result']['at'],

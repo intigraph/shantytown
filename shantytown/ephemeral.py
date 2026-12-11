@@ -3614,7 +3614,9 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
             rec["state"] = ENDING
             rec["ended_at"] = now
             from .terminal_reconciliation import request
-            rec['terminal_reconciliation'] = request(rec)
+            outbox = request(rec)
+            if outbox is not None:
+                rec['terminal_reconciliation'] = outbox
             write(root, rec)
     return rec
 
