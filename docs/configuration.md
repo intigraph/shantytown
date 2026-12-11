@@ -710,7 +710,10 @@ the spawn outcome and a short event identifier. An unavailable status read says
 switch. When enabled, `owner` names the protected Quipu owner-map key,
 `directory` names that owner's absolute mini directory, `writable` is a nonempty
 list of exact graph IRIs and `references` is an optional disjoint list of
-same-owner reference graph IRIs. Duplicate members and unsupported settings
+same-owner reference graph IRIs. `merge` accepts `"atomic"` (the default bound
+mini lifecycle) or `"held"` (standalone UNBOUND proposals, with empty references).
+Held mode verifies and retains the final local head without merging or retiring;
+a verified hold does not change the job verdict. Duplicate members and unsupported settings
 refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)
 for custody, receipt verification and rollout gates. Isolated UID jobs refuse
 mini enrollment until protected projection is available.

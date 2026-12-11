@@ -160,6 +160,22 @@ A repeated stop reuses settled evidence. Neither stop nor teardown deletes minis
 Recovery of an unknown or held journal requires controller reconciliation; it
 never automatically retries an uncertain write or abandons a proposal.
 
+For standalone proposal stores, set `merge = "held"` explicitly in
+`[ephemeral.mini]` and leave `references` empty. The owner map must select a
+catalog-free owner. Registration still materializes once; the journal, launch
+ledger and spawn plate record `base = "UNBOUND"`, with no invented home identity
+or cut. The default `merge = "atomic"` continues to require a bound descriptor;
+held mode requires the native standalone descriptor.
+
+On report or terminal stop in held mode, the controller reads status and verifies
+the local identity, head, registry and fence state. It records `held-unbound`,
+retains the mini and includes “merge held: proposals retained in mini <name> at
+head <h>” in the result. The hold leaves the job verdict unchanged. An unverified
+status remains UNKNOWN and blocks the result. No merge, receipt lookup or
+retirement runs in held mode; retirement requires an explicit lead decision.
+Repeated endings reuse the recorded evidence. Tend skips `held-unbound` journals
+and standalone UNBOUND listings without recovery leases, merge or retirement.
+
 This first adapter does **not** enroll isolated UID jobs: it refuses before
 registration until their protected descriptor/file projection is implemented.
 Existing home launches are unchanged. This is source support, not authorization
