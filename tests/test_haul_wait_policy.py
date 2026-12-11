@@ -53,3 +53,30 @@ def test_existing_ci_deferral_is_not_accepted_as_an_idempotent_noop(tmp_path, dr
     with pytest.raises(DeferRefused, match='stay in_progress'):
         dispatcher.defer('item-1', 'external', reason, until=until, dry_run=dry_run)
     assert tracker._path('item-1').read_bytes() == before
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_natural_host_receipt_review_checkpoint(tmp_path, dry_run):
+    tracker = FilesTracker(tmp_path / 'items')
+    tracker.update('item-1', title='work', status='in_progress', assignee='worker')
+    dispatcher = Dispatcher(FilesRegistry(tmp_path / 'crew'), tracker, NullPanes())
+    dispatcher.defer('item-1', 'external',
+                     'Review checkpoint for next natural Mac reconcile receipt',
+                     until='2099-01-01T00:00:00Z', window=True, dry_run=dry_run)
+    assert tracker.get('item-1').status == ('in_progress' if dry_run else 'deferred')
+
+
+@pytest.mark.parametrize('reason, dependency_reason, window', [
+    ('Review checkpoint for CI', '', True),
+    ('Review checkpoint for merge', '', True),
+    ('Pending review checkpoint', '', True),
+    ('Waiting for review checkpoint', '', True),
+    ('Review checkpoint', 'Waiting for review', True),
+    ('Review checkpoint', '', False),
+])
+def test_review_checkpoint_cannot_hide_execution_wait(reason, dependency_reason, window):
+    from shantytown.deferral_waits import refuse_execution_wait
+    from shantytown.deferrals import Condition
+    with pytest.raises(ValueError, match='stay in_progress'):
+        refuse_execution_wait(reason, dependency_reason, Condition('date', '2099-01-01'),
+                              window=window)

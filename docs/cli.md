@@ -565,6 +565,11 @@ external non-CI gates name their event with `blocked:external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
+For a natural host receipt, use a dated reassessment window: `--window --until
+<UTC time>` with reason `Review checkpoint for next natural Mac reconcile receipt`.
+This wakes owner reassessment; it does not assert that the receipt arrived.
+CI or merge references, pending/waiting/blocked prose, and CI/review/merge
+dependency reasons still refuse the checkpoint.
 Capacity holds do not authorize a date defer or repooling; retain the hold and
 ask the lead for ready work.
 
