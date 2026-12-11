@@ -23,6 +23,14 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.41.0](https://github.com/intigraph/shantytown/compare/v0.40.4...v0.41.0) (2026-12-11)
+
+
+### Features
+
+* **hygiene:** add repository coverage and unpushed work sweep ([005fe26](https://github.com/intigraph/shantytown/commit/005fe2658e71676fc0dcc3f1c9098f91f21eb6d8))
+* **hygiene:** detect repository coverage and unpushed work ([#1188](https://github.com/intigraph/shantytown/issues/1188)) ([005fe26](https://github.com/intigraph/shantytown/commit/005fe2658e71676fc0dcc3f1c9098f91f21eb6d8))
+
 ## [0.40.4](https://github.com/intigraph/shantytown/compare/v0.40.3...v0.40.4) (2026-12-11)
 
 

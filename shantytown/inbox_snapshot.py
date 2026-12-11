@@ -40,7 +40,11 @@ def read(server, graph, recipient, legacy_read, timeout, fetch, *, counted=False
             raise result
         return deepcopy(result)
     try:
-        result = _read(server, identity, timeout, fetch)
+        from .seeds_push_read import serves
+        if serves(server, graph):
+            result = _validate(fetch())
+        else:
+            result = _read(server, identity, timeout, fetch)
     except Exception as error:
         unknown = RuntimeError(f'inbox snapshot UNKNOWN: {error}')
         if scope is not None:
