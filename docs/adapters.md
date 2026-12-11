@@ -409,7 +409,10 @@ open another applier or replace the configured primary URL.
 
 When enabled, every Seeds board read that goes through `seeds_plate._query`
 (owner rows, unblocked IDs, inbox counts, windows and markers, schema checks)
-uses the projection and skips the watermark cache. Any refusal is reported on
+uses the projection and skips the watermark cache. The inbox (list, stop) and
+haul active-item snapshots also skip their two `/watermark` fences while the
+projection serves that board, and read live through it instead; a latched
+reader refusal or an explicit primary scope keeps the fence. Any refusal is reported on
 stderr (`st: seeds push read refused (...)`) and that read falls back to the
 existing direct read. A refusal of the reader itself (SDK missing, timed out or
 exiting nonzero) is latched for that board binding for the rest of the
