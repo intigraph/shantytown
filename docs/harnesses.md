@@ -795,3 +795,10 @@ resolved forge credentials still travel only in the execution environment.
 Crew launches export the card role in `SHANTY_TASK` and `QUIPU_TASK`, and
 the card name in `QUIPU_AGENT`. Ephemeral launches use their job kind and item
 as the task label. Child tools inherit these request attribution labels.
+
+The transcript Stop worker drains diagnostics into private `history/worker.log`
+segments. The current segment and `worker.log.1` each hold at most 2 MiB;
+concurrent workers share that budget. Rotation bounds diagnostics during a
+noisy capture, rather than waiting for another stop. An oversized existing
+segment retains only its newest 2 MiB when the next diagnostic arrives.
+Transcript JSONL, manifests and `hook.log` are outside this diagnostic limit.
