@@ -791,3 +791,7 @@ Claude and Codex launch commands replace the launch shell with the agent after
 workspace, account and daemon preparation. This keeps the agent visible as the
 pane foreground process through credential and identity-isolation wrappers;
 resolved forge credentials still travel only in the execution environment.
+
+Crew launches export the card role in `SHANTY_TASK` and `QUIPU_TASK`, and
+the card name in `QUIPU_AGENT`. Ephemeral launches use their job kind and item
+as the task label. Child tools inherit these request attribution labels.
