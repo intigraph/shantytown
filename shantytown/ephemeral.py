@@ -4291,6 +4291,45 @@ def _prompt_clock(root, name: str, since: float | None) -> None:
             write(root, rec)
 
 
+def pressure_reap(root, policy, *, git=_git, usage=None, busy=None) -> list[str]:
+    """Below the disk floor, reap ended jobs' storage oldest-first before queueing.
+
+    2026-12-11 the eph pool took /srv/fleet2 from 224G to 41G free in 1.5h and
+    the floor then queued every spawn until a human reaped 17 ended targets by
+    hand. Only DONE jobs are candidates; cleanup still proves each path idle
+    and never removes a tree holding unsynced work. Stops once space is back."""
+    from . import disk, event_cleanup
+    if disk.read(policy, root, usage=usage).state != disk.LOW:
+        return []
+    ended = sorted((r for r in records(root) if r.get("state") == DONE and r.get("worktree_of")),
+                   key=lambda r: r.get("torn_down_at") or 0)
+    out = []
+    for rec in ended:
+        trees = [p for p in dict.fromkeys(
+            [rec.get("workspace")] + [e.get("workspace") for e in rec.get("worktrees", [])])
+            if p and Path(p).is_dir()]
+        if not trees:
+            continue
+        try:
+            rows = event_cleanup.cleanup(root, rec["name"], trees, trigger="pressure",
+                                         run=git, rec=rec, busy=busy, log=lambda _l: None)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            out.append(f"{rec['name']}: pressure reap unknown: {type(error).__name__}")
+            continue
+        freed = sum(r.get("bytes", 0) for r in rows)
+        with lock(root):
+            current = read(root, rec["name"])
+            if current is not None and current.get("state") == DONE:
+                current.setdefault("pressure_reaps", []).append(
+                    dict(at=time.time(), bytes=freed,
+                         removed=[r["path"] for r in rows if r.get("bytes")]))
+                write(root, current)
+        out.append(f"{rec['name']}: pressure reap freed {freed} bytes")
+        if disk.read(policy, root, usage=usage).state != disk.LOW:
+            break
+    return out
+
+
 def disk_build_caches() -> tuple[str, ...]:
     from . import disk
     return disk.BUILD_CACHES

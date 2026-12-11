@@ -70,14 +70,47 @@ def test_work_is_retained(repo, case):
         assert git('-C', tree, 'stash', 'list')
 
 
-def test_dirty_tree_retains_ignored_derived_output(repo):
-    _, _, tree = repo
+def test_cycle_on_dirty_tree_retains_ignored_derived_output(repo):
+    root, _, tree = repo
     (tree / 'source').write_text('valuable\n')
     (tree / 'build').mkdir()
     (tree / 'build/output').write_text('derived')
-    sweep(repo)
+    c.cleanup(root, 'worker', [tree], trigger='cycle', busy=lambda p: False, log=lambda s: None)
     assert (tree / 'source').read_text() == 'valuable\n'
     assert (tree / 'build').exists()
+
+
+@pytest.mark.parametrize('trigger', ['ephemeral', 'pressure'])
+@pytest.mark.parametrize('case', ['dirty', 'untracked', 'unpushed'])
+def test_job_end_reaps_build_output_but_keeps_held_work(repo, trigger, case):
+    root, primary, tree = repo
+    if case == 'dirty':
+        (tree / 'source').write_text('valuable\n')
+    elif case == 'untracked':
+        (tree / 'new-work').write_text('valuable\n')
+    else:
+        (tree / 'source').write_text('valuable\n')
+        git('-C', tree, 'commit', '-am', 'local-only')
+    for name in ('target', 'node_modules'):
+        (tree / name).mkdir()
+        (tree / name / 'blob').write_bytes(b'x' * 8192)
+    rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger,
+                     busy=lambda p: False, log=lambda s: None)
+    assert tree.is_dir()
+    assert not (tree / 'target').exists() and not (tree / 'node_modules').exists()
+    assert (tree / ('new-work' if case == 'untracked' else 'source')).read_text() == 'valuable\n'
+    assert sum(row['bytes'] for row in rows) >= 2 * 8192
+    assert any(row['reason'].startswith('workspace retained') for row in rows)
+    assert f'trigger="{trigger}"' in c.metrics(root)
+
+
+def test_job_end_keeps_held_build_output_in_use(repo):
+    root, _, tree = repo
+    (tree / 'source').write_text('valuable\n')
+    (tree / 'target').mkdir()
+    (tree / 'target/blob').write_text('in use')
+    c.cleanup(root, 'worker', [tree], trigger='ephemeral', busy=lambda p: None, log=lambda s: None)
+    assert (tree / 'target/blob').read_text() == 'in use'
 
 
 def test_primary_is_retained(repo):
@@ -167,15 +200,25 @@ def test_corrupt_counter_does_not_break_metrics(tmp_path):
     assert ' 0\n' not in c.metrics(tmp_path)
 
 
-def test_ignored_target_kept_warm_and_receipt_persisted(repo):
-    root, _, tree = repo
+def test_cycle_keeps_ignored_target_warm_and_receipt_persisted(repo):
+    root, primary, tree = repo
     (tree / 'target').mkdir()
     (tree / 'target/artifact').write_text('warm')
-    sweep(repo)
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='cycle',
+              busy=lambda p: False, log=lambda s: None)
     assert (tree / 'target/artifact').read_text() == 'warm'
     rows = [json.loads(line) for line in (root / 'cleanup/events.jsonl').read_text().splitlines()]
     assert any(row['reason'] == 'kept warm' for row in rows)
-    assert all(row['owner'] == 'worker' and row['trigger'] == 'ephemeral' for row in rows)
+    assert all(row['owner'] == 'worker' and row['trigger'] == 'cycle' for row in rows)
+
+
+def test_job_end_does_not_keep_its_own_target_warm(repo):
+    root, _, tree = repo
+    (tree / 'target').mkdir()
+    (tree / 'target/artifact').write_text('warm')
+    rows = sweep(repo)
+    assert not tree.exists()
+    assert not any(row['reason'] == 'kept warm' for row in rows)
 
 
 def test_locked_tree_preserves_even_ignored_build_output(repo):

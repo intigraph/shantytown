@@ -714,11 +714,19 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
 
-Teardown that **keeps** a job's worktree because it holds work also removes the
-tree's git-ignored top-level `target/` build cache (never a symlink, never a
-tracked directory); the reap sweep does the same, once, for jobs that ended
-before this landed. The edits and commits are the work; a cargo cache of up to
-8G per tree is not. This runs whether or not a floor is set.
+Teardown that **keeps** a job's worktree because it holds work still removes the
+tree's git-ignored, untracked build output (`target/`, `node_modules/` and the
+other derived directories in [event cleanup](event-cleanup.md); never a symlink,
+never a tracked directory, never output a process still uses). The edits and
+commits are the work; a cargo cache of up to 54G per tree is not. This runs
+whether or not a floor is set.
+
+**Pressure reaping.** Below the floor, before a spawn queues and before each
+drain claim, st reaps ended (`done`) jobs' storage oldest-first through the same
+cleanup: build output goes, clean remote-backed trees are removed, trees holding
+unsynced work stay. It stops as soon as the disk is back above the floor, never
+touches a live job, and appends `{at, bytes, removed}` to the job's
+`pressure_reaps` ledger entry.
 
 The reap sweep also inventories job worktree directories under configured storage
 roots, including orphans with no ledger record. It retains live jobs, panes,

@@ -46,13 +46,18 @@ to infer ownership. For example (all paths must be absolute):
 
 External targets require a real repository and a non-symlink `CACHEDIR.TAG`.
 The newest known target per common Git repository is kept warm by default;
-keeping a target also retains its containing worktree. Keep paths protect both
+keeping a target also retains its containing worktree. A job end (`ephemeral`)
+and a disk-pressure reap (`pressure`) do not keep an ended tree's own in-tree
+target warm, and they remove the tree's ignored, untracked build output
+(`target/`, `node_modules/`, `.venv/`, `__pycache__/`, `dist/`, `build/`) even
+when the tree itself is retained for unsynced work. Locked trees, keep paths and
+output a process still uses are kept. Keep paths protect both
 ancestors and descendants. Do not register paths owned by another agent.
 
 Per-path dispositions (including allocated bytes removed) are appended to
 `cleanup/events.jsonl` under the state root. Counter totals persist in
 `cleanup/bytes.json`; the governor publisher exports
-`st_cleanup_bytes_freed_total{trigger="cycle|ephemeral"}`. Corrupt counters remain
+`st_cleanup_bytes_freed_total{trigger="cycle|ephemeral|pressure"}`. Corrupt counters remain
 UNKNOWN rather than publishing an invented zero. Failed proof or cleanup does
 not prevent the lifecycle transition. No cleanup branch deletes source refs.
 

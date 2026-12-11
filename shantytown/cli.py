@@ -5544,6 +5544,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += render_lead_comments(lead_comments(
             lambda: _tracker(a), req.item,
             [assignee, getattr(lead, "reports_to", None), admin]))
+        _pressure_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
                 workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
@@ -6710,6 +6711,8 @@ def _spawn_drain(a, policy) -> int:
         # Re-read every pass: each launch provisions a worktree, so the drain
         # that filled the disk to its floor must stop there (aegis-xa6w).
         disk_hold = disk_mod.read(policy, a.root).refusal()
+        if disk_hold and _pressure_reap(a, policy):
+            disk_hold = disk_mod.read(policy, a.root).refusal()
         with eph.lock(a.root):
             r = eph.routing(policy)
             ticket, notes = eph.claim_next(a.root, cap=r["cap"], now=time.time(),
@@ -6898,6 +6901,22 @@ def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
         return True
     findings = mini_dispatch.recover(a.root, policy, live=live, report=report, run=run)
     return [mini_dispatch.finding_text(f) for f in findings]
+
+
+def _pressure_reap(a, policy) -> list[str]:
+    """Reclaim ended jobs' storage before the disk floor queues a spawn.
+
+    Outside the ledger lock: cleanup takes it per record, and a queued spawn
+    that could have launched on reclaimable space waited on a human before."""
+    import subprocess
+    from . import ephemeral as eph
+    try:
+        lines = eph.pressure_reap(a.root, policy)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        lines = [f"pressure reap unknown: {type(error).__name__}"]
+    for line in lines:
+        print(f"  disk: {line}", file=sys.stderr)
+    return lines
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
