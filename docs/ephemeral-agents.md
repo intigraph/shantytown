@@ -2585,3 +2585,10 @@ approval prompts, the controller attempts a source WIP commit and draft publicat
 before teardown. A refused or uncertain publication is recorded as such; it is
 not proof of a remote save. Local source and recovery evidence remain subject to
 the existing retention and resume path.
+
+Task labels use hyphens because the client drops labels containing colons.
+Job launches export `SHANTY_TASK` and `QUIPU_TASK` as `eph-<kind>-<item>`
+when an item is available, or `eph-<kind>` for records without an item,
+plus `QUIPU_AGENT` as the job principal. The Seeds client reads `QUIPU_TASK`
+and `QUIPU_AGENT` for `X-Quipu-Task` and `X-Quipu-Agent`, and supplies its own
+`X-Quipu-Client: seeds/<command>` category. These labels grant no authority.
