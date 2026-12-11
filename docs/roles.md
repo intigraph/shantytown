@@ -58,6 +58,9 @@ worker to resume gated work until the gate lapses or is removed. Unreadable or
 unsupported blocker metadata does not prove readiness. The native readiness
 projection reads this metadata within its existing candidate and response bounds;
 ledgers over 64 KiB remain held for an explicit owner disposition.
+An explicit `blocked:external` label also excludes work from automatic haul
+selection even without a structured defer. The item retains its owner and status;
+remove the label when the named event is satisfied to make it selectable again.
 
 ## Why this exists — the thing it fixes
 

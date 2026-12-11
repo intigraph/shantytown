@@ -477,7 +477,8 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
         # it must stay on the coordinator's feedable free list rather than read
         # as self-feeding (aegis-2og7d) — the same reasoning as messages above.
         if (is_deploy_operation(b) or not assignee or is_board_message(b.get("title", ""))
-                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))):
+                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))
+                or is_unfeedable(b.get("title", ""), b.get("labels"))):
             continue
         name = assignee.split("/")[-1]
         if not name:
