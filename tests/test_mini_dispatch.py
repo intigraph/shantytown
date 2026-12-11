@@ -177,7 +177,8 @@ def test_home_environment_removes_selectors_without_mutating_parent():
     assert env['SD_MINI'] == 'foreign.db'
 
 
-def test_spawn_publishes_binding_before_launch(store, monkeypatch):
+@pytest.mark.parametrize('held', [False, True])
+def test_spawn_publishes_binding_before_launch(store, monkeypatch, held):
     from shantytown import cli, ephemeral, plate_publish
     from test_ephemeral import _st
     root, panes, launched = store
@@ -185,7 +186,12 @@ def test_spawn_publishes_binding_before_launch(store, monkeypatch):
         stream.write('\n[ephemeral.mini]\nenabled = true\nowner = "fixture-owner"\n'
                      'directory = "/private/minis"\nwritable = ["urn:renamed:board"]\n'
                      'references = ["urn:renamed:reference"]\n')
-    native = Native()
+    native = UnboundNative() if held else Native()
+    if held:
+        config = (root / 'shantytown.toml').read_text()
+        config = config.replace('references = ["urn:renamed:reference"]',
+                                'references = []\nmerge = "held"')
+        (root / 'shantytown.toml').write_text(config)
     enroll = mini.enroll
     def enrolled(root, rec, policy):
         native.descriptor['fork_name'] = rec['name']
@@ -195,6 +201,9 @@ def test_spawn_publishes_binding_before_launch(store, monkeypatch):
     (rec,) = ephemeral.records(root)
     data = json.loads(plate_publish.plate_path(root, rec['name']).read_text())
     assert data['mini']['identity'] == identity('mini')
+    if held:
+        assert data['mini']['base'] == 'UNBOUND'
+    assert [c[0] for c in native.calls] == ['register']
     assert launched
 
 
