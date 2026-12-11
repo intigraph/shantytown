@@ -114,14 +114,37 @@ def test_section_is_static_prefix_matched_and_usage_errors_are_two(tmp_path):
         assert result.returncode == 2
 
 
-def test_unreachable_registry_is_named_without_falling_back(tmp_path):
+def test_unreachable_registry_is_named_without_falling_back(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from shantytown.quipu import QuipuRegistry, QuipuUnreachable
+
     store = world(tmp_path)
-    (store / "shantytown.toml").write_text(
-        '[env]\nQUIPU_SERVER = "http://127.0.0.1:1"\nSHANTY_ONTO_NS = "https://example.test/crew/"\n')
-    v = value(run(tmp_path, ["--root", str(store), "--registry", "quipu", "prime", "--json"]))
-    assert v["live"]["status"] == "unreachable", v
-    assert v["live"]["summary"]["anchor"] is None, "fell back to available files card"
-    assert v["status"] == "degraded"
+    calls = []
+
+    def unreachable(self):
+        calls.append(self)
+        raise QuipuUnreachable("fixture registry unavailable")
+
+    # A real connection refusal raced the probe deadline on loaded runners.
+    # Exercise the worker's error protocol directly; deadline handling has its
+    # own slow-child control below and must not decide this failure's status.
+    monkeypatch.setattr("shantytown.actor_identity.authenticated_actor", lambda: None)
+    monkeypatch.setenv("SHANTY_ONTO_NS", "https://example.test/crew/")
+    monkeypatch.setattr(QuipuRegistry, "all", unreachable)
+    payload = {"root": str(store), "registry": "quipu", "backend": "files",
+               "repo": None, "me": "worker"}
+    output = io.BytesIO()
+    monkeypatch.setattr(prime.sys, "stdin", SimpleNamespace(
+        buffer=io.BytesIO(json.dumps(payload).encode())))
+    monkeypatch.setattr(prime.sys, "stdout", SimpleNamespace(buffer=output))
+    assert prime._worker() == 0
+    live = json.loads(output.getvalue())
+    assert len(calls) == 1, live
+    assert live["status"] == "unreachable", live
+    assert live["reason"] == "QuipuUnreachable"
+    assert live["summary"]["anchor"] is None, "fell back to available files card"
+    assert live["summary"]["crew"] is None
 
 
 def test_live_config_error_is_not_clean_empty_state(tmp_path):
@@ -249,42 +272,60 @@ def test_actual_cli_times_out_a_slow_registry(tmp_path):
     import socket
     import threading
     store = world(tmp_path)
-    release = threading.Event()
+    stop = threading.Event()
     requested = threading.Event()
+    held = []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        listener.settimeout(2)
+        listener.settimeout(0.2)
         port = listener.getsockname()[1]
         (store / "shantytown.toml").write_text(
             f'[env]\nQUIPU_SERVER = "http://127.0.0.1:{port}"\n'
             'SHANTY_ONTO_NS = "https://example.test/crew/"\n')
 
         def slow():
-            try:
-                conn, _ = listener.accept()
-                with conn:
+            # Hold every request open without answering, so each CLI attempt
+            # meets a registry that never replies.
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                held.append(conn)
+                try:
+                    conn.settimeout(2)
                     conn.recv(8192)
-                    requested.set()
-                    # A fixed sleep raced interpreter startup on loaded runners.
-                    release.wait(10)
-            except OSError:
-                pass
+                except OSError:
+                    pass
+                requested.set()
 
         thread = threading.Thread(target=slow, daemon=True)
         thread.start()
         try:
-            # run() bounds the complete CLI to five seconds, including startup;
-            # elapsed_ms checks the probe's own tighter deadline separately.
-            result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
-                                           "prime", "--json"]))
+            # The probe deadline includes worker interpreter startup. On a loaded
+            # runner one attempt can spend that whole deadline before connecting,
+            # which still times out but proves nothing about the registry, so
+            # retry a bounded number of times and require that one attempt
+            # reached the blocked registry.
+            for _ in range(3):
+                # run() bounds the complete CLI to five seconds, including startup;
+                # elapsed_ms checks the probe's own tighter deadline separately.
+                result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
+                                               "prime", "--json"]))
+                assert result["live"]["status"] == "partial", result
+                assert result["live"]["elapsed_ms"] < 1000
+                assert result["live"]["summary"]["crew"] is None
+                if requested.is_set():
+                    break
             assert requested.is_set(), "control must reach the blocked registry"
-            assert result["live"]["status"] == "partial", result
-            assert result["live"]["elapsed_ms"] < 1000
-            assert result["live"]["summary"]["crew"] is None
         finally:
-            release.set()
+            stop.set()
             thread.join(timeout=2)
+            for conn in held:
+                conn.close()
 
 
 

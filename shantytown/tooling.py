@@ -129,8 +129,10 @@ def load(root, *, last_good=False) -> Manifest | None:
         identity = hashlib.sha256(json.dumps(selectors).encode()).hexdigest()
         cache = Path(root) / "config-source" / f"tooling-{identity}.json"
     try:
-        client = (QuipuRegistry(root=root, client_label="shantytown-tooling", timeout=1.0)
-                  if last_good else QuipuRegistry(root=root, client_label="shantytown-tooling"))
+        client = (QuipuRegistry(root=root, client_label="shantytown-tooling", timeout=1.0,
+                                read_operation="reconcile")
+                  if last_good else QuipuRegistry(root=root, client_label="shantytown-tooling",
+                                                 read_operation="reconcile"))
         rows = client._query_answer(f"SELECT ?value WHERE {{ <{entity}> <{VALUE}> ?value }}").exact()
     except (CouldNotLook, PartialAnswer, QuipuQueryRejected):
         if cache is not None:

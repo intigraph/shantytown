@@ -259,6 +259,8 @@ def make_harness(base):
             env.update(SHANTY_AGENT=card.name, BOBBIN_ROLE=card.role,
                        BEADS_ACTOR=card.name, SEEDS_ACTOR=card.name,
                        ST_ROLES=','.join(card.effective_roles()))
+            from .task_attribution import environment as attribution_environment
+            env.update(attribution_environment(card, root))
             if root:
                 env['SHANTY_AGY_RECEIPT'] = str(receipt_path(root, card.name).resolve())
                 env['SHANTY_ROOT'] = str(Path(root).resolve())

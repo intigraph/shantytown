@@ -20,7 +20,7 @@ SURFACE: dict[str, tuple[str, ...] | None] = {
     "fleet": ("start", "tend", "roles", "init", "hold", "window", "dashboard",
               "watch"),
     "repo": ("worktree", "push", "context", "pr"),
-    "ops": ("doctor", "provision", "subscribe", "hooks", "help"),
+    "ops": ("hygiene", "doctor", "provision", "subscribe", "hooks", "help"),
 }
 
 #: leaf -> its group. Every key here is ALSO an old top-level spelling, aliased

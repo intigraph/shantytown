@@ -23,7 +23,7 @@ def test_tool_child_gets_card_actor_instead_of_inherited_actor(tmp_path, program
         "import json, os, pathlib\n"
         f"pathlib.Path({str(result)!r}).write_text(json.dumps("
         "{key: os.environ.get(key) for key in "
-        "('SHANTY_AGENT', 'BEADS_ACTOR', 'SEEDS_ACTOR')}))\n"
+        "('SHANTY_AGENT', 'BEADS_ACTOR', 'SEEDS_ACTOR', 'SHANTY_TASK', 'QUIPU_TASK', 'QUIPU_AGENT')}))\n"
     )
     tool.chmod(0o700)
     harness = bindir / program
@@ -36,9 +36,11 @@ def test_tool_child_gets_card_actor_instead_of_inherited_actor(tmp_path, program
     subprocess.run(["/bin/sh", "-c", launch], check=True, env={
         "HOME": str(home), "PATH": str(bindir) + os.pathsep + os.defpath,
         "SHANTY_AGENT": "other-card", "BEADS_ACTOR": "other-card",
-        "SEEDS_ACTOR": "other-card",
+        "SEEDS_ACTOR": "other-card", "SHANTY_TASK": "other-task",
+        "QUIPU_TASK": "other-task", "QUIPU_AGENT": "other-card",
     })
     assert json.loads(result.read_text()) == {
         "SHANTY_AGENT": "writer", "BEADS_ACTOR": "writer",
-        "SEEDS_ACTOR": "writer",
+        "SEEDS_ACTOR": "writer", "SHANTY_TASK": "worker",
+        "QUIPU_TASK": "worker", "QUIPU_AGENT": "writer",
     }

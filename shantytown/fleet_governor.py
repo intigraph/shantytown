@@ -381,6 +381,9 @@ def snapshot(host, governors, agents, *, now=None, hosts=None, admission_owner=N
     if hosts is not None:
         value['hosts'] = sorted(hosts)
     if root is not None:
+        from . import ephemeral
+        value['dream_jobs'] = [dict(item=j.get('item'), work_class='dream')
+                               for j in ephemeral.live(root) if j.get('work_class') == 'dream']
         value['admission_lock_warning'] = admission_hold_warning(root)
     value['admission_owner'] = admission_owner or (host if not hosts or len(hosts) == 1 else None)
     return value

@@ -138,6 +138,7 @@ st repo                       a shared project repo
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
 st ops                        the installation
+  hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
   provision [agent]           register Quipu tooling for local crew without launching
     --instruction-report     compare composed graph instructions and tooling bytes without provisioning
@@ -504,7 +505,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty. Eight verbs at the top level and forty-two grouped commands under five groups
+Fifty-one. Eight verbs at the top level and forty-three grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -564,6 +565,11 @@ external non-CI gates name their event with `blocked:external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
+For a natural host receipt, use a dated reassessment window: `--window --until
+<UTC time>` with reason `Review checkpoint for next natural Mac reconcile receipt`.
+This wakes owner reassessment; it does not assert that the receipt arrived.
+CI or merge references, pending/waiting/blocked prose, and CI/review/merge
+dependency reasons still refuse the checkpoint.
 Capacity holds do not authorize a date defer or repooling; retain the hold and
 ask the lead for ready work.
 
@@ -895,6 +901,31 @@ priority; no setting is added to crew panes or shell profiles.
 
 ## What's deliberately absent
 
+- With the native message store, listing and internal unread checks share a local
+  snapshot keyed by server, graph, recipient, legacy-read setting and the store's
+  watermark. Each list first reads a fresh watermark; an unchanged snapshot costs
+  exactly one remote request when legacy reads are disabled, independent of message
+  count. With legacy reads enabled, page listings retain a separate counted, bounded
+  legacy read so large legacy queues do not exceed the metadata budget. Counts
+  likewise use the bounded legacy counter plus the cached native message count. Snapshots
+  expire after 60 seconds so time-based message expiry is revisited even without a write.
+  A miss retains the existing SDK reads and adds a before/after watermark fence;
+  it is not yet a bounded two-request view. An unreadable watermark disables
+  reuse and performs the original full read without publishing a snapshot.
+  HTTP/quota refusals and moving reads retain UNKNOWN; a failed full read
+  remains UNKNOWN and never becomes a cached empty inbox.
+  Stop and haul commands share one observation per recipient across their inbox
+  consumers, including failures. Local writes invalidate that command observation.
+  The counting test models two consumers at 60 stops/hour: previously 120 inbox
+  observations/hour, now 60 watermark requests/hour on unchanged snapshots.
+  This is a synthetic rate, not a production measurement. Durable sends retain
+  their single SDK send; named acknowledgments retain exact ownership reads plus
+  the SDK mark-read call. Their internal server call budgets are unchanged.
+  The status-bar `--count` TTL cache remains separate.
+- Codex haul continuation backoff is keyed by anchor and item revision. During
+  backoff, a lightweight revision probe replaces full active-item hydration.
+  A revision change resets the delay; missing or unreadable revision evidence
+  falls through to the normal read. Session ceilings still take precedence.
 - **`st inbox` is thin, not a bus.** The default send is still one line — a tmux send-keys to an
   agent's pane. `-d/--durable` adds a *store*, and only a store: the inbox is three methods
   (deliver / unread / mark_read), with no queue, no threads, no routing, no retry, and no delivery
@@ -931,9 +962,41 @@ refuse the launch instead of silently switching forges. An available checkout's
 origin takes precedence.
 Review and task jobs use controller-bound
 `st agent spawn --read` PR, diff, commits, combined-status, comment, review and commit reads against the configured
-`SHANTY_FORGEJO_URL`; Forgejo action-run and log discovery remains unadmitted.
+`SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
+identities through repository-scoped head-SHA lookup, bounded task pagination and
+fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
 status. The helper retains review, holds and serialization policy. This never
 arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
 exact-main CI verification remains a handoff.
+
+Publication preflight fetches the remote base before scanning unpublished commits,
+so stale local base branches do not make already published history part of the scan.
+Launch refresh uses the remote default branch explicitly when a workspace branch
+has no upstream; updates still require a fast-forward and preserve local work.
+
+Active haul fields also share a watermark-certified snapshot across stops, scoped
+by server, board, owner and `ST_*` read settings, with a 60-second expiry. An
+unchanged stop reads one fresh watermark and reuses the fields; a changed store,
+watermark, owner or settings refreshes the complete owner projection. Dependency
+and external-gate readiness still run on every pass. Unreadable observations
+never serve cached rows. `ST_SEEDS_READ_CACHE=0` disables this acceleration.
+Codex continuation backoff is keyed by the anchor and its native item revision.
+A revision change resets the delay; a missing or unreadable revision permits the
+prompt. The existing field projection supplies the revision without an SDK item
+`show`. The fake-store regression models three identical stops: three active-field
+projection calls without acceleration become one initial call plus two cache hits;
+all three readiness checks remain. These counts do not establish production rates.
+The isolated native-store control keeps the underlying query caches enabled in
+both cases: three warm stops cost six observed wire requests (three watermark,
+three change-feed) before this field cache, and three watermark requests after it.
+This local measurement excludes initialization and does not establish fleet-wide
+request rates or the one-hour acceptance target.
+
+
+Ephemeral spawn readiness overrides accept a nonempty reason:
+`--despite-credential`, `--despite-publication`, `--despite-governor`, and
+`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+for the checked declarations, UNKNOWN results, retained boundaries and ledger
+attribution. An override changes readiness admission, not the job's authority.

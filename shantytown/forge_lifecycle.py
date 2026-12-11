@@ -9,15 +9,16 @@ from .pr_preflight import ForgejoAPI
 from .deployment_values import forge_value
 
 
-def api(rec, github):
+def api(rec, github, *, environ=None):
     if rec.get('forge', 'github') == 'github':
         return github
     if rec.get('forge') != 'forgejo':
         raise eph.Refused('unknown job forge')
-    host = urlsplit(forge_value('URL', os.environ)).hostname
+    env = os.environ if environ is None else environ
+    host = urlsplit(forge_value('URL', env)).hostname
     if not host:
         raise eph.Refused('forge lifecycle requires SHANTY_FORGE_URL')
-    return ForgejoAPI(host)
+    return ForgejoAPI(host, environ=env)
 
 
 def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
@@ -39,7 +40,9 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
     argv = [str(helper), 'merge', '--forge', 'forgejo', '--repo', repo,
             '--pr', str(pr), '--expected-head', head]
     if dry_run:
-        return 'preview', f'would land forge {repo}#{pr}@{head} through pr-risk'
+        # The drain admits only dry-run among preview states; any other name
+        # made every Forgejo landing preview look like a refusal.
+        return 'dry-run', f'would land forge {repo}#{pr}@{head} through pr-risk'
     result = run([*argv, '--execute'], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise eph.Refused('forge native landing refused or UNKNOWN; inspect helper result')

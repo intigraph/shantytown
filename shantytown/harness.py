@@ -510,6 +510,8 @@ class ClaudeHarness:
         # all three legs of that bead are closed. This one is the belt, not the detector.
         from .runtime import _settings_env
         credential_options, credential_env = _crew_launch_identity(card, root)
+        from .task_attribution import shell as attribution_shell
+        attribution_env = attribution_shell(card, root)
         carried_env = "".join(
             f"{key}={shlex.quote(value)} "
             for key, value in _settings_env(card.role, root).items()
@@ -542,7 +544,7 @@ class ClaudeHarness:
         # Isolation introduces a noninteractive shell: replace it after setup so
         # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"exec env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
@@ -1048,6 +1050,8 @@ class CodexHarness:
         # CLI command_environment's temporary exports end before tmux executes.
         from .runtime import _settings_env
         credential_options, credential_env = _crew_launch_identity(card, root)
+        from .task_attribution import shell as attribution_shell
+        attribution_env = attribution_shell(card, root)
         carried_env = "".join(
             f"{key}={shlex.quote(value)} "
             for key, value in _settings_env(card.role, root).items()
@@ -1076,7 +1080,7 @@ class CodexHarness:
         physical_env = (f"{physical_host_env}={shlex.quote(physical_host)} "
                         f"QUIPU_HOST={shlex.quote(quipu_host)} ")
         identity_env = (
-            f"{carried_env}{credential_env}{root_env}{physical_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"{carried_env}{credential_env}{attribution_env}{root_env}{physical_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
         )
         # --dangerously-bypass-hook-trust IS A DEFAULT HERE, and it is the one

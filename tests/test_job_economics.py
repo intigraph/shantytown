@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from shantytown.job_economics import read_ledger, render, summarize
+from shantytown.job_economics import read_ledger, render, summarize, text
 
 
 def record(name, cause='report', verdict='done', **extra):
@@ -137,3 +137,125 @@ def test_exhaustion_bounds_and_per_job_observations():
     assert live['wall_minutes'] is None
     assert live['tokens'] is None
     assert 'Per-job observations' in render(snapshot)
+
+
+def test_per_job_instrumentation_and_legacy_unknown():
+    rows = [record('observed', first_commit_at=120, terminal_turns=4,
+                   delivery={'state': 'verified'}), record('legacy')]
+    snapshot = summarize(rows, 0, 1000, now=1000)
+    observed, legacy = snapshot['attempts']
+    assert observed['first_commit_at'] == 120
+    assert observed['terminal_turns'] == 4 and observed['delivery'] == 'verified'
+    assert legacy['first_commit_at'] is None and legacy['terminal_turns'] is None
+    assert legacy['tokens'] is None and legacy['delivery'] == 'unknown'
+    assert 'first_commit_at' in render(snapshot)
+
+
+def test_json_command_prints_window_outcomes(tmp_path, monkeypatch, capsys):
+    from shantytown import job_economics
+    (tmp_path/'eph-task-a.json').write_text(json.dumps(record('eph-task-a')))
+    monkeypatch.setattr('sys.argv', ['job_economics', str(tmp_path),
+                        '1970-01-01T00:00:00Z', '1970-01-02T00:00:00Z', '--json'])
+    job_economics.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result['outcome_mix'] == {'verdict': 1}
+    assert result['attempts'][0]['first_commit_at'] is None
+
+
+def test_text_report_counts_unknown_fields_and_never_as_zero():
+    """n27d.8.1: the window report prints the outcome mix and the coverage of
+    first_commit_at, terminal_turns (with source) and tokens; missing is UNKNOWN."""
+    records = [
+        record('a', first_commit_at=130, terminal_turns=4, terminal_turns_source='transcript',
+               delivery=dict(state='verified'), usage=dict(state='known', totals=dict(total_tokens=1000))),
+        record('b', verdict='blocked', terminal_turns=2, terminal_turns_source='stop_hook',
+               delivery=dict(state='verified'), usage=dict(state='unknown')),
+        record('c', cause='launch failed', delivery=dict(state='failed')),
+    ]
+    out = text(summarize(records, 0, 86400, now=86400, baselines=[]))
+    assert 'jobs 3 (terminal 3, live 0)' in out
+    assert 'outcomes: launch failed 1, verdict 2' in out
+    assert 'verdicts: blocked 1, done 1' in out
+    assert 'delivery: failed 1, verified 2' in out
+    assert 'first_commit_at: 1/3 observed, 2 UNKNOWN or no commit' in out
+    assert 'terminal_turns: 2/3 observed (stop_hook 1, transcript 1); median 2, 1 UNKNOWN' in out
+    assert 'tokens: 1/3 known; median 1,000, total 1,000, 2 UNKNOWN' in out
+
+
+def test_window_reader_keeps_half_open_cohort_after_large_irrelevant_history(tmp_path, monkeypatch, capsys):
+    from shantytown import job_economics as economics
+    monkeypatch.setattr(economics, 'MAX_TOTAL', 1200)
+    for i in range(12):
+        name = f'eph-task-old-{i}'
+        (tmp_path / f'{name}.json').write_text(json.dumps(record(name, padding='x' * 200) | {'spawned_at': 1}))
+    for name, spawned in [('start', 100), ('inside', 199), ('end', 200)]:
+        name = 'eph-task-' + name
+        (tmp_path / f'{name}.json').write_text(json.dumps(record(name) | {'spawned_at': spawned}))
+    rows, errors, digest = read_ledger(tmp_path, start=100, end=200)
+    assert {r['name'] for r in rows} == {'eph-task-start', 'eph-task-inside'}
+    assert errors == {}
+    assert len(digest) == 64
+    monkeypatch.setattr('sys.argv', ['job_economics', str(tmp_path),
+                        '1970-01-01T00:01:40Z', '1970-01-01T00:03:20Z', '--json'])
+    economics.main()
+    snapshot = json.loads(capsys.readouterr().out)
+    assert snapshot['coverage_errors'] == {}
+    assert snapshot['retained_records'] == 2
+    assert {a['name'] for a in snapshot['attempts']} == {'eph-task-start', 'eph-task-inside'}
+
+
+def test_window_reader_still_reports_unclassifiable_records_and_cohort_bounds(tmp_path, monkeypatch):
+    from shantytown import job_economics as economics
+    for name, raw in [('broken', '{'), ('missing-time', json.dumps({'name': 'eph-task-missing-time'}))]:
+        (tmp_path / f'eph-task-{name}.json').write_text(raw)
+    name = 'eph-task-valid'
+    (tmp_path / f'{name}.json').write_text(json.dumps(record(name)))
+    rows, errors, _ = read_ledger(tmp_path, start=100, end=200)
+    assert len(rows) == 1
+    assert sum(errors.values()) == 2
+    monkeypatch.setattr(economics, 'MAX_TOTAL', 1)
+    rows, errors, _ = read_ledger(tmp_path, start=100, end=200)
+    assert not rows
+    assert errors['byte bound reached'] == 1
+
+
+def test_text_command_exposes_incomplete_coverage_and_each_cohort(tmp_path, monkeypatch, capsys):
+    from shantytown import job_economics as economics
+    for name, fields in [('known', {'usage': {'state': 'known', 'totals': {'total_tokens': 0}}}),
+                         ('unknown', {}), ('other', {'model': 'other'})]:
+        name = 'eph-task-' + name
+        (tmp_path / f'{name}.json').write_text(json.dumps(record(name, **fields)))
+    (tmp_path / 'eph-task-corrupt.json').write_text('{')
+    monkeypatch.setattr('sys.argv', ['job_economics', str(tmp_path),
+                        '1970-01-01T00:01:40Z', '1970-01-01T00:03:20Z', '--text'])
+    economics.main()
+    out = capsys.readouterr().out
+    assert 'coverage_errors:' in out and 'unreadable or invalid record' in out
+    assert 'PARTIAL' in out
+    assert 'tokens: 1/3 known' in out
+    assert 'tokens 1/2' in out and 'tokens 0/1' in out
+
+
+def test_text_never_treats_missing_reader_coverage_as_complete():
+    snapshot = summarize([], 0, 1000, now=1000)
+    assert 'coverage_errors: UNKNOWN' in text(snapshot)
+    snapshot['coverage_errors'] = {}
+    assert 'coverage_errors: none' in text(snapshot)
+
+
+@pytest.mark.parametrize('bounds', [(100, None), (None, 200), (100, 100), (float('nan'), 200)])
+def test_reader_refuses_partial_or_invalid_windows(tmp_path, bounds):
+    with pytest.raises(ValueError):
+        read_ledger(tmp_path, start=bounds[0], end=bounds[1])
+
+
+def test_window_reader_keeps_per_record_limit_even_for_outside_history(tmp_path, monkeypatch):
+    from shantytown import job_economics as economics
+    monkeypatch.setattr(economics, 'MAX_BYTES', 200)
+    name = 'eph-task-oversize'
+    (tmp_path / f'{name}.json').write_text(json.dumps(record(name, padding='x' * 250) | {'spawned_at': 0}))
+    rows, errors, _ = read_ledger(tmp_path, start=100, end=200)
+    assert not rows and errors == {'unreadable or invalid record': 1}
+    snapshot = summarize(rows, 100, 200, now=1000)
+    snapshot['coverage_errors'] = errors
+    assert 'PARTIAL' in text(snapshot)

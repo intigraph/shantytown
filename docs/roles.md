@@ -58,6 +58,9 @@ worker to resume gated work until the gate lapses or is removed. Unreadable or
 unsupported blocker metadata does not prove readiness. The native readiness
 projection reads this metadata within its existing candidate and response bounds;
 ledgers over 64 KiB remain held for an explicit owner disposition.
+An explicit `blocked:external` label also excludes work from automatic haul
+selection even without a structured defer. The item retains its owner and status;
+remove the label when the named event is satisfied to make it selectable again.
 
 ## Why this exists — the thing it fixes
 
@@ -112,6 +115,10 @@ So something looks. A `PreToolUse` hook runs before every **acting** tool call (
 | hook empty, agent acting | **warn the agent**, in its own context, at most once per 5 min |
 | still empty after 12 acting calls **and** 10 minutes | **escalate once** to `reports_to` (`route_stop` picks it) |
 | something lands on the hook | the record **resets** — a later stretch gets the full ladder again |
+
+For ephemeral jobs, an item bound to an active spawn receipt also counts as work on the hook,
+even when the item's assignee remains the lead. Finished or unbound jobs still use the ordinary
+assignment check; unreadable spawn receipts leave the verdict unknown and silent.
 
 Four rules make it a governance signal rather than noise:
 

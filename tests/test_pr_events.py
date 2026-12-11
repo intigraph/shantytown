@@ -952,3 +952,17 @@ def test_unrelated_auto_merge_refusal_does_not_recruit_review(store, tmp_path, m
     path = _write(tmp_path / "ev.jsonl", _ev(job="auto-merge", reason="review-satisfied"))
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
     assert not launched and not eph.tickets(root)
+
+
+@pytest.mark.parametrize('enabled,dry_run,want', [(False, False, 0), (True, False, 1), (True, True, 0)])
+def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enabled, dry_run, want):
+    from shantytown import ci_red_notify
+    root, _, _ = store
+    calls = []
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: lambda path: {'state': 'open', 'head': {'sha': HEAD}})
+    monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(args))
+    if enabled:
+        monkeypatch.setenv('SHANTY_CI_RED_NOTIFY', 'true')
+    events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
+    _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
+    assert len(calls) == want

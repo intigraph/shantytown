@@ -123,6 +123,9 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     from test_pr_auto_merge import Forge
     native = Forge()
     native.info.update(forge(3))
+    # The legacy enqueue fixture omits repository identity; native auto-merge
+    # needs it to prove this approval targets an in-repository head.
+    native.info["head"]["repo"] = {"full_name": "o/n"}
     native.info["base"]["ref"] = "main"
     native.info["base"]["sha"] = "c" * 40
     native.node.update(id=native.info['node_id'], number=3)
@@ -149,7 +152,10 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
         assert eph.records(root) == []
         return
     root, rec = _attended_review(store, monkeypatch)
-    if fault != 'off': assert rec['head'] == HEAD
+    if fault == 'off':
+        assert not rec.get('head')
+    else:
+        assert rec['head'] == HEAD
     shared_mode = root.stat().st_mode
     # The CLI writes at the current clock. Keep this pre-existing review older,
     # so exact-record read-back does not correctly reject it as superseded.
@@ -181,7 +187,10 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     assert final['state'] == eph.ENDING and final['result']['verdict'] == 'approve'
     assert root.stat().st_mode == shared_mode
     # Signer trust is advisory for an exact-head internal non-author approval.
-    assert bool(native.calls) is (fault in (None, 'off', 'unsigned')), errors
-    if fault in (None, 'off', 'unsigned'):
+    # Disabling enqueue leaves this legacy spawn unbound, so it cannot arm.
+    assert bool(native.calls) is (fault in (None, 'unsigned')), errors
+    if fault in (None, 'unsigned'):
         assert '--auto' in native.calls[0]
         assert 'auto-merge enabled' in final['result']['summary']
+    if fault == 'off':
+        assert 'non-author exact-head review job is unproved' in final['result']['summary']

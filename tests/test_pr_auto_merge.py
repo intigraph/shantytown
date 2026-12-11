@@ -23,7 +23,8 @@ def no_open_prs(path):
 class Forge:
     def __init__(self):
         self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
-                         base={'ref': 'main', 'sha': 'c'*40}, head={'sha': HEAD}, user={'login': 'author'},
+                         base={'ref': 'main', 'sha': 'c'*40, 'repo': {'full_name': 'o/n'}},
+                         head={'sha': HEAD, 'repo': {'full_name': 'o/n'}}, user={'login': 'author'},
                          changed_files=1, labels=[])
         self.changed = [{'filename': 'src/lib.rs', 'status': 'modified'}]
         self.settings = {"allow_auto_merge": True}
@@ -433,7 +434,7 @@ def test_ordinary_branches_retain_cx2_admission(branch):
     assert len(f.calls) == 1
 
 
-@pytest.mark.parametrize("fault", [None, "author", "unknown-author", "head", "external", "hold", "veto", "signed-veto"])
+@pytest.mark.parametrize("fault", [None, "author", "unknown-author", "head", "external", "fork", "missing-head", "hold", "veto", "signed-veto"])
 def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, tmp_path, fault):
     from shantytown import gate_verdict as gv
     f = Forge()
@@ -447,6 +448,8 @@ def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, t
     if fault == "author": job["name"] = "author-agent"
     if fault == "head": f.info["head"]["sha"] = "b" * 40
     if fault == "external": f.info["author_association"] = "NONE"
+    if fault == "fork": f.info["head"]["repo"]["full_name"] = "outside/n"
+    if fault == "missing-head": job.pop("head")
     if fault == "hold": f.info["labels"] = [{"name": "hold"}]
     if fault == "veto": f.reviews = [{"state": "CHANGES_REQUESTED", "user": {"login": "peer"}}]
     if fault == "signed-veto": proof["blocking"] = ["changes"]
@@ -1038,3 +1041,31 @@ def test_review_event_disarms_before_review_admission(store, tmp_path, monkeypat
         assert rc == cli.OK
         assert launched
         assert f.node["autoMergeRequest"] is None
+
+
+def test_trust_root_registration_refusal_still_arms_attended_approval(monkeypatch, tmp_path):
+    from test_gate_verdict import FakeQuipu, GRAPH, SEED, SIGNER, _record
+    from shantytown import gate_verdict as gv
+
+    f, q = Forge(), FakeQuipu()
+    verified = []
+    def unchained(payload):
+        verified.append(payload)
+        return {'trusted': False, 'signature_valid': True,
+                'untrusted_reason': 'registration-not-chained-to-trust-root'}
+    q.verify = unchained
+    monkeypatch.setattr(cli, '_spawn_verdict_policy', lambda a: (
+        SimpleNamespace(verdict_graph=GRAPH), None))
+    monkeypatch.setattr(gv, 'trusted_signers', lambda: {SIGNER: gv.public_key(SEED).hex()})
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id='PR_1', agent='author-agent')
+    record = _record(pr=7, pr_node='PR_1', author_agent='author-agent')
+    gv.write(record, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    a = SimpleNamespace(root=tmp_path, dry_run=False)
+    proof = cli._spawn_verdict_approval(a, 'o/n', 7, 'PR_1', HEAD, quipu=q)
+    assert not proof['approved']
+    assert 'registration-not-chained-to-trust-root' in proof['ignored'][0]['why']
+    job = dict(job='review', repo='o/n', pr=7, name=record.by, head=HEAD)
+    assert cli._spawn_auto_merge(a, 'o/n', 7, HEAD, gh=f.gh, run=f.run,
+        review_job=job, quipu=q, review_reader=lambda *a, **k: [{'mode': 'non-author'}])[0] == 'auto-merge'
+    assert len(verified) == 2 and len(f.calls) == 1
+    assert f.node['autoMergeRequest'] is not None

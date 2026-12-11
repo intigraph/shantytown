@@ -42,6 +42,14 @@ watcher that itself died visible. Arming (a timer on each host) is the deploymen
 
 ## Scheduled supervision: state changes and mechanical deferrals
 
+Within one `st fleet tend` pass, identical bounded candidate-readiness queries
+share an in-memory observation (at most 64 entries and 1 MiB). The store proof,
+full query, timeout and declared read identity must match. Readiness conditions
+are still evaluated at the current time. Writes invalidate these observations;
+errors and incomplete responses cannot become successful empty reads. The next
+pass starts fresh. Claim, admission, CAS, recovery-generation and executor
+observations remain outside this reuse. Revert the source change to roll back.
+
 `st fleet watch` sends one local DOWN notification per outage and one recovery
 notification. A steady outage does not generate hourly reminders. `--alert-every`
 now controls retries of failed DOWN and recovery delivery. Recovery observation

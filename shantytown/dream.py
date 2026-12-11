@@ -10,7 +10,7 @@ import datetime as dt
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DREAM_LABELS = frozenset({"dream", "dream-discrepancy", "dream-proposal"})
@@ -26,11 +26,28 @@ CYCLE_IDLE_LIMIT_S = 12 * 3600
 
 
 @dataclass(frozen=True)
+class SprintPolicy:
+    """[dream.sprint]: the sprint-boundary event (aegis-n27d.6). Off by default."""
+    enabled: bool = False
+    provider: str = "codex"
+    window: str = "seven_day"
+    pct: float = 60.0
+    length_hours: int = 168
+    lanes: tuple[str, ...] = ()
+    administrator: str = ""
+
+
+@dataclass(frozen=True)
 class Policy:
+    lead_stop: bool = False
+    priority: int = 1
+    lanes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    class_label: str = "work-class:dream"
     enabled: bool = False
     interval_minutes: int = 360
     min_headroom_pct: int = 20
     domains: tuple[str, ...] = ("ontology", "infra", "codebases", "fleet-config")
+    sprint: SprintPolicy = field(default_factory=SprintPolicy)
 
 
 @dataclass(frozen=True)
@@ -56,14 +73,44 @@ class State:
         except (OSError, ValueError, TypeError):
             return {}
 
-    def record(self, plan: Plan, item_id: str, now: float | None = None) -> None:
+    def record(self, plan: Plan, item_id: str, now: float | None = None,
+               *, event: str = "explicit-request", event_id: str | None = None) -> None:
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.with_suffix(".lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._record(plan, item_id, now, event=event, event_id=event_id)
+
+    def _record(self, plan, item_id, now, *, event, event_id):
         now = time.time() if now is None else now
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"last_at": now, "last_item": item_id, "last_mode": plan.mode,
+        previous = self.read()
+        cycles = previous.get("cycles", {})
+        cycles[item_id] = {"cycle_id": item_id, "event": event, "event_id": event_id, "domain": plan.domain,
+                           "lane": plan.agent, "open": True}
+        data = {"cycles": cycles, "last_at": now, "last_item": item_id, "last_mode": plan.mode,
                 "last_domain": plan.domain, "last_agent": plan.agent}
         tmp = self.path.with_suffix(f".tmp.{os.getpid()}")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
         tmp.replace(self.path)
+
+
+    def count_admission(self, admitted: bool) -> None:
+        # A separate locked counter cannot overwrite producer cycle membership.
+        import fcntl
+        path = self.path.with_name("dream-admission-counts.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.seek(0)
+            body = stream.read()
+            counts = json.loads(body) if body else {"admitted": 0, "refused": 0}
+            key = "admitted" if admitted else "refused"
+            counts[key] += 1
+            stream.seek(0)
+            stream.truncate()
+            json.dump(counts, stream)
+            stream.flush()
 
 
 def is_dream(item: dict) -> bool:

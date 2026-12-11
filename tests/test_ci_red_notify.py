@@ -1,0 +1,210 @@
+"""CI-red notices survive admission refusals without guessing an owner."""
+from types import SimpleNamespace
+
+import pytest
+
+from shantytown import ci_red_notify as notify, pr_events as pe
+
+HEAD = 'a' * 40
+
+
+@pytest.fixture
+def harness(tmp_path):
+    ev = dict(event_id=pe.event_id('org/project', 7, HEAD, 'task'), repo='org/project',
+              pr=7, head=HEAD, job='task', item='work-1', reason='ci-red', forge='forgejo')
+    pe.settle(tmp_path, ev, 'refused', 1, 'pool capped')
+    info = dict(state='open', merged=False, head=dict(sha=HEAD, ref='owner/change'))
+    notices, reads = [], []
+    cards = {'owner', 'lead', 'fallback'}
+
+    class Registry:
+        def get(self, name):
+            if name not in cards:
+                raise LookupError(name)
+            return SimpleNamespace(name=name)
+
+    def api(path):
+        reads.append(path)
+        if '/pulls/' in path:
+            return info
+        return dict(sha=HEAD, statuses=[dict(context='lint', state='failure')])
+
+    options = dict(registry=Registry(), jobs=[], assignee=lambda item: None,
+                   fallbacks={}, api_for=lambda ev: api,
+                   deliver=lambda owner, text, key: notices.append((owner, text, key)))
+    return tmp_path, ev, info, options, notices, reads
+
+
+def run(h, events=None):
+    root, ev, _, options, _, _ = h
+    notify.drain(root, [ev] if events is None else events, **options)
+
+
+def test_refused_notice_is_once_across_drains(harness):
+    run(harness)
+    run(harness)
+    _, ev, _, _, notices, reads = harness
+    assert len(notices) == 1
+    assert notices[0] == ('owner', f"CI RED org/project#7 head {HEAD[:12]}: failing lint"
+                          f" | job refused: pool capped | event {ev['event_id'][:12]}",
+                          'ci-red:' + ev['event_id'])
+    assert len(reads) == 3
+
+
+@pytest.mark.parametrize('assignee,branch,fallback,want', [
+    ('owner', 'unknown/change', {}, 'owner'),
+    ('eph-task-abcdef', 'unknown/change', {}, 'lead'),
+    (None, 'owner/change', {}, 'owner'),
+    (None, 'wt/eph-task-abcdef', {}, 'lead'),
+    (None, 'eph-task-abcdef/change', {}, 'lead'),
+    (None, 'unknown/change', {'org/project': 'fallback'}, 'fallback'),
+    (None, 'unknown/change', {}, None),
+    (None, 'unknown/change', {'org/project': 'stranger'}, None),
+])
+def test_recipient_paths(harness, assignee, branch, fallback, want):
+    root, _, info, options, notices, _ = harness
+    info['head']['ref'] = branch
+    options.update(assignee=lambda item: assignee, fallbacks=fallback,
+                   jobs=[dict(name='eph-task-abcdef', reports_to='lead')])
+    run(harness)
+    assert [n[0] for n in notices] == ([want] if want else [])
+    if not want:
+        assert pe._ledger(root)[-1]['detail'] == 'owner UNKNOWN'
+
+
+@pytest.mark.parametrize('when', [1, 2])
+def test_superseded_head_never_delivers(harness, when):
+    _, _, info, options, notices, _ = harness
+    api = options['api_for'](None)
+    pulls = 0
+
+    def moved(path):
+        nonlocal pulls
+        if '/pulls/' in path:
+            pulls += 1
+            if pulls == when:
+                info['head']['sha'] = 'b' * 40
+        return api(path)
+
+    options['api_for'] = lambda ev: moved
+    run(harness)
+    assert notices == []
+
+
+def test_check_read_failure_keeps_notice(harness):
+    _, _, _, options, notices, _ = harness
+    api = options['api_for'](None)
+
+    def unavailable(path):
+        if '/status' in path:
+            raise RuntimeError('unavailable')
+        return api(path)
+
+    options['api_for'] = lambda ev: unavailable
+    run(harness)
+    assert 'failing checks UNKNOWN' in notices[0][1]
+
+
+def test_failure_retries_once_on_next_drain_even_without_event(harness):
+    root, _, _, options, notices, _ = harness
+
+    def fail(*args):
+        notices.append(args)
+        raise RuntimeError('inbox unavailable')
+
+    options['deliver'] = fail
+    run(harness)
+    assert len(notices) == 1
+    run(harness, [])
+    run(harness, [])
+    assert len(notices) == 2
+    assert pe._ledger(root)[-1]['attempts'] == 2
+
+
+def test_successful_retry_stops(harness):
+    _, _, _, options, notices, _ = harness
+    deliver = options['deliver']
+    options['deliver'] = lambda *args: (_ for _ in ()).throw(RuntimeError('down'))
+    run(harness)
+    options['deliver'] = deliver
+    run(harness, [])
+    run(harness)
+    assert len(notices) == 1
+
+
+@pytest.mark.parametrize('outcome', ['admitted', 'capped'])
+def test_spawn_outcome_does_not_silence_red(harness, outcome):
+    root, ev, _, options, notices, _ = harness
+    pe.settle(root, ev, outcome, 2, 'review cap')
+    options['jobs'] = [dict(name='eph-task-123abc', reports_to='lead',
+                            repo=ev['repo'], pr=7, head=HEAD, job='task', forge='forgejo')]
+    run(harness)
+    assert ('job eph-task-123abc' if outcome == 'admitted' else 'refused: review cap') in notices[0][1]
+
+
+def test_unknown_head_suppresses_notice(harness):
+    _, _, info, _, notices, _ = harness
+    info['head'].pop('sha')
+    run(harness)
+    assert notices == []
+
+
+def test_non_red_status_suppresses_notice(harness):
+    _, _, _, options, notices, _ = harness
+    api = options['api_for'](None)
+    options['api_for'] = lambda ev: lambda path: (dict(sha=HEAD, statuses=[])
+                                                if '/status' in path else api(path))
+    run(harness)
+    assert notices == []
+
+
+def test_github_rollup_bounds_names_and_counts_extra(harness):
+    _, ev, _, options, notices, reads = harness
+    ev['forge'] = 'github'
+    api = options['api_for'](None)
+
+    def github(*args):
+        if args[0] != 'graphql':
+            return api(args[0])
+        reads.append('graphql')
+        nodes = [dict(__typename='CheckRun', name=f'check-{n}', status='COMPLETED',
+                      conclusion='FAILURE') for n in range(7)]
+        nodes.append(dict(__typename='StatusContext', context='status', state='FAILURE'))
+        return dict(data=dict(repository=dict(object=dict(oid=HEAD, statusCheckRollup=dict(
+            contexts=dict(pageInfo=dict(hasNextPage=False), nodes=nodes))))))
+
+    options['api_for'] = lambda ev: github
+    run(harness)
+    assert 'check-0, check-1, check-2, check-3, check-4 +3' in notices[0][1]
+    assert reads.count('graphql') == 1
+
+
+def test_duplicate_events_in_one_drain(harness):
+    run(harness, [harness[1], harness[1]])
+    assert len(harness[4]) == 1
+
+
+def test_unknown_reason_is_not_a_red_event(harness):
+    harness[1]['reason'] = 'pr-blocked'
+    run(harness)
+    assert harness[4] == []
+
+
+def test_keyed_delivery_recovers_after_receipt_write_crash(harness, monkeypatch):
+    from shantytown.inbox import FilesInbox
+    root, _, _, options, _, _ = harness
+    box = FilesInbox(root / 'inbox')
+    options['deliver'] = lambda owner, text, key: box.deliver_once(owner, text, key, frm='pr-events')
+    real_open = type(root).open
+
+    def failing_open(path, *args, **kwargs):
+        if path == pe.ledger_path(root) and args == ('a',):
+            raise OSError('ledger unavailable after delivery')
+        return real_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(root), 'open', failing_open)
+        with pytest.raises(OSError):
+            run(harness)
+    run(harness)
+    assert len(box.unread('owner')) == 1

@@ -1,0 +1,17 @@
+groups:
+  - name: ephemeral-workspaces
+    rules:
+      - alert: EphemeralWorkspaceUnpublishedWork
+        expr: (st_eph_workspace_unpushed_work > 0) and (st_eph_workspace_state_unknown == 0) and (time() - st_eph_workspace_checked_timestamp_seconds < 900)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Retained workspace {{ $labels.job }} ({{ $labels.item }})'
+          description: 'Repository {{ $labels.repo }} at {{ $labels.path }} contains local work; keeper {{ $labels.keeper }}. Inspect preservation receipts before recovery.'
+      - alert: EphemeralWorkspaceStateUnknown
+        expr: (st_eph_workspace_state_unknown > 0) or (time() - st_eph_workspace_checked_timestamp_seconds >= 900) or (time() - st_eph_workspace_preservation_timestamp_seconds >= 900) or absent(st_eph_workspace_preservation_timestamp_seconds)
+        labels:
+          severity: warning
+        annotations:
+          summary: Ephemeral workspace preservation state UNKNOWN

@@ -111,6 +111,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_CREW_COUNT_TTL` | seconds `st crew --count` reuses its last successful `busy/total` answer (cached under the store's `.shanty/cache/crew-count`). Its only consumer is a status bar, and each fresh answer is a crew-wide plate read. `0` disables the cache; an UNKNOWN answer is never cached. | `300` |
 | `SHANTY_MODEL` | Launch-generated provenance: exact resolved card/role/fleet model carried to client and tools; absent selection clears inherited metadata. Configure selection through cards or `[model]`, not this carrier. | resolved model; else unset |
 | `SHANTY_AGENT` | who you are, so `st anchor` needs no argument | — |
+| `SHANTY_TASK` | Launch-generated request attribution, mirrored to `QUIPU_TASK` for stack clients. Ephemeral jobs use `eph-<kind>-<item>`; crew panes use their card role. | generated at launch |
 | `SHANTY_TEND_SWEEP_BUDGET_S` | seconds a `st fleet tend` pass may spend on the BEST-EFFORT sweeps that follow respawn (aegis-qwadc). Spending it SKIPS the next sweep; it never interrupts one in flight, because a wall-clock kill lands mid-write. Respawn runs before any of them and is never shed. Raise it on a deployment with slow notifiers; a recurring deferral is a slow store, not failing supervision. | `120` |
 | `SHANTY_CYCLE_REFUSED_RETRY_S` | legacy refusal backoff interval, retained for compatibility; tend now archives and withdraws refused requests within one tick instead of retrying them. A new request is required. | `1800` |
 | `SHANTY_HOSTMEM_FLOOR_GIB` | a ONE-RUN override of `[hostmem] floor_gib`, the physical admission floor (aegis-do672). `0` disables the brake for this invocation. It exists because the alternative an operator reaches for under a brake they need to get past is commenting out the table — which disarms it for everyone and stays disarmed. | the `[hostmem]` table |
@@ -211,6 +212,9 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
+| `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
+| `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
 | `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
@@ -435,7 +439,40 @@ and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
 reference scheme remain read aliases for one release and log a one-line
 deprecation naming their replacement. Neutral names take precedence.
 Self-hosted forge lifecycle reads use the same neutral URL setting and alias resolver.
-Without a readable checkout origin, job dispatch retains the requested forge kind.
+Declare SSH/web host aliases explicitly in st configuration, for example:
+
+```toml
+[env]
+SHANTY_FORGE_URL = "https://api.example"
+SHANTY_FORGE_HOST_ALIASES = "git.example,ssh.example"
+```
+
+Declare `[env] SHANTY_FORGE_LOG_READER` as an absolute executable path to enable
+Forgejo `ci-log` reads. The controller invokes `[reader, "owner/repo", "task_id"]`
+without a shell, after binding the task and run to the fresh job PR head.
+Exit 0 means the complete log is on stdout; nonzero means unavailable or not yet
+flushed (UNKNOWN). Stderr is discarded. Execution is limited to 15 seconds and
+1 MiB of stdout; exceeding either bound refuses with UNKNOWN. The reader runs
+in the controller, never in the job. Forgejo `ci-run` returns bound run metadata
+and task IDs for subsequent `ci-log` reads. Its `complete` flag is true only
+when the task collection was exhausted without growth during the scan. Bounded
+scans with matching tasks return `complete: false`; zero matches at the page
+bound refuse as UNKNOWN. New dispatches may shift page offsets; repeated task
+IDs are skipped, while decreasing totals and malformed pages refuse. Main-red Forgejo reads stay refused.
+
+Task publication preflight accepts the configured API hostname and these exact
+aliases as one Forgejo identity. Hostnames are case-insensitive; list no schemes,
+ports or wildcards (a web remote may still include its port). Owner and repository
+must still match exactly. Undeclared hosts refuse, and GitHub verification is
+unchanged. API requests and credentials always stay on `SHANTY_FORGE_URL`.
+`[ephemeral.forge_by_repo]` maps quoted `"owner/name"` keys to `"github"` or
+`"forgejo"` for review, triage and task PR jobs. Unknown kinds and checkout
+mismatches refuse before launch. Forgejo metadata, publication leases and
+publication rechecks use the configured API URL and credentials. In-repository
+Forgejo heads establish internal ownership; GitHub retains its author-association
+check. Drafts and holds still refuse triage. Without a mapping, dispatch uses the
+checkout origin, or probes the configured self-hosted API when no checkout exists;
+only a confirmed repository 404 permits fallback to GitHub.
 
 See the [provider-neutral configuration migration](migration/provider-neutral-config.md)
 for the deprecated spellings and upgrade steps.
@@ -491,6 +528,12 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
+`[ephemeral] task_publish_first` defaults to `true`. Task jobs publish a draft
+after their first committed focused validation passes, preserve unfinished source
+at every ending, and resume the most recent published PR for the same item and
+repository. Set it to `false` to disable these automatic checkpoints and resume
+selection. Publication refusals retain their gates and local work is kept.
+
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
 at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
@@ -502,13 +545,35 @@ content checks described in [Ephemeral agents](ephemeral-agents.md).
 
 ### Public publication text policy
 
-Before publishing to a public GitHub target, job-authored PR titles, bodies and
+Before publishing to a proven public GitHub or Forgejo target, job-authored PR titles, bodies and
 branch commit messages and added hunks are checked from the unique merge base.
 First-parent traversal excludes merge commits and imported history; inherited
-content is not scanned. An unreadable delta refuses with `delta-unreadable`. Repairs to existing PRs check new commits
+content is not scanned. Git's binary file summaries are skipped; binary assets
+are not forced through text decoding. An unreadable delta refuses with
+`delta-unreadable`. Repairs to existing PRs check new commits
 and report pre-existing title/body hits as `WARNING` entries in the publication
 record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
-refuses publication. Private and internal repositories are exempt.
+refuses publication before a first branch push or PR mutation. Forgejo visibility
+requires matching repository identity and explicit private/internal booleans;
+conflicting visibility refuses. A Forgejo repository is internal unless
+`publication.public_forgejo_repos` names it: a forge on a LAN host reports
+`private = false` for repositories only the estate can reach, so that flag
+alone does not prove world visibility. GitHub visibility is read as reported.
+Private and internal repositories skip every configured denylist class, whatever
+its name, because those classes name estate-internal detail, and they skip the
+bare tracker-item proof. Generic private-key, token and opaque digest checks still
+apply on every target. Public repositories enforce every configured class.
+
+Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
+`*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
+field (or a release URL) occurs on the same or immediately adjacent line in
+that hunk. Fields ending in `_sha256`, `_sha` or `_digest` need no nearby
+artifact evidence, unless the field name contains `token`, `secret`, `key`,
+`password`, `credential` or `auth`. Content-addressed IRIs also admit a digest
+immediately after `-`, `:` or `/`: angle-bracketed IRIs with a scheme, URNs
+and HTTP(S) URLs must contain no whitespace. Bare digests and credential
+fields remain refused. This exception applies only to the built-in digest class;
+configured denylist patterns and PR metadata checks remain enforced.
 
 Configure deployment-specific names in `.shanty/shantytown.toml`:
 
@@ -516,6 +581,8 @@ Configure deployment-specific names in `.shanty/shantytown.toml`:
 [publication]
 # Optional: prove bare mixed letter/digit four-character tokens with exact tracker reads.
 item_prefix = "example-"
+# Optional: Forgejo repositories (owner/name) that are world-public.
+public_forgejo_repos = ["example/project"]
 
 [publication.denylist]
 item-id = '\bexample-[a-z0-9]+(?:\.[a-z0-9]+)*\b'
@@ -528,10 +595,46 @@ with a letter) to Python regular expressions. Patterns are case sensitive unless
 they include `(?i)`. Configure child identifier shapes as needed. An optional
 `item_prefix` enables exact tracker proof for bare four-character candidates;
 unreadable proof refuses publication and lookups are cached per attempt.
+Hyphenated words and paths such as `fixtures/named-sprites.pxl` are not bare
+item candidates. Full identifiers are matched by configured prefix patterns.
 
 Without a denylist or item prefix, only the built-in generic 64-hex digest check
 runs. Short commit SHAs remain allowed. Deployment names have no built-in defaults.
-Invalid or unreadable policy refuses public publication. Refusals report token
+In added `.github/workflows/*.yml` and `*.yaml` content, a 64-hex value assigned
+to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
+`--check`, is treated as a public checksum. Other digests, including ones in
+comments or PR metadata, still refuse. Configured denylist patterns still apply
+to checksum lines. In added source content, standalone `--sha256 HEX` lines
+(optionally ending in a continuation backslash) and
+`printf '%s  %s\n' HEX "path" | sha256sum --check` (optionally with `--status`)
+also admit the checksum. A standalone Rust `assert_eq!` comparing
+`format!("{:x}", Sha256::digest(...))` with an expected checksum string admits
+that literal when the complete assertion is in the same added hunk. A change
+to only a quoted checksum line (optionally followed by a comma) is also admitted
+when its exact position in the committed post-image is the expected argument
+of that complete assertion. Unreadable post-images grant no exception. These
+exceptions do not apply to commit messages or PR metadata; other assignments,
+prose, comments and configured denylist matches still refuse.
+Added lines in a file under a directory named `tests` (at any depth, such as
+`tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
+so shared SHA-256 test vectors can publish. The same value in any other file, a
+commit message or PR metadata still refuses, and credential, private-key and
+configured denylist classes still apply under `tests`.
+In an added file named `Cargo.lock` (in any directory), a line that is exactly
+`checksum = "<64 lowercase hex>"` is admitted, so dependency changes can publish.
+Any other line shape in `Cargo.lock`, the same line in any other file, a commit
+message or PR metadata still refuses, and credential, private-key and configured
+denylist classes still apply to `Cargo.lock`.
+Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
+SHA-256 line hashes. The committed document must have exactly `version: 1` and
+`files`, whose relative paths contain `reason` and `lines` hash/count mappings.
+Each hash and positive occurrence count is recomputed from that commit's source
+lines. Duplicate keys, invalid schemas, missing source or mismatched counts grant
+no exception. Only hash keys on standalone inventory entry lines are exempt;
+other token classes and configured patterns still apply. Imported history and
+previously refused jobs are not replayed.
+
+Invalid or unreadable policy refuses publication. Refusals report token
 classes and line/column positions without echoing matched values. Configured
 classes appear with a `configured-` prefix; they cannot replace the digest check.
 
@@ -583,3 +686,51 @@ with omitted counts disclosed; totals include omitted owners. These are advisory
 observations of current board state, not a historical dispatch audit or an admission
 gate. Ready P0 items within focus precede other P0 items in the stop nudge while
 retaining their existing order within each group.
+
+`ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
+workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
+
+CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`
+to notify after the existing PR-event drain settles a spawn decision, including
+refusals and caps. The durable inbox uses the same backend as `st inbox -d`.
+The recipient is the item's crew assignee (an ephemeral assignee resolves to its
+job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
+`[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
+slugs to configured leads, for example `'{"example/project":"lead"}'`.
+Without a proven recipient the event ledger records `owner UNKNOWN`.
+
+Each event receives at most one keyed notice. A failed delivery is recorded and
+retried once on the next drain. Notices include up to five failing check names,
+the spawn outcome and a short event identifier. An unavailable status read says
+`checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
+`SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
+
+### Ephemeral mini proposals
+
+`[ephemeral.mini]` defaults to disabled. Its `enabled` boolean is the enrollment
+switch. When enabled, `owner` names the protected Quipu owner-map key,
+`directory` names that owner's absolute mini directory, `writable` is a nonempty
+list of exact graph IRIs and `references` is an optional disjoint list of
+same-owner reference graph IRIs. `merge` accepts `"atomic"` (the default bound
+mini lifecycle) or `"held"` (standalone UNBOUND proposals, with empty references).
+Held mode verifies and retains the final local head without merging or retiring;
+a verified hold does not change the job verdict. Duplicate members and unsupported settings
+refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)
+for custody, receipt verification and rollout gates. Isolated UID jobs refuse
+mini enrollment until protected projection is available.
+
+### Repository hygiene
+
+```toml
+[hygiene]
+roots = ["/srv/projects"]
+forgejo_hosts = ["forge.example.org"]
+exemptions = ["/srv/projects/scratch", "/srv/projects/*/generated/*"]
+```
+
+`st hygiene` uses these roots plus agent workspaces unless explicit paths are
+provided. Paths in `roots` expand `~`; use absolute paths for predictable timer
+invocations. `forgejo_hosts` lists trusted Forgejo hostnames, without scheme or
+port; GitHub-only remotes do not meet the policy. No host is guessed from a URL's
+name. With remotes present and no configured hosts, classification is UNKNOWN.
+Exemptions are globs against absolute paths; they are not read from dotfiles.

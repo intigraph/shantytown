@@ -98,7 +98,8 @@ def test_a_regular_file_in_place_of_a_dir_refuses(tmp_path):
         eph.make_job_tool_dirs(rec["workspace"], eph.codex_job_tool_env(rec).values())
 
 
-def test_short_tmpdir_binds_socket_and_is_removed_at_teardown(tmp_path, monkeypatch):
+@pytest.mark.parametrize("workspace_result", ["removed", "kept (holds work)"])
+def test_short_tmpdir_binds_socket_and_follows_workspace_teardown(tmp_path, monkeypatch, workspace_result):
     import socket
     rec = _rec(tmp_path)
     rec.update(state=eph.LIVE)
@@ -108,9 +109,11 @@ def test_short_tmpdir_binds_socket_and_is_removed_at_teardown(tmp_path, monkeypa
     with socket.socket(socket.AF_UNIX) as sock:
         sock.bind(str(path / "x.sock"))
     eph.write(tmp_path, rec)
-    monkeypatch.setattr(eph, "_try_remove_workspace", lambda *a, **kw: "kept (holds work)")
+    monkeypatch.setattr(eph, "_try_remove_workspace", lambda *a, **kw: workspace_result)
     eph.teardown(tmp_path, rec["name"], kill_session=lambda _: None)
-    assert not path.exists()
+    assert path.exists() == (workspace_result != "removed")
+    if path.exists():
+        assert eph.read(tmp_path, rec["name"])["tmpdir_teardown"] == "kept (workspace retained)"
 
 
 def test_short_tmpdir_is_a_writable_root(tmp_path):

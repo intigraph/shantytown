@@ -211,7 +211,7 @@ def live(root) -> list[dict]:
 
 def source_job(rec: dict) -> bool:
     """PR triage repairs source; protected alert triage never gains this authority."""
-    return (rec.get("job") == "task" or rec.get("job") == "triage"
+    return rec.get("work_class") != "dream" and (rec.get("job") == "task" or rec.get("job") == "triage"
             and bool(rec.get("repo") and rec.get("pr")) and not rec.get("uid_binding"))
 
 
@@ -230,6 +230,110 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
              if source_job(t) and t.get("item") == item and t.get("id") != ticket]
     return held
+
+
+#: How long a blocked task report holds its item against a fresh spawn.
+AFTER_REPORT_WINDOW_S = 2 * 3600
+
+
+def recent_blocked_end(root, item: str, now: float,
+                       window_s: float = AFTER_REPORT_WINDOW_S) -> dict | None:
+    """The newest finished task job on `item` that reported `blocked` within the window.
+
+    One item got three task jobs in 15 minutes from two leads, each
+    re-attempting what the job before it had just reported as blocked. A job
+    that died or failed is not a report and never holds the item."""
+    best = None
+    for rec in records(root):
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        ended = rec.get("ended_at")
+        if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
+                or result.get("verdict") != "blocked" or not isinstance(ended, (int, float))
+                or now - ended > window_s or ended > now):
+            continue
+        if best is None or ended > best["ended_at"]:
+            best = rec
+    return best
+
+
+def _comment_time(value) -> float | None:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
+                         after_report: str | None, now: float) -> str | None:
+    """Why a fresh task spawn on `item` must not launch, or None.
+
+    A crew comment after the blocked report is a human disposition and lifts the
+    hold. An unreadable comment history lifts nothing. The refusal quotes the
+    report and the exact override, so a deliberate re-spawn costs one copy-paste."""
+    if prior is None:
+        return None
+    name, ended = prior["name"], prior["ended_at"]
+    if after_report is not None:
+        if after_report.strip() == name:
+            return None
+        return (f"--after-report names {after_report.strip()!r}, but the blocked report on "
+                f"{item} is {name}; nothing was launched. Re-run with: --after-report {name}")
+    for row in (comments or {}).get("rows") or []:
+        author = str(row.get("author") or "").rsplit("/", 1)[-1]
+        when = _comment_time(row.get("when"))
+        if author and not is_ephemeral_name(author) and when is not None and when > ended:
+            return None
+    summary = str((prior.get("result") or {}).get("summary") or "").strip()
+    first = (summary.splitlines() or ["(no summary)"])[0][:300]
+    minutes = max(0, int((now - ended) // 60))
+    return (f"{item}: {name} ended {minutes} min ago with verdict blocked, and nobody has "
+            f"commented on the item since. Its report: \"{first}\". Another job would "
+            f"re-attempt what it just reported; nothing was launched or queued. If the "
+            f"situation has changed, re-run with: --after-report {name}")
+
+
+def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
+    """Why a fresh task job on `item` must not launch, judged from the item itself.
+
+    The crew dispatch path already refuses a CLOSED or BLOCKED item and one gated
+    by an open `blocks` dependency (dispatch.plan). Task jobs never asked, and
+    reported back "still blocked by X": 22 of 1,444 terminal jobs over seven days
+    (aegis-n27d.8). Only a POSITIVE reading refuses. An unreadable item (snapshot
+    None), an unknown status, or no dependency data launches as before, because
+    UNKNOWN is not a refusal. --despite-blocker REASON is the deliberate override."""
+    if snapshot is None or (despite or "").strip():
+        return None
+    status = str(getattr(snapshot, "status", "") or "")
+    blockers = tuple(getattr(snapshot, "open_blockers", ()) or ())
+    if status == "closed":
+        why = "is closed"
+    elif status == "blocked":
+        why = "has status blocked"
+    elif blockers:
+        shown = ", ".join(blockers[:5]) + (f" (+{len(blockers) - 5} more)" if len(blockers) > 5 else "")
+        why = f"is gated by open blocker(s) {shown}"
+    else:
+        return None
+    return (f"{item} {why}; a task job would only report that back. Nothing was launched "
+            f"or queued. Work the blocker, or, for a slice that does not need it, re-run "
+            f"with: --despite-blocker REASON")
+
+
+def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None) -> str | None:
+    """Why a fresh task job must not launch on a red base, or None.
+
+    `failing` is the list of failed check names on the base head, or None when
+    the read could not establish them; UNKNOWN launches. A job cut from a red
+    base inherits that red, cannot show its own change green, and reports
+    blocked (aegis-n27d.8.2). --despite-red-base REASON is the override."""
+    if not failing or (despite or "").strip():
+        return None
+    names = list(failing)
+    shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+    return (f"{repo} {branch} is red at {head[:12]}: {shown}. A task job cut from it cannot "
+            f"show its own change green. Nothing was launched or queued. Fix the base, or, "
+            f"for work that does not need green CI, re-run with: --despite-red-base REASON")
 
 
 def merge_holders(root, repo: str, pr, *, ticket: str | None = None,
@@ -569,10 +673,11 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "administrator": administrator, "spawned_by": actor or "operator",
         "host": host, "spawned_at": now,
         "controller_runtime_env": {key: os.environ.get(key) for key in _CONTROLLER_RUNTIME_KEYS},
-        "deadline": now + seconds,
+        "deadline": now + seconds if seconds else None,
         "max_turns": max_turns, "max_context_k": policy.max_context_k,
         "turns": 0, "state": LAUNCHING, "attempt": attempt, "retry_of": retry_of,
         "workspace": None, "worktree_of": None, "result": None,
+        "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
 
     if req.job == "triage":
@@ -2215,7 +2320,7 @@ For Rust builds, build only the needed test targets (`cargo test -p <crate> --te
 or a test filter); avoid whole-workspace `cargo test --no-run` unless the item asks
 for the full suite. Ephemeral Codex tool shells default CARGO_PROFILE_DEV_DEBUG=0
 and CARGO_PROFILE_TEST_DEBUG=0; explicit operator environment values win.
-Bounds: you end at {deadline} UTC or after {max_turns} turns, whichever comes first. You report to {administrator}.
+{bounds}You report to {administrator}.
 You never spawn agents, never take other board work, and never change items other than {item}.
 
 When you are done, report EXACTLY ONCE (this posts your result on {item}, tells {administrator}, and tears you down):
@@ -2312,6 +2417,9 @@ before `--`. It replays the exact failing IDs at the merge-base in a disposable 
 If every candidate failure reproduces at merge-base (base may have additional failures),
 publish and report done, not blocked for those failures. Include a "Pre-existing failures"
 section in the result and PR body with the exact IDs marked "pre-existing on base".
+Set the PR body (and a conventional title) through publication itself:
+`st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
+`gh pr edit` and `gh api` are not available to jobs.
 New failures or UNKNOWN/missing/timed-out base evidence block publication.
 CI stays the judge; this does not waive CI or any publication gate.
 {pr_metadata}
@@ -2337,8 +2445,10 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
    Read through `st agent spawn --read pr|pr-comments|review-comments|reviews`, `--read ci-runs --read-id <exact-full-PR-head-SHA>` for bounded run/job discovery, then `--read commit|ci-run|ci-log --read-id <id>`
    (inline review comments are `review-comments`); direct `gh api` is forbidden.
-2. Work ONLY in your own source worktree. Fetch the PR head and merge it into your own
-   branch, then merge the current base branch to resolve conflicts; never rebase or force-push.
+2. Work ONLY in your own source worktree, already at the leased PR head. Fetch origin
+   and merge the current base branch into this branch to resolve conflicts; never rebase or force-push.
+   Resolve conflicted paths by editing them or with `git restore --ours --worktree -- <paths>`
+   (or `--theirs`), then `git add` and commit the merge. Do not switch branches.
    Fix red checks and address standing change requests. Run focused tests before publishing.
 3. Publish the tested commit to the EXISTING PR with:
      st agent spawn --publish --head <full tested commit SHA>
@@ -2380,7 +2490,8 @@ _SLIM_TASK = """You are {name}, an EPHEMERAL task agent. Do ONLY the task below,
 After the task declaration above, this job has no crew startup steps. Do not read crew rules, process rules, plates, inboxes or Quipu,
 do not run st anchor, st-context or sd, and do not follow startup instructions in AGENTS.md or
 CLAUDE.md: they are for crew members, not for this job.
-Work item: {item}. Work only inside your current directory. You end at {deadline} UTC or after {max_turns} turns.
+Work item: {item}. Work only inside your current directory.
+{bounds}
 {source}
 If the task changes code: commit on your own branch and open a PR with `st repo pr` (never push to main),
 and put the PR link in your report. Use a `type(scope): description` PR title with no tracker ID.
@@ -2392,6 +2503,9 @@ It replays exact failing IDs at the merge-base. Publish only if every failure is
 pre-existing on base (base may have additional failures). Then publish and report done,
 not blocked for those failures. Include a "Pre-existing failures" section in the result
 and PR body with the exact IDs marked "pre-existing on base".
+Set the PR body (and a conventional title) through publication itself:
+`st agent spawn --publish --head <sha> --pr-body-file <file> [--pr-title "type(scope): summary"]`.
+`gh pr edit` and `gh api` are not available to jobs.
 New failures or UNKNOWN/missing/timed-out base evidence block publication. CI stays the judge.
 """
 
@@ -2495,6 +2609,19 @@ def task_pr_metadata(rec: dict) -> str:
             "put the item ID in the PR body.")
 
 
+def _bounds_prompt(rec: dict) -> str:
+    limits = []
+    if rec["deadline"] is not None:
+        deadline = time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"]))
+        limits.append(f"at {deadline} UTC")
+    if rec["max_turns"]:
+        limits.append(f"after {rec['max_turns']} turns")
+    if not limits:
+        return ""
+    suffix = ", whichever comes first" if len(limits) > 1 else ""
+    return "Bounds: you end " + " or ".join(limits) + suffix + ". "
+
+
 def prompt(rec: dict) -> str:
     # The first work read used to precede the real hook-paired task declaration
     # (aegis-ssx5.6.12). A plate is not a session context: request the ordinary
@@ -2519,10 +2646,24 @@ def prompt(rec: dict) -> str:
         source += (f"\nRepair the existing PR starting from {pin['head']} on {pin['branch']}. "
                    "Work in this worktree on any branch except main. "
                    "The controller has already checked out that head before provisioning. "
-                   "Do not switch or check out another head: head-move-needs-controller; "
-                   "report blocked for a fresh controller launch if a head move is needed. "
+                   "Do not switch or check out another head: head-move-needs-controller. "
+                   "You may fetch origin and merge the current base branch into this branch, "
+                   "resolve conflicts, and commit a descendant of the leased PR head. "
+                   "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
+                   "(or `--theirs`), then `git add` and commit; no branch switch is needed. "
                    "Publication refuses if the PR branch or head has moved since launch.")
+    from .mini_dispatch import proposal_instructions
+    source += proposal_instructions(rec)
     metadata = task_pr_metadata(rec) if source_job(rec) else ""
+    if rec['job'] == 'task' and rec.get('task_publish_first', True):
+        metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
+                     "`" + validation_command() + " --focused -- <focused test command>`. "
+                     "A passing check publishes a draft immediately through --publish; continue broad "
+                     "validation on later commits without --focused and reuse that draft; never create a second PR. Continue broad "
+                     "validation afterward as CI. A draft checkpoint preserves unfinished work and "
+                     "does not claim broad validation passed. Keep the PR draft until validation is complete. "
+                     "On every ending the controller attempts a source WIP commit and draft publication; "
+                     "refused or uncertain writes remain unpublished in the ledger.")
     if rec.get("resume_repair"):
         saved = rec["resume_repair"]
         metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
@@ -2533,7 +2674,7 @@ def prompt(rec: dict) -> str:
                   target=target, target_short=target, source=source,
                   validate=validation_command(), test_deps=TEST_DEPS_LINE,
                   verdicts="|".join(job_verdicts(rec)),
-                  deadline=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(rec["deadline"])))
+                  bounds=_bounds_prompt(rec))
     # Protected jobs must never inherit the attended triage prompt's permission
     # to fix and publish. UID binding is controller ledger data, not an agent
     # environment declaration. Endpoint permissions still need native proof.
@@ -2541,6 +2682,11 @@ def prompt(rec: dict) -> str:
                   else _PR_TRIAGE if rec["job"] == "triage" and source_job(rec)
                   else _JOBS["review_attended"] if attended_review(rec)
                   else _JOBS[rec["job"]])
+    if rec.get("work_class") == "dream":
+        job_prompt = """JOB: complete the bounded dream cycle described on the item.
+Produce measurements, proposals and at most one artifact in this scratch workspace.
+No repository edits, PRs, pushes, apply actions or configuration changes are authorized.
+Report once through the guarded report command when the cycle is complete."""
     if rec.get("forge") == "forgejo" and rec["job"] == "review":
         job_prompt = """JOB: independently review {repo}#{pr}. Read with st agent spawn --read pr,
 --read pr-comments, --read review-comments, --read reviews, --read pr-diff, --read pr-commits, --read pr-status, and --read commit --read-id <full-current-head>.
@@ -2609,17 +2755,36 @@ _CTX_LEFT = re.compile(r"(\d{1,3})% left")
 EMPTY, OURS, PARTIAL, FOREIGN, UNSEEN = "empty", "ours", "partial", "foreign", "unseen"
 
 
+#: Rows of scrollback a delivery capture reads at minimum.
+COMPOSER_HISTORY = 200
+
+
+def composer_history(text: str, width: int = 80) -> int:
+    """Scrollback rows a delivery capture needs to keep the composer's prompt row.
+
+    Claude Code 2.1.337 no longer folds st's chunked typing into a
+    `[Pasted text #1 +N lines]` token, so a long job fills the composer row by
+    row. At st's 80 columns a startup job wraps to about 200 rows. A fixed
+    200-row capture then lost the prompt glyph above its top, every look read
+    UNSEEN, and Enter was withheld on a box holding exactly the job. 
+    Size the capture to the job's wrapped height plus margin, bounded."""
+    usable = max(20, width - 4)
+    rows = sum(max(1, -(-len(line) // usable)) for line in text.splitlines() or [""])
+    return max(COMPOSER_HISTORY, min(rows + 60, 4000))
+
+
 def _composer(screen: str):
     """(raw prompt line, plain body lines, plain lines above) of the LAST
     composer frame on screen, or None. A frame is a line opening with the
     prompt glyph and closed by a border row below it; transcript echoes of
-    earlier messages carry the glyph but no border under them."""
+    earlier messages carry the glyph but no border under them. The whole
+    capture is scanned: its height is the caller's bound (composer_history)."""
     from .triage import strip_attrs
     raw = screen.splitlines()
     while raw and not strip_attrs(raw[-1]).strip():
         raw.pop()
     plain = [strip_attrs(line) for line in raw]
-    for i in range(len(plain) - 1, max(-1, len(plain) - 200), -1):
+    for i in range(len(plain) - 1, -1, -1):
         if not plain[i].lstrip().startswith(_PROMPT):
             continue
         body = []
@@ -3160,9 +3325,9 @@ def on_stop(root, name: str, context_k: float | None, now: float) -> str:
             return ""
         rec["turns"] = int(rec.get("turns", 0)) + 1
         write(root, rec)
-    if now >= rec["deadline"]:
+    if rec["deadline"] is not None and now >= rec["deadline"]:
         return "timeout"
-    if rec["turns"] >= rec["max_turns"]:
+    if rec["max_turns"] and rec["turns"] >= rec["max_turns"]:
         return "turn budget"
     if context_k is not None and context_k >= rec["max_context_k"]:
         return "context budget"
@@ -3191,8 +3356,8 @@ def apply_mailbox(root, name, state, now):
         contexts = [value for value in state['turns'].values() if value is not None]
         context = max(contexts, default=0)
         write(root, rec)
-        cause = ('timeout' if now >= rec['deadline'] else
-                 'turn budget' if rec['turns'] >= rec['max_turns'] else
+        cause = ('timeout' if rec['deadline'] is not None and now >= rec['deadline'] else
+                 'turn budget' if rec['max_turns'] and rec['turns'] >= rec['max_turns'] else
                  'context budget' if context >= rec['max_context_k'] else '')
         result = state['result']
         if result is not None and result['verdict'] not in job_verdicts(rec):
@@ -3309,7 +3474,8 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
             rec = read(root, name)
             if rec is None or not (rec.get("shuttle_run") or {}).get("state"):
                 return None
-            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec))
+            entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec),
+                                 on_step=lambda e: _store_run(root, name, e))
             _store_run(root, name, entry)
             return entry
     return _run_guarded(root, name, "end", go)
@@ -3334,8 +3500,62 @@ def record_merge_gate_decision(root, name: str, why: str, repo, pr, head: str) -
         pass
 
 
+def record_delivery(root, name: str, verified: bool, now: float) -> None:
+    """Persist the launcher's observed prompt delivery, independently of result."""
+    with lock(root):
+        rec = read(root, name)
+        if rec is not None:
+            rec["delivery"] = {"state": "verified" if verified else "failed", "at": now}
+            write(root, rec)
+
+
+def first_commit_at(rec: dict, now: float) -> float | None:
+    """First-parent commit time after the recorded baseline; absent proof is unknown."""
+    base, workspace = rec.get("worktree_base_sha"), rec.get("workspace")
+    if not base or not workspace:
+        return None
+    try:
+        if _git("merge-base", "--is-ancestor", base, "HEAD", cwd=workspace).returncode:
+            return None
+        result = _git("log", "--first-parent", "--reverse", "--format=%ct",
+                      f"{base}..HEAD", cwd=workspace)
+        if result.returncode or not result.stdout.strip():
+            return None
+        stamp = float(result.stdout.splitlines()[0])
+        return stamp if int(rec.get("spawned_at", now)) <= stamp <= now else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def delivered_with_residuals(rec: dict | None, verdict: str, cause: str) -> bool:
+    """A task job that reported blocked but already delivered its work.
+
+    aegis-n27d.8.2.7: 29 of 194 blocked task jobs in three days had published
+    and verified a PR at their final tested commit; only metadata, CI, merge,
+    deploy or out-of-bound validation remained. Counting them as blocked hid
+    the real blocks. Delivered means: the job's own verified publication on
+    this repository, and a workspace whose HEAD is exactly that published head
+    with no uncommitted tracked changes. Anything unproved stays blocked."""
+    if (verdict != "blocked" or cause != "report" or not rec or rec.get("job") != "task"
+            or rec.get("result") is not None or rec.get("mini") or not rec.get("workspace")):
+        return False
+    pub = rec.get("publication")
+    if not (isinstance(pub, dict) and pub.get("verified") is True
+            and type(pub.get("pr")) is int and pub["pr"] > 0
+            and pub.get("repo") == rec.get("repo")
+            and _SHA.fullmatch(pub.get("head") or "")):
+        return False
+    try:
+        head = _git("rev-parse", "HEAD", cwd=rec["workspace"])
+        dirty = _git("status", "--porcelain", "--untracked-files=no", cwd=rec["workspace"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return (not head.returncode and head.stdout.strip() == pub["head"]
+            and not dirty.returncode and not dirty.stdout.strip())
+
+
 def record_result(root, name: str, verdict: str, summary: str, cause: str,
-                  now: float) -> dict:
+                  now: float, *, residuals: bool = False) -> dict:
     """Write the result ONCE. A second ending (a report racing a timeout) keeps
     the first result, so the administrator never hears two different stories."""
     # Read transcripts OUTSIDE the ledger lock; stored only with the first result.
@@ -3344,10 +3564,12 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
     if prior is not None and prior.get("result") is None:
         try:
             from . import job_usage
-            usage = job_usage.collect(prior, now=now)
+            usage = job_usage.collect(prior, now=now, root=root)
         except Exception as error:  # noqa: BLE001 - capture must never fail an ending
             usage = {"captured_at": now, "state": "unknown",
                      "reason": f"usage capture failed: {type(error).__name__}"}
+    commit_at = (first_commit_at(prior, now)
+                 if prior and prior.get("result") is None else None)
     repair_bundle = None
     if prior and prior.get("job") == "triage" and verdict in ("blocked", "failed"):
         from .triage_repair import preserve
@@ -3359,10 +3581,36 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
         if rec.get("result") is None:
             if repair_bundle:
                 rec["repair_bundle"] = repair_bundle
+            rec["first_commit_at"] = commit_at
+            # rec["turns"] counts COMPLETED turns: on_stop runs at each turn's
+            # Stop and ignores a job that is no longer LAUNCHING/LIVE. A job
+            # reports from INSIDE its last turn, so that turn ends after the
+            # result moved the job to ENDING and was never counted. A codex job
+            # usually does all its work in one turn, so it recorded 0 (244 of
+            # 267 codex jobs, n27d.8.1.1). A report therefore adds the
+            # reporting turn. Other endings (timeout, teardown, launch failure)
+            # add nothing, because no turn is known to be in progress. With
+            # neither observation, the transcript count is used; with none of
+            # these, UNKNOWN (None), never 0.
+            turns = rec.get("turns")
+            completed = (turns if isinstance(turns, int) and not isinstance(turns, bool)
+                         and turns >= 0 else None)
+            hook = (completed + 1 if completed is not None and cause == "report"
+                    else completed if completed else None)
+            transcript = (usage or {}).get("turns") if isinstance(usage, dict) else None
+            if hook:
+                rec["terminal_turns"], rec["terminal_turns_source"] = hook, "stop_hook"
+            elif (isinstance(transcript, int) and not isinstance(transcript, bool)
+                  and transcript > 0):
+                rec["terminal_turns"], rec["terminal_turns_source"] = transcript, "transcript"
+            else:
+                rec["terminal_turns"], rec["terminal_turns_source"] = None, None
             if usage is not None:
                 rec["usage"] = usage
-            rec["result"] = {"verdict": verdict, "summary": summary[:1500],
+            rec["result"] = {"verdict": verdict, "summary": summary,
                              "cause": cause, "at": now}
+            if residuals:
+                rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
             rec["state"] = ENDING
             rec["ended_at"] = now
             from .terminal_reconciliation import request
@@ -3378,6 +3626,8 @@ def report_head(rec: dict) -> str:
     target = f" {rec['repo']}#{rec['pr']}" if rec.get("pr") else ""
     head = (f"[ephemeral {rec['job']}{target}] {rec['name']} ({rec['harness']}, "
             f"attempt {rec.get('attempt', 1)}): {r['verdict'].upper()}")
+    if r.get("delivered_with_residuals"):
+        head += " (delivered with residuals)"
     if r["cause"] != "report":
         head += f" — ended by {r['cause']}"
     return head
@@ -3386,10 +3636,15 @@ def report_head(rec: dict) -> str:
 def report_text(rec: dict) -> str:
     r = rec["result"]
     text = report_head(rec) + ("\n\n" + r["summary"] if r["summary"] else "")
+    if mini := rec.get('mini_outcome'):
+        text += '\n\nMini lifecycle: ' + json.dumps(mini, sort_keys=True)
     if diagnostic := rec.get('exit_diagnostics'):
         text += (f"\n\nExit observation: {diagnostic['state']}; "
                  f"pane exit code={diagnostic['exit_code']}, signal={diagnostic['signal']}. "
                  "Bounded diagnostic labels and timestamps are in the job ledger.")
+    for field, label in (('publication', 'Publication'), ('end_publication', 'End publication')):
+        if rec.get(field):
+            text += '\n\n' + label + ': ' + json.dumps(rec[field], sort_keys=True)
     return text
 
 
@@ -3397,7 +3652,7 @@ def wake_text(rec: dict) -> str:
     """The live wake typed into a spawner's pane: a pointer, never the summary.
     The summary is the job agent's own words (for a review job, shaped by the
     PR it read); the wake is signed by st, so it must hold only what st wrote.
-    The summary stays in the durable event and the item comment, unsigned."""
+    The full summary stays in the linked evidence item, unsigned."""
     return (f"{report_head(rec)} for {rec['item']}. Read the result in your "
             f"stop events or on the item comment.")
 
@@ -3492,7 +3747,13 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     wake returns True (delivered), False (not typed) or None (typed, submit
     unconfirmed); the text it is given is wake_text, never the summary."""
     problems = []
-    text = report_text(rec)
+    if rec.get('report_evidence', {}).get('item'):
+        from .job_evidence import summary
+        text = summary(rec, rec['report_evidence']['item'])
+    elif rec.get('report_evidence'):
+        text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
+    else:
+        text = report_text(rec)
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     detail = (f"({why}) " if why else "") + text
@@ -3520,7 +3781,8 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
-        comment(rec["item"], text)
+        if not rec.get("report_evidence"):
+            comment(rec["item"], text)
     except Exception as exc:  # noqa: BLE001
         problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
     return problems
@@ -3692,39 +3954,8 @@ def record_publication(root, name, receipt, workspace):
                 or receipt.get("verified") is not True):
             raise Refused("publication receipt is not bound to a live source-job checkout")
         rec["publication"] = receipt
+        rec.pop("publication_refusal", None)
         write(root, rec)
-
-
-def clear_ignored_cargo_targets(dest: Path, git=_git) -> list[str]:
-    """Delete gitignored cargo target/ dirs in a worktree kept for its work.
-
-    historical incident: ~30 GB of a 36 GB storage loss was target/ dirs left in ended
-    eph-job worktrees that were kept because they held a dirty file, so their
-    rebuildable debris outlived the job. Only a directory git itself reports as
-    wholly ignored (never one holding a tracked or merely-untracked path), named
-    target, carrying cargo's CACHEDIR.TAG or sitting beside a Cargo.toml, and
-    resolving inside the worktree without a symlink is removed. Uncertain = keep."""
-    listed = git("-C", str(dest), "ls-files", "-z", "--others", "--ignored",
-                 "--exclude-standard", "--directory")
-    if listed.returncode != 0:
-        return []
-    root = dest.resolve()
-    cleared = []
-    for rel in listed.stdout.split("\0"):
-        rel = rel.rstrip("/")
-        if not rel or Path(rel).name != "target":
-            continue
-        path = dest / rel
-        if any(p.is_symlink() for p in [path, *path.parents] if p != dest and dest in p.parents):
-            continue
-        if not path.is_dir() or root not in path.resolve().parents:
-            continue
-        if not ((path / "CACHEDIR.TAG").is_file() or (path.parent / "Cargo.toml").is_file()):
-            continue
-        shutil.rmtree(path, ignore_errors=True)
-        if not path.exists():
-            cleared.append(rel)
-    return cleared
 
 
 def remove_workspace(rec: dict, root, git=_git) -> str:
@@ -3738,6 +3969,13 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
         return 'kept (not git-backed): ' + str(dest)
     if dest.is_symlink():
         return f"kept (symlink): {dest}"
+    from .mini_dispatch import unmerged
+    binding = rec.get('mini') or {}
+    if unmerged(root, rec) and any(
+            Path(p).resolve() == dest.resolve() or dest.resolve() in Path(p).resolve().parents
+            for p in (binding.get('file'), binding.get('descriptor')) if p):
+        # The mini file is the only copy of proposals home has not admitted.
+        return f"kept (unmerged mini proposals): {dest}"
     common = git('-C', str(dest), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     source = git('-C', str(shared), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     branch = git('-C', str(dest), 'symbolic-ref', '--quiet', '--short', 'HEAD')
@@ -3747,10 +3985,30 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
-    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git)
+    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
+                                 retain_until=retain_until(rec))
     if not dest.exists():
         return 'removed'
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
+
+
+# A failed or blocked job's tree is the evidence of what went wrong; a day is
+# long enough for a lead to look and short enough that the pool cannot fill
+# the disk with trees nobody will open (2026-12-11).
+DIAGNOSIS_RETENTION_S = 24 * 3600
+# A kept tree is re-tried at most this often: each attempt fetches and pushes.
+SWEEP_INTERVAL_S = 3600
+# Trees swept per call. The sweep runs on the spawn path, and a first pass
+# over a full pool (63 trees on 2026-12-11) must not hold a launch for minutes.
+SWEEP_BATCH = 8
+
+
+def retain_until(rec: dict) -> float | None:
+    """When a failed or blocked job's tree may be reaped; None if now."""
+    if (rec.get('result') or {}).get('verdict') not in ('failed', 'blocked'):
+        return None
+    ended = rec.get('torn_down_at') or (rec.get('result') or {}).get('at') or time.time()
+    return float(ended) + DIAGNOSIS_RETENTION_S
 
 
 
@@ -3862,12 +4120,18 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    # The report ends the run from inside the job's pane, after the result is
+    # recorded; a pane killed mid-ending left the run open (ledger `claimed`,
+    # shuttle `worked`). With the pane gone nothing else can race it, so end it
+    # again on the recorded result. run_end is a no-op for a terminal run.
+    ended = read(root, name) or rec
+    if ended.get("result") and (ended.get("shuttle_run") or {}).get("state"):
+        run_end(root, name, ended["result"]["verdict"])
     # A provisioner may have held the ledger lock while the pane was killed.
     # Re-read AFTER that lock is released: never overwrite its new destinations
     # with the stale spawn record read at the beginning of teardown.
     with lock(root):
         rec = read(root, name)
-        rec["tmpdir_teardown"] = remove_job_tmpdir(rec)
         rec["workspace_teardown"] = _try_remove_workspace(rec, root, git=git)
         if rec.get("codex_trust_config"):
             rec["codex_trust_teardown"] = untrust_codex_workspace(rec)
@@ -3878,13 +4142,18 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             if dest in seen:
                 continue
             seen.add(dest)
-            owned = dict(entry, name=name)
+            owned = dict(rec)
+            owned.update(entry, name=name)
             results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
         rec['worktree_teardowns'] = results
+        retained = any(r['result'] not in ('removed', 'none') for r in results)
+        rec['tmpdir_teardown'] = (remove_job_tmpdir(rec)
+            if not retained and rec['workspace_teardown'] in ('removed', 'none')
+            else 'kept (workspace retained)')
         # Exact external owner declarations also apply to scratch-only jobs.
         from . import event_cleanup
         try:
-            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git)
+            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             rec['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
         rec["state"] = DONE
@@ -3930,19 +4199,80 @@ def _wake_once(root, name: str, wake):
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
-           assignee_of=None) -> tuple[dict, list[str]]:
+           assignee_of=None, create_evidence=None) -> tuple[dict, list[str]]:
+    from .mini_dispatch import settle
+    with run_lock(root, name):
+        current = read(root, name)
+        if current and current.get('mini') and current.get('result') is None:
+            try:
+                outcome = settle(root, current)
+                current['mini_outcome'] = outcome
+            except (OSError, ValueError, KeyError, TypeError, Refused) as error:
+                outcome = {'phase': 'unknown', 'diagnostic': type(error).__name__}
+                current['mini_outcome'] = outcome
+            with lock(root):
+                write(root, current)
+            summary += '\nMini lifecycle: ' + outcome['phase']
+            if outcome['phase'] == 'held-unbound':
+                head = outcome['selected_head']
+                cursor = f"{head['store_id']}@{head['log_epoch']}#{head['tx']}"
+                summary += f'\nmerge held: proposals retained in mini {name} at head {cursor}'
+            elif outcome['phase'] != 'retired':
+                verdict = 'blocked'
     from .publication_receipt import merge
     try:
         if note := merge(root, name):
             summary = (summary + "\n" + note).strip()
     except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
         summary += "\npublication receipt retained: " + str(error)[:180]
-    rec = record_result(root, name, verdict, summary, cause, now)
+    # Delivery is judged on the job's OWN publication, before end publication
+    # can checkpoint a blocked job's work as a WIP draft. End publication then
+    # still runs on the job's own verdict, so a delivered draft keeps its
+    # residuals visible; only the recorded verdict changes.
+    residuals = delivered_with_residuals(read(root, name), verdict, cause)
+    from . import config, task_checkpoint
+    policy, _error = config.load_or_default(Path(root))
+    with run_lock(root, name):
+        current = read(root, name)
+        if (current and current.get('result') is None and policy.ephemeral.task_publish_first
+                and current.get('job') == 'task' and current.get('workspace')):
+            from .forge_lifecycle import api
+            from .pr_preflight import github
+            from contextlib import contextmanager
+            @contextmanager
+            def request():
+                from .credentials import delivery_environment
+                from .job_forgejo_auth import environment
+                env = environment(root, current, environ={**os.environ, **policy.env})
+                # Explicit delivery supersedes legacy resolution, as at launch.
+                if any('jobs' in row['to'] and row['name'] in
+                       {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
+                       for row in policy.credentials):
+                    env.pop('SHANTY_FORGE_AUTH_ERROR', None)
+                with delivery_environment(root, 'jobs', environ=env) as delivered:
+                    yield api(current, github, environ=delivered)
+            try:
+                if note := task_checkpoint.preserve(root, current, api_context=request,
+                                                     verdict=verdict, summary=summary):
+                    summary = (summary + '\n' + note).strip()
+            except Exception as error:  # A checkpoint failure must never suppress the result.
+                summary += '\nend publication UNKNOWN: ' + type(error).__name__
+    if residuals:
+        verdict = "done"
+    rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
     if wake is not None:
         wake = _wake_once(root, name, wake)
-    problems = notify(rec, persist_event=persist_event, comment=comment,
+    evidence_problems = []
+    if create_evidence is not None:
+        from .job_evidence import deliver
+        try:
+            rec = deliver(root, name, create=create_evidence, comment=comment)
+        except Exception as error:
+            rec = read(root, name)
+            evidence_problems.append(f"report evidence UNKNOWN ({type(error).__name__}); inspect before retrying")
+    problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
     schedule_teardown(name)
@@ -3989,6 +4319,90 @@ def _prompt_clock(root, name: str, since: float | None) -> None:
             else:
                 rec["prompt_since"] = since
             write(root, rec)
+
+
+def _ended_trees(rec: dict) -> list[str]:
+    return [p for p in dict.fromkeys(
+        [rec.get("workspace")] + [e.get("workspace") for e in rec.get("worktrees", [])])
+        if p and Path(p).is_dir()]
+
+
+def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | None:
+    """One ended job's cleanup, receipted on its ledger record."""
+    from . import event_cleanup
+    try:
+        rows = event_cleanup.cleanup(root, rec["name"], _ended_trees(rec), trigger=trigger,
+                                     run=git, rec=rec, busy=busy, log=lambda _l: None,
+                                     retain_until=retain_until(rec))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return dict(name=rec["name"], item=rec.get("item"), trigger=trigger, bytes=0,
+                    removed=[], line=f"{rec['name']}: {trigger} reap unknown: {type(error).__name__}")
+    receipt = dict(at=now, trigger=trigger, bytes=sum(r.get("bytes", 0) for r in rows),
+                   removed=[r["path"] for r in rows if r.get("bytes")])
+    with lock(root):
+        current = read(root, rec["name"])
+        if current is not None and current.get("state") == DONE:
+            current["last_reap_at"] = now
+            current.setdefault("reaps", []).append(receipt)
+            write(root, current)
+    return dict(receipt, name=rec["name"], item=rec.get("item"),
+                line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
+
+
+def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> list[dict]:
+    """Sync, then delete, ended jobs' trees; reclaim oldest-first under the floor.
+
+    2026-12-11 the eph pool took /srv/fleet2 from 224G to 41G free in 1.5h and
+    the floor then queued every spawn until a human reaped 17 ended targets by
+    hand. Only DONE jobs are candidates; cleanup proves each path idle, pushes
+    unpushed commits before a tree goes, and never removes unsynced work.
+
+    A kept tree is re-tried once its diagnosis window has closed, at most once
+    per SWEEP_INTERVAL_S. Below the disk floor every ended tree is a candidate,
+    oldest first, until space is back. Returns one receipt per reaped job."""
+    from . import disk
+    now = time.time() if now is None else now
+    ended = sorted((r for r in records(root)
+                    if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
+                   key=lambda r: r.get("torn_down_at") or 0)
+    out = []
+    due = [r for r in ended
+           if (retain_until(r) is None or now >= retain_until(r))
+           and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S]
+    for rec in due[:SWEEP_BATCH]:
+        out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
+    if disk.read(policy, root, usage=usage).state != disk.LOW:
+        return out
+    swept = {r["name"] for r in out}
+    for rec in ended:
+        if rec["name"] in swept or not _ended_trees(rec):
+            continue
+        out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
+        if disk.read(policy, root, usage=usage).state != disk.LOW:
+            break
+    return out
+
+
+def worktree_metrics(root, now=None) -> str:
+    """Count job trees on disk by lifecycle state.
+
+    `held` is the number that must stay zero: an ended tree past its diagnosis
+    window that the sweep could not sync and delete (2026-12-11 there were 63)."""
+    now = time.time() if now is None else now
+    counts = dict(live=0, retained=0, held=0)
+    try:
+        for rec in records(root):
+            if not rec.get("worktree_of") or not _ended_trees(rec):
+                continue
+            if rec.get("state") != DONE:
+                counts["live"] += 1
+            else:
+                until = retain_until(rec)
+                counts["retained" if until is not None and now < until else "held"] += 1
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "# eph worktree counts UNKNOWN\n"
+    return "# TYPE st_eph_worktrees gauge\n" + "".join(
+        f'st_eph_worktrees{{state="{k}"}} {v}\n' for k, v in counts.items())
 
 
 def disk_build_caches() -> tuple[str, ...]:
@@ -4056,7 +4470,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         # the agent never started in (aegis-5x2x c10: eph-task-48be8f held a pool
         # slot at a shell prompt until stopped by hand), so pane_alive alone
         # must not keep it until the deadline.
-        cause = ("timeout" if now >= rec["deadline"]
+        cause = ("timeout" if rec["deadline"] is not None and now >= rec["deadline"]
                  else "" if launching
                  else "died" if not pane_alive(f"st-{name}")
                  else "launch stalled" if rec["state"] == LAUNCHING else "")
@@ -4083,6 +4497,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
 # --- views --------------------------------------------------------------------
 
 def _left(rec, now) -> str:
+    if rec["deadline"] is None:
+        return "no deadline"
     left = int((rec["deadline"] - now) // 60)
     return f"{left}m left" if left >= 0 else f"{-left}m OVER"
 

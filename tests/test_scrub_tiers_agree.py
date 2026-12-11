@@ -107,3 +107,25 @@ def test_the_guard_does_not_count_bead_ids_toward_a_REFUSAL():
         assert "$tickets" not in ln, (
             "bead ids are counted toward a REFUSAL again. The graph rates them "
             "warn; see aegis-krlog for what that cost.")
+
+
+@pytest.mark.skipif(not GUARD.exists(), reason="guard script not present")
+def test_the_selftest_never_pipes_captured_output_into_grep_q():
+    """The selftest's verdicts must not race. The guard runs under `pipefail`, and
+    bash's printf writes one line per write(). In `printf '%s' "$out" | grep -q X`,
+    grep can match and exit before printf's last line, and that last write then dies
+    of SIGPIPE, so the pipeline returns 141 and the selftest reports a miss on output
+    that contains X. This failed CI once on an unchanged commit that passed on rerun.
+
+    The pattern below is the construct that raced. A new check that reintroduces it
+    fails here instead of flaking later.
+    """
+    racy = re.compile(r'"\$out"\s*\|\s*grep\s+(?:-\w*q|.*>\s*/dev/null)')
+    hits = [
+        f"{n}: {line.strip()}"
+        for n, line in enumerate(GUARD.read_text().splitlines(), 1)
+        if racy.search(line) and not line.lstrip().startswith("#")
+    ]
+    assert not hits, (
+        "selftest pipes captured output into grep under pipefail; use out_has:\n"
+        + "\n".join(hits))

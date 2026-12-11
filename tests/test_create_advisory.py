@@ -1,5 +1,7 @@
 import json
 import os
+import select
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -81,35 +83,69 @@ def test_unconfigured_is_skip_not_no_match(agent, monkeypatch):
 @pytest.mark.parametrize('stat_error', [None, FileNotFoundError, ProcessLookupError])
 def test_hung_worker_and_descendant_are_killed(agent, monkeypatch, tmp_path, stat_error):
     original = subprocess.Popen
-    pidfile = tmp_path / 'pid'
+    children = []
+    timeouts = []
+    descendant = None
+    killpg = os.killpg
     def hung(*args, **kwargs):
-        code = "import subprocess,time; p=subprocess.Popen(['sleep','30']); open(%r,'w').write(str(p.pid)); time.sleep(30)" % str(pidfile)
-        return original([sys.executable, '-c', code], **kwargs)
+        code = ("import subprocess,time; p=subprocess.Popen(['sleep','30']); "
+                "print(p.pid, flush=True); time.sleep(30)")
+        child = original([sys.executable, '-c', code], **kwargs)
+        children.append(child)
+        # Establish the descendant before starting the deadline under test.
+        assert select.select([child.stdout], [], [], 5)[0], 'worker did not start'
+        nonlocal descendant
+        descendant = int(child.stdout.readline())
+        wait = child.wait
+        # A broken kill must fail promptly and still reach guarded cleanup.
+        monkeypatch.setattr(child, 'wait', lambda timeout=None: wait(
+            timeout=5 if timeout is None else timeout))
+        communicate = child.communicate
+
+        def bounded(*args, **kwargs):
+            timeouts.append(kwargs.get('timeout'))
+            assert kwargs.get('timeout') == a.BUDGET
+            return communicate(*args, **kwargs)
+
+        monkeypatch.setattr(child, 'communicate', bounded)
+        return child
     monkeypatch.setattr(a.subprocess, 'Popen', hung)
-    started = time.monotonic()
-    assert 'time budget' in a.advise(dict(title='foo'))
-    assert time.monotonic() - started < 2
-    # A killed child may be a zombie until its subreaper reaps it; it cannot run.
-    stat = Path('/proc') / pidfile.read_text() / 'stat'
-    if stat_error is not None:
-        read_text = Path.read_text
-        def vanished(path, *args, **kwargs):
-            if path == stat:
-                raise stat_error()
-            return read_text(path, *args, **kwargs)
-        monkeypatch.setattr(Path, 'read_text', vanished)
-    # Waiting for the parent does not wait for the descendant to process SIGKILL.
-    deadline = time.monotonic() + 1
-    while True:
-        try:
-            state = stat.read_text().split()[2]
-        # Reaping after open can make the procfs read fail with ESRCH.
-        except (FileNotFoundError, ProcessLookupError):
-            break
-        if state == 'Z':
-            break
-        assert time.monotonic() < deadline, f'descendant still running: {state}'
-        time.sleep(.01)
+    monkeypatch.setattr(a, 'BUDGET', .05)
+    try:
+        assert 'time budget' in a.advise(dict(title='foo'))
+        # Scheduler delays do not change the required wait budget or cleanup.
+        assert timeouts == [a.BUDGET]
+        assert len(children) == 1 and children[0].returncode == -9
+        # A killed child may be a zombie until its subreaper reaps it; it cannot run.
+        stat = Path('/proc') / str(descendant) / 'stat'
+        if stat_error is not None:
+            read_text = Path.read_text
+            def vanished(path, *args, **kwargs):
+                if path == stat:
+                    raise stat_error()
+                return read_text(path, *args, **kwargs)
+            monkeypatch.setattr(Path, 'read_text', vanished)
+        # Waiting for the parent does not wait for the descendant to process SIGKILL.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                state = stat.read_text().split()[2]
+            # Reaping after open can make the procfs read fail with ESRCH.
+            except (FileNotFoundError, ProcessLookupError):
+                break
+            if state == 'Z':
+                break
+            assert time.monotonic() < deadline, f'descendant still running: {state}'
+            time.sleep(.01)
+    finally:
+        for child in children:
+            try:
+                killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=5)
+            for stream in (child.stdin, child.stdout):
+                stream.close()
 
 
 def test_hook_preserves_previous_permission_and_context(agent, monkeypatch):

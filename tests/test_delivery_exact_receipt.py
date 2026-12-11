@@ -12,8 +12,27 @@ from test_delivery_custody import fixtures, records, QUEUED, READY
 pytestmark = pytest.mark.real_store
 
 
-@pytest.fixture
-def receipt_seam(tmp_path, monkeypatch):
+@pytest.fixture(params=['native', 'compatibility'])
+def receipt_seam(tmp_path, monkeypatch, request):
+    from shantytown import inbox_snapshot
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+
+    class WatermarkReply:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, size):
+            return json.dumps({'store_id': 'receipt-test', 'watermark_tx': 1}).encode()
+
+    # The native inbox now certifies its list through HTTP as well as the SDK.
+    # Keep both transports local so receipt tests reach the exact-ID checks.
+    monkeypatch.setattr(inbox_snapshot, 'urlopen', lambda *a, **k: WatermarkReply())
     panes, calls, card, reg, legacy = fixtures(tmp_path, monkeypatch, state=None)
     tracker = sd.SdTracker(quipu='https://example.test', prefix='test')
     monkeypatch.setattr(tracker, 'prove_store', lambda: sd.StoreProof(
@@ -25,6 +44,17 @@ def receipt_seam(tmp_path, monkeypatch):
         commands.append(cmd)
         start = cmd.index('msg')
         args = cmd[start:]
+        if args[1] == 'inbox':
+            if request.param == 'compatibility':
+                return CompletedProcess(cmd, 1, '', "error: unrecognized subcommand 'inbox'")
+            if '--help' in args:
+                return CompletedProcess(cmd, 0, 'counted inbox', '')
+            values = [] if fault.get('hide_unread') else [
+                v for v in rows.values() if v.get('read_at') is None]
+            page = dict(messages=values, total=len(values), returned=len(values),
+                        has_more=False, to='worker', since='2026-01-01T00:00:00Z',
+                        windows=[None])
+            return CompletedProcess(cmd, 0, json.dumps(page), '')
         if args[1] == 'show':
             if fault.get('error'):
                 raise fault['error']

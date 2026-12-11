@@ -181,6 +181,7 @@ def test_job_exec_carries_protected_config_after_drop(policy, pinned_config, mon
     monkeypatch.setattr(job_launch.os, 'execve', execute)
     job_launch.execute(dict(home=str(policy.parent), username='_stjobs', principal='synthetic-owner',
                            root='/private/job', workspace=str(policy.parent),
+                           request={'job': 'task', 'item': 'sample-1'},
                            environment={}, argv=['/usr/bin/true']))
     assert events == ['drop', 'exec']
 

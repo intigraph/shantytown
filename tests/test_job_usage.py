@@ -68,7 +68,7 @@ def test_first_result_records_usage_once_and_a_capture_error_never_fails_it(tmp_
     eph.write(tmp_path, rec)
     calls = []
     monkeypatch.setattr(job_usage, "collect",
-                        lambda r, now=None: calls.append(r["name"]) or {"state": "known", "totals": {"total_tokens": 9}})
+                        lambda r, now=None, root=None: calls.append(r["name"]) or {"state": "known", "totals": {"total_tokens": 9}})
     eph.record_result(tmp_path, rec["name"], "done", "ok", "report", time.time())
     assert eph.read(tmp_path, rec["name"])["usage"]["totals"]["total_tokens"] == 9
     eph.record_result(tmp_path, rec["name"], "failed", "late", "timeout", time.time())
@@ -76,9 +76,153 @@ def test_first_result_records_usage_once_and_a_capture_error_never_fails_it(tmp_
 
     other = dict(rec, name="eph-task-d4e5f6")
     eph.write(tmp_path, other)
-    def boom(r, now=None):
+    def boom(r, now=None, root=None):
         raise RuntimeError("disk")
     monkeypatch.setattr(job_usage, "collect", boom)
     out = eph.record_result(tmp_path, other["name"], "failed", "x", "timeout", time.time())
     assert out["result"]["verdict"] == "failed"
     assert eph.read(tmp_path, other["name"])["usage"]["state"] == "unknown"
+
+
+def test_terminal_observations_survive_second_ending(tmp_path, monkeypatch):
+    rec = dict(name='eph-task-observed', state=eph.LAUNCHING, turns=3)
+    eph.write(tmp_path, rec)
+    eph.record_delivery(tmp_path, rec['name'], True, 10)
+    monkeypatch.setattr(eph, 'first_commit_at', lambda rec, now: 12)
+    monkeypatch.setattr(job_usage, 'collect', lambda rec, now, root=None: {'state': 'unknown'})
+    got = eph.record_result(tmp_path, rec['name'], 'done', 'ok', 'report', 20)
+    assert got['delivery'] == {'state': 'verified', 'at': 10}
+    assert got['first_commit_at'] == 12
+    assert got['terminal_turns'] == 4          # 3 completed + the reporting turn
+    got = eph.record_result(tmp_path, rec['name'], 'failed', 'late', 'timeout', 30)
+    assert got['first_commit_at'] == 12 and got['terminal_turns'] == 4
+
+
+def test_delivery_failure_and_unobserved_turns(tmp_path):
+    rec = dict(name='eph-task-failed', state=eph.LAUNCHING, turns=0)
+    eph.write(tmp_path, rec)
+    eph.record_delivery(tmp_path, rec['name'], False, 10)
+    got = eph.record_result(tmp_path, rec['name'], 'failed', 'no prompt', 'launch failed', 20)
+    assert got['delivery']['state'] == 'failed'
+    assert got['terminal_turns'] is None and got['first_commit_at'] is None
+
+
+def test_first_commit_uses_baseline_and_first_parent(tmp_path):
+    import subprocess
+    def git(*args):
+        return subprocess.run(['git', '-C', str(tmp_path), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git('init')
+    git('config', 'user.name', 'Test')
+    git('config', 'user.email', 'test@example.com')
+    git('commit', '--allow-empty', '-m', 'baseline')
+    base = git('rev-parse', 'HEAD')
+    rec = dict(workspace=str(tmp_path), worktree_base_sha=base, spawned_at=0)
+    assert eph.first_commit_at(rec, time.time()+1) is None
+    git('commit', '--allow-empty', '-m', 'first')
+    stamp = int(git('show', '-s', '--format=%ct', 'HEAD'))
+    git('commit', '--allow-empty', '-m', 'second')
+    assert eph.first_commit_at(rec, time.time()+1) == stamp
+    assert eph.first_commit_at(dict(rec, spawned_at=stamp+1), time.time()+1) is None
+    assert eph.first_commit_at(dict(rec, worktree_base_sha='missing'), time.time()+1) is None
+
+
+# --- aegis-n27d.8.1: codex jobs write rollouts into their own CODEX_HOME -------
+
+def _job_home_rollout(root, name, ws, sid="01a3-job", turns=2, total=900, usage=True):
+    path = (root / "settings" / "codex" / f"agent-{name}" / "sessions" / "2026" / "12" / "09"
+            / f"rollout-{sid}.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [{"type": "session_meta", "payload": {"id": sid, "cwd": str(ws)}}]
+    lines += [{"type": "turn_context", "payload": {"model": "gpt-job", "cwd": str(ws)}}] * turns
+    if usage:
+        lines.append({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 800, "cached_input_tokens": 700, "output_tokens": 100,
+            "reasoning_output_tokens": 0, "total_tokens": total}}}})
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return path
+
+
+def test_codex_job_usage_is_read_from_the_jobs_own_codex_home(tmp_path):
+    root, ws = tmp_path / "root", tmp_path / "ws" / "eph-task-c0ffee"
+    rec = {"name": "eph-task-c0ffee", "harness": "codex", "workspace": str(ws)}
+    _job_home_rollout(root, rec["name"], ws, turns=3)
+    # Before: the durable XDG store alone has nothing, which was every codex job.
+    assert job_usage.collect(rec, home=tmp_path, state_base=tmp_path / "state")["state"] == "unknown"
+    got = job_usage.collect(rec, home=tmp_path, state_base=tmp_path / "state", root=root)
+    assert got["state"] == "known" and got["totals"]["total_tokens"] == 900
+    assert got["sessions"][0]["model"] == "gpt-job" and got["sessions"][0]["turns"] == 3
+    assert got["turns"] == 3
+
+
+def test_a_rollout_reachable_from_both_homes_is_counted_once(tmp_path):
+    root, ws = tmp_path / "root", tmp_path / "ws" / "eph-task-c0ffee"
+    rec = {"name": "eph-task-c0ffee", "harness": "codex", "workspace": str(ws)}
+    real = _job_home_rollout(root, rec["name"], ws)
+    link = tmp_path / "state" / "shantytown" / "codex" / rec["name"] / "sessions"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real.parents[3])
+    got = job_usage.collect(rec, home=tmp_path, state_base=tmp_path / "state", root=root)
+    assert len(got["sessions"]) == 1 and got["totals"]["total_tokens"] == 900
+
+
+def test_transcript_turns_are_unknown_unless_every_session_counted(tmp_path):
+    root, ws = tmp_path / "root", tmp_path / "ws" / "eph-task-c0ffee"
+    rec = {"name": "eph-task-c0ffee", "harness": "codex", "workspace": str(ws)}
+    _job_home_rollout(root, rec["name"], ws, sid="a", turns=2)
+    _job_home_rollout(root, rec["name"], ws, sid="b", turns=0)
+    got = job_usage.collect(rec, home=tmp_path, state_base=tmp_path / "state", root=root)
+    assert got["turns"] is None                                   # never a partial sum
+
+
+def test_terminal_turns_fall_back_to_the_transcript_only_when_the_hook_never_counted(tmp_path, monkeypatch):
+    monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
+    monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "known", "turns": 4})
+    eph.write(tmp_path, dict(name="eph-task-hookless", state=eph.LAUNCHING, turns=0))
+    got = eph.record_result(tmp_path, "eph-task-hookless", "failed", "late", "timeout", 20)
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (4, "transcript")
+    eph.write(tmp_path, dict(name="eph-task-hooked", state=eph.LAUNCHING, turns=6))
+    got = eph.record_result(tmp_path, "eph-task-hooked", "done", "ok", "report", 20)
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (7, "stop_hook")   # 6 + reporting turn
+    monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "unknown"})
+    eph.write(tmp_path, dict(name="eph-task-blind", state=eph.LAUNCHING, turns=0))
+    got = eph.record_result(tmp_path, "eph-task-blind", "failed", "late", "timeout", 20)
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (None, None)
+
+
+def test_record_result_passes_the_ledger_root_to_usage_capture(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
+    monkeypatch.setattr(job_usage, "collect",
+                        lambda rec, now=None, root=None: seen.setdefault("root", root) and {"state": "unknown"})
+    eph.write(tmp_path, dict(name="eph-task-rooted", state=eph.LAUNCHING))
+    eph.record_result(tmp_path, "eph-task-rooted", "done", "ok", "report", 20)
+    assert seen["root"] == tmp_path
+
+
+def test_a_single_turn_job_that_reports_counts_its_reporting_turn(tmp_path, monkeypatch):
+    """n27d.8.1.1: codex usually works in ONE turn and reports from inside it.
+    The turn's Stop arrives after the result, when on_stop ignores the job, so
+    the completed-turn counter stays 0. Measured: 244 of 267 codex jobs."""
+    monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
+    monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "unknown"})
+    name = "eph-task-oneturn"
+    eph.write(tmp_path, dict(name=name, state=eph.LIVE, turns=0, deadline=None,
+                             max_turns=40, max_context_k=500))
+    got = eph.record_result(tmp_path, name, "done", "ok", "report", 20)   # inside turn 1
+    assert eph.on_stop(tmp_path, name, None, 21) == ""                   # turn 1 ends: ignored
+    assert eph.read(tmp_path, name)["turns"] == 0                        # before: recorded 0
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (1, "stop_hook")
+
+
+def test_endings_outside_a_report_do_not_invent_a_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(eph, "first_commit_at", lambda rec, now: None)
+    monkeypatch.setattr(job_usage, "collect", lambda rec, now=None, root=None: {"state": "unknown"})
+    for i, cause in enumerate(("timeout", "launch failed", "turn budget")):
+        name = f"eph-task-end{i}"
+        eph.write(tmp_path, dict(name=name, state=eph.LIVE, turns=0))
+        got = eph.record_result(tmp_path, name, "failed", "x", cause, 20)
+        assert (got["terminal_turns"], got["terminal_turns_source"]) == (None, None)
+    eph.write(tmp_path, dict(name="eph-task-end9", state=eph.LIVE, turns=7))
+    got = eph.record_result(tmp_path, "eph-task-end9", "failed", "x", "timeout", 20)
+    assert (got["terminal_turns"], got["terminal_turns_source"]) == (7, "stop_hook")

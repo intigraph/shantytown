@@ -89,7 +89,7 @@ def test_a_self_named_or_detached_job_branch_publishes_the_tested_ff(repair, how
 
 
 @pytest.mark.parametrize('fault', ['missing-pin', 'wrong-repo', 'wrong-pr', 'local-main',
-                                 'external', 'moved-ancestor', 'renamed'])
+                                 'fork', 'moved-ancestor', 'renamed'])
 def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fault):
     rec, head, info, run, calls, remote, _ = repair
     tip = info['head']['sha']
@@ -99,7 +99,7 @@ def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fau
     elif fault == 'local-main':
         assert git('-C', rec['workspace'], 'branch', '-f', 'main', head).returncode == 0
         assert git('-C', rec['workspace'], 'switch', 'main').returncode == 0
-    elif fault == 'external': info['author_association'] = 'CONTRIBUTOR'
+    elif fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
     elif fault == 'moved-ancestor':
         # Even an advanced remote tip already contained in tested HEAD is a
         # moved launch lease, not permission to overwrite another job's work.
@@ -111,16 +111,18 @@ def test_launch_lease_and_source_branch_are_enforced_before_any_push(repair, fau
     assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == tip
 
 
-def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
+@pytest.mark.parametrize('association', ['MEMBER', 'CONTRIBUTOR', 'NONE', None])
+def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch, association):
     from shantytown import cli
     from test_ephemeral import _st
     root, _, launched = store
     _, _, info, _, _, remote, _ = repair
+    info['author_association'] = association
     assert git('-C', cli._resolve_repo('o/n'), 'fetch', remote, info['head']['sha']).returncode == 0
     monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
                         if path == 'repos/o/n' else info)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
-               '--item', 'it-1') == cli.OK
+               '--item', 'it-1', '--head', info['head']['sha']) == cli.OK
     rec, = eph.records(root)
     assert rec['publication_binding'] == dict(repo='o/n', pr=7, branch='feature/fix',
                                              head=info['head']['sha'])
@@ -128,20 +130,20 @@ def test_spawn_records_existing_pr_launch_binding(store, repair, monkeypatch):
     assert len(launched) == 1
 
 
-@pytest.mark.parametrize('fault', ['external', 'fork', 'closed', 'base'])
+@pytest.mark.parametrize('fault', ['fork', 'closed', 'base', 'wrong-head'])
 def test_spawn_refuses_unsafe_publication_target_before_launch(store, repair, monkeypatch, fault):
     from shantytown import cli
     from test_ephemeral import _st
     root, _, launched = store
     _, _, info, _, _, _, _ = repair
-    if fault == 'external': info['author_association'] = 'NONE'
-    elif fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
+    if fault == 'fork': info['head']['repo']['full_name'] = 'other/n'
     elif fault == 'closed': info['state'] = 'closed'
     elif fault == 'base': info['head']['ref'] = 'main'
     monkeypatch.setattr(cli, '_gh_json', lambda path: {'full_name': 'o/n'}
                         if path == 'repos/o/n' else info)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--pr', '7',
-               '--item', 'it-1') == cli.REFUSED
+               '--item', 'it-1', '--head',
+               'b' * 40 if fault == 'wrong-head' else info['head']['sha']) == cli.REFUSED
     assert launched == []
 
 
@@ -286,7 +288,8 @@ def test_attended_pr_triage_publishes_with_the_same_ff_guard(repair):
 
 
 @pytest.mark.parametrize('job', ['task', 'triage'])
-def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, job):
+@pytest.mark.parametrize('readonly_controller', [False, True])
+def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, job, readonly_controller):
     from shantytown import cli
     from test_ephemeral import _st
     rec, head, info, run, calls, remote, _ = repair
@@ -298,9 +301,13 @@ def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, j
     monkeypatch.setenv('SHANTY_AGENT', rec['name'])
     monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
     monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
-    monkeypatch.setattr(cli, '_gh_json', lambda _: info)
+    monkeypatch.setattr(cli, '_publication_api', lambda _: lambda path: info)
     publish = pub.publish
     monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
+    if readonly_controller:
+        def readonly(*args):
+            raise OSError(30, 'Read-only file system')
+        monkeypatch.setattr(eph, 'lock', readonly)
     assert _st(root, '--publish', '--head', head) == cli.OK
     from shantytown import publication_receipt
     receipt = json.loads((Path(rec['workspace']) / publication_receipt.FILE).read_text())
@@ -309,6 +316,35 @@ def test_publish_cli_persists_receipt_after_verified_push(repair, monkeypatch, j
         repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
     assert len([c for c in calls if c[2] == 'push']) == 1
+
+
+@pytest.mark.parametrize('new_task', [False, True])
+def test_publish_cli_preserves_refusal_with_readonly_controller(repair, monkeypatch, capsys, new_task):
+    from shantytown import cli, task_checkpoint
+    from test_ephemeral import _st
+    rec, head, _, _, _, _, _ = repair
+    if new_task:
+        rec.pop('pr')
+    root = Path(rec['workspace']).parent / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    eph.write(root, rec)
+    before = eph.read(root, rec['name'])
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+
+    def refused(*args, **kwargs):
+        raise eph.Refused('binding-moved')
+
+    def readonly(*args, **kwargs):
+        raise OSError(30, 'Read-only file system')
+
+    monkeypatch.setattr(pub, 'publish', refused)
+    monkeypatch.setattr(task_checkpoint, 'publish', refused)
+    monkeypatch.setattr(eph, 'lock', readonly)
+    assert _st(root, '--publish', '--head', head) == cli.REFUSED
+    assert capsys.readouterr().err.strip() == 'refused: binding-moved'
+    assert eph.read(root, rec['name']) == before
 
 
 @pytest.mark.parametrize('fault', ['hold', 'outside', 'head'])
@@ -573,3 +609,174 @@ def test_public_guard_judges_only_branch_additions(repair, monkeypatch, scenario
     else:
         assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
         assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('job', ['task', 'triage'])
+def test_forgejo_publication_rechecks_real_pr_branch(repair, job):
+    rec, head, info, run, calls, remote, base = repair
+    rec.update(forge='forgejo', job=job, head=info['head']['sha'])
+    info.pop('author_association')
+    def request(path):
+        if path == 'repos/o/n':
+            return dict(full_name='o/n', private=True, internal=False)
+        return info
+    def forge_git(*args):
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, 'https://forge.example/o/n.git\n', '')
+        return run(*args)
+    assert pub.publish(rec, head, gh=request, git=forge_git)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/main').stdout.strip() == base
+
+
+@pytest.mark.parametrize('job', ['task', 'triage'])
+def test_five_path_conflict_merge_publishes_descendant_without_switching(repair, tmp_path, job):
+    rec, _, info, run, calls, remote, _ = repair
+    rec.update(job=job, head=info['head']['sha'])
+    ws = Path(rec['workspace'])
+    main = tmp_path / 'main-writer'
+    assert git('clone', '--branch', 'main', remote, main).returncode == 0
+    for key, value in [('user.name', 'Fixture'), ('user.email', 'fixture@example.invalid')]:
+        assert git('-C', main, 'config', key, value).returncode == 0
+    paths = [f'conflict-{i}' for i in range(5)]
+    for path in paths:
+        (main / path).write_text('current main\n')
+        (ws / path).write_text('repair branch\n')
+    for tree in (main, ws):
+        assert git('-C', tree, 'add', *paths).returncode == 0
+        assert git('-C', tree, 'commit', '-m', 'Add source files').returncode == 0
+    assert git('-C', main, 'push', 'origin', 'main').returncode == 0
+    current_main = git('-C', main, 'rev-parse', 'HEAD').stdout.strip()
+    branch = git('-C', ws, 'symbolic-ref', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'fetch', 'origin').returncode == 0
+    assert git('-C', ws, 'merge', 'origin/main').returncode == 1
+    assert set(git('-C', ws, 'diff', '--name-only', '--diff-filter=U').stdout.split()) == set(paths)
+    assert git('-C', ws, 'restore', '--ours', '--worktree', '--', *paths).returncode == 0
+    (ws / paths[0]).write_text('combined resolution\n')
+    assert git('-C', ws, 'add', *paths).returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'Merge current base and resolve conflicts').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    assert git('-C', ws, 'symbolic-ref', 'HEAD').stdout.strip() == branch
+    for ancestor in (info['head']['sha'], current_main):
+        assert git('-C', ws, 'merge-base', '--is-ancestor', ancestor, head).returncode == 0
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['verified']
+    assert git('--git-dir', remote, 'rev-parse', 'feature/fix').stdout.strip() == head
+    assert git('--git-dir', remote, 'rev-parse', 'main').stdout.strip() == current_main
+    assert len([call for call in calls if call[2] == 'push']) == 1
+
+
+@pytest.mark.parametrize('outcome', ['updated', 'guard-refused'])
+def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatch, capsys, tmp_path, outcome):
+    """aegis-n27d.8.2 M1: --publish carries the PR body a job may not gh-edit."""
+    from types import SimpleNamespace
+    from shantytown import cli, publication_receipt, publication_text as guard
+    from test_ephemeral import _st
+    rec, head, info, run, calls, remote, _ = repair
+    rec.update(head=info['head']['sha'], item='it-1')
+    info.update(labels=[], draft=True, title='wip(task): x', body='old')
+    root = Path(rec['workspace']).parent / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    eph.write(root, rec)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix='',
+        publication_public_forgejo_repos=()))
+    monkeypatch.setattr(guard, 'item_checker', lambda: None)
+    patches = []
+
+    def api(path, body=None, *, method=None):
+        if path == 'repos/o/n':
+            visibility = 'private' if outcome == 'updated' else 'public'
+            return dict(id=1, full_name='o/n', visibility=visibility,
+                        private=visibility == 'private', internal=False)
+        if body is not None:
+            patches.append(body)
+            info.update(body)
+        # Like the forge, report the branch's real current tip.
+        info['head']['sha'] = git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip()
+        return info
+    monkeypatch.setattr(cli, '_publication_api', lambda _: api)
+    publish = pub.publish
+    monkeypatch.setattr(pub, 'publish', lambda *a, **k: publish(*a, **k, git=run))
+    text = ('Pre-existing failures\n\n- t::x pre-existing on base' if outcome == 'updated'
+            else 'Fixed example-ticket.')
+    body_file = tmp_path / 'body.md'
+    body_file.write_text(text)
+    capsys.readouterr()
+    assert _st(root, '--publish', '--head', head, '--pr-title', 'fix(module): finish it',
+               '--pr-body-file', str(body_file)) == cli.OK
+    printed = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    receipt = json.loads((Path(rec['workspace']) / publication_receipt.FILE).read_text())
+    assert receipt['publication'] == dict(repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+    if outcome == 'updated':
+        assert printed['metadata'] == ['body', 'title']
+        assert info['title'] == 'fix(module): finish it' and info['body'].startswith(text)
+        assert info['draft'] is True                         # draft state untouched
+    else:
+        assert 'public publication refused' in printed['metadata_refused'] and patches == []
+
+
+# --- a job's own earlier publish moves the head past the lease (aegis-n27d.8.2 P4)
+
+def _receipt(rec, head, *, job=None):
+    path = Path(rec['workspace']) / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or rec['name'], 'publication': dict(
+        repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)}))
+
+
+def _checkpoint_then_commit(rec, head, info, run, remote):
+    """First publish (the focused checkpoint), then more tested work locally."""
+    assert pub.publish(rec, head, gh=lambda _: info, git=run)['head'] == head
+    info['head']['sha'] = head                       # the forge now shows our checkpoint
+    ws = Path(rec['workspace'])
+    (ws / 'source').write_text('final tested fix')
+    assert git('-C', ws, 'commit', '-am', 'final').returncode == 0
+    return git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+
+
+@pytest.mark.parametrize('evidence', ['pending-receipt-file', 'ledger-receipt'])
+def test_a_second_publish_after_the_jobs_own_checkpoint_publishes(repair, evidence):
+    """Measured: 7 jobs (7.4 h) refused their own final --publish because their
+    automatic checkpoint had moved the PR past the launch lease."""
+    rec, head, info, run, calls, remote, _ = repair
+    final = _checkpoint_then_commit(rec, head, info, run, remote)
+    if evidence == 'pending-receipt-file':
+        _receipt(rec, head)
+    else:
+        rec['publication'] = dict(repo='o/n', pr=7, branch='feature/fix', head=head, verified=True)
+    assert pub.publish(rec, final, gh=lambda _: info, git=run)['head'] == final
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == final
+    pushes = [c for c in calls if c[2] == 'push']
+    assert '--force-with-lease=refs/heads/feature/fix:' + head in pushes[-1]   # leases the observed tip
+
+
+def test_without_own_receipt_a_moved_head_still_refuses(repair):
+    rec, head, info, run, calls, remote, _ = repair
+    final = _checkpoint_then_commit(rec, head, info, run, remote)
+    with pytest.raises(eph.Refused, match='binding moved since task launch'):
+        pub.publish(rec, final, gh=lambda _: info, git=run)
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+
+
+@pytest.mark.parametrize('fault', ['other-job', 'not-local', 'renamed-branch'])
+def test_a_receipt_never_admits_someone_elses_head(repair, fault):
+    rec, head, info, run, calls, remote, base = repair
+    final = _checkpoint_then_commit(rec, head, info, run, remote)
+    if fault == 'other-job':
+        _receipt(rec, head, job='eph-task-ffffff')
+    elif fault == 'not-local':
+        foreign = 'f' * 40                            # named by a receipt, never in this workspace
+        info['head']['sha'] = foreign
+        _receipt(rec, foreign)
+    else:
+        _receipt(rec, head)
+        info['head']['ref'] = 'feature/renamed'
+    pushes = len([c for c in calls if c[2] == 'push'])
+    with pytest.raises(eph.Refused):
+        pub.publish(rec, final, gh=lambda _: info, git=run)
+    assert len([c for c in calls if c[2] == 'push']) == pushes
+    assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head

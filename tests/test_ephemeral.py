@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -51,7 +52,7 @@ def test_config_reads_and_refuses_the_ephemeral_table(tmp_path):
     (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agent = 1\n")
     with pytest.raises(config.ConfigError, match="unknown key"):
         config.load(tmp_path)
-    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nlifetime_minutes = 0\n")
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nlifetime_minutes = -1\n")
     with pytest.raises(config.ConfigError, match="lifetime_minutes"):
         config.load(tmp_path)
     (tmp_path / "shantytown.toml").write_text("[ephemeral.harness_by_job]\nreveiw = \"codex\"\n")
@@ -1316,7 +1317,17 @@ def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
         # Cleanup fetches before proving remote reachability, restoring a
         # deleted tracking ref. An unavailable remote exercises UNKNOWN.
         _git('remote', 'set-url', 'origin', str(tmp_path / 'missing.git'), cwd=repo)
+    head = subprocess.run(['git', '-C', str(tree), 'rev-parse', 'HEAD'],
+                          check=True, capture_output=True, text=True).stdout.strip()
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    if output == 'commit':
+        # Unpushed commits are pushed to a rescue branch, then the tree goes.
+        assert done['worktree_teardowns'][0]['result'] == 'removed'
+        assert not tree.exists()
+        rescued = subprocess.run(['git', '-C', str(repo), 'ls-remote', '--heads', 'origin',
+                                  'wt/rescue/' + rec['name']], check=True, capture_output=True, text=True)
+        assert rescued.stdout.split()[0] == head
+        return
     assert tree.is_dir()
     assert done['worktree_teardowns'][0]['result'].startswith('kept (')
     assert len(subprocess.run(['git', '-C', str(repo), 'worktree', 'list', '--porcelain'],
@@ -2176,7 +2187,8 @@ def test_a_task_job_uses_the_forges_canonical_repo_slug(store, monkeypatch, caps
     seen = []
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: seen.append(name) or checkout)
     monkeypatch.setattr(cli, "_gh_json", lambda path: {"full_name": "neworg/n"}
-                        if path == "repos/oldorg/n" else pytest.fail(path))
+                        if path == "repos/oldorg/n" else {"full_name": "neworg/n", "visibility": "public"}
+                        if path == "repos/neworg/n" else pytest.fail(path))
     assert _st(root, "--ephemeral", "--job", "task", "--item", "it-1", "--repo", "oldorg/n", "-n") == cli.OK
     out = capsys.readouterr()
     assert "it-1 — neworg/n" in out.out and "oldorg/n" not in out.out
@@ -2250,6 +2262,10 @@ def test_forgejo_merge_routes_to_native_landing_before_github(
 def test_a_review_on_a_forgejo_repo_uses_native_reads(store, monkeypatch, capsys, tmp_path):
     root, panes, launched = store
     checkout = _checkout_with_origin(tmp_path / "native", "git@forge.example:owner/repo.git")
+    info = dict(number=7, state='open',
+                head=dict(sha='a' * 40, ref='repair', repo={'full_name': 'owner/repo'}),
+                base=dict(ref='main', repo={'full_name': 'owner/repo'}))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: info)
     monkeypatch.setattr(cli, "_resolve_repo", lambda name: checkout)
     monkeypatch.setattr(cli, "_gh_json", lambda *a: pytest.fail("no GitHub probe"))
     assert _st(root, "--ephemeral", "--job", "review", "--item", "it-1", "--harness", "codex",
@@ -3014,7 +3030,10 @@ def test_purge_build_caches_removes_only_an_ignored_target(tmp_path, monkeypatch
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     tree, run = _cache_tree(tmp_path)
-    assert disk_mod.purge_build_caches(tree, git=eph._git) == ["target"]
+    run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'add', '.')
+    run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture')
+    run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    assert disk_mod.purge_build_caches(tree, git=eph._git, root=tmp_path / 'state', owner='worker') == ["target"]
     assert not (tree / "target").exists() and (tree / "src.rs").exists()
     # A tracked target/ is source, not cache: it must say no.
     (tree / ".gitignore").write_text("")
@@ -3076,11 +3095,9 @@ def _cargo_target(tree, rel='target'):
     return target
 
 
-def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_path, monkeypatch):
+def test_a_kept_worktree_loses_ignored_cargo_targets_but_keeps_its_work(tmp_path, monkeypatch):
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
-    # aegis-g68w.32 fix A: a worktree kept for a dirty file used to keep its
-    # rebuildable target/ too, ~30 GB of /srv/fleet across ended eph jobs.
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     _, tree = _job_tree(tmp_path, rec['name'], 'project')
     (tree / '.gitignore').write_text('target/\n')
@@ -3091,8 +3108,8 @@ def test_a_kept_worktree_loses_its_ignored_cargo_target_but_not_its_work(tmp_pat
     done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
     [entry] = done['worktree_teardowns']
     assert entry['result'].startswith('kept (holds work)')
-    assert 'kept warm' in entry['result']
-    assert sum(p.exists() for p in (top, nested)) == 1
+    assert 'workspace retained: dirty' in entry['result']
+    assert not any(p.exists() for p in (top, nested))
     assert (tree / 'tracked.txt').read_text() == 'output\n'
     assert (tree / 'notes.txt').read_text() == 'untracked work\n'
     assert (tree / '.gitignore').read_text() == 'target/\n'
@@ -3847,8 +3864,7 @@ def test_reap_discovers_job_tree_without_checkout_receipt(tmp_path, monkeypatch,
     before = eph.read(tmp_path, rec['name'])
     preview = reap(True)
     assert tree.exists() and eph.read(tmp_path, rec['name']) == before
-    eligible = case in ('landed', 'cherry-pick', 'kit', 'no-ledger', 'scratch',
-                        'runtime', 'projection', 'pushed', 'tooling')
+    eligible = case in ('landed', 'no-ledger', 'pushed')
     eligible = (eligible or (orphan and case == 'live')) and not (orphan and case == 'kit')
     assert any('would remove' in line for line in preview) == eligible
     if case != 'live':
@@ -4227,3 +4243,449 @@ def test_public_triage_prompt_explains_own_commit_repair_up_front(tmp_path, monk
     assert 'OWN unpublished commit' in text
     assert 'retry --publish ONCE' in text
     assert 'Never amend the leased PR head' in text
+
+
+@pytest.mark.parametrize("deadline,turns,context,expected", [
+    (None, 0, 1, ""), (None, 1, 1, "turn budget"),
+    (NOW, 0, 1, "timeout"), (None, 0, 999, "context budget"),
+])
+def test_mailbox_respects_disabled_limits(tmp_path, deadline, turns, context, expected):
+    rec = _rec(tmp_path, deadline=deadline, max_turns=turns,
+               uid_binding={'uid': 51001, 'sha256': 'a' * 64})
+    state = {'version': 1, 'uid': 51001, 'sha256': 'a' * 64,
+             'turns': {'b' * 64: context}, 'result': None}
+    assert eph.apply_mailbox(tmp_path, rec['name'], state, NOW)[1] == expected
+
+
+# --- a fresh task spawn after a blocked report ---------------------------------
+
+def _blocked(root, name, *, ago=60.0, verdict="blocked",
+             summary="Item still blocked by its prerequisite.\nmore detail"):
+    rec = eph.read(root, name)
+    now = time.time()
+    rec.update(state=eph.DONE, ended_at=now - ago,
+               result={"at": now - ago, "cause": "report", "verdict": verdict,
+                       "summary": summary})
+    eph.write(root, rec)
+    return rec
+
+
+def test_after_report_refusal_pure_cases():
+    now = 10_000.0
+    prior = {"name": "eph-task-aaaaaa", "ended_at": now - 600,
+             "result": {"summary": "blocked by X\nsecond line"}}
+    why = eph.after_report_refusal("it-1", prior, None, None, now)
+    assert "eph-task-aaaaaa ended 10 min ago" in why
+    assert '"blocked by X"' in why and "second line" not in why
+    assert why.endswith("re-run with: --after-report eph-task-aaaaaa")
+    assert eph.after_report_refusal("it-1", None, None, None, now) is None
+    assert eph.after_report_refusal("it-1", prior, None, "eph-task-aaaaaa", now) is None
+    wrong = eph.after_report_refusal("it-1", prior, None, "eph-task-bbbbbb", now)
+    assert "--after-report eph-task-aaaaaa" in wrong
+    later = "1970-01-01T02:50:00Z"   # 10_200 s, after the report
+    earlier = "1970-01-01T02:30:00Z"   # 9_000 s, before the report
+    crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
+    assert eph.after_report_refusal("it-1", prior, crew, None, now) is None
+    old = {"rows": [{"author": "sattler", "when": earlier}]}
+    assert eph.after_report_refusal("it-1", prior, old, None, now)
+    job = {"rows": [{"author": "eph-task-aaaaaa", "when": later}]}
+    assert eph.after_report_refusal("it-1", prior, job, None, now)
+    unknown = {"state": "UNKNOWN", "rows": []}
+    assert eph.after_report_refusal("it-1", prior, unknown, None, now)
+
+
+def test_recent_blocked_end_window_and_verdicts(store, monkeypatch):
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (rec,) = eph.live(root)
+    _blocked(root, rec["name"], ago=60)
+    assert eph.recent_blocked_end(root, "it-1", time.time())["name"] == rec["name"]
+    assert eph.recent_blocked_end(root, "it-2", time.time()) is None
+    _blocked(root, rec["name"], ago=eph.AFTER_REPORT_WINDOW_S + 60)
+    assert eph.recent_blocked_end(root, "it-1", time.time()) is None
+    for verdict in ("done", "failed"):
+        _blocked(root, rec["name"], ago=60, verdict=verdict)
+        assert eph.recent_blocked_end(root, "it-1", time.time()) is None
+
+
+def test_a_fresh_spawn_after_a_blocked_report_refuses_with_the_override(
+        store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _blocked(root, first["name"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "Item still blocked by its prerequisite." in err
+    assert f"--after-report {first['name']}" in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert _task(root, "it-1", "--after-report", "eph-task-ffffff") == cli.REFUSED
+    assert _task(root, "it-1", "--after-report", first["name"]) == cli.OK
+    assert len(launched) == 2
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    assert second["after_report"] == {"job": first["name"], "by": "boss"}
+
+
+def test_a_crew_comment_after_the_report_lifts_the_hold(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _blocked(root, first["name"], ago=120)
+    from datetime import datetime, timezone
+    when = datetime.now(timezone.utc).isoformat()
+    from shantytown import job_context
+    monkeypatch.setattr(job_context, "current_comments", lambda tracker, item, timeout=2: {
+        "state": "PARTIAL", "rows": [{"author": "sattler", "when": when}]})
+    assert _task(root, "it-1") == cli.OK and len(launched) == 2
+
+
+def test_an_old_blocked_report_or_a_finished_job_never_refuses(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _blocked(root, first["name"], ago=eph.AFTER_REPORT_WINDOW_S + 60)
+    assert _task(root, "it-1") == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    _blocked(root, second["name"], verdict="done")
+    assert _task(root, "it-1") == cli.OK and len(launched) == 3
+
+
+# --- a task job on an item that cannot be advanced (aegis-n27d.8) --------------
+
+def _item_reads(monkeypatch, **fields):
+    """Make spawn's item read return a snapshot with these fields."""
+    from types import SimpleNamespace
+    snap = SimpleNamespace(**{"id": "it-1", "status": "open", "open_blockers": (),
+                              "assignee": None, **fields})
+
+    def read(a, item):
+        a._spawn_item_snapshot = snap
+        return f"item {item}"
+    monkeypatch.setattr(cli, "_spawn_item_context", read)
+
+
+def test_item_state_refusal_pure_cases():
+    from types import SimpleNamespace as S
+    assert eph.item_state_refusal("it-1", None, None) is None             # unreadable: UNKNOWN launches
+    assert eph.item_state_refusal("it-1", S(status="open", open_blockers=()), None) is None
+    assert eph.item_state_refusal("it-1", S(status="in_progress"), None) is None   # no dep data
+    assert "is closed" in eph.item_state_refusal("it-1", S(status="closed", open_blockers=()), None)
+    assert "status blocked" in eph.item_state_refusal("it-1", S(status="blocked", open_blockers=()), None)
+    why = eph.item_state_refusal("it-1", S(status="open", open_blockers=tuple(f"b-{i}" for i in range(7))), None)
+    assert "b-0, b-1, b-2, b-3, b-4 (+2 more)" in why and why.endswith("--despite-blocker REASON")
+    assert eph.item_state_refusal("it-1", S(status="closed"), "slice X needs no blocker") is None
+    assert eph.item_state_refusal("it-1", S(status="closed"), "   ") is not None
+
+
+def test_a_task_spawn_on_a_gated_item_refuses_until_overridden(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _item_reads(monkeypatch, open_blockers=("it-0",))
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "it-1 is gated by open blocker(s) it-0" in err
+    assert launched == [] and eph.tickets(root) == [] and eph.live(root) == []
+    assert _task(root, "it-1", "--despite-blocker", "docs slice, independent of it-0") == cli.OK
+    (rec,) = eph.live(root)
+    assert rec["despite_blocker"] == {"reason": "docs slice, independent of it-0", "by": "boss"}
+
+
+def test_closed_and_blocked_items_refuse_and_an_over_cap_spawn_queues_nothing(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _item_reads(monkeypatch, status="open")
+    assert _task(root, "it-9") == cli.OK                     # fills the single slot
+    for status in ("closed", "blocked"):
+        _item_reads(monkeypatch, status=status)
+        assert _task(root, "it-1") == cli.REFUSED            # would otherwise queue a ticket
+    assert len(launched) == 1 and eph.tickets(root) == []
+
+
+def test_an_open_ungated_item_and_an_unreadable_item_launch_as_before(store, monkeypatch):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _item_reads(monkeypatch, status="in_progress", open_blockers=())
+    assert _task(root, "it-1") == cli.OK
+    monkeypatch.setattr(cli, "_spawn_item_context", lambda a, item: setattr(a, "_spawn_item_snapshot", None) or "")
+    assert _task(root, "it-2") == cli.OK and len(launched) == 2
+    assert all("despite_blocker" not in r for r in eph.live(root))
+
+
+# --- a task job cut from a red base (aegis-n27d.8.2) ----------------------------
+
+BASE = "c" * 40
+
+
+def _forge(monkeypatch, failing_rows):
+    """A GitHub fixture answering the default branch, its head and its checks."""
+    def gh(*args):
+        if args[0] == "repos/o/n":
+            return {"full_name": "o/n", "default_branch": "main"}
+        if args[0] == "repos/o/n/commits/main":
+            return {"sha": BASE}
+        if args[0] == "graphql":
+            nodes = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED",
+                      "conclusion": c} for n, c in failing_rows]
+            return {"data": {"repository": {"object": {"oid": BASE, "statusCheckRollup": {
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}}}}}}
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", gh)
+
+
+def test_base_ci_refusal_pure_cases():
+    assert eph.base_ci_refusal("o/n", "main", BASE, None, None) is None      # UNKNOWN launches
+    assert eph.base_ci_refusal("o/n", "main", BASE, (), None) is None        # green launches
+    why = eph.base_ci_refusal("o/n", "main", BASE, ("unit", "lint"), None)
+    assert why.startswith("o/n main is red at cccccccccccc: unit, lint.")
+    assert why.endswith("--despite-red-base REASON")
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), "docs only") is None
+
+
+def test_a_task_spawn_on_a_red_base_refuses_until_overridden(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("test (3.12)", "FAILURE"), ("lint", "SUCCESS")])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "o/n main is red at cccccccccccc: test (3.12)." in capsys.readouterr().err
+    assert launched == [] and eph.tickets(root) == []
+    assert _task(root, "it-1", "--despite-red-base", "fixing the red test itself") == cli.OK
+    (rec,) = eph.live(root)
+    assert rec["despite_red_base"] == {"reason": "fixing the red test itself", "by": "boss",
+                                       "head": BASE, "failing": ["test (3.12)"]}
+
+
+def test_a_green_or_unreadable_base_launches_as_before(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("unit", "SUCCESS")])
+    assert _task(root, "it-1") == cli.OK
+    def down(*args):
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", down)
+    capsys.readouterr()
+    assert _task(root, "it-2") == cli.OK and len(launched) == 2
+    assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
+    assert all("despite_red_base" not in r for r in eph.live(root))
+
+
+# --- delivered work reported blocked (aegis-n27d.8.2.7) -------------------------
+
+def _delivered_ws(tmp_path):
+    import subprocess as sp
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    run = lambda *a: sp.run(["git", "-C", str(ws), *a], check=True, capture_output=True, text=True).stdout.strip()
+    run("init", "-q")
+    run("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "fix")
+    return ws, run("rev-parse", "HEAD"), run
+
+
+def _delivered(tmp_path, **pub):
+    ws, head, run = _delivered_ws(tmp_path)
+    publication = dict(repo="o/n", pr=7, branch="wt/x", head=head, verified=True)
+    publication.update(pub)
+    rec = _rec(tmp_path, repo="o/n", workspace=str(ws), publication=publication)
+    return rec, ws, head, run
+
+
+def _finish(tmp_path, rec, verdict="blocked", cause="report", monkeypatch=None):
+    from shantytown import publication_receipt, task_checkpoint
+    monkeypatch.setattr(publication_receipt, "merge", lambda *a, **k: None)
+    monkeypatch.setattr(task_checkpoint, "preserve", lambda *a, **k: None)
+    return eph.finish(tmp_path, rec["name"], verdict, "PR verified; CI and merge remain.", cause,
+                      persist_event=FilesEvents(tmp_path / "events").persist,
+                      comment=lambda *a: None, schedule_teardown=lambda n: None, now=NOW)[0]
+
+
+def test_delivered_blocked_report_is_recorded_done_with_residuals(tmp_path, monkeypatch):
+    """eph-task-537773/b11414/a1b067: PR verified at the final tested commit, yet
+    recorded blocked, so blocked counted work that was delivered."""
+    rec, *_ = _delivered(tmp_path)
+    ended = _finish(tmp_path, rec, monkeypatch=monkeypatch)
+    assert ended["result"]["verdict"] == "done"
+    assert ended["result"]["delivered_with_residuals"] is True
+    assert ended["result"]["reported_verdict"] == "blocked"
+    assert eph.report_head(ended).endswith("DONE (delivered with residuals)")
+    assert "CI and merge remain" in eph.report_text(ended)        # the residuals stay in the report
+
+
+@pytest.mark.parametrize("case", ["unverified", "foreign-repo", "no-pr", "later-commit", "dirty",
+                                  "no-publication", "timeout", "done"])
+def test_unproved_delivery_stays_as_reported(tmp_path, monkeypatch, case):
+    rec, ws, head, run = _delivered(tmp_path, **{
+        "unverified": dict(verified=False), "foreign-repo": dict(repo="o/other"),
+        "no-pr": dict(pr=None)}.get(case, {}))
+    if case == "later-commit":
+        run("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "more")
+    if case == "dirty":
+        (ws / "tracked").write_text("a")
+        run("add", "tracked")
+    if case == "no-publication":
+        rec = {**rec, "publication": None}
+        eph.write(tmp_path, rec)
+    verdict, cause = {"timeout": ("blocked", "timeout"), "done": ("done", "report")}.get(case, ("blocked", "report"))
+    ended = _finish(tmp_path, rec, verdict, cause, monkeypatch=monkeypatch)
+    assert ended["result"]["verdict"] == verdict
+    assert "delivered_with_residuals" not in ended["result"]
+
+
+def test_economics_counts_delivered_with_residuals_apart():
+    from shantytown.job_economics import summarize, text
+    def rec(name, **result):
+        return dict(name=name, job="task", spawned_at=100, ended_at=160,
+                    result=dict(cause="report", **result))
+    out = text(summarize([rec("a", verdict="done"), rec("b", verdict="blocked"),
+                          rec("c", verdict="done", delivered_with_residuals=True, reported_verdict="blocked")],
+                         0, 86400, now=86400, baselines=[]))
+    assert "verdicts: blocked 1, done 1, done (delivered with residuals) 1" in out
+
+
+def _held_worktree(tmp_path, name):
+    def git(*args):
+        subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
+    primary = tmp_path / "primary"
+    if not primary.exists():
+        git("init", "--bare", tmp_path / "remote.git")
+        git("clone", "-q", tmp_path / "remote.git", primary)
+        (primary / ".gitignore").write_text("target/\n")
+        (primary / "src").write_text("v1\n")
+        git("-C", primary, "add", ".")
+        git("-C", primary, "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+            "commit", "-qm", "fixture")
+        git("-C", primary, "push", "-q", "origin", "HEAD")
+    tree = tmp_path / name
+    git("-C", primary, "worktree", "add", "-q", "-b", f"wt/{name}", tree)
+    (tree / "src").write_text("held, unsynced work\n")
+    (tree / "target").mkdir()
+    (tree / "target" / "blob").write_bytes(b"x" * 8192)
+    (tree / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    return primary, tree
+
+
+def test_pressure_reap_frees_ended_build_output_oldest_first(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod
+    state = tmp_path / "st"
+    primary, old = _held_worktree(tmp_path, "eph-task-old")
+    _, new = _held_worktree(tmp_path, "eph-task-new")
+    _, live = _held_worktree(tmp_path, "eph-task-live")
+    now = time.time()
+    # Swept within the hour, so only pressure may touch them in this pass.
+    for name, tree, at, st in (("eph-task-old", old, 100.0, eph.DONE), ("eph-task-new", new, 200.0, eph.DONE),
+                               ("eph-task-live", live, None, eph.LIVE)):
+        _rec(state, name=name, state=st, workspace=str(tree), worktree_of=str(primary),
+             torn_down_at=at, last_reap_at=now)
+    G = disk_mod.GB
+    usage = lambda _p: SimpleNamespace(free=(10 if (old / "target").exists() else 90) * G,
+                                       total=500 * G)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    receipts = eph.reap_ended(state, policy, git=eph._git, usage=usage, busy=lambda p: False, now=now)
+    assert not (old / "target").exists()
+    assert (old / "src").read_text() == "held, unsynced work\n"   # work is never reaped
+    assert (new / "target").exists()                              # space back: stop
+    assert (live / "target").exists()                             # live jobs untouched
+    assert [r["line"].split(" freed ")[0] for r in receipts] == ["eph-task-old: pressure reap"]
+    assert eph.read(state, "eph-task-old")["reaps"][0]["bytes"] >= 8192
+    # Above the floor and inside the sweep interval nothing is reaped: the check says no.
+    assert eph.reap_ended(state, policy, git=eph._git, usage=usage, busy=lambda p: False, now=now) == []
+    assert (new / "target").exists()
+
+
+def _ample(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod
+    usage = lambda _p: SimpleNamespace(free=400 * disk_mod.GB, total=500 * disk_mod.GB)
+    return _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path)), usage
+
+
+def _ended(state, tree, primary, verdict, at):
+    name = tree.name
+    return _rec(state, name=name, state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+                torn_down_at=at, result=dict(verdict=verdict, summary="s", cause="report", at=at))
+
+
+def test_failed_job_keeps_tree_for_diagnosis_then_sweep_deletes_it(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _held_worktree(tmp_path, "eph-task-fail")
+    subprocess.run(["git", "-C", str(tree), "checkout", "--", "src"], check=True)   # synced
+    rec = _ended(state, tree, primary, "failed", time.time())
+    teardown = eph.remove_workspace(rec, state)
+    assert tree.exists() and not (tree / "target").exists()       # kept, minus its cache
+    assert "retained for diagnosis until" in teardown
+    policy, usage = _ample(tmp_path)
+    assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False) == []
+    assert tree.exists()                                          # window still open
+    assert 'st_eph_worktrees{state="retained"} 1' in eph.worktree_metrics(state)
+    day_ago = time.time() - eph.DIAGNOSIS_RETENTION_S - 60
+    _ended(state, tree, primary, "failed", day_ago)
+    assert 'st_eph_worktrees{state="held"} 1' in eph.worktree_metrics(state)   # the gauge says no
+    receipts = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False)
+    assert not tree.exists()
+    assert receipts[0]["trigger"] == "sweep" and receipts[0]["bytes"] > 0
+    assert receipts[0]["item"] == "it-1"
+    assert 'st_eph_worktrees{state="held"} 0' in eph.worktree_metrics(state)
+
+
+def test_ended_unpushed_work_is_pushed_then_deleted(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _held_worktree(tmp_path, "eph-task-done")
+    subprocess.run(["git", "-C", str(tree), "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                    "commit", "-qam", "unpublished work"], check=True)
+    head = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    rec = _ended(state, tree, primary, "done", time.time())
+    assert eph.remove_workspace(rec, state) == "removed"
+    remote = subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "rev-parse",
+                             "refs/heads/wt/rescue/eph-task-done"], capture_output=True, text=True)
+    assert remote.stdout.strip() == head                         # synced before it was deleted
+
+
+def test_ended_unpushed_work_is_kept_when_the_push_fails(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _held_worktree(tmp_path, "eph-task-nopush")
+    subprocess.run(["git", "-C", str(tree), "-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                    "commit", "-qam", "unpublished work"], check=True)
+    subprocess.run(["git", "-C", str(primary), "remote", "set-url", "origin",
+                    str(tmp_path / "missing.git")], check=True)
+    rec = _ended(state, tree, primary, "done", time.time())
+    teardown = eph.remove_workspace(rec, state)
+    assert tree.exists() and teardown.startswith("kept (holds work)")
+    assert not (tree / "target").exists()                         # its cache still goes
+    data = json.loads((state / "cleanup/preservation.json").read_text())
+    assert "refused or UNKNOWN" in next(iter(data["workspaces"].values()))["rescue"]
+
+
+def test_spawn_reap_posts_a_receipt_on_the_job_item(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    posted = []
+    monkeypatch.setattr(eph, "reap_ended", lambda root, policy: [
+        dict(name="eph-task-a", item="it-1", trigger="sweep", bytes=4096, removed=["/t"],
+             line="eph-task-a: sweep reap freed 4096 bytes"),
+        dict(name="eph-task-b", item="it-2", trigger="sweep", bytes=0, removed=[],
+             line="eph-task-b: sweep reap freed 0 bytes")])
+    monkeypatch.setattr(cli, "_spawn_item_comment",
+                        lambda a: lambda item, body: posted.append((item, body)))
+    lines = cli._pressure_reap(SimpleNamespace(root=tmp_path), None)
+    assert lines == ["eph-task-a: sweep reap freed 4096 bytes"]
+    assert posted == [("it-1", "[workspace reap] eph-task-a (sweep): freed 4096 bytes; removed 1 path(s).")]
+
+    def refused(item, body):
+        raise RuntimeError("tracker down")
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: refused)
+    cli._pressure_reap(SimpleNamespace(root=tmp_path), None)   # never blocks a spawn
+    assert "item receipt NOT written (RuntimeError)" in capsys.readouterr().err

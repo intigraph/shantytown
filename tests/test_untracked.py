@@ -52,6 +52,49 @@ HELD = lambda who: WorkItem(id="st-1", title="real work",          # noqa: E731
                             status="in_progress", assignee=who)
 
 
+@pytest.mark.parametrize("state", ["launching", "live", "ending"])
+@pytest.mark.parametrize("plate", [EMPTY, lambda _who: _boom(_who)])
+def test_spawn_bound_work_is_hooked_without_an_assignment(tmp_path, state, plate):
+    from shantytown import ephemeral
+    name = "eph-task-abcdef"
+    ephemeral.write(tmp_path, {"name": name, "state": state, "item": "st-1"})
+    g = _gov(tmp_path, plate, **{name: ("worker", None)})
+    assert g.check(name).why == "work is on the hook"
+
+
+@pytest.mark.parametrize("record", [None, {"state": "done", "item": "st-1"},
+                                    {"state": "live", "item": None}])
+def test_unbound_or_finished_job_still_warns(tmp_path, record):
+    from shantytown import ephemeral
+    name = "eph-task-abcdef"
+    if record is not None:
+        ephemeral.write(tmp_path, dict(record, name=name))
+    g = _gov(tmp_path, EMPTY, **{name: ("worker", None)})
+    assert g.check(name).action == WARN
+
+
+def test_unreadable_spawn_binding_is_unknown(tmp_path):
+    name = "eph-task-abcdef"
+    directory = tmp_path / "ephemeral"
+    directory.mkdir()
+    (directory / f"{name}.json").write_text("{")
+    g = _gov(tmp_path, EMPTY, **{name: ("worker", None)})
+    assert g.check(name).why == "could not read the tracker"
+
+
+def test_finished_spawn_binding_expires_with_poll_cache(tmp_path):
+    from shantytown import ephemeral
+    name = "eph-task-abcdef"
+    record = {"name": name, "state": "live", "item": "st-1"}
+    ephemeral.write(tmp_path, record)
+    clock = _Clock()
+    g = _gov(tmp_path, EMPTY, clock=clock, **{name: ("worker", None)})
+    assert g.check(name).why == "work is on the hook"
+    ephemeral.write(tmp_path, dict(record, state="done"))
+    clock.advance(POLL_S + 1)
+    assert g.check(name).action == WARN
+
+
 def _boom(_who):
     raise RuntimeError("bd: connection refused")
 

@@ -37,7 +37,9 @@ now records them itself:
   reported UNKNOWN, never deleted. The hook and `st inbox` never wait on
   Quipu: they spool and hand the write to a detached flush. A failed write leaves
   the statement owed and the text on disk; `st work directive flush` retries
-  idempotently.
+  idempotently. Writer setup is attempted at most once per flush, even when it
+  fails; every pending statement stays spooled. The next flush checks the served
+  profiles and authentication afresh, honoring any session credential refusal.
 - The persistent shape source is
   [`knowledge/operator-message.shapes.ttl`](knowledge/operator-message.shapes.ttl).
   Deployments must pin it in their Quipu shape set with the writer's ontology
@@ -585,3 +587,61 @@ Run `python3 -m pytest -q tests/test_history_archiver.py tests/test_history_corp
 to exercise both directions: unshaped canaries are removed from results while
 ordinary dialogue controls survive, and a contaminated current derivative
 makes the scrub fail.
+
+### Bounded duplicate-history and catalog retention
+
+`python3 -m shantytown.history_retention --state-root /path/to/.shanty --dry-run`
+prints a JSON inventory without writing or deleting anything. This is an explicit
+maintenance tool, separate from the capture hook and the existing archive-only
+`st-history-retain.sh`. No timer, launch hook or automatic cleanup invokes it.
+The default horizons are 30 days and 2 GiB of logical file bytes across the
+recognized transcript and catalog leaves. Old eligible files expire regardless
+of size; above the size cap, eligible files are selected oldest first, including
+younger files. `--max-age-days` and `--max-bytes` override these bounds.
+
+Candidates are source-identical regular files directly under `history/<agent>`,
+rebuildable regular `history-scrubbed/<agent>` derivatives whose raw archive is
+still present, and files under a terminal Codex job home's
+`cache/remote_plugin_catalog`. Catalog selection requires the DONE job record,
+no crew card, and the existing live-reader custody check. Sessions, credentials,
+plugin installations, runtime databases, ephemeral custody archives under
+`history/codex`, relocated symlinks, preserved predecessors and unknown sources
+are excluded. The newest file per agent **and kind** is always retained. A
+protected floor can exceed the cap; `over_cap_bytes` reports that excess rather
+than deleting protected records. Totals describe this candidate scope, not the
+whole `.shanty` directory. This tool does not compact the append-only manifest.
+
+Selection requires `--references /path/to/references.json`, a deployment-provided
+complete export of all open items (including full descriptions, notes **and
+comments**) and every anchor. The tool does not choose or crawl a tracker.
+The exporter must finish all pages, include anchors' linked item text, and
+refresh the export during an apply. Its schema is:
+
+```json
+{
+  "schema": "shantytown-retention-references/v1",
+  "state_root": "/path/to/.shanty",
+  "captured_at": 1796997600,
+  "complete": true,
+  "open_items": [{"id": "project-123", "text": "full item and comment text"}],
+  "anchors": [{"id": "project-123", "agent": "example", "text": "full linked item text"}]
+}
+```
+
+`captured_at` is the actual export completion Unix timestamp. Do not stamp an
+incomplete or cached title-only list as complete. Missing, malformed, wrong-root,
+future or older-than-60-second evidence selects nothing and returns exit 2.
+A path, directory, relative path, transcript basename or session UUID citation
+protects its file; an anchor conservatively protects that agent's entire
+candidate inventory. Percent-encoded path citations are decoded for matching.
+Reports omit item/comment contents.
+
+`--apply` is a separate, explicit destructive invocation for an authorized
+maintenance owner; the default and `--dry-run` never delete. Apply holds the
+existing job-ledger lock, shares transcript publication locks, reloads reference
+evidence and inventory, and rechecks custody and file identity before each
+unlink. Unknown or changed evidence keeps that file. The input export's
+completeness is an exporter contract, not something the local filesystem can
+prove. Deployments without a complete exporter must remain in report-only mode.
+Apply reports every removal or refusal; it does not claim transaction-wide
+rollback or permission to remove the last copy of a session.

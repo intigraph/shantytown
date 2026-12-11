@@ -64,20 +64,64 @@ def test_work_is_retained(repo, case):
         git('-C', tree, 'stash', 'push')
     else:
         git('-C', primary, 'worktree', 'lock', tree)
+    head = git('-C', tree, 'rev-parse', 'HEAD')
     sweep(repo)
+    if case == 'unpushed':
+        # Job end syncs commits to a rescue branch, then nothing is left to keep.
+        assert git('-C', primary, 'ls-remote', '--heads', 'origin',
+                   'wt/rescue/worker').split()[0] == head
+        assert not tree.exists()
+        return
     assert tree.is_dir()
     if case == 'stash':
         assert git('-C', tree, 'stash', 'list')
 
 
-def test_dirty_tree_loses_only_ignored_derived_output(repo):
-    _, _, tree = repo
+def test_cycle_on_dirty_tree_retains_ignored_derived_output(repo):
+    root, _, tree = repo
     (tree / 'source').write_text('valuable\n')
     (tree / 'build').mkdir()
     (tree / 'build/output').write_text('derived')
-    sweep(repo)
+    c.cleanup(root, 'worker', [tree], trigger='cycle', busy=lambda p: False, log=lambda s: None)
     assert (tree / 'source').read_text() == 'valuable\n'
-    assert not (tree / 'build').exists()
+    assert (tree / 'build').exists()
+
+
+@pytest.mark.parametrize('trigger', ['ephemeral', 'pressure'])
+@pytest.mark.parametrize('case', ['dirty', 'untracked', 'unpushed'])
+def test_job_end_reaps_build_output_but_keeps_held_work(repo, trigger, case):
+    root, primary, tree = repo
+    if case == 'dirty':
+        (tree / 'source').write_text('valuable\n')
+    elif case == 'untracked':
+        (tree / 'new-work').write_text('valuable\n')
+    else:
+        (tree / 'source').write_text('valuable\n')
+        git('-C', tree, 'commit', '-am', 'local-only')
+        # A rescue that cannot push keeps the commits, and the tree with them.
+        git('-C', primary, 'remote', 'set-url', 'origin', str(tree.parent / 'missing.git'))
+    for name in ('target', 'node_modules', 'build'):
+        (tree / name).mkdir()
+        (tree / name / 'blob').write_bytes(b'x' * 8192)
+    (tree / 'target/CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+    rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger,
+                     busy=lambda p: False, log=lambda s: None)
+    assert tree.is_dir()
+    assert not (tree / 'target').exists() and not (tree / 'node_modules').exists()
+    assert (tree / 'build/blob').exists()   # ambiguous output stays beside held work
+    assert (tree / ('new-work' if case == 'untracked' else 'source')).read_text() == 'valuable\n'
+    assert sum(row['bytes'] for row in rows) >= 2 * 8192
+    assert any(row['reason'].startswith('workspace retained') for row in rows)
+    assert f'trigger="{trigger}"' in c.metrics(root)
+
+
+def test_job_end_keeps_held_build_output_in_use(repo):
+    root, _, tree = repo
+    (tree / 'source').write_text('valuable\n')
+    (tree / 'target').mkdir()
+    (tree / 'target/blob').write_text('in use')
+    c.cleanup(root, 'worker', [tree], trigger='ephemeral', busy=lambda p: None, log=lambda s: None)
+    assert (tree / 'target/blob').read_text() == 'in use'
 
 
 def test_primary_is_retained(repo):
@@ -164,18 +208,30 @@ def test_corrupt_counter_does_not_break_metrics(tmp_path):
     (tmp_path / 'cleanup').mkdir()
     (tmp_path / 'cleanup/bytes.json').write_text('bad')
     assert 'unknown' in c.metrics(tmp_path)
-    assert ' 0\n' not in c.metrics(tmp_path)
+    # Worktree counts come from the ledger, not the counter: a true zero there.
+    assert ' 0\n' not in ''.join(line + '\n' for line in c.metrics(tmp_path).splitlines()
+                                 if not line.startswith('st_eph_worktrees{'))
 
 
-def test_ignored_target_kept_warm_and_receipt_persisted(repo):
-    root, _, tree = repo
+def test_cycle_keeps_ignored_target_warm_and_receipt_persisted(repo):
+    root, primary, tree = repo
     (tree / 'target').mkdir()
     (tree / 'target/artifact').write_text('warm')
-    sweep(repo)
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='cycle',
+              busy=lambda p: False, log=lambda s: None)
     assert (tree / 'target/artifact').read_text() == 'warm'
     rows = [json.loads(line) for line in (root / 'cleanup/events.jsonl').read_text().splitlines()]
     assert any(row['reason'] == 'kept warm' for row in rows)
-    assert all(row['owner'] == 'worker' and row['trigger'] == 'ephemeral' for row in rows)
+    assert all(row['owner'] == 'worker' and row['trigger'] == 'cycle' for row in rows)
+
+
+def test_job_end_does_not_keep_its_own_target_warm(repo):
+    root, _, tree = repo
+    (tree / 'target').mkdir()
+    (tree / 'target/artifact').write_text('warm')
+    rows = sweep(repo)
+    assert not tree.exists()
+    assert not any(row['reason'] == 'kept warm' for row in rows)
 
 
 def test_locked_tree_preserves_even_ignored_build_output(repo):
@@ -189,14 +245,13 @@ def test_locked_tree_preserves_even_ignored_build_output(repo):
 
 def test_receipt_matches_allocated_du_for_removed_output(repo):
     _, _, tree = repo
-    (tree / 'source').write_text('retain source')
     output = tree / 'build'
     output.mkdir()
     (output / 'blob').write_bytes(b'x' * 19001)
     measured = int(subprocess.check_output(['du', '-s', '-B1', str(output)], text=True).split()[0])
     rows = sweep(repo)
     assert next(row['bytes'] for row in rows if row['path'] == str(output)) == measured
-    assert not output.exists() and tree.exists()
+    assert not output.exists() and not tree.exists()
 
 
 def test_stale_remote_ref_without_peer_is_not_remote_proof(repo):
@@ -483,7 +538,6 @@ def test_unidentifiable_owned_pid_only_blocks_known_target_use(tmp_path, monkeyp
 
 def test_allocation_refusal_retains_link_and_continues_other_output(repo):
     _, _, tree = repo
-    (tree / 'source').write_text('uncommitted work stays')
     outside = tree.parent / 'outside'
     outside.mkdir()
     (outside / 'valuable').write_text('do not follow or delete')
@@ -498,7 +552,7 @@ def test_allocation_refusal_retains_link_and_continues_other_output(repo):
 
     assert blocked.is_dir() and (blocked / 'lib64').is_symlink()
     assert (outside / 'valuable').read_text() == 'do not follow or delete'
-    assert (tree / 'source').read_text() == 'uncommitted work stays'
+    assert (tree / 'source').read_text() == 'work\n'
     assert not disposable.exists()
     refusal = next(row for row in rows if row['path'] == str(blocked))
     assert refusal['bytes'] == 0
@@ -525,3 +579,136 @@ def test_worktree_allocation_refusal_does_not_abort_next_tree(repo):
     assert refusal['bytes'] == 0
     assert refusal['reason'] == 'allocation refused: ValueError: nested link or filesystem'
     assert any(row['path'] == str(other) and row['bytes'] > 0 for row in rows)
+
+
+@pytest.mark.parametrize('route', ['lifecycle', 'spawn', 'orphan'])
+@pytest.mark.parametrize('state', ['clean', 'dirty', 'unpushed', 'stash'])
+def test_preservation_boundary_routes(repo, monkeypatch, route, state):
+    from shantytown import ephemeral as eph, ephemeral_worktrees as ew
+    root, primary, old_tree = repo
+    tree = old_tree.with_name('eph-task-example')
+    git('-C', primary, 'worktree', 'move', old_tree, tree)
+    git('-C', tree, 'branch', '-m', 'wt/' + tree.name)
+    rec = dict(name=tree.name, state=eph.DONE, repo='example/project', item='example-task',
+               workspace=str(tree), worktree_of=str(primary))
+    if state != 'clean':
+        (tree / 'source').write_text('valuable work\n')
+        if state == 'unpushed':
+            git('-C', tree, 'commit', '-am', 'unpublished work')
+        elif state == 'stash':
+            git('-C', tree, 'stash', 'push')
+    monkeypatch.setattr(c, 'in_use', lambda _: False)
+    head = git('-C', tree, 'rev-parse', 'HEAD')
+    if route == 'lifecycle':
+        c.cleanup(root, tree.name, [tree], trigger='ephemeral', rec=rec)
+    elif route == 'spawn':
+        eph.remove_workspace(rec, root)
+    else:
+        monkeypatch.setattr(ew, 'inventory', lambda: iter([tree]))
+        eph.write(root, rec)
+        ew.reap_worktrees(root, pane_alive=lambda _: False)
+    # An ended job's verified rescue syncs its commits, so lifecycle cleanup
+    # deletes the tree; the orphan reaper and a record-less spawn path keep it.
+    released = state == 'unpushed' and route in ('lifecycle', 'spawn')
+    assert tree.exists() == (state != 'clean' and not released)
+    body = c.metrics(root)
+    if state == 'clean' or released:
+        assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
+        assert 'st_eph_workspace_unpushed_work{' not in body
+        assert not (root / 'cleanup/preservation-alerts.jsonl').exists()
+    else:
+        assert 'st_eph_workspace_unpushed_work{' in body
+        assert 'item="example-task"' in body
+        alerts = [json.loads(line) for line in (root / 'cleanup/preservation-alerts.jsonl').read_text().splitlines()]
+        assert alerts[-1]['job'] == tree.name
+        assert alerts[-1]['repo'] == 'example/project'
+        assert alerts[-1]['path'] == str(tree)
+        assert alerts[-1][state if state != 'stash' else 'stashes']
+    if state == 'unpushed':
+        assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == head
+        assert 'st_eph_workspace_rescues_total 1' in body
+
+
+def test_preservation_unknown_and_rescue_refusal_keep_work(repo):
+    from shantytown.workspace_preservation import guard
+    root, primary, tree = repo
+    def unavailable(*args):
+        return subprocess.CompletedProcess(args, 1, '', 'unavailable')
+    assert 'UNKNOWN' in guard(root, 'worker', tree, run=unavailable)
+    assert tree.exists()
+    assert 'st_eph_workspace_state_unknown{' in c.metrics(root)
+    (tree / 'source').write_text('local work')
+    git('-C', tree, 'commit', '-am', 'unpublished work')
+    git('-C', primary, 'remote', 'set-url', 'origin', str(tree.parent / 'missing.git'))
+    assert guard(root, 'worker', tree, run=c.git)
+    assert tree.exists()
+    data = json.loads((root / 'cleanup/preservation.json').read_text())
+    assert 'refused or UNKNOWN' in next(iter(data['workspaces'].values()))['rescue']
+
+
+def test_external_cargo_target_retained_when_repository_dirty(repo):
+    root, primary, tree = repo
+    targets = [tree.parent / 'old-cache', tree.parent / 'new-cache']
+    for target in targets:
+        target.mkdir()
+        (target / 'CACHEDIR.TAG').write_text('cache')
+    root.mkdir()
+    (root / 'cleanup.json').write_text(json.dumps({'version': 1, 'owners': {'worker': {
+        'targets': [dict(path=str(p), repo=str(primary)) for p in targets]}}}))
+    (primary / 'source').write_text('local work')
+    sweep(repo)
+    assert all(p.exists() for p in targets)
+    assert (root / 'cleanup/preservation-alerts.jsonl').exists()
+
+
+def test_uncertain_rescue_is_not_retried_and_corrupt_receipts_refuse(repo):
+    from shantytown.workspace_preservation import guard
+    root, primary, tree = repo
+    (tree / 'source').write_text('unpublished')
+    git('-C', tree, 'commit', '-am', 'local work')
+    pushes = []
+    def uncertain(*args):
+        if 'push' in args:
+            pushes.append(args)
+            return subprocess.CompletedProcess(args, 1, '', 'lost reply')
+        return c.git(*args)
+    assert guard(root, 'worker', tree, run=uncertain)
+    assert guard(root, 'worker', tree, run=uncertain, attempt_rescue=False)
+    assert guard(root, 'worker', tree, run=uncertain)
+    assert len(pushes) == 1
+    (root / 'cleanup/preservation.json').write_text('corrupt')
+    assert 'UNKNOWN' in guard(root, 'worker', tree, run=c.git)
+    assert tree.exists()
+
+
+def test_deleted_observations_retire_while_retained_observations_age(repo, monkeypatch):
+    from shantytown import workspace_preservation as preservation
+    root, primary, tree = repo
+    monkeypatch.setattr(preservation.time, 'time', lambda: 1000)
+    sweep(repo)
+    assert not tree.exists()
+    (primary / 'source').write_text('retained work')
+    assert preservation.guard(root, 'retained', primary, run=c.git)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 2200)
+    body = preservation.metrics(root)
+    assert 'job="worker"' not in body
+    assert 'job="retained"' in body
+    assert ' 1000' in body
+    assert 'st_eph_workspace_preservation_timestamp_seconds 2200' in body
+    data = json.loads((root / 'cleanup/preservation.json').read_text())
+    assert data['refusals'] == 1
+    assert any('deleted' in row for row in data['workspaces'].values())
+
+
+def test_successful_exit_without_removal_does_not_retire_observation(repo):
+    root, primary, tree = repo
+    def no_removal(*args):
+        if 'remove' in args:
+            return subprocess.CompletedProcess(args, 0, '', '')
+        return c.git(*args)
+    rows = sweep(repo, run=no_removal)
+    assert tree.exists()
+    assert any(row['reason'] == 'git removal refused' for row in rows)
+    data = json.loads((root / 'cleanup/preservation.json').read_text())
+    assert all('deleted' not in row for row in data['workspaces'].values())
+    assert 'st_eph_workspace_checked_timestamp_seconds{' in c.metrics(root)

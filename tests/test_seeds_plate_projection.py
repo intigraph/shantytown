@@ -287,6 +287,10 @@ def test_field_from_other_graph_is_unknown(monkeypatch):
 
 
 def test_external_gate_readiness_and_lapse_in_actual_rdf(monkeypatch, tmp_path, capsys):
+    from shantytown import haul_snapshot
+    # This fixture changes gate RDF without changing the active item. Keep the
+    # field snapshot certified while proving readiness is re-read on a hit.
+    monkeypatch.setattr(haul_snapshot.cache, '_watermark_once', lambda *a: ('fixture', 1))
     from rdflib import Dataset, URIRef, Literal, RDF
     from shantytown import feed_check, stop_event, stop_policy
     from shantytown.answer import Answer
@@ -1089,6 +1093,13 @@ def test_refill_observation_ignores_unused_large_notes_but_keeps_park_gate(
 
     monkeypatch.setattr(seeds_plate, '_query', query)
     monkeypatch.setattr(tracker, '_bd', lambda *a: pytest.fail('SDK hydration escaped'))
+    # Pending custody work keeps this projection test on the observation path
+    # even when no worker is free to accept another dispatch.
+    directory = tmp_path / 'refill'
+    directory.mkdir()
+    (directory / 'state.json').write_text(json.dumps({
+        'pending': {'worker': {'item': 'test-held', 'at': 999}},
+    }))
     feeder = Refiller(tmp_path, None, None, None,
                       snapshot=lambda: ([], tracker.active_rows(['worker']).exact()),
                       preview=lambda *a: pytest.fail('no free worker'),

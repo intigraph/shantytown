@@ -102,33 +102,84 @@ def test_uncertain_create_never_retries_without_keyed_match(store, board, monkey
     assert len(calls) == 1
 
 
-def test_seeds_keyed_recovery_is_scoped_and_refuses_partial(monkeypatch):
+def test_seeds_cache_hit_uses_exact_id_after_retitle(monkeypatch):
     from subprocess import CompletedProcess
     tracker = mint.SdTracker(quipu='http://example.invalid', prefix='test')
     calls = []
-    def answer(*args):
-        calls.append(args)
-        return CompletedProcess(args, 0, json.dumps({'issues': [
-            {'id': 'test-1', 'description': 'event\nidempotency-key: key'}], 'has_more': False}), '')
-    monkeypatch.setattr(tracker, '_bd', answer)
-    assert mint._find(tracker, 'key') == 'test-1'
-    assert calls == [('search', 'main red:', '--desc-contains=idempotency-key: key',
-                      '--all', '--deferred', '--limit=2', '--json')]
-    for payload in ({'issues': [], 'has_more': False, 'truncated': True},
-                    {'issues': [], 'has_more': True}, {'issues': [{}, {}], 'has_more': False},
-                    [{'id': 'test-1', 'description': 'idempotency-key: key'}]):
-        monkeypatch.setattr(tracker, '_bd', lambda *args:
-                            CompletedProcess(args, 0, json.dumps(payload), ''))
-        with pytest.raises(RuntimeError):
-            mint._find(tracker, 'key')
+    def answer(self, *args):
+        calls.append((args, self.timeout))
+        return CompletedProcess(args, 0, json.dumps([{
+            'id': 'test-1', 'title': 'retitled', 'status': 'closed',
+            'description': 'event\nidempotency-key: key'}]), '')
+    monkeypatch.setattr(mint.SdTracker, '_bd', answer)
+    assert mint._find(tracker, 'key', 'test-1') == 'test-1'
+    assert calls == [(('show', 'test-1', '--json'), 5)]
+    assert tracker.timeout == 30
 
 
-def test_seeds_empty_page_is_no_match(monkeypatch):
+@pytest.mark.parametrize('payload', [
+    [], {}, {'id': 'other', 'description': 'idempotency-key: key'},
+    {'id': 'test-1', 'description': 'idempotency-key: key-suffix'},
+    {'id': 'test-1'},
+    [{'id': 'test-1', 'description': 'idempotency-key: key'}] * 2,
+    {'issues': [{'id': 'test-1', 'description': 'idempotency-key: key'}],
+     'has_more': True},
+    {'issues': [], 'truncated': True},
+])
+def test_seeds_exact_recovery_refuses_missing_marker_or_incomplete(monkeypatch, payload):
     from subprocess import CompletedProcess
     tracker = mint.SdTracker(quipu='http://example.invalid', prefix='test')
-    monkeypatch.setattr(tracker, '_bd', lambda *args: CompletedProcess(args, 0, json.dumps(
-        {'issues': [], 'has_more': False, 'total': 0}), ''))
-    assert mint._find(tracker, 'key') is None
+    monkeypatch.setattr(tracker, '_bd', lambda *args:
+                        CompletedProcess(args, 0, json.dumps(payload), ''))
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        mint._find(tracker, 'key', 'test-1')
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'exit', 'json'])
+def test_seeds_recovery_failures_are_unknown(monkeypatch, failure):
+    from subprocess import CompletedProcess, TimeoutExpired
+    tracker = mint.SdTracker(quipu='http://example.invalid', prefix='test')
+    def answer(*args):
+        if failure == 'timeout':
+            raise TimeoutExpired(args, 5)
+        return CompletedProcess(args, 1 if failure == 'exit' else 0, 'invalid', '')
+    monkeypatch.setattr(tracker, '_bd', answer)
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        mint._find(tracker, 'key', 'test-1')
+
+
+def test_seeds_cache_miss_never_searches_or_recreates(store, monkeypatch):
+    root, _, _ = store
+    tracker = mint.SdTracker(quipu='http://example.invalid', prefix='test')
+    creates = []
+    def create(*args, **kwargs):
+        creates.append(1)
+        raise RuntimeError('uncertain create')
+    monkeypatch.setattr(tracker, 'create', create)
+    monkeypatch.setattr(tracker, '_bd', lambda *args: pytest.fail('unexpected recovery query'))
+    with pytest.raises(RuntimeError, match='uncertain create'):
+        mint.mint(root, _main_red(), tracker, 0)
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        mint.mint(root, _main_red(), tracker, 0)
+    assert creates == [1]
+
+
+def test_cached_collision_refused(store, board):
+    root, _, _ = store
+    item, _ = mint.mint(root, _main_red(), board, 0)
+    path = pe.ledger_path(root).with_name('main-red-mints.json')
+    state = json.loads(path.read_text())
+    state['other-key'] = dict(next(iter(state.values())), item=item)
+    path.write_text(json.dumps(state))
+    with pytest.raises(RuntimeError, match='collision UNKNOWN'):
+        mint.mint(root, _main_red(), board, 0)
+
+
+def test_duplicate_local_markers_refused(board):
+    for title in ('first', 'retitled'):
+        board.create(title, description='idempotency-key: key')
+    with pytest.raises(RuntimeError, match='multiple'):
+        mint._find(board, 'key')
 
 
 def test_stale_itemless_red_mints_nothing(store, board, tmp_path, monkeypatch, capsys):

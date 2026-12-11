@@ -25,3 +25,118 @@ Normal triage turns reviewed artifacts into ordinary work.
 State lives at `<root>/dream-state.json` and advances only after observed tracker
 creation. A failed explicit request can be retried explicitly; tend does not
 blindly retry it by creating another LLM turn.
+
+The optional dream work class has a separate usage rule. Both the class rule
+and dreaming default off. For example:
+
+```toml
+[dream]
+class_label = "work-class:dream"
+
+[governor.dream]
+enabled = false
+allow_below_floor = true
+ceiling_pct = 85
+max_concurrent = 1
+max_open_per_lane = 1
+turn_bound = 12
+lifetime_minutes = 20
+```
+
+When enabled, explicit production adds `class_label` and records the item,
+cycle identifier, producing event and lane in the controller's dream state.
+A hand-applied label grants no admission. Existing legacy cycles receive no
+new privileges. Closed cycles do not hold the open-item bound; unreadable
+membership or status refuses admission. The admission reader bounds its cycle
+ledger scan to 128 records; a larger ledger requires controller maintenance.
+
+A dream task launch requires a scratch workspace without a repository, checkout
+or PR. It receives no source publication authority, and its lifetime and turns
+are capped by this table. Ordinary crew panes cannot acquire dream authority.
+The verdict says `admitted as dream class by governor.dream`; it never changes
+item priority. Ordinary tasks still clear the usual priority floor.
+
+Drain, freeze, blind usage, the usage ceiling and existing fleet caps remain
+hard refusals. Fleet-wide concurrency uses fresh peer dream-job censuses under
+the existing launch admission lock; old or estimated peer censuses cannot prove
+a free slot. The local `dream-admission-counts.json` counts admitted and refused
+class evaluations at launch after the existing fleet gates. These counters count
+verdicts, not completed cycles. Read-mostly outputs are measurements, proposal
+items and at most one scratch artifact; implementation needs separate work.
+
+Lead stops can optionally produce next-sprint proposal work:
+
+```toml
+[dream]
+lead_stop = false
+priority = 1
+
+[dream.lanes.designer]
+domains = ["retro", "non-functional", "functional"]
+```
+
+Set `lead_stop = true` and enable `[governor.dream]` to admit this producer.
+At a lead's existing stop-event boundary, a complete ready-plate read must show
+no ready P0 work assigned to that lead. Blocked, gated and held work does not
+count. Workers and administrators do not produce these cycles. No timer is
+added. The producer creates at most one open dream cycle per lead, assigned to
+that lead at `priority`; it is visible as ordinary haul work in tend. It does
+not send a pane message or execute the cycle itself.
+
+Each lead rotates independently through `retro`, `non-functional`, `functional`
+unless its lane specifies a different nonempty rotation. Retro examines sprint
+stalls, CI waits, failed jobs and refusals. Non-functional work examines knowledge
+load, CI throughput and cost per item; functional work examines capabilities and
+tool gaps. The brief requests ranked, reviewable proposal items for the next
+sprint at credit refresh, with evidence, benefit, cost and acceptance checks.
+Implementation requires separate ordinary work.
+
+Cycle provenance records `lead-stop` and the durable stop-event identifier.
+Repeated processing of the same event cannot create another cycle. A complete
+cycle-status read must prove previous cycles closed before another is produced;
+a lapsed timestamp alone is insufficient. Unreadable state or a failed queue
+read creates nothing. A pending receipt in `dream-lead-stops.json` blocks the
+lane after an uncertain create until controller reconciliation establishes its
+outcome; automatic stops never retry that write blindly. Rotation advances only
+after an observed creation and assignment receipt.
+
+Queue production does not launch work or promise spare budget. Execution still
+requires the protected scratch dream job and the full existing governor rules,
+including drain, freeze, usage signal, ceiling, concurrency and fleet caps.
+
+## Sprint boundary
+
+The sprint report starts from a sprint-boundary event. It is off by default:
+
+```toml
+[dream.sprint]
+enabled = false
+provider = "codex"     # the governor whose usage reading defines the sprint
+window = "seven_day"
+pct = 60               # the sprint tier; raise it to lengthen the sprint
+length_hours = 168     # the window length, for the digest's date range
+lanes = []             # default: every lead card
+administrator = ""     # default: the administrator card
+```
+
+The event is observed at the existing stop boundary; there is no timer. A
+sprint is keyed by `(window, reset epoch)` and emits at most once: when the
+window's usage crosses `pct` upward, or, for a sprint that never crossed, when
+the window resets. Staying above the line, a reset timestamp that drifts by
+less than an hour, a first observation and an unreadable or reset-less reading
+emit nothing.
+
+On the event st creates one lane-report dream item per lead (labels
+`dream`, `dream-cycle`, `sprint-report` and the class label, recorded as a
+cycle with event `sprint-boundary`). Each carries a bounded factual digest:
+the lead's closed items in the sprint and current in-progress items (at most 50
+read each, truncation stated) and the ephemeral jobs the lead requested in the
+sprint, by outcome. A failed read is written as UNKNOWN, never as zero. It
+also creates one compile item for the administrator, listing the lane reports.
+The administrator writes the report to Quipu through governed graph-extract;
+st writes no shapes and no Quipu facts.
+
+State lives in `<root>/dream-sprint.json`. A pending receipt is written before
+the first create and lists each item created; an uncertain write leaves it in
+place and blocks every later event. Establish what was created, then remove
+`pending` and add its key to `emitted` by hand.

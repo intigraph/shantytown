@@ -29,7 +29,9 @@ An attended non-author review report can arm an internal PR even when its
 signed verdict is untrusted or unavailable. Signature diagnostics remain in the
 report; they do not gate this handoff. The author agent must still be proved,
 and exact-head checks, standing change requests, outside-contributor exclusion,
-hold labels and GitHub admission requirements still apply. A valid current-head
+hold labels and GitHub admission requirements still apply. Both head and base
+repositories must match the review job repository; a fork cannot use this
+attended approval handoff. A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
@@ -145,11 +147,11 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Gap                         | Rule here |
 |-----------------------------|-----------|
 | No owner                    | The card's `reports_to` is the administrator, and only the administrator or a lead (or a human shell) may spawn, stop or retry (leads admitted by aegis-za4f; a worker is still refused). Scoped recruitment and the recruit controller keep the administrator-only boundary. An ephemeral agent cannot spawn another one. The check does not depend on `$SHANTY_AGENT`, which a pane can unset: a process whose working directory is inside a live job's workspace, or that descends from a job's tmux pane shell, *is* that job. |
-| Unbounded life              | Every job has a deadline (`lifetime_minutes`). The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
-| Unbounded spend             | A turn budget (`max_turns`) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. The deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
+| Unbounded life              | Jobs have a deadline (`lifetime_minutes`) unless configured as `0` (unlimited). The agent's Stop hook and every `st fleet tend` pass enforce it. Neither one is an agent poll. |
+| Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit                 | Every ending writes a result to the ledger, comments on the work item and sends one `ephemeral-result` event to whoever is waiting on it: the **spawner** (`spawned_by`) when that is a live lead, worker or keeper, with a live wake typed into its pane as well (an st-signed pointer built from the ledger, typed once per job; the job agent's summary stays in the event and is never signed), because an idle spawner never stops again to drain the event (aegis-0dh5: a lead sat idle 56 min while her own job's DONE went to the administrator). When no live crew spawner is waiting (automation started the job, `spawned_by` is `operator`, or the spawner is down), the work item's **assignee** gets it, with the same live wake, when that assignee is a live lead, worker or keeper (aegis-0dh5, 2026-12-02: 1538 of 1648 results had gone to the administrator and drained at its next stop, one batch ~35 h late). The administrator gets it when it spawned the job, or when neither the spawner nor the item assignee is live crew (unassigned pool items, an unreadable tracker); a fallback from a named crew spawner is marked risen and names why. That includes a clean report, a timeout, a budget hit, a dead pane, an undelivered job and a manual stop. The event is keyed, so a retried report is never sent twice. The administrator's drain renders it as a **finished job** (verdict + item), never as a stopped crew member to re-dispatch. An ephemeral agent's per-turn stops send no crew stop event at all. |
+| Silent exit | Every ending records the full result in verified comments on the job item, and sends one keyed `ephemeral-result` event with an item and comment pointer. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -294,6 +296,16 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
 ```
 
 The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
+
+Each ending posts the full report, exit observation and publication receipts
+as a verified comment on the job item.
+Bodies over 16,000 UTF-8 bytes split into numbered comments within that limit.
+The stop event carries a bounded pointer naming the item and comment positions.
+No child item is created; existing evidence children remain retained data.
+The ledger records the write before sending it; repeated endings reuse its
+receipt, and uncertain writes remain UNKNOWN without automatic resend.
+Teardown still runs;
+an operator must inspect the recorded write before recovery.
 Legacy guarded merge attempts append `merge_gate_decisions` to that record,
 with the allowed/refused decision, exact refusal reason, repository, PR, head
 and timestamp. These observations use the atomic ledger writer; a recording
@@ -760,11 +772,38 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
 
-Teardown that **keeps** a job's worktree because it holds work also removes the
-tree's git-ignored top-level `target/` build cache (never a symlink, never a
-tracked directory); the reap sweep does the same, once, for jobs that ended
-before this landed. The edits and commits are the work; a cargo cache of up to
-8G per tree is not. This runs whether or not a floor is set.
+Teardown that **keeps** a job's worktree because it holds work still removes the
+tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`
+and the others in [event cleanup](event-cleanup.md); never a symlink,
+never a tracked directory, never output a process still uses). The edits and
+commits are the work; a cargo cache of up to 54G per tree is not. This runs
+whether or not a floor is set.
+
+**Sync, then delete.** At job end, a tree whose only held work is unpushed
+commits is pushed to `wt/rescue/<job>` on origin (see
+[event cleanup](event-cleanup.md)). Once the remote SHA reads back and a fresh
+observation shows nothing dirty, stashed or unpushed, the tree is deleted. A
+push that fails or cannot be verified keeps the tree and records the rescue as
+refused or UNKNOWN. Dirty files and stashes are never committed or dropped.
+
+**Diagnosis retention.** A job that ended `failed` or `blocked` keeps its tree,
+minus its caches, for 24 hours (`DIAGNOSIS_RETENTION_S`). After that window the
+tree gets the same sync-then-delete rule as any other ended tree.
+
+**Sweep and pressure reaping.** Before each spawn, st sweeps ended (`done`) jobs
+whose trees are still on disk and whose retention has passed. It retries each
+tree at most once an hour and handles at most eight trees per spawn. Below the
+floor, before a spawn queues and before each drain claim, it also reaps every
+ended job's storage oldest-first through the same cleanup. Build output goes,
+synced trees are removed, trees holding unsynced work stay, and a tree inside
+its diagnosis window keeps everything except its caches. Pressure reaping stops
+as soon as the disk is back above the floor and never touches a live job. Each
+reap appends `{at, trigger, bytes, removed}` to the job's `reaps` ledger entry.
+A reap that frees bytes also posts a `[workspace reap]` comment on the job's
+item. Posting is best effort and never blocks a spawn.
+`st_eph_worktrees{state="live|retained|held"}` counts job trees on disk.
+`held` counts ended trees past their window that are still kept, and it should
+read zero.
 
 The reap sweep also inventories job worktree directories under configured storage
 roots, including orphans with no ledger record. It retains live jobs, panes,
@@ -790,8 +829,8 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-lifetime_minutes = 60       # hard deadline per job
-max_turns = 40              # Stop-hook turns before the budget ends the job
+lifetime_minutes = 60       # hard deadline per job; 0 = unlimited
+max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
 queue_jump_label = "critical-path"  # empty disables label eligibility
@@ -893,7 +932,16 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
-  current PR head; action-run and log reads remain unavailable. Publication reads
+  current PR head. `ci-run` looks up the numeric global run ID in the
+  repository's head-SHA-filtered run list (up to three pages of 50 runs).
+  Internal push runs and PR runs are admitted only with matching repository,
+  commit and non-fork evidence. `ci-log` takes a numeric task ID, verifies its
+  head and repository run number, and resolves that run through the same lookup.
+  Task discovery scans up to 100 pages of 50 tasks, sharing the 4 MiB metadata
+  budget and 1 MiB response bound. Exhausted bounds remain UNKNOWN; run job lists
+  with observed matches may return `complete: false`. Both reads recheck the PR
+  head before returning; logs require the declared controller log reader.
+  Publication reads
   Forgejo repository `private` and `internal` flags and requires explicit boolean
   values and matching repository identity before applying public metadata checks.
   This GitHub read requires the job's own PR and current head, returns metadata only,
@@ -918,9 +966,11 @@ A task job edits source, so it needs more than a review's sandbox:
   For a CI job, use `st agent spawn --read ci-log --read-id <numeric-job-id>`.
   The controller builds explicit GET requests from the live job record, with
   no caller-supplied repository, API path, method, body or transport flags.
-  Log reads verify the CI job and run IDs, repository, PR association and
-  current head SHA before requesting logs. Forks and unrelated commits/runs
-  are refused. Comments and reviews return one API page per invocation.
+  Log reads verify the CI job and run IDs, repository and current head SHA
+  before requesting logs. GitHub runs must either name the bound PR or be push
+  runs with an explicitly empty PR association list and the exact current PR
+  head branch. A matching SHA on another branch is insufficient. Forks and
+  unrelated commits/runs are refused. Comments and reviews return one API page per invocation.
   Main-red task jobs with a validated producer event may read `ci-runs`, `ci-run`,
   `ci-log` and `commit` for their recorded red head, even after the branch moves.
   Discovery requests push runs and retains only runs proving the recorded repository,
@@ -1043,7 +1093,12 @@ Illegal steps are refused in st before any signer is asked, and again by
 shuttle. The run is recorded on the ledger as `shuttle_run` (definition,
 state, steps, signer, last error). Ordinary ledger updates preserve the persisted
 run; only the serialized run helpers replace it, so stale spawn or teardown
-snapshots cannot erase a run or regress its signed steps.
+snapshots cannot erase a run or regress its signed steps. A report stores each
+ending step as soon as shuttle signs it, and teardown ends the run again on the
+recorded result after the pane is gone: a report killed mid-ending used to leave
+the ledger at `claimed` while shuttle had already signed `work`. Before ending,
+st adopts shuttle's own `status` when the ledger lags it (`resynced_from` names
+the state it caught up from), so a step shuttle already holds is never re-signed.
 Recording never blocks a job: a host with no
 `shuttle`, no administrator, or a refused step still launches, reports and
 tears down, and the entry says why it has no run. That holds for ANY failure,
@@ -1958,6 +2013,26 @@ their ordinary failure status. CI stays the judge; no CI or publication gate is
 waived. Apply any formatter fixes in the original
 worktree, commit and re-test. The live kit is never modified by this runner.
 
+Repositories that need dependency preparation can declare a shell command in
+their committed `pyproject.toml`:
+
+```toml
+[tool.shantytown.validation]
+prepare = ". ./scripts/prepare-checks.sh"
+```
+
+The command runs with `sh -e` in each disposable checkout before checks. Source
+a repository script to retain its exported environment, such as
+`ANSIBLE_COLLECTIONS_PATH`, or export variables directly in the command. The
+repository owns dependency pins, installation and integrity checks; the runner
+does not guess collection versions or cache paths. Existing shell environment
+variables are inherited. `--prepare '<shell command>'` overrides the declaration
+for one invocation, including when the repository has no declaration yet.
+Preparation runs separately on candidate and base so each uses its own committed
+pins and checkout paths. Nonzero preparation exits, timeouts, malformed declarations
+and an early exit without an environment receipt cannot establish success.
+The `--timeout` limit applies separately to preparation and checks for each checkout.
+
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
@@ -1967,7 +2042,10 @@ unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
 At launch, an attended task job with an existing PR records its internal,
-same-repository head branch and SHA as its publication binding. The job starts
+same-repository head branch and SHA as its publication binding. The forge API
+must identify both head and base repositories as the requested repository;
+author association is not proof of branch ownership. An explicit `--head`
+must equal the API head SHA. Fork heads and base branches remain refused. The job starts
 the repair from that SHA in its own worktree. The local branch name carries no
 authority (aegis-js1): any branch except a local `main`/`master`, or a detached
 HEAD, may hold the repair. Publication is decided by the worktree, the tested
@@ -1991,7 +2069,10 @@ the shared controller ledger lock. At report handling or the next tend pass, the
 supervisor checks the job, repository, PR, branch, local HEAD and fresh remote
 head against its ledger before recording the publication under the ledger lock.
 A mismatched receipt is retained for inspection without changing the ledger.
-Pending receipt delivery alone does not make a verified publication blocked.
+The supervisor clears any earlier publication refusal only when it records the
+verified receipt; the publishing job does not mutate the controller ledger after
+a successful push. Pending receipt delivery alone does not make a verified
+publication blocked.
 
 Progress updates on already held work and comments do not need the host plate
 admission lock. Assignments and updates that could consume a new slot still use
@@ -2162,7 +2243,13 @@ Sandbox write permissions are unchanged. An existing worktree at another head
 refuses with `head-move-needs-controller`; it is never reset or switched in
 place. PR repair prompts require a fresh controller launch for later head
 moves, and attended Codex rules refuse `git switch` and `git checkout` with that
-named reason. The job can commit its source changes on top of the selected head.
+named reason. This does not prohibit merging the current base into the repair
+branch. Fetch origin, merge the base, resolve conflicted paths by editing or
+`git restore --ours --worktree -- <paths>` (or `--theirs`), then stage and commit
+the merge. This keeps the leased PR head as an ancestor without switching
+branches. Publication still requires the unchanged remote lease and a tested
+fast-forward descendant. Fork and outside-contributor PRs remain excluded
+from automatic repair discovery.
 
 ## Unobserved Codex job start (aegis-js1)
 
@@ -2189,9 +2276,16 @@ and branch. An itemless main-red event mints an unassigned triage item under
 `aegis-dja`, then follows normal main-red task admission. PR events without an
 item still stay pending. A durable `main-red-mints.json` beside `pr-events.jsonl`
 keys mints by repository and full head SHA, across ticks, restarts and replays.
-The item body retains the event evidence and recovery key. A crash after the
-tracker create is recovered by that key, including closed or deferred items;
-an uncertain write with no readable match stays pending for reconciliation.
+The item body retains the event evidence and recovery key. Successful creates
+atomically cache the item ID in the ledger. Seeds recovery reads only that exact
+ID and verifies the exact marker line, including after a retitle or closure;
+a missing item, mismatched marker, timeout or ambiguous response stays UNKNOWN.
+An interrupted Seeds create with no cached ID stays pending for reconciliation:
+there is no proven bounded exact-key lookup, so recovery never searches titles
+or retries an uncertain create. An operator can reconcile the reserved ledger
+entry with its exact item ID; the next drain verifies its marker before reuse.
+The files tracker can recover an interrupted create from its local marker rows
+and refuses duplicate markers. Recovery reads retain a five-second timeout.
 The mint path supports the Seeds and files trackers; other backends stay pending.
 
 At most three mint reservations per repository per UTC day are allowed. A
@@ -2257,7 +2351,9 @@ worktree teardown entries. It does not delete branches.
 digest-pinned Shuttle start and folds its exported transition history. The next
 step must name the packaged `st:review` performer. The bound `focus` is a
 Camayoc GitHubPullRequest: its repository and number select the current GitHub
-PR, whose exact head must match the latest graph observation. The PR body must
+PR, whose exact head must match the latest graph observation. Conflicting heads
+at the latest timestamp refuse, including when duplicate observations exist.
+The PR body must
 have exactly one `Bead: <item>` line, as in the existing PR binding contract.
 Explicit job/item/repo/PR/head flags must agree with this derivation.
 
@@ -2287,6 +2383,75 @@ complete successfully and the AgentType's singleton fields must read back exactl
 A failed read-back is an unknown write outcome: inspect before retrying. Publishing this data live
 is a separate operator action; a dry run writes nothing.
 
+### Deterministic spawn preflight
+
+Before queueing, cutting a worktree or launching a job, spawn checks the
+credential sources declared with `[[credentials]]` and `to = ["jobs"]`.
+Environment sources must be nonempty; file sources must exist as nonempty regular
+files, without following symlinks. This check never opens a credential file,
+prints its contents or runs a resolver. A command source is checked only for its
+executable; its payload remains explicitly UNKNOWN. Credentials not declared for
+job delivery cannot be inferred from item prose. Presence does not prove validity,
+access rights or that a remote service will accept the credential; ordinary
+credential delivery still resolves and validates it at launch.
+
+For source jobs, the target-repository publication preflight loads the selected
+store's publication policy and reads the target's metadata once. An archived or
+mirror target, explicit lack of push permission, or unreadable guard configuration
+refuses before allocation. Target visibility or transport failure is reported as
+UNKNOWN rather than mistaken for a deterministic content violation. Preflight
+cannot clear unwritten changes: normal publication still checks the actual
+introduced commits, content, metadata, target and lease. In particular, it must
+not scan historical ancestors or the private item prompt as new public content.
+
+The usage governor already runs before launch. A measured usage exclusion can be
+explicitly overridden; unknown accounting, account identity and capacity waits
+retain their existing handling. The existing red-default-branch CI check also runs
+on retries and queue drains, before releasing the retried job. Unknown CI is
+reported, not called green. Dry runs perform local presence and publication
+readiness checks but retain the existing no-base-CI-query behavior.
+
+Each preflight has a reasoned override, validated as nonempty:
+`--despite-credential REASON`, `--despite-publication REASON`,
+`--despite-governor REASON`, and the existing `--despite-red-base REASON`.
+Reasons and the requesting actor are recorded on the job; queued tickets and
+retries retain them while re-running the checks. These flags grant no credentials,
+publish capability, broader job scope or exemption from downstream guards.
+An operator repairing the readiness check itself can therefore record that slice
+without silently disabling the publication or credential policy.
+
+### Measuring refusal reduction
+
+Compare the first natural verdict cohort after installation with the recorded
+197 blocked verdicts out of 416 (47.36%). Report the installed revision, exact
+cohort bounds, verdict denominator, coverage errors, and delivered-with-residuals
+counts. A historical separately classified sample contains 194 blocked reports,
+35.37 recorded elapsed hours, and 29 delivered-but-blocked flags; it is not the
+same denominator and must not be silently substituted for the baseline. The
+classifications are judgments from reports, not fresh runtime measurements.
+
+The highest-count classes in that sample were:
+
+| Primary class | Jobs | Recorded hours | Routine-work disposition |
+|---|---:|---:|---|
+| New branch publication lookup failed | 17 | 2.25 | Source fix/removal candidate |
+| PR title/body edit failed | 15 | 4.64 | Source fix/removal candidate |
+| Own PR CI evidence read refused | 14 | 1.00 | Source fix/removal candidate |
+| Historical tracker identifiers scanned as new content | 13 | 1.65 | Narrow guard to introduced commits |
+| Empty item/origin mismatch in preflight | 13 | 1.04 | Source fix/removal candidate |
+| Validation exceeded its bound after publication | 13 | 2.65 | Budget/baseline issue, not a permission gate |
+| Job provisioning mismatch | 11 | 0.43 | Correct request and preflight known inputs |
+| Open prerequisite | 11 | 0.30 | Retain prerequisite check |
+| Turn/time budget exhausted | 10 | 1.93 | Budget issue, not a permission gate |
+| Candidate push/base fetch ordered incorrectly | 8 | 3.04 | Source fix/removal candidate |
+| Job's own publish invalidated its binding | 7 | 7.42 | Source fix/removal candidate |
+| Opaque digest check caught lockfile checksums | 6 | 0.50 | Exempt structured lockfile checksum fields |
+
+Human authorization (7 jobs) and operations outside a source job's scope (6)
+remain real boundaries. Routine-work candidates call for source corrections,
+never routing around a refusal. Installed fixes and their natural post-install
+outcome are separate receipts from this historical ranking.
+
 ## Private job economics snapshot
 
 Generate a single standalone HTML page from an explicitly selected ephemeral
@@ -2303,11 +2468,40 @@ The page shows daily attempts by work type, nearest-rank median/p90 wall minutes
 complete captured tokens per covered job, verdicts, launch failures, budget
 exhaustion share (and an upper bound including unknown causes), retries, and
 coverage. Per-job rows show wall minutes, captured tokens, ending cause category
-and verdict. It groups harness, model and stored
+and verdict. They also show `first_commit_at` (Unix UTC seconds),
+`terminal_turns`, and prompt `delivery` (`verified`, `failed`, or `unknown`).
+First-commit time is captured at the first ending from the earliest first-parent
+commit after the stored worktree baseline, using its committer timestamp. Missing
+worktrees, invalid ancestry, no commits, or timestamps outside the job lifetime
+remain UNKNOWN. It is not an observation of when Git first wrote the commit;
+rewritten history can remove that evidence. Terminal turns are the positive count
+observed by the harness Stop hooks/mailbox at ending, excluding a current turn
+whose Stop has not arrived; zero without an observed Stop stays UNKNOWN. Token
+usage remains the harness transcript snapshot at first ending. Delivery records
+the launcher's prompt/turn-start verification, independently of the job verdict;
+it does not prove delivery of the resulting work. Historical records are not backfilled.
+
+Add `--json` to the same command to print the outcome mix and per-job observations
+for the selected window. JSON `null` means UNKNOWN. It groups harness, model and stored
 budgets separately. Live attempts are censored; absent or partial usage is
 UNKNOWN, never zero. Governor utilization percentages are not token counts;
 tokens come from the existing per-job harness usage capture described above.
 A report verdict is not proof of delivered or installed work.
+
+Use `--text` for a plain-text comparison. It prints reader `coverage_errors`
+(`PARTIAL` when nonempty), invalid-record counts, terminal token coverage, and
+known/total token coverage for each harness/model/budget cohort. Missing reader
+coverage is UNKNOWN. Cohort token denominators include all attempts; terminal
+coverage excludes live attempts. Neither missing nor partial usage counts as zero.
+
+The reader parses one bounded record at a time and retains only jobs spawned in
+`[start,end)`. Unrelated history does not consume the 32 MiB retained-record
+budget. Individual files remain capped at 64 KiB, and the scan retains its
+10,000-entry and three-second bounds; reaching any bound remains visible as a
+coverage error. Corrupt or unreadable files cannot be classified outside the
+window and therefore remain errors. The source digest covers validated records
+examined, including outside-window records; it is not a claim that the whole
+ledger was read when coverage errors are present.
 
 Optional `--baseline crew-samples.json` accepts a JSON list of measured crew
 active-time observations, each with `job`, `active_minutes`, `source`, and
@@ -2417,3 +2611,71 @@ mutation is recorded before returning failure and is never automatically retried
 a later unarmed observation requires operator investigation. Public comment
 failure leaves the recorded admission intact and reports delivery as unproved.
 `--dry-run` performs the reads without approving, enqueueing or posting.
+
+## Draft checkpoints
+
+Controller end-of-job forge publication resolves the same job-targeted credential
+declarations used at launch, including environment and private file deliveries.
+Temporary controller credential files remain available for the entire publication
+operation, including branch lookup and draft read-back, then are removed. Values
+are never copied into the job ledger or the controller's process environment. Missing
+declared sources leave publication unpublished with its reason retained.
+
+With `[ephemeral] task_publish_first = true` (the default), commit the focused
+change and run `python -m shantytown.job_validation --focused -- <test command>`.
+Passing checks immediately invoke the job's identity-bound `--publish --head`
+path. A new task opens a draft PR; an existing PR receives a normal fast-forward
+update through its publication binding. Broad validation continues afterward;
+a draft is preservation evidence, not proof that broad checks passed.
+New drafts require the concrete item from the job record before any publication
+write. Focused and ending publication retain the native forge adapter: GitHub
+missing-branch responses use the guarded first-push flow, and Forgejo retains
+its declared origin aliases, branch lookup and draft read-back checks.
+
+All task endings, including timeouts, turn limits, holds and blocked reports,
+attempt a WIP source commit and draft publication before result recording and
+teardown. Launcher files and scratch are excluded; staged launcher files and
+uncommitted instruction changes refuse the automatic commit. Hooks, metadata
+checks, origin checks and publication leases still apply. A prior publication
+refusal is never retried through recovery. Failed or uncertain attempts retain
+the worktree and an `end_publication` ledger entry with state `unpublished` and
+the reason; successful attempts record `published`, head and PR. Unchanged jobs
+record `no-work`. Interrupted attempts remain unpublished pending inspection.
+
+A `done` ending finalizes instead of leaving a WIP draft. The title is the job's
+head commit subject, which must be a conventional `type(scope): summary`; any
+other subject, including the automatic `wip(task)` snapshot commit, refuses with
+that reason rather than inventing a title. The body is the result summary, checked
+by the same public text guard as every other PR body. A new PR is created ready
+for review; an existing job PR (including one already published at this head) has
+its title and body replaced and is marked ready for review, then read back. On
+GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows
+must listen on both so CI runs on the final title. On Forgejo the final title has
+no `WIP:` prefix. Blocked, partial and interrupted endings keep the WIP draft and
+its placeholder body. A finalized ending records `final: true` on `end_publication`.
+
+A respawn selects the latest verified publication for the same item, repository
+and forge, then admission re-reads the PR and leases its current head. An explicit
+PR takes precedence. Closed or moved bindings remain subject to admission gates.
+The next twenty task endings must be inspected to measure the operational
+target of zero local-only endings; fixtures alone cannot establish that result.
+
+A zero `lifetime_minutes` or `max_turns` disables that limit at the global,
+job-type or repository level, with the same override precedence as positive
+values. The prompt lists only enabled bounds and omits its Bounds sentence when
+both are unlimited. Existing jobs retain their recorded limits. Context limits,
+usage governor controls, dead-pane detection and unanswered approval detection
+remain active. Dream jobs retain their separate admission bounds.
+
+On task endings, including dead panes, stalled launches, timeouts and unanswered
+approval prompts, the controller attempts a source WIP commit and draft publication
+before teardown. A refused or uncertain publication is recorded as such; it is
+not proof of a remote save. Local source and recovery evidence remain subject to
+the existing retention and resume path.
+
+Task labels use hyphens because the client drops labels containing colons.
+Job launches export `SHANTY_TASK` and `QUIPU_TASK` as `eph-<kind>-<item>`
+when an item is available, or `eph-<kind>` for records without an item,
+plus `QUIPU_AGENT` as the job principal. The Seeds client reads `QUIPU_TASK`
+and `QUIPU_AGENT` for `X-Quipu-Task` and `X-Quipu-Agent`, and supplies its own
+`X-Quipu-Client: seeds/<command>` category. These labels grant no authority.

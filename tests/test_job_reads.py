@@ -654,3 +654,192 @@ def test_forgejo_status_read_refuses_head_movement(discovery):
         return raw
     with pytest.raises(eph.Refused, match='head moved'):
         reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=moving)
+
+
+def _forge_reviews(responses, reviews, comments):
+    prefix = 'repos/owner/repo/pulls/7/reviews'
+    responses[f'{prefix}?limit=50&page=1'] = reviews
+    for rid, rows in comments.items():
+        responses[f'{prefix}/{rid}/comments'] = rows
+
+
+def test_forgejo_review_comments_collects_per_review(bound):
+    # Forgejo has no pulls/{n}/comments: the GitHub path 404s and blinds review jobs.
+    rec, responses, calls, request = bound
+    _forge_reviews(responses, [dict(id=3), dict(id=5)], {
+        3: [dict(id=30, pull_request_review_id=3, body='fix this')],
+        5: [dict(id=50, pull_request_review_id=5, body='and this')]})
+    result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
+    assert [c['id'] for c in result] == [30, 50]
+    assert 'repos/owner/repo/pulls/7/comments' not in calls
+
+
+@pytest.mark.parametrize('reviews,comments', [
+    ([dict(id=3)], {3: [dict(id=30, pull_request_review_id=4)]}),
+    ([dict(id='3')], {}),
+    ({'message': 'not found'}, {}),
+    ([dict(id=3)], {3: {'message': 'not found'}}),
+])
+def test_forgejo_review_comments_refuses_unbound(bound, reviews, comments):
+    rec, responses, _, request = bound
+    _forge_reviews(responses, reviews, comments)
+    with pytest.raises(eph.Refused):
+        reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request)
+
+
+def test_forgejo_review_comments_pages_reviews(bound):
+    rec, responses, _, request = bound
+    first = [dict(id=i) for i in range(1, 51)]
+    _forge_reviews(responses, first, {i: [] for i in range(1, 52)})
+    responses['repos/owner/repo/pulls/7/reviews?limit=50&page=2'] = [dict(id=51)]
+    responses['repos/owner/repo/pulls/7/reviews/51/comments'] = [
+        dict(id=510, pull_request_review_id=51)]
+    result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
+    assert [c['id'] for c in result] == [510]
+
+
+# --- a job reads its own draft's CI before the ledger shows the PR (aegis-n27d.8.2 C1) ---
+
+def _receipt(ws, name, *, pr=7, branch=None, job=None, repo='owner/repo'):
+    path = ws / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or name, 'publication': dict(
+        repo=repo, pr=pr, branch=branch or f'wt/{name}', head=SHA, verified=True)}))
+
+
+@pytest.fixture
+def drafted(bound, tmp_path):
+    rec, responses, calls, request = bound
+    rec = {**rec, 'pr': None, 'workspace': str(tmp_path / 'ws')}
+    responses['repos/owner/repo/pulls/7']['head']['ref'] = f"wt/{rec['name']}"
+    return rec, responses, calls, request, tmp_path / 'ws'
+
+
+def test_job_reads_its_own_drafts_ci_from_the_pending_receipt(drafted):
+    """Without a ledger PR, every read refused 'bound to its own PR', including the
+    job's own draft that it had just created."""
+    from shantytown import task_publication
+    rec, _, calls, request, ws = drafted
+    with pytest.raises(eph.Refused, match='bound to its own PR'):
+        reads.read(task_publication.adopt_pending_pr(rec), 'ci-run', '34', request=request)
+    _receipt(ws, rec['name'])
+    adopted = task_publication.adopt_pending_pr(rec)
+    reads.read(adopted, 'ci-run', '34', request=request)
+    assert calls[-1] == 'repos/owner/repo/actions/runs/34/jobs'
+    assert rec['pr'] is None                                   # the caller's record is not mutated
+
+
+@pytest.mark.parametrize('kw', [dict(job='eph-task-other1'), dict(branch='wt/eph-task-other1'),
+                                dict(repo='owner/other'), dict(pr=0)])
+def test_foreign_receipts_are_not_adopted(drafted, kw):
+    from shantytown import task_publication
+    rec, _, _, request, ws = drafted
+    _receipt(ws, rec['name'], **kw)
+    with pytest.raises(eph.Refused, match='bound to its own PR'):
+        reads.read(task_publication.adopt_pending_pr(rec), 'pr', request=request)
+
+
+def test_adopted_pr_must_still_be_on_the_jobs_branch_at_the_forge(drafted):
+    from shantytown import task_publication
+    rec, responses, calls, request, ws = drafted
+    _receipt(ws, rec['name'])
+    responses['repos/owner/repo/pulls/7']['head']['ref'] = 'someone-else'
+    with pytest.raises(eph.Refused, match="not this job's own published branch"):
+        reads.read(task_publication.adopt_pending_pr(rec), 'ci-run', '34', request=request)
+    assert calls == ['repos/owner/repo/pulls/7']               # nothing past the PR proof
+
+
+def test_a_ledger_pr_is_never_replaced_by_a_receipt(bound, tmp_path):
+    from shantytown import task_publication
+    rec, *_ = bound
+    rec = {**rec, 'workspace': str(tmp_path / 'ws')}
+    _receipt(tmp_path / 'ws', rec['name'], pr=99)
+    assert task_publication.adopt_pending_pr(rec) is rec
+
+
+def test_cli_read_adopts_the_jobs_own_draft(drafted, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, _, calls, request, ws = drafted
+    _receipt(ws, rec['name'])
+    root = tmp_path / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(eph, 'read', lambda *a: rec)
+    original = reads.read
+    monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
+    assert _st(root, '--read', 'ci-run', '--read-id', '34') == cli.OK
+    assert calls[-1].endswith('/actions/runs/34/jobs')
+
+
+@pytest.fixture
+def own_push(discovery):
+    rec, responses, calls, request = discovery
+    head = responses['repos/owner/repo/pulls/7']['head']
+    head['ref'] = 'wt/eph-task-abc123'
+    run = responses['repos/owner/repo/actions/runs/34']
+    run.update(event='push', head_branch=head['ref'], pull_requests=[])
+    return rec, responses, calls, request
+
+
+# Fourteen fixture reads represent the incident's refusal count, not a live rate.
+PUSH_READS = [('ci-runs', SHA), ('ci-run', '34'), ('ci-log', '12')] * 4 + [
+    ('ci-runs', SHA), ('ci-run', '34')]
+
+
+def test_own_push_fourteen_read_refusal_count(own_push):
+    rec, _, _, request = own_push
+    refused = 0
+    for kind, identifier in PUSH_READS:
+        try:
+            reads.read(rec, kind, identifier, request=request)
+        except eph.Refused:
+            refused += 1
+    assert refused == 0, f'own-head push CI refused {refused}/14 reads (before: 14/14)'
+
+
+@pytest.mark.parametrize('kind,identifier', PUSH_READS[:3])
+@pytest.mark.parametrize('override', [
+    {'pull_requests': [{'number': 8}]}, {'head_sha': 'b' * 40},
+    {'head_branch': 'someone-else'}, {'event': 'workflow_dispatch'},
+    {'head_branch': None}, {'head_repository': {'full_name': 'other/repo'}},
+])
+def test_own_push_foreign_binding_refused_before_payload(own_push, kind, identifier, override):
+    rec, responses, calls, request = own_push
+    responses['repos/owner/repo/actions/runs/34'].update(override)
+    with pytest.raises(eph.Refused):
+        reads.read(rec, kind, identifier, request=request)
+    assert not any(p.endswith('/logs') or p.endswith('/jobs') or '/jobs?filter=' in p for p in calls)
+
+
+@pytest.mark.parametrize('kind,identifier', PUSH_READS[:3])
+def test_pending_draft_receipt_can_read_own_push(own_push, tmp_path, kind, identifier):
+    from shantytown import task_publication
+    rec, _, _, request = own_push
+    ws = tmp_path / 'ws'
+    rec = {**rec, 'pr': None, 'workspace': str(ws)}
+    _receipt(ws, rec['name'])
+    reads.read(task_publication.adopt_pending_pr(rec), kind, identifier, request=request)
+    assert rec['pr'] is None
+
+
+def test_own_push_branch_movement_invalidates_discovery(own_push):
+    rec, _, calls, request = own_push
+    count = 0
+
+    def moving(path):
+        nonlocal count
+        raw = request(path)
+        if path.endswith('/pulls/7'):
+            count += 1
+            if count == 2:
+                body = json.loads(raw)
+                body['head']['ref'] = 'someone-else'
+                return json.dumps(body)
+        return raw
+
+    with pytest.raises(eph.Refused, match='head changed'):
+        reads.read(rec, 'ci-runs', SHA, request=moving)
+    assert calls[-1].endswith('/pulls/7')

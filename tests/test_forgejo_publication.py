@@ -28,7 +28,10 @@ class Forgejo(p.ForgejoAPI):
             if self.lost:
                 raise p.Refused('lost reply')
             return result
-        return self.world(path)
+        result = self.world(path)
+        if path == f"repos/{REPO}":
+            result.update(private=True, internal=False)
+        return result
 
 
 @pytest.mark.parametrize('lost', [False, True])
@@ -414,3 +417,43 @@ def test_teardown_recognizes_remote_even_when_push_rejected(tmp_path, already_pu
     assert eph.push_stranded_work(rec, git=git).startswith('pushed ')
     assert rec['publication']['head'] == HEAD
     assert calls.count('push') == (0 if already_pushed else 1)
+
+
+@pytest.mark.parametrize('remote', [
+    'ssh://git@git.example/example/project.git',
+    'http://git.example:3000/example/project.git',
+    'https://api.example/example/project.git',
+    'git@GIT.EXAMPLE:example/project.git',
+])
+def test_canonical_api_accepts_declared_origin_alias(monkeypatch, remote):
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
+    monkeypatch.setattr(p, 'git', lambda *args: remote)
+    api = p.ForgejoAPI('api.example')
+    p.verify_origin('.', REPO, api)
+    assert api.base == 'http://api.example'
+
+
+@pytest.mark.parametrize('remote,aliases', [
+    ('git@git.example:example/project.git', ''),
+    ('git@other.example:example/project.git', 'git.example'),
+    ('git@git.example:other/project.git', 'git.example'),
+    ('git@git.example:example/other.git', 'git.example'),
+    ('git@github.com:example/project.git', 'git.example'),
+])
+def test_canonical_api_refuses_undeclared_origin_or_wrong_repo(monkeypatch, remote, aliases):
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', aliases)
+    monkeypatch.setattr(p, 'git', lambda *args: remote)
+    with pytest.raises(p.Refused, match='candidate origin'):
+        p.verify_origin('.', REPO, p.ForgejoAPI('api.example'))
+
+
+def test_forge_aliases_do_not_authorize_github_origins(monkeypatch):
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://api.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
+    monkeypatch.setattr(p, 'git', lambda *args: 'git@github.com:example/project.git')
+    p.verify_origin('.', REPO, p.github)
+    monkeypatch.setattr(p, 'git', lambda *args: 'git@git.example:example/project.git')
+    with pytest.raises(p.Refused, match='candidate origin'):
+        p.verify_origin('.', REPO, p.github)
