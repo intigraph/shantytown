@@ -138,6 +138,7 @@ st repo                       a shared project repo
   context <query>             what code should I be looking at? (bobbin)
   pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
 st ops                        the installation
+  hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
   provision [agent]           register Quipu tooling for local crew without launching
     --instruction-report     compare composed graph instructions and tooling bytes without provisioning
@@ -504,7 +505,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty. Eight verbs at the top level and forty-two grouped commands under five groups
+Fifty-one. Eight verbs at the top level and forty-three grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying

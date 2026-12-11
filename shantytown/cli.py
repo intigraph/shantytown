@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-two grouped commands: fifty, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-three grouped commands: fifty-one, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -11,7 +11,7 @@
             · window {plan|drain|clear|release|abort} · dashboard [admin]
             · watch [--peer|--metrics|--dry-run]
     repo  → worktree [--gc] · push [--branch] · context · pr [--create]
-    ops   → doctor [--install] · provision [agent] · subscribe · hooks <register|list|check> · help <topic>
+    ops   → hygiene [paths ...] [--roots|--json] · doctor [--install] · provision [agent] · subscribe · hooks <register|list|check> · help <topic>
 
 THE SURFACE WAS REGROUPED, and the count did not move (Stiwi, 2026-09-17). Six
 verbs stay top-level — the ones typed all day, and the ones an external status
@@ -1855,6 +1855,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub.add_alias(name, p)
         return p
 
+    hy = leaf("hygiene", help="find work missing from repository remotes")
+    hy.add_argument("paths", nargs="*", type=Path)
+    hy.add_argument("--roots", action="store_true", help="scan configured roots and agent workspaces")
+    hy.add_argument("--json", action="store_true")
+
     an = sub.add_parser("anchor", help="who am I, what's on my plate")
     an.add_argument("me", nargs="?", help="defaults to $SHANTY_AGENT")
     # MACHINE-READABLE (aegis status bar). Each prints ONE value and nothing else
@@ -3227,6 +3232,9 @@ def _main(a, argv: list[str] | None = None) -> int:
 
 
 def _run_command(a) -> int:
+    if a.cmd == "hygiene":
+        from .hygiene import command
+        return command(a, _registry(a) if not a.paths else None)
     if a.cmd == "memory":
         from .memory_cli import command
         return command(a)

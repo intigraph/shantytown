@@ -714,3 +714,19 @@ same-owner reference graph IRIs. Duplicate members and unsupported settings
 refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)
 for custody, receipt verification and rollout gates. Isolated UID jobs refuse
 mini enrollment until protected projection is available.
+
+### Repository hygiene
+
+```toml
+[hygiene]
+roots = ["/srv/projects"]
+forgejo_hosts = ["forge.example.org"]
+exemptions = ["/srv/projects/scratch", "/srv/projects/*/generated/*"]
+```
+
+`st hygiene` uses these roots plus agent workspaces unless explicit paths are
+provided. Paths in `roots` expand `~`; use absolute paths for predictable timer
+invocations. `forgejo_hosts` lists trusted Forgejo hostnames, without scheme or
+port; GitHub-only remotes do not meet the policy. No host is guessed from a URL's
+name. With remotes present and no configured hosts, classification is UNKNOWN.
+Exemptions are globs against absolute paths; they are not read from dotfiles.
