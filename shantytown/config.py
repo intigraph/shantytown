@@ -61,6 +61,7 @@ from pathlib import Path
 import os
 
 from .answer import Answer
+from .hygiene import Policy as HygienePolicy, configuration as hygiene_configuration
 
 from . import governor as governor_mod
 from . import hostmem as hostmem_mod
@@ -309,6 +310,7 @@ class Config:
     launch_forbidden_env_prefixes: tuple[str, ...] = ("SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_")
     accounts: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
+    hygiene: HygienePolicy = field(default_factory=HygienePolicy)
     # [env] — this deployment's plumbing, folded in from env.json (aegis-8calr).
     # KEYS ARE NOT VALIDATED, deliberately, and it is the one table here that
     # isn't: the set is open by construction (a deployment's own guard path, a
@@ -512,7 +514,7 @@ _TOP_KEYS = {"agents", "startup", "modes", "hibernate", "admin_wake_budget", "fl
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials"}
+             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -643,7 +645,11 @@ def _resolve(data: dict, path: Path) -> Config:
                        for value in values)):
             raise ConfigError(f"{path}: haul.{key} must be a list of nonempty labels")
         frozen["haul_" + key] = tuple(values)
-    return Config(**frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+    try:
+        hygiene = hygiene_configuration(_table(path, data, "hygiene"))
+    except ValueError as error:
+        raise ConfigError(f"{path}: {error}") from error
+    return Config(hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
                   publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
                   mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
