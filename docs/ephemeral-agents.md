@@ -908,9 +908,11 @@ A task job edits source, so it needs more than a review's sandbox:
   For a CI job, use `st agent spawn --read ci-log --read-id <numeric-job-id>`.
   The controller builds explicit GET requests from the live job record, with
   no caller-supplied repository, API path, method, body or transport flags.
-  Log reads verify the CI job and run IDs, repository, PR association and
-  current head SHA before requesting logs. Forks and unrelated commits/runs
-  are refused. Comments and reviews return one API page per invocation.
+  Log reads verify the CI job and run IDs, repository and current head SHA
+  before requesting logs. GitHub runs must either name the bound PR or be push
+  runs with an explicitly empty PR association list and the exact current PR
+  head branch. A matching SHA on another branch is insufficient. Forks and
+  unrelated commits/runs are refused. Comments and reviews return one API page per invocation.
   Main-red task jobs with a validated producer event may read `ci-runs`, `ci-run`,
   `ci-log` and `commit` for their recorded red head, even after the branch moves.
   Discovery requests push runs and retains only runs proving the recorded repository,
