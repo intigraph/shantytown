@@ -2188,9 +2188,16 @@ and branch. An itemless main-red event mints an unassigned triage item under
 `aegis-dja`, then follows normal main-red task admission. PR events without an
 item still stay pending. A durable `main-red-mints.json` beside `pr-events.jsonl`
 keys mints by repository and full head SHA, across ticks, restarts and replays.
-The item body retains the event evidence and recovery key. A crash after the
-tracker create is recovered by that key, including closed or deferred items;
-an uncertain write with no readable match stays pending for reconciliation.
+The item body retains the event evidence and recovery key. Successful creates
+atomically cache the item ID in the ledger. Seeds recovery reads only that exact
+ID and verifies the exact marker line, including after a retitle or closure;
+a missing item, mismatched marker, timeout or ambiguous response stays UNKNOWN.
+An interrupted Seeds create with no cached ID stays pending for reconciliation:
+there is no proven bounded exact-key lookup, so recovery never searches titles
+or retries an uncertain create. An operator can reconcile the reserved ledger
+entry with its exact item ID; the next drain verifies its marker before reuse.
+The files tracker can recover an interrupted create from its local marker rows
+and refuses duplicate markers. Recovery reads retain a five-second timeout.
 The mint path supports the Seeds and files trackers; other backends stay pending.
 
 At most three mint reservations per repository per UTC day are allowed. A
