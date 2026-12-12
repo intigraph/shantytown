@@ -22,8 +22,8 @@ from typing import Callable
 
 from . import ephemeral as eph
 
-#: One bounded read of the ready list per fill.
-READ_LIMIT = 50
+#: Cap eligible candidates only after ranking the complete ready snapshot.
+PICK_LIMIT = 50
 REQUESTER = "pool"
 HARNESS_PRIMARY = "claude"
 HARNESS_FALLBACK = "codex"
@@ -235,7 +235,6 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return result
-    rows = rows[:READ_LIMIT]
     with eph.lock(root):
         held, cool = claimed(root), cooling(root, now)
     repos = {repo_of(r) for r in rows} - {None}
@@ -251,8 +250,17 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     state = State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                   repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
                   forge_token=forge_token, cooling=frozenset(cool))
-    picks = rank(rows, state)
+    picks = rank(rows, state)[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
+    # Governor probes inspect registry and panes; never hold up queue writers
+    # while those external reads run. The drain rechecks admission at launch.
+    admission = {}
+    if picks:
+        for harness in (HARNESS_PRIMARY, HARNESS_FALLBACK):
+            try:
+                admission[harness] = bool(admits(harness))
+            except Exception:
+                admission[harness] = False
     refused: set = set()
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time.
@@ -261,7 +269,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
 
         def admitted(harness):
             # A harness at its own cap is as closed as a governor refusal.
-            return harness_room(root, policy, harness) > 0 and admits(harness)
+            return harness_room(root, policy, harness) > 0 and admission.get(harness, False)
         for pick in picks:
             if room <= 0:
                 break

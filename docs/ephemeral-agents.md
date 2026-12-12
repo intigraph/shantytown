@@ -520,7 +520,8 @@ With `[ephemeral] recruit = true` the pool fills itself (`shantytown/recruit.py`
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
-ready-work event (an item became ready or was ranked). Each fill counts
+ready-work event (an item became ready or was ranked), authorized for an
+administrator, lead or human shell under the normal identity policy. Each fill counts
 `free = max_agents - live - queued` under the ledger lock and returns without
 reading anything when it is zero, when the pool is paused or draining, or when
 the disk floor holds launches. The enqueue step recounts under the lock, so two
@@ -528,7 +529,9 @@ concurrent triggers cannot recruit past the target.
 
 **Candidates.** One read of the ready list, through the crew refill's own
 selection (`refill.ordered`: unassigned, workable, a real priority, not deferred),
-bounded to the first 50 rows. A failed or malformed read recruits nothing and
+with directive evidence from the tracker adapter. The complete snapshot is
+filtered and ranked before capping eligible picks at 50; this is not a
+50-row tracker read. A failed, partial or malformed read recruits nothing and
 logs `recruit: UNKNOWN`. Picks are ordered by tier, then by priority and seeds
 rank within the tier: directive-linked work, children of `[fleet] focus_epics`,
 lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
@@ -542,6 +545,8 @@ skipped, not guessed.
 
 **Harness.** Claude while its governor admits and its harness cap has room;
 otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
+Governor probes run outside the ledger lock; harness capacity is recounted
+under the enqueue lock and admission is checked again at launch.
 The governor and the disk floor are the only brakes: there is no override flag
 and no priority edit.
 

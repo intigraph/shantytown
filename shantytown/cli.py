@@ -5047,6 +5047,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if a.drain:
             return _spawn_drain(a, policy)
         if getattr(a, "recruit", False):
+            actor = _spawn_actor(require_verified=policy.require_verified_identity)
+            inside = _spawn_inside(a, principal=actor)
+            eph.authority(inside or actor, role_of,
+                          require_verified=policy.require_verified_identity, admit=eph.JOB_MANAGERS)
             return _spawn_recruit(a, policy, cfg)
         if getattr(a, "drain_events", None) is not None:
             return _spawn_drain_events(a)
@@ -6729,7 +6733,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
 
     def read_ready():
         from . import feed_check
-        return feed_check.backend_adapter(a.root, None).ready().exact()
+        return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
 
     def admits(harness):
         probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",

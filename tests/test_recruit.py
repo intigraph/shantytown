@@ -236,7 +236,7 @@ def recruiting(store, monkeypatch):
             return rows
 
     class Adapter:
-        def ready(self):
+        def recruitment_ready(self):
             return Ready()
     from shantytown import feed_check
     monkeypatch.setattr(feed_check, "backend_adapter", lambda root, reg, cwd=None: Adapter())
@@ -281,3 +281,80 @@ def test_a_job_cannot_recruit(recruiting, monkeypatch):
     monkeypatch.setenv("SHANTY_AGENT", "eph-task-abcdef")
     assert _st(root, "--recruit") == cli.REFUSED
     assert eph.tickets(root) == []
+
+
+def test_fill_ranks_all_ready_rows_before_capping_eligible_picks(tmp_path):
+    rows = [row(f"assigned-{n}", assignee="crew/member") for n in range(60)]
+    rows += [row(f"ordinary-{n}", lane="later") for n in range(60)]
+    rows += [row("top", lane="now", priority=0)]
+    out, _ = fill(tmp_path, rows, pol=policy(max_agents=1))
+    assert [t["item"] for t in out.queued] == ["top"]
+
+
+def test_governor_reads_do_not_hold_the_ledger_lock(tmp_path):
+    import fcntl
+
+    def admits(harness):
+        with (eph.ledger_dir(tmp_path) / ".lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        return True
+
+    out, _ = fill(tmp_path, [row("top")], admits=admits)
+    assert [t["item"] for t in out.queued] == ["top"]
+
+
+def test_capacity_is_rechecked_after_governor_probe(tmp_path):
+    def admits(harness):
+        if harness == "claude":
+            with eph.lock(tmp_path):
+                ticket = eph.ticket_for(eph.Request(job="task", item="other", repo="o/n"),
+                                        harness="claude", priority=1, requester="boss", now=NOW)
+                eph.enqueue(tmp_path, ticket)
+        return True
+
+    out, _ = fill(tmp_path, [row("top")], pol=policy(max_agents=1), admits=admits)
+    assert out.queued == []
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["other"]
+
+
+def test_recruitment_adapter_supplies_tracker_directive_evidence(tmp_path, monkeypatch):
+    from shantytown import feed_check, sd
+    from shantytown import br
+
+    tracker = object.__new__(sd.SdTracker)
+    tracker._directive_index = {"linked": {"om-test"}}
+    monkeypatch.setattr(feed_check, "_br_tracker", lambda root, reg: tracker)
+    monkeypatch.setattr(br, "ready", lambda tracker: [row("ordinary", lane="now"),
+                                                    row("linked", lane="later")])
+    adapter = feed_check.TrackerAdapter(tmp_path, None)
+    marked = adapter.recruitment_ready().exact()
+    assert marked[1]["directive_links"] == ["om-test"]
+    out, _ = fill(tmp_path, marked, pol=policy(max_agents=1))
+    assert [(t["item"], t["recruit"]["tier"]) for t in out.queued] == [("linked", "directive")]
+
+
+@pytest.mark.parametrize("actor,allowed", [("worker", False), ("boss", True), ("lead", True)])
+def test_recruit_requires_a_job_manager(recruiting, monkeypatch, actor, allowed):
+    root, _, _ = recruiting
+    monkeypatch.setattr(cli, "_spawn_actor", lambda **kw: actor)
+    monkeypatch.setattr(cli, "_spawn_inside", lambda *a, **kw: None)
+    from shantytown.protocols import Agent
+    from shantytown.files import FilesRegistry
+    FilesRegistry(root / "crew").set(Agent(name=actor, role={"worker": "worker", "boss": "administrator",
+                                                           "lead": "lead"}[actor]))
+    assert _st(root, "--recruit") == (cli.OK if allowed else cli.REFUSED)
+    assert bool(eph.tickets(root)) is allowed
+
+
+def test_recruitment_adapter_refuses_a_partial_ready_snapshot(tmp_path, monkeypatch):
+    from shantytown import feed_check
+    from shantytown.protocols import Answer
+
+    adapter = object.__new__(feed_check.TrackerAdapter)
+    adapter.tracker = None
+    monkeypatch.setattr(adapter, "ready", lambda: Answer.capped([row("top")], how="partial ready",
+                                                               caveat="truncated"))
+    out = recruit.fill(tmp_path, policy(), read_ready=lambda: adapter.recruitment_ready().exact(),
+                       admits=lambda h: True, pr_heads=lambda repo: [], now=NOW)
+    assert out.queued == [] and "UNKNOWN ready read" in out.line()
