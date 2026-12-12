@@ -159,3 +159,66 @@ def test_bound_slot_matches_only_its_episode(inputs, monkeypatch):
     other = dict(launch['request'], request_id=episode_id(changed))
     with pytest.raises(IdentityError):
         job_launch.select(job.Request(**other), **options)
+
+
+def test_native_alert_never_resolves_jobs_or_inherits_forge(inputs, monkeypatch):
+    import os
+    from shantytown import actor_identity, credentials, job_forgejo_auth, job_launch
+    from shantytown.investigate_alert import episode_id
+
+    identity, launch, alert = inputs
+    launch['request']['request_id'] = episode_id(alert)
+    bindings, _ = job.compile_bindings(*inputs)
+    spec = dict(identity, **bindings[identity['principal']])
+    observed = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('unexpected credential resolution')
+
+    monkeypatch.setattr(job_forgejo_auth, 'protected_environment', forbidden)
+    monkeypatch.setattr(credentials, 'protected_payloads', forbidden)
+    monkeypatch.setattr(credentials, 'resolve_rows', forbidden)
+    monkeypatch.setattr(job_launch, 'drop_identity', lambda s: observed.append('drop'))
+    monkeypatch.setattr(actor_identity, 'config_environment', lambda: {})
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'fixture-forbidden')
+    monkeypatch.setenv('GH_TOKEN', 'fixture-forbidden')
+    monkeypatch.setattr(os, 'chdir', lambda path: None)
+    monkeypatch.setattr(os, 'closerange', lambda *args: None)
+    monkeypatch.setattr(os, 'execve', lambda path, argv, env: observed.append((argv, env)))
+    for key, value in [('request_id', None), ('request_id', '0' * 64),
+                       ('item', 'other'), ('repo', 'o/n')]:
+        with pytest.raises(IdentityError):
+            job_launch.execute(dict(spec, request=dict(spec['request'], **{key: value})))
+    with pytest.raises(IdentityError):
+        job_launch.execute(dict(spec, argv=['/synthetic/immutable/claude', 'stripped']))
+    assert not observed
+    job_launch.execute(spec)
+    drop, (argv, env) = observed
+    assert drop == 'drop' and argv == spec['argv']
+    assert env['HOME'] == identity['home']
+    assert 'fixture-forbidden' not in repr((argv, env))
+    assert not set(env) & {'GH_TOKEN', 'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}
+
+
+@pytest.mark.parametrize('configured', [True, False])
+def test_shell_delivery_refuses_before_legacy_or_generic_credentials(tmp_path, monkeypatch, configured):
+    from shantytown import credentials, ephemeral, job_forgejo_auth
+    from shantytown.protocols import Agent
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('unexpected fallback or controller resolution')
+
+    monkeypatch.setattr(job_forgejo_auth, 'wrap', forbidden)
+    monkeypatch.setattr(credentials, 'protected_payloads', forbidden)
+    card = Agent(name='eph-triage-aabbcc')
+    if configured:
+        (tmp_path / 'shantytown.toml').write_text(
+            '[[credentials]]\nname="SHANTY_FORGE_TOKEN_FILE"\nsource="env:FAKE"\n'
+            'deliver="file"\nto=["jobs"]\n')
+    for rec in (None, dict(name=card.name, job='triage', request_id='a' * 64),
+                dict(name=card.name, job='triage', source='chaski:investigate-alert')):
+        monkeypatch.setattr(ephemeral, 'read', lambda root, name: rec)
+        with pytest.raises(credentials.DeliveryError):
+            credentials.wrap(card, 'example', tmp_path)
+        assert credentials.main(['--root', str(tmp_path), '--name', card.name,
+                                 '--command', 'example']) == 1

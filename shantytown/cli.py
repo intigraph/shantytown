@@ -5525,7 +5525,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
         if refusal := _spawn_checkout_refusal(req):
             raise eph.Refused(refusal)
-        credential_reason, credential_unknown = spawn_preflight.credential_presence(cfg.credentials)
+        if alert_bound and preflight_overrides:
+            raise eph.Refused("alert triage does not admit preflight overrides")
+        # Alert reads and reporting require independently provisioned routes.
+        # Generic jobs credentials (including Forge) are never their source.
+        credential_reason, credential_unknown = spawn_preflight.credential_presence(
+            () if alert_bound else cfg.credentials)
         spawn_preflight.admit("credential", credential_reason, preflight_overrides)
         if credential_unknown:
             print("  note: credential resolver payload presence UNKNOWN for "

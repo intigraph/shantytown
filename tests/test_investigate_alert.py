@@ -186,3 +186,42 @@ def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
     path.symlink_to(directory / 'copy')
     with pytest.raises(eph.Refused):
         check_ticket()
+
+
+def test_adjacent_queued_forgejo_pr_keeps_declared_file(tmp_path, monkeypatch):
+    import os
+    import shlex
+    from pathlib import Path
+    from shantytown import actor_identity, credentials
+    from shantytown.protocols import Agent
+
+    root = tmp_path / 'controller'
+    home = tmp_path / 'fixture-home'
+    home.mkdir()
+    root.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('EXAMPLE_SOURCE', 'fixture-only-value')
+    (root / 'shantytown.toml').write_text(
+        '[[credentials]]\nname="SHANTY_FORGE_TOKEN_FILE"\nsource="env:EXAMPLE_SOURCE"\n'
+        'deliver="file"\nto=["jobs"]\n')
+    req = eph.Request(job='triage', item='example-2', repo='o/n', pr=4,
+                      head='a' * 40, forge='forgejo')
+    alert, _ = make_ticket()
+    pr = eph.ticket_for(req, harness='codex', priority=2, requester='pool', now=10)
+    with eph.lock(root):
+        eph.enqueue(root, alert)
+        eph.enqueue(root, pr)
+        claimed, _ = eph.claim_next(root, cap=1, item_state=lambda _: 'open', now=11)
+        assert claimed['id'] == pr['id'] and claimed['forge'] == 'forgejo'
+        assert eph.read_ticket(root, alert['id']) == alert
+        card = Agent(name='eph-triage-aabbcc')
+        eph.write(root, dict(claimed, name=card.name, ticket=claimed['id']))
+    monkeypatch.setattr(actor_identity, '_policy', lambda *a, **kw: None)
+    seen = []
+    monkeypatch.setattr(os, 'execve', lambda path, argv, env: seen.append(env))
+    command = shlex.split(credentials.wrap(card, 'example', root))
+    credentials.main(command[command.index('--root'):])
+    env, = seen
+    delivered = Path(env['SHANTY_FORGE_TOKEN_FILE'])
+    assert delivered.is_relative_to(home)
+    assert delivered.read_text() == 'fixture-only-value'

@@ -159,7 +159,20 @@ def delivery_environment(root, target, *, environ=None):
         yield env
 
 
+def _require_ordinary_job(root, name):
+    """The shell wrapper cannot establish a single-use isolated alert home."""
+    from . import ephemeral, investigate_alert
+    if not ephemeral.is_ephemeral_name(name):
+        return
+    rec = ephemeral.read(root, name) if root is not None else None
+    if not isinstance(rec, dict) or rec.get('name') != name:
+        raise DeliveryError('job ledger unavailable')
+    if investigate_alert.alert_ticket(rec) or investigate_alert.bound_triage(rec):
+        raise DeliveryError('alert triage requires a protected job slot')
+
+
 def wrap(card, launch, root):
+    _require_ordinary_job(root, card.name)
     from .config import load
     if root is None or not load(root).credentials:
         from .job_forgejo_auth import wrap as old_wrap
@@ -189,6 +202,7 @@ def main(argv=None):
         from . import actor_identity
         from .isolated_launch import execute
         from .protocols import Agent
+        _require_ordinary_job(args.root, args.name)
         row = actor_identity._policy(actor_identity.POLICY_PATH, for_principal=args.name)
         from .ephemeral import is_ephemeral_name
         from .config import config_path

@@ -277,3 +277,40 @@ def check_job(root, record, *, reserve=False):
     fields = ('name', 'ticket', 'alert_event', 'alert_drainer', 'harness', 'request_id', 'item')
     expected = json.dumps({k: record[k] for k in fields}, sort_keys=True).encode()
     _private_record(root, record['request_id'] + '.job.json', expected, reserve)
+
+
+def bound_triage(request):
+    """A non-PR triage digest must never fall through to ordinary jobs credentials."""
+    return (request.get('job') == 'triage' and request.get('request_id') is not None
+            and not request.get('repo') and request.get('pr') is None)
+
+
+def verify_slot(spec, record=None):
+    """Match the immutable slot to the frozen prompt and controller record.
+
+    The native helper runs without reading controller-owned paths as root.
+    Its caller verifies the private job reservation separately in for_card.
+    """
+    from .alert_triage_job import frozen_prompt
+    request = spec['request']
+    prompt = spec['argv'][-1]
+    marker = '\nFROZEN ALERT INPUT:\n'
+    if not bound_triage(request) and marker not in prompt:
+        if record is not None and (alert_ticket(record) or bound_triage(record)):
+            raise IdentityError('missing alert launch binding')
+        return False
+    try:
+        identity = json.loads(prompt.split(marker, 1)[1])
+        if (not bound_triage(request) or prompt != frozen_prompt(identity)
+                or request['request_id'] != episode_id(identity)
+                or request['item'] != identity['item']
+                or any(request.get(k) is not None for k in ('repo', 'pr', 'head', 'checkout'))
+                or spec.get('review') is not None):
+            raise IdentityError('alert slot scope mismatch')
+        if record is not None and (job_identity(record) != identity
+                                   or record['name'] != spec['principal']
+                                   or record['harness'] != spec['harness']):
+            raise IdentityError('alert slot job mismatch')
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        raise IdentityError('invalid alert launch binding') from exc
+    return True
