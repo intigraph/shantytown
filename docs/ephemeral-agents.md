@@ -522,11 +522,14 @@ The pool fills itself (`shantytown/recruit.py`). This is on by default;
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
 ready-work event (an item became ready or was ranked), authorized for an
-administrator, lead or human shell under the normal identity policy. Each fill counts
-`free = max_agents - live - queued` under the ledger lock and returns without
-reading anything when it is zero, when the pool is paused or draining, or when
-the disk floor holds launches. The enqueue step recounts under the lock, so two
-concurrent triggers cannot recruit past the target.
+administrator, lead or human shell under the normal identity policy. Each fill
+reads the ledger and the queue once, counts `free = max_agents - live - queued`
+and returns without reading anything else when it is zero, when the pool is
+paused or draining, or when the disk floor holds launches. The enqueue step
+reads the ledger once more under the lock and recounts there, so two concurrent
+triggers cannot recruit past the target. Nothing else scans the ledger under the
+lock: the first build re-read every record once per record while holding it, and
+with about 3,700 records a drain held the queue lock for over 20 minutes.
 
 **Candidates.** One read of the ready list, through the crew refill's own
 selection (`refill.ordered`: unassigned, workable, a real priority, not deferred),
@@ -539,7 +542,9 @@ lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
 blocked, parked and decision-gated items; items assigned to a crew member (a crew
 plate is theirs); items a live job or a queued ticket already references; items
 whose pool ticket was dropped in the last 24 h or whose task reported blocked in
-the last 2 h; items with no single `repo:owner/name` label; Forgejo repositories
+the last 2 h; items whose newest task job reported `done` or `merged` (the item
+stays open until someone closes it, and a later job's other verdict re-opens it
+to the pool); items with no single `repo:owner/name` label; Forgejo repositories
 when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
@@ -554,7 +559,10 @@ and no priority edit.
 **Launch.** A recruit is an ordinary `task` queue ticket with requester `pool`,
 so the existing drain launches it through claim_next, containment, the worktree,
 the disk floor and the per-harness caps unchanged. It launches with the host
-administrator's authority, and its queue notices go to the administrator. Each
+administrator's authority, and its queue notices go to the administrator. A
+queue notice is a pane wake only, never a stop event: `spawn-queue` is not an
+agent, and a persisted notice read as "spawn-queue stopped" in the stop hook.
+Each
 recruit leaves one comment on its item naming the ticket, harness, tier and
 trigger.
 

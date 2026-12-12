@@ -58,6 +58,7 @@ def test_rank_keeps_priority_then_seeds_rank_inside_a_tier():
     ({"assignee": "crew/owen"}, {}, "assigned"),
     ({}, {"claimed": frozenset({"x"})}, "claimed"),
     ({}, {"cooling": frozenset({"x"})}, "cooling"),
+    ({}, {"reported_done": frozenset({"x"})}, "reported-done"),
     ({"labels": []}, {}, "repo-unknown"),
     ({"labels": ["repo:o/n", "repo:o/m"]}, {}, "repo-unknown"),
     ({"labels": ["repo:not-a-slug"]}, {}, "repo-unknown"),
@@ -303,6 +304,9 @@ def test_fill_ranks_all_ready_rows_before_capping_eligible_picks(tmp_path):
 
 def test_governor_reads_do_not_hold_the_ledger_lock(tmp_path):
     import fcntl
+    # The fill no longer locks before the governor probe, so nothing else has
+    # created the ledger directory the lock file lives in yet.
+    eph.ledger_dir(tmp_path).mkdir(parents=True, exist_ok=True)
 
     def admits(harness):
         with (eph.ledger_dir(tmp_path) / ".lock").open("a") as handle:
@@ -368,3 +372,114 @@ def test_recruitment_adapter_refuses_a_partial_ready_snapshot(tmp_path, monkeypa
     out = recruit.fill(tmp_path, policy(), read_ready=lambda: adapter.recruitment_ready().exact(),
                        admits=lambda h: True, pr_heads=lambda repo: [], now=NOW)
     assert out.queued == [] and "UNKNOWN ready read" in out.line()
+
+
+# --- one ledger read per fill ------------------------------------------------------
+
+def ended(name, item, verdict, at, *, job="task", state=eph.DONE):
+    return {"name": name, "job": job, "item": item, "state": state, "ended_at": at,
+            "result": {"verdict": verdict, "summary": "s", "cause": "report", "at": at}}
+
+
+def test_an_item_whose_newest_task_reported_done_is_not_recruited_again(tmp_path):
+    # Live: two items were relaunched about an hour after their DONE reports,
+    # because the items were still open.
+    eph.write(tmp_path, ended("eph-task-aaaaaa", "a", "done", NOW - 3600))
+    eph.write(tmp_path, ended("eph-task-bbbbbb", "b", "merged", NOW - 60))
+    out, _ = fill(tmp_path, [row("a"), row("b"), row("c")], pol=policy(max_agents=3))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    assert out.skipped.get("reported-done") == 2
+
+
+def test_only_the_newest_task_result_decides_reported_done():
+    ledger = recruit.Ledger(records=[
+        ended("eph-task-aaaaaa", "a", "done", NOW - 7200),
+        ended("eph-task-bbbbbb", "a", "failed", NOW - 600),      # a later attempt re-opens a
+        ended("eph-task-cccccc", "b", "failed", NOW - 7200),
+        ended("eph-task-dddddd", "b", "done", NOW - 600),        # and a later done closes b
+        ended("eph-review-eeeeee", "c", "done", NOW - 60, job="review"),
+        ended("eph-task-ffffff", "d", "done", NOW + 60),          # a clock from the future
+    ], tickets=[])
+    assert ledger.ends(NOW)[1] == {"b"}
+
+
+def test_blocked_cooling_keeps_its_window_and_finished_state():
+    ledger = recruit.Ledger(records=[
+        ended("eph-task-aaaaaa", "a", "blocked", NOW - 60),
+        ended("eph-task-bbbbbb", "b", "blocked", NOW - eph.AFTER_REPORT_WINDOW_S - 60),
+        ended("eph-task-cccccc", "c", "blocked", NOW - 60, state=eph.ENDING),
+    ], tickets=[])
+    assert ledger.ends(NOW)[0] == {"a"}
+    # The one-pass rule and the spawn path's own rule agree on every item.
+    for item in "abc":
+        assert (item in ledger.ends(NOW)[0]) == bool(
+            _blocked_end(ledger.records, item))
+
+
+def _blocked_end(records, item):
+    real = eph.records
+    try:
+        eph.records = lambda root: records
+        return eph.recent_blocked_end(None, item, NOW)
+    finally:
+        eph.records = real
+
+
+def test_fill_reads_a_large_ledger_once_and_never_scans_it_under_the_lock(tmp_path, monkeypatch):
+    """4000 finished jobs: the first build read them O(n^2) times under the
+    queue lock and held it for 23+ minutes. One fill must stay well under 2 s and
+    read each record a bounded number of times."""
+    import pathlib
+    import time as clock
+    n = 4000
+    d = eph.ledger_dir(tmp_path)
+    d.mkdir(parents=True)
+    for i in range(n):
+        rec = ended(f"eph-task-{i:06x}", f"old-{i % 900}", ("done", "blocked", "failed")[i % 3],
+                    NOW - 60 - i)
+        (d / f"{rec['name']}.json").write_text(json.dumps(rec))
+    reads, scans_locked, locked = [0], [0], [False]
+    real_read, real_records, real_lock = pathlib.Path.read_text, eph.records, eph.lock
+
+    def counting_read(self, *a, **kw):
+        if self.parent == d:
+            reads[0] += 1
+        return real_read(self, *a, **kw)
+
+    def counting_records(root):
+        scans_locked[0] += locked[0]
+        return real_records(root)
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def watched_lock(root):
+        with real_lock(root):
+            locked[0] = True
+            try:
+                yield
+            finally:
+                locked[0] = False
+    monkeypatch.setattr(pathlib.Path, "read_text", counting_read)
+    monkeypatch.setattr(eph, "records", counting_records)
+    monkeypatch.setattr(eph, "lock", watched_lock)
+    started = clock.perf_counter()
+    out, _ = fill(tmp_path, [row("new-1"), row("old-0"), row("old-1")], pol=policy(max_agents=3))
+    took = clock.perf_counter() - started
+    assert [t["item"] for t in out.queued] == ["new-1"]
+    assert took < 2.0, f"fill took {took:.2f}s over {n} records"
+    # One snapshot before the tracker read and one recount under the enqueue lock.
+    # (plus the pool state file, read once per count)
+    assert reads[0] <= 2 * n + 4, f"{reads[0]} ledger file reads for {n} records"
+    assert scans_locked[0] <= 1
+
+
+def test_a_queued_launch_puts_nothing_in_the_stop_event_feed(recruiting):
+    """spawn-queue is not an agent. Its launch notices reached the administrator's
+    stop hook as "spawn-queue stopped ... re-dispatch spawn-queue", one per job."""
+    from shantytown.events import FilesEvents
+    root, _panes, launched = recruiting
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2
+    assert "spawn-queue" not in {e.frm for e in FilesEvents(root / "events").pending("boss")}
+    assert not [p for p in root.rglob("*.json") if '"spawn-queue"' in p.read_text()]
