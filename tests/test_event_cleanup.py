@@ -712,3 +712,14 @@ def test_successful_exit_without_removal_does_not_retire_observation(repo):
     data = json.loads((root / 'cleanup/preservation.json').read_text())
     assert all('deleted' not in row for row in data['workspaces'].values())
     assert 'st_eph_workspace_checked_timestamp_seconds{' in c.metrics(root)
+
+
+def test_a_stash_of_the_primary_checkout_does_not_hold_a_linked_tree(repo):
+    # aegis-wye3: the stash list is the repository's; 24 unrelated quipu
+    # stashes held 758 ended eph trees (270G) on /srv/fleet2.
+    _, primary, tree = repo
+    (primary / 'source').write_text('primary work\n')
+    git('-C', primary, 'stash', 'push')
+    sweep(repo)
+    assert not tree.exists()
+    assert git('-C', primary, 'stash', 'list')
