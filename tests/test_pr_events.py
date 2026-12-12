@@ -664,6 +664,8 @@ def test_main_red_job_launches_on_its_own_red_base_only(store,tmp_path,monkeypat
     assert len(launched)==1
     (job,)=eph.records(root)
     assert job['red_base_subject']=={"branch":"main","head":HEAD,"failing":["Tests"]}
+    assert job['recruit']=={"requester":"chaski","source":"chaski:main-red"}
+    assert job['request_id']==pe.parse(json.dumps(_main_red()))['event_id']
     assert "despite_red_base" not in job
 
 
@@ -774,6 +776,9 @@ def test_main_red_real_queue_preserves_context_and_rechecks_before_launch(store,
     assert len(launched)==1
     ticket=eph.tickets(root)[0]
     assert ticket['main_red_event']['branch']=='stable' and ticket['head']==NEWER
+    assert ticket['recruit']=={"requester":"chaski","source":"chaski:main-red"}
+    assert ticket['request_id']==pe.parse(json.dumps(_main_red(branch='stable',head=NEWER,item='it-2',event_id=pe.event_id('o/n','stable',NEWER,'task'))))['event_id']
+    assert ticket['requester']!='chaski'
     first=eph.live(root)[0]
     assert _st(root,'--stop',first['name'])==cli.OK
     if recovered: monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'default head recovered green')
@@ -783,6 +788,7 @@ def test_main_red_real_queue_preserves_context_and_rechecks_before_launch(store,
     else:
         assert len(launched)==2 and eph.read(root,launched[-1].name)['main_red_event']['branch']=='stable'
         assert isinstance(eph.read(root,launched[-1].name)['event_to_spawn_s'],float)
+        assert eph.read(root,launched[-1].name)['recruit']['source']=='chaski:main-red'
 
 
 def test_main_red_retry_carries_metadata_and_revalidates_head(store,tmp_path,monkeypatch):
