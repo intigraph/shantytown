@@ -5416,9 +5416,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .stale_blocker import SOURCE as chase_source
         from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
         if (ticket is not None and ticket.get("requester") == pool_requester
-                and (ticket.get("recruit") or {}).get("source") == READY_WORK_SOURCE
+                and (ticket.get("recruit") or {}).get("source") in (READY_WORK_SOURCE, chase_source)
                 and ticket.get("request_id") and req.request_id is None):
             # A chaski ready-work recruit (aegis-fh6.1.2): the job keeps the
             # event's consumer id so the event ledger can find what it made.
@@ -5681,6 +5682,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+                if (ticket.get("recruit") or {}).get("source") == chase_source:
+                    rec["recruit"] = ticket["recruit"]
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:
@@ -6028,6 +6031,11 @@ def _spawn_job_prompt(rec):
 def _spawn_main_red_prompt(rec):
     from . import ephemeral as eph
     text = eph.prompt(rec)
+    from .stale_blocker import SOURCE
+    if (rec.get("recruit") or {}).get("source") == SOURCE:
+        text += ("\n\nThis item is blocking other work. Check the current dependency and work "
+                 "the blocker within scope. If it cannot move, report the exact impediment "
+                 "and required next action on the blocker.")
     event = rec.get("main_red_event")
     if event:
         text += ("\n\nMAIN-RED TRIAGE: investigate the failed default-branch head "
@@ -6642,7 +6650,16 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     if ctx.get("error"):
         _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
         return False
+    reason = ev["reason"]
     verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is None and reason == "stale-blocker":
+        from . import feed_check, stale_blocker
+        candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+        try:
+            adapter = feed_check.backend_adapter(a.root, None)
+            verdict = stale_blocker.check(adapter, ev, candidate)
+        except Exception as exc:
+            verdict = "pending", f"blocker read UNKNOWN ({type(exc).__name__})"
     if verdict is not None:
         kind, why = verdict
         if kind == "superseded":
@@ -6659,19 +6676,19 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
     if a.dry_run:
         counts["admitted"] += 1
-        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  (ready-work)")
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
     ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
                                                  admits=ctx["admits"], forgejo=ctx["forgejo"])
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
-    pe.settle(a.root, ev, "admitted", time.time(), f"ready-work queued {ticket['id']} ({ticket['harness']})")
+    pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
     counts["admitted"] += 1
     print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
     comment = _spawn_item_comment(a)
     try:
-        comment(ev["item"], f"[pool] chaski ready-work event at revision {ev['revision']} queued "
+        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
                             f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
                             "as a task job.")
     except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit

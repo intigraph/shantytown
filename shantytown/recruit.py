@@ -460,5 +460,9 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
         ticket["request_id"] = ev["event_id"]
         ticket["recruit"] = {"source": READY_WORK_SOURCE, "tier": "focus",
                              "revision": ev["revision"]}
+        if ev.get("reason") == "stale-blocker":
+            from .stale_blocker import SOURCE
+            ticket["recruit"] = dict(source=SOURCE, requester="chaski", dependent=ev["dependent"],
+                                     revision=ev["revision"])
         eph.enqueue(root, ticket)
     return ticket, ""
