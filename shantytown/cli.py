@@ -6985,6 +6985,14 @@ def _spawn_drain(a, policy) -> int:
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if out != OK:
             rc = out
+        if ns is not None and getattr(ns, "_admission_busy", False):
+            # aegis-dj67: launching the next ticket back to back hits the same busy
+            # admission lock, and each refusal ends a job. Stop this drain (after the
+            # claimed-ticket handling above); the next job end kicks a fresh one.
+            # No recruit pass either.
+            print(f"  queue: {ticket['id']}: account admission busy; drain stopped",
+                  file=sys.stderr)
+            return rc
 
 
 def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
@@ -7778,6 +7786,7 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
     except fg.AdmissionUnavailable as exc:
         # Recorded, not only printed (aegis-dj67): without a recorded cause the job
         # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
+        a._admission_busy = True        # the queue drain stops here (see _spawn_drain)
         return _launch_refused(a, str(exc))
 
 

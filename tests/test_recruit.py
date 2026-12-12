@@ -500,3 +500,33 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
     assert cli._launch_locked(a, card, None, None, dry_run=True) == cli.REFUSED
     assert "account admission busy" in a._startup_failure
     assert "refused: account admission busy" in capsys.readouterr().err
+
+
+def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypatch):
+    # aegis-dj67 (sattler): back-to-back launches each hit the busy admission lock and
+    # each refusal ended a job. The drain must stop at the first one, recruit included.
+    from types import SimpleNamespace
+    from shantytown import cli
+    for item in ("it-1", "it-2", "it-3"):
+        req = eph.Request(job="task", item=item, repo="o/n", harness="claude")
+        eph.enqueue(tmp_path, eph.ticket_for(req, harness="claude", priority=2,
+                                             requester="pool", now=NOW))
+    calls, recruits = [], []
+
+    def busy_spawn(ns):
+        calls.append(ns._ticket["item"])
+        ns._admission_busy = True
+        return cli.REFUSED
+
+    monkeypatch.setattr(cli, "_cmd_spawn", busy_spawn)
+    monkeypatch.setattr(cli, "_spawn_recruit", lambda *a, **k: recruits.append(1))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(cli, "_spawn_floor_reap", lambda a, policy, reading: False)
+    monkeypatch.setattr(cli, "_spawn_queue_notice", lambda a, t, msg: None)
+    monkeypatch.delenv("SHANTY_AGENT", raising=False)
+    a = SimpleNamespace(root=tmp_path, dry_run=False, registry=None, repo=None)
+    assert cli._spawn_drain(a, policy(max_agents=4)) == cli.REFUSED
+    assert len(calls) == 1 and recruits == []
+    # The refused ticket did not stay claimed: it is dropped with its reason.
+    left = {t["item"]: t for t in eph.tickets(tmp_path)}
+    assert calls[0] not in left and len(left) == 2
