@@ -515,7 +515,8 @@ A retry's superseded job does not drain: that slot is the retry's.
 
 Before this, nothing turned ready work into jobs. A slot that freed with an
 empty queue stayed idle until an administrator or lead spawned into it by hand.
-With `[ephemeral] recruit = true` the pool fills itself (`shantytown/recruit.py`).
+The pool fills itself (`shantytown/recruit.py`). This is on by default;
+`[ephemeral] recruit = false` switches it off, and that switch is the rollback.
 
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what

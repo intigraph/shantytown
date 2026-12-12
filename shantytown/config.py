@@ -170,9 +170,9 @@ class Ephemeral:
     require_verified_identity: bool = False
     task_publish_first: bool = True
     # The pool recruits task jobs from ranked ready work when a slot frees
-    # (shantytown/recruit.py). Off until a deployment opts in, because it
-    # starts paid work with no human in the loop.
-    recruit: bool = False
+    # (shantytown/recruit.py). On by default (aegis-dj67): the governor and the
+    # disk floor are the brakes, and `recruit = false` is the off switch.
+    recruit: bool = True
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
     # Independent activation gate for the signed controller launch bridge.
@@ -1466,7 +1466,7 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
-    recruit = tbl.get('recruit', False)
+    recruit = tbl.get('recruit', True)
     if type(recruit) is not bool:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
