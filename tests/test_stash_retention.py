@@ -246,6 +246,17 @@ def test_detached_tree_owns_the_stash_taken_on_its_head(project):
     assert own_stash(tree) == ''  # the stash names a HEAD this tree has left
 
 
+def test_orphan_budget_rotates_without_trusting_stored_paths(tmp_path, monkeypatch):
+    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
+    monkeypatch.setattr(ew, 'ORPHAN_BATCH', 1)
+    seen = []
+    for _ in range(4):
+        result = ew.reap_worktrees(tmp_path, pane_alive=lambda name: seen.append(name) or True)
+        assert 'deferred' in result[-1]
+    assert seen == ['st-' + p.name for p in trees + trees[:1]]
+
+
 def _ignored_kit(root, primary, tree, tmp_path, *, record=True):
     """st's kit as a repository that gitignores it sees it (2026-12-12: ~860
     orphan trees kept on exactly these paths)."""

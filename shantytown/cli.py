@@ -7045,9 +7045,11 @@ def _pressure_reap(a, policy) -> list[str]:
     from . import fleet_storage
     # Pressure on the whole mount, not only job trees (aegis-wye3): below
     # floor + headroom st reaps expired and rebuildable storage it owns.
-    fleet_storage.event(a.root, policy, job_end=False)
+    with _measure_sweep('fleet-storage'):
+        fleet_storage.event(a.root, policy, job_end=False)
     try:
-        receipts = eph.reap_ended(a.root, policy)
+        with _measure_sweep('ended-trees'):
+            receipts = eph.reap_ended(a.root, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
     comment = _spawn_item_comment(a)
@@ -18408,6 +18410,7 @@ def _code_fingerprint(pkg=None) -> str | None:
 
 
 from .tend_read_reuse import scoped_pass as _tend_read_scope
+from .sweep_rotation import measure as _measure_sweep
 
 
 @_tend_read_scope
@@ -18417,7 +18420,8 @@ def _tend_once(a, quiet: bool = False) -> int:
     # unreadable registry): an expired ephemeral job must not outlive its
     # deadline for as long as some unrelated hold lasts (aegis-c01c.2).
     try:
-        _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
+        with _measure_sweep('ephemeral-reap', enabled=not getattr(a, "dry_run", False)):
+            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:
@@ -18847,7 +18851,8 @@ def _tend_once(a, quiet: bool = False) -> int:
                 return []
             started = time.monotonic()
             try:
-                return fn()
+                with _measure_sweep(label):
+                    return fn()
             except Exception as e:  # noqa: BLE001 — any sweep error is survivable
                 print(f"  ⚠ tend: the {label} sweep CRASHED ({e!r}) — "
                       f"supervision continues without it this pass", file=sys.stderr)
