@@ -5948,7 +5948,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return CANNOT_TELL
         eph.mark_live(a.root, rec["name"])
         if ticket is not None:
-            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}")
+            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
+                                started=True)
         print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
               f"({rec['harness']}), reports to {rec['administrator']}, "
               + (f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}"
@@ -6721,23 +6722,26 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
     print(f"  pending {label}: {why}; offered again next drain", file=sys.stderr)
 
 
-def _spawn_queue_notice(a, ticket, message):
+def _spawn_queue_notice(a, ticket, message, *, started=False):
+    """Tell the requester what the drain did with its ticket.
+
+    A live wake only: the spawn queue is not an agent, and as a stop event every
+    queue launch rendered to the administrator as "spawn-queue stopped ...
+    re-dispatch spawn-queue" (aegis-dj67). A pool launch sends nothing; the
+    recruit already left its item comment, and the job's own result reports."""
     from . import ephemeral as eph
-    if not eph.claim_queue_notice(a.root, ticket["id"]):
-        return
-    from .events import FilesEvents
     from .recruit import REQUESTER as pool_requester
     to = ticket["requester"]
+    if to == pool_requester and started:
+        return
+    if not eph.claim_queue_notice(a.root, ticket["id"]):
+        return
     if to == pool_requester:
-        # Nobody answers to "pool": its notices reach the administrator.
+        # Nobody answers to "pool": its drops reach the administrator.
         cfg, _err = config.load_or_default(Path(a.root))
         to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
         if not to:
             return
-    FilesEvents(Path(a.root) / "events").persist(
-        to=to, frm="spawn-queue", reason="spawn queue",
-        rose=False, item=ticket["item"], item_status=None, detail=message,
-        key=f"spawn-queue:{ticket['id']}")
     _cards, _up, wake = _spawn_result_route(a, _panes(a))
     if wake is not None and to != "operator":
         wake(to, f"[st spawn queue] {message}")

@@ -523,9 +523,9 @@ queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
 ready-work event (an item became ready or was ranked), authorized for an
 administrator, lead or human shell under the normal identity policy. Each fill counts
-`free = max_agents - live - queued` under the ledger lock and returns without
+`free = max_agents - live - queued` and returns without
 reading anything when it is zero, when the pool is paused or draining, or when
-the disk floor holds launches. The enqueue step recounts under the lock, so two
+the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
 
 **Candidates.** One read of the ready list, through the crew refill's own
@@ -539,7 +539,9 @@ lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
 blocked, parked and decision-gated items; items assigned to a crew member (a crew
 plate is theirs); items a live job or a queued ticket already references; items
 whose pool ticket was dropped in the last 24 h or whose task reported blocked in
-the last 2 h; items with no single `repo:owner/name` label; Forgejo repositories
+the last 2 h; closed items, and items whose newest finished task job reported
+`done` or `merged` (the item is open only until someone closes it; a later
+`blocked` or `failed` report makes it eligible again); items with no single `repo:owner/name` label; Forgejo repositories
 when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
@@ -556,7 +558,18 @@ so the existing drain launches it through claim_next, containment, the worktree,
 the disk floor and the per-harness caps unchanged. It launches with the host
 administrator's authority, and its queue notices go to the administrator. Each
 recruit leaves one comment on its item naming the ticket, harness, tier and
-trigger.
+trigger. A pool launch sends no queue notice (the item comment and the job's
+result already report it); a dropped pool ticket wakes the administrator live.
+Queue notices are live wakes, never stop events: the spawn queue is not an
+agent, and as a stop event every launch read "spawn-queue stopped ...
+re-dispatch spawn-queue".
+
+**Cost.** A fill reads the ledger and the queue once, outside the lock, for
+everything the pick needs (claimed items, cooling, finished work), then reads
+the live jobs and the queue once more under the enqueue lock. On 12-12 the pick
+re-read every record once per record inside the lock and held it 23+ minutes
+over 3657 records (aegis-dj67). A test now fills over 4000 records with at
+most three ledger scans, at most one of them under the lock (about 0.5 s).
 
 ## PR lifecycle events from chaski
 
