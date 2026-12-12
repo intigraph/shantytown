@@ -1110,7 +1110,7 @@ def _recruits(root) -> bool:
         cfg, err = config.load_or_default(root)
     except Exception:  # noqa: BLE001 — an unreadable config never recruits
         return False
-    return not err and bool(getattr(cfg.ephemeral, "recruit", False))
+    return not err and bool(getattr(cfg.ephemeral, "recruit", True))
 
 
 def kick_drain(root, *, source=None) -> bool:

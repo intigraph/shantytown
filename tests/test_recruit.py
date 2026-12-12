@@ -209,11 +209,21 @@ def test_kick_drain_with_an_empty_queue_starts_a_drain_only_when_recruiting(tmp_
     started = []
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: started.append(argv))
     monkeypatch.delenv("SHANTY_AGENT", raising=False)
-    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\nrecruit = false\n")
     assert eph.kick_drain(tmp_path) is False and started == []
-    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\nrecruit = true\n")
+    # Unset means on (aegis-dj67): the off switch above is the rollback.
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
     assert eph.kick_drain(tmp_path) is True
     assert started and started[0][-1] == "--drain"
+
+
+def test_the_pool_recruits_by_default_and_false_switches_it_off(tmp_path):
+    from shantytown import config
+    assert config.Ephemeral().recruit is True
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
+    assert config.load(tmp_path).ephemeral.recruit is True
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nrecruit = false\n")
+    assert config.load(tmp_path).ephemeral.recruit is False
 
 
 def test_recruit_config_must_be_a_boolean(tmp_path):
@@ -228,7 +238,7 @@ def recruiting(store, monkeypatch):
     root, panes, launched = store
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text().replace("max_agents = 1", "max_agents = 2")
-                    + "recruit = true\n")
+                    .replace("recruit = false", "recruit = true"))
     rows = [row("it-1", lane="next", priority=1), row("it-2", lane="later")]
 
     class Ready:
@@ -247,7 +257,7 @@ def recruiting(store, monkeypatch):
     return root, panes, launched
 
 
-def test_recruit_command_is_off_until_configured(store, monkeypatch, capsys):
+def test_recruit_command_is_off_when_switched_off(store, monkeypatch, capsys):
     root, _panes, _launched = store
     assert _st(root, "--recruit") == cli.OK
     assert "recruit: off" in capsys.readouterr().out

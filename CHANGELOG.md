@@ -4,6 +4,7 @@
 
 ### Features
 
+* The ephemeral pool recruits from ranked ready work by default: `[ephemeral] recruit` now defaults to `true`, and `recruit = false` switches the pool off (aegis-dj67).
 * Recruit the hosted `st:review` AgentType from a pinned WorkflowRun with focus-derived PR binding, persistent per-step idempotency and unsigned causal provenance. Package AgentType projection with an explicit governed adapter and read-back (aegis-za4f.22.3).
 
 ### Bug Fixes

@@ -534,7 +534,7 @@ at every ending, and resume the most recent published PR for the same item and
 repository. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
-`[ephemeral] recruit` defaults to `false`. When `true`, the pool fills its own
+`[ephemeral] recruit` defaults to `true`: the pool fills its own
 free slots from ranked ready work: a job ending, a slot releasing, a queue drain
 that ends with room, or `st agent spawn --recruit` queues one `task` ticket per
 free slot, and the normal drain launches them. Picks follow directive-linked
@@ -543,7 +543,8 @@ rank order within each. Held, blocked, parked, decision-gated and assigned items
 items a job or ticket already holds, items with an open PR whose head names them,
 and items with no single `repo:owner/name` label are skipped. Claude takes the
 work while its governor admits; Codex takes P0 and P1 work when Claude is
-refused. The governor and the disk floor are the only brakes. See
+refused. The governor and the disk floor are the only brakes; set
+`recruit = false` to switch the pool off (the rollback). See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
