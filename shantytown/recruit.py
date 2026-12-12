@@ -225,6 +225,12 @@ def _finished_tasks(recs):
             yield rec, result.get("verdict"), ended
 
 
+# A task that ended blocked or failed (a refused launch ends failed) is not
+# recruited again for this long (sattler: at least 6 h). Its record keeps the cause.
+BACKOFF_S = 6 * 3600
+BACKOFF_VERDICTS = frozenset({"blocked", "failed"})
+
+
 def cooling(root, now, recs=None, drops=None) -> set:
     """Items whose recruit was dropped, or whose task reported blocked, lately.
 
@@ -237,9 +243,10 @@ def cooling(root, now, recs=None, drops=None) -> set:
     recs = eph.records(root) if recs is None else recs
     drops = eph.dropped(root, now) if drops is None else drops
     out = {t.get("item") for t in drops if t.get("requester") == REQUESTER}
-    window = eph.AFTER_REPORT_WINDOW_S
     for rec, verdict, ended in _finished_tasks(recs):
-        if verdict == "blocked" and 0 <= now - ended <= window:
+        # aegis-dj67: a FAILED end (which includes "launch refused") backs off too.
+        # Only blocked did, so a refused launch was re-recruited 6-8 times in 40 min.
+        if verdict in BACKOFF_VERDICTS and 0 <= now - ended <= BACKOFF_S:
             out.add(rec["item"])
     return out - {None}
 

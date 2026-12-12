@@ -7776,8 +7776,9 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
                                     window_restore=window_restore,
                                     reuse_session=reuse_session)
     except fg.AdmissionUnavailable as exc:
-        print('  refused: ' + str(exc), file=sys.stderr)
-        return REFUSED
+        # Recorded, not only printed (aegis-dj67): without a recorded cause the job
+        # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
+        return _launch_refused(a, str(exc))
 
 
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
