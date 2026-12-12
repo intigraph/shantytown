@@ -6434,14 +6434,17 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts,
                                          "main-red mint UNKNOWN: " + str(error)[:200])
                     continue
-            if ev["item"] is None and not main_red and not thread:
+            if not main_red and not thread:
+                # The job ledger names the item first (the job that opened or
+                # last worked this PR); the PR's own title/body marker is the
+                # fallback. Crew PRs carry no tracker IDs, so without the
+                # ledger most red heads were item-less. Never mint an item.
                 item = _drain_event_job_item(a.root, ev)
                 if item:
                     ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
-                _drain_event_pending(a, pe, ev, label, refused, counts,
-                                     "no work item named in the PR; a job must report on an item")
+                _drain_event_pending(a, pe, ev, label, refused, counts, pe.ITEMLESS)
                 continue
             running = (pe.in_flight(ev, eph.live(a.root), eph.tickets(a.root), tried[eid])
                        if eid in tried else None)
@@ -6532,12 +6535,16 @@ def _spawn_drain_events(a) -> int:
                 fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
                 if not isinstance(fallbacks, dict):
                     raise ValueError("expected a repository-to-lead object")
+                deliver = (lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+                    owner, text, key, frm="pr-events"))
                 ci_red_notify.drain(
                     a.root, events, registry=_registry(a), jobs=eph.records(a.root),
                     assignee=lambda item: _tracker(a).get(item).assignee,
-                    fallbacks=fallbacks, api_for=_lifecycle_api,
-                    deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
-                        owner, text, key, frm="pr-events"))
+                    fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver)
+                for line in ci_red_notify.itemless_digest(
+                        a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
+                        deliver=deliver):
+                    print("  " + line)
             except (ValueError, OSError, RuntimeError) as error:
                 print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
                 rc = CANNOT_TELL
@@ -6596,8 +6603,19 @@ def _drain_main_red_stale(ev):
 
 
 def _drain_event_job_item(root, ev):
-    """Resolve public PRs through private job records, never publishing the item."""
+    """Resolve public PRs through private job records, never publishing the item.
+
+    First the newest job record that worked this PR (its repo and PR, or a
+    published URL of it in its result), then the job named by a wt/<job>
+    branch. None when the ledger does not know the PR."""
     from . import ephemeral as eph, pr_events as pe
+    try:
+        item = pe.ledger_item(ev, eph.records(root))
+    except (ValueError, OSError, TypeError) as error:
+        print(f"  note: job ledger item lookup UNKNOWN ({error})", file=sys.stderr)
+        item = None
+    if item:
+        return item
     try:
         info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
         branch = info.get("head", {}).get("ref", "")
