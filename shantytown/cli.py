@@ -4854,6 +4854,10 @@ def _spawn_result_evidence(a):
     from .job_evidence import comment_parts
 
     def create(rec, body):
+        from . import investigate_alert
+        if investigate_alert.alert_ticket(rec):
+            investigate_alert.check_job(a.root, rec)
+            body = f"Investigate alert episode {rec['request_id']}\n" + body
         comment = _spawn_item_comment(a)
         references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
         span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
@@ -5838,6 +5842,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # the source checkout before the prompt is built (aegis-za4f).
                 print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
                 return OK
+            if alert_bound:
+                investigate_alert.check_job(a.root, rec, reserve=True)
             if uid_launch:
                 # Staged by the operator under the target UID. Never copy the
                 # controller's credentials or equip it with the crew's MCP kit.
@@ -6058,6 +6064,13 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
 
 
 def _spawn_job_prompt(rec):
+    from . import investigate_alert
+    if investigate_alert.alert_ticket(rec):
+        from .alert_triage_job import CONTRACT, encoded
+        identity = investigate_alert.job_identity(rec)
+        return (CONTRACT + "\nRead the alert runbook and measure the condition. "
+                "Report the measurements with the cause.\nFROZEN ALERT INPUT:\n"
+                + encoded(identity).decode())
     from . import pr_events as pe
     if not rec.get("external_thread"):
         return _spawn_main_red_prompt(rec)

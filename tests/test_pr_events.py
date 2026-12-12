@@ -1144,6 +1144,32 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, lat
     assert job['recruit']['requester'] == 'chaski'
     assert job['source'] == job['recruit']['source'] == 'chaski:investigate-alert'
     assert job['request_id'] == event['event_id']
+    from shantytown import investigate_alert, job_evidence
+    from shantytown.files import FilesTracker
+    prompt = cli._spawn_job_prompt(job)
+    assert 'NO ACK' in prompt and 'runbook' in prompt
+    assert event['alert_identity']['fingerprint'] in prompt
+    with pytest.raises(eph.Refused):
+        investigate_alert.check_job(root, job, reserve=True)
+    board = root / 'fixture-items'
+    board.mkdir()
+    original = board / 'it-1.json'
+    original.write_text(json.dumps(dict(assignee='ops')))
+    monkeypatch.setattr(cli, '_tracker', lambda a: FilesTracker(board))
+    create = cli._spawn_result_evidence(ns)
+    for change in (dict(item='other'), dict(request_id='0' * 64), dict(ticket='changed'),
+                   dict(spawned_by='other'), dict(source=None)):
+        with pytest.raises(eph.Refused):
+            create(job | change, 'must never post')
+    eph.record_result(root, job['name'], 'done', 'Observed two failures', 'report', 20)
+    for _ in range(2):
+        result = job_evidence.deliver(root, job['name'], create=create,
+                                      comment=cli._spawn_item_comment(ns))
+        assert result['report_evidence']['state'] == 'posted'
+    comment, = json.loads(original.read_text())['comments']
+    assert event['event_id'] in comment['body']
+    assert 'Observed two failures' in comment['body']
+    assert not (board / 'other.json').exists()
 
 
 def test_hand_spawn_has_no_alert_source(store):

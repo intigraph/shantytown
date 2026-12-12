@@ -205,8 +205,6 @@ def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=F
     The deployment must supply a private controller-owned directory under
     the trusted root. A crash leaving even a partial file holds this episode.
     """
-    import os
-    import stat
     from . import ephemeral as eph
 
     event = ticket.get('alert_event')
@@ -216,6 +214,18 @@ def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=F
         keeper = _check_current(event, read_current)
         expected = _intent_bytes(ticket, keeper)
         name = event['event_id'] + '.json'
+        _private_record(root, name, expected, reserve)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise eph.Refused('cannot establish unique alert intent') from exc
+    return intent
+
+
+def _private_record(root, name, expected, reserve):
+    import os
+    import stat
+    from . import ephemeral as eph
+
+    try:
         directory = os.open(root / 'alert-intents', os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             info = os.fstat(directory)
@@ -239,4 +249,31 @@ def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=F
             os.close(directory)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise eph.Refused('cannot establish unique alert intent') from exc
-    return intent
+
+
+def job_identity(record):
+    """Only the bound alert carrier may receive a triage report."""
+    from . import ephemeral as eph
+
+    try:
+        event = parse_hint(record['alert_event'])
+    except (KeyError, ValueError, TypeError):
+        raise eph.Refused('invalid alert job episode') from None
+    identity = event['alert_identity']
+    if (record.get('source') != SOURCE or record.get('requester') != 'pool'
+            or record.get('recruit') != {'requester': 'chaski', 'source': SOURCE}
+            or record.get('job') != 'triage' or record.get('item') != identity['item']
+            or record.get('request_id') != event['event_id']
+            or not record.get('alert_drainer') or record.get('spawned_by') != record['alert_drainer']
+            or not record.get('ticket') or not eph.is_ephemeral_name(record.get('name') or '')
+            or any(record.get(k) is not None for k in ('repo', 'pr', 'head', 'checkout'))):
+        raise eph.Refused('unbound alert job')
+    return identity
+
+
+def check_job(root, record, *, reserve=False):
+    """Permit one job per reservation, retaining the binding after teardown."""
+    job_identity(record)
+    fields = ('name', 'ticket', 'alert_event', 'alert_drainer', 'harness', 'request_id', 'item')
+    expected = json.dumps({k: record[k] for k in fields}, sort_keys=True).encode()
+    _private_record(root, record['request_id'] + '.job.json', expected, reserve)
