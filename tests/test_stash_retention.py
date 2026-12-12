@@ -302,3 +302,44 @@ def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, 
     reason = {'changed-projection': 'projected kit changed'}.get(
         case, 'ignored output is not known build debris')
     assert result[0].endswith(f'kept ({reason})') and tree.exists()
+
+
+@pytest.mark.parametrize('case, reaped', [('pytest-cache', True), ('mdbook', True),
+                                          ('book-without-toml', False), ('book-toml-symlink', False)])
+def test_pytest_cache_and_mdbook_output_are_build_debris_only_by_proof(project, case, reaped):
+    root, primary, tree = project
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('.pytest_cache/\n/docs/book/book/\n')
+    if case == 'pytest-cache':
+        (tree / '.pytest_cache' / 'v' / 'cache').mkdir(parents=True)
+        (tree / '.pytest_cache' / 'v' / 'cache' / 'nodeids').write_text('[]')
+    else:
+        (tree / 'docs' / 'book' / 'book').mkdir(parents=True)
+        (tree / 'docs' / 'book' / 'book' / 'index.html').write_text('<html></html>')
+        if case == 'mdbook':
+            (tree / 'docs' / 'book' / 'book.toml').write_text('[book]\n')
+        if case == 'book-toml-symlink':
+            (tree / 'docs' / 'book.toml').write_text('[book]\n')
+            (tree / 'docs' / 'book' / 'book.toml').symlink_to('../book.toml')
+        # Tracked book sources, so git names the ignored `book/` dir itself
+        # rather than collapsing an all-ignored `docs/` into one entry.
+        (tree / 'docs' / 'book' / 'src').mkdir()
+        (tree / 'docs' / 'book' / 'src' / 'SUMMARY.md').write_text('# Summary\n')
+        git(tree, 'add', 'docs')
+        git(tree, 'commit', '-qm', 'book sources')
+        git(tree, 'push', '-q', 'origin', 'HEAD:refs/heads/topic')
+    assert git(tree, 'status', '--porcelain') == ''
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    if reaped:
+        assert result[0].endswith(': removed') and not tree.exists()
+    else:
+        assert result[0].endswith('kept (ignored output is not known build debris)') and tree.exists()
+
+
+def test_derived_names_a_book_dir_only_beside_book_toml(tmp_path):
+    (tmp_path / 'book').mkdir()
+    assert not event_cleanup.derived(tmp_path / 'book')
+    (tmp_path / 'book.toml').write_text('[book]\n')
+    assert event_cleanup.derived(tmp_path / 'book')
+    assert event_cleanup.derived(tmp_path / '.pytest_cache')
+    assert not event_cleanup.derived(tmp_path / 'books')

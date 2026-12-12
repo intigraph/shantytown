@@ -16,7 +16,17 @@ import sys
 import tempfile
 import time
 
-DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
+DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.pytest_cache'}
+
+
+def derived(path):
+    """Build output or cache by name; an mdbook `book` dir only beside its
+    `book.toml` (a bare `book` name is too broad: dearing, aegis-wye3)."""
+    path = Path(path)
+    if path.name in DERIVED:
+        return True
+    toml = path.parent / 'book.toml'
+    return path.name == 'book' and toml.is_file() and not toml.is_symlink()
 # Triggers that mark a job's end: its tree is never resumed in place, so build
 # output is reaped whatever the verdict. `pressure` replays it below the disk
 # floor; `sweep` replays it once a retained tree's diagnosis window closes.
@@ -250,7 +260,7 @@ def ignored_directories(tree, run=git):
         raise ValueError('ignored inventory unreadable')
     for rel in result.stdout.split('\0'):
         p = tree / rel.rstrip('/')
-        if not rel or p.name not in DERIVED or not real_directory(p) or not inside(p, tree) or p == tree:
+        if not rel or not derived(p) or not real_directory(p) or not inside(p, tree) or p == tree:
             continue
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
