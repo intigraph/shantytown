@@ -57,6 +57,15 @@ carrying cargo's `CACHEDIR.TAG` or sitting next to `Cargo.toml`; `build/` and
 uses are kept. Keep paths protect both
 ancestors and descendants. Do not register paths owned by another agent.
 
+`cleanup/lock` covers only local file work: reading the policy, each delete
+with its re-check that the path is still a real, idle directory, and the
+receipts. Git and gh work (inventory, fetch, rescue push, status) runs outside
+it. A worktree's files are removed under the lock and `git worktree prune`
+follows outside it. While it holds the lock, the holder writes its pid into the
+lock file. A cleanup that finds the lock held prints the holder's pid on
+stderr. If the lock is still held after `LOCK_WAIT_S` (30 s), the cleanup
+refuses with a `cleanup refused:` row and deletes nothing.
+
 Per-path dispositions (including allocated bytes removed) are appended to
 `cleanup/events.jsonl` under the state root. Counter totals persist in
 `cleanup/bytes.json`; the governor publisher exports

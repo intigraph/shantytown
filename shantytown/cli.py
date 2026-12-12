@@ -5544,7 +5544,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += render_lead_comments(lead_comments(
             lambda: _tracker(a), req.item,
             [assignee, getattr(lead, "reports_to", None), admin]))
-        _pressure_reap(a, policy)
+        _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
                 workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
@@ -6719,8 +6719,9 @@ def _spawn_drain(a, policy) -> int:
     while True:
         # Re-read every pass: each launch provisions a worktree, so the drain
         # that filled the disk to its floor must stop there (aegis-xa6w).
-        disk_hold = disk_mod.read(policy, a.root).refusal()
-        if disk_hold and _pressure_reap(a, policy):
+        reading = disk_mod.read(policy, a.root)
+        disk_hold = reading.refusal()
+        if _spawn_floor_reap(a, policy, reading):
             disk_hold = disk_mod.read(policy, a.root).refusal()
         with eph.lock(a.root):
             r = eph.routing(policy)
@@ -6870,6 +6871,14 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
         problems.append(f"queue TTL check unproved ({type(error).__name__})")
+    # Ended trees: the hourly sweep, plus the pressure reap below the floor.
+    # Here and not in front of every spawn, which waited on its git I/O.
+    if not dry_run:
+        try:
+            cfg, _err = config.load_or_default(Path(a.root))
+            lines += _pressure_reap(a, eph.pooled(cfg.ephemeral, eph.pool_state(a.root)))
+        except Exception as error:  # noqa: BLE001 — a sweep must never stop the reap
+            problems.append(f"ended-tree sweep unproved ({type(error).__name__})")
     # Disk back above its floor (aegis-xa6w). No job end may come to drain a
     # queue the disk held -- a full disk is exactly when nothing launched -- so
     # the tend sweep kicks it, and only when a ticket could launch right now.
@@ -6944,6 +6953,19 @@ def _pressure_reap(a, policy) -> list[str]:
             print(f"  disk: {r['name']}: item receipt NOT written "
                   f"({type(error).__name__})", file=sys.stderr)
     return [r["line"] for r in receipts if r.get("bytes")]
+
+
+def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
+    """A spawn or queue drain reaps only when free space is below the floor.
+
+    Above it the reap is not the spawn's job: 2026-12-11 every spawn ran the
+    whole ended-tree sweep first and waited on its git I/O. The hourly sweep of
+    retained trees rides `st agent spawn --reap` instead."""
+    from . import disk as disk_mod
+    reading = disk_mod.read(policy, a.root) if reading is None else reading
+    if reading.state != disk_mod.LOW:
+        return []
+    return _pressure_reap(a, policy)
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
