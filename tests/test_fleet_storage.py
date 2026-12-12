@@ -21,6 +21,9 @@ def local_fs(monkeypatch):
 
 
 def sh(*args, cwd=None):
+    # Detached Git maintenance can remove lock files while age() walks the tree.
+    if args[0] == "git":
+        args = ("git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args[1:])
     subprocess.run(args, cwd=cwd, check=True, capture_output=True)
 
 
