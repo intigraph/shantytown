@@ -92,11 +92,11 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     # st's own kit is gitignored in many repositories, so it comes back here
     # too (2026-12-12: ~860 orphan trees kept on .agents/.bobbin/.claude/
     # .mcp.json/.shantytown-tooling.json/.work alone). The same proof applies,
-    # file by file; anything else ignored keeps the tree unless it is DERIVED.
+    # file by file; anything else ignored keeps the tree unless event_cleanup.derived.
     ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
     for entry in ignored.split('\0'):
         rel = entry.rstrip('/')
-        if not rel or Path(rel).name in event_cleanup.DERIVED or rel.split('/')[0] in runtime:
+        if not rel or event_cleanup.derived(tree / rel) or rel.split('/')[0] in runtime:
             continue
         files = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', entry)
         for name in files.split('\0'):
