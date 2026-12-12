@@ -169,6 +169,10 @@ class Ephemeral:
     unattended: bool | None = None
     require_verified_identity: bool = False
     task_publish_first: bool = True
+    # The pool recruits task jobs from ranked ready work when a slot frees
+    # (shantytown/recruit.py). Off until a deployment opts in, because it
+    # starts paid work with no human in the loop.
+    recruit: bool = False
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
     # Independent activation gate for the signed controller launch bridge.
@@ -1440,7 +1444,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"mini", "forge_by_repo", "task_publish_first", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1462,6 +1466,10 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(publish_first) is not bool:
         raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
     values['task_publish_first'] = publish_first
+    recruit = tbl.get('recruit', False)
+    if type(recruit) is not bool:
+        raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
+    values['recruit'] = recruit
     if 'forgejo_token_ref' in tbl:
         from .deployment_values import deprecated
         deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')

@@ -266,7 +266,9 @@ def test_remote_lock_uses_same_authority_file_and_releases_on_exception(tmp_path
     original = subprocess.Popen
     def launch(argv, **kw):
         assert argv[0] == 'ssh' and argv[-2] == 'user@example.test'
-        return original(['/bin/sh', '-c', argv[-1]], **kw)
+        # Match ssh's process lifetime: killing the transport must also stop
+        # this local helper, rather than orphaning it behind a shell.
+        return original(['/bin/sh', '-c', 'exec ' + argv[-1]], **kw)
     monkeypatch.setattr(fg.subprocess, 'Popen', launch)
     peer = HostPeer(owner, 'user@example.test', str(tmp_path))
     with pytest.raises(RuntimeError, match='caller failed'):

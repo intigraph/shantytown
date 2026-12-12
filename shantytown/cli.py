@@ -2165,6 +2165,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--list", action="store_true", help="live and recent jobs, and the queue")
     sp_mode.add_argument("--drain", action="store_true",
                          help="launch queued tickets into free slots (the job end paths run this)")
+    sp_mode.add_argument("--recruit", action="store_true",
+                         help="fill free pool slots from ranked ready work as queued task "
+                              "tickets ([ephemeral] recruit); job ends and drains run this")
+    sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
+                    help="with --recruit: the ready-work event that triggered it, recorded "
+                         "as the trigger")
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
@@ -5040,6 +5046,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_pool(a, cfg, None)
         if a.drain:
             return _spawn_drain(a, policy)
+        if getattr(a, "recruit", False):
+            actor = _spawn_actor(require_verified=policy.require_verified_identity)
+            inside = _spawn_inside(a, principal=actor)
+            eph.authority(inside or actor, role_of,
+                          require_verified=policy.require_verified_identity, admit=eph.JOB_MANAGERS)
+            return _spawn_recruit(a, policy, cfg)
         if getattr(a, "drain_events", None) is not None:
             return _spawn_drain_events(a)
         if getattr(a, "approve_workflow", None):
@@ -5062,6 +5074,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # A drained ticket launches as its requester, who passed authority
             # when it was queued; plan() checks that authority again below.
             actor = None if ticket["requester"] == "operator" else ticket["requester"]
+            from .recruit import REQUESTER as pool_requester
+            if ticket["requester"] == pool_requester:
+                # The pool recruits on the administrator's standing behalf: the
+                # admission it passes at launch is the administrator's.
+                actor, _ = _spawn_administrator(files, cfg)
             inside = None
         else:
             actor = _spawn_actor(require_verified=policy.require_verified_identity)
@@ -6678,13 +6695,86 @@ def _spawn_queue_notice(a, ticket, message):
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
     from .events import FilesEvents
+    from .recruit import REQUESTER as pool_requester
+    to = ticket["requester"]
+    if to == pool_requester:
+        # Nobody answers to "pool": its notices reach the administrator.
+        cfg, _err = config.load_or_default(Path(a.root))
+        to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if not to:
+            return
     FilesEvents(Path(a.root) / "events").persist(
-        to=ticket["requester"], frm="spawn-queue", reason="spawn queue",
+        to=to, frm="spawn-queue", reason="spawn queue",
         rose=False, item=ticket["item"], item_status=None, detail=message,
         key=f"spawn-queue:{ticket['id']}")
     _cards, _up, wake = _spawn_result_route(a, _panes(a))
-    if wake is not None and ticket.get("requester") != "operator":
-        wake(ticket["requester"], f"[st spawn queue] {message}")
+    if wake is not None and to != "operator":
+        wake(to, f"[st spawn queue] {message}")
+
+
+def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
+    """Fill free pool slots from ranked ready work (shantytown/recruit.py).
+
+    Off unless [ephemeral] recruit = true. The recruits are ordinary queue
+    tickets; when any were queued this kicks the drain that launches them."""
+    from . import ephemeral as eph
+    from . import recruit as recruit_mod
+    from .protocols import Agent
+    if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
+        raise eph.Refused("an ephemeral agent cannot recruit into the pool")
+    if not policy.recruit:
+        print("  recruit: off ([ephemeral] recruit = false); nothing read")
+        return OK
+    if source is None:
+        source = f"event:{a.event.name}" if getattr(a, "event", None) else "command"
+    admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if not admin:
+        raise eph.Refused("no administrator card on this host; a recruit could never launch")
+
+    def read_ready():
+        from . import feed_check
+        return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+
+    def admits(harness):
+        probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
+                      roles=("worker", "first"), harness=harness, host=cfg.host_name,
+                      reports_to=admin)
+        try:
+            return _spawn_governor_refusal(a, probe) == ""
+        except Exception:  # noqa: BLE001 — unknown admission is a refusal
+            return False
+
+    forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
+                        if forge == "forgejo")
+
+    def pr_heads(repo):
+        api = _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+        rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
+        if not isinstance(rows, list) or len(rows) >= 100:
+            return None          # unreadable or possibly truncated: UNKNOWN
+        return [((row.get("head") or {}).get("ref") or "") for row in rows
+                if isinstance(row, dict)]
+
+    def disk_hold():
+        from . import disk as disk_mod
+        return disk_mod.read(policy, a.root).refusal()
+
+    if a.dry_run:
+        with eph.lock(a.root):
+            free = recruit_mod.free_slots(a.root, policy)
+        print(f"would recruit into {max(0, free)} free slot(s) from ranked ready work")
+        return OK
+    token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                 or getattr(policy, "forge_token_ref", None))
+    result = recruit_mod.fill(
+        a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
+        focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=token,
+        disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),
+        log=lambda line: print(f"  {line}", file=sys.stderr))
+    print(f"  {result.line()}")
+    if result.queued and source != "drain":
+        eph.kick_drain(a.root)
+    return OK
 
 
 def _spawn_drain(a, policy) -> int:
@@ -6718,6 +6808,7 @@ def _spawn_drain(a, policy) -> int:
         return OK
     rc = OK
     seen = set()
+    recruited = False
     from . import disk as disk_mod
     while True:
         # Re-read every pass: each launch provisions a worktree, so the drain
@@ -6738,7 +6829,19 @@ def _spawn_drain(a, policy) -> int:
         for dropped in eph.dropped(a.root, time.time()):
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if ticket is None or ticket["id"] in seen:
-            return rc
+            # The queue is spent and slots may be free: recruit once per drain
+            # process, then drain what it queued. Once, so a recruit the launch
+            # refuses cannot loop back into the same pass.
+            if recruited or not policy.recruit:
+                return rc
+            recruited = True
+            try:
+                cfg, _err = config.load_or_default(Path(a.root))
+                _spawn_recruit(a, policy, cfg, source="drain")
+            except Exception as error:  # noqa: BLE001 — a recruit never fails the drain
+                print(f"  recruit: UNKNOWN ({type(error).__name__}); nothing recruited",
+                      file=sys.stderr)
+            continue
         seen.add(ticket["id"])
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]

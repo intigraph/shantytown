@@ -448,10 +448,8 @@ def test_item_link_adopts_reads_and_publishes_existing_pr(store, repair, monkeyp
 
 @pytest.mark.parametrize('links', [
     'https://github.com/o/n/pull/7 https://github.com/o/n/pull/8',
-    'https://github.com/other/n/pull/7',
-    'https://other.example/o/n/pull/7',
 ])
-def test_ambiguous_or_foreign_item_pr_refuses_before_launch(store, repair, monkeypatch, links):
+def test_ambiguous_item_pr_refuses_before_launch(store, repair, monkeypatch, links):
     from types import SimpleNamespace
     from shantytown import cli, work_item
     from test_ephemeral import _st
@@ -466,6 +464,44 @@ def test_ambiguous_or_foreign_item_pr_refuses_before_launch(store, repair, monke
                         else dict(info, number=int(path.rsplit('/', 1)[-1])))
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.REFUSED
     assert launched == []
+
+
+@pytest.mark.parametrize('links', [
+    'https://github.com/other/n/pull/7',
+    'https://other.example/o/n/pull/7',
+    'see other/n#7 for the pin',
+])
+def test_foreign_item_pr_link_starts_a_fresh_branch_task(store, monkeypatch, links):
+    # A PR in another repository or forge is not this job's PR. Refusing the
+    # whole task on it blocked new work with nothing to bind.
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    from test_ephemeral import _st
+    root, _, launched = store
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=links, notes='')
+        return ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [])
+    looked = []
+    monkeypatch.setattr(cli, '_gh_json', lambda path: looked.append(path) or {'full_name': 'o/n'})
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    rec, = eph.records(root)
+    assert rec['pr'] is None
+    assert 'pr_adoption' not in rec
+    assert not [p for p in looked if '/pulls/' in p]
+    assert len(launched) == 1
+
+
+def test_foreign_link_is_skipped_but_a_same_repo_link_still_binds(repair):
+    info = repair[2]
+    seen = []
+    def gh(path):
+        seen.append(path)
+        return dict(info, number=int(path.rsplit('/', 1)[-1]))
+    assert pub.linked_pr('o/n', ['https://github.com/other/n/pull/3 o/n#7'], gh=gh) == 7
+    assert seen == ['repos/o/n/pulls/7']
+    assert pub.linked_pr('o/n', ['https://github.com/other/n/pull/3'], gh=gh) is None
 
 
 def test_link_discovery_deduplicates_and_ignores_closed_prs(repair):
