@@ -25,6 +25,13 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.45.4](https://github.com/intigraph/shantytown/compare/v0.45.3...v0.45.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **spawn:** the pool fill reads the ledger once, outside the lock ([#1239](https://github.com/intigraph/shantytown/issues/1239)) ([c3a10d4](https://github.com/intigraph/shantytown/commit/c3a10d4c9c739c890adb36971c16fd1b301f1eb3))
+
 ## [0.45.3](https://github.com/intigraph/shantytown/compare/v0.45.2...v0.45.3) (2026-12-12)
 
 
