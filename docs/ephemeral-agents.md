@@ -2045,8 +2045,9 @@ The `--timeout` limit applies separately to preparation and checks for each chec
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
-once; closed PRs are ignored. Several open PRs or a link to another repository
-or forge refuse implicit adoption; use `--pr N` to select deliberately. An
+once; closed PRs are ignored. Several open PRs refuse implicit adoption; use
+`--pr N` to select deliberately. A link to a PR in another repository or forge
+is not this job's PR: it is skipped and the task starts a fresh branch. An
 unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
