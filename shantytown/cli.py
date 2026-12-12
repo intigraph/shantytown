@@ -5416,6 +5416,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
+        if (ticket is not None and ticket.get("requester") == pool_requester
+                and (ticket.get("recruit") or {}).get("source") == READY_WORK_SOURCE
+                and ticket.get("request_id") and req.request_id is None):
+            # A chaski ready-work recruit (aegis-fh6.1.2): the job keeps the
+            # event's consumer id so the event ledger can find what it made.
+            import dataclasses
+            req = dataclasses.replace(req, request_id=ticket["request_id"])
         main_bound = (hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {})
                       or a.retry and "main_red_event" in old)
         main_event = (a._main_red_event if hasattr(a, "_main_red_event") else
@@ -6232,12 +6240,14 @@ def _spawn_drain_events(a) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         from . import pr_triage
-        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e) and e.get("forge", "github") == "github"]
+        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
+                   and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
-        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
+        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
+                                           and not pe.is_ready_work(e)] + repairs)
         jobs = eph.records(a.root)
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
@@ -6276,7 +6286,7 @@ def _spawn_drain_events(a) -> int:
         # Repair before review or auto-merge; never launch both on the same PR.
         # Recorded red observations can outlive a rerun. Only fresh discovery
         # may recruit CI triage; the stream still supplies repository coverage.
-        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
+        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = settled
@@ -6284,6 +6294,9 @@ def _spawn_drain_events(a) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        # Every ready-work item in this file, so the one State built for the
+        # drain reads a PR list for each repository they name.
+        ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
         seen = set()
         for ev in events:
             eid = ev["event_id"]
@@ -6309,6 +6322,10 @@ def _spawn_drain_events(a) -> int:
             # and crashes. Reoffering the same red head caused triage storms.
             if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
+                continue
+            if pe.is_ready_work(ev):
+                if not _drain_ready_work(a, pe, ev, refused, counts, ready_ctx):
+                    rc = CANNOT_TELL
                 continue
             main_red = pe.is_main_red(ev)
             thread = pe.is_thread(ev)
@@ -6550,6 +6567,119 @@ def _spawn_drain_events(a) -> int:
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
           f"mint-capped {counts['mint-capped']}")
     return rc
+
+
+def _drain_ready_context(a, ctx: dict) -> dict:
+    """One ready read, one live State and one crew census per drain, read
+    lazily on the first ready-work event and shared by the rest. A failed read
+    is kept as ctx["error"]: every ready-work event in this drain stays
+    pending, since UNKNOWN never recruits."""
+    if "rows" in ctx or "error" in ctx:
+        return ctx
+    from . import feed_check, recruit as recruit_mod
+    from .protocols import Agent
+    try:
+        cfg, error = config.load_or_default(Path(a.root))
+        if error:
+            raise RuntimeError("configuration unproved")
+        policy = cfg.ephemeral
+        rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("malformed ready answer")
+        forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
+                            if forge == "forgejo")
+        token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                     or getattr(policy, "forge_token_ref", None))
+
+        def pr_heads(repo):
+            api = _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+            got = api(f"repos/{repo}/pulls?state=open&per_page=100")
+            if not isinstance(got, list) or len(got) >= 100:
+                return None          # unreadable or possibly truncated: UNKNOWN
+            return [((row.get("head") or {}).get("ref") or "") for row in got
+                    if isinstance(row, dict)]
+
+        # Only the rows an event names need a PR list; the State is per drain.
+        named = set(ctx.get("_items", ()))
+        state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
+                                     pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
+                                     forgejo=forgejo, forge_token=token)
+        registry = FilesRegistry(Path(a.root) / "crew")
+        panes = _panes(a)
+        stopped = {card.name for card in registry.all().exact()
+                   if not (getattr(card, "pane", None) and panes.exists(card.pane))}
+        admin, _ = _spawn_administrator(registry, cfg)
+        if not admin:
+            raise RuntimeError("no administrator card on this host; a recruit could never launch")
+
+        def admits(harness):
+            probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
+                          roles=("worker", "first"), harness=harness, host=cfg.host_name,
+                          reports_to=admin)
+            try:
+                return _spawn_governor_refusal(a, probe) == ""
+            except Exception:  # noqa: BLE001 — unknown admission is a refusal
+                return False
+
+        def disk_hold():
+            from . import disk as disk_mod
+            return disk_mod.read(policy, a.root).refusal()
+
+        ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
+                   admits=admits, forgejo=forgejo, disk_hold=disk_hold)
+    except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
+        ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
+    return ctx
+
+
+def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
+    """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
+    live re-check (recruit.ready_work_check) decides. True when the event was
+    settled cleanly (admitted or superseded), False when it stays pending."""
+    from . import recruit as recruit_mod
+    label = f"task {ev['item']}@r{ev['revision']}"
+    ctx = _drain_ready_context(a, ctx)
+    if ctx.get("error"):
+        _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
+        return False
+    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is not None:
+        kind, why = verdict
+        if kind == "superseded":
+            if not a.dry_run:
+                pe.settle(a.root, ev, "superseded", time.time(), why)
+            counts["superseded"] += 1
+            print(f"  superseded {label}: {why}; no spawn")
+            return True
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    if hold := ctx["disk_hold"]():
+        _drain_event_pending(a, pe, ev, label, refused, counts, f"held by the disk floor ({hold})")
+        return False
+    row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+    if a.dry_run:
+        counts["admitted"] += 1
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  (ready-work)")
+        return True
+    ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
+                                                 admits=ctx["admits"], forgejo=ctx["forgejo"])
+    if ticket is None:
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    pe.settle(a.root, ev, "admitted", time.time(), f"ready-work queued {ticket['id']} ({ticket['harness']})")
+    counts["admitted"] += 1
+    print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
+    comment = _spawn_item_comment(a)
+    try:
+        comment(ev["item"], f"[pool] chaski ready-work event at revision {ev['revision']} queued "
+                            f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
+                            "as a task job.")
+    except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+        print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
+              file=sys.stderr)
+    from . import ephemeral as eph
+    eph.kick_drain(a.root)
+    return True
 
 
 def _drain_main_red_stale(ev):
