@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 
+
 import pytest
 
 from shantytown import event_cleanup as c
@@ -66,6 +67,15 @@ def test_work_is_retained(repo, case):
         git('-C', primary, 'worktree', 'lock', tree)
     head = git('-C', tree, 'rev-parse', 'HEAD')
     sweep(repo)
+    if case == 'untracked':
+        # D3 (aegis-wye3): an ended job's untracked files are archived on this
+        # host, noted on HEAD, and dropped; the tree then goes.
+        assert not tree.exists()
+        note = json.loads(git('-C', primary, 'notes', '--ref=rescue', 'show', head))
+        import tarfile
+        with tarfile.open(note['archive']) as tar:
+            assert tar.getnames() == ['new-work']
+        return
     if case == 'unpushed':
         # Job end syncs commits to a rescue branch, then nothing is left to keep.
         assert git('-C', primary, 'ls-remote', '--heads', 'origin',
@@ -106,6 +116,10 @@ def test_job_end_reaps_build_output_but_keeps_held_work(repo, trigger, case):
     (tree / 'target/CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
     rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger,
                      busy=lambda p: False, log=lambda s: None)
+    if case == 'untracked':
+        # D3 (aegis-wye3): untracked-only work is archived and the tree goes.
+        assert not tree.exists()
+        return
     assert tree.is_dir()
     assert not (tree / 'target').exists() and not (tree / 'node_modules').exists()
     assert (tree / 'build/blob').exists()   # ambiguous output stays beside held work
@@ -723,3 +737,33 @@ def test_a_stash_of_the_primary_checkout_does_not_hold_a_linked_tree(repo):
     sweep(repo)
     assert not tree.exists()
     assert git('-C', primary, 'stash', 'list')
+
+
+def test_tracked_edits_beside_untracked_files_still_block(repo):
+    _, primary, tree = repo
+    (tree / 'source').write_text('valuable\n')
+    (tree / 'new-work').write_text('valuable\n')
+    sweep(repo)
+    assert (tree / 'new-work').exists() and (tree / 'source').read_text() == 'valuable\n'
+
+
+def test_untracked_evidence_stays_inside_the_diagnosis_window(repo):
+    import time
+    root, primary, tree = repo
+    (tree / 'new-work').write_text('evidence\n')
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+              busy=lambda p: False, log=lambda s: None, retain_until=time.time() + 3600)
+    assert (tree / 'new-work').exists()
+
+
+def test_job_end_archive_drops_the_launcher_kit_without_archiving_it(repo):
+    _, primary, tree = repo
+    (tree / 'CLAUDE.md').write_text('kit\n')
+    (tree / 'result.json').write_text('{}\n')
+    head = git('-C', tree, 'rev-parse', 'HEAD')
+    sweep(repo)
+    assert not tree.exists()
+    note = json.loads(git('-C', primary, 'notes', '--ref=rescue', 'show', head))
+    import tarfile
+    with tarfile.open(note['archive']) as tar:
+        assert tar.getnames() == ['result.json']

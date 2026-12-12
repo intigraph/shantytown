@@ -1859,6 +1859,9 @@ def build_parser() -> argparse.ArgumentParser:
     hy.add_argument("paths", nargs="*", type=Path)
     hy.add_argument("--roots", action="store_true", help="scan configured roots and agent workspaces")
     hy.add_argument("--json", action="store_true")
+    hy.add_argument("--storage", nargs=argparse.REMAINDER, metavar="scan|register ...",
+                    help="fleet storage lifecycle: `scan` (dry-run report by owner) or "
+                         "`register PATH --owner --kind [--ttl-hours] [--hold]`")
 
     an = sub.add_parser("anchor", help="who am I, what's on my plate")
     an.add_argument("me", nargs="?", help="defaults to $SHANTY_AGENT")
@@ -3234,7 +3237,7 @@ def _main(a, argv: list[str] | None = None) -> int:
 def _run_command(a) -> int:
     if a.cmd == "hygiene":
         from .hygiene import command
-        return command(a, _registry(a) if not a.paths else None)
+        return command(a, _registry(a) if not a.paths and a.storage is None else None)
     if a.cmd == "memory":
         from .memory_cli import command
         return command(a)

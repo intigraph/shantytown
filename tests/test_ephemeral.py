@@ -1364,6 +1364,14 @@ def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
                                   'wt/rescue/' + rec['name']], check=True, capture_output=True, text=True)
         assert rescued.stdout.split()[0] == head
         return
+    if output == 'untracked':
+        # D3 (aegis-wye3): an ended job's untracked files are archived beside
+        # the job trees, noted on HEAD, and dropped; then the tree goes.
+        assert done['worktree_teardowns'][0]['result'] == 'removed'
+        note = subprocess.run(['git', '-C', str(repo), 'notes', '--ref=rescue', 'show', head],
+                              check=True, capture_output=True, text=True).stdout
+        assert json.loads(note)['kept'] == 1
+        return
     assert tree.is_dir()
     assert done['worktree_teardowns'][0]['result'].startswith('kept (')
     assert len(subprocess.run(['git', '-C', str(repo), 'worktree', 'list', '--porcelain'],

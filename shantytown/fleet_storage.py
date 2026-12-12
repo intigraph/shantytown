@@ -54,14 +54,17 @@ TTL_S = {
     "crew-worktree": 7 * DAY,
     "crew-scratch": 3 * DAY,
     "rehearsal": None,          # keep the newest N per scope instead
-    "restore": 7 * DAY,
-    "cold": 14 * DAY,
+    # D2 (aegis-wye3): restore and cold belong to the root lane (harding);
+    # crew st records and reports them, never deletes them.
+    "restore": None,
+    "cold": None,
     "cargo-target": 2 * DAY,    # idle time (newest mtime at the top), rebuildable
     "bundle": None,             # preservation archives: an owner releases them
 }
 REHEARSALS_KEEP = 2
 # Kinds deleted whole under pressure before their TTL (after the same sync checks).
-PRESSURE_WHOLE = ("restore", "cold", "cargo-target")
+PRESSURE_WHOLE = ("cargo-target",)
+ROOT_LANE = ("restore", "cold")
 PRESSURE_HEADROOM_GB = 20
 # Rebuildable output, removed without a sync check.
 BUILD_NAMES = ("target", "node_modules", ".venv", "__pycache__")
@@ -109,7 +112,7 @@ def records(root) -> dict[str, dict]:
 
 
 def register(root, path, *, owner: str, kind: str, scope: str = "", ttl_s=..., now=None,
-             source: str = "registered", mount=None) -> dict:
+             source: str = "registered", mount=None, hold: str = "") -> dict:
     """Record an owner and TTL for a path on the mount. Refuses what st must never own."""
     path = Path(path).absolute()
     if kind not in KINDS:
@@ -125,6 +128,10 @@ def register(root, path, *, owner: str, kind: str, scope: str = "", ttl_s=..., n
                scope=scope or default_scope(path, kind),
                created=float(now if now is not None else time.time()),
                ttl_s=TTL_S[kind] if ttl_s is ... else ttl_s, source=source)
+    if hold:
+        # An explicit hold: never reaped, not even its build output, until the
+        # owner registers the path again without one (aegis-wye3 D2).
+        rec["hold"] = hold
     d = registry_dir(root)
     d.mkdir(parents=True, exist_ok=True)
     target = d / f"{_key(path)}.json"
@@ -151,7 +158,9 @@ def default_scope(path: Path, kind: str) -> str:
     """Rehearsal scope = the name without its trailing version or date."""
     name = path.name
     if kind == "rehearsal":
-        return re.sub(r"[-_.]?(v?\d+([._]\d+)*|\d{8}(t\d+z)?)$", "", name, flags=re.I) or name
+        # Only a real version (x.y[.z], vN) or a date is a generation suffix:
+        # `aegis-4f4` is a scope, not `aegis-4f` at version 4.
+        return re.sub(r"[-_.](v?\d+(\.\d+)+|v\d+|\d{8}(t\d+z)?)$", "", name, flags=re.I) or name
     return name
 
 
@@ -389,7 +398,10 @@ def inventory(mount: Path) -> list[tuple[Path, str]]:
         if name == "worktrees":
             for repo in sorted(top.iterdir()):
                 if repo.is_dir() and not repo.is_symlink():
-                    if repo.name.endswith("-wt"):
+                    if repo.name == ".rescue-archives":
+                        units.extend((a, "crew-scratch") for a in sorted(repo.iterdir())
+                                     if a.is_dir() and not a.is_symlink())
+                    elif repo.name.endswith("-wt"):
                         for t in sorted(repo.iterdir()):
                             if t.is_dir() and not t.is_symlink():
                                 units.append((t, "eph-worktree" if t.name.startswith("eph-")
@@ -423,6 +435,9 @@ def assess(path: Path, kind: str, *, rec, job, crew, opened, open_unknown, now,
     if rec and not rec.get("invalid"):
         row["owner"], row["owner_source"] = rec["owner"], "record"
         kind = row["kind"] = rec["kind"]
+        if rec.get("hold"):
+            row.update(decision="keep", reason=f"held: {rec['hold']}")
+            return row
     elif job is not None:
         row["owner"], row["owner_source"] = job.get("name", ""), "eph-ledger"
     else:
@@ -453,6 +468,9 @@ def assess(path: Path, kind: str, *, rec, job, crew, opened, open_unknown, now,
             return row
     if kind == "bundle":
         row.update(decision="keep", reason="preservation archive: owner releases it")
+        return row
+    if kind in ROOT_LANE:
+        row.update(decision="keep", reason="root lane owns deletion (harding)")
         return row
     ttl = (rec or {}).get("ttl_s", TTL_S.get(kind)) if rec else TTL_S.get(kind)
     created = (rec or {}).get("created") or row["mtime"]
@@ -736,27 +754,35 @@ def report(rows: list[dict], *, mount, free_bytes=None) -> str:
     return "\n".join(lines)
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="st storage")
+def main(argv=None, *, root=None, policy=None) -> int:
+    """`st ops hygiene --storage scan|register ...` (aegis-wye3 D1), or `python3 -m`."""
+    mount = None
+    if root is not None and policy is not None:
+        mount = managed_mount(policy, root)
+    ap = argparse.ArgumentParser(prog="st ops hygiene --storage")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="dry-run: what the lifecycle would reclaim, by owner")
-    s.add_argument("--mount", default="/srv/fleet2")
-    s.add_argument("--root", required=True, help="the st root (ledger and records)")
+    s.add_argument("--mount", default=str(mount) if mount else None, required=mount is None)
+    s.add_argument("--root", default=root, required=root is None,
+                   help="the st root (ledger and records)")
     s.add_argument("--crew", default="", help="comma-separated crew names for owner inference")
     s.add_argument("--pressure", action="store_true", help="assess as if below floor+headroom")
     s.add_argument("--json", dest="json_out", help="write per-path rows here")
     s.add_argument("--workers", type=int, default=6)
     r = sub.add_parser("register", help="adopt an existing directory: owner, kind, TTL")
     r.add_argument("path")
-    r.add_argument("--root", required=True)
+    r.add_argument("--root", default=root, required=root is None)
     r.add_argument("--owner", required=True)
     r.add_argument("--kind", required=True, choices=KINDS)
     r.add_argument("--ttl-hours", type=float)
-    r.add_argument("--mount", default="/srv/fleet2")
+    r.add_argument("--mount", default=str(mount) if mount else None, required=mount is None)
+    r.add_argument("--hold", default="",
+                   help="never reap until registered again without a hold, e.g. 'until aegis-4f4 closes'")
     a = ap.parse_args(argv)
     if a.cmd == "register":
         ttl = ... if a.ttl_hours is None else int(a.ttl_hours * HOUR)
-        rec = register(a.root, a.path, owner=a.owner, kind=a.kind, ttl_s=ttl, mount=a.mount)
+        rec = register(a.root, a.path, owner=a.owner, kind=a.kind, ttl_s=ttl, mount=a.mount,
+                       hold=a.hold)
         print(json.dumps(rec, sort_keys=True))
         return 0
     crew = {c.strip() for c in a.crew.split(",") if c.strip()}

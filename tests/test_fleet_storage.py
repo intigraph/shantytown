@@ -205,7 +205,7 @@ def test_create_records_owner_and_ttl_with_the_path(world):
     p = fs.create(root, mount, "restore", "harding", "quipu-20261212")
     rec = fs.read_record(root, p)
     assert p == mount / "restore" / "quipu-20261212" and p.is_dir()
-    assert rec["owner"] == "harding" and rec["ttl_s"] == 7 * DAY and rec["source"] == "created"
+    assert rec["owner"] == "harding" and rec["ttl_s"] is None and rec["source"] == "created"
 
 
 def test_events_job_end_reads_records_only_and_pressure_is_rate_limited(world, monkeypatch):
@@ -259,9 +259,16 @@ def test_pressure_takes_a_fresh_crew_scratch_build_output_but_not_its_evidence(w
     snap = restore / "quipu-20261212"
     snap.mkdir()
     fs.register(root, snap, owner="harding", kind="restore", mount=mount)
+    cargo = mount / "cargo-targets"
+    cargo.mkdir()
+    built = cargo / "project-abc"
+    built.mkdir()
+    (built / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
+    fs.register(root, built, owner="harding", kind="cargo-target", mount=mount)
     run_reap(mount, root, trigger="pressure", floor_gb=10 ** 6, dry_run=False)
     assert (scratch / "evidence.json").exists() and not target.exists()
-    assert not snap.exists()
+    assert snap.exists(), "restore is the root lane's (D2), never crew st's"
+    assert not built.exists()
 
 
 def test_a_removed_linked_worktree_is_pruned_from_its_repository(world):
@@ -288,3 +295,38 @@ def test_eph_job_trees_are_left_to_the_eph_reaper(world):
     cargo_target(tree)
     out = run_reap(mount, root, trigger="pressure", floor_gb=10 ** 6, dry_run=False)
     assert tree.exists() and (tree / "target").exists() and out["actions"] == []
+
+
+def test_an_explicit_hold_keeps_even_build_output_until_registered_without_it(world):
+    mount, root = world
+    live = mount / "malcolm-4f4-fencefix"
+    live.mkdir()
+    target = cargo_target(live)
+    fs.register(root, live, owner="malcolm", kind="crew-scratch", now=0, mount=mount,
+                hold="until aegis-4f4 closes")
+    age(live, 30)
+    run_reap(mount, root, trigger="pressure", floor_gb=10 ** 6, dry_run=False)
+    assert live.exists() and target.exists()
+    [row] = fs.scan(mount, root, crew=set())
+    assert row["reason"] == "held: until aegis-4f4 closes"
+    fs.register(root, live, owner="malcolm", kind="crew-scratch", now=0, mount=mount)
+    run_reap(mount, root, dry_run=False)
+    assert not live.exists()
+
+
+def test_hygiene_storage_mode_parses_without_a_new_verb():
+    from shantytown import cli
+    a = cli._parse_args(["ops", "hygiene", "--storage", "register", "/srv/x", "--owner", "malcolm",
+                         "--kind", "rehearsal", "--hold", "until aegis-4f4 closes"])
+    assert a.cmd == "hygiene" and a.storage[:2] == ["register", "/srv/x"]
+    assert "--hold" in a.storage
+
+
+def test_storage_main_registers_with_a_hold(world, capsys):
+    mount, root = world
+    d = mount / "rehearsals" / "aegis-4f4"
+    d.mkdir(parents=True)
+    assert fs.main(["register", str(d), "--owner", "malcolm", "--kind", "rehearsal",
+                    "--mount", str(mount), "--hold", "until aegis-4f4 closes"], root=str(root)) == 0
+    rec = fs.read_record(root, d)
+    assert rec["hold"] == "until aegis-4f4 closes" and rec["scope"] == "aegis-4f4"
