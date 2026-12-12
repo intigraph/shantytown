@@ -30,6 +30,25 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.46.0](https://github.com/intigraph/shantytown/compare/v0.45.5...v0.46.0) (2026-12-12)
+
+
+### Features
+
+* **pr-events:** attribute ci-red fix jobs to chaski ([#1246](https://github.com/intigraph/shantytown/issues/1246)) ([4167d16](https://github.com/intigraph/shantytown/commit/4167d168f62a34b09ee68c6d98e509e30f467b6b))
+
+
+### Bug Fixes
+
+* **ephemeral:** store each run in a closed child and post one bounded summary ([#1249](https://github.com/intigraph/shantytown/issues/1249)) ([7e200f5](https://github.com/intigraph/shantytown/commit/7e200f52b3604d07f78cf9a1097cac2951916c5b))
+* **reap:** fetch each repository once per pass and rotate kept job trees ([#1236](https://github.com/intigraph/shantytown/issues/1236)) ([32ddfa9](https://github.com/intigraph/shantytown/commit/32ddfa91da8b23948a02db75f68c75df3872be8c))
+
+
+### Tests
+
+* **recruit:** seed the 4000-record ledger without per-record fsync ([#1252](https://github.com/intigraph/shantytown/issues/1252)) ([7cb2d3a](https://github.com/intigraph/shantytown/commit/7cb2d3aed519c8d92ce73cb56b4fac6e4b2e171b))
+* **storage:** disable detached maintenance on fixture remotes ([#1253](https://github.com/intigraph/shantytown/issues/1253)) ([519400f](https://github.com/intigraph/shantytown/commit/519400fe571b72ba9e72762adef204f77d843058))
+
 ## [0.45.5](https://github.com/intigraph/shantytown/compare/v0.45.4...v0.45.5) (2026-12-12)
 
 
