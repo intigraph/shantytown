@@ -24,6 +24,15 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.45.1](https://github.com/intigraph/shantytown/compare/v0.45.0...v0.45.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ephemeral:** orphan worktrees judge only their own stashes ([#1225](https://github.com/intigraph/shantytown/issues/1225)) ([7f14967](https://github.com/intigraph/shantytown/commit/7f149676f84e7ca957977b6c5574a742028e3fb8))
+* **ephemeral:** orphan worktrees judge only their own stashes; record long cleanup-lock holds ([7f14967](https://github.com/intigraph/shantytown/commit/7f149676f84e7ca957977b6c5574a742028e3fb8))
+* **triage:** read the Codex 0.177 composer when its footer is gone ([#1223](https://github.com/intigraph/shantytown/issues/1223)) ([afef0ea](https://github.com/intigraph/shantytown/commit/afef0ea9ab6651a0da7787d7f4a276474c8ed633))
+
 ## [0.45.0](https://github.com/intigraph/shantytown/compare/v0.44.0...v0.45.0) (2026-12-12)
 
 
