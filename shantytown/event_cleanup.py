@@ -5,12 +5,14 @@ checkout is never removed. External targets require an explicit owner/repo row.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -20,6 +22,58 @@ DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
 # floor; `sweep` replays it once a retained tree's diagnosis window closes.
 ENDED = ('ephemeral', 'pressure', 'sweep')
 TRIGGERS = ('cycle', 'ephemeral', 'pressure', 'sweep')
+
+
+# How long a cleanup waits on another holder of `cleanup/lock` before it
+# refuses. 2026-12-11 a spawn sat silently behind a reap that held the lock
+# across every fetch, push and status of dozens of ended trees.
+LOCK_WAIT_S = 30.0
+
+
+class LockBusy(TimeoutError):
+    """Another process held the cleanup lock past the bound."""
+
+
+def _holder(path):
+    try:
+        return path.read_text().strip() or 'unknown'
+    except OSError:
+        return 'unknown'
+
+
+@contextmanager
+def held(state, *, wait=None):
+    """The cleanup lock, for local file work only: never across git or gh.
+
+    A waiter names the holder's pid and refuses after `wait` seconds instead of
+    hanging silently; the holder writes its pid while it holds the lock."""
+    wait = LOCK_WAIT_S if wait is None else wait
+    path = Path(state) / 'lock'
+    with path.open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = _holder(path)
+            print(f'cleanup: waiting on {path} held by pid {holder} '
+                  f'(refusing after {wait:g}s)', file=sys.stderr)
+            deadline = time.monotonic() + wait
+            while True:
+                time.sleep(0.05)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LockBusy(f'cleanup lock {path} held by pid {_holder(path)}; '
+                                       f'refused after {wait:g}s') from None
+        try:
+            os.ftruncate(lock.fileno(), 0)
+            lock.write(str(os.getpid()))
+            lock.flush()
+            yield
+        finally:
+            os.ftruncate(lock.fileno(), 0)
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def git(*args):
@@ -284,173 +338,196 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
     rows = []
     state = Path(root) / 'cleanup'
     state.mkdir(parents=True, exist_ok=True)
-    with (state / 'lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
+    # The lock covers the snapshot, each delete with its re-check, and the
+    # receipts. Inspection (fetch, rescue push, status) runs outside it: held
+    # across that I/O it queued every spawn behind one slow remote.
+    try:
+        with held(state):
             cfg = policy(root, owner)
-            trees = list(dict.fromkeys(Path(p).absolute() for p in trees if p))
-            primary = {Path(p).absolute() for p in primary if p}
-            keep = {Path(p).absolute() for p in cfg['keep']}
-            # External targets are never inferred from basename, age or a global
-            # cargo directory. Keep the newest declared target per repository.
-            groups = {}
-            registered = set()
-            for target in cfg['targets']:
-                p = Path(target['path'])
-                if real_directory(p):
-                    common = run('-C', target['repo'], 'rev-parse', '--path-format=absolute', '--git-common-dir')
-                    if common.returncode == 0 and common.stdout.strip():
-                        groups.setdefault(common.stdout.strip(), []).append(p)
-                        registered.add(p)
-            from .workspace_preservation import guard, retire
-            blocked = set()
-            candidates = []
-            for tree in trees:
-                if real_directory(tree):
-                    listing = run('-C', tree, 'worktree', 'list', '--porcelain')
-                    entry = next((e for e in listing.stdout.split('\n\n')
-                                  if e.splitlines() and e.splitlines()[0] == f'worktree {tree}'), '')
-                    if listing.returncode or not entry or '\nlocked' in entry:
-                        rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
-                        continue
-                    # Inside a failed job's diagnosis window nothing is released
-                    # (D3 would archive and drop its untracked evidence early).
-                    released = trigger in ENDED and (retain_until is None
-                                                     or time.time() >= retain_until)
-                    refusal = guard(root, owner, tree, run=run, rec=rec, release=released)
-                    if not refusal and retain_until is not None and time.time() < retain_until:
-                        # A failed or blocked job's tree stays for diagnosis;
-                        # its caches do not, and the hold is not a refusal.
-                        refusal = 'retained for diagnosis until ' + time.strftime(
-                            '%Y-%m-%dT%H:%MZ', time.gmtime(retain_until))
-                    if refusal:
-                        blocked.add(tree)
-                        rows.append(dict(path=str(tree), bytes=0, reason=refusal))
-                        # 2026-12-11 ended jobs whose trees were held for work
-                        # kept their cargo targets (one 54G) until the disk
-                        # floor queued every spawn. Held work is the commits
-                        # and edits; ignored, untracked build output beside it
-                        # is always rebuildable, so a job-end reaps it anyway.
-                        if trigger not in ENDED:
-                            continue
-                    try:
-                        candidates.extend((p, 'ignored build output')
-                                          for p in ignored_directories(tree, run)
-                                          if tree not in blocked or held_rebuildable(p))
-                    except ValueError as error:
-                        # One unreadable inventory must not stop other trees.
-                        rows.append(dict(path=str(tree), bytes=0, reason=str(error)))
-            for target in cfg['targets']:
-                p, repo = Path(target['path']), Path(target['repo'])
-                if (p in registered and real_directory(p) and real_directory(repo) and p != repo
-                        and not inside(repo, p) and (p / 'CACHEDIR.TAG').is_file()
-                        and not (p / 'CACHEDIR.TAG').is_symlink()):
-                    refusal = guard(root, owner, repo, run=run, rec=rec)
-                    if refusal:
-                        rows.append(dict(path=str(p), bytes=0, reason=refusal))
-                        continue
-                    candidates.append((p, 'declared cargo target'))
-            # In-tree Cargo targets participate in the same per-repository
-            # warm policy as external targets; other derived output is disposable.
-            # An ended job's tree is never resumed in place, so keeping its own
-            # target "warm" only kept the tree and its gigabytes alive.
-            for tree in (() if trigger in ENDED else trees):
-                if not real_directory(tree):
+        trees = list(dict.fromkeys(Path(p).absolute() for p in trees if p))
+        primary = {Path(p).absolute() for p in primary if p}
+        keep = {Path(p).absolute() for p in cfg['keep']}
+        # External targets are never inferred from basename, age or a global
+        # cargo directory. Keep the newest declared target per repository.
+        groups = {}
+        registered = set()
+        for target in cfg['targets']:
+            p = Path(target['path'])
+            if real_directory(p):
+                common = run('-C', target['repo'], 'rev-parse', '--path-format=absolute', '--git-common-dir')
+                if common.returncode == 0 and common.stdout.strip():
+                    groups.setdefault(common.stdout.strip(), []).append(p)
+                    registered.add(p)
+        from .workspace_preservation import guard, retire
+        blocked = set()
+        candidates = []
+        for tree in trees:
+            if real_directory(tree):
+                listing = run('-C', tree, 'worktree', 'list', '--porcelain')
+                entry = next((e for e in listing.stdout.split('\n\n')
+                              if e.splitlines() and e.splitlines()[0] == f'worktree {tree}'), '')
+                if listing.returncode or not entry or '\nlocked' in entry:
+                    rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
                     continue
-                common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-                if common.returncode:
-                    continue
-                for path, _ in candidates:
-                    if path.name == 'target' and inside(path, tree):
-                        groups.setdefault(common.stdout.strip(), []).append(path)
-            for targets in groups.values():
-                keep.add(max(targets, key=lambda p: p.stat().st_mtime_ns))
-            for path, reason in dict(candidates).items():
-                repository = next((t for t in trees if inside(path, t)), None)
-                if repository is None:
-                    repository = next(Path(t['repo']) for t in cfg['targets'] if Path(t['path']) == path)
-                refusal = ('' if repository in blocked
-                           else guard(root, owner, repository, run=run, rec=rec, attempt_rescue=False))
+                # Inside a failed job's diagnosis window nothing is released
+                # (D3 would archive and drop its untracked evidence early).
+                released = trigger in ENDED and (retain_until is None
+                                                 or time.time() >= retain_until)
+                refusal = guard(root, owner, tree, run=run, rec=rec, release=released)
+                if not refusal and retain_until is not None and time.time() < retain_until:
+                    # A failed or blocked job's tree stays for diagnosis;
+                    # its caches do not, and the hold is not a refusal.
+                    refusal = 'retained for diagnosis until ' + time.strftime(
+                        '%Y-%m-%dT%H:%MZ', time.gmtime(retain_until))
                 if refusal:
-                    rows.append(dict(path=str(path), bytes=0, reason=refusal))
-                    continue
-                if any(inside(path, k) or inside(k, path) for k in keep):
-                    rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
-                    continue
-                use = busy(path)
-                if use is not False:
-                    rows.append(dict(path=str(path), bytes=0, reason='in use' if use else 'process state unknown'))
-                    continue
+                    blocked.add(tree)
+                    rows.append(dict(path=str(tree), bytes=0, reason=refusal))
+                    # 2026-12-11 ended jobs whose trees were held for work
+                    # kept their cargo targets (one 54G) until the disk
+                    # floor queued every spawn. Held work is the commits
+                    # and edits; ignored, untracked build output beside it
+                    # is always rebuildable, so a job-end reaps it anyway.
+                    if trigger not in ENDED:
+                        continue
                 try:
-                    size = allocated(path)
-                except (OSError, ValueError) as error:
-                    # A refused nested link/mount must not stop independent paths.
-                    rows.append(dict(path=str(path), bytes=0,
-                                     reason=f'allocation refused: {type(error).__name__}: {error}'))
+                    candidates.extend((p, 'ignored build output')
+                                      for p in ignored_directories(tree, run)
+                                      if tree not in blocked or held_rebuildable(p))
+                except ValueError as error:
+                    # One unreadable inventory must not stop other trees.
+                    rows.append(dict(path=str(tree), bytes=0, reason=str(error)))
+        for target in cfg['targets']:
+            p, repo = Path(target['path']), Path(target['repo'])
+            if (p in registered and real_directory(p) and real_directory(repo) and p != repo
+                    and not inside(repo, p) and (p / 'CACHEDIR.TAG').is_file()
+                    and not (p / 'CACHEDIR.TAG').is_symlink()):
+                refusal = guard(root, owner, repo, run=run, rec=rec)
+                if refusal:
+                    rows.append(dict(path=str(p), bytes=0, reason=refusal))
                     continue
-                # A second observation immediately before removal; uncertain
-                # process reads never count as an idle target.
-                if busy(path) is not False:
+                candidates.append((p, 'declared cargo target'))
+        # In-tree Cargo targets participate in the same per-repository
+        # warm policy as external targets; other derived output is disposable.
+        # An ended job's tree is never resumed in place, so keeping its own
+        # target "warm" only kept the tree and its gigabytes alive.
+        for tree in (() if trigger in ENDED else trees):
+            if not real_directory(tree):
+                continue
+            common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            if common.returncode:
+                continue
+            for path, _ in candidates:
+                if path.name == 'target' and inside(path, tree):
+                    groups.setdefault(common.stdout.strip(), []).append(path)
+        for targets in groups.values():
+            keep.add(max(targets, key=lambda p: p.stat().st_mtime_ns))
+        for path, reason in dict(candidates).items():
+            repository = next((t for t in trees if inside(path, t)), None)
+            if repository is None:
+                repository = next(Path(t['repo']) for t in cfg['targets'] if Path(t['path']) == path)
+            refusal = ('' if repository in blocked
+                       else guard(root, owner, repository, run=run, rec=rec, attempt_rescue=False))
+            if refusal:
+                rows.append(dict(path=str(path), bytes=0, reason=refusal))
+                continue
+            if any(inside(path, k) or inside(k, path) for k in keep):
+                rows.append(dict(path=str(path), bytes=0, reason='kept warm'))
+                continue
+            use = busy(path)
+            if use is not False:
+                rows.append(dict(path=str(path), bytes=0, reason='in use' if use else 'process state unknown'))
+                continue
+            try:
+                size = allocated(path)
+            except (OSError, ValueError) as error:
+                # A refused nested link/mount must not stop independent paths.
+                rows.append(dict(path=str(path), bytes=0,
+                                 reason=f'allocation refused: {type(error).__name__}: {error}'))
+                continue
+            # A second observation immediately before removal, under the
+            # lock; uncertain process reads never count as an idle target.
+            with held(state):
+                if not real_directory(path) or busy(path) is not False:
                     rows.append(dict(path=str(path), bytes=0, reason='use changed or unknown'))
                     continue
                 shutil.rmtree(path)
-                rows.append(dict(path=str(path), bytes=size, reason=reason))
-            for tree in trees:
-                if not real_directory(tree):
-                    continue
-                if tree in blocked:
-                    continue
-                if tree in primary or not (tree / '.git').is_file():
-                    rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))
-                    continue
-                refusal = ('contains kept warm target' if any(inside(k, tree) for k in keep)
-                           else tree_refusal(tree, run))
-                if not refusal and busy(tree) is not False:
-                    refusal = 'worktree in use or process state unknown'
-                if refusal:
-                    rows.append(dict(path=str(tree), bytes=0, reason=refusal))
+            rows.append(dict(path=str(path), bytes=size, reason=reason))
+        for tree in trees:
+            if not real_directory(tree):
+                continue
+            if tree in blocked:
+                continue
+            if tree in primary or not (tree / '.git').is_file():
+                rows.append(dict(path=str(tree), bytes=0, reason='primary checkout retained'))
+                continue
+            refusal = ('contains kept warm target' if any(inside(k, tree) for k in keep)
+                       else tree_refusal(tree, run))
+            if not refusal and busy(tree) is not False:
+                refusal = 'worktree in use or process state unknown'
+            if refusal:
+                rows.append(dict(path=str(tree), bytes=0, reason=refusal))
+                continue
+            try:
+                size = allocated(tree)
+            except (OSError, ValueError) as error:
+                rows.append(dict(path=str(tree), bytes=0,
+                                 reason=f'allocation refused: {type(error).__name__}: {error}'))
+                continue
+            # --force is needed for ignored files only. No branch deletion;
+            # clean status, stash and remote proof above precede it.
+            common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            if common.returncode or not common.stdout.strip():
+                rows.append(dict(path=str(tree), bytes=0, reason='common repository unknown'))
+                continue
+            refusal = (guard(root, owner, tree, run=run, rec=rec, attempt_rescue=False)
+                       or tree_refusal(tree, run, fetch=False))
+            if refusal or busy(tree) is not False:
+                rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
+                continue
+            # The delete itself is local: the files go under the lock after
+            # a re-check, and git forgets the tree by `worktree prune` after
+            # it. --force removal was needed for ignored files only; the
+            # clean status, stash and remote proof above precede both.
+            with held(state):
+                if (not real_directory(tree) or not (tree / '.git').is_file()
+                        or busy(tree) is not False):
+                    rows.append(dict(path=str(tree), bytes=0, reason='use changed or unknown'))
                     continue
                 try:
-                    size = allocated(tree)
-                except (OSError, ValueError) as error:
+                    shutil.rmtree(tree)
+                except OSError as error:
                     rows.append(dict(path=str(tree), bytes=0,
-                                     reason=f'allocation refused: {type(error).__name__}: {error}'))
+                                     reason=f'removal refused: {type(error).__name__}'))
                     continue
-                # --force is needed for ignored files only. No branch deletion;
-                # clean status, stash and remote proof above precede it.
-                common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-                if common.returncode or not common.stdout.strip():
-                    rows.append(dict(path=str(tree), bytes=0, reason='common repository unknown'))
-                    continue
-                refusal = (guard(root, owner, tree, run=run, rec=rec, attempt_rescue=False)
-                           or tree_refusal(tree, run, fetch=False))
-                if refusal or busy(tree) is not False:
-                    rows.append(dict(path=str(tree), bytes=0, reason=refusal or 'use changed or unknown'))
-                    continue
-                result = run('-C', tree, 'worktree', 'remove', '--force', str(tree))
-                if result.returncode or tree.exists():
-                    rows.append(dict(path=str(tree), bytes=0, reason='git removal refused'))
-                    continue
-                retire(root, owner, tree)
-                run('--git-dir', common.stdout.strip(), 'worktree', 'prune')
-                rows.append(dict(path=str(tree), bytes=size, reason='clean remote-backed worktree'))
-        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
-            rows.append(dict(path=str(root), bytes=0, reason='cleanup unknown: ' + type(error).__name__))
-        with (state / 'events.jsonl').open('a') as receipt:
-            for row in rows:
-                receipt.write(json.dumps(dict(at=time.time(), trigger=trigger, owner=owner, **row)) + '\n')
-            receipt.flush()
-            os.fsync(receipt.fileno())
-        for row in rows:
-            log(f"cleanup {trigger}: {row['path']} bytes={row['bytes']} {row['reason']}")
-        counter = state / 'bytes.json'
-        try:
-            totals = json.loads(counter.read_text()) if counter.exists() else {}
-            totals[trigger] = int(totals.get(trigger, 0)) + sum(r['bytes'] for r in rows)
-            fd, tmp = tempfile.mkstemp(dir=state)
-            with os.fdopen(fd, 'w') as output:
-                json.dump(totals, output)
-            os.replace(tmp, counter)
-        except (OSError, ValueError, TypeError):
-            log('cleanup counter unavailable; no invented total')
+            if tree.exists():
+                rows.append(dict(path=str(tree), bytes=0, reason='removal refused'))
+                continue
+            retire(root, owner, tree)
+            run('--git-dir', common.stdout.strip(), 'worktree', 'prune')
+            rows.append(dict(path=str(tree), bytes=size, reason='clean remote-backed worktree'))
+    except LockBusy as error:
+        rows.append(dict(path=str(root), bytes=0, reason='cleanup refused: ' + str(error)))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        rows.append(dict(path=str(root), bytes=0, reason='cleanup unknown: ' + type(error).__name__))
+    for row in rows:
+        log(f"cleanup {trigger}: {row['path']} bytes={row['bytes']} {row['reason']}")
+    try:
+        with held(state):
+            with (state / 'events.jsonl').open('a') as receipt:
+                for row in rows:
+                    receipt.write(json.dumps(dict(at=time.time(), trigger=trigger, owner=owner, **row)) + '\n')
+                receipt.flush()
+                os.fsync(receipt.fileno())
+            counter = state / 'bytes.json'
+            try:
+                totals = json.loads(counter.read_text()) if counter.exists() else {}
+                totals[trigger] = int(totals.get(trigger, 0)) + sum(r['bytes'] for r in rows)
+                fd, tmp = tempfile.mkstemp(dir=state)
+                with os.fdopen(fd, 'w') as output:
+                    json.dump(totals, output)
+                os.replace(tmp, counter)
+            except (OSError, ValueError, TypeError):
+                log('cleanup counter unavailable; no invented total')
+    except LockBusy as error:
+        log(f'cleanup {trigger}: receipt and counter not written: {error}')
     return rows

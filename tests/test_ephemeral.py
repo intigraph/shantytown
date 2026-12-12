@@ -4733,3 +4733,43 @@ def test_spawn_reap_posts_a_receipt_on_the_job_item(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: refused)
     cli._pressure_reap(SimpleNamespace(root=tmp_path), None)   # never blocks a spawn
     assert "item receipt NOT written (RuntimeError)" in capsys.readouterr().err
+
+
+def test_spawn_above_the_floor_skips_the_reap_and_never_holds_the_cleanup_lock(tmp_path, monkeypatch):
+    # 2026-12-11 every spawn ran the ended-tree reap first and sat behind its
+    # git I/O on the cleanup lock. Above the floor a spawn must not reap at all.
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod
+    from shantytown import event_cleanup
+    from tests.test_event_cleanup import _LockProbe
+    state = tmp_path / "st"
+    primary, old = _held_worktree(tmp_path, "eph-task-old")
+    _rec(state, name="eph-task-old", state=eph.DONE, workspace=str(old), worktree_of=str(primary),
+         torn_down_at=100.0)
+    calls = []
+
+    def slow_git(*args):
+        calls.append(args)
+        time.sleep(0.2)
+        return event_cleanup.git(*args)
+    import functools
+    monkeypatch.setattr(eph, "reap_ended", functools.partial(eph.reap_ended, git=slow_git))
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda item, body: None)
+    free = {"gb": 90}
+    monkeypatch.setattr(disk_mod.shutil, "disk_usage",
+                        lambda _p: SimpleNamespace(free=free["gb"] * disk_mod.GB, total=500 * disk_mod.GB))
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    a = SimpleNamespace(root=state)
+    start = time.monotonic()
+    with _LockProbe(state) as probe:
+        assert cli._spawn_floor_reap(a, policy) == []
+    assert time.monotonic() - start < 1.0
+    assert probe.longest < 1.0 and calls == []
+    assert (old / "target").exists()
+    # Below the floor the same spawn reaps, and the hold still stays short.
+    free["gb"] = 10
+    with _LockProbe(state) as probe:
+        lines = cli._spawn_floor_reap(a, policy)
+    assert calls and not (old / "target").exists(), lines
+    assert probe.longest < 1.0, probe.longest

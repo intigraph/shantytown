@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import fcntl
 import hashlib
 import json
 import os
@@ -535,16 +534,24 @@ def lock_path(st_root) -> Path:
     return Path(st_root) / "cleanup" / "lock"
 
 
-def _rm(path: Path) -> bool:
-    """Remove a path; linked worktrees inside it are pruned from their repository."""
+def _rm(path: Path, state=None) -> bool:
+    """Remove a path; linked worktrees inside it are pruned from their repository.
+
+    The cleanup lock (bounded, pid-stamped) covers only the local removal: git
+    runs before and after it, never under it (#1211)."""
     import shutil
+    from . import event_cleanup as ec
     commons = set()
     for c in git_checkouts(path):
         if (c / ".git").is_file():
             r = git("-C", c, "rev-parse", "--path-format=absolute", "--git-common-dir")
             if r.returncode == 0 and r.stdout.strip():
                 commons.add(r.stdout.strip())
-    shutil.rmtree(path, ignore_errors=True)
+    if state is None:
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        with ec.held(state):
+            shutil.rmtree(path, ignore_errors=True)
     for common in commons:
         git("--git-dir", common, "worktree", "prune")
     return not path.exists()
@@ -566,8 +573,10 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
     lp.parent.mkdir(parents=True, exist_ok=True)
     freed = dict(build=0, whole=0)
     actions = []
-    with lp.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    from . import event_cleanup as ec
+    # Scans, git and du run outside the cleanup lock; it is held only around
+    # each local removal, bounded, so a spawn never waits behind a pass (#1211).
+    try:
         rows = scan(mount, st_root, crew=crew, now=now, pressure=pressure, workers=workers,
                     units=units)
         order = sorted(rows, key=lambda r: r.get("mtime") or 0)
@@ -588,7 +597,7 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
                     actions.append(dict(path=str(b), action="kept", reason="live or UNKNOWN"))
                     continue
                 n = du(b) or 0
-                if dry_run or _rm(b):
+                if dry_run or _rm(b, lp.parent):
                     freed["build"] += n
                     actions.append(dict(path=str(b), owner=r.get("owner"), action="build",
                                         bytes=n, dry_run=dry_run))
@@ -604,15 +613,17 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
                 actions.append(dict(path=str(path), action="kept", reason="re-check refused"))
                 continue
             n = du(path) or 0
-            if dry_run or _rm(path):
+            if dry_run or _rm(path, lp.parent):
                 freed["whole"] += n
                 actions.append(dict(path=str(path), owner=r.get("owner"), action="delete",
                                     bytes=n, dry_run=dry_run))
                 if not dry_run:
                     rec = registry_dir(st_root) / f"{_key(path)}.json"
                     rec.unlink(missing_ok=True)
-        if not dry_run:
-            _count(st_root, trigger, freed["build"] + freed["whole"])
+    except ec.LockBusy as error:
+        actions.append(dict(action="stopped", reason=f"cleanup refused: {error}"))
+    if not dry_run:
+        _count(st_root, trigger, freed["build"] + freed["whole"])
     for a in actions:
         log(json.dumps(a, sort_keys=True))
     return dict(trigger=trigger, freed=freed, actions=actions, dry_run=dry_run)
