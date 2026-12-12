@@ -1,0 +1,24 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.3)[0m
+     [2m/srv/example/worker[0m
+[2m  permissions: [0;1m[38;5;5mYOLO mode[0m
+
+
+
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m [msg-0000000000000000000a]                                                   [2m↑
+[0m  [from lead] lead -> worker: (1) the fixture pin landed and custody is
+  staged, BUT the rehearsal refused at an admission guard that was still
+  pinned to the old revision. Nothing applied. The fix PR bumps the three
+  guards; the deck is unchanged, so the rewrite still matches. The other
+  module DID change beside your handoff module. Please REVIEW the fix for
+  that half; I land at green plus your review, then stage custody and
+  apply. (2) the preserved fix was published as a separate PR,
+  cherry-picked onto the landed pin; both focused suites pass locally.
+  I land at green and then apply the registry.
+
+
+  ST-STARTUP-INBOX-COMPLETE:msg-0000000000000000000b,msg-
+  0000000000000000000c,msg-0000000000000000000d,msg-0000000000000000000a
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
