@@ -634,6 +634,8 @@ def test_main_red_job_launches_on_its_own_red_base_only(store,tmp_path,monkeypat
     assert len(launched)==1
     (job,)=eph.records(root)
     assert job['red_base_subject']=={"branch":"main","head":HEAD,"failing":["Tests"]}
+    assert job['recruit']=={"requester":"chaski","source":"chaski:main-red"}
+    assert job['request_id']==pe.parse(json.dumps(_main_red()))['event_id']
     assert "despite_red_base" not in job
 
 

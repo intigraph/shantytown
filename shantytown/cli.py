@@ -5706,6 +5706,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec["jobspec"] = bind_jobspec(policy, rec["job"], rec["harness"])
             if main_event is not None:
                 rec["main_red_event"] = pe.main_red_wire(main_event)
+                # Shared Chaski attribution: the launch authority is unchanged; the
+                # record names Chaski as the recruiter, the condition, and (as
+                # request_id, set above) the triggering event.
+                rec["recruit"] = {"requester": "chaski", "source": pe.MAIN_RED_SOURCE}
                 from datetime import datetime
                 stamp = main_event.get("red_at")
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None

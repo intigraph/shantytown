@@ -82,6 +82,10 @@ def triage_id(repo: str, pr: int, head: str, failing: list[str]) -> str:
     return hashlib.sha256(("st.ci-triage/v1\n" + key).encode()).hexdigest()
 
 
+# Attribution for a job recruited from a main-red event (recruit.source).
+MAIN_RED_SOURCE = "chaski:main-red"
+
+
 def is_main_red(ev: dict) -> bool:
     return ev.get("reason") == "main-red"
 
