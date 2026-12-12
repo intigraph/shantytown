@@ -788,7 +788,7 @@ def main(argv=None, *, root=None, policy=None) -> int:
     r.add_argument("--ttl-hours", type=float)
     r.add_argument("--mount", default=str(mount) if mount else None, required=mount is None)
     r.add_argument("--hold", default="",
-                   help="never reap until registered again without a hold, e.g. 'until aegis-4f4 closes'")
+                   help="never reap until registered again without a hold, e.g. 'until the rehearsal completes'")
     a = ap.parse_args(argv)
     if a.cmd == "register":
         ttl = ... if a.ttl_hours is None else int(a.ttl_hours * HOUR)

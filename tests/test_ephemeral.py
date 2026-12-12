@@ -1339,7 +1339,13 @@ def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
-def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
+def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output, monkeypatch):
+    # Rescue notes must work on a clean CI host without global Git identity.
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
+    monkeypatch.setenv('GIT_CONFIG_SYSTEM', '/dev/null')
+    for key in ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME',
+                'GIT_COMMITTER_EMAIL', 'EMAIL'):
+        monkeypatch.delenv(key, raising=False)
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     repo, tree = _job_tree(tmp_path, rec['name'], 'project')
     if output == 'untracked':

@@ -140,7 +140,10 @@ def archive_untracked(root, owner, tree, files, run):
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     note = json.dumps(dict(archive=str(target), sha256=digest, kept=len(kept),
                            dropped=dropped[:50]), sort_keys=True)
-    noted = run('-C', str(tree), 'notes', '--ref=rescue', 'append', '-m', note, 'HEAD')
+    # Cleanup runs unattended, including on hosts without an operator Git identity.
+    noted = run('-C', str(tree), '-c', 'user.name=shantytown',
+                '-c', 'user.email=shantytown@localhost',
+                'notes', '--ref=rescue', 'append', '-m', note, 'HEAD')
     if noted.returncode:
         raise ValueError('rescue note not written')
     for rel in files:
