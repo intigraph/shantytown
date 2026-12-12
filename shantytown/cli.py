@@ -4841,23 +4841,26 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
-        if type(receipt) is int:
-            return receipt
-        from .work_item import _comment_body
-        rows = _comments(tracker, item_id)
-        return next(index for index, row in enumerate(rows, 1)
-                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .job_evidence import comment_parts
+    from .work_item import exact
 
     def create(rec, body):
-        comment = _spawn_item_comment(a)
-        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
-        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
-        return f"{rec['item']} comments {span}"
+        tracker = _tracker(a)
+        # Some adapters silently ignore status on create, leaving work in triage.
+        if not getattr(tracker, '_supports_closed_children', False):
+            raise RuntimeError('tracker cannot create closed evidence children')
+        exact(tracker, rec['item'])
+        child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                               parent=rec['item'], description=body, status='closed',
+                               close_reason='Completed run evidence')
+        observed = exact(tracker, child.id)
+        if (child.id == rec['item'] or observed.status != 'closed'
+                or observed.description != body):
+            raise RuntimeError('report evidence readback unproven')
+        return child.id
     return create
 
 
@@ -4937,6 +4940,27 @@ def _spawn_keep_pane(a, panes, session, name):
     return path
 
 
+def _spawn_release_assignee(a, rec):
+    """aegis-dj67: an ended job must not keep its item. Clear the assignee only
+    when it still names this job, with a revision guard; never touch status.
+    Returns a problem line, or None. A failed read or write is reported, not raised:
+    an orphan assignee only costs recruitment, and the next sweep can see it."""
+    item, name = (rec or {}).get("item"), (rec or {}).get("name")
+    if not item or not name:
+        return None
+    try:
+        tracker = _tracker(a)
+        current = tracker.get(item)
+        if current is None or (getattr(current, "assignee", None) or "").strip() != name:
+            return None
+        tracker.update(item, assignee="", if_revision=current.revision)
+        if (getattr(tracker.get(item), "assignee", None) or "").strip() == name:
+            return f"{item}: assignee {name} release unproven"
+    except Exception as error:  # noqa: BLE001 - reported, never fatal to the ending
+        return f"{item}: assignee {name} release UNKNOWN ({type(error).__name__})"
+    return None
+
+
 def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
@@ -4968,7 +4992,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
         schedule(name)
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
-        return current, [lane] if lane else []
+        released = _spawn_release_assignee(a, current)
+        return current, [p for p in (lane, released) if p]
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
         from . import job_exit
         diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
@@ -4987,6 +5012,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
+    if released := _spawn_release_assignee(a, rec):
+        problems = [*problems, released]
     if drain and not detached:
         eph.account_slot_released(a.root)
     # A synchronous teardown has rewritten the ledger; hand back what it says.
