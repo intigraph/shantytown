@@ -153,67 +153,118 @@ def _tooling_receipt_proven(tree):
     return True
 
 
+def _claim(root, name, orphan):
+    """Under the ledger lock, briefly: re-read the record and mark it reaping.
+
+    The decision was made outside the lock; a record that appeared, left DONE,
+    gained a binding or is being reaped by a live process refuses."""
+    import os
+    import time
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, name)
+        if orphan:
+            if current is not None:
+                raise ValueError('ledger record appeared')
+            return
+        if current is None or current.get('state') != eph.DONE or current.get('uid_binding'):
+            raise ValueError('job state changed')
+        mark = current.get('worktree_reaping') or {}
+        if mark.get('pid') not in (None, os.getpid()) and eph._pid_alive(mark.get('pid')):
+            raise ValueError(f"reap in progress by pid {mark['pid']}")
+        current['worktree_reaping'] = dict(pid=os.getpid(), at=time.time())
+        eph.write(root, current)
+
+
+def _settle(root, name, orphan, teardown=None):
+    """Under the ledger lock, briefly: clear the mark and record the result."""
+    if orphan:
+        return
+    from . import ephemeral as eph
+    with eph.lock(root):
+        current = eph.read(root, name)
+        if current is None:
+            return
+        current.pop('worktree_reaping', None)
+        if teardown:
+            current.setdefault('worktree_teardowns', []).append(teardown)
+        eph.write(root, current)
+
+
 def reap_worktrees(root, *, pane_alive, dry_run=False):
+    """Remove ended job trees. The ledger lock is the spawn admission lock, so
+    it is held only to claim a record and to record the result: every decision,
+    rescue push, fetch, stash bundle and removal runs outside it (2026-12-12:
+    holding it across the whole pass queued spawns behind the reap)."""
     from . import ephemeral as eph
     out = []
     try:
         trees = list(dict.fromkeys(inventory()))
     except (OSError, ValueError) as error:
         return ['job worktree inventory unknown: ' + str(error)]
-    with eph.lock(root):
-        for tree in trees:
-            rec = eph.read(root, tree.name)
-            label = f'{tree.name}: orphan worktree {tree}'
-            orphan = rec is None
-            if orphan:
-                rec = {'name': tree.name}
-            if not orphan and (rec.get('state') != eph.DONE or rec.get('uid_binding')):
-                out.append(label + ': kept (live or bound job)')
+    for tree in trees:
+        rec = eph.read(root, tree.name)
+        label = f'{tree.name}: orphan worktree {tree}'
+        orphan = rec is None
+        if orphan:
+            rec = {'name': tree.name}
+        if not orphan and (rec.get('state') != eph.DONE or rec.get('uid_binding')):
+            out.append(label + ': kept (live or bound job)')
+            continue
+        claimed = False
+        try:
+            if pane_alive('st-' + tree.name) is not False:
+                raise ValueError('pane termination uncertain')
+            if (Path(root) / 'crew' / (tree.name + '.json')).exists():
+                raise ValueError('crew card present')
+            from .workspace_preservation import guard, retire
+            refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec,
+                            attempt_rescue=not dry_run)
+            if refusal:
+                raise ValueError(refusal)
+            from .stash_retention import kit_stashes, retain_stashes
+            stashes = kit_stashes(tree)
+            primary, head = inspect_tree(tree, rec)
+            if event_cleanup.in_use(tree) is not False:
+                raise ValueError('worktree in use or process state unknown')
+            if dry_run:
+                suffix = '; retain kit-only stash bundle' if stashes else ''
+                out.append(label + ': would remove (unchanged and landed' + suffix + ')')
                 continue
+            _claim(root, tree.name, orphan)
+            claimed = True
+            # Repeat source, commit and process observations before force:
+            # force is needed solely for the accepted projected job kit.
+            if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
+                raise ValueError('worktree changed or in use')
+            bundle = retain_stashes(root, tree, stashes)
+            if stashes and (kit_stashes(tree) != stashes
+                    or inspect_tree(tree, rec) != (primary, head)
+                    or event_cleanup.in_use(tree) is not False):
+                raise ValueError('worktree or stash changed after retention')
+            refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec, attempt_rescue=False)
+            if refusal:
+                raise ValueError(refusal)
+            result = event_cleanup.git('-C', primary, 'worktree', 'remove', '--force', tree)
+            if result.returncode or tree.exists():
+                raise ValueError('git removal unproved')
+            retire(root, tree.name, tree)
+            pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
+            claimed = False
+            line = label + (': removed; prune unproved' if pruned.returncode else
+                            ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             try:
-                if pane_alive('st-' + tree.name) is not False:
-                    raise ValueError('pane termination uncertain')
-                if (Path(root) / 'crew' / (tree.name + '.json')).exists():
-                    raise ValueError('crew card present')
-                from .workspace_preservation import guard, retire
-                refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec,
-                                attempt_rescue=not dry_run)
-                if refusal:
-                    raise ValueError(refusal)
-                from .stash_retention import kit_stashes, retain_stashes
-                stashes = kit_stashes(tree)
-                primary, head = inspect_tree(tree, rec)
-                if event_cleanup.in_use(tree) is not False:
-                    raise ValueError('worktree in use or process state unknown')
-                if dry_run:
-                    suffix = '; retain kit-only stash bundle' if stashes else ''
-                    out.append(label + ': would remove (unchanged and landed' + suffix + ')')
-                    continue
-                # Repeat source, commit and process observations before force:
-                # force is needed solely for the accepted projected job kit.
-                if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
-                    raise ValueError('worktree changed or in use')
-                bundle = retain_stashes(root, tree, stashes)
-                if stashes and (kit_stashes(tree) != stashes
-                        or inspect_tree(tree, rec) != (primary, head)
-                        or event_cleanup.in_use(tree) is not False):
-                    raise ValueError('worktree or stash changed after retention')
-                refusal = guard(root, tree.name, tree, run=event_cleanup.git, rec=rec, attempt_rescue=False)
-                if refusal:
-                    raise ValueError(refusal)
-                result = event_cleanup.git('-C', primary, 'worktree', 'remove', '--force', tree)
-                if result.returncode or tree.exists():
-                    raise ValueError('git removal unproved')
-                retire(root, tree.name, tree)
-                pruned = event_cleanup.git('-C', primary, 'worktree', 'prune')
-                if pruned.returncode:
-                    out.append(label + ': removed; prune unproved')
-                    continue
-                rec.setdefault('worktree_teardowns', []).append(
-                    dict(workspace=str(tree), worktree_of=str(primary), result='removed orphan'))
-                if not orphan:
-                    eph.write(root, rec)
-                out.append(label + ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                out.append(label + ': kept (' + str(error) + ')')
+                _settle(root, tree.name, orphan, None if pruned.returncode else dict(
+                    workspace=str(tree), worktree_of=str(primary), result='removed orphan'))
+            except (OSError, ValueError) as error:
+                line += f'; ledger not updated ({error})'
+            out.append(line)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            out.append(label + ': kept (' + str(error) + ')')
+        finally:
+            if claimed:
+                try:
+                    _settle(root, tree.name, orphan)
+                except (OSError, ValueError) as error:
+                    out.append(label + f': reaping mark not cleared ({error})')
     return out
