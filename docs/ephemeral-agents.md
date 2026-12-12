@@ -2341,6 +2341,35 @@ UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
 marker may be wrapped or out of the captured history), so st never resends it.
 
 
+### Ready-work events
+
+The event drain also accepts Chaski `ready-work` actions (aegis-fh6.1): one per
+ready item revision in a configured focus epic. `pr` is null, `job` is `task`,
+`item` and an integer `revision` identify the event, and `repo` is OWNER/NAME
+or null. The producer digest is SHA256 of
+`chaski.ready-work/v1\n<item>|<revision>|task`; the consumer verifies it and
+keeps a separate ledger namespace. A new item revision is a new event.
+
+The event is a hint. Before queueing anything the drain re-reads the ready set
+once per drain and applies the pool's own pick rules (recruit `skip_reason`):
+
+- superseded (never offered again): the item left the ready set, moved to a
+  newer revision, closed, carries a hold, block, park or decision label, names
+  no single repository, or its last task job reported done or merged;
+- pending (offered again until `PENDING_TTL_S`): a live job or ticket holds the
+  item, it is cooling after a drop or block, an open PR carries its id, the PR
+  list is unreadable, the pool or harness cap is full, the governor refuses, or
+  the disk floor holds;
+- an assigned item is taken only when its assignee has a local crew card with
+  no live pane; any other owner keeps it.
+
+An admitted event queues ONE pool ticket (requester `pool`, so it launches on
+the administrator's standing authority exactly like a recruit) with
+`request_id` = the event's consumer id and `recruit.source` =
+`chaski:ready-work`; the launched job keeps that `request_id`. The drain then
+comments on the item and kicks the queue drain. A failed ready read keeps every
+ready-work event pending: UNKNOWN never recruits.
+
 ### Red default-branch events
 
 The event drain also accepts Chaski `main-red` actions: `pr` is explicitly null,
