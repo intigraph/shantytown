@@ -9,6 +9,8 @@
 
 ### Bug Fixes
 
+* Under disk pressure the ended-tree sweep skips a tree whose last reap freed 0 bytes within the sweep interval, instead of re-trying every held tree on every pass; the 600 s budget and pressured-mount-first order are unchanged (aegis-xgw).
+
 * The tend reap fetches each repository once per pass, shared by the orphan walk and the ended-tree sweep, instead of once per job tree in each walk; the fetch prunes, so a branch deleted upstream no longer backs a tree's commits (aegis-xgw).
 
 * The orphan worktree walk re-tries a kept job tree at most once per sweep interval, least recently tried first, and starts no new tree after 60 s per pass (counted once it holds the ledger lock). A dry-run pass over 1038 trees went from 324 s to 84 s (aegis-xgw).

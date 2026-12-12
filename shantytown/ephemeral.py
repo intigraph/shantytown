@@ -4433,10 +4433,29 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
             break
         if rec["name"] in swept or not _ended_trees(rec):
             continue
+        if _fruitless_recently(rec, now):
+            continue
         out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
         if pressured() is None:
             break
     return out
+
+
+def _fruitless_recently(rec: dict, now: float) -> bool:
+    """Its last reap freed nothing, within SWEEP_INTERVAL_S: skip it under pressure.
+
+    MEASURED 2026-12-12 (aegis-xgw): with /srv/fleet2 under floor + headroom all
+    day, every tend pass re-tried 300-740 held trees (dirty, stashed, unpushed)
+    and each freed 0 bytes, up to the 600 s pressure budget. A held tree does
+    not become reapable within one interval; one whose keep reason changes (a
+    push, a dropped stash) is retried at the next interval. A tree with no
+    receipt, or whose last attempt freed space, is never skipped."""
+    reaps = rec.get("reaps") or []
+    last = reaps[-1] if reaps and isinstance(reaps[-1], dict) else None
+    if last is None or last.get("bytes") != 0:
+        return False
+    at = last.get("at")
+    return isinstance(at, (int, float)) and 0 <= now - at < SWEEP_INTERVAL_S
 
 
 def _device(path) -> int | None:
