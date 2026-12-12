@@ -192,3 +192,55 @@ def test_crlf_source_change_cannot_hide_in_tooling_normalization(project):
     git(tree, 'stash', 'push', '-q')
     with pytest.raises(ValueError, match='outside tooling block'):
         sr.kit_stashes(tree)
+
+
+def test_another_branchs_stash_does_not_pin_an_orphan_tree(project):
+    """The shared repository's stash list held every orphan tree of a repo
+    (2026-12-12: one lead's stash on another branch kept ~490 aegis trees)."""
+    root, primary, tree = project
+    (primary / 'source.txt').write_text('a lead keeps this on another branch\n')
+    git(primary, 'stash', 'push', '-qm', 'lead work on another branch')
+    listing = git(primary, 'stash', 'list')
+    assert listing and git(tree, 'stash', 'list') == listing  # visible from the tree
+    assert sr.kit_stashes(tree) == ()
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed') and not tree.exists()
+    assert git(primary, 'stash', 'list') == listing  # the foreign stash is untouched
+    assert not (root / 'retained-stashes').exists()
+
+
+def test_the_trees_own_source_stash_still_keeps_it_beside_a_foreign_one(project):
+    root, primary, tree = project
+    (primary / 'source.txt').write_text('foreign\n')
+    git(primary, 'stash', 'push', '-q')
+    stash(tree, source=True)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert 'kept' in result[0] and tree.exists()
+
+
+@pytest.mark.parametrize('subject, branch, head, own', [
+    ('WIP on wt/eph-task-1: abc1234 x', 'wt/eph-task-1', 'abc1234f', True),
+    ('On wt/eph-task-1: named', 'wt/eph-task-1', 'abc1234f', True),
+    ('On dearing/ycp-review: kept for a cycle', 'wt/eph-task-1', 'abc1234f', False),
+    ('WIP on wt/eph-task-10: abc1234 x', 'wt/eph-task-1', 'abc1234f', False),
+    ('WIP on (no branch): abc1234 x', '', 'abc1234ffff', True),
+    ('WIP on (no branch): 9999999 x', '', 'abc1234ffff', False),
+    ('On (no branch): named', '', 'abc1234ffff', None),
+    ('WIP on main: abc1234 x', '', 'abc1234ffff', False),
+])
+def test_stash_ownership_by_subject(subject, branch, head, own):
+    from shantytown.fleet_storage import stash_is_own
+    assert stash_is_own(subject, branch, head) is own
+
+
+def test_detached_tree_owns_the_stash_taken_on_its_head(project):
+    _, primary, tree = project
+    git(tree, 'checkout', '-q', '--detach')
+    (tree / 'source.txt').write_text('detached work\n')
+    git(tree, 'stash', 'push', '-q')
+    from shantytown.fleet_storage import own_stash
+    assert own_stash(tree) == 'stash'
+    git(primary, 'commit', '-q', '--allow-empty', '-m', 'move primary')
+    git(primary, 'checkout', '-q', '--detach')
+    git(tree, 'commit', '-q', '--allow-empty', '-m', 'move the detached tree')
+    assert own_stash(tree) == ''  # the stash names a HEAD this tree has left

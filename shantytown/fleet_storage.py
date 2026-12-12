@@ -284,27 +284,62 @@ def git(*args):
                           text=True, timeout=60)
 
 
-def own_stash(checkout: Path, run=git) -> str:
-    """Stashes live in the repository, not the worktree: `git stash list` in a
+def stash_is_own(subject: str, branch: str, head: str):
+    """True when a stash subject (`git stash list --format=%gs`) is this tree's
+    work, False when it names another branch or commit, None when it cannot
+    tell. On a branch, the subject must name that branch. Detached, git writes
+    "(no branch)" and, for an unnamed stash, the abbreviated HEAD it was taken
+    on: that must be this tree's HEAD; a named detached stash carries no commit,
+    so whose it is stays unknown."""
+    if branch:
+        return bool(re.match(rf"(WIP on|On) {re.escape(branch)}:", subject))
+    wip = re.match(r"WIP on \(no branch\): ([0-9a-f]{4,40}) ", subject + " ")
+    if wip:
+        return bool(head) and head.startswith(wip.group(1))
+    if subject.startswith("On (no branch):"):
+        return None
+    return False
+
+
+def own_stashes(checkout: Path, run=git) -> list[str]:
+    """The stash OIDs that are this checkout's own work; ValueError when unknown.
+    Stashes live in the repository, not the worktree: `git stash list` in a
     linked worktree lists every stash of the shared repo (2026-12-12: 24 quipu
-    stashes held 758 unrelated eph trees, 270G). In a linked worktree only a
-    stash whose subject names this worktree's branch is its work, and deleting
-    the tree leaves even that stash in the common repository. A primary
-    checkout (.git is a directory) owns the stash list itself."""
+    stashes held 758 unrelated eph trees, 270G; one dearing stash in the aegis
+    source repo held every orphan tree of that repo). In a linked worktree only
+    a stash stash_is_own accepts is its work, and deleting the tree leaves even
+    that stash in the common repository. A primary checkout (.git is a
+    directory) owns the whole stash list."""
+    listing = run("-C", checkout, "stash", "list", "--format=%H%x00%gs")
+    if listing.returncode:
+        raise ValueError("stash list unreadable")
+    rows = [line.split("\0", 1) for line in listing.stdout.splitlines() if line]
+    if any(len(row) != 2 for row in rows):
+        raise ValueError("stash list unparseable")
     if (checkout / ".git").is_dir():
-        r = run("-C", checkout, "stash", "list")
-        return "" if r.returncode == 0 and not r.stdout.strip() else ("stash" if r.returncode == 0 else "stash unknown")
+        return [oid for oid, _ in rows]
+    if not rows:
+        return []
     branch = run("-C", checkout, "branch", "--show-current")
-    stashes = run("-C", checkout, "stash", "list", "--format=%gs")
-    if branch.returncode or stashes.returncode:
+    head = run("-C", checkout, "rev-parse", "HEAD")
+    if branch.returncode or head.returncode:
+        raise ValueError("branch or HEAD unreadable")
+    own = []
+    for oid, subject in rows:
+        verdict = stash_is_own(subject, branch.stdout.strip(), head.stdout.strip())
+        if verdict is None:
+            raise ValueError("detached stash owner unknown")
+        if verdict:
+            own.append(oid)
+    return own
+
+
+def own_stash(checkout: Path, run=git) -> str:
+    """'' when the checkout has no stash of its own (own_stashes), else why it holds."""
+    try:
+        return "stash" if own_stashes(checkout, run) else ""
+    except ValueError:
         return "stash unknown"
-    name = branch.stdout.strip()
-    if not name:
-        return ""  # detached: no stash subject can name it
-    for subject in stashes.stdout.splitlines():
-        if re.match(rf"(WIP on|On) {re.escape(name)}:", subject):
-            return "stash"
-    return ""
 
 
 def sync_state(checkout: Path, run=git) -> str:
