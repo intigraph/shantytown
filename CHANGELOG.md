@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+* CI RED owner notices are sent before the PR-event drain spawns any job, so a slow or refused launch no longer delays them (measured 0/12 within 120 s, median 316 s, worst 3387 s); deduplication, supersession and the one retry are unchanged (aegis-fh6.6).
 * The pool fill no longer scans the ledger under the ephemeral lock: cooling reads the records once (it was O(records^2) and held the lock 23+ minutes over 3657 records), and the pick skips closed items and items whose last task job reported done or merged. Spawn-queue notices are live wakes, not stop events, and pool launches send none (aegis-dj67).
 * Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
 

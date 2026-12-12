@@ -6279,6 +6279,10 @@ def _spawn_drain_events(a) -> int:
         events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
+        # The owner's CI RED notice goes out BEFORE any spawn (aegis-fh6.6):
+        # a slow or refused launch must not delay or lose it.
+        if not _drain_ci_red_notices(a, events, before_spawn=True):
+            rc = CANNOT_TELL
         done = settled
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
@@ -6527,21 +6531,9 @@ def _spawn_drain_events(a) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
-        if not a.dry_run and (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() in ("1", "true", "yes"):
-            from . import ci_red_notify
-            try:
-                fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
-                if not isinstance(fallbacks, dict):
-                    raise ValueError("expected a repository-to-lead object")
-                ci_red_notify.drain(
-                    a.root, events, registry=_registry(a), jobs=eph.records(a.root),
-                    assignee=lambda item: _tracker(a).get(item).assignee,
-                    fallbacks=fallbacks, api_for=_lifecycle_api,
-                    deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
-                        owner, text, key, frm="pr-events"))
-            except (ValueError, OSError, RuntimeError) as error:
-                print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
-                rc = CANNOT_TELL
+        # After the spawns: retries and anything the first pass left.
+        if not _drain_ci_red_notices(a, events, before_spawn=False):
+            rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
           f"pending {counts['pending']}, expired {counts['expired']}, "
@@ -6550,6 +6542,30 @@ def _spawn_drain_events(a) -> int:
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
           f"mint-capped {counts['mint-capped']}")
     return rc
+
+
+def _drain_ci_red_notices(a, events, *, before_spawn) -> bool:
+    """Durable CI RED owner notices (aegis-za4f.25) when SHANTY_CI_RED_NOTIFY is
+    on. False when the notice state is UNKNOWN (the drain then exits 2)."""
+    from . import ephemeral as eph
+    if a.dry_run or (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() not in ("1", "true", "yes"):
+        return True
+    from . import ci_red_notify
+    try:
+        fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
+        if not isinstance(fallbacks, dict):
+            raise ValueError("expected a repository-to-lead object")
+        ci_red_notify.drain(
+            a.root, events, registry=_registry(a), jobs=eph.records(a.root),
+            assignee=lambda item: _tracker(a).get(item).assignee,
+            fallbacks=fallbacks, api_for=_lifecycle_api,
+            deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+                owner, text, key, frm="pr-events"),
+            before_spawn=before_spawn)
+    except (ValueError, OSError, RuntimeError) as error:
+        print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def _drain_main_red_stale(ev):
