@@ -244,3 +244,61 @@ def test_detached_tree_owns_the_stash_taken_on_its_head(project):
     git(primary, 'checkout', '-q', '--detach')
     git(tree, 'commit', '-q', '--allow-empty', '-m', 'move the detached tree')
     assert own_stash(tree) == ''  # the stash names a HEAD this tree has left
+
+
+def _ignored_kit(root, primary, tree, tmp_path, *, record=True):
+    """st's kit as a repository that gitignores it sees it (2026-12-12: ~860
+    orphan trees kept on exactly these paths)."""
+    import hashlib
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('.agents/\n.bobbin/\n.claude/\n.mcp.json\n.shantytown-tooling.json\n'
+                      '.work/\nunknown-output/\n')
+    skills = tmp_path / 'skills-src' / 'bobbin'
+    skills.mkdir(parents=True)
+    for harness in ('.claude', '.agents'):
+        (tree / harness / 'skills').mkdir(parents=True)
+        (tree / harness / 'skills' / 'bobbin').symlink_to(skills)
+    (tree / '.claude' / 'settings.local.json').write_text('{"settings": 1}')
+    (tree / '.mcp.json').write_text('{"mcpServers": {}}')
+    (tree / '.shantytown-tooling.json').write_text(json.dumps({'skills': {'bobbin': str(skills)}}))
+    (tree / '.bobbin').mkdir()
+    (tree / '.bobbin' / 'metrics.jsonl').write_text('{}\n')
+    (tree / '.work').mkdir()
+    (tree / '.work' / 'publication-receipt.json').write_text('{}')
+    if record:
+        eph.write(root, {'name': tree.name, 'state': eph.DONE,
+                         'kit_mcp_sha256': hashlib.sha256(b'{"mcpServers": {}}').hexdigest(),
+                         'kit_settings_sha256': hashlib.sha256(b'{"settings": 1}').hexdigest()})
+    assert git(tree, 'status', '--porcelain') == ''  # all of it is ignored
+
+
+def test_an_orphan_tree_whose_only_ignored_paths_are_the_kit_is_reaped(project, tmp_path):
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed') and not tree.exists()
+
+
+@pytest.mark.parametrize('case', ['unknown-file', 'changed-projection', 'changed-settings',
+                                  'receipt-link-mismatch', 'no-record'])
+def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, case):
+    root, primary, tree = project
+    _ignored_kit(root, primary, tree, tmp_path, record=case != 'no-record')
+    if case == 'unknown-file':
+        (tree / 'unknown-output').mkdir()
+        (tree / 'unknown-output' / 'result.bin').write_text('agent output')
+    if case == 'changed-projection':
+        from shantytown.kit_projection import fingerprint, RECEIPT
+        (tree / '.agents' / 'hooks.json').write_text('{}')
+        (tree / RECEIPT).write_text(json.dumps(
+            {'version': 1, 'files': {'.agents/hooks.json': fingerprint(tree, '.agents/hooks.json')}}))
+        (tree / '.agents' / 'hooks.json').write_text('{"changed": true}')
+    if case == 'changed-settings':
+        (tree / '.claude' / 'settings.local.json').write_text('{"settings": 2}')
+    if case == 'receipt-link-mismatch':
+        (tree / '.claude' / 'skills' / 'bobbin').unlink()
+        (tree / '.claude' / 'skills' / 'bobbin').symlink_to(tmp_path)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    reason = {'changed-projection': 'projected kit changed'}.get(
+        case, 'ignored output is not known build debris')
+    assert result[0].endswith(f'kept ({reason})') and tree.exists()
