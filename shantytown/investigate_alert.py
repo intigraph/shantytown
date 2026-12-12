@@ -1,0 +1,61 @@
+"""Pure checks on a bound alert and a protected poller observation.
+
+The caller must independently authenticate the owner and generation on each
+check. Event data alone cannot establish either. No launch or board writes.
+"""
+import calendar
+from datetime import datetime
+import hashlib
+import json
+
+from .alert_triage_job import alert_input
+from .actor_identity import IdentityError
+
+
+def episode_id(identity):
+    """Hash the bridge episode independently of item edits and poll time."""
+    alert_input(identity)
+    kind = identity['fingerprint_kind']
+    if kind != 'escalation-bridge':
+        raise IdentityError('bridge fingerprint required')
+    # Strip insignificant zeros without collapsing sub-microsecond onsets.
+    base, _, fraction = identity['onset_utc'][:-1].partition('.')
+    fraction = fraction.rstrip('0')
+    onset = base + ('.' + fraction if fraction else '') + 'Z'
+    body = json.dumps([kind, identity['fingerprint'], onset], separators=(',', ':'))
+    return hashlib.sha256(('chaski.investigate-unacked/v1\n' + body).encode()).hexdigest()
+
+
+def eligible(identity, request_id, observation, *, now_ns, interval_ns):
+    """Recheck a normalized generation at admission and again at dequeue.
+
+    Times are UTC Unix nanoseconds. The observation must describe the unique
+    active row matched across both sources. Missing negative flags are unknown.
+    """
+    if type(observation) is not dict:
+        return False
+    current = observation.get('identity')
+    try:
+        if (episode_id(identity) != request_id or episode_id(current) != request_id
+                or identity['item'] != current['item']):
+            return False
+    except IdentityError:
+        return False
+    if observation.get('sre_action') != 'investigate':
+        return False
+    if any(observation.get(k) is not True for k in
+           ('complete', 'unique', 'firing', 'ack_known', 'owner_open')):
+        return False
+    if any(observation.get(k) is not False for k in
+           ('acked', 'suppressed', 'adopted', 'test', 'canary')):
+        return False
+    seen = observation.get('observed_ns')
+    deadline = observation.get('ack_deadline_ns')
+    if any(type(t) is not int for t in (now_ns, interval_ns, seen, deadline)):
+        return False
+    base, _, fraction = identity['onset_utc'][:-1].partition('.')
+    start = calendar.timegm(datetime.fromisoformat(base).timetuple()) * 10**9
+    start += int(fraction.ljust(9, '0'))
+    # A pre-deadline observation cannot age into evidence of a missed ACK.
+    return (interval_ns > 0 and 0 <= now_ns - seen <= interval_ns
+            and start < deadline < seen)
