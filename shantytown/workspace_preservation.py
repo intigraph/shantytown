@@ -80,6 +80,83 @@ def rescue(tree, owner, run):
     return 'rescued' if result.returncode == 0 else 'rescued: verified after uncertain push'
 
 
+# D3 (aegis-wye3, dearing): at an ended job, untracked files under this size are
+# archived and every untracked file is then dropped; tracked or unpushed work
+# still blocks. The archive stays on this host (never pushed: a public remote
+# would receive bytes no identifier guard has read).
+UNTRACKED_KEEP_BYTES = 100 * 1024 * 1024
+ARCHIVE_ROOT_ENV = 'ST_RESCUE_ARCHIVE_ROOT'
+ARCHIVE_DIR = '.rescue-archives'
+ARCHIVE_TTL_S = 7 * 24 * 3600
+
+
+def untracked_only(tree, run):
+    """Untracked (not ignored) files when they are the ONLY change, else None."""
+    tracked = run('-C', str(tree), 'status', '--porcelain', '--untracked-files=no')
+    if tracked.returncode or tracked.stdout.strip():
+        return None
+    listing = run('-C', str(tree), 'ls-files', '-z', '--others', '--exclude-standard')
+    if listing.returncode:
+        return None
+    return [p for p in listing.stdout.split('\0') if p]
+
+
+def _kit(rel):
+    """st's launcher kit (provisioning output): dropped, never archived, and a
+    kit-only tree keeps its existing disposition."""
+    from .ephemeral import KIT_PATHS
+    return rel.split('/', 1)[0] in KIT_PATHS
+
+
+def archive_untracked(root, owner, tree, files, run):
+    """Tar files under UNTRACKED_KEEP_BYTES, note the archive on HEAD (local
+    notes ref), then remove every untracked file. Returns a receipt dict."""
+    import hashlib
+    import tarfile
+    tree = Path(tree)
+    # Beside the job trees, on the same storage: never the st root's disk.
+    base = Path(os.environ.get(ARCHIVE_ROOT_ENV) or (tree.parent.parent / ARCHIVE_DIR)) / owner
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        from . import fleet_storage
+        if fleet_storage.read_record(root, base) is None:
+            fleet_storage.register(root, base, owner=owner.lower(), kind='crew-scratch',
+                                   ttl_s=ARCHIVE_TTL_S, source='created')
+    except (ValueError, OSError):
+        pass  # unregistered is kept, never reaped: the safe failure
+    target = base / f'{owner}-{int(time.time())}.tar.gz'
+    kept, dropped = [], []
+    with tarfile.open(target, 'w:gz') as tar:
+        for rel in files:
+            p = tree / rel
+            if p.is_symlink() or not p.is_file():
+                dropped.append(rel)
+                continue
+            if not _kit(rel) and p.stat().st_size < UNTRACKED_KEEP_BYTES:
+                tar.add(p, arcname=rel, recursive=False)
+                kept.append(rel)
+            else:
+                dropped.append(rel)
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    note = json.dumps(dict(archive=str(target), sha256=digest, kept=len(kept),
+                           dropped=dropped[:50]), sort_keys=True)
+    # Cleanup runs unattended, including on hosts without an operator Git identity.
+    noted = run('-C', str(tree), '-c', 'user.name=shantytown',
+                '-c', 'user.email=shantytown@localhost',
+                'notes', '--ref=rescue', 'append', '-m', note, 'HEAD')
+    if noted.returncode:
+        raise ValueError('rescue note not written')
+    for rel in files:
+        p = tree / rel
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+    for folder in sorted({(tree / rel).parent for rel in files}, key=lambda d: -len(d.parts)):
+        while folder != tree and folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+            folder = folder.parent
+    return dict(archive=str(target), sha256=digest, kept=len(kept), dropped=len(dropped))
+
+
 def guard(root, owner, tree, *, run, rec=None, attempt_rescue=True, release=False):
     """Serialize rescue attempts and retain the path if receipts cannot be saved.
 
@@ -136,6 +213,17 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
             # commits; a fresh observation, not the push's word, must then
             # show nothing dirty, stashed or unpushed before the tree may go.
             if release and row['rescue'].startswith('rescued'):
+                observed = inspect(tree, run)
+                row.update(observed)
+                reason = ', '.join(key for key, present in observed.items() if present)
+                row['released'] = not reason
+        if (reason and release and attempt_rescue and observed['dirty']
+                and not observed['unpushed'] and not observed['stashes']):
+            files = untracked_only(tree, run)
+            # A link among them is never followed or removed: the tree stays.
+            if (files and not any((tree / f).is_symlink() for f in files)
+                    and any(not _kit(f) for f in files)):
+                row['untracked_archive'] = archive_untracked(root, owner, tree, files, run)
                 observed = inspect(tree, run)
                 row.update(observed)
                 reason = ', '.join(key for key, present in observed.items() if present)

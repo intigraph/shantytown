@@ -369,7 +369,11 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 if listing.returncode or not entry or '\nlocked' in entry:
                     rows.append(dict(path=str(tree), bytes=0, reason='unregistered or locked worktree'))
                     continue
-                refusal = guard(root, owner, tree, run=run, rec=rec, release=trigger in ENDED)
+                # Inside a failed job's diagnosis window nothing is released
+                # (D3 would archive and drop its untracked evidence early).
+                released = trigger in ENDED and (retain_until is None
+                                                 or time.time() >= retain_until)
+                refusal = guard(root, owner, tree, run=run, rec=rec, release=released)
                 if not refusal and retain_until is not None and time.time() < retain_until:
                     # A failed or blocked job's tree stays for diagnosis;
                     # its caches do not, and the hold is not a refusal.

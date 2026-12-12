@@ -1339,7 +1339,13 @@ def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
-def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
+def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output, monkeypatch):
+    # Rescue notes must work on a clean CI host without global Git identity.
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
+    monkeypatch.setenv('GIT_CONFIG_SYSTEM', '/dev/null')
+    for key in ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME',
+                'GIT_COMMITTER_EMAIL', 'EMAIL'):
+        monkeypatch.delenv(key, raising=False)
     rec = _rec(tmp_path, name='eph-task-abcdef', state=eph.LIVE)
     repo, tree = _job_tree(tmp_path, rec['name'], 'project')
     if output == 'untracked':
@@ -1363,6 +1369,14 @@ def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output):
         rescued = subprocess.run(['git', '-C', str(repo), 'ls-remote', '--heads', 'origin',
                                   'wt/rescue/' + rec['name']], check=True, capture_output=True, text=True)
         assert rescued.stdout.split()[0] == head
+        return
+    if output == 'untracked':
+        # D3 (aegis-wye3): an ended job's untracked files are archived beside
+        # the job trees, noted on HEAD, and dropped; then the tree goes.
+        assert done['worktree_teardowns'][0]['result'] == 'removed'
+        note = subprocess.run(['git', '-C', str(repo), 'notes', '--ref=rescue', 'show', head],
+                              check=True, capture_output=True, text=True).stdout
+        assert json.loads(note)['kept'] == 1
         return
     assert tree.is_dir()
     assert done['worktree_teardowns'][0]['result'].startswith('kept (')
