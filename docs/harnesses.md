@@ -649,10 +649,15 @@ The TUI and the daemon run different packages. The pane's TUI runs the role's
 and owns the model list, runs the shared daemon package's `current`. Upgrading
 only the standalone package therefore upgrades only the client. Before
 `remote-control start`, the readiness wrapper therefore carries the shared
-daemon package forward to the role's standalone release. Under the native
-installer lock, it copies that release into the shared `releases/`, verifies the
-copy by manifest and repoints `current`. Copying a new release and hashing both
-trees can delay launch. Concurrent upgrades wait up to 60 seconds for the lock.
+daemon package forward to the role's standalone release. It refuses a standalone
+release that is not a user-owned directory or that sits on tmpfs or ramfs. It
+copies that release into a private staging directory beside the package and
+verifies the copy by manifest without holding the native installer lock, because
+copying and hashing a release can take seconds. It takes the lock only to
+recheck the selected release, rename the verified copy into the shared
+`releases/` and repoint `current`. Provisioning and upgrades that find the lock
+held wait up to 60 seconds for it before refusing, so a card launched during
+another card's upgrade waits for it to finish.
 The upgrade only moves forward. A
 role whose standalone is older never downgrades the package shared with other
 roles. An existing release of the same name with different bytes is refused and

@@ -288,3 +288,68 @@ def test_crew_reports_unknown_when_role_lookup_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(harness.CodexHarness, "_remote_control", staticmethod(unavailable))
     row, = release.crew_drift(tmp_path, cards, proc)
     assert "Remote Control configuration UNKNOWN" in row.line()
+
+
+def test_upgrade_copies_and_verifies_outside_the_install_lock(tmp_path, monkeypatch):
+    # Copying and hashing a full release under install.lock made a concurrent
+    # card launch, which takes the same lock to provision, refuse to start.
+    standalone, durable = _packages(tmp_path)
+    _release(standalone, "0.177.3-x", b"new")
+    _select(standalone, "0.177.3-x")
+    lock = durable / "install.lock"
+    lock.touch()
+    held = []
+    real_copytree = release.shutil.copytree
+    real_manifest = release._manifest
+
+    def free():
+        with open(lock, "a+b") as contender:
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(contender, fcntl.LOCK_UN)
+            return True
+
+    def copytree(*args, **kwargs):
+        held.append(not free())
+        return real_copytree(*args, **kwargs)
+
+    def manifest(path):
+        held.append(not free())
+        return real_manifest(path)
+
+    monkeypatch.setattr(release.shutil, "copytree", copytree)
+    monkeypatch.setattr(release, "_manifest", manifest)
+    assert "0.161.0 -> 0.177.3" in release.upgrade_daemon(standalone, durable)
+    # copytree recurses into subdirectories, so count is not fixed.
+    assert len(held) >= 3 and not any(held)
+    assert os.readlink(durable / "current") == "releases/0.177.3-x"
+    assert not [p for p in durable.iterdir() if p.name.startswith(".")]
+
+
+def test_upgrade_reuses_a_verified_existing_release_without_copying(tmp_path, monkeypatch):
+    standalone, durable = _packages(tmp_path)
+    _release(standalone, "0.177.3-x", b"new")
+    _select(standalone, "0.177.3-x")
+    _release(durable, "0.177.3-x", b"new")
+
+    def no_copy(*args, **kwargs):
+        raise AssertionError("an identical release must not be copied again")
+
+    monkeypatch.setattr(release.shutil, "copytree", no_copy)
+    assert "0.161.0 -> 0.177.3" in release.upgrade_daemon(standalone, durable)
+    assert os.readlink(durable / "current") == "releases/0.177.3-x"
+
+
+def test_upgrade_refuses_a_ram_backed_standalone_source(tmp_path, monkeypatch):
+    from shantytown import codex_packages
+    standalone, durable = _packages(tmp_path)
+    _release(standalone, "0.177.3-x", b"new")
+    _select(standalone, "0.177.3-x")
+    monkeypatch.setattr(release.sys, "platform", "linux")
+    monkeypatch.setattr(codex_packages, "filesystem", lambda path: "tmpfs")
+    with pytest.raises(RuntimeError, match="RAM-backed"):
+        release.upgrade_daemon(standalone, durable)
+    assert os.readlink(durable / "current") == "releases/0.161.0-x"
+    assert not (durable / "releases" / "0.177.3-x").exists()
