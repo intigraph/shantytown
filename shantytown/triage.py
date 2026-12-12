@@ -360,8 +360,32 @@ def codex_composer(screen: str) -> str | None:
                 elif mode == '1':
                     bold = True
         if bold:
-            return '\n'.join(lines[start:footer]).rstrip()
+            return '\n'.join(lines[start:codex_body_end(lines, start, footer)]).rstrip()
     return None
+
+
+# A row that is nothing but box-drawing rule: Codex frame chrome, not input.
+_CODEX_RULE = re.compile(r'\s*─{20,}\s*')
+
+
+def codex_body_end(lines, start: int, footer: int) -> int:
+    """End of the composer body: drop the frame rows between it and the footer.
+
+    Codex 0.177.1 frames the composer with a full-width grey `────` rule
+    above AND below. The slice ran from the prompt to the footer, so the
+    lower rule came along as undimmed text and the bare placeholder
+    "› Ask Codex to do anything" read as QUEUED: every Codex crew pane was
+    refused by st go and inbox. Only TRAILING rule/blank rows are dropped,
+    never interior ones, so a typed body containing a rule line still shows
+    whatever follows it.
+    """
+    end = footer
+    while end > start + 1:
+        plain = strip_attrs(lines[end - 1])
+        if plain.strip() and not _CODEX_RULE.fullmatch(plain):
+            break
+        end -= 1
+    return end
 
 
 def _input_lines(screen):
