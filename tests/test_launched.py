@@ -166,3 +166,48 @@ def test_the_stamp_on_disk_is_readable_json(tmp_path):
     d = json.loads((tmp_path / "launched" / "kelly.json").read_text())
     assert d["settings"] == str(s)
     assert len(d["sha256"]) == 64
+
+
+def test_codex_spawn_swap_and_reap_keep_exact_launch_snapshot(tmp_path):
+    from shantytown import codex
+
+    path = tmp_path / "config.toml"
+    launches = FilesLaunches(tmp_path / "launched")
+    base = 'model = "test"\n'
+    first = "/work/repo-wt/eph-task-597ada"
+    other = "/pool/repo-abc-wt/eph-review-robin-2"
+    spawned = codex.trust_projects(base, [first])
+    path.write_text(base)
+    launches.record("worker", path)
+    path.write_text(spawned)
+    assert launches.verdict("worker") == CURRENT
+
+    launches.record("worker", path)
+    path.write_text(codex.trust_projects(codex.untrust_projects(spawned, [first]), [other]))
+    assert launches.verdict("worker") == CURRENT
+    path.write_text(base)
+    assert launches.verdict("worker") == CURRENT
+    assert launches.snapshot("worker") == spawned.encode()
+    (launches.root / "worker.snapshot").write_text(base)
+    assert launches.verdict("worker") == STALE
+
+
+def test_codex_worktree_churn_cannot_mask_settings_drift(tmp_path):
+    from shantytown import codex
+
+    path = tmp_path / "config.toml"
+    launches = FilesLaunches(tmp_path / "launched")
+    base = '[hooks]\nstop = "old"\n'
+    path.write_text(base)
+    launches.record("worker", path)
+    spawned = codex.trust_projects(base, ["/work/repo-wt/eph-task-597ada"])
+    for changed in (
+        spawned.replace("old", "new"),
+        spawned + 'extra = true\n',
+        spawned.replace('"trusted"', '"untrusted"'),
+        spawned.replace("eph-task-597ada", "worker"),
+        spawned.replace("repo-wt", "projects"),
+        spawned + "[broken",
+    ):
+        path.write_text(changed)
+        assert launches.verdict("worker") == STALE, changed
