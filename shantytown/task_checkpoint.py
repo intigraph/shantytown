@@ -79,7 +79,9 @@ def final_metadata(rec, head, summary):
     base = rec.get('worktree_base_sha')
     span = f'{base}..{head}' if base else head
     subjects = preflight.git(ws, 'log', '--format=%s', '-n', '50', span).splitlines()
-    title = next((line.strip() for line in subjects if CONVENTIONAL.fullmatch(line.strip())), '')
+    # A copied checkpoint title passes lint but says nothing about the change.
+    title = next((subject for subject in map(str.strip, subjects)
+                  if subject != WIP_TITLE and CONVENTIONAL.fullmatch(subject)), '')
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')

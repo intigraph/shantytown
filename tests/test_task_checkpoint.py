@@ -278,6 +278,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         # The matrix's public Forgejo rows are a deployment-declared public repository.
         publication_public_forgejo_repos=(rec['repo'].lower(),)))
     content = {'inventory': 'changed', 'clean': 'changed', 'tracker': 'example-ticket',
+               'digest': 'value ' + 'ab' * 32,
                'secret': 'gh' + 'p_' + 'A' * 30}[payload]
     (ws / 'module.py').write_text(content + '\n')
     if payload == 'inventory':
@@ -381,6 +382,9 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
     monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    denied = (visibility == 'unknown' or payload == 'secret'
+              or (visibility == 'public' and payload in ('tracker', 'digest')))
+
     def publish():
         if ending:
             # Non-DONE endings keep the WIP draft; the DONE rows finalize it.
@@ -389,12 +393,11 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
                                    persist_event=lambda *a: None, comment=lambda *a: None,
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == verdict
-            if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
+            if fault in (None, 'existing') and not denied:
                 assert result['end_publication']['state'] == 'published', result['end_publication']
             return result
         return checkpoint.publish(rec, head, api=cli._publication_api(rec))
 
-    denied = visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')
     if fault not in (None, 'existing') or denied:
         if ending:
             result = publish()
@@ -453,6 +456,7 @@ def test_ending_adapter_construction_failure_still_records_result_and_teardown(s
 @pytest.mark.parametrize('ending', [False, True])
 @pytest.mark.parametrize('visibility,payload', [
     ('public', 'tracker'), ('internal', 'tracker'), ('private', 'tracker'),
+    ('public', 'digest'), ('internal', 'digest'), ('private', 'digest'),
     ('public', 'secret'), ('private', 'secret'), ('internal', 'secret'),
     ('unknown', 'clean'), ('public', 'clean'), ('public', 'inventory'),
 ])
@@ -629,6 +633,14 @@ def test_done_uses_jobs_conventional_subject_below_the_snapshot_commit(source):
     (ws / 'module.py').write_text('leftover\n')
     head = checkpoint.snapshot(rec)
     assert git(ws, 'log', '-1', '--format=%s') == 'wip(task): preserve unfinished source changes'
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == 'fix(module): finish the change'
+
+
+def test_done_skips_lint_valid_checkpoint_subject(source):
+    _, ws, rec = source
+    git(ws, 'commit', '--allow-empty', '-qm', 'fix(module): finish the change')
+    git(ws, 'commit', '--allow-empty', '-qm', checkpoint.WIP_TITLE)
+    head = git(ws, 'rev-parse', 'HEAD')
     assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == 'fix(module): finish the change'
 
 

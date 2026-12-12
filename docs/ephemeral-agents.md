@@ -2733,10 +2733,10 @@ the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
 A `done` ending finalizes instead of leaving a WIP draft. The title is the newest
-conventional `type(scope): summary` subject the job committed since its base, so
-the automatic `wip(task)` snapshot commit on top of a finished change does not hide
-it; a job with no conventional subject refuses with that reason rather than
-inventing a title. The body is the result summary. Instead of refusing, the public
+conventional `type(scope): summary` subject the job committed since its base.
+Selection skips automatic `wip(task)` snapshots and the checkpoint placeholder
+even if a commit copies its lint-valid title. With no qualifying subject,
+finalization refuses and records the reason. The body is the result summary. Instead of refusing, the public
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
