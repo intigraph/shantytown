@@ -72,13 +72,18 @@ MAX_REVIEW_ROUNDS = 3
 # fh6 attribution: the Chaski condition a PR event's job is recorded under.
 # Only conditions listed here are attributed; other PR jobs keep no source.
 RECRUIT_SOURCES = {("task", "ci-red"): "chaski:pr-ci-red"}
-RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values())
+MAIN_RED_SOURCE = "chaski:main-red"
+RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
 
 
 def recruit_source(ev: dict) -> str | None:
-    """`chaski:<condition>` for a PR event the fh6 contract attributes, else None."""
-    if is_main_red(ev) or is_thread(ev):
+    """`chaski:<condition>` for an event the fh6 contract attributes, else None.
+    A main-red event recruits its fix job under `chaski:main-red`; thread events
+    and other PR jobs carry no source."""
+    if is_thread(ev):
         return None
+    if is_main_red(ev):
+        return MAIN_RED_SOURCE
     return RECRUIT_SOURCES.get((ev.get("job"), ev.get("reason")))
 
 
