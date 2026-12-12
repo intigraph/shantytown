@@ -334,7 +334,7 @@ def codex_composer(screen: str) -> str | None:
     footers = [i for i in range(tail_start, len(lines))
                if re.search(r'\b(?:GPT-[\w.-]+|gpt-[\w.-]+|codex)\b', strip_attrs(lines[i]))]
     if not footers:
-        return None
+        return _codex_footerless_composer(lines)
     footer = footers[-1]
     # The model label can be several words ("GPT-6.1 Terra default"). An
     # 80-column job pane shows the warnings row instead of "? for shortcuts",
@@ -349,23 +349,52 @@ def codex_composer(screen: str) -> str | None:
                for row in lines[footer + 1:]):
         return None
     for start in range(footer - 1, max(-1, len(lines) - 81), -1):
-        raw = lines[start]
-        if not strip_attrs(raw).lstrip().startswith('›'):
-            continue
-        bold = False
-        for match in _SGR.finditer(raw[:raw.index('›')]):
-            for mode in _sgr_modes(match.group(1)):
-                if mode in {'0', '', '22'}:
-                    bold = False
-                elif mode == '1':
-                    bold = True
-        if bold:
+        if _bold_codex_prompt(lines[start]):
             return '\n'.join(lines[start:codex_body_end(lines, start, footer)]).rstrip()
     return None
 
 
 # A row that is nothing but box-drawing rule: Codex frame chrome, not input.
 _CODEX_RULE = re.compile(r'\s*─{20,}\s*')
+
+
+def _bold_codex_prompt(raw: str) -> bool:
+    """Is this row's `›` the bold glyph Codex paints on its live composer?"""
+    plain = strip_attrs(raw)
+    if not plain.lstrip().startswith('›'):
+        return False
+    bold = False
+    for match in _SGR.finditer(raw[:raw.index('›')]):
+        for mode in _sgr_modes(match.group(1)):
+            if mode in {'0', '', '22'}:
+                bold = False
+            elif mode == '1':
+                bold = True
+    return bold
+
+
+def _codex_footerless_composer(lines) -> str | None:
+    """The rule-framed composer when Codex has dropped its footer.
+
+    A held prompt taller than the pane leaves Codex 0.177 no room for the
+    model/shortcuts footer: the screen ends on the composer's lower grey rule.
+    A crew startup prompt sat unsubmitted that way for an hour while
+    `st agent input --show` printed NO-BOX, because the reader anchored only on
+    the footer. Without it, require the whole frame instead: the last row is a
+    rule, and the nearest bold `›` above it sits directly under another rule.
+    A bare rule, or a prompt glyph without the upper rule, stays NO-BOX.
+    """
+    if not lines or not _CODEX_RULE.fullmatch(strip_attrs(lines[-1])):
+        return None
+    bottom = len(lines) - 1
+    for start in range(bottom - 1, max(0, bottom - 81), -1):
+        if not strip_attrs(lines[start]).lstrip().startswith('›'):
+            continue
+        if not (_bold_codex_prompt(lines[start])
+                and _CODEX_RULE.fullmatch(strip_attrs(lines[start - 1]))):
+            return None
+        return '\n'.join(lines[start:codex_body_end(lines, start, len(lines))]).rstrip()
+    return None
 
 
 def codex_body_end(lines, start: int, footer: int) -> int:
