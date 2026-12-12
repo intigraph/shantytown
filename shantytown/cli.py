@@ -5222,7 +5222,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
             from .publication_receipt import submit
-            receipt = {k: v for k, v in result.items() if k not in ("metadata", "metadata_refused")}
+            receipt = {k: v for k, v in result.items() if k not in ("metadata", "metadata_refused", "redacted")}
             result["publication_record"] = submit(a.root, me, receipt, rec["workspace"])
             print(json.dumps(result))
             return OK

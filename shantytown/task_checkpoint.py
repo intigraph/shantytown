@@ -54,7 +54,9 @@ def snapshot(rec, *, git=eph._git):
     return read('rev-parse', 'HEAD').strip()
 
 
-WIP_TITLE = 'wip(task): preserve source progress'
+# The placeholder must itself pass the PR title lint: a checkpoint whose final
+# metadata never landed used to red every CI job with a 'wip' type.
+WIP_TITLE = 'chore(task): preserve source progress'
 WIP_BODY = 'Work in progress. Focused checks and remaining validation are recorded separately.'
 # Conventional Commits types. 'wip' is deliberately absent: the snapshot commit
 # is a recovery marker, and a DONE PR carrying it fails every title check.
@@ -67,12 +69,17 @@ def final_metadata(rec, head, summary):
 
     DONE jobs whose own --publish never landed ended as WIP drafts that no title
     check accepts, so CI never ran and each PR needed a hand retitle. Refuse
-    rather than invent a title: the head subject is what the author chose.
+    rather than invent a title: the newest conventional subject the job itself
+    committed is what the author chose. The automatic snapshot commit on top of
+    a finished change must not hide that subject and strand the WIP draft.
     """
     ws = rec.get('workspace')
     if not ws or preflight.git(ws, 'rev-parse', 'HEAD') != head:
         raise eph.Refused('checkpoint HEAD differs from tested commit')
-    title = preflight.git(ws, 'log', '-1', '--format=%s', head).strip()
+    base = rec.get('worktree_base_sha')
+    span = f'{base}..{head}' if base else head
+    subjects = preflight.git(ws, 'log', '--format=%s', '-n', '50', span).splitlines()
+    title = next((line.strip() for line in subjects if CONVENTIONAL.fullmatch(line.strip())), '')
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')
@@ -85,6 +92,27 @@ def final_metadata(rec, head, summary):
 METADATA_BODY_MAX = 60000
 
 
+def _sanitize(api, repo, forge, fields):
+    """Redact guarded tokens from the job's own metadata instead of refusing it.
+
+    Two finished jobs stayed WIP drafts because their summaries named tracker
+    items; the guard refused, the placeholder title stayed, and CI went red.
+    Credentials, digests and configured classes are still never published:
+    they are replaced, and the redacted text is re-scanned before any write."""
+    from . import publication_text
+    try:
+        public = publication_text.public_target(api, repo, forge=forge)
+        fields, removed = publication_text.redact(
+            fields, item_exists=publication_text.item_checker(), public=public)
+    except publication_text.Refused as error:
+        raise eph.Refused(str(error)) from None
+    values = dict(fields)
+    title = values.get('PR title')
+    if title is not None and not CONVENTIONAL.fullmatch(title):
+        raise eph.Refused('PR title is not conventional after redaction')
+    return values, public, sorted({kind for _, kind in removed})
+
+
 def update_metadata(rec, receipt, title, body, *, api):
     """Set the job's own PR title and/or body after a verified publication.
 
@@ -95,7 +123,7 @@ def update_metadata(rec, receipt, title, body, *, api):
     public-text guard, the item trailer, the head still being the published
     head, and a read-back. It never changes draft state; a DONE ending still
     finalizes."""
-    from . import publication_text, task_publication
+    from . import task_publication
     if title is None and body is None:
         return receipt
     if title is not None and not CONVENTIONAL.fullmatch(title):
@@ -104,11 +132,8 @@ def update_metadata(rec, receipt, title, body, *, api):
         raise eph.Refused('PR body must be nonempty and at most 60000 bytes')
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
     fields = [(name, value) for name, value in (('PR title', title), ('PR body', body)) if value is not None]
-    try:
-        public = publication_text.public_target(api, repo, forge=forge)
-        publication_text.scan(fields, item_exists=publication_text.item_checker(), public=public)
-    except publication_text.Refused as error:
-        raise eph.Refused(str(error)) from None
+    values, public, redacted = _sanitize(api, repo, forge, fields)
+    title, body = values.get('PR title'), values.get('PR body')
     patch = {}
     if title is not None:
         patch['title'] = title
@@ -131,7 +156,7 @@ def update_metadata(rec, receipt, title, body, *, api):
     if ('title' in patch and info.get('title') != patch['title']
             or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
-    return {**receipt, 'metadata': sorted(patch)}
+    return {**receipt, 'metadata': sorted(patch), **({'redacted': redacted} if redacted else {})}
 
 
 def finalize(rec, receipt, title, body, *, api):
@@ -141,14 +166,10 @@ def finalize(rec, receipt, title, body, *, api):
     title failed them. The PATCH emits `edited` and markPullRequestReadyForReview
     emits `ready_for_review`; CI workflows must listen on both to see the final title.
     """
-    from . import publication_text, task_publication
+    from . import task_publication
     repo, pr, forge = rec['repo'], receipt['pr'], rec.get('forge', 'github')
-    try:
-        public = publication_text.public_target(api, repo, forge=forge)
-        publication_text.scan([('PR title', title), ('PR body', body)],
-                              item_exists=publication_text.item_checker(), public=public)
-    except publication_text.Refused as error:
-        raise eph.Refused(str(error)) from None
+    values, public, redacted = _sanitize(api, repo, forge, [('PR title', title), ('PR body', body)])
+    title, body = values['PR title'], values['PR body']
     try:
         body += preflight.item_trailer(body, rec['item'], public)
     except preflight.Refused as error:
@@ -173,7 +194,7 @@ def finalize(rec, receipt, title, body, *, api):
     info = bound(api(path))
     if info.get('title') != title or info.get('draft') or (info.get('body') or '').strip() != body.strip():
         raise eph.Refused('final publication read-back UNKNOWN; inspect the PR before retrying')
-    return {**receipt, 'final': True}
+    return {**receipt, 'final': True, **({'redacted': redacted} if redacted else {})}
 
 
 def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
@@ -212,6 +233,11 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
     branch = preflight.git(ws, 'symbolic-ref', '--short', 'HEAD')
     if branch != f"wt/{rec['name']}":
         raise eph.Refused('checkpoint source branch differs from job binding')
+    redacted = []
+    if final:
+        values, _, redacted = _sanitize(api, rec['repo'], rec.get('forge', 'github'),
+                                        [('PR title', title), ('PR body', body)])
+        title, body = values['PR title'], values['PR body']
     result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
                            create=True, draft=not final, api=api)
     info = api(f"repos/{rec['repo']}/pulls/{result['number']}")
@@ -220,6 +246,8 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
     if binding['head'] != head or binding['branch'] != branch:
         raise eph.Refused('draft publication read-back UNKNOWN')
     receipt = {**binding, 'verified': True, 'url': result['created']}
+    if redacted:
+        receipt['redacted'] = redacted
     return {**receipt, 'final': True} if final else receipt
 
 
@@ -258,6 +286,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
             if receipt.get('final'):
                 outcome['final'] = True
+            if receipt.get('redacted'):
+                outcome['redacted'] = receipt['redacted']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
     rec['end_publication'] = outcome
