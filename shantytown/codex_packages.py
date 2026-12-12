@@ -92,6 +92,30 @@ def native_install_lock(durable: Path):
         yield lock
 
 
+# A launch that finds install.lock held waits this long before refusing. The
+# lock is held by the native updater and by upgrade_daemon's repoint; with
+# LOCK_NB alone, a card launched while another card carried the shared daemon
+# forward refused provisioning, and its chained bootstrap never started.
+LOCK_WAIT_S = 60.0
+
+
+def acquire_install_lock(lock, wait: float | None = None) -> None:
+    """Take the native install lock, waiting up to ``wait`` seconds.
+
+    Raises BlockingIOError when the lock stays busy, as a bare LOCK_NB does,
+    so callers that preserve state on contention keep their contract.
+    """
+    deadline = time.monotonic() + (LOCK_WAIT_S if wait is None else wait)
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
 def _stabilize_current(durable: Path) -> None:
     """Retain the updater's selected release without retaining its runtime alias."""
     current = durable / "current"
@@ -100,7 +124,7 @@ def _stabilize_current(durable: Path) -> None:
             raise RuntimeError("daemon current must be a release symlink")
         return  # a fresh package has not been installed yet
     with native_install_lock(durable) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire_install_lock(lock)
         before = current.lstat()
         root = durable.resolve(strict=True)
         releases = root / "releases"

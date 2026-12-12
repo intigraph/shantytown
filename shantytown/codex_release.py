@@ -17,13 +17,13 @@ launch carry the shared daemon package forward to the role's release, and lets
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
 import shutil
+import stat
+import sys
 import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -149,10 +149,15 @@ def upgrade_daemon(standalone: Path, durable: Path, *, wait: float = LOCK_WAIT_S
     that are ahead of it. Running daemons are untouched: the change reaches a
     card at its next daemon start, and ``st crew`` names the ones still behind.
 
-    Holds the native ``install.lock`` for the copy and the repoint, so the
-    Codex updater and a concurrent launch never see a half-installed release.
-    An existing release directory with different bytes is refused, never
-    overwritten; nothing is deleted. Returns a one-line account of what it did.
+    The copy and its integrity check run OUTSIDE the native ``install.lock``,
+    in a private staging directory on the package filesystem; the lock is held
+    only to recheck, rename the verified release into place and repoint
+    ``current``. Copying and hashing a ~330 MiB release under the lock made a
+    concurrent card launch, whose provisioning takes the same lock, refuse.
+    The Codex updater and a concurrent launch still never see a half-installed
+    release. An existing release directory with different bytes is refused,
+    never overwritten; nothing is deleted. Returns a one-line account of what
+    it did.
     """
     source = selected(standalone)
     wanted = release_version(source) if source is not None else None
@@ -161,48 +166,78 @@ def upgrade_daemon(standalone: Path, durable: Path, *, wait: float = LOCK_WAIT_S
     have = selected_version(durable)
     if key(have) is not None and key(have) >= key(wanted):
         return f"daemon package {have} is current for standalone {wanted}"
-    from .codex_packages import native_install_lock
-    with native_install_lock(durable) as lock:
-        deadline = time.monotonic() + wait
-        while True:
+    _source_custody(source)
+    from .codex_packages import acquire_install_lock, native_install_lock
+    releases = durable / "releases"
+    if releases.is_symlink():
+        raise RuntimeError("daemon releases must be a real directory")
+    target = releases / source.name
+    expected = _manifest(source)
+    verified = False
+    if target.exists() or target.is_symlink():
+        _same_release(target, expected, source.name)
+        verified = True
+    stage = Path(tempfile.mkdtemp(prefix=".release-", dir=durable))
+    try:
+        copied = stage / source.name
+        if not verified:
+            shutil.copytree(source, copied, symlinks=True)
+            if _manifest(copied) != expected:
+                raise RuntimeError("daemon release copy integrity is UNKNOWN; "
+                                   "daemon package unchanged")
+        with native_install_lock(durable) as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+                acquire_install_lock(lock, wait)
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("daemon install.lock stayed busy; daemon package unchanged")
-                time.sleep(0.5)
-        # Another launch may have upgraded it while this one waited.
-        have = selected_version(durable)
-        if key(have) is not None and key(have) >= key(wanted):
-            return f"daemon package {have} is current for standalone {wanted}"
-        releases = durable / "releases"
-        if releases.is_symlink():
-            raise RuntimeError("daemon releases must be a real directory")
-        releases.mkdir(mode=0o700, exist_ok=True)
-        expected = _manifest(source)
-        target = releases / source.name
-        if target.exists() or target.is_symlink():
-            if target.is_symlink() or _manifest(target) != expected:
-                raise RuntimeError(f"daemon release {source.name} exists with different "
-                                   "contents; preserved, daemon package unchanged")
-        else:
-            stage = Path(tempfile.mkdtemp(prefix=".release-", dir=durable))
-            try:
-                copied = stage / source.name
-                shutil.copytree(source, copied, symlinks=True)
-                if _manifest(copied) != expected:
-                    raise RuntimeError("daemon release copy integrity is UNKNOWN; "
-                                       "daemon package unchanged")
+                raise RuntimeError("daemon install.lock stayed busy; "
+                                   "daemon package unchanged") from None
+            # Another launch may have upgraded it while this one copied or waited.
+            have = selected_version(durable)
+            if key(have) is not None and key(have) >= key(wanted):
+                return f"daemon package {have} is current for standalone {wanted}"
+            if releases.is_symlink():
+                raise RuntimeError("daemon releases must be a real directory")
+            releases.mkdir(mode=0o700, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                if not verified:
+                    # Another upgrader placed it while this one copied: rare,
+                    # so its bytes are compared here rather than trusted.
+                    _same_release(target, expected, source.name)
+            else:
+                if verified:
+                    raise RuntimeError(f"daemon release {source.name} vanished during "
+                                       "the upgrade; daemon package unchanged")
                 copied.rename(target)
-            finally:
-                shutil.rmtree(stage, ignore_errors=True)
-        with tempfile.TemporaryDirectory(prefix=".current-", dir=durable) as temp:
-            staged = Path(temp) / "current"
-            staged.symlink_to(Path("releases") / source.name, target_is_directory=True)
-            staged.replace(durable / "current")
+            with tempfile.TemporaryDirectory(prefix=".current-", dir=durable) as temp:
+                staged = Path(temp) / "current"
+                staged.symlink_to(Path("releases") / source.name, target_is_directory=True)
+                staged.replace(durable / "current")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return (f"daemon package {have or 'UNKNOWN'} -> {wanted} (role standalone); "
             "running daemons keep their release until their next start")
+
+
+def _same_release(target: Path, expected: dict, name: str) -> None:
+    if target.is_symlink() or _manifest(target) != expected:
+        raise RuntimeError(f"daemon release {name} exists with different "
+                           "contents; preserved, daemon package unchanged")
+
+
+def _source_custody(source: Path) -> None:
+    """The copied standalone release must be this user's, on persistent disk.
+
+    Its bytes become the daemon every Codex card runs, so a release owned by
+    someone else, or one on tmpfs that vanishes at reboot, is refused the same
+    way the stopped-daemon migration refuses them.
+    """
+    from .codex_packages import filesystem
+    info = source.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError("role standalone release must be a user-owned directory; "
+                           "daemon package unchanged")
+    if sys.platform.startswith("linux") and filesystem(source) in {"tmpfs", "ramfs"}:
+        raise RuntimeError("role standalone release is RAM-backed; daemon package unchanged")
 
 
 def live_daemons(proc: Path = Path("/proc")) -> dict[str, list[int]]:
