@@ -4850,7 +4850,7 @@ def _spawn_result_evidence(a):
     def create(rec, body):
         tracker = _tracker(a)
         # Some adapters silently ignore status on create, leaving work in triage.
-        if not getattr(tracker, 'supports_closed_children', False):
+        if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
         child = tracker.create(f"Ephemeral run result: {rec['name']}",

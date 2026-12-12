@@ -79,7 +79,7 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
 
-    supports_closed_children = True
+    _supports_closed_children = True
 
     def terminal_read(self, item_id):
         return self.stranded_read(item_id)

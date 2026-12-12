@@ -142,3 +142,10 @@ def test_seeds_creates_closed_in_one_write_and_checks_readback(monkeypatch, stat
     assert args[0] == 'create'
     assert {'--parent=work-1', '--description=full result', '--status=closed'} <= set(args)
     assert any(arg.startswith('--close-reason=') and arg.split('=', 1)[1] for arg in args)
+
+
+def test_unsupported_tracker_refused_before_child_creation(monkeypatch):
+    tracker = SimpleNamespace(create=lambda *args, **kwargs: pytest.fail('unexpected write'))
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    with pytest.raises(RuntimeError, match='cannot create closed evidence children'):
+        cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'example'}, 'result')
