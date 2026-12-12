@@ -91,14 +91,22 @@ def test_unknown_owner_is_kept_and_reported_with_its_inferred_owner(world):
     assert row["inferred_owner"] == "grant" and row["build_bytes"] > 0
 
 
-def test_expired_registered_scratch_with_pushed_work_is_deleted_and_counted(world):
+def test_expired_registered_scratch_with_pushed_work_is_deleted_and_counted(world, monkeypatch):
     mount, root = world
     scratch = mount / "harding-x"
     scratch.mkdir()
     work = checkout(scratch, "repo")
-    cargo_target(work)
+    target = cargo_target(work)
     fs.register(root, scratch, owner="harding", kind="crew-scratch", now=0, mount=mount)
     age(scratch, 5)
+    # An unrelated unreadable process on a shared runner can veto cleanup.
+    # Exercise both outcomes without depending on the host process table.
+    monkeypatch.setattr(fs, "open_paths", lambda: (set(), True))
+    held = run_reap(mount, root, dry_run=False)
+    assert target.exists() and fs.read_record(root, scratch) is not None
+    assert held["freed"] == {"build": 0, "whole": 0}
+
+    monkeypatch.setattr(fs, "open_paths", lambda: (set(), False))
     out = run_reap(mount, root, dry_run=False)
     assert not scratch.exists()
     assert out["freed"]["build"] > 0 and out["freed"]["whole"] > 0
