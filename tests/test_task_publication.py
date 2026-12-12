@@ -665,7 +665,7 @@ def test_five_path_conflict_merge_publishes_descendant_without_switching(repair,
     assert len([call for call in calls if call[2] == 'push']) == 1
 
 
-@pytest.mark.parametrize('outcome', ['updated', 'guard-refused'])
+@pytest.mark.parametrize('outcome', ['updated', 'guard-sanitized'])
 def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatch, capsys, tmp_path, outcome):
     """aegis-n27d.8.2 M1: --publish carries the PR body a job may not gh-edit."""
     from types import SimpleNamespace
@@ -716,7 +716,9 @@ def test_publish_cli_sets_pr_body_and_keeps_the_receipt_clean(repair, monkeypatc
         assert info['title'] == 'fix(module): finish it' and info['body'].startswith(text)
         assert info['draft'] is True                         # draft state untouched
     else:
-        assert 'public publication refused' in printed['metadata_refused'] and patches == []
+        # A guarded token is redacted rather than refusing the job's own metadata.
+        assert printed['metadata'] == ['body', 'title'] and printed['redacted'] == ['configured-tracker-id']
+        assert info['body'] == 'Fixed [redacted].' and 'metadata_refused' not in printed
 
 
 # --- a job's own earlier publish moves the head past the lease (aegis-n27d.8.2 P4)
