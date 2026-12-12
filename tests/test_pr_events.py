@@ -616,6 +616,27 @@ def test_main_red_drain_replay_latency_and_prompt(store,tmp_path,monkeypatch,cap
     assert 'event_to_spawn_s=' in capsys.readouterr().out
 
 
+def test_main_red_job_launches_on_its_own_red_base_only(store,tmp_path,monkeypatch,capsys):
+    """The red-base guard refused every main-red fix job (live:
+    desire-path 54994205 refused 5x, 0 jobs). The red sha a main-red event names
+    is that job's subject; a different red head still refuses."""
+    root,panes,launched=store
+    monkeypatch.setattr(cli,"_drain_main_red_stale",lambda ev:"")
+    from shantytown import pr_triage
+    monkeypatch.setattr(pr_triage,"discover",lambda events,**kw: ([],[]))
+    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, cfg=None: ("main",NEWER,("Tests",)))
+    path=_write(tmp_path/'main.jsonl',_main_red())
+    capsys.readouterr()
+    assert _st(root,"--drain-events",str(path))==cli.CANNOT_TELL
+    assert launched==[] and "main is red at bbbbbbbbbbbb" in capsys.readouterr().err
+    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, cfg=None: ("main",HEAD,("Tests",)))
+    assert _st(root,"--drain-events",str(path))==cli.OK
+    assert len(launched)==1
+    (job,)=eph.records(root)
+    assert job['red_base_subject']=={"branch":"main","head":HEAD,"failing":["Tests"]}
+    assert "despite_red_base" not in job
+
+
 @pytest.mark.parametrize("stale",["default head recovered green","default branch/head superseded",None])
 def test_main_red_fresh_proof_refuses_unknown_and_skips_stale(store,tmp_path,monkeypatch,stale):
     root,panes,launched=store

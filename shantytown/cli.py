@@ -5498,7 +5498,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if req.job == "task" and req.repo and not a.dry_run:
             red_base = _spawn_base_ci(req, cfg=cfg)
             if red_base is not None:
-                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                fixing = ((main_event["branch"], main_event["head"])
+                          if main_bound and main_event else None)
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
                 if why:
                     raise eph.Refused(why)
         if recruitment is not None:
@@ -5678,6 +5680,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if despite_red_base and red_base is not None and red_base[2]:
                 rec["despite_red_base"] = {"reason": despite_red_base, "by": actor or "operator",
                                            "head": red_base[1], "failing": list(red_base[2])[:20]}
+            if (not despite_red_base and main_bound and main_event and red_base is not None
+                    and red_base[2] and (red_base[0], red_base[1]) == (main_event["branch"], main_event["head"])):
+                # The red base is this job's subject, not an inherited defect.
+                rec["red_base_subject"] = {"branch": red_base[0], "head": red_base[1],
+                                           "failing": list(red_base[2])[:20]}
             if despite_blocker and req.job == "task":
                 rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:
