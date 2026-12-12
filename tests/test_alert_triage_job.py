@@ -135,3 +135,27 @@ def test_input_refusal_has_no_output(inputs, tmp_path, fault):
     output = tmp_path/'out'
     assert job.main(args+['--output',str(output)]) == 1
     assert not output.exists()
+
+
+def test_bound_slot_matches_only_its_episode(inputs, monkeypatch):
+    from shantytown import job_launch
+    from shantytown.investigate_alert import episode_id
+
+    identity, launch, alert = inputs
+    launch['request']['request_id'] = episode_id(alert)
+    bindings, proof = job.compile_bindings(*inputs)
+    spec = dict(identity, **bindings[identity['principal']])
+    assert spec['argv'][-1] == job.frozen_prompt(alert)
+    assert not proof['runtime_admitted']
+    monkeypatch.setattr(job_launch, 'inventory', lambda: [(spec, 'digest')])
+    monkeypatch.setattr(job_launch, 'protected', lambda path: None)
+    monkeypatch.setattr(job_launch.os, 'geteuid', lambda: identity['controller_uid'])
+    options = dict(root=launch['controller_root'], harness=launch['harness'],
+                   used=set(), native_probe=False)
+    assert job_launch.select(job.Request(**launch['request']), **options) == (spec, 'digest')
+    changed = dict(alert, onset_utc='2026-11-14T19:08:22.353000001Z')
+    with pytest.raises(IdentityError):
+        job.compile_bindings(identity, launch, changed)
+    other = dict(launch['request'], request_id=episode_id(changed))
+    with pytest.raises(IdentityError):
+        job_launch.select(job.Request(**other), **options)

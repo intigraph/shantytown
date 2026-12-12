@@ -6066,11 +6066,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
 def _spawn_job_prompt(rec):
     from . import investigate_alert
     if investigate_alert.alert_ticket(rec):
-        from .alert_triage_job import CONTRACT, encoded
-        identity = investigate_alert.job_identity(rec)
-        return (CONTRACT + "\nRead the alert runbook and measure the condition. "
-                "Report the measurements with the cause.\nFROZEN ALERT INPUT:\n"
-                + encoded(identity).decode())
+        from .alert_triage_job import frozen_prompt
+        return frozen_prompt(investigate_alert.job_identity(rec))
     from . import pr_events as pe
     if not rec.get("external_thread"):
         return _spawn_main_red_prompt(rec)
