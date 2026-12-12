@@ -23,6 +23,14 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.43.0](https://github.com/intigraph/shantytown/compare/v0.42.4...v0.43.0) (2026-12-12)
+
+
+### Features
+
+* **storage:** st owns fleet storage lifecycle; scoped stash holds free 270G of eph trees ([#1207](https://github.com/intigraph/shantytown/issues/1207)) ([ea2846c](https://github.com/intigraph/shantytown/commit/ea2846ce42d8b61c43963083f657247c20543e8c))
+* **storage:** st owns fleet storage lifecycle: owner+TTL records, reaper, scoped stash holds (aegis-wye3) ([ea2846c](https://github.com/intigraph/shantytown/commit/ea2846ce42d8b61c43963083f657247c20543e8c))
+
 ## [0.42.4](https://github.com/intigraph/shantytown/compare/v0.42.3...v0.42.4) (2026-12-12)
 
 
