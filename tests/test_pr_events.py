@@ -181,7 +181,9 @@ def test_no_item_stays_pending_and_says_why(store, tmp_path, capsys):
 
 @pytest.mark.parametrize("item,record_item,branch,want", [
     (None, "it-1", "wt/eph-task-123abc", "it-1"),
-    ("it-1", "it-2", "wt/eph-task-123abc", "it-1"),
+    # The job ledger is asked first; the PR's own marker is the fallback.
+    ("it-1", "it-2", "wt/eph-task-123abc", "it-2"),
+    ("it-1", None, "wt/eph-task-123abc", "it-1"),
     (None, None, "wt/eph-task-123abc", None),
     (None, "", "wt/eph-task-123abc", None),
     (None, "it-1", "feature/eph-task-123abc", None),
@@ -199,6 +201,34 @@ def test_private_job_item_fallback(store, tmp_path, monkeypatch, item, record_it
     jobs = [r for r in eph.records(root) if r.get("state") != eph.DONE]
     assert [r["item"] for r in jobs] == ([want] if want else [])
     assert len(launched) == bool(want)
+
+
+def test_a_job_that_worked_the_pr_names_its_item_without_a_wt_branch(store, tmp_path, monkeypatch):
+    root, _panes, launched = store
+    eph.write(root, dict(name="eph-task-0c2dda", item="it-9", repo="o/n", pr=7,
+                         state=eph.DONE, spawned_at=1.0))
+    info = dict(state="open", body="no marker", head=dict(ref="crew/fix", sha=HEAD))
+    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    events = _write(tmp_path / "ev.jsonl", _ev(item=None, reason="ci-red"))
+    assert _st(root, "--drain-events", str(events)) == cli.OK
+    assert [r["item"] for r in eph.records(root) if r.get("state") != eph.DONE] == ["it-9"]
+    assert len(launched) == 1
+
+
+def test_ledger_item_newest_job_on_the_pr_wins_and_never_another_pr():
+    ev = _ev(item=None, repo="o/n", pr=12)
+    url = {"summary": "published https://github.com/o/n/pull/12."}
+    recs = [dict(name="a", item="old", repo="o/n", pr=12, spawned_at=1.0),
+            dict(name="b", item="opened", result=url, spawned_at=2.0),
+            dict(name="c", item="other-pr", repo="o/n", pr=123, spawned_at=9.0),
+            dict(name="d", item="other-pr", result={"summary": "github.com/o/n/pull/123"}, spawned_at=9.0),
+            dict(name="e", item="other-repo", repo="o/m", pr=12, spawned_at=9.0),
+            dict(name="f", item="forgejo", repo="o/n", pr=12, forge="forgejo", spawned_at=9.0),
+            dict(name="g", item="--bad item", repo="o/n", pr=12, spawned_at=9.0)]
+    assert pe.ledger_item(ev, recs) == "opened"
+    assert pe.ledger_item(ev, recs[:1]) == "old"
+    assert pe.ledger_item(ev, recs[2:]) is None
+    assert pe.ledger_item(dict(ev, forge="forgejo"), recs) == "forgejo"
 
 
 def test_a_bad_line_is_reported_and_the_good_one_still_spawns(store, tmp_path, capsys):
