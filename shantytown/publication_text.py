@@ -272,9 +272,15 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     # Every configured denylist class names estate-internal detail, so none of
     # them guards an internal target. A hardcoded allowlist of kinds let the
     # deployed host-name and fleet-path classes refuse internal Forgejo repos.
-    # Built-in credential and digest classes stay enforced on every target.
+    # Built-in credential classes stay enforced on every target. The digest
+    # class guards opaque operational digests from public view only: enforcing
+    # it on a private Forgejo repository refused a finished job's tree, so the
+    # job's work never published. Visibility comes from public_target(), which
+    # reads the forge and treats an unreadable answer as a refusal.
     # The policy is still read on internal targets: unreadable configuration
     # refuses everywhere rather than passing silently.
+    if not public:
+        del patterns["digest"]
     denylist = policy().publication_denylist
     for kind, pattern in (denylist.items() if public else ()):
         # Reusing a class must not weaken the built-in digest check.
