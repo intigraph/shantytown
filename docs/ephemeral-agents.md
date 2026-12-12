@@ -797,11 +797,13 @@ refused or UNKNOWN. Dirty files and stashes are never committed or dropped.
 minus its caches, for 24 hours (`DIAGNOSIS_RETENTION_S`). After that window the
 tree gets the same sync-then-delete rule as any other ended tree.
 
-**Sweep and pressure reaping.** Before each spawn, st sweeps ended (`done`) jobs
-whose trees are still on disk and whose retention has passed. It retries each
-tree at most once an hour and handles at most eight trees per spawn. Below the
-floor, before a spawn queues and before each drain claim, it also reaps every
-ended job's storage oldest-first through the same cleanup. Build output goes,
+**Sweep and pressure reaping.** Each `st fleet tend` pass (`st agent spawn
+--reap`) sweeps ended (`done`) jobs whose trees are still on disk and whose
+retention has passed. It retries each tree at most once an hour and handles at
+most eight trees per pass. Only below the floor, before a spawn queues and
+before each drain claim, does st also reap every ended job's storage
+oldest-first through the same cleanup. Above the floor, a spawn and
+`--drain-events` skip the reap entirely. Build output goes,
 synced trees are removed, trees holding unsynced work stay, and a tree inside
 its diagnosis window keeps everything except its caches. Pressure reaping stops
 as soon as the disk is back above the floor and never touches a live job. Each
