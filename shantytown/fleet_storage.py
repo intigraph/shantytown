@@ -537,7 +537,8 @@ def assess(path: Path, kind: str, *, rec, job, crew, opened, open_unknown, now,
     return row
 
 
-def scan(mount, st_root, *, crew, now=None, pressure=False, workers=6, units=None) -> list[dict]:
+def scan(mount, st_root, *, crew, now=None, pressure=False, workers=6, units=None,
+         reap_only=False) -> list[dict]:
     mount = Path(mount)
     now = time.time() if now is None else now
     recs = records(st_root)
@@ -552,6 +553,15 @@ def scan(mount, st_root, *, crew, now=None, pressure=False, workers=6, units=Non
             newest.setdefault(scope, []).append((newest_mtime(path), path))
     keep = {p for rows in newest.values()
             for _m, p in sorted(rows, reverse=True)[:REHEARSALS_KEEP]}
+
+    if reap_only:
+        # Rank rehearsals against the complete inventory first. The report
+        # measures unknown owners too, but cleanup can never reclaim them.
+        # Job trees have their own reaper with separate retention proofs.
+        units = [(path, kind) for path, kind in units
+                 if (rec := recs.get(str(path))) and not rec.get("hold")
+                 and rec["kind"] not in (*ROOT_LANE, "bundle", "eph-worktree")
+                 and str(path) not in jobs]
 
     def one(unit):
         path, kind = unit
@@ -613,7 +623,7 @@ def reap(mount, st_root, *, crew, trigger: str, floor_gb: int, now=None, dry_run
     # each local removal, bounded, so a spawn never waits behind a pass (#1211).
     try:
         rows = scan(mount, st_root, crew=crew, now=now, pressure=pressure, workers=workers,
-                    units=units)
+                    units=units, reap_only=True)
         order = sorted(rows, key=lambda r: r.get("mtime") or 0)
 
         def enough():
@@ -714,8 +724,8 @@ def on_event(st_root, *, mount, floor_gb: int, crew=frozenset(), job_end: bool, 
     """The only callers: a job's end and a spawn or drain seeing disk pressure.
 
     Job end reaps registered paths whose TTL has passed (cheap: records only).
-    Pressure (free below floor + headroom) runs the full inventory, at most once
-    per PRESSURE_INTERVAL_S, so a queue of spawns does not repeat a 1T du."""
+    Pressure (free below floor + headroom) ranks the full inventory, at most once
+    per PRESSURE_INTERVAL_S. Only eligible registered paths need sizing."""
     import shutil
     if not mount or not Path(mount).is_dir():
         return None

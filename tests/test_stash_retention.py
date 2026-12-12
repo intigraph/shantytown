@@ -244,3 +244,14 @@ def test_detached_tree_owns_the_stash_taken_on_its_head(project):
     git(primary, 'checkout', '-q', '--detach')
     git(tree, 'commit', '-q', '--allow-empty', '-m', 'move the detached tree')
     assert own_stash(tree) == ''  # the stash names a HEAD this tree has left
+
+
+def test_orphan_budget_rotates_without_trusting_stored_paths(tmp_path, monkeypatch):
+    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
+    monkeypatch.setattr(ew, 'ORPHAN_BATCH', 1)
+    seen = []
+    for _ in range(4):
+        result = ew.reap_worktrees(tmp_path, pane_alive=lambda name: seen.append(name) or True)
+        assert 'deferred' in result[-1]
+    assert seen == ['st-' + p.name for p in trees + trees[:1]]

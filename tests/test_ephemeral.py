@@ -4897,3 +4897,24 @@ def test_spawn_above_the_floor_skips_the_reap_and_never_holds_the_cleanup_lock(t
         lines = cli._spawn_floor_reap(a, policy)
     assert calls and not (old / "target").exists(), lines
     assert probe.longest < 1.0, probe.longest
+
+
+def test_pressure_batch_counts_hourly_receipts_and_rotates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import disk
+    now = time.time()
+    jobs = [dict(name=f'eph-task-{i:06d}', state=eph.DONE, worktree_of='repo',
+                 workspace=str(tmp_path), torn_down_at=now - 864000,
+                 last_reap_at=0 if i == 0 else now - 5) for i in range(4)]
+    monkeypatch.setattr(eph, 'records', lambda root: jobs)
+    monkeypatch.setattr(eph, 'PRESSURE_BATCH', 2)
+    def reap(root, rec, trigger, **kwargs):
+        rec['last_reap_at'] = kwargs['now']
+        return {'name': rec['name'], 'trigger': trigger}
+    monkeypatch.setattr(eph, '_reap', reap)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    usage = lambda path: SimpleNamespace(free=disk.GB, total=500 * disk.GB)
+    first = eph.reap_ended(tmp_path, policy, usage=usage, now=now)
+    second = eph.reap_ended(tmp_path, policy, usage=usage, now=now + 1)
+    assert [r['trigger'] for r in first] == ['sweep', 'pressure']
+    assert [r['name'] for r in first + second] == [r['name'] for r in jobs]
