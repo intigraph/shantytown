@@ -1461,3 +1461,15 @@ def test_census_advances_every_pass_despite_rotation_and_spent_budget(tmp_path, 
         assert report["complete"] is False
     assert len(observed) == 3
     assert timestamps == sorted(set(timestamps))
+
+
+def test_sweep_measurement_survives_failure(monkeypatch, capsys):
+    from shantytown import sweep_rotation as rotation
+    samples = iter(['100', 'UNKNOWN'])
+    monkeypatch.setattr(rotation, '_memory', lambda: next(samples))
+    with pytest.raises(ValueError):
+        with rotation.measure('test'):
+            raise ValueError
+    line = capsys.readouterr().err
+    assert 'sweep=test wall_s=' in line
+    assert 'cgroup_bytes_before=100 cgroup_bytes_after=UNKNOWN' in line

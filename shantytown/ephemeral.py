@@ -4032,8 +4032,10 @@ SWEEP_BATCH = 8
 # not below it: 2026-12-12 43G free over a 35G floor read "ok" while ended trees
 # held 270G and spawns waited (aegis-wye3).
 PRESSURE_HEADROOM_GB = 20
-# A pressure pass never runs longer than this: it rides the tend sweep.
-PRESSURE_BUDGET_S = 600
+# Share admission across hourly and pressure cleanup. A single cleanup
+# finishes with its receipt even if it crosses the deadline.
+PRESSURE_BUDGET_S = 60
+PRESSURE_BATCH = 16
 
 
 def retain_until(rec: dict) -> float | None:
@@ -4396,6 +4398,7 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     Returns one receipt per reaped job."""
     from . import disk
     now = time.time() if now is None else now
+    deadline = time.monotonic() + PRESSURE_BUDGET_S
     ended = sorted((r for r in records(root)
                     if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
                    key=lambda r: r.get("torn_down_at") or 0)
@@ -4407,6 +4410,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
                   and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S),
                  key=lambda r: (r.get("last_reap_at") or 0, r.get("torn_down_at") or 0))
     for rec in due[:SWEEP_BATCH]:
+        if time.monotonic() >= deadline:
+            return out
         out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
 
     def pressured():
@@ -4427,9 +4432,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     def order(rec):
         here = dev is not None and any(_device(p) == dev for p in _ended_trees(rec))
         return (not here, rec.get("last_reap_at") or 0, rec.get("torn_down_at") or 0)
-    deadline = time.monotonic() + PRESSURE_BUDGET_S
     for rec in sorted(ended, key=order):
-        if time.monotonic() >= deadline:
+        if len(out) >= PRESSURE_BATCH or time.monotonic() >= deadline:
             break
         if rec["name"] in swept or not _ended_trees(rec):
             continue
@@ -4483,7 +4487,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
     from .ephemeral_worktrees import reap_worktrees
-    out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
+    from .sweep_rotation import measure
+    with measure("orphan-trees", enabled=not dry_run):
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
     # Repair configurations left by older teardown versions. Keep the same
     # ledger lock as teardown/provisioning; never sweep arbitrary settings.
     with lock(root):

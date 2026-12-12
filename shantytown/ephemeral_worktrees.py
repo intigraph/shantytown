@@ -1,10 +1,12 @@
 """Recover job trees missed by historical ledger registration, retaining doubt."""
 from __future__ import annotations
 
+import bisect
 import hashlib
 import os
 from pathlib import Path
 import subprocess
+import time
 
 from . import event_cleanup, pr_preflight, worktree_storage
 
@@ -107,6 +109,10 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     return primary, head
 
 
+ORPHAN_BUDGET_S = 30
+ORPHAN_BATCH = 32
+
+
 def reap_worktrees(root, *, pane_alive, dry_run=False):
     from . import ephemeral as eph
     out = []
@@ -115,7 +121,27 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
     except (OSError, ValueError) as error:
         return ['job worktree inventory unknown: ' + str(error)]
     with eph.lock(root):
-        for tree in trees:
+        # Rotate over the inventory under the existing ledger lock. Persist
+        # only a sort position, never an authority to inspect a stored path.
+        from .files import write_json_atomic
+        import json
+        cursor = Path(root) / 'notify' / 'orphan-worktree-cursor.json'
+        trees.sort(key=str)
+        if not dry_run:
+            try:
+                last = json.loads(cursor.read_text())['last']
+                offset = bisect.bisect_right(trees, last, key=str)
+                trees = trees[offset:] + trees[:offset]
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, KeyError, TypeError):
+                out.append('orphan worktree cursor UNKNOWN; starting at first tree')
+        deadline = time.monotonic() + ORPHAN_BUDGET_S
+        for index, tree in enumerate(trees):
+            if not dry_run and index and (index >= ORPHAN_BATCH or time.monotonic() >= deadline):
+                out.append(f'orphan worktree budget: {len(trees) - index} deferred')
+                break
+            last_checked = tree
             rec = eph.read(root, tree.name)
             label = f'{tree.name}: orphan worktree {tree}'
             orphan = rec is None
@@ -170,4 +196,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                 out.append(label + ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 out.append(label + ': kept (' + str(error) + ')')
+        if not dry_run and trees:
+            try:
+                cursor.parent.mkdir(parents=True, exist_ok=True)
+                write_json_atomic(cursor, {'last': str(last_checked)})
+            except OSError:
+                out.append('orphan worktree cursor persistence UNKNOWN')
     return out
