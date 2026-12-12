@@ -168,3 +168,75 @@ def attribute_job(record, ticket):
         raise eph.Refused('alert attribution conflicts with planned job')
     record.update(requester=REQUESTER, recruit=dict(ticket['recruit']), source=SOURCE,
                   alert_drainer=ticket['alert_drainer'], alert_event=ticket['alert_event'])
+
+
+def _check_current(event, read_current):
+    """Controller adapter returns an exact owner read and a protected generation."""
+    from .ephemeral import Refused
+
+    if read_current is None:
+        raise Refused('alert evidence reader unavailable')
+    owner, row, now_ns, interval_ns = read_current(event['alert_identity']['item'])
+    identity = event['alert_identity']
+    if (type(owner) is not dict or owner.get('item') != identity['item']
+            or owner.get('episode') != event['event_id']
+            or type(owner.get('revision')) is not int or owner['revision'] < event['revision']
+            or owner.get('open') is not True or owner.get('reportable') is not True
+            or type(owner.get('keeper')) is not str or not owner['keeper'].strip()
+            or owner.get('assignee') != owner['keeper']
+            or type(row) is not dict or row.get('keeper') != owner['keeper']
+            or not eligible(identity, event['event_id'], row, now_ns=now_ns,
+                            interval_ns=interval_ns)):
+        raise Refused('alert owner or observation no longer eligible')
+    return owner['keeper']
+
+
+def _intent_bytes(ticket, keeper):
+    # Only lease fields may change across a claim or release.
+    frozen = {k: v for k, v in ticket.items()
+              if k not in ('state', 'claimed_by', 'claimed_at', 'recoveries', 'not_before')}
+    return json.dumps(dict(version=1, keeper=keeper, ticket=frozen),
+                      sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def check_intent(root, ticket, *, authenticate, role_of, read_current, reserve=False):
+    """Reserve once under the controller lock, or verify the exact reservation.
+
+    The deployment must supply a private controller-owned directory under
+    the trusted root. A crash leaving even a partial file holds this episode.
+    """
+    import os
+    import stat
+    from . import ephemeral as eph
+
+    event = ticket.get('alert_event')
+    intent = dict(event=event, drainer=ticket.get('alert_drainer'), ticket_id=ticket.get('id'))
+    verify_ticket(ticket, intent, authenticate=authenticate, role_of=role_of)
+    try:
+        keeper = _check_current(event, read_current)
+        expected = _intent_bytes(ticket, keeper)
+        name = event['event_id'] + '.json'
+        directory = os.open(root / 'alert-intents', os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise eph.Refused('unsafe alert intent directory')
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL if reserve else os.O_RDONLY
+            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+            with os.fdopen(fd, 'wb' if reserve else 'rb') as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                    raise eph.Refused('unsafe alert intent file')
+                if reserve:
+                    stream.write(expected)
+                    stream.flush()
+                    os.fsync(fd)
+                    os.fsync(directory)
+                elif stream.read(len(expected) + 1) != expected:
+                    raise eph.Refused('alert intent mismatch')
+        finally:
+            os.close(directory)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise eph.Refused('cannot establish unique alert intent') from exc
+    return intent

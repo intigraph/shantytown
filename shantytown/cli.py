@@ -5431,8 +5431,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if alert_bound:
                 # Only the protected queue consumer may supply the independent
                 # intent. Neither argv nor ticket attribution grants authority.
+                alert_reader = getattr(a, "_alert_reader", None)
+                intent = investigate_alert.check_intent(
+                    a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                    read_current=alert_reader)
                 req = investigate_alert.bind_request(
-                    req, ticket, getattr(a, "_alert_intent", None),
+                    req, ticket, intent,
                     authenticate=_spawn_actor, role_of=role_of)
             else:
                 req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
@@ -5711,6 +5715,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
                 if alert_bound:
+                    investigate_alert.check_intent(
+                        a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                        read_current=alert_reader)
                     investigate_alert.attribute_job(rec, ticket)
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}

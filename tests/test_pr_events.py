@@ -1094,14 +1094,33 @@ def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
     assert len(launched) == 1 and not eph.tickets(root)
 
 
-def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch):
+@pytest.mark.parametrize('late_ack', [False, True])
+def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, late_ack):
     from shantytown.investigate_alert import build_ticket
     root, _, launched, _, _ = codex_store
+    from shantytown.investigate_alert import check_intent
     event = _alert_hint()
+    calls = []
+
+    def current(item):
+        calls.append(item)
+        now = 1800000000000000000
+        owner = dict(item=item, episode=event['event_id'], revision=2, open=True,
+                     reportable=True, keeper='ops', assignee='ops')
+        row = dict(identity=event['alert_identity'], keeper='ops', complete=True,
+                   unique=True, firing=True, ack_known=True, owner_open=True,
+                   acked=late_ack and len(calls) >= 3, suppressed=False, adopted=False,
+                   test=False, canary=False, observed_ns=now, ack_deadline_ns=now-1,
+                   sre_action='investigate')
+        return owner, row, now, 100
+
+    (root / 'alert-intents').mkdir(mode=0o700)
     ticket, intent = build_ticket(event, authenticate=cli._spawn_actor,
                                   role_of=lambda _: 'administrator',
                                   harness='codex', priority=1, now=10)
     with eph.lock(root):
+        check_intent(root, ticket, authenticate=cli._spawn_actor,
+                     role_of=lambda _: 'administrator', read_current=current, reserve=True)
         eph.enqueue(root, ticket)
         eph.release(root, ticket['id'])
     queued, = eph.tickets(root)
@@ -1111,8 +1130,12 @@ def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch):
                           '--job', 'triage', '--item', queued['item'], '--harness', 'codex'])
     ns.root = root
     ns._ticket = queued
-    ns._alert_intent = intent
+    ns._alert_reader = current
     monkeypatch.setattr(cli, '_request_forge', lambda *a, **k: pytest.fail('Forge lookup'))
+    if late_ack:
+        assert cli._cmd_spawn(ns) != cli.OK
+        assert len(calls) == 3 and not launched and not eph.records(root)
+        return
     assert cli._cmd_spawn(ns) == cli.OK
     job, = eph.records(root)
     assert len(launched) == 1

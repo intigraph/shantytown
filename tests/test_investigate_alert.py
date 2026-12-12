@@ -128,3 +128,61 @@ def test_inconsistent_source_and_event_id_are_refused():
     with pytest.raises(eph.Refused):
         bind_request(eph.Request(job='triage', item=req.item, request_id='0' * 64),
                      ticket, intent, authenticate=auth, role_of=admin)
+
+
+def test_private_reservation_survives_release_and_prevents_replay(tmp_path):
+    from shantytown.investigate_alert import check_intent
+
+    directory = tmp_path / 'alert-intents'
+    directory.mkdir(mode=0o700)
+    ticket, expected = make_ticket()
+    owner = dict(item=OWNER['item'], episode=EVENT, revision=2, open=True,
+                 reportable=True, keeper='ops', assignee='ops')
+    row = dict(ROW, keeper='ops')
+
+    def check_ticket(value=ticket, reserve=False):
+        return check_intent(tmp_path, value, authenticate=auth, role_of=admin,
+                            read_current=lambda item: (owner, row, 5_000_000_000, 10**9),
+                            reserve=reserve)
+
+    with pytest.raises(eph.Refused):
+        check_ticket()
+    assert check_ticket(reserve=True) == expected
+    path = directory / (EVENT + '.json')
+    original = path.read_bytes()
+    with pytest.raises(eph.Refused):
+        check_ticket(make_ticket()[0], reserve=True)
+    assert path.read_bytes() == original
+    owner.update(revision=3)
+    assert check_ticket(dict(ticket, recoveries=1, claimed_at=20)) == expected
+    for change in (dict(id='other'), dict(priority=0), dict(harness='other'),
+                   dict(preflight_overrides={'test': True}), dict(forge='forgejo')):
+        with pytest.raises(eph.Refused):
+            check_ticket(ticket | change)
+    for change in (dict(episode='other'), dict(item='other'), dict(revision=1),
+                   dict(revision=True), dict(open=False), dict(reportable=False),
+                   dict(assignee='other'), dict(keeper='other', assignee='other')):
+        before = owner.copy()
+        owner.update(change)
+        with pytest.raises(eph.Refused):
+            check_ticket()
+        owner.update(before)
+    owner.update(keeper='other', assignee='other')
+    row.update(keeper='other')
+    with pytest.raises(eph.Refused):
+        check_ticket()
+    owner.update(keeper='ops', assignee='ops')
+    row.update(keeper='ops')
+    directory.chmod(0o755)
+    with pytest.raises(eph.Refused):
+        check_ticket()
+    directory.chmod(0o700)
+    path.write_bytes(original[:-1])
+    with pytest.raises(eph.Refused):
+        check_ticket()
+    with pytest.raises(eph.Refused):
+        check_ticket(reserve=True)
+    path.rename(directory / 'copy')
+    path.symlink_to(directory / 'copy')
+    with pytest.raises(eph.Refused):
+        check_ticket()
