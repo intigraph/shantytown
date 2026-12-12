@@ -6558,26 +6558,43 @@ def _spawn_drain_events(a) -> int:
     return rc
 
 
+# Bounded check-context pages (100 each) for the main-red freshness proof.
+_MAIN_RED_CHECK_PAGES = 5
+
+
 def _drain_main_red_stale(ev):
     """Fresh bounded default-head/latest-check proof. Unknown never recruits."""
     owner, name = ev["repo"].split("/")
-    query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
-             + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100) {"
-             + " pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt }"
-             + " ... on StatusContext { context state createdAt } } } } } } } } }")
-    raw = _gh_json("graphql", "-f", "query=" + query)
-    if raw.get("errors"):
-        raise ValueError("forge returned GraphQL errors")
-    ref = raw["data"]["repository"]["defaultBranchRef"]
-    if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
-        raise ValueError("default head unreadable")
-    if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
-        return "default branch/head superseded"
-    contexts = ref["target"]["statusCheckRollup"]["contexts"]
-    if contexts["pageInfo"]["hasNextPage"]:
+    nodes, after = [], None
+    # A repository with more than 100 contexts on its head (quipu carries ~106) was
+    # always UNKNOWN here, so its red mains never recruited. Read every page up to
+    # a bound; the head must not move between pages, and past the bound stays UNKNOWN.
+    for _page in range(_MAIN_RED_CHECK_PAGES):
+        cursor = "" if after is None else ",after:" + json.dumps(after)
+        query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+                 + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100"
+                 + cursor + ") { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun"
+                 + " { name status conclusion startedAt completedAt }"
+                 + " ... on StatusContext { context state createdAt } } } } } } } } }")
+        raw = _gh_json("graphql", "-f", "query=" + query)
+        if raw.get("errors"):
+            raise ValueError("forge returned GraphQL errors")
+        ref = raw["data"]["repository"]["defaultBranchRef"]
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
+            raise ValueError("default head unreadable")
+        if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
+            return "default branch/head superseded"
+        contexts = ref["target"]["statusCheckRollup"]["contexts"]
+        nodes.extend(contexts["nodes"])
+        if not contexts["pageInfo"]["hasNextPage"]:
+            break
+        after = contexts["pageInfo"].get("endCursor")
+        if not after:
+            raise ValueError("check page cursor missing")
+    else:
         raise ValueError("check page truncated")
     latest = {}
-    for check in contexts["nodes"]:
+    for check in nodes:
         kind = check["__typename"]
         if kind == "CheckRun":
             name, at = check["name"], check.get("startedAt")

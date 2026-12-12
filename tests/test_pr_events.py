@@ -684,6 +684,37 @@ def test_main_red_native_forge_proof_latest_context_and_unknown(monkeypatch):
             cli._drain_main_red_stale(ev)
 
 
+def test_main_red_proof_reads_every_check_page_within_a_bound(monkeypatch):
+    """A head with more than 100 contexts (quipu main) was always UNKNOWN."""
+    ev=pe.parse(json.dumps(_main_red()))
+    def paged(*pages):
+        calls=[]
+        def gh(*args):
+            calls.append(args[-1])
+            data=pages[min(len(calls),len(pages))-1]
+            more=len(calls)<len(pages)
+            ctx=data['data']['repository']['defaultBranchRef']['target']['statusCheckRollup']['contexts']
+            ctx['pageInfo']=dict(hasNextPage=more,endCursor=f'c{len(calls)}' if more else None)
+            return data
+        monkeypatch.setattr(cli,'_gh_json',gh)
+        return calls
+    newer=dict(__typename='CheckRun',name='Tests',status='COMPLETED',conclusion='SUCCESS',
+               startedAt='2026-11-30T04:02:00Z',completedAt='2026-11-30T04:03:00Z')
+    other=dict(__typename='CheckRun',name='Lint',status='COMPLETED',conclusion='SUCCESS',
+               startedAt='2026-11-30T04:00:00Z',completedAt='2026-11-30T04:01:00Z')
+    calls=paged(_main_forge(),_main_forge(extra=other))
+    assert cli._drain_main_red_stale(ev)=='' and len(calls)==2 and 'after:"c1"' in calls[1]
+    paged(_main_forge(),_main_forge(extra=newer))           # the rerun sits on page 2
+    assert 'green' in cli._drain_main_red_stale(ev)
+    paged(_main_forge(),_main_forge(head=NEWER))             # head moved between pages
+    assert 'superseded' in cli._drain_main_red_stale(ev)
+    pages=[_main_forge() for _ in range(cli._MAIN_RED_CHECK_PAGES+1)]
+    calls=paged(*pages)
+    with pytest.raises(ValueError,match='truncated'):
+        cli._drain_main_red_stale(ev)
+    assert len(calls)==cli._MAIN_RED_CHECK_PAGES
+
+
 def test_main_red_queue_metadata_and_revalidation(store,tmp_path,monkeypatch):
     root,panes,launched=store
     monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
