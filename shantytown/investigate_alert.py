@@ -85,7 +85,7 @@ SOURCE = 'chaski:investigate-alert'
 def alert_ticket(ticket):
     """Recognize even a partially stripped alert before ordinary pool fallback."""
     recruit = ticket.get('recruit')
-    return ('alert_event' in ticket or 'alert_drainer' in ticket
+    return (ticket.get('source') == SOURCE or 'alert_event' in ticket or 'alert_drainer' in ticket
             or isinstance(recruit, dict) and recruit.get('source') == SOURCE
             or ticket.get('requester') == 'pool' and ticket.get('job') == 'triage'
             and isinstance(recruit, dict) and recruit.get('requester') == 'chaski'
@@ -110,7 +110,7 @@ def build_ticket(event, *, authenticate, role_of, harness, priority, now):
     eph.validate(req)
     ticket = eph.ticket_for(req, harness=harness, priority=priority,
                             requester=REQUESTER, now=now)
-    ticket.update(alert_event=event, alert_drainer=actor, request_id=req.request_id,
+    ticket.update(source=SOURCE, alert_event=event, alert_drainer=actor, request_id=req.request_id,
                   recruit={'requester': 'chaski', 'source': SOURCE})
     # Keep a separate snapshot so later queue mutation cannot rewrite intent.
     from copy import deepcopy
@@ -131,7 +131,7 @@ def verify_ticket(ticket, intent, *, authenticate, role_of):
         raise eph.Refused('invalid alert intent or ticket') from None
     if (ticket['alert_event'] != event or ticket.get('alert_drainer') != actor
             or intent.get('drainer') != actor or intent.get('ticket_id') != ticket.get('id')
-            or ticket.get('request_id') != event['event_id']
+            or ticket.get('source') != SOURCE or ticket.get('request_id') != event['event_id']
             or ticket.get('requester') != REQUESTER or ticket.get('job') != 'triage'
             or ticket.get('item') != event['alert_identity']['item']
             or ticket.get('recruit') != {'requester': 'chaski', 'source': SOURCE}
@@ -140,3 +140,31 @@ def verify_ticket(ticket, intent, *, authenticate, role_of):
                     'external_thread'))):
         raise eph.Refused('alert ticket does not match verified drainer and intent')
     return actor
+
+
+def bind_request(req, ticket, intent, *, authenticate, role_of):
+    """Bind a queued request before planning, preserving the launch authority."""
+    from dataclasses import replace
+    from . import ephemeral as eph
+
+    verify_ticket(ticket, intent, authenticate=authenticate, role_of=role_of)
+    if (req.job != 'triage' or req.item != ticket['item']
+            or req.request_id not in (None, ticket['request_id'])
+            or any(v is not None for v in (req.repo, req.pr, req.head, req.checkout))):
+        raise eph.Refused('alert request conflicts with its ticket')
+    return replace(req, request_id=ticket['request_id'])
+
+
+def attribute_job(record, ticket):
+    """Carry verified ticket attribution into the job counted by the metric."""
+    from . import ephemeral as eph
+    from .recruit import REQUESTER
+
+    if (record.get('ticket') != ticket['id'] or record.get('job') != 'triage'
+            or record.get('item') != ticket['item']
+            or record.get('request_id') != ticket['request_id']
+            or ticket.get('requester') != REQUESTER or ticket.get('source') != SOURCE
+            or ticket.get('recruit') != {'requester': 'chaski', 'source': SOURCE}):
+        raise eph.Refused('alert attribution conflicts with planned job')
+    record.update(requester=REQUESTER, recruit=dict(ticket['recruit']), source=SOURCE,
+                  alert_drainer=ticket['alert_drainer'], alert_event=ticket['alert_event'])

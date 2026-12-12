@@ -5392,11 +5392,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 print(f"  ⚠ {p}", file=sys.stderr)
             print(f"  stopped {a.stop}; worktree {rec.get('workspace_teardown', '?')}")
             return OK
+        from . import investigate_alert
+        alert_bound = ticket is not None and investigate_alert.alert_ticket(ticket)
         retry_of, attempt = None, 1
         if a.retry:
             old = eph.read(a.root, a.retry)
             if old is None:
                 raise eph.Refused(f"no ephemeral job named {a.retry}")
+            if investigate_alert.alert_ticket(old):
+                raise eph.Refused("alert triage requires a fresh event recheck")
             attempt = int(old.get("attempt", 1)) + 1
             if attempt > eph.MAX_ATTEMPTS:
                 raise eph.Refused(f"{a.retry} already ran {attempt - 1} attempts; "
@@ -5424,7 +5428,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             import dataclasses
-            req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
+            if alert_bound:
+                # Only the protected queue consumer may supply the independent
+                # intent. Neither argv nor ticket attribution grants authority.
+                req = investigate_alert.bind_request(
+                    req, ticket, getattr(a, "_alert_intent", None),
+                    authenticate=_spawn_actor, role_of=role_of)
+            else:
+                req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
@@ -5699,6 +5710,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+                if alert_bound:
+                    investigate_alert.attribute_job(rec, ticket)
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:

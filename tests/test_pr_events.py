@@ -12,7 +12,7 @@ from shantytown import cli
 from shantytown import ephemeral as eph
 from shantytown import pr_events as pe
 
-from test_ephemeral import _st, store  # noqa: F401
+from test_ephemeral import _st, codex_store, store  # noqa: F401
 
 @pytest.fixture(autouse=True)
 def no_discovery(monkeypatch):
@@ -1092,3 +1092,40 @@ def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
     assert set(pe.settled(root)) == {_ev()['event_id']}
     assert not pe.attempted(root).keys() & {a['event_id'], b['event_id']}
     assert len(launched) == 1 and not eph.tickets(root)
+
+
+def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch):
+    from shantytown.investigate_alert import build_ticket
+    root, _, launched, _, _ = codex_store
+    event = _alert_hint()
+    ticket, intent = build_ticket(event, authenticate=cli._spawn_actor,
+                                  role_of=lambda _: 'administrator',
+                                  harness='codex', priority=1, now=10)
+    with eph.lock(root):
+        eph.enqueue(root, ticket)
+        eph.release(root, ticket['id'])
+    queued, = eph.tickets(root)
+    # Exercise the spawn consumer with fixture intent and the intercepted
+    # launcher. The live queue continues to hold all alert tickets.
+    ns = cli._parse_args(['--root', str(root), 'agent', 'spawn', '--ephemeral',
+                          '--job', 'triage', '--item', queued['item'], '--harness', 'codex'])
+    ns.root = root
+    ns._ticket = queued
+    ns._alert_intent = intent
+    monkeypatch.setattr(cli, '_request_forge', lambda *a, **k: pytest.fail('Forge lookup'))
+    assert cli._cmd_spawn(ns) == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert job['requester'] == 'pool'
+    assert job['spawned_by'] == 'boss'
+    assert job['recruit']['requester'] == 'chaski'
+    assert job['source'] == job['recruit']['source'] == 'chaski:investigate-alert'
+    assert job['request_id'] == event['event_id']
+
+
+def test_hand_spawn_has_no_alert_source(store):
+    root, _, launched = store
+    assert _st(root, '--ephemeral', '--job', 'triage', '--item', 'it-1') == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert 'source' not in job and 'recruit' not in job and job['request_id'] is None

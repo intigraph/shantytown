@@ -116,3 +116,15 @@ def test_changing_ticket_and_actor_does_not_change_intent():
         verify_ticket(ticket, intent, authenticate=lambda **kw: 'other', role_of=admin)
     with pytest.raises(eph.Refused):
         verify_ticket(ticket, None, authenticate=auth, role_of=admin)
+
+
+def test_inconsistent_source_and_event_id_are_refused():
+    from shantytown.investigate_alert import bind_request
+    ticket, intent = make_ticket()
+    req = eph.Request(job='triage', item=OWNER['item'])
+    for change in (dict(source=None), dict(source='chaski:ready-work')):
+        with pytest.raises(eph.Refused):
+            bind_request(req, ticket | change, intent, authenticate=auth, role_of=admin)
+    with pytest.raises(eph.Refused):
+        bind_request(eph.Request(job='triage', item=req.item, request_id='0' * 64),
+                     ticket, intent, authenticate=auth, role_of=admin)
