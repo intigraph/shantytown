@@ -217,7 +217,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
-| `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
+| `SHANTY_FORGE_TOKEN_FILE` | API token in a readable 0600 regular file. For Forgejo spawn reads, a jobs declaration with `deliver = "file"` supplies a private file for each request and uses the forge URL from deployment `[env]`. This also covers queue drains. Otherwise `SHANTY_FORGE_TOKEN` takes precedence. | unset |
 | `SHANTY_SECRET_COMMAND` | Secret resolver command template containing `{reference}`; no shell is used. | unset |
 | `SHANTY_FORGE_AUTH_ERROR` | Internal job-launch failure marker; self-hosted forge readers refuse the PR step when reference resolution failed. | unset |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
