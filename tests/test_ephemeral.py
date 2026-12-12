@@ -4498,6 +4498,13 @@ def test_base_ci_refusal_pure_cases():
     assert why.startswith("o/n main is red at cccccccccccc: unit, lint.")
     assert why.endswith("--despite-red-base REASON")
     assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), "docs only") is None
+    # A job bound to the main-red event for this exact red sha launches;
+    # any other (branch, head) still refuses.
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), None, fixing=("main", BASE)) is None
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), None,
+                               fixing=("main", "d" * 40)).startswith("o/n main is red")
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), None,
+                               fixing=("stable", BASE)).startswith("o/n main is red")
 
 
 def test_a_task_spawn_on_a_red_base_refuses_until_overridden(store, monkeypatch, capsys):

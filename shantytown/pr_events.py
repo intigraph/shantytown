@@ -82,6 +82,45 @@ def recruit_source(ev: dict) -> str | None:
     return RECRUIT_SOURCES.get((ev.get("job"), ev.get("reason")))
 
 
+# The refusal detail of an event whose PR names no work item, in the job
+# ledger or the PR. It stays pending (no job, no minted item); the drain counts
+# these per repository and reports each repository's count once a day.
+ITEMLESS = "no work item named in the PR; a job must report on an item"
+
+
+def ledger_item(ev: dict, records: list[dict]) -> str | None:
+    """The item of the newest job record that worked this PR: the same repo,
+    PR and forge, or (GitHub) a result that published the PR's URL. None when
+    no job record knows the PR. The item stays private: it is never written to
+    the forge."""
+    forge = ev.get("forge", "github")
+    url = re.compile(r"github\.com/" + re.escape(ev["repo"]) + r"/pull/" + str(int(ev["pr"])) + r"(?![0-9])")
+    best = None
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        item = rec.get("item")
+        if not isinstance(item, str) or not _ITEM.fullmatch(item):
+            continue
+        try:
+            same = (rec.get("repo") == ev["repo"] and rec.get("forge", "github") == forge
+                    and rec.get("pr") not in (None, "None") and int(rec["pr"]) == int(ev["pr"]))
+        except (TypeError, ValueError):
+            same = False
+        if not same and forge == "github":
+            result = rec.get("result")
+            same = bool(result) and bool(url.search(json.dumps(result)))
+        if not same:
+            continue
+        try:
+            at = float(rec.get("spawned_at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if best is None or at >= best[0]:
+            best = (at, item)
+    return best[1] if best else None
+
+
 def event_id(repo: str, pr: int, head: str, job: str) -> str:
     """The contract's id: sha256 of `repo|pr|head|job`. One event per tuple ever;
     a new head is a new tuple, so a push re-arms review."""
