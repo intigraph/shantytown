@@ -199,14 +199,16 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
         trees = list(dict.fromkeys(inventory()))
     except (OSError, ValueError) as error:
         return ['job worktree inventory unknown: ' + str(error)]
-    tried = _sweep_state(root)
-    # Forget trees that are gone, so the state stays the size of the pool.
-    present = {str(tree) for tree in trees}
-    tried = {path: at for path, at in tried.items() if path in present}
-    # Never tried first, then least recently tried: a held tree goes to the back.
-    trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
     deferred = 0
     with eph.lock(root):
+        # Read under the ledger lock, so two reapers cannot both act on one
+        # stale view of who was tried when.
+        tried = _sweep_state(root)
+        # Forget trees that are gone, so the state stays the size of the pool.
+        present = {str(tree) for tree in trees}
+        tried = {path: at for path, at in tried.items() if path in present}
+        # Never tried first, then least recently tried: a held tree goes to the back.
+        trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
         # The budget starts once the ledger lock is ours: waiting on another
         # holder is not work, and must not spend this pass's trees.
         deadline = clock() + budget_s
@@ -245,6 +247,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                     continue
                 # Repeat source, commit and process observations before force:
                 # force is needed solely for the accepted projected job kit.
+                # Inside a tend reap the remote half of this proof reuses the
+                # pass's one fetch per repository (aegis-xgw), so it can be up
+                # to one pass old, not seconds. Accepted: HEAD of an ended tree
+                # does not move, and the local re-checks here are fresh.
                 if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
                     raise ValueError('worktree changed or in use')
                 bundle = retain_stashes(root, tree, stashes)

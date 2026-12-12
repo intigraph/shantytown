@@ -849,8 +849,11 @@ tree gets the same sync-then-delete rule as any other ended tree.
 retention has passed. It retries each tree at most once an hour and handles at
 most eight trees per pass, least recently tried first, so trees that stay held
 go to the back instead of taking every pass. When free space is below the floor
-plus 20G, the tend pass also reaps every ended job's storage through the same
+plus 20G, the tend pass also reaps ended jobs' storage through the same
 cleanup: trees on the pressured filesystem first, then least recently tried.
+Under pressure it skips a tree whose last reap, within the hour, freed 0 bytes
+(a tree with no receipt, or whose last reap freed space, is always tried), so
+held trees are not re-tried on every pass.
 Below the floor, a spawn and each drain claim do the same; above it they skip
 the reap entirely. Build output goes,
 synced trees are removed, trees holding unsynced work stay, and a tree inside
@@ -2394,6 +2397,13 @@ so failed provisioning also leaves a cleanup receipt. Reap additionally scans
 configured worktree storage and the workspace roots for ephemeral job trees,
 including completed jobs with no checkout or teardown entries. `--reap --dry-run`
 reports these as orphan worktrees without removing them or changing the ledger.
+A kept tree is re-tried at most once an hour, never-tried and least recently
+tried first, and a pass starts no new tree after 60 seconds (counted once it
+holds the ledger lock). The rest wait for a later pass, and the reap prints
+`job worktrees: N kept tree(s) deferred to a later pass`. Attempt times are
+kept in `cleanup/worktree-sweep.json` under the st root. They are written once per
+pass, never by a dry run, and an unreadable file means every tree is re-tried.
+Live or bound jobs are never deferred.
 
 Removal requires a completed ledger record, absent pane and crew card, the
 expected job branch and registered Git source, no source changes,
