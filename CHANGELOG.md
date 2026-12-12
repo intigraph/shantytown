@@ -24,6 +24,17 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.45.3](https://github.com/intigraph/shantytown/compare/v0.45.2...v0.45.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cleanup:** .pytest_cache and mdbook output beside book.toml are build debris ([#1233](https://github.com/intigraph/shantytown/issues/1233)) ([ca58e49](https://github.com/intigraph/shantytown/commit/ca58e49e070d911e8a9e036aa4c22618eb33c1ff))
+* **ephemeral:** prove st's gitignored kit on orphan trees like its untracked kit ([#1231](https://github.com/intigraph/shantytown/issues/1231)) ([8e46ecb](https://github.com/intigraph/shantytown/commit/8e46ecb6d831cd0c155cb554b31b5e1eb07bbc03))
+* **ephemeral:** prove st's gitignored kit on orphan trees like its untracked kit ([#1231](https://github.com/intigraph/shantytown/issues/1231)) ([#1232](https://github.com/intigraph/shantytown/issues/1232)) ([2fd5468](https://github.com/intigraph/shantytown/commit/2fd54683ae3261af48c6f8f0d593f30ea48e0a44))
+* **spawn:** use declared Forgejo job files for controller reads ([#1234](https://github.com/intigraph/shantytown/issues/1234)) ([328047f](https://github.com/intigraph/shantytown/commit/328047f15de38d4e8bc4984bf3bad7f8dfa5d007))
+* **tend:** bound tree cleanup and isolate stall delivery keys by recipient (aegis-kmn) ([2fd5468](https://github.com/intigraph/shantytown/commit/2fd54683ae3261af48c6f8f0d593f30ea48e0a44))
+
 ## [0.45.2](https://github.com/intigraph/shantytown/compare/v0.45.1...v0.45.2) (2026-12-12)
 
 
