@@ -644,6 +644,23 @@ success or failure. Removing the runtime home then leaves the shared release
 resolvable. A missing, external or RAM-backed selected release refuses; no
 fallback release is selected and no payload is deleted.
 
+The TUI and the daemon run different packages. The pane's TUI runs the role's
+`<CODEX_HOME>/packages/standalone/current`. The daemon, which talks to OpenAI
+and owns the model list, runs the shared daemon package's `current`. Upgrading
+only the standalone package therefore upgrades only the client. Before
+`remote-control start`, the readiness wrapper therefore carries the shared
+daemon package forward to the role's standalone release. Under the native
+installer lock, it copies that release into the shared `releases/`, verifies the
+copy by manifest and repoints `current`. The upgrade only moves forward: a
+role whose standalone is older never downgrades the package shared with other
+roles. An existing release of the same name with different bytes is refused and
+preserved. A refused or busy upgrade keeps the old release, prints
+`codex release: daemon package upgrade refused: ...` and still starts the card.
+A running daemon keeps the release it was started from until its next start.
+`st crew` reads each live daemon's release from `/proc/<pid>/exe`. It warns about
+any daemon whose release differs from its role's standalone `current`, and it
+reports UNKNOWN rather than a match when either side is unreadable.
+
 On Linux, provisioning refuses a destination on tmpfs or ramfs, an unknown
 mount, an unexpected package link, or a destination with foreign ownership or
 nonprivate permissions. Existing real package directories migrate only after the normal sanctioned

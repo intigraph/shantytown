@@ -363,6 +363,9 @@ def main() -> int:
     mode.add_argument("--run", action="store_true",
                       help="retain a persistent current pointer after the readiness command")
     parser.add_argument("--durable", required=True, type=Path)
+    parser.add_argument("--standalone", type=Path,
+                        help="with --run: carry the shared daemon package forward "
+                             "to this role standalone package's release first")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -371,6 +374,16 @@ def main() -> int:
     try:
         if args.run:
             prepare(args.home, args.durable)
+            if args.standalone is not None:
+                # The daemon, not the TUI, is what talks to OpenAI. A failed
+                # upgrade keeps the old daemon release and says so; it must not
+                # stop the card from starting at all.
+                from .codex_release import upgrade_daemon
+                try:
+                    note = upgrade_daemon(args.standalone, args.durable)
+                except (OSError, RuntimeError, ValueError) as error:
+                    note = f"daemon package upgrade refused: {error}"
+                print(f"codex release: {note}", file=sys.stderr)
             try:
                 return subprocess.run(command, check=False).returncode
             finally:
