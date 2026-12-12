@@ -804,6 +804,8 @@ def test_main_red_retry_carries_metadata_and_revalidates_head(store,tmp_path,mon
     monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
     assert _st(root,'--retry',job['name'])==cli.OK
     assert eph.read(root,launched[-1].name)['main_red_event']==job['main_red_event']
+    assert eph.read(root,launched[-1].name)['recruit']=={"requester":"chaski","source":"chaski:main-red"}
+    assert eph.read(root,launched[-1].name)['request_id']==job['request_id']
 
 
 @pytest.mark.parametrize('thread,kind,path,number', [
@@ -877,6 +879,12 @@ def test_thread_refusal_stays_pending(store, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, '_spawn_governor_refusal', lambda a, card: None)
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert len(launched) == 1
+    assert "recruit" not in eph.records(root)[0]       # a thread job carries no Chaski source
+
+
+@pytest.mark.parametrize("ev", [_thread(), _thread(job="task"), _ev(reason="changes-requested")])
+def test_thread_and_other_pr_events_have_no_recruit_source(ev):
+    assert pe.recruit_source(pe.parse(json.dumps(ev))) is None
 
 
 def test_thread_queue_retains_metadata_and_identity(store, tmp_path, monkeypatch):
