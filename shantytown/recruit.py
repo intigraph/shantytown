@@ -225,8 +225,14 @@ def _finished_tasks(recs):
             yield rec, result.get("verdict"), ended
 
 
+# A task that ended blocked or failed (a refused launch ends failed) is not
+# recruited again for this long. Its record keeps the cause.
+BACKOFF_S = 6 * 3600
+BACKOFF_VERDICTS = frozenset({"blocked", "failed"})
+
+
 def cooling(root, now, recs=None, drops=None) -> set:
-    """Items whose recruit was dropped, or whose task reported blocked, lately.
+    """Items with a recently dropped pool ticket or a blocked or failed task.
 
     Without this a refused launch is recruited again by the very drain pass
     that dropped it, and a blocked item is re-attempted on every slot.
@@ -237,9 +243,8 @@ def cooling(root, now, recs=None, drops=None) -> set:
     recs = eph.records(root) if recs is None else recs
     drops = eph.dropped(root, now) if drops is None else drops
     out = {t.get("item") for t in drops if t.get("requester") == REQUESTER}
-    window = eph.AFTER_REPORT_WINDOW_S
     for rec, verdict, ended in _finished_tasks(recs):
-        if verdict == "blocked" and 0 <= now - ended <= window:
+        if verdict in BACKOFF_VERDICTS and 0 <= now - ended <= BACKOFF_S:
             out.add(rec["item"])
     return out - {None}
 

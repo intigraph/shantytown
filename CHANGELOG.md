@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+* Recruitment waits six hours before retrying a failed or blocked task. Busy account admission records the refusal reason and stops the current queue drain.
 * Under disk pressure, skip trees whose last reap freed no space within the sweep interval.
 * Fetch and prune each repository once per reap pass across orphan and ended-tree cleanup.
 * Retry kept orphan trees at most hourly, starting with the least recently tried.

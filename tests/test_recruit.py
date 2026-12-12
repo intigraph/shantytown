@@ -383,10 +383,22 @@ def finished(name, item, verdict, ended, job="task"):
 def test_a_recent_blocked_report_cools_its_item_and_an_old_one_does_not(tmp_path):
     eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 60))
     eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked",
-                                 NOW - eph.AFTER_REPORT_WINDOW_S - 60))
+                                 NOW - recruit.BACKOFF_S - 60))
     assert recruit.cooling(tmp_path, NOW) == {"a"}
     fill(tmp_path, [row("a"), row("b")], pol=policy(max_agents=2))
     assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
+
+
+def test_a_refused_or_failed_launch_backs_off_for_six_hours(tmp_path):
+    assert recruit.BACKOFF_S >= 6 * 3600
+    eph.write(tmp_path, {**finished("eph-task-aaaaaa", "a", "failed", NOW - 60),
+                         "result": {"verdict": "failed", "summary": "launch refused (account admission busy)"}})
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "failed", NOW - 5 * 3600))
+    eph.write(tmp_path, finished("eph-task-cccccc", "c", "failed", NOW - recruit.BACKOFF_S - 60))
+    eph.write(tmp_path, finished("eph-task-dddddd", "d", "blocked", NOW - 3 * 3600))
+    assert recruit.cooling(tmp_path, NOW) == {"a", "b", "d"}
+    fill(tmp_path, [row("a"), row("b"), row("c"), row("d")], pol=policy(max_agents=4))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
 
 
 def test_an_item_whose_last_job_reported_done_is_not_recruited_again(tmp_path):
@@ -473,3 +485,54 @@ def test_a_pool_launch_sends_no_stop_event(recruiting):
     events_dir = root / "events"
     sent = [p.read_text() for p in events_dir.rglob("*.json")] if events_dir.exists() else []
     assert not any("spawn-queue" in body for body in sent)
+
+
+def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monkeypatch, capsys):
+    # AdmissionUnavailable used to print only, so the job ended
+    # "launch refused (see the spawner's stderr)" with no recorded cause.
+    import contextlib
+    from types import SimpleNamespace
+    from shantytown import cli, fleet_governor as fg
+
+    @contextlib.contextmanager
+    def busy(a, lock):
+        raise fg.AdmissionUnavailable("account admission busy; retry after the current launch")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cli, "_launch_admission_lock", lambda a, card, cfg: None)
+    monkeypatch.setattr(cli, "_held_admission", busy)
+    a = SimpleNamespace(root=str(tmp_path))
+    card = SimpleNamespace(name="eph-task-aaaaaa")
+    assert cli._launch_locked(a, card, None, None, dry_run=True) == cli.REFUSED
+    assert "account admission busy" in a._startup_failure
+    assert "refused: account admission busy" in capsys.readouterr().err
+
+
+def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypatch):
+    # Back-to-back launches each hit the busy admission lock and
+    # each refusal ended a job. The drain must stop at the first one, recruit included.
+    from types import SimpleNamespace
+    from shantytown import cli
+    for item in ("it-1", "it-2", "it-3"):
+        req = eph.Request(job="task", item=item, repo="o/n", harness="claude")
+        eph.enqueue(tmp_path, eph.ticket_for(req, harness="claude", priority=2,
+                                             requester="pool", now=NOW))
+    calls, recruits = [], []
+
+    def busy_spawn(ns):
+        calls.append(ns._ticket["item"])
+        ns._admission_busy = True
+        return cli.REFUSED
+
+    monkeypatch.setattr(cli, "_cmd_spawn", busy_spawn)
+    monkeypatch.setattr(cli, "_spawn_recruit", lambda *a, **k: recruits.append(1))
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(cli, "_spawn_floor_reap", lambda a, policy, reading: False)
+    monkeypatch.setattr(cli, "_spawn_queue_notice", lambda a, t, msg: None)
+    monkeypatch.delenv("SHANTY_AGENT", raising=False)
+    a = SimpleNamespace(root=tmp_path, dry_run=False, registry=None, repo=None)
+    assert cli._spawn_drain(a, policy(max_agents=4)) == cli.REFUSED
+    assert len(calls) == 1 and recruits == []
+    # The refused ticket did not stay claimed: it is dropped with its reason.
+    left = {t["item"]: t for t in eph.tickets(tmp_path)}
+    assert calls[0] not in left and len(left) == 2
