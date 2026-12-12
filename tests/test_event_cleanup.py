@@ -700,15 +700,14 @@ def test_deleted_observations_retire_while_retained_observations_age(repo, monke
     assert any('deleted' in row for row in data['workspaces'].values())
 
 
-def test_successful_exit_without_removal_does_not_retire_observation(repo):
+def test_successful_exit_without_removal_does_not_retire_observation(repo, monkeypatch):
     root, primary, tree = repo
-    def no_removal(*args):
-        if 'remove' in args:
-            return subprocess.CompletedProcess(args, 0, '', '')
-        return c.git(*args)
-    rows = sweep(repo, run=no_removal)
+    real = c.shutil.rmtree
+    # A removal that returns without removing: the tree's existence decides.
+    monkeypatch.setattr(c.shutil, 'rmtree', lambda p, *a, **k: None if Path(p) == tree else real(p, *a, **k))
+    rows = sweep(repo)
     assert tree.exists()
-    assert any(row['reason'] == 'git removal refused' for row in rows)
+    assert any(row['reason'] == 'removal refused' for row in rows)
     data = json.loads((root / 'cleanup/preservation.json').read_text())
     assert all('deleted' not in row for row in data['workspaces'].values())
     assert 'st_eph_workspace_checked_timestamp_seconds{' in c.metrics(root)
@@ -723,3 +722,93 @@ def test_a_stash_of_the_primary_checkout_does_not_hold_a_linked_tree(repo):
     sweep(repo)
     assert not tree.exists()
     assert git('-C', primary, 'stash', 'list')
+
+
+class _LockProbe:
+    """Measures the longest continuous hold of cleanup/lock from outside."""
+
+    def __init__(self, state):
+        import threading
+        self.path = Path(state) / 'cleanup' / 'lock'
+        self.longest = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        import fcntl
+        import time
+        since = None
+        while not self._stop.is_set():
+            try:
+                with self.path.open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                if since is not None:
+                    self.longest = max(self.longest, time.monotonic() - since)
+                since = None
+            except BlockingIOError:
+                since = time.monotonic() if since is None else since
+            except FileNotFoundError:
+                pass
+            time.sleep(0.005)
+        if since is not None:
+            self.longest = max(self.longest, time.monotonic() - since)
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+
+
+def test_slow_git_never_holds_the_cleanup_lock(repo):
+    # 2026-12-11 a reap held cleanup/lock across every git call of every ended
+    # tree, and each spawn waited behind it in silence. Slow git must now run
+    # outside the lock: the hold stays under a second, measured.
+    import time
+    root, primary, tree = repo
+    (tree / 'build').mkdir()
+    (tree / 'build/output').write_bytes(b'x' * 8192)
+    calls = []
+
+    def slow_git(*args):
+        calls.append(args)
+        time.sleep(0.15)
+        return c.git(*args)
+    with _LockProbe(root) as probe:
+        rows = sweep(repo, run=slow_git)
+    assert not tree.exists(), rows                  # the work still gets done
+    assert len(calls) * 0.15 > 2                    # the slow git really ran
+    assert probe.longest < 1.0, probe.longest
+
+
+def test_lock_waiter_names_the_holder_and_refuses_after_the_bound(repo, monkeypatch, capsys):
+    import fcntl
+    import time
+    root, primary, tree = repo
+    state = root / 'cleanup'
+    state.mkdir(parents=True)
+    monkeypatch.setattr(c, 'LOCK_WAIT_S', 0.3)
+    with (state / 'lock').open('a') as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        other.write('4242')
+        other.flush()
+        start = time.monotonic()
+        rows = sweep(repo)
+        elapsed = time.monotonic() - start
+    assert tree.exists()                            # nothing deleted without the lock
+    assert elapsed < 5
+    assert any(r['reason'].startswith('cleanup refused:') and 'pid 4242' in r['reason'] for r in rows)
+    assert 'held by pid 4242' in capsys.readouterr().err
+    # Once the holder is gone the same cleanup proceeds.
+    rows = sweep(repo)
+    assert not tree.exists(), rows
+
+
+def test_lock_holder_writes_its_pid_and_clears_it(tmp_path):
+    with c.held(tmp_path):
+        assert (tmp_path / 'lock').read_text() == str(os.getpid())
+    assert (tmp_path / 'lock').read_text() == ''

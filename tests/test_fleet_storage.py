@@ -288,3 +288,41 @@ def test_eph_job_trees_are_left_to_the_eph_reaper(world):
     cargo_target(tree)
     out = run_reap(mount, root, trigger="pressure", floor_gb=10 ** 6, dry_run=False)
     assert tree.exists() and (tree / "target").exists() and out["actions"] == []
+
+
+def test_reap_holds_the_cleanup_lock_only_around_removal_and_refuses_when_busy(world, monkeypatch):
+    # #1211: the cleanup lock is for local file work only, bounded, never across git.
+    import fcntl
+    from shantytown import event_cleanup as ec
+    mount, root = world
+    scratch = mount / "harding-x"
+    scratch.mkdir()
+    checkout(scratch, "repo")
+    fs.register(root, scratch, owner="harding", kind="crew-scratch", now=0, mount=mount)
+    age(scratch, 5)
+    lock = fs.lock_path(root)
+    real_sync = fs.sync_state
+
+    seen, probing = [], [False]
+
+    def sync_outside_lock(*args, **kw):
+        if not probing[0]:
+            return real_sync(*args, **kw)
+        with lock.open("a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)   # raises if git ran under it
+            fcntl.flock(probe, fcntl.LOCK_UN)
+        seen.append(args)
+        return real_sync(*args, **kw)
+    monkeypatch.setattr(fs, "sync_state", sync_outside_lock)
+    monkeypatch.setattr(ec, "LOCK_WAIT_S", 0.2)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        out = run_reap(mount, root, dry_run=False)
+    assert scratch.exists()                                       # nothing deleted without the lock
+    assert any(a.get("action") == "stopped" and "cleanup refused" in a["reason"]
+               for a in out["actions"])
+    probing[0] = True
+    out = run_reap(mount, root, dry_run=False)
+    assert not scratch.exists(), out
+    assert seen                                                   # the git sync re-check ran, outside the lock
