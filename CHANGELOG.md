@@ -24,6 +24,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.45.0](https://github.com/intigraph/shantytown/compare/v0.44.0...v0.45.0) (2026-12-12)
+
+
+### Features
+
+* **spawn:** the ephemeral pool recruits by default ([#1220](https://github.com/intigraph/shantytown/issues/1220)) ([0f2f281](https://github.com/intigraph/shantytown/commit/0f2f281d79d7ae935f6673b318c6ae97e850addd))
+
+
+### Bug Fixes
+
+* **codex:** keep the shared daemon package at the role's release and report drift ([#1222](https://github.com/intigraph/shantytown/issues/1222)) ([055cb5f](https://github.com/intigraph/shantytown/commit/055cb5f0dedc6486ac5bdf74ef24bb133006d7c6))
+
 ## [0.44.0](https://github.com/intigraph/shantytown/compare/v0.43.1...v0.44.0) (2026-12-12)
 
 
