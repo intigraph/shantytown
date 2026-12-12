@@ -573,8 +573,9 @@ conflicting visibility refuses. A Forgejo repository is internal unless
 alone does not prove world visibility. GitHub visibility is read as reported.
 Private and internal repositories skip every configured denylist class, whatever
 its name, because those classes name estate-internal detail, and they skip the
-bare tracker-item proof. Generic private-key, token and opaque digest checks still
-apply on every target. Public repositories enforce every configured class.
+bare tracker-item proof and the opaque digest check: an operational digest is
+private detail only when the world can read it. Generic private-key and token
+checks still apply on every target. Public repositories enforce every class.
 
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
