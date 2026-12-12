@@ -9,6 +9,10 @@
 
 ### Bug Fixes
 
+* The tend reap fetches each repository once per pass, shared by the orphan walk and the ended-tree sweep, instead of once per job tree in each walk; the fetch prunes, so a branch deleted upstream no longer backs a tree's commits (aegis-xgw).
+
+* The orphan worktree walk re-tries a kept job tree at most once per sweep interval, least recently tried first, and starts no new tree after 60 s per pass (counted once it holds the ledger lock). A dry-run pass over 1038 trees went from 324 s to 84 s (aegis-xgw).
+
 * Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
 
 * Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.
