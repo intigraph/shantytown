@@ -36,6 +36,9 @@ TIERS = ("directive", "focus", "now", "next", "unlaned", "later")
 
 _HOLD = re.compile(r"(?:^|[:/])(?:hold|held)(?:$|[:/])")
 _PARKED = ("parked", "#parked")
+_CLOSED = ("closed", "done", "tombstone")
+#: A finished task job with one of these verdicts did the item's work.
+DONE_VERDICTS = ("done", "merged")
 
 
 @dataclass
@@ -52,6 +55,8 @@ class State:
     forge_token: bool = False
     #: Items whose last recruit failed recently; a refill would repeat it.
     cooling: frozenset = frozenset()
+    #: Items whose newest finished task job reported done (or merged).
+    done: frozenset = frozenset()
 
 
 def repo_of(row) -> str | None:
@@ -81,6 +86,8 @@ def skip_reason(row, state: State) -> str | None:
     the counts: the first reason that applies is the one recorded."""
     labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
     title = str(row.get("title") or "")
+    if str(row.get("status") or "").lower() in _CLOSED:
+        return "closed"
     if any(_HOLD.search(v) for v in labels):
         return "held"
     if (row.get("status") == "blocked" or row.get("blocked_by") or row.get("blocked_count")
@@ -98,6 +105,10 @@ def skip_reason(row, state: State) -> str | None:
         return "claimed"
     if item in state.cooling:
         return "cooling"
+    if item in state.done:
+        # The last job finished it; the item is open only until someone closes
+        # it. Recruiting again relaunched aegis-boa4 an hour after its PR merged.
+        return "done-reported"
     repo = repo_of(row)
     if repo is None:
         return "repo-unknown"
@@ -175,36 +186,74 @@ class Fill:
                 + (f"; skipped {skips}" if skips else ""))
 
 
-def free_slots(root, policy) -> int:
-    """target - live - queued. Caller holds eph.lock()."""
+def free_slots(root, policy, live=None, queued=None) -> int:
+    """target - live - queued. A count that decides needs eph.lock(). Pass the live records
+    and tickets already read under that lock to avoid reading them again."""
     pool = eph.pool_state(root)
     if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
         return 0
-    return policy.max_agents - len(eph.live(root)) - len(eph.tickets(root))
+    live = eph.live(root) if live is None else live
+    queued = eph.tickets(root) if queued is None else queued
+    return policy.max_agents - len(live) - len(queued)
 
 
-def harness_room(root, policy, harness) -> int:
+def harness_room(root, policy, harness, live=None, queued=None) -> int:
     """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
-    used = sum(1 for r in [*eph.live(root), *eph.tickets(root)] if r.get("harness") == harness)
+    live = eph.live(root) if live is None else live
+    queued = eph.tickets(root) if queued is None else queued
+    used = sum(1 for r in [*live, *queued] if r.get("harness") == harness)
     return eph.harness_cap(policy, harness) - used
 
 
-def claimed(root) -> set:
+def _live(recs) -> list[dict]:
+    return [r for r in recs if r.get("state") in (eph.LAUNCHING, eph.LIVE, eph.ENDING)]
+
+
+def claimed(root, recs=None, queued=None) -> set:
     """Items a live job or a queued or claimed ticket already references."""
-    return ({r.get("item") for r in eph.live(root)}
-            | {t.get("item") for t in eph.tickets(root)}) - {None}
+    recs = eph.records(root) if recs is None else recs
+    queued = eph.tickets(root) if queued is None else queued
+    return ({r.get("item") for r in _live(recs)} | {t.get("item") for t in queued}) - {None}
 
 
-def cooling(root, now) -> set:
+def _finished_tasks(recs):
+    for rec in recs:
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        ended = rec.get("ended_at")
+        if (rec.get("job") == "task" and rec.get("item") and rec.get("state") == eph.DONE
+                and isinstance(ended, (int, float)) and not isinstance(ended, bool)):
+            yield rec, result.get("verdict"), ended
+
+
+def cooling(root, now, recs=None, drops=None) -> set:
     """Items whose recruit was dropped, or whose task reported blocked, lately.
 
     Without this a refused launch is recruited again by the very drain pass
-    that dropped it, and a blocked item is re-attempted on every slot."""
-    out = {t.get("item") for t in eph.dropped(root, now) if t.get("requester") == REQUESTER}
-    for rec in eph.records(root):
-        if rec.get("item") and eph.recent_blocked_end(root, rec["item"], now):
+    that dropped it, and a blocked item is re-attempted on every slot.
+
+    One pass over the records (aegis-dj67): this used to ask
+    eph.recent_blocked_end() per record, which re-read every record each time,
+    and held the ephemeral lock 23+ min over 3657 records."""
+    recs = eph.records(root) if recs is None else recs
+    drops = eph.dropped(root, now) if drops is None else drops
+    out = {t.get("item") for t in drops if t.get("requester") == REQUESTER}
+    window = eph.AFTER_REPORT_WINDOW_S
+    for rec, verdict, ended in _finished_tasks(recs):
+        if verdict == "blocked" and 0 <= now - ended <= window:
             out.add(rec["item"])
     return out - {None}
+
+
+def done_reported(recs) -> set:
+    """Items whose newest finished task job reported done or merged.
+
+    A later blocked or failed report supersedes an older done one, so an item
+    that was reopened and then failed is still eligible."""
+    newest: dict = {}
+    for rec, verdict, ended in _finished_tasks(recs):
+        if rec["item"] not in newest or ended > newest[rec["item"]][0]:
+            newest[rec["item"]] = (ended, verdict)
+    return {item for item, (_ended, verdict) in newest.items() if verdict in DONE_VERDICTS}
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
@@ -214,14 +263,17 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
 
     read_ready() returns the ready rows or raises; any failure, partial read
     or malformed answer recruits nothing (UNKNOWN is a refusal, not a guess).
-    The ledger lock is held to count free slots and again to enqueue, never
-    across the tracker or forge reads, so a spawn never waits on them; the
-    second count is the one that decides, so concurrent triggers cannot
-    recruit past the target."""
+    The ledger lock is held only to recount free slots and enqueue: one read of
+    the live jobs and the queue. Every other ledger read (claimed, cooling,
+    finished work) happens once, before it, outside the lock, as do the
+    tracker and forge reads, so a spawn or a tend never waits on them. The
+    recount under the lock is the one that decides, so concurrent triggers
+    cannot recruit past the target (aegis-dj67)."""
     now = time.time() if now is None else now
     result = Fill()
-    with eph.lock(root):
-        result.free = free_slots(root, policy)
+    # An early exit only, read without the lock (ledger and ticket writes are
+    # atomic renames): the recount under the enqueue lock below decides.
+    result.free = free_slots(root, policy)
     if result.free <= 0:
         result.reason = "pool full; nothing read"
         return result
@@ -235,8 +287,10 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return result
-    with eph.lock(root):
-        held, cool = claimed(root), cooling(root, now)
+    # One read of the ledger and the queue, OUTSIDE the lock: only the final
+    # recount below runs under it (aegis-dj67).
+    recs, queued, drops = eph.records(root), eph.tickets(root), eph.dropped(root, now)
+    held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
     repos = {repo_of(r) for r in rows} - {None}
     heads = {}
     for repo in sorted(repos):
@@ -249,7 +303,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
             heads[repo] = None
     state = State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                   repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
-                  forge_token=forge_token, cooling=frozenset(cool))
+                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
     picks = rank(rows, state)[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
@@ -263,13 +317,18 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
                 admission[harness] = False
     refused: set = set()
     with eph.lock(root):
-        # Recount under the lock that enqueues: the read above took time.
-        room = free_slots(root, policy)
-        taken = claimed(root)
+        # Recount under the lock that enqueues: the read above took time. One
+        # read of the live jobs and the queue; the loop counts its own adds.
+        live_now, queued_now = eph.live(root), eph.tickets(root)
+        room = free_slots(root, policy, live_now, queued_now)
+        taken = ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}) - {None}
+        used = {h: sum(1 for r in [*live_now, *queued_now] if r.get("harness") == h)
+                for h in (HARNESS_PRIMARY, HARNESS_FALLBACK)}
 
         def admitted(harness):
             # A harness at its own cap is as closed as a governor refusal.
-            return harness_room(root, policy, harness) > 0 and admission.get(harness, False)
+            return (eph.harness_cap(policy, harness) - used[harness] > 0
+                    and admission.get(harness, False))
         for pick in picks:
             if room <= 0:
                 break
@@ -287,6 +346,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
             eph.enqueue(root, ticket)
             taken.add(pick["item"])
+            used[harness] += 1
             result.queued.append(ticket)
             room -= 1
     if refused and not result.queued:

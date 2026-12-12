@@ -9,6 +9,7 @@
 
 ### Bug Fixes
 
+* The pool fill no longer scans the ledger under the ephemeral lock: cooling reads the records once (it was O(records^2) and held the lock 23+ minutes over 3657 records), and the pick skips closed items and items whose last task job reported done or merged. Spawn-queue notices are live wakes, not stop events, and pool launches send none (aegis-dj67).
 * Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
 
 * Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.

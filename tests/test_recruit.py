@@ -303,6 +303,9 @@ def test_fill_ranks_all_ready_rows_before_capping_eligible_picks(tmp_path):
 
 def test_governor_reads_do_not_hold_the_ledger_lock(tmp_path):
     import fcntl
+    # A host's ledger directory exists; the fill no longer takes the lock (and
+    # so creates it) before the probe.
+    eph.ledger_dir(tmp_path).mkdir(parents=True, exist_ok=True)
 
     def admits(harness):
         with (eph.ledger_dir(tmp_path) / ".lock").open("a") as handle:
@@ -368,3 +371,98 @@ def test_recruitment_adapter_refuses_a_partial_ready_snapshot(tmp_path, monkeypa
     out = recruit.fill(tmp_path, policy(), read_ready=lambda: adapter.recruitment_ready().exact(),
                        admits=lambda h: True, pr_heads=lambda repo: [], now=NOW)
     assert out.queued == [] and "UNKNOWN ready read" in out.line()
+
+
+# --- aegis-dj67: O(n) cooling, finished work, the spawn-queue feed ---------------
+
+def finished(name, item, verdict, ended, job="task"):
+    return {"name": name, "job": job, "item": item, "state": eph.DONE, "harness": "claude",
+            "ended_at": ended, "result": {"verdict": verdict}}
+
+
+def test_a_recent_blocked_report_cools_its_item_and_an_old_one_does_not(tmp_path):
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 60))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked",
+                                 NOW - eph.AFTER_REPORT_WINDOW_S - 60))
+    assert recruit.cooling(tmp_path, NOW) == {"a"}
+    fill(tmp_path, [row("a"), row("b")], pol=policy(max_agents=2))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
+
+
+def test_an_item_whose_last_job_reported_done_is_not_recruited_again(tmp_path):
+    # aegis-boa4: DONE, PR merged, item still open; the pool relaunched it 1 h later.
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "done", NOW - 3600))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "merged", NOW - 3600))
+    out, _ = fill(tmp_path, [row("a"), row("b"), row("c")], pol=policy(max_agents=3))
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["c"]
+    assert out.skipped.get("done-reported") == 2
+
+
+def test_a_later_failed_report_supersedes_an_older_done_one(tmp_path):
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "done", NOW - 9 * 3600))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "a", "failed", NOW - 8 * 3600))
+    assert recruit.done_reported(eph.records(tmp_path)) == set()
+    # A review job's verdict is not the item's work.
+    eph.write(tmp_path, finished("eph-review-cccccc", "b", "done", NOW - 60, job="review"))
+    assert recruit.done_reported(eph.records(tmp_path)) == set()
+
+
+@pytest.mark.parametrize("status", ["closed", "done", "tombstone"])
+def test_a_closed_item_is_never_recruited(status):
+    assert recruit.skip_reason(row("a", status=status), state()) == "closed"
+
+
+def test_fill_reads_the_ledger_a_bounded_number_of_times_and_never_scans_under_the_lock(
+        tmp_path, monkeypatch):
+    # 12-12 incident: cooling() re-read every record per record (O(n^2)) inside
+    # eph.lock and held it 23+ min over 3657 records.
+    import time as _time
+    n = 4000
+    for i in range(n):
+        eph.write(tmp_path, finished(f"eph-task-{i:06x}", f"old-{i % 900}",
+                                     ("blocked", "done", "failed")[i % 3], NOW - 3 * 3600 - i))
+    import contextlib
+    calls = {"records": 0, "under_lock": 0, "cooling_under_lock": 0}
+    depth = [0]
+    real, real_lock, real_cooling = eph.records, eph.lock, recruit.cooling
+
+    def counted(root):
+        calls["records"] += 1
+        calls["under_lock"] += bool(depth[0])
+        return real(root)
+
+    @contextlib.contextmanager
+    def watched(root):
+        with real_lock(root):
+            depth[0] += 1
+            try:
+                yield
+            finally:
+                depth[0] -= 1
+
+    def cooling_spy(*a, **kw):
+        calls["cooling_under_lock"] += bool(depth[0])
+        return real_cooling(*a, **kw)
+    monkeypatch.setattr(eph, "records", counted)
+    monkeypatch.setattr(eph, "lock", watched)
+    monkeypatch.setattr(recruit, "cooling", cooling_spy)
+    t0 = _time.monotonic()
+    out, _ = fill(tmp_path, [row(f"new-{k}") for k in range(30)], pol=policy(max_agents=4))
+    elapsed = _time.monotonic() - t0
+    assert len(out.queued) == 4
+    # 0.5 s measured standalone, 2.9 s once under the full suite's load. The scan
+    # counts below are the exact guard; the clock only catches a gross regression
+    # (the O(n^2) code ran past 2 minutes here).
+    assert elapsed < 10.0, f"fill took {elapsed:.2f}s over {n} records"
+    # An early count and one snapshot outside the lock, one recount under it.
+    assert calls["records"] <= 3
+    assert calls["under_lock"] <= 1 and calls["cooling_under_lock"] == 0
+
+
+def test_a_pool_launch_sends_no_stop_event(recruiting):
+    root, _panes, launched = recruiting
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2
+    events_dir = root / "events"
+    sent = [p.read_text() for p in events_dir.rglob("*.json")] if events_dir.exists() else []
+    assert not any("spawn-queue" in body for body in sent)
