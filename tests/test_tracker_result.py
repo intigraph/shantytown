@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 import pytest
 from shantytown import cli
 from shantytown.protocols import WorkItem
+from shantytown.sd import SdTracker
 from shantytown.tracker_result import observe
 
 
@@ -119,6 +120,71 @@ def test_failed_readback_is_unknown_not_replayed(monkeypatch,capsys):
     code,v = invoke(monkeypatch,capsys,t,"update",status="open")
     assert code and t.writes == 1
     assert v["phase"] == "READBACK" and v["mutation_outcome"] == "UNKNOWN"
+
+
+class ClearAssigneeTracker(SdTracker):
+    """Isolated native update transport; no live tracker reads or writes."""
+    def __init__(self, observed=None, failure=None):
+        self.item = WorkItem("exact-1", title="controlled fixture",
+                             status="in_progress", assignee="previous-owner", revision=50)
+        self.observed = observed
+        self.failure = failure
+        self.writes = 0
+        self.reads = 0
+
+    def get(self, item):
+        self.reads += 1
+        assert item == self.item.id
+        if self.writes and self.failure == "readback":
+            raise TimeoutError("readback unavailable")
+        if self.writes and self.failure == "missing-assignee":
+            from types import SimpleNamespace
+            return SimpleNamespace(id=item, status="open")
+        return self.item
+
+    def _bd_for(self, item, *command):
+        from dataclasses import replace
+        assert item == self.item.id
+        assert command == ("update", item, "--status=open", "--if-revision=50", "--assignee=", "--json")
+        self.writes += 1
+        self.item = replace(self.item, status="open", assignee=self.observed, revision=51)
+        if self.failure == "timeout":
+            raise subprocess.TimeoutExpired("controlled command", 30)
+        return subprocess.CompletedProcess(command, 1 if self.failure == "mutation" else 0, "", "")
+
+
+@pytest.mark.parametrize("observed,verified", [
+    (None, True), ("", True), ("previous-owner", False),
+    ("another-owner", False), (" ", False), (False, False),
+])
+def test_clear_assignee_readback(monkeypatch, capsys, observed, verified):
+    tracker = ClearAssigneeTracker(observed=observed)
+    code, result = invoke(monkeypatch, capsys, tracker, "update",
+                          status="open", assignee="", if_revision=50)
+    assert tracker.writes == 1
+    assert tracker.reads == 2
+    assert tracker.item.revision == 51
+    assert tracker.item.title == "controlled fixture"
+    assert result["phase"] == "READBACK"
+    if verified:
+        assert code == 0
+        assert result["mutation_outcome"] == "COMMITTED"
+        assert result["data"]["result"] == "verified"
+        assert result["data"]["fields"] == {"status": "open", "assignee": ""}
+    else:
+        assert code != 0
+        assert result["mutation_outcome"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("failure", ["readback", "missing-assignee", "timeout", "mutation"])
+def test_clear_assignee_without_evidence_stays_unknown(monkeypatch, capsys, failure):
+    tracker = ClearAssigneeTracker(failure=failure)
+    code, result = invoke(monkeypatch, capsys, tracker, "update",
+                          status="open", assignee="", if_revision=50)
+    assert code != 0
+    assert result["mutation_outcome"] == "UNKNOWN"
+    assert tracker.writes == 1
+    assert tracker.reads == (2 if failure in {"readback", "missing-assignee"} else 1)
 
 
 def test_untrusted_error_fields_cannot_break_envelope(monkeypatch,capsys):

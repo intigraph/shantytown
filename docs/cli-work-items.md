@@ -65,6 +65,11 @@ report COMMITTED, including already satisfied state; this does not promise a
 new transaction. Dry runs have NOT_APPLICABLE mutation outcome. The operation
 ID correlates diagnostics and does not replace native idempotence or CAS.
 
+For `update --assignee ''`, an exact readback of either an empty string or null
+verifies the cleared owner. Other fields retain exact comparison. A nonempty
+owner, failed submission or unreadable readback remains unproven; the command
+never resubmits automatically.
+
 Known SDK exit codes and categories survive wrapping. HTTP auth, policy and
 timeout responses, missing input, malformed JSON, conflicts and indeterminate
 commits remain distinct; unknown classifications remain UNKNOWN. Errors omit

@@ -405,8 +405,14 @@ def _command(args, tracker):
         tracker.update(item.id, **options, **fields)
         phase("READBACK")
         after = exact(tracker, item.id)
-        if any(getattr(after, key, None) != value for key, value in fields.items()):
-            raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
+        for key, value in fields.items():
+            actual = getattr(after, key, object())
+            # Native readers represent an explicitly cleared owner as null.
+            # Missing evidence and other falsey values must still fail readback.
+            if key == "assignee" and value == "" and actual is None:
+                continue
+            if actual != value:
+                raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:
