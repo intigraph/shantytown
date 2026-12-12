@@ -58,6 +58,152 @@ def _write(path, *events):
     return path
 
 
+# --- investigate alert events
+
+def _alert_hint(item='it-1', fingerprint='0123456789ab'):
+    from shantytown.investigate_alert import episode_id
+    identity = dict(version=1, item=item, fingerprint_kind='escalation-bridge',
+                    fingerprint=fingerprint, onset_utc='2026-01-01T00:00:00Z')
+    return dict(reason='investigate-unacked', job='triage', alert_identity=identity,
+                revision=1, event_id=episode_id(identity))
+
+
+@pytest.mark.parametrize('bad', [dict(repo='o/n'), dict(pr=None), dict(job='review'),
+                                 dict(alert_identity=None), dict(revision=True),
+                                 dict(reason='ci-red'), dict(event_id='0' * 64)])
+def test_alert_hint_refuses_conflicting_fields(bad):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(_alert_hint() | bad))
+
+
+def test_disabled_alerts_never_touch_forge_or_settle(store, tmp_path, monkeypatch, capsys):
+    from shantytown import pr_triage
+    root, _, launched = store
+    def fail(*args, **kwargs):
+        pytest.fail('alert reached PR handling')
+    monkeypatch.setattr(pr_triage, 'discover', fail)
+    monkeypatch.setattr(cli, '_spawn_api', fail)
+    path = _write(tmp_path / 'alerts', _alert_hint(), _alert_hint('it-2', 'abcdef012345'))
+    for _ in range(2):
+        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+        assert 'holding 2 investigate alert' in capsys.readouterr().err
+    assert not launched and not eph.tickets(root) and not pe.settled(root)
+
+
+def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
+    root, _, launched = store
+    a, b = _alert_hint(), _alert_hint('it-2', 'abcdef012345')
+    ledger = pe.ledger_path(root)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    _write(ledger, dict(a, outcome='admitted'), dict(b, outcome='spawning'))
+    path = _write(tmp_path / 'mixed', a, _ev(), b)
+    for _ in range(2):
+        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert set(pe.settled(root)) == {_ev()['event_id']}
+    assert not pe.attempted(root).keys() & {a['event_id'], b['event_id']}
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
+@pytest.mark.parametrize('late_ack', [False, True])
+def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, late_ack):
+    from shantytown.investigate_alert import build_ticket
+    root, _, launched, _, _ = codex_store
+    from shantytown.investigate_alert import check_intent
+    event = _alert_hint()
+    calls = []
+
+    def current(item):
+        calls.append(item)
+        now = 1800000000000000000
+        owner = dict(item=item, episode=event['event_id'], revision=2, open=True,
+                     reportable=True, keeper='ops', assignee='ops')
+        row = dict(identity=event['alert_identity'], keeper='ops', complete=True,
+                   unique=True, firing=True, ack_known=True, owner_open=True,
+                   acked=late_ack and len(calls) >= 3, suppressed=False, adopted=False,
+                   test=False, canary=False, observed_ns=now, ack_deadline_ns=now-1,
+                   sre_action='investigate')
+        return owner, row, now, 100
+
+    (root / 'alert-intents').mkdir(mode=0o700)
+    ticket, intent = build_ticket(event, authenticate=cli._spawn_actor,
+                                  role_of=lambda _: 'administrator',
+                                  harness='codex', priority=1, now=10)
+    with eph.lock(root):
+        check_intent(root, ticket, authenticate=cli._spawn_actor,
+                     role_of=lambda _: 'administrator', read_current=current, reserve=True)
+        eph.enqueue(root, ticket)
+        eph.release(root, ticket['id'])
+    queued, = eph.tickets(root)
+    # Exercise the spawn consumer with fixture intent and the intercepted
+    # launcher. The live queue continues to hold all alert tickets.
+    ns = cli._parse_args(['--root', str(root), 'agent', 'spawn', '--ephemeral',
+                          '--job', 'triage', '--item', queued['item'], '--harness', 'codex'])
+    ns.root = root
+    ns._ticket = queued
+    ns._alert_reader = current
+    from shantytown import spawn_preflight
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('\n[[credentials]]\nname="SHANTY_FORGE_TOKEN_FILE"\n'
+                     'source="env:MISSING_FIXTURE_SOURCE"\ndeliver="file"\nto=["jobs"]\n')
+    checked = []
+    original_preflight = spawn_preflight.credential_presence
+
+    def preflight(rows):
+        checked.append(rows)
+        return original_preflight(rows)
+
+    monkeypatch.setattr(spawn_preflight, 'credential_presence', preflight)
+    monkeypatch.setattr(cli, '_request_forge', lambda *a, **k: pytest.fail('Forge lookup'))
+    outcome = cli._cmd_spawn(ns)
+    assert checked == [()]
+    if late_ack:
+        assert outcome != cli.OK
+        assert len(calls) == 3 and not launched and not eph.records(root)
+        return
+    assert outcome == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert job['requester'] == 'pool'
+    assert job['spawned_by'] == 'boss'
+    assert job['recruit']['requester'] == 'chaski'
+    assert job['source'] == job['recruit']['source'] == 'chaski:investigate-alert'
+    assert job['request_id'] == event['event_id']
+    from shantytown import investigate_alert, job_evidence
+    from shantytown.files import FilesTracker
+    prompt = cli._spawn_job_prompt(job)
+    assert 'NO ACK' in prompt and 'runbook' in prompt
+    assert event['alert_identity']['fingerprint'] in prompt
+    with pytest.raises(eph.Refused):
+        investigate_alert.check_job(root, job, reserve=True)
+    board = root / 'fixture-items'
+    board.mkdir()
+    original = board / 'it-1.json'
+    original.write_text(json.dumps(dict(assignee='ops')))
+    monkeypatch.setattr(cli, '_tracker', lambda a: FilesTracker(board))
+    create = cli._spawn_result_evidence(ns)
+    for change in (dict(item='other'), dict(request_id='0' * 64), dict(ticket='changed'),
+                   dict(spawned_by='other'), dict(source=None)):
+        with pytest.raises(eph.Refused):
+            create(job | change, 'must never post')
+    eph.record_result(root, job['name'], 'done', 'Observed two failures', 'report', 20)
+    for _ in range(2):
+        result = job_evidence.deliver(root, job['name'], create=create,
+                                      comment=cli._spawn_item_comment(ns))
+        assert result['report_evidence']['state'] == 'posted'
+    comment, = json.loads(original.read_text())['comments']
+    assert event['event_id'] in comment['body']
+    assert 'Observed two failures' in comment['body']
+    assert not (board / 'other.json').exists()
+
+
+def test_hand_spawn_has_no_alert_source(store):
+    root, _, launched = store
+    assert _st(root, '--ephemeral', '--job', 'triage', '--item', 'it-1') == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert 'source' not in job and 'recruit' not in job and job['request_id'] is None
+
+
 # --- the contract -----------------------------------------------------------
 
 def test_event_id_is_the_contract_sha256():
@@ -1048,133 +1194,3 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
     events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
     _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
     assert len(calls) == want
-
-
-def _alert_hint(item='it-1', fingerprint='0123456789ab'):
-    from shantytown.investigate_alert import episode_id
-    identity = dict(version=1, item=item, fingerprint_kind='escalation-bridge',
-                    fingerprint=fingerprint, onset_utc='2026-01-01T00:00:00Z')
-    return dict(reason='investigate-unacked', job='triage', alert_identity=identity,
-                revision=1, event_id=episode_id(identity))
-
-
-@pytest.mark.parametrize('bad', [dict(repo='o/n'), dict(pr=None), dict(job='review'),
-                                 dict(alert_identity=None), dict(revision=True),
-                                 dict(reason='ci-red'), dict(event_id='0' * 64)])
-def test_alert_hint_refuses_conflicting_fields(bad):
-    with pytest.raises(ValueError):
-        pe.parse(json.dumps(_alert_hint() | bad))
-
-
-def test_disabled_alerts_never_touch_forge_or_settle(store, tmp_path, monkeypatch, capsys):
-    from shantytown import pr_triage
-    root, _, launched = store
-    def fail(*args, **kwargs):
-        pytest.fail('alert reached PR handling')
-    monkeypatch.setattr(pr_triage, 'discover', fail)
-    monkeypatch.setattr(cli, '_spawn_api', fail)
-    path = _write(tmp_path / 'alerts', _alert_hint(), _alert_hint('it-2', 'abcdef012345'))
-    for _ in range(2):
-        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
-        assert 'holding 2 investigate alert' in capsys.readouterr().err
-    assert not launched and not eph.tickets(root) and not pe.settled(root)
-
-
-def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
-    root, _, launched = store
-    a, b = _alert_hint(), _alert_hint('it-2', 'abcdef012345')
-    ledger = pe.ledger_path(root)
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    _write(ledger, dict(a, outcome='admitted'), dict(b, outcome='spawning'))
-    path = _write(tmp_path / 'mixed', a, _ev(), b)
-    for _ in range(2):
-        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
-    assert set(pe.settled(root)) == {_ev()['event_id']}
-    assert not pe.attempted(root).keys() & {a['event_id'], b['event_id']}
-    assert len(launched) == 1 and not eph.tickets(root)
-
-
-@pytest.mark.parametrize('late_ack', [False, True])
-def test_alert_job_attribution_after_queue_release(codex_store, monkeypatch, late_ack):
-    from shantytown.investigate_alert import build_ticket
-    root, _, launched, _, _ = codex_store
-    from shantytown.investigate_alert import check_intent
-    event = _alert_hint()
-    calls = []
-
-    def current(item):
-        calls.append(item)
-        now = 1800000000000000000
-        owner = dict(item=item, episode=event['event_id'], revision=2, open=True,
-                     reportable=True, keeper='ops', assignee='ops')
-        row = dict(identity=event['alert_identity'], keeper='ops', complete=True,
-                   unique=True, firing=True, ack_known=True, owner_open=True,
-                   acked=late_ack and len(calls) >= 3, suppressed=False, adopted=False,
-                   test=False, canary=False, observed_ns=now, ack_deadline_ns=now-1,
-                   sre_action='investigate')
-        return owner, row, now, 100
-
-    (root / 'alert-intents').mkdir(mode=0o700)
-    ticket, intent = build_ticket(event, authenticate=cli._spawn_actor,
-                                  role_of=lambda _: 'administrator',
-                                  harness='codex', priority=1, now=10)
-    with eph.lock(root):
-        check_intent(root, ticket, authenticate=cli._spawn_actor,
-                     role_of=lambda _: 'administrator', read_current=current, reserve=True)
-        eph.enqueue(root, ticket)
-        eph.release(root, ticket['id'])
-    queued, = eph.tickets(root)
-    # Exercise the spawn consumer with fixture intent and the intercepted
-    # launcher. The live queue continues to hold all alert tickets.
-    ns = cli._parse_args(['--root', str(root), 'agent', 'spawn', '--ephemeral',
-                          '--job', 'triage', '--item', queued['item'], '--harness', 'codex'])
-    ns.root = root
-    ns._ticket = queued
-    ns._alert_reader = current
-    monkeypatch.setattr(cli, '_request_forge', lambda *a, **k: pytest.fail('Forge lookup'))
-    if late_ack:
-        assert cli._cmd_spawn(ns) != cli.OK
-        assert len(calls) == 3 and not launched and not eph.records(root)
-        return
-    assert cli._cmd_spawn(ns) == cli.OK
-    job, = eph.records(root)
-    assert len(launched) == 1
-    assert job['requester'] == 'pool'
-    assert job['spawned_by'] == 'boss'
-    assert job['recruit']['requester'] == 'chaski'
-    assert job['source'] == job['recruit']['source'] == 'chaski:investigate-alert'
-    assert job['request_id'] == event['event_id']
-    from shantytown import investigate_alert, job_evidence
-    from shantytown.files import FilesTracker
-    prompt = cli._spawn_job_prompt(job)
-    assert 'NO ACK' in prompt and 'runbook' in prompt
-    assert event['alert_identity']['fingerprint'] in prompt
-    with pytest.raises(eph.Refused):
-        investigate_alert.check_job(root, job, reserve=True)
-    board = root / 'fixture-items'
-    board.mkdir()
-    original = board / 'it-1.json'
-    original.write_text(json.dumps(dict(assignee='ops')))
-    monkeypatch.setattr(cli, '_tracker', lambda a: FilesTracker(board))
-    create = cli._spawn_result_evidence(ns)
-    for change in (dict(item='other'), dict(request_id='0' * 64), dict(ticket='changed'),
-                   dict(spawned_by='other'), dict(source=None)):
-        with pytest.raises(eph.Refused):
-            create(job | change, 'must never post')
-    eph.record_result(root, job['name'], 'done', 'Observed two failures', 'report', 20)
-    for _ in range(2):
-        result = job_evidence.deliver(root, job['name'], create=create,
-                                      comment=cli._spawn_item_comment(ns))
-        assert result['report_evidence']['state'] == 'posted'
-    comment, = json.loads(original.read_text())['comments']
-    assert event['event_id'] in comment['body']
-    assert 'Observed two failures' in comment['body']
-    assert not (board / 'other.json').exists()
-
-
-def test_hand_spawn_has_no_alert_source(store):
-    root, _, launched = store
-    assert _st(root, '--ephemeral', '--job', 'triage', '--item', 'it-1') == cli.OK
-    job, = eph.records(root)
-    assert len(launched) == 1
-    assert 'source' not in job and 'recruit' not in job and job['request_id'] is None
