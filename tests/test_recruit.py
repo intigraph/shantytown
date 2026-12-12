@@ -390,7 +390,6 @@ def test_a_recent_blocked_report_cools_its_item_and_an_old_one_does_not(tmp_path
 
 
 def test_a_refused_or_failed_launch_backs_off_for_six_hours(tmp_path):
-    # sattler 12-12: a3zx.2 was recruited, "launch refused", re-recruited within a minute, 7x.
     assert recruit.BACKOFF_S >= 6 * 3600
     eph.write(tmp_path, {**finished("eph-task-aaaaaa", "a", "failed", NOW - 60),
                          "result": {"verdict": "failed", "summary": "launch refused (account admission busy)"}})
@@ -482,7 +481,7 @@ def test_a_pool_launch_sends_no_stop_event(recruiting):
 
 
 def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monkeypatch, capsys):
-    # aegis-dj67: AdmissionUnavailable used to print only, so the job ended
+    # AdmissionUnavailable used to print only, so the job ended
     # "launch refused (see the spawner's stderr)" with no recorded cause.
     import contextlib
     from types import SimpleNamespace
@@ -503,7 +502,7 @@ def test_a_busy_admission_refusal_names_its_cause_for_the_ledger(tmp_path, monke
 
 
 def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypatch):
-    # aegis-dj67 (sattler): back-to-back launches each hit the busy admission lock and
+    # Back-to-back launches each hit the busy admission lock and
     # each refusal ended a job. The drain must stop at the first one, recruit included.
     from types import SimpleNamespace
     from shantytown import cli

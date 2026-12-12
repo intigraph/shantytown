@@ -541,10 +541,10 @@ rank within the tier: directive-linked work, children of `[fleet] focus_epics`,
 lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
 blocked, parked and decision-gated items; items assigned to a crew member (a crew
 plate is theirs); items a live job or a queued ticket already references; items
-whose pool ticket was dropped in the last 24 h or whose task reported blocked in
-the last 2 h; closed items, and items whose newest finished task job reported
+whose pool ticket was dropped in the last 24 h or whose task failed or reported
+blocked in the last 6 h; closed items, and items whose newest finished task job reported
 `done` or `merged` (the item is open only until someone closes it; a later
-`blocked` or `failed` report makes it eligible again); items with no single `repo:owner/name` label; Forgejo repositories
+`blocked` or `failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
 when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
@@ -565,7 +565,8 @@ trigger. A pool launch sends no queue notice (the item comment and the job's
 result already report it); a dropped pool ticket wakes the administrator live.
 Queue notices are live wakes, never stop events: the spawn queue is not an
 agent, and as a stop event every launch read "spawn-queue stopped ...
-re-dispatch spawn-queue".
+re-dispatch spawn-queue". If account admission is busy, the job records the
+refusal reason and the drain stops. Remaining tickets wait for the next drain.
 
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads

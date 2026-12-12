@@ -30,6 +30,9 @@ def sh(*args, cwd=None):
 def checkout(base: Path, name: str, *, pushed=True, dirty=False) -> Path:
     remote = base / f"{name}.git"
     sh("git", "init", "-q", "--bare", str(remote))
+    # Local pushes strip the client’s -c settings. Detached maintenance on
+    # the bare remote can unlink a lock between rglob() and utime().
+    sh("git", "config", "receive.autoGC", "false", cwd=remote)
     work = base / name
     sh("git", "clone", "-q", str(remote), str(work))
     for k, v in (("user.email", "t@example.invalid"), ("user.name", "t")):
