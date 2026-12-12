@@ -73,7 +73,7 @@ def test_spawn_uses_bound_head_before_settings(store, monkeypatch):
     root, _, launched = store
     repo = cli._resolve_repo('o/n')
     _, head = heads(repo)
-    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec: record(head)['publication_binding'])
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg: record(head)['publication_binding'])
     original = eph.write_attended_settings
     def settings(rec, **kwargs):
         assert git(rec['workspace'], 'rev-parse', 'HEAD') == head
