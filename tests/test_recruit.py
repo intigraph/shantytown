@@ -430,9 +430,16 @@ def test_fill_reads_the_ledger_a_bounded_number_of_times_and_never_scans_under_t
     # eph.lock and held it 23+ min over 3657 records.
     import time as _time
     n = 4000
+    # Seed the ledger directly: eph.write fsyncs the file and its directory per
+    # record, and 4000 of those took 167 s on a slow disk, past the suite's
+    # 120 s timeout, which killed the xdist worker. Seeding is not under test.
+    ledger = eph.ledger_dir(tmp_path)
+    ledger.mkdir(parents=True, exist_ok=True)
     for i in range(n):
-        eph.write(tmp_path, finished(f"eph-task-{i:06x}", f"old-{i % 900}",
-                                     ("blocked", "done", "failed")[i % 3], NOW - 3 * 3600 - i))
+        rec = finished(f"eph-task-{i:06x}", f"old-{i % 900}",
+                       ("blocked", "done", "failed")[i % 3], NOW - 3 * 3600 - i)
+        (ledger / f"{rec['name']}.json").write_text(json.dumps(rec))
+    assert len(eph.records(tmp_path)) == n
     import contextlib
     calls = {"records": 0, "under_lock": 0, "cooling_under_lock": 0}
     depth = [0]

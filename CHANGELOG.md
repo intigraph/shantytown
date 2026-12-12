@@ -10,6 +10,10 @@
 ### Bug Fixes
 
 * Recruitment waits six hours before retrying a failed or blocked task. Busy account admission records the refusal reason and stops the current queue drain.
+* Under disk pressure, skip trees whose last reap freed no space within the sweep interval.
+* Fetch and prune each repository once per reap pass across orphan and ended-tree cleanup.
+* Retry kept orphan trees at most hourly, starting with the least recently tried.
+
 * An ended ephemeral job releases its item: when the item's assignee still names the job, the ending clears it (revision-guarded; status unchanged). Torn-down jobs had left 77 open items assigned to job names with no ledger record, which kept them out of pool recruitment (aegis-dj67).
 * The pool fill no longer scans the ledger under the ephemeral lock: cooling reads the records once (it was O(records^2) and held the lock 23+ minutes over 3657 records), and the pick skips closed items and items whose last task job reported done or merged. Spawn-queue notices are live wakes, not stop events, and pool launches send none (aegis-dj67).
 * Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
