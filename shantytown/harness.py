@@ -1209,16 +1209,15 @@ class CodexHarness:
                 # A missing/wrong mount must refuse BEFORE stopping the old daemon.
                 # This opt-in is a capacity boundary, unlike best-effort durability.
                 session_preflight = session_storage.command() + " && "
-            data_base = Path(os.environ.get(
-                "XDG_DATA_HOME", Path.home() / ".local" / "share"))
             # Share the daemon package INCLUDING its native installer lock.
             # Only daemon control/socket/session state remains card-specific.
-            durable_packages = (data_base / "shantytown" / "codex"
-                                / "packages" / "app-server-daemon")
+            from .codex_release import daemon_root
+            durable_packages = daemon_root()
             package_setup = (
                 f"{shlex.quote(sys.executable)} -m shantytown.codex_packages "
                 f"--home {shlex.quote(str(daemon_home))} "
                 f"--durable {shlex.quote(str(durable_packages))}"
+                f" --standalone {shlex.quote(str(standalone))}"
             )
             bootstrap = " && ".join((
                 path_shim_setup,

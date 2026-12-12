@@ -12383,6 +12383,13 @@ def _cmd_crew(a) -> int:
         for name, why in codex_blocked:
             print(f"    · {name}: {why}")
         print("    `st agent new <agent>` repairs only that card's daemon and stale lock.")
+    # The TUI and the daemon run different packages; upgrading only the TUI
+    # once read as a finished upgrade while every daemon stayed old.
+    from .codex_release import crew_drift
+    if release_drift := crew_drift(a.root, agents):
+        print("  ⚠ Codex daemon and standalone TUI releases differ or are UNKNOWN")
+        for row in release_drift:
+            print(f"    · {row.line()} — {row.advice()}")
     if blocked_cycles:
         print(f"  ⚠ {len(blocked_cycles)} REQUESTED cycle(s) REFUSED and still "
               f"pending — NOT in flight:")
