@@ -5498,7 +5498,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if req.job == "task" and req.repo and not a.dry_run:
             red_base = _spawn_base_ci(req, cfg=cfg)
             if red_base is not None:
-                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                fixing = ((main_event["branch"], main_event["head"])
+                          if main_bound and main_event else None)
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
                 if why:
                     raise eph.Refused(why)
         if recruitment is not None:
@@ -5678,6 +5680,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if despite_red_base and red_base is not None and red_base[2]:
                 rec["despite_red_base"] = {"reason": despite_red_base, "by": actor or "operator",
                                            "head": red_base[1], "failing": list(red_base[2])[:20]}
+            if (not despite_red_base and main_bound and main_event and red_base is not None
+                    and red_base[2] and (red_base[0], red_base[1]) == (main_event["branch"], main_event["head"])):
+                # The red base is this job's subject, not an inherited defect.
+                rec["red_base_subject"] = {"branch": red_base[0], "head": red_base[1],
+                                           "failing": list(red_base[2])[:20]}
             if despite_blocker and req.job == "task":
                 rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:
@@ -6559,26 +6566,43 @@ def _spawn_drain_events(a) -> int:
     return rc
 
 
+# Bounded check-context pages (100 each) for the main-red freshness proof.
+_MAIN_RED_CHECK_PAGES = 5
+
+
 def _drain_main_red_stale(ev):
     """Fresh bounded default-head/latest-check proof. Unknown never recruits."""
     owner, name = ev["repo"].split("/")
-    query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
-             + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100) {"
-             + " pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt }"
-             + " ... on StatusContext { context state createdAt } } } } } } } } }")
-    raw = _gh_json("graphql", "-f", "query=" + query)
-    if raw.get("errors"):
-        raise ValueError("forge returned GraphQL errors")
-    ref = raw["data"]["repository"]["defaultBranchRef"]
-    if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
-        raise ValueError("default head unreadable")
-    if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
-        return "default branch/head superseded"
-    contexts = ref["target"]["statusCheckRollup"]["contexts"]
-    if contexts["pageInfo"]["hasNextPage"]:
+    nodes, after = [], None
+    # A repository with more than 100 contexts on its head (quipu carries ~106) was
+    # always UNKNOWN here, so its red mains never recruited. Read every page up to
+    # a bound; the head must not move between pages, and past the bound stays UNKNOWN.
+    for _page in range(_MAIN_RED_CHECK_PAGES):
+        cursor = "" if after is None else ",after:" + json.dumps(after)
+        query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+                 + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100"
+                 + cursor + ") { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun"
+                 + " { name status conclusion startedAt completedAt }"
+                 + " ... on StatusContext { context state createdAt } } } } } } } } }")
+        raw = _gh_json("graphql", "-f", "query=" + query)
+        if raw.get("errors"):
+            raise ValueError("forge returned GraphQL errors")
+        ref = raw["data"]["repository"]["defaultBranchRef"]
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
+            raise ValueError("default head unreadable")
+        if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
+            return "default branch/head superseded"
+        contexts = ref["target"]["statusCheckRollup"]["contexts"]
+        nodes.extend(contexts["nodes"])
+        if not contexts["pageInfo"]["hasNextPage"]:
+            break
+        after = contexts["pageInfo"].get("endCursor")
+        if not after:
+            raise ValueError("check page cursor missing")
+    else:
         raise ValueError("check page truncated")
     latest = {}
-    for check in contexts["nodes"]:
+    for check in nodes:
         kind = check["__typename"]
         if kind == "CheckRun":
             name, at = check["name"], check.get("startedAt")

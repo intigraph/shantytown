@@ -320,7 +320,8 @@ def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
             f"with: --despite-blocker REASON")
 
 
-def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None) -> str | None:
+def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None,
+                    *, fixing: tuple[str, str] | None = None) -> str | None:
     """Why a fresh task job must not launch on a red base, or None.
 
     `failing` is the list of failed check names on the base head, or None when
@@ -328,6 +329,13 @@ def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | N
     base inherits that red, cannot show its own change green, and reports
     blocked (aegis-n27d.8.2). --despite-red-base REASON is the override."""
     if not failing or (despite or "").strip():
+        return None
+    # `fixing` is the (branch, head) of the validated main-red event the job is
+    # bound to. That job exists to turn exactly this red base green, so the red
+    # base is its subject, not an inherited defect: it launches. Only the exact
+    # red sha is exempt; a newer red head on the branch still refuses, and its
+    # own main-red event recruits its own job.
+    if fixing is not None and tuple(fixing) == (branch, head):
         return None
     names = list(failing)
     shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
