@@ -6262,6 +6262,17 @@ def _spawn_drain_events(a) -> int:
             if not a.dry_run:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
+        # Partition before PR discovery, retries, head indexing or Forge access.
+        # Until the protected requester and writer are bound, leave every
+        # alert unsettled, including on replay and beyond the PR retry TTL.
+        alerts = [e for e in events if pe.is_alert(e)]
+        if alerts:
+            print(f"  holding {len(alerts)} investigate alert(s): admission disabled",
+                  file=sys.stderr)
+            rc = CANNOT_TELL
+            events = [e for e in events if not pe.is_alert(e)]
+            if not events:
+                return rc
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e) and e.get("forge", "github") == "github"]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())

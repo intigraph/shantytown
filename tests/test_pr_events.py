@@ -1048,3 +1048,47 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
     events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
     _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
     assert len(calls) == want
+
+
+def _alert_hint(item='it-1', fingerprint='0123456789ab'):
+    from shantytown.investigate_alert import episode_id
+    identity = dict(version=1, item=item, fingerprint_kind='escalation-bridge',
+                    fingerprint=fingerprint, onset_utc='2026-01-01T00:00:00Z')
+    return dict(reason='investigate-unacked', job='triage', alert_identity=identity,
+                revision=1, event_id=episode_id(identity))
+
+
+@pytest.mark.parametrize('bad', [dict(repo='o/n'), dict(pr=None), dict(job='review'),
+                                 dict(alert_identity=None), dict(revision=True),
+                                 dict(reason='ci-red'), dict(event_id='0' * 64)])
+def test_alert_hint_refuses_conflicting_fields(bad):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(_alert_hint() | bad))
+
+
+def test_disabled_alerts_never_touch_forge_or_settle(store, tmp_path, monkeypatch, capsys):
+    from shantytown import pr_triage
+    root, _, launched = store
+    def fail(*args, **kwargs):
+        pytest.fail('alert reached PR handling')
+    monkeypatch.setattr(pr_triage, 'discover', fail)
+    monkeypatch.setattr(cli, '_spawn_api', fail)
+    path = _write(tmp_path / 'alerts', _alert_hint(), _alert_hint('it-2', 'abcdef012345'))
+    for _ in range(2):
+        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+        assert 'holding 2 investigate alert' in capsys.readouterr().err
+    assert not launched and not eph.tickets(root) and not pe.settled(root)
+
+
+def test_alert_history_and_input_cannot_mask_pr_replay(store, tmp_path):
+    root, _, launched = store
+    a, b = _alert_hint(), _alert_hint('it-2', 'abcdef012345')
+    ledger = pe.ledger_path(root)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    _write(ledger, dict(a, outcome='admitted'), dict(b, outcome='spawning'))
+    path = _write(tmp_path / 'mixed', a, _ev(), b)
+    for _ in range(2):
+        assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert set(pe.settled(root)) == {_ev()['event_id']}
+    assert not pe.attempted(root).keys() & {a['event_id'], b['event_id']}
+    assert len(launched) == 1 and not eph.tickets(root)

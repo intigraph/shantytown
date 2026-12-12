@@ -59,3 +59,21 @@ def eligible(identity, request_id, observation, *, now_ns, interval_ns):
     # A pre-deadline observation cannot age into evidence of a missed ACK.
     return (interval_ns > 0 and 0 <= now_ns - seen <= interval_ns
             and start < deadline < seen)
+
+
+REASON = 'investigate-unacked'
+
+
+def parse_hint(event):
+    """Validate only episode identity. A hint never supplies live authority."""
+    if (set(event) != {'reason', 'job', 'alert_identity', 'revision', 'event_id'}
+            or event['reason'] != REASON or event['job'] != 'triage'
+            or type(event['revision']) is not int or not 0 < event['revision'] < 2**53):
+        raise ValueError('invalid investigate alert envelope')
+    try:
+        expected = episode_id(event['alert_identity'])
+    except IdentityError as exc:
+        raise ValueError('invalid investigate alert identity') from exc
+    if event['event_id'] != expected:
+        raise ValueError('investigate alert episode mismatch')
+    return event
