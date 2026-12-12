@@ -112,4 +112,8 @@ def merge(root, name, *, api=None):
                                     receipt['head'], 'HEAD'], capture_output=True, timeout=60).returncode)):
         raise eph.Refused('publication receipt remote head read-back differs')
     eph.record_publication(root, name, receipt, workspace)
+    # Only a read-back-verified publication starts (or joins) the PR's run:
+    # the job's own receipt is a claim, the forge read above is the evidence.
+    from . import code_change
+    code_change.opened(root, {**rec, 'pr': receipt['pr'], 'head': receipt['head']})
     return 'publication recorded'

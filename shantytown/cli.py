@@ -4564,6 +4564,43 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     return state, receipt
 
 
+def _spawn_code_change_review(a, job, verdict, head, landing, reason, *, reader=None,
+                              gh=None, signer=None):
+    """Sign the review job's steps on the PR's code-change run. Never raises.
+
+    The classification reads the repo's review mode itself so an unreadable
+    policy stays UNKNOWN here (and refuses the classification) rather than
+    collapsing into "non-author" the way the merge gate's fail-closed read does.
+    """
+    from . import code_change, job_runs
+    from . import ephemeral as eph
+    try:
+        signer = signer or job_runs.signer_for(job)
+        if signer is None:
+            return None                 # runs off: no reads, no record
+        from .crew_rules import named_rows
+        from .query_identity import declared_read_operation
+        try:
+            with declared_read_operation("review-policy"):
+                rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
+                                              {"repo": job["repo"]}, limit=8, timeout=5)
+            mode = eph.review_mode_from_rows(rows)
+        except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a mode
+            mode = None
+        ci_seen = job.get("forge") == "forgejo" and landing == "merged"
+        if not ci_seen and job.get("forge") != "forgejo" and head and head == job.get("head"):
+            try:
+                checks = (gh or _gh_json)(f"repos/{job['repo']}/commits/{head}/check-runs"
+                                          "?per_page=100").get("check_runs")
+                ci_seen = code_change.ci_green(checks)
+            except Exception:  # noqa: BLE001 - unread CI is simply not observed green
+                ci_seen = False
+        return code_change.reviewed(a.root, job, mode, verdict, outcome=landing,
+                                    ci_seen=ci_seen, reason=reason, signer=signer)
+    except Exception:  # noqa: BLE001 - recording never costs the job its report
+        return None
+
+
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
                  sleep=None) -> int:
     from . import ephemeral as eph, queue_jump
@@ -4634,6 +4671,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     # state and never re-run the merge (aegis-1jtb).
     verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, attempts=1)
     if verdict in ("merged", "enqueued"):
+        from . import code_change
+        code_change.landed(a.root, rec, verdict, ci_seen=True)
         print(f"  {line}; already {verdict} before this job merged; "
               f"now report --verdict {verdict}")
         return OK
@@ -4664,6 +4703,9 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, strict_head=jumped)
     if verdict == "blocked":
         raise eph.Refused(line + "; report --verdict blocked with this state")
+    # The gate above proved complete green checks at this exact head.
+    from . import code_change
+    code_change.landed(a.root, rec, verdict, ci_seen=True)
     if note:
         line += '; ' + note
     print(f"  {line}; now report --verdict {verdict}")
@@ -5193,6 +5235,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
+            landing = None
             if job.get("job") == "review" and a.verdict == "approve":
                 try:
                     if job.get("forge") == "forgejo":
@@ -5201,11 +5244,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     else:
                         _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
                                                              review_job=job)
+                    landing = _state
                     summary += "\n\n" + receipt
                     problem = ""  # Signature diagnostics above are advisory after admission.
                 except Exception as error:  # reporting and teardown remain mandatory
                     problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
                     summary += "\n\n" + problem
+            if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
+                _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
                                        detached=True)
             if problem:
