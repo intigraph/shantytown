@@ -92,6 +92,7 @@ import hashlib
 import json
 import re
 import tomllib
+from pathlib import Path
 from typing import Any
 
 # The env var that names codex's home directory — the directory config.toml
@@ -463,6 +464,40 @@ def trust_projects(existing: str, workspaces) -> str:
         entry["trust_level"] = "trusted"
         merged[w] = entry
     return dumps({**current, "projects": merged}, existing=existing)
+
+
+def _role_settings(data: bytes) -> tuple[set[str], str]:
+    """Separate job-owned workspace trust from the settings a role needs to reload."""
+    from .ephemeral import is_ephemeral_name
+
+    text = data.decode("utf-8")
+    config = tomllib.loads(text)
+    projects = config.get("projects")
+    transient = set()
+    if isinstance(projects, dict):
+        for key, entry in list(projects.items()):
+            path = Path(key)
+            if (path.is_absolute() and path.parent.name.endswith("-wt")
+                    and is_ephemeral_name(path.name) and isinstance(entry, dict)
+                    and entry.get("trust_level") == "trusted"):
+                transient.add(key)
+                del entry["trust_level"]
+                if not entry:
+                    del projects[key]
+        if transient and not projects:
+            del config["projects"]
+    return transient, dumps(config, existing=text)
+
+
+def only_ephemeral_trust_changed(before: bytes, after: bytes) -> bool:
+    """Spawn and reap rewrite the shared role config even for unrelated agents."""
+    try:
+        old_paths, old_settings = _role_settings(before)
+        new_paths, new_settings = _role_settings(after)
+    except (ValueError, TypeError, RecursionError):
+        # An unreadable or unsupported config cannot prove a harmless rewrite.
+        return False
+    return old_paths != new_paths and old_settings == new_settings
 
 
 def untrust_projects(existing: str, workspaces) -> str:
