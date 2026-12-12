@@ -30,6 +30,9 @@ def sh(*args, cwd=None):
 def checkout(base: Path, name: str, *, pushed=True, dirty=False) -> Path:
     remote = base / f"{name}.git"
     sh("git", "init", "-q", "--bare", str(remote))
+    # Local pushes strip the client's -c settings. Detached maintenance on
+    # the receiver can make the aged scratch tree look active again.
+    sh("git", "config", "receive.autoGC", "false", cwd=remote)
     work = base / name
     sh("git", "clone", "-q", str(remote), str(work))
     for k, v in (("user.email", "t@example.invalid"), ("user.name", "t")):
@@ -100,7 +103,7 @@ def test_expired_registered_scratch_with_pushed_work_is_deleted_and_counted(worl
     fs.register(root, scratch, owner="harding", kind="crew-scratch", now=0, mount=mount)
     age(scratch, 5)
     out = run_reap(mount, root, dry_run=False)
-    assert not scratch.exists()
+    assert not scratch.exists(), out
     assert out["freed"]["build"] > 0 and out["freed"]["whole"] > 0
     assert fs.read_record(root, scratch) is None
     assert 'aegis_eph_reaped_bytes_total{trigger="job-end"} ' in fs.metrics(root)
