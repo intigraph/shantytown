@@ -2649,11 +2649,17 @@ the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
-A `done` ending finalizes instead of leaving a WIP draft. The title is the job's
-head commit subject, which must be a conventional `type(scope): summary`; any
-other subject, including the automatic `wip(task)` snapshot commit, refuses with
-that reason rather than inventing a title. The body is the result summary, checked
-by the same public text guard as every other PR body. A new PR is created ready
+A `done` ending finalizes instead of leaving a WIP draft. The title is the newest
+conventional `type(scope): summary` subject the job committed since its base, so
+the automatic `wip(task)` snapshot commit on top of a finished change does not hide
+it; a job with no conventional subject refuses with that reason rather than
+inventing a title. The body is the result summary. Instead of refusing, the public
+text guard redacts what it finds in the final title and body (tracker IDs, configured
+classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
+redacted classes as `redacted` on `end_publication`. A job's own `--publish`
+title and body updates are sanitized the same way. The checkpoint placeholder title,
+`chore(task): preserve source progress`, itself passes the PR title lint, so an
+unfinished draft does not fail CI on its title. A new PR is created ready
 for review; an existing job PR (including one already published at this head) has
 its title and body replaced and is marked ready for review, then read back. On
 GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows

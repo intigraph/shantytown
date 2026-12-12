@@ -425,7 +425,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         assert result['end_publication'].get('final') is True
     else:
         assert writes[0]['title'].startswith('WIP:') == (forge == 'forgejo')
-        assert 'wip(task)' in writes[0]['title']
+        assert writes[0]['title'].endswith(checkpoint.WIP_TITLE)
     assert any('wt%2F' in path for path in calls)
 
 
@@ -582,11 +582,71 @@ def test_done_with_empty_summary_refuses(source, monkeypatch):
 
 
 @pytest.mark.parametrize('forge', ['github', 'forgejo'])
-def test_done_body_passes_public_text_guard_before_any_write(source, monkeypatch, forge):
-    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge)
-    with pytest.raises(eph.Refused):
-        checkpoint.publish(rec, head, api=api, verdict='done', summary='Fixed example-ticket today.')
-    assert writes == []
+def test_done_body_with_tracker_id_is_sanitized_not_refused(source, monkeypatch, forge):
+    """Two finished jobs stayed 'preserve source progress' drafts because the
+    guard refused a summary naming a tracker item; CI then failed on the title."""
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary='Fixed example-ticket today.')
+    assert note == 'end publication: published', note
+    patch = writes[0][1]
+    assert patch['title'] == 'fix(module): finish the change'
+    assert patch['body'] == 'Fixed [redacted] today.'
+    saved = eph.read(root, rec['name'])['end_publication']
+    assert saved['final'] is True and saved['redacted'] == ['configured-tracker-id']
+
+
+def test_done_title_with_tracker_id_is_sanitized_and_passes_title_lint(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = checkpoint.finalize(rec, dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head),
+                                  'fix(example-ticket): finish the change', SUMMARY, api=api)
+    assert writes[0][1]['title'] == 'fix([redacted]): finish the change'
+    assert receipt['redacted'] == ['configured-tracker-id'] and _title_lint().valid(writes[0][1]['title'])
+
+
+def test_redaction_still_refuses_what_it_cannot_remove(source, monkeypatch):
+    """The sanitizer re-scans its own output: a guard that cannot fail proves nothing."""
+    from shantytown import publication_text as guard
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    real = guard.findings
+    calls = []
+
+    def stuck(fields, **kw):
+        calls.append(kw.get('spans'))
+        hits = real(fields, **kw)
+        return [] if kw.get('spans') else hits or [('PR body', 'stuck', 1, 1)]
+    monkeypatch.setattr(guard, 'findings', stuck)
+    with pytest.raises(eph.Refused, match='public publication refused'):
+        checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes == [] and None in calls
+
+
+def test_done_uses_jobs_conventional_subject_below_the_snapshot_commit(source):
+    _, ws, rec = source
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    (ws / 'module.py').write_text('leftover\n')
+    head = checkpoint.snapshot(rec)
+    assert git(ws, 'log', '-1', '--format=%s') == 'wip(task): preserve unfinished source changes'
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == 'fix(module): finish the change'
+
+
+def _title_lint():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / 'scripts/check-pr-title.py'
+    spec = importlib.util.spec_from_file_location('pr_title_lint', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_checkpoint_placeholder_title_passes_the_pr_title_lint():
+    lint = _title_lint()
+    assert lint.valid(checkpoint.WIP_TITLE)
+    # The lint can say no: the previous placeholder reddened every CI job.
+    assert not lint.valid('wip(task): preserve source progress')
 
 
 @pytest.mark.parametrize('readback', [{'draft': True}, {'title': checkpoint.WIP_TITLE}, {'body': 'other'},
@@ -626,14 +686,20 @@ def test_metadata_update_sets_body_and_title_without_touching_draft(source, monk
 def test_metadata_update_runs_the_guard_and_title_rule_before_any_write(source, monkeypatch):
     _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
     receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
-    with pytest.raises(eph.Refused):
-        checkpoint.update_metadata(rec, receipt, None, 'Fixed example-ticket today.', api=api)
     with pytest.raises(eph.Refused, match='conventional'):
         checkpoint.update_metadata(rec, receipt, 'wip(task): more', None, api=api)
     with pytest.raises(eph.Refused, match='nonempty'):
         checkpoint.update_metadata(rec, receipt, None, '   ', api=api)
     assert writes == []
     assert checkpoint.update_metadata(rec, receipt, None, None, api=api) is receipt
+
+
+def test_metadata_update_redacts_tracker_ids_instead_of_refusing(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, None, 'Fixed example-ticket today.', api=api)
+    assert writes == [('patch', {'body': 'Fixed [redacted] today.'})]
+    assert got['redacted'] == ['configured-tracker-id']
 
 
 def test_metadata_update_refuses_when_the_head_moved(source, monkeypatch):
