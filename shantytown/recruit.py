@@ -458,7 +458,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
         ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                 requester=REQUESTER, now=now)
         ticket["request_id"] = ev["event_id"]
-        ticket["recruit"] = {"source": READY_WORK_SOURCE, "tier": "focus",
-                             "revision": ev["revision"]}
+        ticket["recruit"] = {"requester": "chaski", "source": READY_WORK_SOURCE,
+                             "tier": "focus", "revision": ev["revision"]}
         eph.enqueue(root, ticket)
     return ticket, ""
