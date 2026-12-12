@@ -800,13 +800,16 @@ tree gets the same sync-then-delete rule as any other ended tree.
 **Sweep and pressure reaping.** Each `st fleet tend` pass (`st agent spawn
 --reap`) sweeps ended (`done`) jobs whose trees are still on disk and whose
 retention has passed. It retries each tree at most once an hour and handles at
-most eight trees per pass. Only below the floor, before a spawn queues and
-before each drain claim, does st also reap every ended job's storage
-oldest-first through the same cleanup. Above the floor, a spawn and
-`--drain-events` skip the reap entirely. Build output goes,
+most eight trees per pass, least recently tried first, so trees that stay held
+go to the back instead of taking every pass. When free space is below the floor
+plus 20G, the tend pass also reaps every ended job's storage through the same
+cleanup: trees on the pressured filesystem first, then least recently tried.
+Below the floor, a spawn and each drain claim do the same; above it they skip
+the reap entirely. Build output goes,
 synced trees are removed, trees holding unsynced work stay, and a tree inside
 its diagnosis window keeps everything except its caches. Pressure reaping stops
-as soon as the disk is back above the floor and never touches a live job. Each
+as soon as free space is back above the floor plus 20G, or after ten minutes,
+and never touches a live job. Each
 reap appends `{at, trigger, bytes, removed}` to the job's `reaps` ledger entry.
 A reap that frees bytes also posts a `[workspace reap]` comment on the job's
 item. Posting is best effort and never blocks a spawn.
