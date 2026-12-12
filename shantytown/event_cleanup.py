@@ -268,8 +268,10 @@ def tree_refusal(tree, run=git, *, fetch=True):
     entry = next((e for e in entries if e.splitlines() and e.splitlines()[0] == f'worktree {tree}'), None)
     if entry is None or '\nlocked' in entry:
         return 'unregistered or locked worktree'
-    stash = run('-C', tree, 'stash', 'list')
-    if stash.returncode or stash.stdout.strip():
+    # The repository's stash list is shared by every linked worktree; only a
+    # stash naming this tree's branch is its work (aegis-wye3).
+    from .fleet_storage import own_stash
+    if own_stash(Path(tree), run):
         return 'stash present or unreadable'
     state = run('-C', tree, 'status', '--porcelain', '--ignored', '--untracked-files=all')
     if state.returncode or any(not line.startswith('!! ') for line in state.stdout.splitlines()):

@@ -6936,6 +6936,10 @@ def _pressure_reap(a, policy) -> list[str]:
     that could have launched on reclaimable space waited on a human before."""
     import subprocess
     from . import ephemeral as eph
+    from . import fleet_storage
+    # Pressure on the whole mount, not only job trees (aegis-wye3): below
+    # floor + headroom st reaps expired and rebuildable storage it owns.
+    fleet_storage.event(a.root, policy, job_end=False)
     try:
         receipts = eph.reap_ended(a.root, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

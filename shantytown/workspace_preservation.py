@@ -30,12 +30,19 @@ def inspect(tree, run):
     for key, args in (
         ('dirty', ('status', '--porcelain', '--untracked-files=all')),
         ('unpushed', ('rev-list', 'HEAD', '--not', '--remotes')),
-        ('stashes', ('stash', 'list', '--format=%H')),
     ):
         result = run('-C', str(tree), *args)
         if result.returncode:
             raise ValueError(key + ' observation unavailable')
         observations[key] = bool(result.stdout.strip())
+    # A linked worktree shares its repository's stash list; only a stash that
+    # names this tree's branch is its work (aegis-wye3: 24 unrelated quipu
+    # stashes held 758 ended eph trees, 270G).
+    from .fleet_storage import own_stash
+    stash = own_stash(Path(tree), run)
+    if stash == 'stash unknown':
+        raise ValueError('stashes observation unavailable')
+    observations['stashes'] = stash == 'stash'
     return observations
 
 

@@ -3989,9 +3989,20 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
     from . import event_cleanup
     rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
                                  retain_until=retain_until(rec))
+    _storage_job_end(root)
     if not dest.exists():
         return 'removed'
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
+
+
+def _storage_job_end(root) -> None:
+    """A job's end is a storage event: registered paths past their TTL go (aegis-wye3)."""
+    from . import config, fleet_storage
+    try:
+        cfg, _err = config.load_or_default(Path(root))
+        fleet_storage.event(root, cfg.ephemeral, job_end=True)
+    except Exception:  # noqa: BLE001 - teardown never fails on the storage pass
+        pass
 
 
 # A failed or blocked job's tree is the evidence of what went wrong; a day is
