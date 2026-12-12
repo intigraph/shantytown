@@ -1036,9 +1036,12 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     item_state(item) answers "open", "closed", "missing" or "unknown". Closed and
     missing tickets are dropped, never launched; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
+    from .investigate_alert import alert_ticket
     lines = []
     launched = {r.get("ticket") for r in records(root) if r.get("ticket")}
     for t in tickets(root):
+        if alert_ticket(t):
+            continue
         if t.get("state") != CLAIMED:
             continue
         if t["id"] in launched:
@@ -1056,6 +1059,8 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
     for t in tickets(root):
+        if alert_ticket(t):
+            continue
         if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:
             lines.append(drop(root, t["id"], "expired after 24h", now))
     pool = pool_state(root)
@@ -1064,7 +1069,9 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     if disk_hold:
         # Claiming would only bounce off plan()'s disk gate and requeue.
         return None, lines + [disk_hold + "; nothing launched"]
-    candidates = route(tickets(root), live(root), cap=cap,
+    # Disabling alerts must also hold existing claims and queued tickets.
+    # Do not expire or recover a ticket with an unresolved alert intent.
+    candidates = route([t for t in tickets(root) if not alert_ticket(t)], live(root), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})
     for t in candidates:

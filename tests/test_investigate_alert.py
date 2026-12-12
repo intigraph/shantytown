@@ -2,7 +2,8 @@ import hashlib
 
 import pytest
 
-from shantytown.investigate_alert import eligible, episode_id
+from shantytown import ephemeral as eph
+from shantytown.investigate_alert import build_ticket, eligible, episode_id, verify_ticket
 
 OWNER = dict(version=1, item='example-1', fingerprint_kind='escalation-bridge',
              fingerprint='0123456789ab', onset_utc='1970-01-01T00:00:01.000000001Z')
@@ -50,3 +51,68 @@ def test_recheck_rejects_changed_or_unknown_state(key):
 ])
 def test_boundaries(change):
     assert not check(ROW | change)
+
+
+
+HINT = dict(reason='investigate-unacked', job='triage', alert_identity=OWNER,
+            revision=2, event_id=EVENT)
+
+
+def auth(*, require_verified):
+    assert require_verified is True
+    return 'drainer'
+
+
+def admin(actor):
+    return 'administrator'
+
+
+def make_ticket():
+    return build_ticket(HINT, authenticate=auth, role_of=admin,
+                        harness='codex', priority=1, now=10)
+
+
+def test_provenance_survives_queue_and_authority_is_rechecked(tmp_path):
+    ticket, intent = make_ticket()
+    eph.enqueue(tmp_path, ticket)
+    stored, = eph.tickets(tmp_path)
+    assert stored['requester'] == 'pool'
+    assert stored['recruit'] == dict(requester='chaski', source='chaski:investigate-alert')
+    assert stored['request_id'] == EVENT
+    assert verify_ticket(stored, intent, authenticate=auth, role_of=admin) == 'drainer'
+    for name in ('other', None):
+        with pytest.raises(eph.Refused):
+            verify_ticket(stored, intent, authenticate=lambda **kw: name, role_of=admin)
+    with pytest.raises(eph.Refused):
+        verify_ticket(stored, intent, authenticate=auth, role_of=lambda _: 'worker')
+
+
+@pytest.mark.parametrize('patch', [dict(requester='chaski'), dict(recruit={}),
+                                  dict(request_id=None), dict(alert_event=None),
+                                  dict(item='other'), dict(repo='org/repo'),
+                                  dict(despite_live='override'), dict(alert_drainer=None)])
+def test_conflicting_ticket(patch):
+    ticket, intent = make_ticket()
+    with pytest.raises(eph.Refused):
+        verify_ticket(ticket | patch, intent, authenticate=auth, role_of=admin)
+
+
+def test_disabled_claim_holds_alert_and_routes_other_work(tmp_path):
+    alert, _ = make_ticket()
+    eph.enqueue(tmp_path, alert)
+    now = 11 + eph.QUEUE_TTL_S
+    other = eph.ticket_for(eph.Request(job='task', item='example-2'),
+                           harness='codex', priority=2, requester='pool', now=now)
+    eph.enqueue(tmp_path, other)
+    claimed, _ = eph.claim_next(tmp_path, cap=2, item_state=lambda _: 'open', now=now)
+    assert claimed['id'] == other['id']
+    assert eph.read_ticket(tmp_path, alert['id']) == alert
+
+
+def test_changing_ticket_and_actor_does_not_change_intent():
+    ticket, intent = make_ticket()
+    ticket['alert_drainer'] = 'other'
+    with pytest.raises(eph.Refused):
+        verify_ticket(ticket, intent, authenticate=lambda **kw: 'other', role_of=admin)
+    with pytest.raises(eph.Refused):
+        verify_ticket(ticket, None, authenticate=auth, role_of=admin)

@@ -77,3 +77,66 @@ def parse_hint(event):
     if event['event_id'] != expected:
         raise ValueError('investigate alert episode mismatch')
     return event
+
+
+SOURCE = 'chaski:investigate-alert'
+
+
+def alert_ticket(ticket):
+    """Recognize even a partially stripped alert before ordinary pool fallback."""
+    recruit = ticket.get('recruit')
+    return ('alert_event' in ticket or 'alert_drainer' in ticket
+            or isinstance(recruit, dict) and recruit.get('source') == SOURCE
+            or ticket.get('requester') == 'pool' and ticket.get('job') == 'triage'
+            and isinstance(recruit, dict) and recruit.get('requester') == 'chaski'
+            and not ticket.get('repo'))
+
+
+def _verified_drainer(authenticate, role_of):
+    from . import ephemeral as eph
+    actor = authenticate(require_verified=True)
+    eph.authority(actor, role_of, require_verified=True, admit=eph.JOB_MANAGERS)
+    return actor
+
+
+def build_ticket(event, *, authenticate, role_of, harness, priority, now):
+    """Construct a ticket only. The caller owns the locked admission checks."""
+    from . import ephemeral as eph
+    from .recruit import REQUESTER
+    parse_hint(event)
+    actor = _verified_drainer(authenticate, role_of)
+    req = eph.Request(job='triage', item=event['alert_identity']['item'],
+                      harness=harness, request_id=event['event_id'])
+    eph.validate(req)
+    ticket = eph.ticket_for(req, harness=harness, priority=priority,
+                            requester=REQUESTER, now=now)
+    ticket.update(alert_event=event, alert_drainer=actor, request_id=req.request_id,
+                  recruit={'requester': 'chaski', 'source': SOURCE})
+    # Keep a separate snapshot so later queue mutation cannot rewrite intent.
+    from copy import deepcopy
+    return ticket, dict(event=deepcopy(event), drainer=actor, ticket_id=ticket['id'])
+
+
+def verify_ticket(ticket, intent, *, authenticate, role_of):
+    """The original protected intent must be read separately from the ticket."""
+    from . import ephemeral as eph
+    from .recruit import REQUESTER
+    actor = _verified_drainer(authenticate, role_of)
+    if not isinstance(intent, dict):
+        raise eph.Refused('missing alert intent')
+    try:
+        event = parse_hint(intent['event'])
+        parse_hint(ticket['alert_event'])
+    except (KeyError, ValueError, TypeError):
+        raise eph.Refused('invalid alert intent or ticket') from None
+    if (ticket['alert_event'] != event or ticket.get('alert_drainer') != actor
+            or intent.get('drainer') != actor or intent.get('ticket_id') != ticket.get('id')
+            or ticket.get('request_id') != event['event_id']
+            or ticket.get('requester') != REQUESTER or ticket.get('job') != 'triage'
+            or ticket.get('item') != event['alert_identity']['item']
+            or ticket.get('recruit') != {'requester': 'chaski', 'source': SOURCE}
+            or any(ticket.get(k) is not None for k in
+                   ('repo', 'pr', 'head', 'checkout', 'despite_live', 'main_red_event',
+                    'external_thread'))):
+        raise eph.Refused('alert ticket does not match verified drainer and intent')
+    return actor
