@@ -15,7 +15,7 @@ import pytest
 from shantytown import cli
 from shantytown import harness as harness_mod
 from shantytown.inbox import FilesInbox
-from shantytown.tmux import NullPanes
+from shantytown.tmux import NullPanes, _codex_launch_body
 
 
 READY = "… Welcome to Claude Code …\n? for shortcuts"
@@ -811,7 +811,8 @@ def test_codex_gets_verified_anchor_even_with_no_unread_mail(codex_startup, caps
     panes = CodexStartupPanes(screen=READY)
     cli._deliver_startup_inbox(args, card, panes, card.pane)
     assert len(panes.sent) == 1
-    prompt = panes.sent[0][1]
+    pane, prompt = panes.sent[0]
+    assert _codex_launch_body(pane, prompt)
     assert "[st anchor — session start]" in prompt
     assert "You are ellie" in prompt and "ON YOUR PLATE" in prompt
     assert "YOUR LEAD" in prompt and "STARTUP" in prompt
@@ -859,7 +860,8 @@ def test_codex_anchor_and_mail_are_one_turn_with_verified_ack(codex_startup):
     panes = CodexStartupPanes(screen=READY)
     cli._deliver_startup_inbox(args, card, panes, card.pane)
     assert len(panes.sent) == 1
-    prompt = panes.sent[0][1]
+    pane, prompt = panes.sent[0]
+    assert _codex_launch_body(pane, prompt)
     assert prompt.index("[st anchor") < prompt.index(msg.body)
     assert msg.id in prompt and "STARTUP" in prompt
     assert box.unread("ellie") == []
