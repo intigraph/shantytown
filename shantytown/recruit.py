@@ -1,0 +1,296 @@
+"""The ephemeral pool recruits from ranked ready work.
+
+A freed slot with an empty queue stayed idle until a human spawned into it:
+the job end paths kicked a drain, and the drain had no tickets to launch. Here
+those same events fill the pool from the ready list instead. Nothing polls;
+`fill()` runs only when a slot frees, a drain pass ends with room, or a
+ready-work event arrives (`st agent spawn --recruit`).
+
+Recruits become ordinary queue tickets, so the existing drain launches them
+through claim_next, containment, the worktree, the disk floor and the
+per-harness caps unchanged. The governor and the disk floor stay the only
+brakes; there is no override.
+
+# arming: library; `st agent spawn --recruit` and the queue drain are the callers.
+"""
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import ephemeral as eph
+
+#: One bounded read of the ready list per fill.
+READ_LIMIT = 50
+REQUESTER = "pool"
+HARNESS_PRIMARY = "claude"
+HARNESS_FALLBACK = "codex"
+#: Priorities the fallback harness takes when the primary is refused.
+FALLBACK_PRIORITIES = (0, 1)
+
+#: Tier order. Directive-linked work first, then the focus epics, then lanes.
+#: Unlaned work sits after Next and before Later, as the crew refill serves it.
+TIERS = ("directive", "focus", "now", "next", "unlaned", "later")
+
+_HOLD = re.compile(r"(?:^|[:/])(?:hold|held)(?:$|[:/])")
+_PARKED = ("parked", "#parked")
+
+
+@dataclass
+class State:
+    """What the pure pick needs to know beyond the rows themselves."""
+    focus: frozenset = frozenset()
+    #: Items a live job or a queued ticket already references.
+    claimed: frozenset = frozenset()
+    #: repo -> open PR head branch names; a missing repo or None is UNKNOWN.
+    pr_heads: dict = field(default_factory=dict)
+    #: Repositories with no room for another job.
+    repo_full: frozenset = frozenset()
+    forgejo: frozenset = frozenset()
+    forge_token: bool = False
+    #: Items whose last recruit failed recently; a refill would repeat it.
+    cooling: frozenset = frozenset()
+
+
+def repo_of(row) -> str | None:
+    """The one owner/name this item names, or None. Several is ambiguous."""
+    labels = [v for v in (row.get("labels") or []) if isinstance(v, str)]
+    found = {v.split(":", 1)[1].strip() for v in labels if v.startswith(("repo:", "project:"))}
+    for key in ("repo", "repository"):
+        if isinstance(row.get(key), str) and row[key].strip():
+            found.add(row[key].strip())
+    found = {v for v in found if eph._REPO.fullmatch(v)
+             and not any(part in (".", "..") for part in v.split("/"))}
+    return found.pop() if len(found) == 1 else None
+
+
+def tier(row, focus, by_id) -> str:
+    from .epic_focus import belongs
+    from .refill import lane
+    if row.get("directive_links"):
+        return "directive"
+    if focus and belongs(row, focus, by_id):
+        return "focus"
+    return lane(row) or "unlaned"
+
+
+def skip_reason(row, state: State) -> str | None:
+    """Why the pool must not recruit this row, or None. Order matters only for
+    the counts: the first reason that applies is the one recorded."""
+    labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
+    title = str(row.get("title") or "")
+    if any(_HOLD.search(v) for v in labels):
+        return "held"
+    if (row.get("status") == "blocked" or row.get("blocked_by") or row.get("blocked_count")
+            or any(v.startswith("blocked") for v in labels)):
+        return "blocked"
+    if any(v in _PARKED or v.startswith("parked:") for v in labels) or "#parked" in title.lower():
+        return "parked"
+    if any("decision" in v for v in labels):
+        return "decision-needed"
+    if (row.get("assignee") or "").strip():
+        # A crew plate is that member's own queue; the pool never takes it.
+        return "assigned"
+    item = row.get("id")
+    if item in state.claimed:
+        return "claimed"
+    if item in state.cooling:
+        return "cooling"
+    repo = repo_of(row)
+    if repo is None:
+        return "repo-unknown"
+    if repo in state.repo_full:
+        return "repo-full"
+    if repo in state.forgejo and not state.forge_token:
+        return "forge-token"
+    heads = state.pr_heads.get(repo)
+    if heads is None:
+        return "pr-unknown"
+    if any(item.lower() in str(head).lower() for head in heads):
+        return "open-pr"
+    return None
+
+
+def rank(items, state: State) -> list[dict]:
+    """The recruit order: one pick per eligible row, best first.
+
+    Candidates come through the crew refill's own selection (refill.ordered:
+    unassigned, workable, a real priority, not deferred) so the pool and the
+    crew cannot disagree about what is ready. Within a tier the seeds rank
+    order that selection already applied is kept (the sort is stable)."""
+    from .refill import ordered
+    from .priority_advisory import priority
+    by_id = {r.get("id"): r for r in items if r.get("id")}
+    picks = []
+    for row in ordered([r for r in items if r.get("id")]):
+        if skip_reason(row, state) is not None:
+            continue
+        picks.append({"item": row["id"], "repo": repo_of(row), "priority": priority(row),
+                      "tier": tier(row, state.focus, by_id)})
+    return sorted(picks, key=lambda p: TIERS.index(p["tier"]))
+
+
+def skipped(items, state: State) -> dict:
+    """Counts by reason for the rows rank() left out, for the fill's log line."""
+    from .refill import ordered
+    kept = {r["id"] for r in ordered([r for r in items if r.get("id")])}
+    counts: dict = {}
+    for row in items:
+        why = ("not-ready" if row.get("id") not in kept else skip_reason(row, state))
+        if why:
+            counts[why] = counts.get(why, 0) + 1
+    return counts
+
+
+def harness_for(pick, admits: Callable[[str], bool], refused: set) -> str | None:
+    """Claude while its governor admits; Codex for P0/P1 when it admits.
+
+    A refusal ends this fill for that harness: `refused` remembers it so the
+    governor is asked once per harness per fill, never per item."""
+    for harness, allowed in ((HARNESS_PRIMARY, True),
+                             (HARNESS_FALLBACK, pick["priority"] in FALLBACK_PRIORITIES)):
+        if not allowed or harness in refused:
+            continue
+        if admits(harness):
+            return harness
+        refused.add(harness)
+    return None
+
+
+@dataclass
+class Fill:
+    free: int = 0
+    queued: list = field(default_factory=list)
+    reason: str = ""
+    skipped: dict = field(default_factory=dict)
+
+    def line(self) -> str:
+        if self.reason:
+            return f"recruit: {self.reason}"
+        skips = ", ".join(f"{k} {v}" for k, v in sorted(self.skipped.items()))
+        names = ", ".join(f"{t['item']} ({t['harness']})" for t in self.queued) or "none"
+        return (f"recruit: {len(self.queued)} of {self.free} free slot(s) filled: {names}"
+                + (f"; skipped {skips}" if skips else ""))
+
+
+def free_slots(root, policy) -> int:
+    """target - live - queued. Caller holds eph.lock()."""
+    pool = eph.pool_state(root)
+    if pool["paused"] or pool["draining"] or policy.max_agents <= 0:
+        return 0
+    return policy.max_agents - len(eph.live(root)) - len(eph.tickets(root))
+
+
+def harness_room(root, policy, harness) -> int:
+    """This harness's cap minus its live jobs and queued tickets. Caller holds lock()."""
+    used = sum(1 for r in [*eph.live(root), *eph.tickets(root)] if r.get("harness") == harness)
+    return eph.harness_cap(policy, harness) - used
+
+
+def claimed(root) -> set:
+    """Items a live job or a queued or claimed ticket already references."""
+    return ({r.get("item") for r in eph.live(root)}
+            | {t.get("item") for t in eph.tickets(root)}) - {None}
+
+
+def cooling(root, now) -> set:
+    """Items whose recruit was dropped, or whose task reported blocked, lately.
+
+    Without this a refused launch is recruited again by the very drain pass
+    that dropped it, and a blocked item is re-attempted on every slot."""
+    out = {t.get("item") for t in eph.dropped(root, now) if t.get("requester") == REQUESTER}
+    for rec in eph.records(root):
+        if rec.get("item") and eph.recent_blocked_end(root, rec["item"], now):
+            out.add(rec["item"])
+    return out - {None}
+
+
+def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
+         forge_token=False, repo_full=frozenset(), disk_hold=lambda: "",
+         source="event", now=None, comment=None, log=print) -> Fill:
+    """Queue task tickets for ranked ready work into the pool's free slots.
+
+    read_ready() returns the ready rows or raises; any failure, partial read
+    or malformed answer recruits nothing (UNKNOWN is a refusal, not a guess).
+    The ledger lock is held to count free slots and again to enqueue, never
+    across the tracker or forge reads, so a spawn never waits on them; the
+    second count is the one that decides, so concurrent triggers cannot
+    recruit past the target."""
+    now = time.time() if now is None else now
+    result = Fill()
+    with eph.lock(root):
+        result.free = free_slots(root, policy)
+    if result.free <= 0:
+        result.reason = "pool full; nothing read"
+        return result
+    if hold := disk_hold():
+        result.reason = f"held by the disk floor ({hold}); nothing read"
+        return result
+    try:
+        rows = read_ready()
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("malformed ready answer")
+    except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
+        result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
+        return result
+    rows = rows[:READ_LIMIT]
+    with eph.lock(root):
+        held, cool = claimed(root), cooling(root, now)
+    repos = {repo_of(r) for r in rows} - {None}
+    heads = {}
+    for repo in sorted(repos):
+        if repo in forgejo and not forge_token:
+            continue
+        try:
+            got = pr_heads(repo)
+            heads[repo] = None if got is None else [str(h) for h in got]
+        except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
+            heads[repo] = None
+    state = State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+                  repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
+                  forge_token=forge_token, cooling=frozenset(cool))
+    picks = rank(rows, state)
+    result.skipped = skipped(rows, state)
+    refused: set = set()
+    with eph.lock(root):
+        # Recount under the lock that enqueues: the read above took time.
+        room = free_slots(root, policy)
+        taken = claimed(root)
+
+        def admitted(harness):
+            # A harness at its own cap is as closed as a governor refusal.
+            return harness_room(root, policy, harness) > 0 and admits(harness)
+        for pick in picks:
+            if room <= 0:
+                break
+            if pick["item"] in taken:
+                continue
+            harness = harness_for(pick, admitted, refused)
+            if harness is None:
+                if {HARNESS_PRIMARY, HARNESS_FALLBACK} <= refused:
+                    break
+                continue
+            req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
+                              forge="forgejo" if pick["repo"] in forgejo else "github")
+            ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
+                                    requester=REQUESTER, now=now)
+            ticket["recruit"] = {"source": source, "tier": pick["tier"]}
+            eph.enqueue(root, ticket)
+            taken.add(pick["item"])
+            result.queued.append(ticket)
+            room -= 1
+    if refused and not result.queued:
+        result.reason = ("governor or harness cap refused " + ", ".join(sorted(refused))
+                         + "; nothing recruited")
+    for ticket in result.queued:
+        if comment is None:
+            break
+        try:
+            comment(ticket["item"], f"[pool] recruited as {ticket['id']} ({ticket['harness']}, "
+                                    f"tier {ticket['recruit']['tier']}, trigger {source}); "
+                                    "the queue drain launches it as a task job.")
+        except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+            log(f"recruit: {ticket['item']}: item comment NOT written ({type(error).__name__})")
+    return result

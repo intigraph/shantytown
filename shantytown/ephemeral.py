@@ -1104,12 +1104,26 @@ def _drain_environment(root, source=None) -> dict | None:
     return env
 
 
+def _recruits(root) -> bool:
+    from . import config
+    try:
+        cfg, err = config.load_or_default(root)
+    except Exception:  # noqa: BLE001 — an unreadable config never recruits
+        return False
+    return not err and bool(getattr(cfg.ephemeral, "recruit", False))
+
+
 def kick_drain(root, *, source=None) -> bool:
     """Start a drain in its own session if anything is queued. The end paths
     call this after a slot frees; it returns at once so an ending job (or a tend
     pass) never waits on the next launch. SHANTY_AGENT is dropped: the drain
-    launches as each ticket's requester, never as the job that just ended."""
-    if not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")):
+    launches as each ticket's requester, never as the job that just ended.
+
+    With an empty queue it still starts the drain when the pool recruits
+    ([ephemeral] recruit): that drain fills the freed slot from ranked ready
+    work. Before, an empty queue returned here and the slot sat idle until a
+    human spawned into it."""
+    if not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the

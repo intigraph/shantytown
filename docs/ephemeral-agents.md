@@ -511,6 +511,47 @@ ticket never ends a drain (aegis-za4f.16). Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
 A retry's superseded job does not drain: that slot is the retry's.
 
+## The pool recruits from ready work
+
+Before this, nothing turned ready work into jobs. A slot that freed with an
+empty queue stayed idle until an administrator or lead spawned into it by hand.
+With `[ephemeral] recruit = true` the pool fills itself (`shantytown/recruit.py`).
+
+**Triggers, no timer.** A job end or slot release kicks the drain even when the
+queue is empty; a drain that runs out of tickets recruits once, then drains what
+it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
+ready-work event (an item became ready or was ranked). Each fill counts
+`free = max_agents - live - queued` under the ledger lock and returns without
+reading anything when it is zero, when the pool is paused or draining, or when
+the disk floor holds launches. The enqueue step recounts under the lock, so two
+concurrent triggers cannot recruit past the target.
+
+**Candidates.** One read of the ready list, through the crew refill's own
+selection (`refill.ordered`: unassigned, workable, a real priority, not deferred),
+bounded to the first 50 rows. A failed or malformed read recruits nothing and
+logs `recruit: UNKNOWN`. Picks are ordered by tier, then by priority and seeds
+rank within the tier: directive-linked work, children of `[fleet] focus_epics`,
+lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
+blocked, parked and decision-gated items; items assigned to a crew member (a crew
+plate is theirs); items a live job or a queued ticket already references; items
+whose pool ticket was dropped in the last 24 h or whose task reported blocked in
+the last 2 h; items with no single `repo:owner/name` label; Forgejo repositories
+when the controller has no forge token; and items with an open PR whose head
+branch names the item. A repository whose open PR list cannot be read is
+skipped, not guessed.
+
+**Harness.** Claude while its governor admits and its harness cap has room;
+otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
+The governor and the disk floor are the only brakes: there is no override flag
+and no priority edit.
+
+**Launch.** A recruit is an ordinary `task` queue ticket with requester `pool`,
+so the existing drain launches it through claim_next, containment, the worktree,
+the disk floor and the per-harness caps unchanged. It launches with the host
+administrator's authority, and its queue notices go to the administrator. Each
+recruit leaves one comment on its item naming the ticket, harness, tier and
+trigger.
+
 ## PR lifecycle events from chaski
 
 Review-required GitHub head events disarm stale auto-merge or queue admission with exact-head read-back; publication to an existing GitHub PR disarms before pushing, and approval of the new head permits re-arming.
