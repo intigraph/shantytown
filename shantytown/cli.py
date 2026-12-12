@@ -6694,7 +6694,6 @@ def _spawn_queue_notice(a, ticket, message):
     from . import ephemeral as eph
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
-    from .events import FilesEvents
     from .recruit import REQUESTER as pool_requester
     to = ticket["requester"]
     if to == pool_requester:
@@ -6703,10 +6702,10 @@ def _spawn_queue_notice(a, ticket, message):
         to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
         if not to:
             return
-    FilesEvents(Path(a.root) / "events").persist(
-        to=to, frm="spawn-queue", reason="spawn queue",
-        rose=False, item=ticket["item"], item_status=None, detail=message,
-        key=f"spawn-queue:{ticket['id']}")
+    # A pane wake only, never a stop event: spawn-queue is not an agent, and a
+    # persisted notice reached the administrator's stop hook as "spawn-queue
+    # stopped ... re-dispatch spawn-queue" once per queued launch. A dropped
+    # ticket stays listed by `st agent spawn --list`.
     _cards, _up, wake = _spawn_result_route(a, _panes(a))
     if wake is not None and to != "operator":
         wake(to, f"[st spawn queue] {message}")
