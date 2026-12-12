@@ -88,7 +88,7 @@ def exercise_spawn(store, monkeypatch, harness, tracked_mcp, tamper, *, reposito
     monkeypatch.setattr(cli, '_launch', launch)
     extra = []
     if pr_head:
-        monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec: dict(
+        monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg: dict(
             repo='o/n', pr=5, branch='fix', head=pr_head))
         extra = ['--pr', '5', '--head', pr_head]
     if job == 'review':

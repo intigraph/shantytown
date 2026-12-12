@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import time
 
 from . import event_cleanup, pr_preflight, worktree_storage
 
@@ -92,11 +93,11 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     # st's own kit is gitignored in many repositories, so it comes back here
     # too (2026-12-12: ~860 orphan trees kept on .agents/.bobbin/.claude/
     # .mcp.json/.shantytown-tooling.json/.work alone). The same proof applies,
-    # file by file; anything else ignored keeps the tree unless it is DERIVED.
+    # file by file; anything else ignored keeps the tree unless event_cleanup.derived.
     ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
     for entry in ignored.split('\0'):
         rel = entry.rstrip('/')
-        if not rel or Path(rel).name in event_cleanup.DERIVED or rel.split('/')[0] in runtime:
+        if not rel or event_cleanup.derived(tree / rel) or rel.split('/')[0] in runtime:
             continue
         files = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', entry)
         for name in files.split('\0'):
@@ -124,6 +125,10 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         if not patches or any(not p.startswith('- ') for p in patches):
             raise ValueError('commits not landed on default branch')
     return primary, head
+
+
+ORPHAN_BUDGET_S = 30
+ORPHAN_BATCH = 32
 
 
 def _tooling_receipt_proven(tree):
@@ -154,15 +159,9 @@ def _tooling_receipt_proven(tree):
     return True
 
 
-# Rotation of kept trees (aegis-xgw). MEASURED 2026-12-12: 1036 ended trees,
-# every one re-proved on every tend pass (17,683 git subprocesses, a fetch per
-# tree, the 1.1 MB preservation receipt fsync-rewritten per tree): 300 s of a
-# 324 s pass and an 8-19 G page-cache peak on the service. A kept tree is now
-# re-tried at most once per SWEEP_INTERVAL_S, least recently tried first, and a
-# pass starts no new tree after SWEEP_BUDGET_S. Deferring only delays a
-# removal; every retention proof still runs before any tree goes.
+# Attempt times replace the rotation cursor so a small pool of held trees
+# does not repeat expensive Git checks on every pass.
 SWEEP_STATE = 'worktree-sweep.json'
-SWEEP_BUDGET_S = 60
 
 
 def _sweep_state(root) -> dict:
@@ -188,12 +187,11 @@ def _save_sweep_state(root, tried: dict) -> None:
 
 def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                    interval_s=None, budget_s=None):
-    import time
     from . import ephemeral as eph
     now = time.time() if now is None else now
     clock = time.monotonic if clock is None else clock
     interval_s = eph.SWEEP_INTERVAL_S if interval_s is None else interval_s
-    budget_s = SWEEP_BUDGET_S if budget_s is None else budget_s
+    budget_s = ORPHAN_BUDGET_S if budget_s is None else budget_s
     out = []
     try:
         trees = list(dict.fromkeys(inventory()))
@@ -206,12 +204,13 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
         tried = _sweep_state(root)
         # Forget trees that are gone, so the state stays the size of the pool.
         present = {str(tree) for tree in trees}
-        tried = {path: at for path, at in tried.items() if path in present}
+        tried = {path: at for path, at in tried.items() if path in present and at <= now}
         # Never tried first, then least recently tried: a held tree goes to the back.
         trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
         # The budget starts once the ledger lock is ours: waiting on another
         # holder is not work, and must not spend this pass's trees.
         deadline = clock() + budget_s
+        attempted = 0
         for tree in trees:
             rec = eph.read(root, tree.name)
             label = f'{tree.name}: orphan worktree {tree}'
@@ -222,9 +221,11 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 out.append(label + ': kept (live or bound job)')
                 continue
             last = tried.get(str(tree))
-            if (last is not None and now - last < interval_s) or clock() >= deadline:
+            if not dry_run and ((last is not None and now - last < interval_s)
+                                or attempted >= ORPHAN_BATCH or clock() >= deadline):
                 deferred += 1
                 continue
+            attempted += 1
             tried[str(tree)] = now
             try:
                 if pane_alive('st-' + tree.name) is not False:
@@ -248,7 +249,7 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                 # Repeat source, commit and process observations before force:
                 # force is needed solely for the accepted projected job kit.
                 # Inside a tend reap the remote half of this proof reuses the
-                # pass's one fetch per repository (aegis-xgw), so it can be up
+                # pass's one fetch per repository, so it can be up
                 # to one pass old, not seconds. Accepted: HEAD of an ended tree
                 # does not move, and the local re-checks here are fresh.
                 if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
@@ -282,8 +283,8 @@ def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
                                          if Path(path).exists()})
             except OSError as error:
                 out.append(f'job worktree sweep state not saved ({type(error).__name__}); '
-                           'every kept tree is re-tried next pass')
+                           'attempt times may be stale next pass')
     if deferred:
         out.append(f'job worktrees: {deferred} kept tree(s) deferred to a later pass '
-                   f'(re-tried at most every {int(interval_s)}s, {int(budget_s)}s per pass)')
+                   f'(re-tried at most every {int(interval_s)}s, {ORPHAN_BATCH} trees or {int(budget_s)}s per pass)')
     return out

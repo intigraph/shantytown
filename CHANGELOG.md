@@ -9,12 +9,12 @@
 
 ### Bug Fixes
 
-* Under disk pressure the ended-tree sweep skips a tree whose last reap freed 0 bytes within the sweep interval, instead of re-trying every held tree on every pass; the 600 s budget and pressured-mount-first order are unchanged (aegis-xgw).
+* Under disk pressure, skip trees whose last reap freed no space within the sweep interval.
+* Fetch and prune each repository once per reap pass across orphan and ended-tree cleanup.
+* Retry kept orphan trees at most hourly, starting with the least recently tried.
 
-* The tend reap fetches each repository once per pass, shared by the orphan walk and the ended-tree sweep, instead of once per job tree in each walk; the fetch prunes, so a branch deleted upstream no longer backs a tree's commits (aegis-xgw).
-
-* The orphan worktree walk re-tries a kept job tree at most once per sweep interval, least recently tried first, and starts no new tree after 60 s per pass (counted once it holds the ledger lock). A dry-run pass over 1038 trees went from 324 s to 84 s (aegis-xgw).
-
+* An ended ephemeral job releases its item: when the item's assignee still names the job, the ending clears it (revision-guarded; status unchanged). Torn-down jobs had left 77 open items assigned to job names with no ledger record, which kept them out of pool recruitment (aegis-dj67).
+* The pool fill no longer scans the ledger under the ephemeral lock: cooling reads the records once (it was O(records^2) and held the lock 23+ minutes over 3657 records), and the pick skips closed items and items whose last task job reported done or merged. Spawn-queue notices are live wakes, not stop events, and pool launches send none (aegis-dj67).
 * Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
 
 * Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.
@@ -29,6 +29,24 @@
 * `st ops hooks check` reports a harness with no evidence of use on the host (no running process, card pinned to the host, or recent session record, including the XDG codex rollout store) as `not-in-use` on the live and firing layers, distinct from `not-checked`, never ok and never holding exit 2 (aegis-9uq.2).
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
+
+## [0.45.4](https://github.com/intigraph/shantytown/compare/v0.45.3...v0.45.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **spawn:** the pool fill reads the ledger once, outside the lock ([#1239](https://github.com/intigraph/shantytown/issues/1239)) ([c3a10d4](https://github.com/intigraph/shantytown/commit/c3a10d4c9c739c890adb36971c16fd1b301f1eb3))
+
+## [0.45.3](https://github.com/intigraph/shantytown/compare/v0.45.2...v0.45.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cleanup:** .pytest_cache and mdbook output beside book.toml are build debris ([#1233](https://github.com/intigraph/shantytown/issues/1233)) ([ca58e49](https://github.com/intigraph/shantytown/commit/ca58e49e070d911e8a9e036aa4c22618eb33c1ff))
+* **ephemeral:** prove st's gitignored kit on orphan trees like its untracked kit ([#1231](https://github.com/intigraph/shantytown/issues/1231)) ([8e46ecb](https://github.com/intigraph/shantytown/commit/8e46ecb6d831cd0c155cb554b31b5e1eb07bbc03))
+* **ephemeral:** prove st's gitignored kit on orphan trees like its untracked kit ([#1231](https://github.com/intigraph/shantytown/issues/1231)) ([#1232](https://github.com/intigraph/shantytown/issues/1232)) ([2fd5468](https://github.com/intigraph/shantytown/commit/2fd54683ae3261af48c6f8f0d593f30ea48e0a44))
+* **spawn:** use declared Forgejo job files for controller reads ([#1234](https://github.com/intigraph/shantytown/issues/1234)) ([328047f](https://github.com/intigraph/shantytown/commit/328047f15de38d4e8bc4984bf3bad7f8dfa5d007))
+* **tend:** bound tree cleanup and isolate stall delivery keys by recipient (aegis-kmn) ([2fd5468](https://github.com/intigraph/shantytown/commit/2fd54683ae3261af48c6f8f0d593f30ea48e0a44))
 
 ## [0.45.2](https://github.com/intigraph/shantytown/compare/v0.45.1...v0.45.2) (2026-12-12)
 

@@ -41,8 +41,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # The three verdicts. Strings, because they are for humans reading `st crew`.
-CURRENT = "current"     # stamped, and the file still hashes to what it launched on
-STALE = "STALE"         # stamped, and the file has CHANGED since -> hooks are old
+CURRENT = "current"     # stamped, with no effective settings drift
+STALE = "STALE"         # stamped, with a change that may require a reload
 UNKNOWN = "unknown"     # no stamp -> we did not look / could not tell. NOT "fine".
 
 
@@ -156,7 +156,18 @@ class FilesLaunches:
         stamp = self.get(agent)
         if stamp is None:
             return UNKNOWN
-        now = digest(stamp.settings)
-        if now is None:
-            return UNKNOWN          # the file it launched on is gone -> can't tell
-        return CURRENT if now == stamp.sha256 else STALE
+        path = Path(stamp.settings)
+        try:
+            current = path.read_bytes()
+        except OSError:
+            return UNKNOWN
+        if hashlib.sha256(current).hexdigest() == stamp.sha256:
+            return CURRENT
+        if path.name == "config.toml":
+            from .codex import only_ephemeral_trust_changed
+
+            # Keep the raw stamp for snapshot integrity and existing launches.
+            original = self.snapshot(agent)
+            if original is not None and only_ephemeral_trust_changed(original, current):
+                return CURRENT
+        return STALE

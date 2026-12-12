@@ -4138,7 +4138,37 @@ def _lifecycle_api(rec):
     return api(rec, _gh_json)
 
 
-def _request_forge(req, policy=None):
+def _spawn_forge_files(cfg):
+    return [row for row in cfg.credentials
+            if row['name'] == 'SHANTY_FORGE_TOKEN_FILE' and row['deliver'] == 'file'
+            and 'jobs' in row['to']] if cfg else []
+
+
+def _spawn_api(rec, cfg):
+    """A queue controller runs before the job has its private credential files."""
+    from . import credentials, forge_lifecycle
+    from tempfile import TemporaryDirectory
+
+    rows = _spawn_forge_files(cfg) if rec.get('forge') == 'forgejo' else []
+    if not rows:
+        return _lifecycle_api(rec)
+
+    def read(path):
+        # Never resolve unrelated job secrets or export a token to the controller.
+        # Keep the file alive through the request, including lazy authentication.
+        payloads = credentials.resolve_rows(rows, 'jobs')
+        with TemporaryDirectory(prefix='shantytown-credentials-') as home:
+            # Only the deployment may select the destination for its credential.
+            env = {key: value for key, value in cfg.env.items()
+                   if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
+                              'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
+            env.update(credentials.materialize(payloads, home))
+            return forge_lifecycle.api(rec, _gh_json, environ=env)(path)
+
+    return read
+
+
+def _request_forge(req, policy=None, *, cfg=None):
     from .ephemeral import Refused
     configured = (policy.forge_by_repo if policy else {}).get(req.repo)
     if req.forge not in ('github', 'forgejo') or configured is not None and configured not in ('github', 'forgejo'):
@@ -4163,11 +4193,12 @@ def _request_forge(req, policy=None):
         from .ephemeral import Refused, _REPO
         from .pr_preflight import ForgejoError, Refused as ForgeRefused, canonical_identity
         from .task_publication import binding_read_failure
-        if forge_value("URL", os.environ) and _REPO.fullmatch(req.repo):
+        declared_url = _spawn_forge_files(cfg) and forge_value("URL", cfg.env)
+        if (declared_url or forge_value("URL", os.environ)) and _REPO.fullmatch(req.repo):
             # A repo-only launch has no origin to distinguish the two forges.
             # Only a confirmed missing repository permits the GitHub fallback.
             try:
-                canonical_identity(_lifecycle_api({"forge": "forgejo"}), req.repo)
+                canonical_identity(_spawn_api({"forge": "forgejo"}, cfg), req.repo)
             except ForgejoError as error:
                 if error.status != 404:
                     raise Refused(binding_read_failure(error)) from error
@@ -4180,7 +4211,7 @@ def _request_forge(req, policy=None):
     return "github" if remote else req.forge
 
 
-def _spawn_drop_landed_resume(rec):
+def _spawn_drop_landed_resume(rec, *, cfg=None):
     """Forget a resumed draft PR that is no longer open, so the job starts fresh.
 
     task_checkpoint.resume() adopts the latest earlier job's published PR for
@@ -4194,7 +4225,7 @@ def _spawn_drop_landed_resume(rec):
     if not rec.get('resumed_from'):
         return
     try:
-        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     if (isinstance(info, dict) and info.get('number') == rec['pr']
@@ -4203,11 +4234,11 @@ def _spawn_drop_landed_resume(rec):
                                  'reason': 'merged' if info.get('merged') else 'closed'}
 
 
-def _spawn_task_publication_binding(rec):
+def _spawn_task_publication_binding(rec, *, cfg=None):
     from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
     try:
-        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     binding = pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
@@ -4322,7 +4353,7 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
-def _spawn_base_ci(req):
+def _spawn_base_ci(req, *, cfg=None):
     """(branch, head, failing check names) for the repo's default branch, or None.
 
     One bounded forge read. Any failure is UNKNOWN and the spawn proceeds as
@@ -4330,7 +4361,7 @@ def _spawn_base_ci(req):
     from . import ci_red_notify
     from .ephemeral import _SHA
     try:
-        api = _lifecycle_api({"forge": req.forge})
+        api = _spawn_api({"forge": req.forge}, cfg)
         info = api(f"repos/{req.repo}") or {}
         branch = info.get("default_branch") or ""
         if not branch:
@@ -4363,7 +4394,7 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
-def _spawn_adopt_task_pr(a, req, brief):
+def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
     from .task_publication import linked_pr
@@ -4390,7 +4421,7 @@ def _spawn_adopt_task_pr(a, req, brief):
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
     host = remote[0] if remote else "github.com"
-    number = linked_pr(req.repo, texts, gh=_lifecycle_api({"forge": req.forge}), host=host)
+    number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host)
     if number is None:
         return req, None
     return replace(req, pr=number), {"source": "item-description-comments-brief", "pr": number,
@@ -4906,6 +4937,27 @@ def _spawn_keep_pane(a, panes, session, name):
     return path
 
 
+def _spawn_release_assignee(a, rec):
+    """aegis-dj67: an ended job must not keep its item. Clear the assignee only
+    when it still names this job, with a revision guard; never touch status.
+    Returns a problem line, or None. A failed read or write is reported, not raised:
+    an orphan assignee only costs recruitment, and the next sweep can see it."""
+    item, name = (rec or {}).get("item"), (rec or {}).get("name")
+    if not item or not name:
+        return None
+    try:
+        tracker = _tracker(a)
+        current = tracker.get(item)
+        if current is None or (getattr(current, "assignee", None) or "").strip() != name:
+            return None
+        tracker.update(item, assignee="", if_revision=current.revision)
+        if (getattr(tracker.get(item), "assignee", None) or "").strip() == name:
+            return f"{item}: assignee {name} release unproven"
+    except Exception as error:  # noqa: BLE001 - reported, never fatal to the ending
+        return f"{item}: assignee {name} release UNKNOWN ({type(error).__name__})"
+    return None
+
+
 def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
@@ -4937,7 +4989,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
         schedule(name)
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
-        return current, [lane] if lane else []
+        released = _spawn_release_assignee(a, current)
+        return current, [p for p in (lane, released) if p]
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
         from . import job_exit
         diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
@@ -4956,6 +5009,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
+    if released := _spawn_release_assignee(a, rec):
+        problems = [*problems, released]
     if drain and not detached:
         eph.account_slot_released(a.root)
     # A synchronous teardown has rewritten the ledger; hand back what it says.
@@ -5369,7 +5424,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             import dataclasses
-            req = dataclasses.replace(req, forge=_request_forge(req, policy))
+            req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
@@ -5436,14 +5491,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused("merge jobs are retired; a successful review enables forge auto-merge")
         if req.job == "review" and req.forge == "forgejo":
             binding = _spawn_task_publication_binding(
-                {"forge": req.forge, "repo": req.repo, "pr": req.pr})
+                {"forge": req.forge, "repo": req.repo, "pr": req.pr}, cfg=cfg)
             if req.head and req.head != binding['head']:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _lifecycle_api({"forge": req.forge})(f"repos/{req.repo}/pulls/{req.pr}")
+            info = _spawn_api({"forge": req.forge}, cfg)(f"repos/{req.repo}/pulls/{req.pr}")
             if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
@@ -5458,16 +5513,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   + ", ".join(credential_unknown), file=sys.stderr)
         if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=lambda path: _lifecycle_api({"forge": req.forge})(path), root=a.root)
+                req, api=lambda path: _spawn_api({"forge": req.forge}, cfg)(path), root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
         despite_red_base = preflight_overrides.get("red-base")
         red_base = None
         if req.job == "task" and req.repo and not a.dry_run:
-            red_base = _spawn_base_ci(req)
+            red_base = _spawn_base_ci(req, cfg=cfg)
             if red_base is not None:
-                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                fixing = ((main_event["branch"], main_event["head"])
+                          if main_bound and main_event else None)
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
                 if why:
                     raise eph.Refused(why)
         if recruitment is not None:
@@ -5547,7 +5604,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx = _spawn_item_context(a, req.item)
         adopted_pr = None
         if not unattended:
-            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
+            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx, cfg=cfg)
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
@@ -5647,6 +5704,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if despite_red_base and red_base is not None and red_base[2]:
                 rec["despite_red_base"] = {"reason": despite_red_base, "by": actor or "operator",
                                            "head": red_base[1], "failing": list(red_base[2])[:20]}
+            if (not despite_red_base and main_bound and main_event and red_base is not None
+                    and red_base[2] and (red_base[0], red_base[1]) == (main_event["branch"], main_event["head"])):
+                # The red base is this job's subject, not an inherited defect.
+                rec["red_base_subject"] = {"branch": red_base[0], "head": red_base[1],
+                                           "failing": list(red_base[2])[:20]}
             if despite_blocker and req.job == "task":
                 rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:
@@ -5726,9 +5788,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 resume(a.root, rec)
             rec['task_publish_first'] = policy.task_publish_first
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                _spawn_drop_landed_resume(rec)
+                _spawn_drop_landed_resume(rec, cfg=cfg)
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                rec['publication_binding'] = _spawn_task_publication_binding(rec)
+                rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
                 if adopted_pr is not None:
                     rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
             shared = _spawn_checkout(rec)
@@ -5917,7 +5979,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return CANNOT_TELL
         eph.mark_live(a.root, rec["name"])
         if ticket is not None:
-            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}")
+            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
+                                started=True)
         print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
               f"({rec['harness']}), reports to {rec['administrator']}, "
               + (f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}"
@@ -6403,14 +6466,17 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts,
                                          "main-red mint UNKNOWN: " + str(error)[:200])
                     continue
-            if ev["item"] is None and not main_red and not thread:
+            if not main_red and not thread:
+                # The job ledger names the item first (the job that opened or
+                # last worked this PR); the PR's own title/body marker is the
+                # fallback. Crew PRs carry no tracker IDs, so without the
+                # ledger most red heads were item-less. Never mint an item.
                 item = _drain_event_job_item(a.root, ev)
                 if item:
                     ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
-                _drain_event_pending(a, pe, ev, label, refused, counts,
-                                     "no work item named in the PR; a job must report on an item")
+                _drain_event_pending(a, pe, ev, label, refused, counts, pe.ITEMLESS)
                 continue
             running = (pe.in_flight(ev, eph.live(a.root), eph.tickets(a.root), tried[eid])
                        if eid in tried else None)
@@ -6501,12 +6567,16 @@ def _spawn_drain_events(a) -> int:
                 fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
                 if not isinstance(fallbacks, dict):
                     raise ValueError("expected a repository-to-lead object")
+                deliver = (lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+                    owner, text, key, frm="pr-events"))
                 ci_red_notify.drain(
                     a.root, events, registry=_registry(a), jobs=eph.records(a.root),
                     assignee=lambda item: _tracker(a).get(item).assignee,
-                    fallbacks=fallbacks, api_for=_lifecycle_api,
-                    deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
-                        owner, text, key, frm="pr-events"))
+                    fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver)
+                for line in ci_red_notify.itemless_digest(
+                        a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
+                        deliver=deliver):
+                    print("  " + line)
             except (ValueError, OSError, RuntimeError) as error:
                 print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
                 rc = CANNOT_TELL
@@ -6520,26 +6590,43 @@ def _spawn_drain_events(a) -> int:
     return rc
 
 
+# Bounded check-context pages (100 each) for the main-red freshness proof.
+_MAIN_RED_CHECK_PAGES = 5
+
+
 def _drain_main_red_stale(ev):
     """Fresh bounded default-head/latest-check proof. Unknown never recruits."""
     owner, name = ev["repo"].split("/")
-    query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
-             + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100) {"
-             + " pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt }"
-             + " ... on StatusContext { context state createdAt } } } } } } } } }")
-    raw = _gh_json("graphql", "-f", "query=" + query)
-    if raw.get("errors"):
-        raise ValueError("forge returned GraphQL errors")
-    ref = raw["data"]["repository"]["defaultBranchRef"]
-    if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
-        raise ValueError("default head unreadable")
-    if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
-        return "default branch/head superseded"
-    contexts = ref["target"]["statusCheckRollup"]["contexts"]
-    if contexts["pageInfo"]["hasNextPage"]:
+    nodes, after = [], None
+    # A repository with more than 100 contexts on its head (quipu carries ~106) was
+    # always UNKNOWN here, so its red mains never recruited. Read every page up to
+    # a bound; the head must not move between pages, and past the bound stays UNKNOWN.
+    for _page in range(_MAIN_RED_CHECK_PAGES):
+        cursor = "" if after is None else ",after:" + json.dumps(after)
+        query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+                 + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100"
+                 + cursor + ") { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun"
+                 + " { name status conclusion startedAt completedAt }"
+                 + " ... on StatusContext { context state createdAt } } } } } } } } }")
+        raw = _gh_json("graphql", "-f", "query=" + query)
+        if raw.get("errors"):
+            raise ValueError("forge returned GraphQL errors")
+        ref = raw["data"]["repository"]["defaultBranchRef"]
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
+            raise ValueError("default head unreadable")
+        if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
+            return "default branch/head superseded"
+        contexts = ref["target"]["statusCheckRollup"]["contexts"]
+        nodes.extend(contexts["nodes"])
+        if not contexts["pageInfo"]["hasNextPage"]:
+            break
+        after = contexts["pageInfo"].get("endCursor")
+        if not after:
+            raise ValueError("check page cursor missing")
+    else:
         raise ValueError("check page truncated")
     latest = {}
-    for check in contexts["nodes"]:
+    for check in nodes:
         kind = check["__typename"]
         if kind == "CheckRun":
             name, at = check["name"], check.get("startedAt")
@@ -6565,8 +6652,19 @@ def _drain_main_red_stale(ev):
 
 
 def _drain_event_job_item(root, ev):
-    """Resolve public PRs through private job records, never publishing the item."""
+    """Resolve public PRs through private job records, never publishing the item.
+
+    First the newest job record that worked this PR (its repo and PR, or a
+    published URL of it in its result), then the job named by a wt/<job>
+    branch. None when the ledger does not know the PR."""
     from . import ephemeral as eph, pr_events as pe
+    try:
+        item = pe.ledger_item(ev, eph.records(root))
+    except (ValueError, OSError, TypeError) as error:
+        print(f"  note: job ledger item lookup UNKNOWN ({error})", file=sys.stderr)
+        item = None
+    if item:
+        return item
     try:
         info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
         branch = info.get("head", {}).get("ref", "")
@@ -6690,23 +6788,26 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
     print(f"  pending {label}: {why}; offered again next drain", file=sys.stderr)
 
 
-def _spawn_queue_notice(a, ticket, message):
+def _spawn_queue_notice(a, ticket, message, *, started=False):
+    """Tell the requester what the drain did with its ticket.
+
+    A live wake only: the spawn queue is not an agent, and as a stop event every
+    queue launch rendered to the administrator as "spawn-queue stopped ...
+    re-dispatch spawn-queue" (aegis-dj67). A pool launch sends nothing; the
+    recruit already left its item comment, and the job's own result reports."""
     from . import ephemeral as eph
-    if not eph.claim_queue_notice(a.root, ticket["id"]):
-        return
-    from .events import FilesEvents
     from .recruit import REQUESTER as pool_requester
     to = ticket["requester"]
+    if to == pool_requester and started:
+        return
+    if not eph.claim_queue_notice(a.root, ticket["id"]):
+        return
     if to == pool_requester:
-        # Nobody answers to "pool": its notices reach the administrator.
+        # Nobody answers to "pool": its drops reach the administrator.
         cfg, _err = config.load_or_default(Path(a.root))
         to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
         if not to:
             return
-    FilesEvents(Path(a.root) / "events").persist(
-        to=to, frm="spawn-queue", reason="spawn queue",
-        rose=False, item=ticket["item"], item_status=None, detail=message,
-        key=f"spawn-queue:{ticket['id']}")
     _cards, _up, wake = _spawn_result_route(a, _panes(a))
     if wake is not None and to != "operator":
         wake(to, f"[st spawn queue] {message}")
@@ -6891,7 +6992,7 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     every pass, so no agent ever polls for it (DIRECTIVE 10/9).
 
     One pass fetches each repository once, shared by the orphan walk and the
-    ended-tree sweep, never once per job tree (aegis-xgw)."""
+    ended-tree sweep, never once per job tree."""
     from .event_cleanup import one_fetch_per_repository
     with one_fetch_per_repository():
         return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet)
@@ -7054,9 +7155,11 @@ def _pressure_reap(a, policy) -> list[str]:
     from . import fleet_storage
     # Pressure on the whole mount, not only job trees (aegis-wye3): below
     # floor + headroom st reaps expired and rebuildable storage it owns.
-    fleet_storage.event(a.root, policy, job_end=False)
+    with _measure_sweep('fleet-storage'):
+        fleet_storage.event(a.root, policy, job_end=False)
     try:
-        receipts = eph.reap_ended(a.root, policy)
+        with _measure_sweep('ended-trees'):
+            receipts = eph.reap_ended(a.root, policy)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
     comment = _spawn_item_comment(a)
@@ -18417,6 +18520,7 @@ def _code_fingerprint(pkg=None) -> str | None:
 
 
 from .tend_read_reuse import scoped_pass as _tend_read_scope
+from .sweep_rotation import measure as _measure_sweep
 
 
 @_tend_read_scope
@@ -18426,7 +18530,8 @@ def _tend_once(a, quiet: bool = False) -> int:
     # unreadable registry): an expired ephemeral job must not outlive its
     # deadline for as long as some unrelated hold lasts (aegis-c01c.2).
     try:
-        _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
+        with _measure_sweep('ephemeral-reap', enabled=not getattr(a, "dry_run", False)):
+            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:
@@ -18856,7 +18961,8 @@ def _tend_once(a, quiet: bool = False) -> int:
                 return []
             started = time.monotonic()
             try:
-                return fn()
+                with _measure_sweep(label):
+                    return fn()
             except Exception as e:  # noqa: BLE001 — any sweep error is survivable
                 print(f"  ⚠ tend: the {label} sweep CRASHED ({e!r}) — "
                       f"supervision continues without it this pass", file=sys.stderr)

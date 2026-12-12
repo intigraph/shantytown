@@ -879,7 +879,7 @@ def _counting(calls):
 
 
 def test_one_fetch_per_repository_inside_a_reap_pass(repo):
-    """aegis-xgw: ~900 job trees over a handful of repositories each fetched,
+    """~900 job trees over a handful of repositories each fetched,
     and twice per tend pass. Inside the pass scope a repository fetches once,
     whichever walk asks first; outside it every call still fetches."""
     root, primary, tree = repo

@@ -182,3 +182,36 @@ def test_negated_action_cannot_create_request(replay):
     store.observe(tracker, 'holder', 'do not apply work-123', target='target')
     with store.state() as data:
         assert not data['pending']
+
+
+def test_distinct_global_keys_for_each_recipient(replay):
+    _, _, _, sent, sweep = replay
+    sweep(0)
+    sweep(900)
+    assert len({key for _, _, key in sent}) == 2
+
+
+def test_legacy_pending_rekeys_only_on_proven_conflict(replay):
+    store, _, states, _, sweep = replay
+    sweep(0)
+    sweep(900)
+    with store.state() as data:
+        key, recipients = next(iter(data['sent'].items()))
+        old = key + ':900'
+        recipients['lead'] = {'pending': {'body': 'original', 'key': old}}
+    attempts = []
+    def deliver(to, body, ident):
+        attempts.append((to, body, ident))
+        if len(attempts) == 2:
+            raise RuntimeError('sd msg send failed: CONFLICT: delivery key is already bound to a different message')
+        raise TimeoutError
+    for now in (950, 1000):
+        with pytest.raises(TimeoutError):
+            store.sweep([Agent(name='holder', reports_to='lead')], states,
+                        [dict(id='work-123', assignee='holder', status='in_progress')],
+                        [], deliver, now=now)
+    assert attempts[:2] == [('lead', 'original', old)] * 2
+    assert attempts[2][2] != old
+    assert attempts[2][:2] == ('lead', 'original')
+    assert sweep(1050) == [('lead', 'original')]
+    assert replay[3][-1] == attempts[2]

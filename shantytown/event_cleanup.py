@@ -16,7 +16,17 @@ import sys
 import tempfile
 import time
 
-DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
+DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.pytest_cache'}
+
+
+def derived(path):
+    """Build output or cache by name; an mdbook `book` dir only beside its
+    `book.toml` (a bare `book` name is too broad: dearing, aegis-wye3)."""
+    path = Path(path)
+    if path.name in DERIVED:
+        return True
+    toml = path.parent / 'book.toml'
+    return path.name == 'book' and toml.is_file() and not toml.is_symlink()
 # Triggers that mark a job's end: its tree is never resumed in place, so build
 # output is reaped whatever the verdict. `pressure` replays it below the disk
 # floor; `sweep` replays it once a retained tree's diagnosis window closes.
@@ -250,7 +260,7 @@ def ignored_directories(tree, run=git):
         raise ValueError('ignored inventory unreadable')
     for rel in result.stdout.split('\0'):
         p = tree / rel.rstrip('/')
-        if not rel or p.name not in DERIVED or not real_directory(p) or not inside(p, tree) or p == tree:
+        if not rel or not derived(p) or not real_directory(p) or not inside(p, tree) or p == tree:
             continue
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
@@ -273,16 +283,8 @@ def held_rebuildable(path):
     return (tag.is_file() and not tag.is_symlink()) or (path.parent / 'Cargo.toml').is_file()
 
 
-# ONE REMOTE REFRESH PER REPOSITORY PER REAP PASS (aegis-xgw). MEASURED
-# 2026-12-12: the tend reap fetched once per job tree, ~900 trees over a
-# handful of repositories, and the orphan walk (`fetch --prune origin`) and the
-# pressure walk (`fetch --all`) each did it again over the same trees: 16-41
-# minute passes. Linked worktrees share their repository's remote refs, so one
-# fetch of the common directory refreshes every tree of it. Inside
-# `one_fetch_per_repository()` the first caller fetches and the rest reuse that
-# answer, a failure included (a failed refresh refuses every tree of that
-# repository this pass, as it would have tree by tree). Outside the scope every
-# call fetches, exactly as before.
+# Linked worktrees share remote refs. Cache failures too so an unavailable
+# remote refuses cleanup for every linked tree without repeated fetches.
 _fetched: dict | None = None
 
 
