@@ -1958,7 +1958,10 @@ Ephemeral Codex startup bodies use explicit terminal bracketed-paste framing.
 Enter is sent separately after the closing paste marker and the composer settle
 check. Unframed writes can still be draining while the visible composer looks
 stable, causing Codex to absorb Enter into its paste instead of starting a turn.
-Only the exact owned composer can authorize the existing bounded key retry;
+Crew Codex relaunches get the same framing and settle check: their startup body
+is recognised by its `[from st startup]` attribution together with the final
+`ST-STARTUP-INBOX-COMPLETE:` or `ST-STARTUP-ANCHOR-COMPLETE:` marker line, so an
+ordinary crew message keeps the unframed transport. Only the exact owned composer can authorize the existing bounded key retry;
 the body is never typed again to recover an ambiguous submission.
 
 An unverified startup also records `submission_unverified` in the job ledger
