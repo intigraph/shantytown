@@ -4138,7 +4138,37 @@ def _lifecycle_api(rec):
     return api(rec, _gh_json)
 
 
-def _request_forge(req, policy=None):
+def _spawn_forge_files(cfg):
+    return [row for row in cfg.credentials
+            if row['name'] == 'SHANTY_FORGE_TOKEN_FILE' and row['deliver'] == 'file'
+            and 'jobs' in row['to']] if cfg else []
+
+
+def _spawn_api(rec, cfg):
+    """A queue controller runs before the job has its private credential files."""
+    from . import credentials, forge_lifecycle
+    from tempfile import TemporaryDirectory
+
+    rows = _spawn_forge_files(cfg) if rec.get('forge') == 'forgejo' else []
+    if not rows:
+        return _lifecycle_api(rec)
+
+    def read(path):
+        # Never resolve unrelated job secrets or export a token to the controller.
+        # Keep the file alive through the request, including lazy authentication.
+        payloads = credentials.resolve_rows(rows, 'jobs')
+        with TemporaryDirectory(prefix='shantytown-credentials-') as home:
+            # Only the deployment may select the destination for its credential.
+            env = {key: value for key, value in cfg.env.items()
+                   if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
+                              'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
+            env.update(credentials.materialize(payloads, home))
+            return forge_lifecycle.api(rec, _gh_json, environ=env)(path)
+
+    return read
+
+
+def _request_forge(req, policy=None, *, cfg=None):
     from .ephemeral import Refused
     configured = (policy.forge_by_repo if policy else {}).get(req.repo)
     if req.forge not in ('github', 'forgejo') or configured is not None and configured not in ('github', 'forgejo'):
@@ -4163,11 +4193,12 @@ def _request_forge(req, policy=None):
         from .ephemeral import Refused, _REPO
         from .pr_preflight import ForgejoError, Refused as ForgeRefused, canonical_identity
         from .task_publication import binding_read_failure
-        if forge_value("URL", os.environ) and _REPO.fullmatch(req.repo):
+        declared_url = _spawn_forge_files(cfg) and forge_value("URL", cfg.env)
+        if (declared_url or forge_value("URL", os.environ)) and _REPO.fullmatch(req.repo):
             # A repo-only launch has no origin to distinguish the two forges.
             # Only a confirmed missing repository permits the GitHub fallback.
             try:
-                canonical_identity(_lifecycle_api({"forge": "forgejo"}), req.repo)
+                canonical_identity(_spawn_api({"forge": "forgejo"}, cfg), req.repo)
             except ForgejoError as error:
                 if error.status != 404:
                     raise Refused(binding_read_failure(error)) from error
@@ -4180,7 +4211,7 @@ def _request_forge(req, policy=None):
     return "github" if remote else req.forge
 
 
-def _spawn_drop_landed_resume(rec):
+def _spawn_drop_landed_resume(rec, *, cfg=None):
     """Forget a resumed draft PR that is no longer open, so the job starts fresh.
 
     task_checkpoint.resume() adopts the latest earlier job's published PR for
@@ -4194,7 +4225,7 @@ def _spawn_drop_landed_resume(rec):
     if not rec.get('resumed_from'):
         return
     try:
-        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     if (isinstance(info, dict) and info.get('number') == rec['pr']
@@ -4203,11 +4234,11 @@ def _spawn_drop_landed_resume(rec):
                                  'reason': 'merged' if info.get('merged') else 'closed'}
 
 
-def _spawn_task_publication_binding(rec):
+def _spawn_task_publication_binding(rec, *, cfg=None):
     from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
     try:
-        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     binding = pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
@@ -4322,7 +4353,7 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
-def _spawn_base_ci(req):
+def _spawn_base_ci(req, *, cfg=None):
     """(branch, head, failing check names) for the repo's default branch, or None.
 
     One bounded forge read. Any failure is UNKNOWN and the spawn proceeds as
@@ -4330,7 +4361,7 @@ def _spawn_base_ci(req):
     from . import ci_red_notify
     from .ephemeral import _SHA
     try:
-        api = _lifecycle_api({"forge": req.forge})
+        api = _spawn_api({"forge": req.forge}, cfg)
         info = api(f"repos/{req.repo}") or {}
         branch = info.get("default_branch") or ""
         if not branch:
@@ -4363,7 +4394,7 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
-def _spawn_adopt_task_pr(a, req, brief):
+def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
     from .task_publication import linked_pr
@@ -4390,7 +4421,7 @@ def _spawn_adopt_task_pr(a, req, brief):
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
     host = remote[0] if remote else "github.com"
-    number = linked_pr(req.repo, texts, gh=_lifecycle_api({"forge": req.forge}), host=host)
+    number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host)
     if number is None:
         return req, None
     return replace(req, pr=number), {"source": "item-description-comments-brief", "pr": number,
@@ -5369,7 +5400,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             import dataclasses
-            req = dataclasses.replace(req, forge=_request_forge(req, policy))
+            req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
@@ -5436,14 +5467,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused("merge jobs are retired; a successful review enables forge auto-merge")
         if req.job == "review" and req.forge == "forgejo":
             binding = _spawn_task_publication_binding(
-                {"forge": req.forge, "repo": req.repo, "pr": req.pr})
+                {"forge": req.forge, "repo": req.repo, "pr": req.pr}, cfg=cfg)
             if req.head and req.head != binding['head']:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _lifecycle_api({"forge": req.forge})(f"repos/{req.repo}/pulls/{req.pr}")
+            info = _spawn_api({"forge": req.forge}, cfg)(f"repos/{req.repo}/pulls/{req.pr}")
             if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
@@ -5458,14 +5489,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   + ", ".join(credential_unknown), file=sys.stderr)
         if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=lambda path: _lifecycle_api({"forge": req.forge})(path), root=a.root)
+                req, api=lambda path: _spawn_api({"forge": req.forge}, cfg)(path), root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
         despite_red_base = preflight_overrides.get("red-base")
         red_base = None
         if req.job == "task" and req.repo and not a.dry_run:
-            red_base = _spawn_base_ci(req)
+            red_base = _spawn_base_ci(req, cfg=cfg)
             if red_base is not None:
                 why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
                 if why:
@@ -5547,7 +5578,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx = _spawn_item_context(a, req.item)
         adopted_pr = None
         if not unattended:
-            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
+            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx, cfg=cfg)
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
@@ -5726,9 +5757,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 resume(a.root, rec)
             rec['task_publish_first'] = policy.task_publish_first
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                _spawn_drop_landed_resume(rec)
+                _spawn_drop_landed_resume(rec, cfg=cfg)
             if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                rec['publication_binding'] = _spawn_task_publication_binding(rec)
+                rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
                 if adopted_pr is not None:
                     rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
             shared = _spawn_checkout(rec)

@@ -61,9 +61,14 @@ def validate(rows):
 
 def resolve(root, target, *, environ=None, run=subprocess.run):
     from .config import load
+    return resolve_rows(load(root).credentials, target, environ=environ, run=run)
+
+
+def resolve_rows(rows, target, *, environ=None, run=subprocess.run):
+    """Resolve only the selected declarations from a validated configuration."""
     env = os.environ if environ is None else environ
     payloads = {}
-    for row in load(root).credentials:
+    for row in rows:
         if target not in row['to']:
             continue
         kind, reference = row['source'].split(':', 1)
