@@ -4937,6 +4937,27 @@ def _spawn_keep_pane(a, panes, session, name):
     return path
 
 
+def _spawn_release_assignee(a, rec):
+    """aegis-dj67: an ended job must not keep its item. Clear the assignee only
+    when it still names this job, with a revision guard; never touch status.
+    Returns a problem line, or None. A failed read or write is reported, not raised:
+    an orphan assignee only costs recruitment, and the next sweep can see it."""
+    item, name = (rec or {}).get("item"), (rec or {}).get("name")
+    if not item or not name:
+        return None
+    try:
+        tracker = _tracker(a)
+        current = tracker.get(item)
+        if current is None or (getattr(current, "assignee", None) or "").strip() != name:
+            return None
+        tracker.update(item, assignee="", if_revision=current.revision)
+        if (getattr(tracker.get(item), "assignee", None) or "").strip() == name:
+            return f"{item}: assignee {name} release unproven"
+    except Exception as error:  # noqa: BLE001 - reported, never fatal to the ending
+        return f"{item}: assignee {name} release UNKNOWN ({type(error).__name__})"
+    return None
+
+
 def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
@@ -4968,7 +4989,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
         schedule(name)
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
-        return current, [lane] if lane else []
+        released = _spawn_release_assignee(a, current)
+        return current, [p for p in (lane, released) if p]
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
         from . import job_exit
         diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
@@ -4987,6 +5009,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
+    if released := _spawn_release_assignee(a, rec):
+        problems = [*problems, released]
     if drain and not detached:
         eph.account_slot_released(a.root)
     # A synchronous teardown has rewritten the ledger; hand back what it says.
@@ -5498,7 +5522,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if req.job == "task" and req.repo and not a.dry_run:
             red_base = _spawn_base_ci(req, cfg=cfg)
             if red_base is not None:
-                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                fixing = ((main_event["branch"], main_event["head"])
+                          if main_bound and main_event else None)
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
                 if why:
                     raise eph.Refused(why)
         if recruitment is not None:
@@ -5678,6 +5704,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if despite_red_base and red_base is not None and red_base[2]:
                 rec["despite_red_base"] = {"reason": despite_red_base, "by": actor or "operator",
                                            "head": red_base[1], "failing": list(red_base[2])[:20]}
+            if (not despite_red_base and main_bound and main_event and red_base is not None
+                    and red_base[2] and (red_base[0], red_base[1]) == (main_event["branch"], main_event["head"])):
+                # The red base is this job's subject, not an inherited defect.
+                rec["red_base_subject"] = {"branch": red_base[0], "head": red_base[1],
+                                           "failing": list(red_base[2])[:20]}
             if despite_blocker and req.job == "task":
                 rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:
@@ -6439,14 +6470,17 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts,
                                          "main-red mint UNKNOWN: " + str(error)[:200])
                     continue
-            if ev["item"] is None and not main_red and not thread:
+            if not main_red and not thread:
+                # The job ledger names the item first (the job that opened or
+                # last worked this PR); the PR's own title/body marker is the
+                # fallback. Crew PRs carry no tracker IDs, so without the
+                # ledger most red heads were item-less. Never mint an item.
                 item = _drain_event_job_item(a.root, ev)
                 if item:
                     ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
-                _drain_event_pending(a, pe, ev, label, refused, counts,
-                                     "no work item named in the PR; a job must report on an item")
+                _drain_event_pending(a, pe, ev, label, refused, counts, pe.ITEMLESS)
                 continue
             running = (pe.in_flight(ev, eph.live(a.root), eph.tickets(a.root), tried[eid])
                        if eid in tried else None)
@@ -6555,39 +6589,62 @@ def _drain_ci_red_notices(a, events, *, before_spawn) -> bool:
         fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
         if not isinstance(fallbacks, dict):
             raise ValueError("expected a repository-to-lead object")
+        deliver = (lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+            owner, text, key, frm="pr-events"))
         ci_red_notify.drain(
             a.root, events, registry=_registry(a), jobs=eph.records(a.root),
             assignee=lambda item: _tracker(a).get(item).assignee,
-            fallbacks=fallbacks, api_for=_lifecycle_api,
-            deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
-                owner, text, key, frm="pr-events"),
+            fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver,
             before_spawn=before_spawn)
+        if not before_spawn:
+            # The item-less digest runs once per drain, after the spawns (as on main).
+            for line in ci_red_notify.itemless_digest(
+                    a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
+                    deliver=deliver):
+                print("  " + line)
     except (ValueError, OSError, RuntimeError) as error:
         print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
         return False
     return True
 
 
+# Bounded check-context pages (100 each) for the main-red freshness proof.
+_MAIN_RED_CHECK_PAGES = 5
+
+
 def _drain_main_red_stale(ev):
     """Fresh bounded default-head/latest-check proof. Unknown never recruits."""
     owner, name = ev["repo"].split("/")
-    query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
-             + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100) {"
-             + " pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt }"
-             + " ... on StatusContext { context state createdAt } } } } } } } } }")
-    raw = _gh_json("graphql", "-f", "query=" + query)
-    if raw.get("errors"):
-        raise ValueError("forge returned GraphQL errors")
-    ref = raw["data"]["repository"]["defaultBranchRef"]
-    if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
-        raise ValueError("default head unreadable")
-    if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
-        return "default branch/head superseded"
-    contexts = ref["target"]["statusCheckRollup"]["contexts"]
-    if contexts["pageInfo"]["hasNextPage"]:
+    nodes, after = [], None
+    # A repository with more than 100 contexts on its head (quipu carries ~106) was
+    # always UNKNOWN here, so its red mains never recruited. Read every page up to
+    # a bound; the head must not move between pages, and past the bound stays UNKNOWN.
+    for _page in range(_MAIN_RED_CHECK_PAGES):
+        cursor = "" if after is None else ",after:" + json.dumps(after)
+        query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+                 + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100"
+                 + cursor + ") { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun"
+                 + " { name status conclusion startedAt completedAt }"
+                 + " ... on StatusContext { context state createdAt } } } } } } } } }")
+        raw = _gh_json("graphql", "-f", "query=" + query)
+        if raw.get("errors"):
+            raise ValueError("forge returned GraphQL errors")
+        ref = raw["data"]["repository"]["defaultBranchRef"]
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
+            raise ValueError("default head unreadable")
+        if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
+            return "default branch/head superseded"
+        contexts = ref["target"]["statusCheckRollup"]["contexts"]
+        nodes.extend(contexts["nodes"])
+        if not contexts["pageInfo"]["hasNextPage"]:
+            break
+        after = contexts["pageInfo"].get("endCursor")
+        if not after:
+            raise ValueError("check page cursor missing")
+    else:
         raise ValueError("check page truncated")
     latest = {}
-    for check in contexts["nodes"]:
+    for check in nodes:
         kind = check["__typename"]
         if kind == "CheckRun":
             name, at = check["name"], check.get("startedAt")
@@ -6613,8 +6670,19 @@ def _drain_main_red_stale(ev):
 
 
 def _drain_event_job_item(root, ev):
-    """Resolve public PRs through private job records, never publishing the item."""
+    """Resolve public PRs through private job records, never publishing the item.
+
+    First the newest job record that worked this PR (its repo and PR, or a
+    published URL of it in its result), then the job named by a wt/<job>
+    branch. None when the ledger does not know the PR."""
     from . import ephemeral as eph, pr_events as pe
+    try:
+        item = pe.ledger_item(ev, eph.records(root))
+    except (ValueError, OSError, TypeError) as error:
+        print(f"  note: job ledger item lookup UNKNOWN ({error})", file=sys.stderr)
+        item = None
+    if item:
+        return item
     try:
         info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
         branch = info.get("head", {}).get("ref", "")

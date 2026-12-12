@@ -156,3 +156,45 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             record(ev, 'sent', attempts, owner)
         except Exception as error:  # noqa: BLE001 -- a broken inbox must not stop the drain
             record(ev, 'failed', max(attempts, previous.get('attempts', 0) + 1), str(error))
+
+
+def itemless_digest(root, now, *, registry, fallbacks, deliver):
+    """Once a day per repository, one line to its owner: how many PR events in
+    the previous UTC day stayed item-less (no job, no minted item). Counted by
+    event, dated by its first item-less refusal. Delivery is keyed per repo and
+    day, so a repeat drain sends nothing twice. Returns printable notes."""
+    import datetime as dt
+    day = (dt.datetime.fromtimestamp(now, dt.timezone.utc).date() - dt.timedelta(days=1)).isoformat()
+    first = {}
+    for row in pe._ledger(root):
+        if row.get('outcome') in ('refused', 'expired') and pe.ITEMLESS in str(row.get('detail', '')):
+            eid = row.get('event_id')
+            if eid and (eid not in first or row.get('at', 0) < first[eid].get('at', 0)):
+                first[eid] = row
+    per_repo = {}
+    for row in first.values():
+        try:
+            when = dt.datetime.fromtimestamp(float(row['at']), dt.timezone.utc).date().isoformat()
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+        if when == day and isinstance(row.get('repo'), str):
+            per_repo.setdefault(row['repo'], []).append(row)
+    notes = []
+    for repo, rows in sorted(per_repo.items()):
+        try:
+            owner = registry.get(fallbacks.get(repo)).name if fallbacks.get(repo) else None
+        except (LookupError, ValueError, OSError):
+            owner = None
+        prs = sorted({r.get('pr') for r in rows if isinstance(r.get('pr'), int)})
+        shown = ', '.join(f'#{n}' for n in prs[:8]) + (f' +{len(prs) - 8}' if len(prs) > 8 else '')
+        text = (f"ITEM-LESS {repo} {day}: {len(rows)} PR events got no job "
+                f"(PRs {shown}); no job record or title/body item named a work item")
+        if not owner:
+            notes.append(f"item-less digest {repo} {day}: owner UNKNOWN; {len(rows)} events")
+            continue
+        try:
+            deliver(owner, text, f'itemless:{repo}:{day}')
+            notes.append(f"item-less digest {repo} {day} -> {owner}: {len(rows)} events")
+        except Exception as error:  # noqa: BLE001 -- a broken inbox must not stop the drain
+            notes.append(f"item-less digest {repo} {day}: delivery UNKNOWN ({bounded(error, 120)})")
+    return notes

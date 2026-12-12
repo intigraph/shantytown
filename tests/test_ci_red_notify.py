@@ -256,3 +256,46 @@ def test_before_spawn_failure_still_gets_its_one_retry(harness):
     notify.drain(root, [], **options)                        # the one retry
     notify.drain(root, [], **options)
     assert len(calls) == 1 and len(notices) == 1
+
+
+def _itemless(root, repo, pr, at, job='task'):
+    ev = dict(event_id=pe.event_id(repo, pr, HEAD, job), repo=repo, pr=pr, head=HEAD,
+              job=job, item=None, reason='ci-red')
+    pe.settle(root, ev, 'refused', at, pe.ITEMLESS)
+
+
+def test_itemless_digest_one_line_per_repo_per_day(harness):
+    root, _ev, _info, options, notices, _reads = harness
+    day = 1797033600.0  # 2026-12-12T00:00:00Z
+    _itemless(root, 'org/project', 7, day + 60)
+    _itemless(root, 'org/project', 8, day + 120)
+    _itemless(root, 'org/project', 8, day + 130, job='review')
+    _itemless(root, 'org/other', 9, day + 60)
+    _itemless(root, 'org/project', 10, day - 60)          # the day before: not counted
+    pe.settle(root, dict(event_id=pe.event_id('org/project', 7, HEAD, 'task'), repo='org/project',
+              pr=7, head=HEAD, job='task', item=None), 'refused', day + 900, pe.ITEMLESS)  # repeat
+    opts = dict(registry=options['registry'], fallbacks={'org/project': 'lead'},
+                deliver=options['deliver'])
+    now = day + 86400 + 3600
+    notes = notify.itemless_digest(root, now, **opts)
+    assert notices == [('lead', 'ITEM-LESS org/project 2026-12-12: 3 PR events got no job '
+                        '(PRs #7, #8); no job record or title/body item named a work item',
+                        'itemless:org/project:2026-12-12')]
+    assert any('org/other' in n and 'owner UNKNOWN' in n for n in notes)
+    # Same day again: the keyed delivery repeats the same key, never a new line.
+    notify.itemless_digest(root, now + 60, **opts)
+    assert {k for _o, _t, k in notices} == {'itemless:org/project:2026-12-12'}
+
+
+def test_itemless_digest_ignores_other_refusals_and_survives_a_broken_inbox(harness):
+    root, ev, _info, options, _notices, _reads = harness  # harness refusal is 'pool capped'
+    day = 1797033600.0
+    _itemless(root, 'org/project', 7, day + 60)
+
+    def broken(owner, text, key):
+        raise OSError('inbox down')
+    notes = notify.itemless_digest(root, day + 86400 + 1, registry=options['registry'],
+                                   fallbacks={'org/project': 'lead'}, deliver=broken)
+    assert notes == ['item-less digest org/project 2026-12-12: delivery UNKNOWN (inbox down)']
+    assert notify.itemless_digest(root, day + 86400 * 3, registry=options['registry'],
+                                  fallbacks={'org/project': 'lead'}, deliver=broken) == []
