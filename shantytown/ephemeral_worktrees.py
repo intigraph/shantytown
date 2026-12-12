@@ -57,33 +57,51 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
     pr_preflight.require_clean_source(tree)
     from . import ephemeral as eph
     from .kit_projection import read, fingerprint, RUNTIME_DIRS
+    from .tooling import RECEIPT as TOOLING_RECEIPT
     projected = read(tree)
     hashes = dict(rec.get('kit_files_sha256') or {})
     hashes['.mcp.json'] = rec.get('kit_mcp_sha256')
+    # A repository that tracks .mcp.json gets the job's MCP in the shadow file
+    # (workspace_kit.mcp_path); the same recorded hash proves it.
+    from .workspace_kit import MCP_SHADOW
+    hashes[MCP_SHADOW] = rec.get('kit_mcp_sha256')
     hashes['.claude/settings.local.json'] = rec.get('kit_settings_sha256')
-    extra = git('ls-files', '--others', '--exclude-standard', '-z')
-    for rel in extra.split('\0'):
-        if not rel:
-            continue
+    def kit(rel):
+        """True when `rel` is proven st kit, False when unproven; raises when a
+        projected kit file changed. One proof for untracked and ignored paths."""
         path = tree / rel
-        if rel.split('/')[0] in {'.work'} | RUNTIME_DIRS:
-            continue  # Mutable provisioning receipts and runtime hook ledgers.
         if rel in projected:
             if fingerprint(tree, rel) != projected[rel]:
                 raise ValueError('projected kit changed')
-            continue
+            return True
         if rel in eph.INSTRUCTION_FILES and eph._created_tooling_block(path):
-            continue
+            return True
         if (rel.startswith(('.agents/skills/', '.claude/skills/'))
                 and path.is_symlink() and not path.resolve().is_relative_to(tree.resolve())):
-            continue
+            return True
+        if rel == TOOLING_RECEIPT:
+            return _tooling_receipt_proven(tree)
         want = hashes.get(rel)
-        if not want or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != want:
+        return bool(want) and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == want
+
+    runtime = {'.work'} | RUNTIME_DIRS  # Mutable provisioning receipts and runtime hook ledgers.
+    extra = git('ls-files', '--others', '--exclude-standard', '-z')
+    for rel in extra.split('\0'):
+        if rel and rel.split('/')[0] not in runtime and not kit(rel):
             raise ValueError('untracked output or unproven projected kit')
+    # st's own kit is gitignored in many repositories, so it comes back here
+    # too (2026-12-12: ~860 orphan trees kept on .agents/.bobbin/.claude/
+    # .mcp.json/.shantytown-tooling.json/.work alone). The same proof applies,
+    # file by file; anything else ignored keeps the tree unless it is DERIVED.
     ignored = git('ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z')
-    for rel in ignored.split('\0'):
-        if rel and Path(rel.rstrip('/')).name not in event_cleanup.DERIVED:
-            raise ValueError('ignored output is not known build debris')
+    for entry in ignored.split('\0'):
+        rel = entry.rstrip('/')
+        if not rel or Path(rel).name in event_cleanup.DERIVED or rel.split('/')[0] in runtime:
+            continue
+        files = git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', entry)
+        for name in files.split('\0'):
+            if name and not kit(name):
+                raise ValueError('ignored output is not known build debris')
     head = git('rev-parse', 'HEAD')
     git('fetch', '--prune', 'origin')
     pushed = git('for-each-ref', '--contains=' + head, '--format=%(refname)',
@@ -105,6 +123,34 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
         if not patches or any(not p.startswith('- ') for p in patches):
             raise ValueError('commits not landed on default branch')
     return primary, head
+
+
+def _tooling_receipt_proven(tree):
+    """st's tooling receipt (tooling.RECEIPT) records only the skill links it
+    projected: exactly {"skills": {name: target}}, every target outside the
+    tree, and every skill link present in the tree pointing at its target."""
+    import json
+    import re
+    from .tooling import RECEIPT as TOOLING_RECEIPT
+    try:
+        data = json.loads((tree / TOOLING_RECEIPT).read_text())
+    except (OSError, ValueError):
+        return False
+    if (tree / TOOLING_RECEIPT).is_symlink() or not isinstance(data, dict) \
+            or set(data) != {'skills'} or not isinstance(data['skills'], dict):
+        return False
+    root = tree.resolve()
+    for name, target in data['skills'].items():
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or not isinstance(target, str):
+            return False
+        if Path(target).is_relative_to(root) or not Path(target).is_absolute():
+            return False
+        for harness in ('.claude', '.agents'):
+            link = tree / harness / 'skills' / name
+            if (link.exists() or link.is_symlink()) and (
+                    not link.is_symlink() or str(link.readlink()) != target):
+                return False
+    return True
 
 
 def reap_worktrees(root, *, pane_alive, dry_run=False):
