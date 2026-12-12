@@ -1,0 +1,1 @@
+synthetic lint control: zz-fake-host.lan
