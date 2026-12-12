@@ -651,7 +651,9 @@ only the standalone package therefore upgrades only the client. Before
 `remote-control start`, the readiness wrapper therefore carries the shared
 daemon package forward to the role's standalone release. Under the native
 installer lock, it copies that release into the shared `releases/`, verifies the
-copy by manifest and repoints `current`. The upgrade only moves forward: a
+copy by manifest and repoints `current`. Copying a new release and hashing both
+trees can delay launch. Concurrent upgrades wait up to 60 seconds for the lock.
+The upgrade only moves forward. A
 role whose standalone is older never downgrades the package shared with other
 roles. An existing release of the same name with different bytes is refused and
 preserved. A refused or busy upgrade keeps the old release, prints
@@ -659,7 +661,10 @@ preserved. A refused or busy upgrade keeps the old release, prints
 A running daemon keeps the release it was started from until its next start.
 `st crew` reads each live daemon's release from `/proc/<pid>/exe`. It warns about
 any daemon whose release differs from its role's standalone `current`, and it
-reports UNKNOWN rather than a match when either side is unreadable.
+reports UNKNOWN if the process scan fails or either release is unreadable.
+If the daemon is older, use `st agent cycle <agent>` to restart it. If the
+TUI is older, upgrade the role's standalone package. Cycling the daemon
+cannot downgrade the shared package.
 
 On Linux, provisioning refuses a destination on tmpfs or ramfs, an unknown
 mount, an unexpected package link, or a destination with foreign ownership or

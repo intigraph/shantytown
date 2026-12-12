@@ -102,7 +102,19 @@ class Drift:
     standalone: str | None  # role TUI release; None = UNKNOWN
     daemon: str | None      # live daemon release; None = UNKNOWN
 
+    issue: str | None = None
+
+    def advice(self) -> str:
+        daemon, standalone = key(self.daemon), key(self.standalone)
+        if daemon is None or standalone is None:
+            return "verify the release information before restarting"
+        if daemon > standalone:
+            return "upgrade the role's standalone TUI"
+        return f"restart the daemon with `st agent cycle {self.agent}`"
+
     def line(self) -> str:
+        if self.issue:
+            return f"{self.agent}: {self.issue} UNKNOWN"
         return (f"{self.agent}: daemon {self.daemon or 'UNKNOWN'}, "
                 f"standalone TUI {self.standalone or 'UNKNOWN'}")
 
@@ -149,9 +161,8 @@ def upgrade_daemon(standalone: Path, durable: Path, *, wait: float = LOCK_WAIT_S
     have = selected_version(durable)
     if key(have) is not None and key(have) >= key(wanted):
         return f"daemon package {have} is current for standalone {wanted}"
-    lock_path = durable / "install.lock"
-    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "a+b") as lock:
+    from .codex_packages import native_install_lock
+    with native_install_lock(durable) as lock:
         deadline = time.monotonic() + wait
         while True:
             try:
@@ -205,10 +216,7 @@ def live_daemons(proc: Path = Path("/proc")) -> dict[str, list[int]]:
     """
     from .codex_daemon import _cmdline, _environ, _is_control_server
     found: dict[str, list[int]] = {}
-    try:
-        pids = [int(p.name) for p in proc.iterdir() if p.name.isdigit()]
-    except OSError:
-        return found
+    pids = [int(p.name) for p in proc.iterdir() if p.name.isdigit()]
     for pid in pids:
         if not _is_control_server(_cmdline(pid, proc)):
             continue
@@ -231,8 +239,11 @@ def crew_drift(root, cards, proc: Path = Path("/proc")) -> list[Drift]:
         if not CodexHarness._remote_control(root):
             return []
     except Exception:
-        return []
-    daemons = live_daemons(proc)
+        return [Drift("crew", None, None, "Remote Control configuration")]
+    try:
+        daemons = live_daemons(proc)
+    except OSError:
+        return [Drift("crew", None, None, "daemon process scan")]
     found = []
     for card in cards:
         pids = daemons.get(card.name)
@@ -243,10 +254,11 @@ def crew_drift(root, cards, proc: Path = Path("/proc")) -> list[Drift]:
                 continue
             config = _codex_config(card, root)
             if config is None:
-                continue
-            row = drift(card.name, config.resolve().parent, pids, proc)
+                row = Drift(card.name, None, None, "role configuration")
+            else:
+                row = drift(card.name, config.resolve().parent, pids, proc)
         except Exception:
-            continue
+            row = Drift(card.name, None, None, "release comparison")
         if row is not None:
             found.append(row)
     return found

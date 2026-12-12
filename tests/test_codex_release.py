@@ -184,6 +184,7 @@ def test_launch_wrapper_upgrades_before_the_daemon_starts(tmp_path, monkeypatch)
     assert seen.read_text() == "releases/0.177.3-x"
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="launch wrapper is Linux-only")
 def test_launch_wrapper_still_starts_when_the_upgrade_is_refused(tmp_path, monkeypatch, capsys):
     from shantytown import codex_packages
     standalone, durable = _packages(tmp_path)
@@ -238,3 +239,52 @@ def test_crew_drift_reads_live_codex_daemons_without_a_pid_record(tmp_path, monk
     assert release.crew_drift(tmp_path, cards, proc) == [release.Drift("grant", "0.177.3", "0.161.0")]
     monkeypatch.setattr(harness.CodexHarness, "_remote_control", staticmethod(lambda root=None: False))
     assert release.crew_drift(tmp_path, cards, proc) == []
+
+
+def test_drift_advice_depends_on_which_release_is_older():
+    behind = release.Drift("card", "0.10.0", "0.9.0")
+    ahead = release.Drift("card", "0.9.0", "0.10.0")
+    assert "st agent cycle card" in behind.advice()
+    assert "upgrade the role's standalone" in ahead.advice()
+    assert "cycle" not in ahead.advice()
+    assert "cycle" not in release.Drift("card", None, "0.9.0").advice()
+
+
+def test_crew_reports_unknown_when_process_scan_fails(tmp_path, monkeypatch):
+    from shantytown import harness
+    monkeypatch.setattr(harness.CodexHarness, "_remote_control", staticmethod(lambda root: True))
+    row, = release.crew_drift(tmp_path, [], tmp_path / "missing")
+    assert "UNKNOWN" in row.line()
+    assert "process scan" in row.line()
+
+
+def test_upgrade_refuses_a_hardlinked_install_lock(tmp_path):
+    standalone, durable = _packages(tmp_path)
+    _release(standalone, "0.177.3-x")
+    _select(standalone, "0.177.3-x")
+    lock = durable / "install.lock"
+    lock.touch()
+    (tmp_path / "alias").hardlink_to(lock)
+    with pytest.raises(RuntimeError, match="custody"):
+        release.upgrade_daemon(standalone, durable)
+    assert release.selected_version(durable) == "0.161.0"
+
+
+def test_crew_reports_unknown_when_role_lookup_fails(tmp_path, monkeypatch):
+    from shantytown import harness
+    from shantytown.protocols import Agent
+
+    def unavailable(*args, **kwargs):
+        raise OSError("unreadable configuration")
+
+    proc = tmp_path / "proc"
+    _owned_daemon(proc, 7, "card", "0.161.0-x")
+    monkeypatch.setattr(harness.CodexHarness, "_remote_control", staticmethod(lambda root: True))
+    monkeypatch.setattr(harness, "name_for", unavailable)
+    cards = [Agent(name="card", role="worker", harness="codex")]
+    row, = release.crew_drift(tmp_path, cards, proc)
+    assert row.agent == "card"
+    assert "UNKNOWN" in row.line()
+    monkeypatch.setattr(harness.CodexHarness, "_remote_control", staticmethod(unavailable))
+    row, = release.crew_drift(tmp_path, cards, proc)
+    assert "Remote Control configuration UNKNOWN" in row.line()

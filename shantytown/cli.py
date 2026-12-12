@@ -12387,13 +12387,9 @@ def _cmd_crew(a) -> int:
     # once read as a finished upgrade while every daemon stayed old.
     from .codex_release import crew_drift
     if release_drift := crew_drift(a.root, agents):
-        print(f"  ⚠ {len(release_drift)} Codex daemon(s) on a different release "
-              "than their role's standalone TUI:")
+        print("  ⚠ Codex daemon and standalone TUI releases differ or are UNKNOWN")
         for row in release_drift:
-            print(f"    · {row.line()}")
-        print("    The daemon talks to OpenAI and owns the model list. A daemon "
-              "start upgrades the shared package to the role's release; "
-              "`st agent cycle <agent>` restarts it.")
+            print(f"    · {row.line()} — {row.advice()}")
     if blocked_cycles:
         print(f"  ⚠ {len(blocked_cycles)} REQUESTED cycle(s) REFUSED and still "
               f"pending — NOT in flight:")

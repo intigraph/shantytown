@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -78,13 +79,9 @@ def prepare(home: Path, durable: Path) -> None:
     _stabilize_current(durable)
 
 
-def _stabilize_current(durable: Path) -> None:
-    """Retain the updater's selected release without retaining its runtime alias."""
-    current = durable / "current"
-    if not current.is_symlink():
-        if current.exists():
-            raise RuntimeError("daemon current must be a release symlink")
-        return  # a fresh package has not been installed yet
+@contextmanager
+def native_install_lock(durable: Path):
+    """Open and validate the shared lock before the caller attempts flock."""
     lock_path = durable / "install.lock"
     descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a+b") as lock:
@@ -92,6 +89,17 @@ def _stabilize_current(durable: Path) -> None:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1):
             raise RuntimeError("shared native install lock custody is UNKNOWN")
+        yield lock
+
+
+def _stabilize_current(durable: Path) -> None:
+    """Retain the updater's selected release without retaining its runtime alias."""
+    current = durable / "current"
+    if not current.is_symlink():
+        if current.exists():
+            raise RuntimeError("daemon current must be a release symlink")
+        return  # a fresh package has not been installed yet
+    with native_install_lock(durable) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         before = current.lstat()
         root = durable.resolve(strict=True)
