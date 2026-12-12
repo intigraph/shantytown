@@ -154,14 +154,62 @@ def _tooling_receipt_proven(tree):
     return True
 
 
-def reap_worktrees(root, *, pane_alive, dry_run=False):
+# Rotation of kept trees (aegis-xgw). MEASURED 2026-12-12: 1036 ended trees,
+# every one re-proved on every tend pass (17,683 git subprocesses, a fetch per
+# tree, the 1.1 MB preservation receipt fsync-rewritten per tree): 300 s of a
+# 324 s pass and an 8-19 G page-cache peak on the service. A kept tree is now
+# re-tried at most once per SWEEP_INTERVAL_S, least recently tried first, and a
+# pass starts no new tree after SWEEP_BUDGET_S. Deferring only delays a
+# removal; every retention proof still runs before any tree goes.
+SWEEP_STATE = 'worktree-sweep.json'
+SWEEP_BUDGET_S = 60
+
+
+def _sweep_state(root) -> dict:
+    """Last attempt per tree path; unreadable state means nothing was tried."""
+    import json
+    try:
+        data = json.loads((Path(root) / 'cleanup' / SWEEP_STATE).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def _save_sweep_state(root, tried: dict) -> None:
+    import json
+    from .workspace_preservation import _save
+    state = Path(root) / 'cleanup'
+    state.mkdir(parents=True, exist_ok=True)
+    _save(state / SWEEP_STATE, tried)
+
+
+def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
+                   interval_s=None, budget_s=None):
+    import time
     from . import ephemeral as eph
+    now = time.time() if now is None else now
+    clock = time.monotonic if clock is None else clock
+    interval_s = eph.SWEEP_INTERVAL_S if interval_s is None else interval_s
+    budget_s = SWEEP_BUDGET_S if budget_s is None else budget_s
     out = []
     try:
         trees = list(dict.fromkeys(inventory()))
     except (OSError, ValueError) as error:
         return ['job worktree inventory unknown: ' + str(error)]
+    tried = _sweep_state(root)
+    # Forget trees that are gone, so the state stays the size of the pool.
+    present = {str(tree) for tree in trees}
+    tried = {path: at for path, at in tried.items() if path in present}
+    # Never tried first, then least recently tried: a held tree goes to the back.
+    trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
+    deferred = 0
     with eph.lock(root):
+        # The budget starts once the ledger lock is ours: waiting on another
+        # holder is not work, and must not spend this pass's trees.
+        deadline = clock() + budget_s
         for tree in trees:
             rec = eph.read(root, tree.name)
             label = f'{tree.name}: orphan worktree {tree}'
@@ -171,6 +219,11 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
             if not orphan and (rec.get('state') != eph.DONE or rec.get('uid_binding')):
                 out.append(label + ': kept (live or bound job)')
                 continue
+            last = tried.get(str(tree))
+            if (last is not None and now - last < interval_s) or clock() >= deadline:
+                deferred += 1
+                continue
+            tried[str(tree)] = now
             try:
                 if pane_alive('st-' + tree.name) is not False:
                     raise ValueError('pane termination uncertain')
@@ -217,4 +270,14 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                 out.append(label + ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 out.append(label + ': kept (' + str(error) + ')')
+        if not dry_run:
+            try:
+                _save_sweep_state(root, {path: at for path, at in tried.items()
+                                         if Path(path).exists()})
+            except OSError as error:
+                out.append(f'job worktree sweep state not saved ({type(error).__name__}); '
+                           'every kept tree is re-tried next pass')
+    if deferred:
+        out.append(f'job worktrees: {deferred} kept tree(s) deferred to a later pass '
+                   f'(re-tried at most every {int(interval_s)}s, {int(budget_s)}s per pass)')
     return out

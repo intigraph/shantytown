@@ -302,3 +302,100 @@ def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, 
     reason = {'changed-projection': 'projected kit changed'}.get(
         case, 'ignored output is not known build debris')
     assert result[0].endswith(f'kept ({reason})') and tree.exists()
+
+
+def _kept_tree(tmp_path, primary, name):
+    tree = tmp_path / 'project-wt' / name
+    git(primary, 'worktree', 'add', '-qb', 'wt/' + name, str(tree))
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    return tree
+
+
+def test_a_kept_tree_is_retried_once_per_interval_least_recent_first(project, monkeypatch, tmp_path):
+    """aegis-xgw: ~1000 ended trees, every one re-proved on every 15-minute
+    tend pass, was 300 s of a 324 s pass. A kept tree waits out the interval;
+    the deferral is counted and never removes anything."""
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    second = _kept_tree(tmp_path, primary, 'eph-task-bcdef0')
+    monkeypatch.setattr(ew, 'inventory', lambda: iter([tree, second]))
+    guarded = []
+    real_guard = __import__('shantytown.workspace_preservation', fromlist=['guard']).guard
+
+    def counting_guard(root_, owner, t, **kw):
+        guarded.append(t.name)
+        return real_guard(root_, owner, t, **kw)
+    monkeypatch.setattr('shantytown.workspace_preservation.guard', counting_guard)
+    first = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0)
+    assert sorted(guarded) == sorted([tree.name, second.name])
+    assert all('kept' in line for line in first)
+    guarded.clear()
+    soon = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0 + 60)
+    assert guarded == []
+    assert soon[-1].startswith('job worktrees: 2 kept tree(s) deferred')
+    assert tree.exists() and second.exists()
+    later = ew.reap_worktrees(root, pane_alive=lambda _: False,
+                              now=1000.0 + eph.SWEEP_INTERVAL_S)
+    assert sorted(guarded) == sorted([tree.name, second.name])
+    assert not any('deferred' in line for line in later)
+
+
+def test_the_pass_budget_stops_new_trees_and_rotates_the_rest_first(project, monkeypatch, tmp_path):
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    second = _kept_tree(tmp_path, primary, 'eph-task-bcdef0')
+    monkeypatch.setattr(ew, 'inventory', lambda: iter([tree, second]))
+    ticks = iter([0.0, 0.0, 99.0, 99.0, 99.0])     # the budget is spent after one tree
+    out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0,
+                            clock=lambda: next(ticks), budget_s=10)
+    assert out[-1].startswith('job worktrees: 1 kept tree(s) deferred')
+    state = json.loads((root / 'cleanup' / ew.SWEEP_STATE).read_text())
+    assert list(state) == [str(tree)]
+    # Next pass: the never-tried tree goes first, even within the same budget.
+    ticks = iter([0.0, 0.0, 99.0, 99.0, 99.0])
+    ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0 + eph.SWEEP_INTERVAL_S,
+                      clock=lambda: next(ticks), budget_s=10)
+    state = json.loads((root / 'cleanup' / ew.SWEEP_STATE).read_text())
+    assert state[str(second)] == 1000.0 + eph.SWEEP_INTERVAL_S
+    assert state[str(tree)] == 1000.0
+
+
+def test_a_dry_run_records_no_attempt_and_live_jobs_are_never_deferred(project, monkeypatch):
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0, dry_run=True)
+    assert not (root / 'cleanup' / ew.SWEEP_STATE).exists()
+    eph.write(root, dict(name=tree.name, state=eph.LIVE))
+    for now in (1000.0, 1001.0):
+        out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=now)
+        assert out == [f'{tree.name}: orphan worktree {tree}: kept (live or bound job)']
+
+
+def test_unreadable_sweep_state_retries_every_tree(project):
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    (root / 'cleanup').mkdir(exist_ok=True)
+    (root / 'cleanup' / ew.SWEEP_STATE).write_text('{not json')
+    out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0)
+    assert 'deferred' not in out[-1] and 'kept' in out[0]
+
+
+def test_the_budget_starts_after_the_ledger_lock_is_acquired(project, monkeypatch):
+    """Measured: a pass that waited 124 s on another holder's ledger lock
+    deferred every tree, because its budget had run out before it began."""
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    now = [0.0]
+    real_lock = eph.lock
+    from contextlib import contextmanager
+
+    @contextmanager
+    def slow_lock(r):
+        now[0] += 500.0                      # another holder, for 500 s
+        with real_lock(r):
+            yield
+    monkeypatch.setattr(eph, 'lock', slow_lock)
+    out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0,
+                            clock=lambda: now[0], budget_s=60)
+    assert not any('deferred' in line for line in out)
+    assert 'kept' in out[0]
