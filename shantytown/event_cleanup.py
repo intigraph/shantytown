@@ -273,6 +273,49 @@ def held_rebuildable(path):
     return (tag.is_file() and not tag.is_symlink()) or (path.parent / 'Cargo.toml').is_file()
 
 
+# ONE REMOTE REFRESH PER REPOSITORY PER REAP PASS (aegis-xgw). MEASURED
+# 2026-12-12: the tend reap fetched once per job tree, ~900 trees over a
+# handful of repositories, and the orphan walk (`fetch --prune origin`) and the
+# pressure walk (`fetch --all`) each did it again over the same trees: 16-41
+# minute passes. Linked worktrees share their repository's remote refs, so one
+# fetch of the common directory refreshes every tree of it. Inside
+# `one_fetch_per_repository()` the first caller fetches and the rest reuse that
+# answer, a failure included (a failed refresh refuses every tree of that
+# repository this pass, as it would have tree by tree). Outside the scope every
+# call fetches, exactly as before.
+_fetched: dict | None = None
+
+
+@contextmanager
+def one_fetch_per_repository():
+    global _fetched
+    outer = _fetched
+    if outer is None:
+        _fetched = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _fetched = None
+
+
+def fetch_repository(tree, run=git):
+    """`git fetch --prune --all` for the repository `tree` belongs to.
+
+    --prune on every remote: a branch deleted upstream must not keep looking
+    like a remote copy of the tree's commits."""
+    memo = _fetched
+    if memo is None:
+        return run('-C', tree, 'fetch', '--prune', '--all')
+    common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    key = common.stdout.strip() if not common.returncode else ''
+    if not key:
+        return run('-C', tree, 'fetch', '--prune', '--all')
+    if key not in memo:
+        memo[key] = run('-C', tree, 'fetch', '--prune', '--all')
+    return memo[key]
+
+
 def tree_refusal(tree, run=git, *, fetch=True):
     listing = run('-C', tree, 'worktree', 'list', '--porcelain')
     if listing.returncode:
@@ -293,7 +336,7 @@ def tree_refusal(tree, run=git, *, fetch=True):
     if peers.returncode or not peers.stdout.strip():
         return 'no configured remote'
     if fetch:
-        fetched = run('-C', tree, 'fetch', '--all')
+        fetched = fetch_repository(tree, run)
         if fetched.returncode:
             return 'remote refresh failed'
     remote = run('-C', tree, 'branch', '-r', '--contains', 'HEAD')

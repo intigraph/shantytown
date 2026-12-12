@@ -103,7 +103,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
             if name and not kit(name):
                 raise ValueError('ignored output is not known build debris')
     head = git('rev-parse', 'HEAD')
-    git('fetch', '--prune', 'origin')
+    if event_cleanup.fetch_repository(tree, run).returncode:
+        raise ValueError('git proof unavailable: fetch')
     pushed = git('for-each-ref', '--contains=' + head, '--format=%(refname)',
                  'refs/remotes/origin/')
     if pushed:

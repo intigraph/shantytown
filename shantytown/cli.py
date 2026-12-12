@@ -6888,7 +6888,16 @@ def _spawn_drain(a, policy) -> int:
 
 def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     """End dead or expired ephemeral jobs. Code-side: st fleet tend calls this
-    every pass, so no agent ever polls for it (DIRECTIVE 10/9)."""
+    every pass, so no agent ever polls for it (DIRECTIVE 10/9).
+
+    One pass fetches each repository once, shared by the orphan walk and the
+    ended-tree sweep, never once per job tree (aegis-xgw)."""
+    from .event_cleanup import one_fetch_per_repository
+    with one_fetch_per_repository():
+        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet)
+
+
+def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
     from . import ephemeral as eph
     from . import job_launch
     from .actor_identity import IdentityError
