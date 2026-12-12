@@ -50,13 +50,17 @@ def _blob(tree, entry, run):
 
 
 def kit_stashes(tree, run=event_cleanup.git):
-    """All reflog stash OIDs, only if every work/index/untracked delta is kit.
+    """This tree's own stash OIDs, only if every work/index/untracked delta is kit.
 
     Tracked instructions must differ solely within the existing tooling-block
     policy. Untracked files require an exact projection fingerprint, except
     mutable runtime ledgers. Filenames alone never bless tracked source changes.
     """
-    oids = tuple(_git(tree, 'stash', 'list', '--format=%H', run=run).splitlines())
+    # Only this tree's own stashes (fleet_storage.own_stashes): another
+    # branch's stash in the shared repository is not this tree's work, stays
+    # in the common repository when the tree goes, and must not pin it.
+    from .fleet_storage import own_stashes
+    oids = tuple(own_stashes(Path(tree), run))
     if not oids:
         return ()
     projected = kit_projection.read(tree)

@@ -28,6 +28,9 @@ TRIGGERS = ('cycle', 'ephemeral', 'pressure', 'sweep')
 # refuses. 2026-12-11 a spawn sat silently behind a reap that held the lock
 # across every fetch, push and status of dozens of ended trees.
 LOCK_WAIT_S = 30.0
+# A hold at least this long is appended to `cleanup/holds.jsonl` (pid, command,
+# seconds), so waiters' complaints can be matched to what held the lock.
+HOLD_REPORT_S = 1.0
 
 
 class LockBusy(TimeoutError):
@@ -66,12 +69,22 @@ def held(state, *, wait=None):
                     if time.monotonic() >= deadline:
                         raise LockBusy(f'cleanup lock {path} held by pid {_holder(path)}; '
                                        f'refused after {wait:g}s') from None
+        start = time.monotonic()
         try:
             os.ftruncate(lock.fileno(), 0)
             lock.write(str(os.getpid()))
             lock.flush()
             yield
         finally:
+            seconds = time.monotonic() - start
+            if seconds >= HOLD_REPORT_S:
+                try:
+                    with (Path(state) / 'holds.jsonl').open('a') as log:
+                        log.write(json.dumps(dict(at=time.time(), pid=os.getpid(),
+                                                  command=' '.join(sys.argv[:4])[:200],
+                                                  seconds=round(seconds, 3))) + '\n')
+                except OSError:
+                    pass  # the record is diagnostic; the release must not fail
             os.ftruncate(lock.fileno(), 0)
             fcntl.flock(lock, fcntl.LOCK_UN)
 

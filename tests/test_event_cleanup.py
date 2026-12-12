@@ -1,4 +1,5 @@
 import json
+import time
 import os
 from pathlib import Path
 import subprocess
@@ -856,3 +857,14 @@ def test_lock_holder_writes_its_pid_and_clears_it(tmp_path):
     with c.held(tmp_path):
         assert (tmp_path / 'lock').read_text() == str(os.getpid())
     assert (tmp_path / 'lock').read_text() == ''
+
+
+def test_a_long_hold_is_recorded_and_a_short_one_is_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(c, 'HOLD_REPORT_S', 0.05)
+    with c.held(tmp_path):
+        pass
+    assert not (tmp_path / 'holds.jsonl').exists()
+    with c.held(tmp_path):
+        time.sleep(0.1)
+    row = json.loads((tmp_path / 'holds.jsonl').read_text())
+    assert row['pid'] == os.getpid() and row['seconds'] >= 0.1 and row['command']
