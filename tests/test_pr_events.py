@@ -1174,11 +1174,16 @@ def test_chase_queues_once_and_launches_blocker(store, tmp_path, monkeypatch):
     assert ticket["item"] == "it-1" and ticket["requester"] == "pool"
     assert ticket["recruit"]["requester"] == "chaski"
     assert ticket["recruit"]["source"] == "chaski:stale-blocker"
-    assert ticket["request_id"] == pe.parse(json.dumps(_chase()))["event_id"]
+    assert ticket["request_id"] == _chase()["event_id"]
+    assert ticket["source"] == "chaski:stale-blocker"
+    ledger = [json.loads(line) for line in pe.ledger_path(root).read_text().splitlines()]
+    assert ledger[-1]["event_id"] == pe.parse(json.dumps(_chase()))["event_id"]
+    assert ledger[-1]["request_id"] == ticket["request_id"]
     _st(root, "--drain")
     job, = [r for r in eph.records(root) if r.get("item") == "it-1"]
     assert len(launched) == 1 and job["request_id"] == ticket["request_id"]
     assert job["recruit"] == ticket["recruit"]
+    assert job["source"] == "chaski:stale-blocker"
     assert "work the blocker" in cli._spawn_job_prompt(job)
 
 
@@ -1194,3 +1199,13 @@ def test_chase_no_fire(store, tmp_path, monkeypatch, kwargs, rc):
     path = _write(tmp_path / "chase.jsonl", _chase())
     assert _st(root, "--drain-events", str(path)) == rc
     assert eph.tickets(root) == [] and launched == []
+
+
+def test_hand_spawn_has_no_chase_attribution(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert "source" not in job and "source" not in (job.get("recruit") or {})
+    assert not job.get("request_id")

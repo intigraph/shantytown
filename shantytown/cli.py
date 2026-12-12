@@ -5682,8 +5682,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
-                if (ticket.get("recruit") or {}).get("source") == chase_source:
+                if (ticket.get("requester") == pool_requester
+                        and (ticket.get("recruit") or {}).get("source") == chase_source):
                     rec["recruit"] = ticket["recruit"]
+                    rec["source"] = chase_source
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:

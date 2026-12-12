@@ -2381,8 +2381,11 @@ chore must have gone more than 24 hours without an update or comment.
 An external gate, a decision or a missing edge prevents admission.
 Incomplete reads leave the event pending. The ticket retains the pool
 launch identity and records `recruit.requester=chaski` with source
-`chaski:stale-blocker`. The job works the blocker or reports the specific
-impediment on that item.
+`chaski:stale-blocker`. Both the ticket and the job carry this source and
+the producer's event ID as `request_id`. The drain ledger keeps the same
+`request_id` alongside its separate internal event hash for replay.
+Hand-spawned tasks carry no Chaski source. The job works the blocker or
+reports the specific impediment on that item.
 
 ### Red default-branch events
 

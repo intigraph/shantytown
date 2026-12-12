@@ -610,7 +610,7 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
     if is_ready_work(ev):
         rec["revision"] = ev["revision"]
         if ev["reason"] == "stale-blocker":
-            rec.update(reason=ev["reason"], dependent=ev["dependent"])
+            rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):
         rec["failing"] = ev["failing"]
     if detail:
