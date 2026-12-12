@@ -4014,6 +4014,12 @@ SWEEP_INTERVAL_S = 3600
 # Trees swept per call. The sweep runs on the spawn path, and a first pass
 # over a full pool (63 trees on 2026-12-11) must not hold a launch for minutes.
 SWEEP_BATCH = 8
+# Pressure starts this far above the floor (the same headroom as fleet_storage),
+# not below it: 2026-12-12 43G free over a 35G floor read "ok" while ended trees
+# held 270G and spawns waited (aegis-wye3).
+PRESSURE_HEADROOM_GB = 20
+# A pressure pass never runs longer than this: it rides the tend sweep.
+PRESSURE_BUDGET_S = 600
 
 
 def retain_until(rec: dict) -> float | None:
@@ -4370,29 +4376,60 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     unpushed commits before a tree goes, and never removes unsynced work.
 
     A kept tree is re-tried once its diagnosis window has closed, at most once
-    per SWEEP_INTERVAL_S. Below the disk floor every ended tree is a candidate,
-    oldest first, until space is back. Returns one receipt per reaped job."""
+    per SWEEP_INTERVAL_S, least recently tried first. Below floor +
+    PRESSURE_HEADROOM_GB every ended tree is a candidate, trees on the pressured
+    filesystem first, until space is back or PRESSURE_BUDGET_S has passed.
+    Returns one receipt per reaped job."""
     from . import disk
     now = time.time() if now is None else now
     ended = sorted((r for r in records(root)
                     if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
                    key=lambda r: r.get("torn_down_at") or 0)
     out = []
-    due = [r for r in ended
-           if (retain_until(r) is None or now >= retain_until(r))
-           and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S]
+    # Least recently tried first: a tree that stays held goes to the back, so the
+    # batch rotates instead of re-trying the same oldest held trees every hour.
+    due = sorted((r for r in ended
+                  if (retain_until(r) is None or now >= retain_until(r))
+                  and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S),
+                 key=lambda r: (r.get("last_reap_at") or 0, r.get("torn_down_at") or 0))
     for rec in due[:SWEEP_BATCH]:
         out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
-    if disk.read(policy, root, usage=usage).state != disk.LOW:
+
+    def pressured():
+        reading = disk.read(policy, root, usage=usage)
+        if reading.state == disk.LOW:
+            return reading
+        if reading.state == disk.OK and reading.free_gb is not None \
+                and reading.free_gb < reading.floor_gb + PRESSURE_HEADROOM_GB:
+            return reading
+        return None
+
+    reading = pressured()
+    if reading is None:
         return out
     swept = {r["name"] for r in out}
-    for rec in ended:
+    dev = _device(reading.path)
+
+    def order(rec):
+        here = dev is not None and any(_device(p) == dev for p in _ended_trees(rec))
+        return (not here, rec.get("last_reap_at") or 0, rec.get("torn_down_at") or 0)
+    deadline = time.monotonic() + PRESSURE_BUDGET_S
+    for rec in sorted(ended, key=order):
+        if time.monotonic() >= deadline:
+            break
         if rec["name"] in swept or not _ended_trees(rec):
             continue
         out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
-        if disk.read(policy, root, usage=usage).state != disk.LOW:
+        if pressured() is None:
             break
     return out
+
+
+def _device(path) -> int | None:
+    try:
+        return os.stat(path).st_dev
+    except OSError:
+        return None
 
 
 def worktree_metrics(root, now=None) -> str:

@@ -4673,6 +4673,122 @@ def test_failed_job_keeps_tree_for_diagnosis_then_sweep_deletes_it(tmp_path, mon
     assert 'st_eph_worktrees{state="held"} 0' in eph.worktree_metrics(state)
 
 
+def _synced(tmp_path, name):
+    primary, tree = _held_worktree(tmp_path, name)
+    subprocess.run(["git", "-C", str(tree), "checkout", "--", "src"], check=True)
+    return primary, tree
+
+
+def test_sweep_rotates_past_trees_that_stay_held(tmp_path, monkeypatch):
+    # aegis-wye3 12-12: the 8 oldest ended records were held trees retried every
+    # hour, so 1896 due records (270G) never got a turn. Least recently tried first.
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    monkeypatch.setattr(eph, "SWEEP_BATCH", 1)
+    state = tmp_path / "st"
+    primary, held = _held_worktree(tmp_path, "eph-task-held")      # dirty: stays held
+    _, free = _synced(tmp_path, "eph-task-free")
+    now = time.time()
+    day = eph.DIAGNOSIS_RETENTION_S
+    _rec(state, name="eph-task-held", state=eph.DONE, workspace=str(held), worktree_of=str(primary),
+         torn_down_at=now - 30 * day, last_reap_at=now - 2 * eph.SWEEP_INTERVAL_S)
+    _rec(state, name="eph-task-free", state=eph.DONE, workspace=str(free), worktree_of=str(primary),
+         torn_down_at=now - 2 * day, last_reap_at=now - 3 * eph.SWEEP_INTERVAL_S)
+    policy, usage = _ample(tmp_path)
+    receipts = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert not free.exists(), receipts
+    assert held.exists()
+
+
+def test_eight_held_jobs_do_not_block_the_ended_jobs_behind_them(tmp_path, monkeypatch):
+    # The head-of-line case as measured 12-12: the 8 oldest due records are held
+    # (and re-tried every hour); the ended, synced jobs behind them must reap.
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    assert eph.SWEEP_BATCH == 8
+    state = tmp_path / "st"
+    now = time.time()
+    day, hour = eph.DIAGNOSIS_RETENTION_S, eph.SWEEP_INTERVAL_S
+    held, ended = [], []
+    for i in range(8):
+        primary, tree = _held_worktree(tmp_path, f"eph-task-held{i}")   # dirty: kept
+        _rec(state, name=tree.name, state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+             torn_down_at=now - 30 * day + i, last_reap_at=now - hour - 60)
+        held.append(tree)
+    for i in range(3):
+        primary, tree = _synced(tmp_path, f"eph-task-ended{i}")
+        _rec(state, name=tree.name, state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+             torn_down_at=now - 2 * day + i, last_reap_at=now - 6 * hour)
+        ended.append(tree)
+    policy, usage = _ample(tmp_path)                                    # no pressure: sweep only
+    receipts = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert all(not t.exists() for t in ended), receipts
+    assert all(t.exists() and (t / "src").read_text() == "held, unsynced work\n" for t in held)
+
+
+def test_pressure_starts_at_floor_plus_headroom_not_below_the_floor(tmp_path, monkeypatch):
+    # 43G free over a 35G floor read "ok", so pressure never ran while spawns queued.
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod, event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-ended")
+    now = time.time()
+    _rec(state, name="eph-task-ended", state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+         torn_down_at=now - 2 * eph.DIAGNOSIS_RETENTION_S, last_reap_at=now)   # not due for the sweep
+    G = disk_mod.GB
+    usage = lambda _p: SimpleNamespace(free=(60 if tree.exists() else 200) * G, total=500 * G)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    receipts = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert not tree.exists(), receipts
+    assert receipts[0]["trigger"] == "pressure"
+    # Above floor + headroom nothing more is touched.
+    _, other = _synced(tmp_path, "eph-task-other")
+    _rec(state, name="eph-task-other", state=eph.DONE, workspace=str(other), worktree_of=str(primary),
+         torn_down_at=now, last_reap_at=now)
+    usage = lambda _p: SimpleNamespace(free=(eph.PRESSURE_HEADROOM_GB + 50) * G, total=500 * G)
+    assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now) == []
+    assert other.exists()
+
+
+def test_pressure_pass_stops_at_its_time_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod, event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    monkeypatch.setattr(eph, "PRESSURE_BUDGET_S", 0)
+    state = tmp_path / "st"
+    primary, tree = _synced(tmp_path, "eph-task-ended")
+    now = time.time()
+    _rec(state, name="eph-task-ended", state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+         torn_down_at=now - 2 * eph.DIAGNOSIS_RETENTION_S, last_reap_at=now)
+    usage = lambda _p: SimpleNamespace(free=1 * disk_mod.GB, total=500 * disk_mod.GB)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now) == []
+    assert tree.exists()
+
+
+def test_pressure_tries_trees_on_the_pressured_filesystem_first(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod, event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
+    state = tmp_path / "st"
+    primary, elsewhere = _synced(tmp_path, "eph-task-elsewhere")
+    _, here = _synced(tmp_path, "eph-task-here")
+    now = time.time()
+    for name, tree, at in (("eph-task-elsewhere", elsewhere, now - 9 * 86400),
+                           ("eph-task-here", here, now - 2 * 86400)):
+        _rec(state, name=name, state=eph.DONE, workspace=str(tree), worktree_of=str(primary),
+             torn_down_at=at, last_reap_at=now)
+    real = eph._device
+    monkeypatch.setattr(eph, "_device", lambda p: -1 if "elsewhere" in str(p) else real(p))
+    G = disk_mod.GB
+    usage = lambda _p: SimpleNamespace(free=(10 if here.exists() else 200) * G, total=500 * G)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    receipts = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert [r["name"] for r in receipts] == ["eph-task-here"], receipts
+    assert elsewhere.exists()
+
+
 def test_ended_unpushed_work_is_pushed_then_deleted(tmp_path, monkeypatch):
     from shantytown import event_cleanup
     monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
