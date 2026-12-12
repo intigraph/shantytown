@@ -1,7 +1,6 @@
 """Recover job trees missed by historical ledger registration, retaining doubt."""
 from __future__ import annotations
 
-import bisect
 import hashlib
 import os
 from pathlib import Path
@@ -105,7 +104,8 @@ def inspect_tree(tree, rec, run=event_cleanup.git):
             if name and not kit(name):
                 raise ValueError('ignored output is not known build debris')
     head = git('rev-parse', 'HEAD')
-    git('fetch', '--prune', 'origin')
+    if event_cleanup.fetch_repository(tree, run).returncode:
+        raise ValueError('git proof unavailable: fetch')
     pushed = git('for-each-ref', '--contains=' + head, '--format=%(refname)',
                  'refs/remotes/origin/')
     if pushed:
@@ -159,35 +159,59 @@ def _tooling_receipt_proven(tree):
     return True
 
 
-def reap_worktrees(root, *, pane_alive, dry_run=False):
+# Attempt times replace the rotation cursor so a small pool of held trees
+# does not repeat expensive Git checks on every pass.
+SWEEP_STATE = 'worktree-sweep.json'
+
+
+def _sweep_state(root) -> dict:
+    """Last attempt per tree path; unreadable state means nothing was tried."""
+    import json
+    try:
+        data = json.loads((Path(root) / 'cleanup' / SWEEP_STATE).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def _save_sweep_state(root, tried: dict) -> None:
+    import json
+    from .workspace_preservation import _save
+    state = Path(root) / 'cleanup'
+    state.mkdir(parents=True, exist_ok=True)
+    _save(state / SWEEP_STATE, tried)
+
+
+def reap_worktrees(root, *, pane_alive, dry_run=False, now=None, clock=None,
+                   interval_s=None, budget_s=None):
     from . import ephemeral as eph
+    now = time.time() if now is None else now
+    clock = time.monotonic if clock is None else clock
+    interval_s = eph.SWEEP_INTERVAL_S if interval_s is None else interval_s
+    budget_s = ORPHAN_BUDGET_S if budget_s is None else budget_s
     out = []
     try:
         trees = list(dict.fromkeys(inventory()))
     except (OSError, ValueError) as error:
         return ['job worktree inventory unknown: ' + str(error)]
+    deferred = 0
     with eph.lock(root):
-        # Rotate over the inventory under the existing ledger lock. Persist
-        # only a sort position, never an authority to inspect a stored path.
-        from .files import write_json_atomic
-        import json
-        cursor = Path(root) / 'notify' / 'orphan-worktree-cursor.json'
-        trees.sort(key=str)
-        if not dry_run:
-            try:
-                last = json.loads(cursor.read_text())['last']
-                offset = bisect.bisect_right(trees, last, key=str)
-                trees = trees[offset:] + trees[:offset]
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError, KeyError, TypeError):
-                out.append('orphan worktree cursor UNKNOWN; starting at first tree')
-        deadline = time.monotonic() + ORPHAN_BUDGET_S
-        for index, tree in enumerate(trees):
-            if not dry_run and index and (index >= ORPHAN_BATCH or time.monotonic() >= deadline):
-                out.append(f'orphan worktree budget: {len(trees) - index} deferred')
-                break
-            last_checked = tree
+        # Read under the ledger lock, so two reapers cannot both act on one
+        # stale view of who was tried when.
+        tried = _sweep_state(root)
+        # Forget trees that are gone, so the state stays the size of the pool.
+        present = {str(tree) for tree in trees}
+        tried = {path: at for path, at in tried.items() if path in present and at <= now}
+        # Never tried first, then least recently tried: a held tree goes to the back.
+        trees.sort(key=lambda tree: tried.get(str(tree), float('-inf')))
+        # The budget starts once the ledger lock is ours: waiting on another
+        # holder is not work, and must not spend this pass's trees.
+        deadline = clock() + budget_s
+        attempted = 0
+        for tree in trees:
             rec = eph.read(root, tree.name)
             label = f'{tree.name}: orphan worktree {tree}'
             orphan = rec is None
@@ -196,6 +220,13 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
             if not orphan and (rec.get('state') != eph.DONE or rec.get('uid_binding')):
                 out.append(label + ': kept (live or bound job)')
                 continue
+            last = tried.get(str(tree))
+            if not dry_run and ((last is not None and now - last < interval_s)
+                                or attempted >= ORPHAN_BATCH or clock() >= deadline):
+                deferred += 1
+                continue
+            attempted += 1
+            tried[str(tree)] = now
             try:
                 if pane_alive('st-' + tree.name) is not False:
                     raise ValueError('pane termination uncertain')
@@ -217,6 +248,10 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                     continue
                 # Repeat source, commit and process observations before force:
                 # force is needed solely for the accepted projected job kit.
+                # Inside a tend reap the remote half of this proof reuses the
+                # pass's one fetch per repository, so it can be up
+                # to one pass old, not seconds. Accepted: HEAD of an ended tree
+                # does not move, and the local re-checks here are fresh.
                 if inspect_tree(tree, rec) != (primary, head) or event_cleanup.in_use(tree) is not False:
                     raise ValueError('worktree changed or in use')
                 bundle = retain_stashes(root, tree, stashes)
@@ -242,10 +277,14 @@ def reap_worktrees(root, *, pane_alive, dry_run=False):
                 out.append(label + ': removed' + (f'; stash bundle {bundle}' if bundle else ''))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 out.append(label + ': kept (' + str(error) + ')')
-        if not dry_run and trees:
+        if not dry_run:
             try:
-                cursor.parent.mkdir(parents=True, exist_ok=True)
-                write_json_atomic(cursor, {'last': str(last_checked)})
-            except OSError:
-                out.append('orphan worktree cursor persistence UNKNOWN')
+                _save_sweep_state(root, {path: at for path, at in tried.items()
+                                         if Path(path).exists()})
+            except OSError as error:
+                out.append(f'job worktree sweep state not saved ({type(error).__name__}); '
+                           'attempt times may be stale next pass')
+    if deferred:
+        out.append(f'job worktrees: {deferred} kept tree(s) deferred to a later pass '
+                   f'(re-tried at most every {int(interval_s)}s, {ORPHAN_BATCH} trees or {int(budget_s)}s per pass)')
     return out

@@ -4445,10 +4445,25 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
             break
         if rec["name"] in swept or not _ended_trees(rec):
             continue
+        if _fruitless_recently(rec, now):
+            continue
         out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
         if pressured() is None:
             break
     return out
+
+
+def _fruitless_recently(rec: dict, now: float) -> bool:
+    """Its last reap freed nothing, within SWEEP_INTERVAL_S: skip it under pressure.
+
+    Retrying held trees on every pass can exhaust the pressure batch before
+    reaching a tree that could free space. Missing receipts remain eligible."""
+    reaps = rec.get("reaps") or []
+    last = reaps[-1] if reaps and isinstance(reaps[-1], dict) else None
+    if last is None or last.get("bytes") != 0:
+        return False
+    at = last.get("at")
+    return isinstance(at, (int, float)) and 0 <= now - at < SWEEP_INTERVAL_S
 
 
 def _device(path) -> int | None:
