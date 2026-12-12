@@ -69,6 +69,18 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
+# fh6 attribution: the Chaski condition a PR event's job is recorded under.
+# Only conditions listed here are attributed; other PR jobs keep no source.
+RECRUIT_SOURCES = {("task", "ci-red"): "chaski:pr-ci-red"}
+RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values())
+
+
+def recruit_source(ev: dict) -> str | None:
+    """`chaski:<condition>` for a PR event the fh6 contract attributes, else None."""
+    if is_main_red(ev) or is_thread(ev):
+        return None
+    return RECRUIT_SOURCES.get((ev.get("job"), ev.get("reason")))
+
 
 def event_id(repo: str, pr: int, head: str, job: str) -> str:
     """The contract's id: sha256 of `repo|pr|head|job`. One event per tuple ever;

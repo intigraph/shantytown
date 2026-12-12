@@ -5380,7 +5380,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             req = eph.Request(job=old["job"], item=old["item"], harness=old["harness"],
                               repo=old.get("repo"), pr=old.get("pr"),
                               checkout=old.get("checkout"), head=old.get("head"),
-                              request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"))
+                              request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"),
+                              recruit=old.get("recruit"))
             retry_of = a.retry
         else:
             if not a.ephemeral or not a.job or not a.item:
@@ -5416,6 +5417,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        pr_recruit = (getattr(a, "_event_recruit", None)
+                      or ({"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
+                          if isinstance((ticket or {}).get("recruit"), dict)
+                          and ticket["recruit"].get("requester") == "chaski"
+                          and ticket["recruit"].get("source") in pe_recruit_sources()
+                          else None))
+        if pr_recruit is not None:
+            # A Chaski PR-event job (fh6 attribution ruling): the record names
+            # requester chaski, its condition and the triggering event id. The
+            # launch requester and its authority are unchanged.
+            import dataclasses
+            req = dataclasses.replace(req, request_id=pr_recruit["request_id"],
+                                      recruit=dict(pr_recruit["recruit"]))
         main_bound = (hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {})
                       or a.retry and "main_red_event" in old)
         main_event = (a._main_red_event if hasattr(a, "_main_red_event") else
@@ -6111,6 +6125,9 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
                             not_before=getattr(over, "not_before", None))
     if getattr(a, "_spawn_preflight_overrides", None):
         ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
+    if req.recruit is not None:
+        ticket["recruit"] = dict(req.recruit)
+        ticket["request_id"] = req.request_id
     if getattr(a, "_validated_main_red", None) is not None:
         from . import pr_events as pe
         ticket["main_red_event"] = pe.main_red_wire(a._validated_main_red)
@@ -6493,6 +6510,9 @@ def _spawn_drain_events(a) -> int:
                 ns.root, ns.registry = a.root, getattr(a, "registry", None)
                 ns.repo = getattr(a, "repo", None)
                 ns._event_forge = ev.get("forge", "github")
+                if (source := pe.recruit_source(ev)) is not None:
+                    ns._event_recruit = {"recruit": {"requester": "chaski", "source": source},
+                                         "request_id": eid}
                 if main_red:
                     ns._main_red_event = pe.main_red_wire(ev)
                 if thread:
@@ -6594,6 +6614,11 @@ def _drain_main_red_stale(ev):
     if states <= {"SUCCESS", "NEUTRAL", "SKIPPED"}:
         return "default head recovered green"
     raise ValueError("latest checks not terminal green or red")
+
+
+def pe_recruit_sources():
+    from . import pr_events as pe
+    return pe.RECRUIT_SOURCE_NAMES
 
 
 def _drain_event_job_item(root, ev):
