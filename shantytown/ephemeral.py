@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -133,7 +134,8 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
     # removes it. Reading only live jobs would make old receipts ambiguous.
-    used = {p.stem for p in ledger_dir(root).glob("*.json")}
+    from .ephemeral_archive import archived_names
+    used = {p.stem for p in ledger_dir(root).glob("*.json")} | archived_names(root)
     suffix = 1
     while True:
         for short in names:
@@ -154,10 +156,75 @@ def _path(root, name: str) -> Path:
 
 
 def read(root, name: str) -> dict | None:
+    """The record by name: hot first, then the archive (aegis-wye3.2)."""
     try:
         return json.loads(_path(root, name).read_text())
     except FileNotFoundError:
+        pass
+    from .ephemeral_archive import archived_path
+    archived = archived_path(root, name)
+    if archived is None:
         return None
+    try:
+        return json.loads(archived.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def record_path(root, name: str) -> Path:
+    """The record's file: hot, else archived, else where a hot one would be."""
+    p = _path(root, name)
+    if p.exists():
+        return p
+    from .ephemeral_archive import archived_path
+    return archived_path(root, name) or p
+
+
+def hot_names(root) -> set[str]:
+    """Names of the hot (not archived) records, without parsing any."""
+    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")}
+
+
+def ledger_names(root) -> set[str]:
+    """Every job name the ledger holds, hot or archived, without parsing any."""
+    from .ephemeral_archive import archived_names
+    return hot_names(root) | archived_names(root)
+
+
+def ledger_entries(directory, *, since: float | None = None, on_error=None,
+                   _parent=None, _depth=0):
+    """Every entry of a ledger directory and its archive months, as
+    (directory fd, name or None), for readers that open files themselves
+    (job_economics' bounded, no-follow reader). A directory entry is yielded
+    too, with name None for a month, so a caller's scan bound counts it.
+
+    Every lookup is relative to an open directory opened O_NOFOLLOW: a swapped
+    archive or month symlink cannot lead the reader outside the ledger.
+    `since` skips archive months before the month of that time, since a
+    record is archived under the month it ended. `on_error(kind)` is called
+    for an unreadable archive directory, which is skipped.
+
+    This module and ephemeral_archive are the only code that lists the
+    ledger; tests/test_ledger_access_guard.py fails on any other (aegis-wye3.2)."""
+    from .ephemeral_archive import _MONTH, ARCHIVE_DIR
+    first = time.strftime("%Y-%m", time.gmtime(since)) if since is not None else None
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=_parent)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                yield fd, entry.name if _depth != 1 else None
+                deeper = ((_depth == 0 and entry.name == ARCHIVE_DIR)
+                          or (_depth == 1 and _MONTH.fullmatch(entry.name)
+                              and (first is None or entry.name >= first)))
+                if deeper:
+                    try:
+                        yield from ledger_entries(entry.name, since=since, on_error=on_error,
+                                                  _parent=fd, _depth=_depth + 1)
+                    except OSError:
+                        if on_error is not None:
+                            on_error("unreadable archive directory")
+    finally:
+        os.close(fd)
 
 
 def write(root, rec: dict, *, _run_update: bool = False) -> None:
@@ -167,6 +234,20 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     p = _path(root, rec["name"])
+    if not p.exists():
+        # An archived record is updated where it lies: writing it to the hot
+        # directory would leave two copies of one job. Callers must hold the
+        # ledger lock to exclude a move between this check and os.replace.
+        # Otherwise readers prefer the hot copy until the next eligible move.
+        # A concurrent restore would hide a late archived write behind the
+        # older hot copy. Both restore and archived updates require this lock.
+        from .ephemeral_archive import INDEX_KEYS, append_index, archived_path
+        archived = archived_path(root, rec["name"])
+        if archived is not None:
+            p = archived
+            if current is None or any(current.get(k) != rec.get(k)
+                                      for k in (*INDEX_KEYS, "result", "terminal_reconciliation")):
+                append_index(root, rec, p.parent.name, previous=current)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
     with tmp.open('w') as stream:
@@ -187,7 +268,7 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
     The ordinary ledger lock serializes this with result recording and teardown.
     Persistent agents use the existing provisioner without creating a ledger.
     """
-    from .workspace import ensure_worktree, worktree_for, _shared_repo, WorkspaceError
+    from .workspace import WorkspaceError, _shared_repo, ensure_worktree, worktree_for
     ensure = ensure_worktree if ensure is None else ensure
     if not is_ephemeral_name(name):
         return ensure(repo, name)
@@ -205,13 +286,22 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
+    """Hot ledger records: every job not yet archived (aegis-wye3.2).
+
+    History readers pass include_archive=True. `where(row)` then narrows the
+    ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
+    files that can match are opened; hot records are always all returned."""
     out = []
     for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
         try:
             out.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
+    if include_archive:
+        from .ephemeral_archive import archived_records
+        hot = {r.get("name") for r in out}
+        out.extend(r for r in archived_records(root, where) if r.get("name") not in hot)
     return out
 
 
@@ -421,10 +511,21 @@ def lock(root):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / ".lock", "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
+        token = _LOCKED.set(_LOCKED.get() | {str(d.resolve())})
         try:
             yield
         finally:
+            _LOCKED.reset(token)
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+_LOCKED = ContextVar("ephemeral_ledger_locked", default=frozenset())
+
+
+def lock_held(root) -> bool:
+    """Whether this context holds lock(root). restore() checks it, so a move
+    back to the hot directory never races an archived write (aegis-wye3.2)."""
+    return str(ledger_dir(root).resolve()) in _LOCKED.get()
 
 
 # --- admission ----------------------------------------------------------------
@@ -554,8 +655,8 @@ def authority(actor: str | None, role_of: Callable[[str], str | None], *,
     migration mode also admits a human shell. With verified identity required,
     callers resolve the protected principal first."""
     if recruiter_scope is not None:
-        from .recruiter import Scope
         from .actor_identity import IdentityError
+        from .recruiter import Scope
         if (not require_verified or not isinstance(recruiter_scope, Scope)
                 or actor != recruiter_scope.principal or os.geteuid() != recruiter_scope.uid
                 or request is None):
@@ -732,7 +833,11 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         record["recruit"] = dict(req.recruit)
 
     if req.job == "triage":
-        previous = [j for j in records(root) if j.get("job") == "triage"
+        head = (req.repo, req.pr, req.head)
+        previous = [j for j in records(root, include_archive=True, where=lambda row:
+                                       row.get("job") == "triage" and
+                                       (row.get("repo"), row.get("pr"), row.get("head")) == head)
+                    if j.get("job") == "triage"
                     and (j.get("repo"), j.get("pr"), j.get("head")) ==
                     (req.repo, req.pr, req.head) and j.get("repair_bundle")]
         if previous:
@@ -1080,7 +1185,11 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     missing tickets are dropped, never launched; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
     lines = []
-    launched = {r.get("ticket") for r in records(root) if r.get("ticket")}
+    claimed = {t["id"] for t in tickets(root) if t.get("state") == CLAIMED}
+    # A claimed ticket whose job was archived must still read as launched.
+    launched = {r.get("ticket") for r in records(
+        root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
+        if r.get("ticket")}
     for t in tickets(root):
         if t.get("state") != CLAIMED:
             continue
@@ -1208,6 +1317,7 @@ def claim_queue_notice(root, tid):
 def account_slot_released(root, *, source=None):
     """Fan out a release event to configured hosts, without a timer or retry loop."""
     import shlex
+
     from . import config
     if source is None:
         kick_drain(root)
@@ -3052,7 +3162,7 @@ def box_state(screen: str, text: str) -> str:
     EMPTY (nothing, or only the dimmed suggestion), OURS (only our text and the
     job's last line is in), PARTIAL (only our text, still arriving), FOREIGN
     (anything we did not type) or UNSEEN (no composer frame on screen)."""
-    from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
+    from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     frame = _composer(screen)
     if frame is None:
         box = _opencode_box(screen)
@@ -3993,7 +4103,8 @@ def _push_timeout():
 def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool:
     """Any tracked change, any untracked path that is not the launcher's kit,
     or any commit past base is the agent's output: keep it. Uncertain = keep."""
-    from .kit_projection import RECEIPT, read as read_projection
+    from .kit_projection import RECEIPT
+    from .kit_projection import read as read_projection
 
     # Clean-tree validation excludes launcher scratch, but teardown must still
     # preserve unfinished work beside the projection receipt in that directory.
@@ -4231,8 +4342,10 @@ def retire_settings(root, rec: dict, *, dry_run: bool = False) -> str:
     follow settings symlinks or sweep a shared role settings directory.
     """
     from types import SimpleNamespace
+
     from . import job_tools
-    from .harness import UnknownHarness, get as get_harness
+    from .harness import UnknownHarness
+    from .harness import get as get_harness
     name = rec.get("name")
     if not is_ephemeral_name(name) or rec.get("state") != DONE:
         return "kept (job termination unproven)"
@@ -4474,9 +4587,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         current = read(root, name)
         if (current and current.get('result') is None and policy.ephemeral.task_publish_first
                 and current.get('job') == 'task' and current.get('workspace')):
+            from contextlib import contextmanager
+
             from .forge_lifecycle import api
             from .pr_preflight import github
-            from contextlib import contextmanager
             @contextmanager
             def request():
                 from .credentials import delivery_environment
@@ -4729,7 +4843,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     # spawn admission waits on. The lock is held only per record that has work:
     # re-read it, confirm it is still DONE, then retire and write, exactly as
     # teardown/provisioning serialize on the same lock.
-    for seen in _settings_candidates(root):
+    settings_work = _settings_candidates(root)
+    for seen in settings_work:
         if dry_run:
             result = retire_settings(root, seen, dry_run=True)
         else:
@@ -4746,6 +4861,13 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         # Build storage is reclaimed at the completion event, not by a
         # later DONE-ledger sweep: that sweep could discard the newest
         # warm target or output reused by another process (t8x).
+    # Finished, delivered, day-old records leave the hot directory that every
+    # locked scan parses (aegis-wye3.2). A record with settings work this pass
+    # waits for the next one, so its teardown receipt is archived with it.
+    from .ephemeral_archive import archive_pass
+    with measure("ledger-archive", enabled=not dry_run):
+        out.extend(archive_pass(root, now, skip={r["name"] for r in settings_work},
+                                dry_run=dry_run))
     # Aggregate trace retention shares the ledger lock with launch/teardown.
     # Failures remain visible without preventing other reaper recovery work.
     from . import submission_trace_retention

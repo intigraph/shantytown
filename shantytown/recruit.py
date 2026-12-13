@@ -265,7 +265,15 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown)."""
     now = time.time() if now is None else now
-    recs, queued, drops = eph.records(root), eph.tickets(root), eph.dropped(root, now)
+    # A done or merged report holds its item for good, not just while the
+    # record is hot: archived task records for the candidate items are read too
+    # (aegis-wye3.2; otherwise an item left open after its merge relaunches).
+    # claimed() reads only live records and cooling() a 6 h window, so neither
+    # changes by including them.
+    items = {r.get("id") for r in rows} - {None}
+    recs = eph.records(root, include_archive=True, where=lambda row: (
+        row.get("job") == "task" and row.get("item") in items))
+    queued, drops = eph.tickets(root), eph.dropped(root, now)
     held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
     repos = {repo_of(r) for r in rows} - {None}
     heads = {}

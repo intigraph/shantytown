@@ -5779,7 +5779,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             try:
                 uid_launch = job_launch.select(req, root=a.root,
                     harness=eph.harness_for(req, policy),
-                    used={r['name'] for r in eph.records(a.root)}, native_probe=not a.dry_run)
+                    used=eph.ledger_names(a.root), native_probe=not a.dry_run)
             except (IdentityError, OSError, ValueError, subprocess.SubprocessError) as error:
                 raise eph.Refused("protected job UID admission failed: " + type(error).__name__) from None
         if recruiter_scope is not None and (uid_launch is None or uid_launch[0]['uid'] == recruiter_scope.uid):
@@ -6631,7 +6631,10 @@ def _drain_events(a, discovery=None) -> int:
             rc = CANNOT_TELL
         observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
                                            and not pe.is_ready_work(e)] + repairs)
-        jobs = eph.records(a.root)
+        # Triage caps and terminal refusals are per head, for the PR's life: read
+        # archived triage records too (aegis-wye3.2).
+        jobs = eph.records(a.root, include_archive=True,
+                           where=lambda row: row.get("job") == "triage")
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
         capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
@@ -7233,7 +7236,18 @@ def _drain_event_job_item(root, ev):
     branch. None when the ledger does not know the PR."""
     from . import ephemeral as eph, pr_events as pe
     try:
-        item = pe.ledger_item(ev, eph.records(root))
+        repo, pr = ev["repo"], str(int(ev["pr"]))
+        url_key = [*repo.split("/"), pr]
+
+        def candidate(row):
+            if row.get("repo") == repo and str(row.get("pr")) == pr:
+                return True
+            # A newer URL-only publication wins even over a direct match.
+            # Older indexes lack URL evidence, so inspect those files too.
+            return ev.get("forge", "github") == "github" and (
+                "result_prs" not in row or url_key in row["result_prs"])
+
+        item = pe.ledger_item(ev, eph.records(root, include_archive=True, where=candidate))
     except (ValueError, OSError, TypeError) as error:
         print(f"  note: job ledger item lookup UNKNOWN ({error})", file=sys.stderr)
         item = None

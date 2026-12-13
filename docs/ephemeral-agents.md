@@ -295,7 +295,28 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
       ─► teardown: card removed, tmux session killed, worktree removed iff unchanged
 ```
 
-The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
+The job record is the source of truth. It starts at
+`<root>/ephemeral/<name>.json`. During reap, a job marked done can move to
+`<root>/ephemeral/archive/YYYY-MM/<name>.json` once it ended more than 24 hours
+ago, has a recorded result and its keyed result event was delivered. The
+worktree must be gone, any mini retired, and terminal reconciliation neither
+pending nor unknown. A job undergoing settings retirement waits until a later
+pass.
+
+Under the ledger lock, reap rechecks each candidate, appends a lookup row to
+`archive/index.jsonl` and atomically renames the file. Readers use the latest
+row per name and skip missing files. A late merge can return an archived job
+to the hot directory for reconciliation. Reads by name search both locations.
+By default `records(root)` scans only the hot directory. History callers use
+`records(root, include_archive=True)` and can pass `where` to filter archived
+index rows. The economics report scans both locations under one shared scan
+budget and reports any truncation. It skips archive months before its window,
+because a job is archived under the month it ended.
+
+Only `shantytown/ephemeral.py` and `shantytown/ephemeral_archive.py` list the
+ledger directory. Everything else uses `records()`, `ledger_names()`,
+`hot_names()` or `ledger_entries()`. `tests/test_ledger_access_guard.py` fails
+on any other listing of the ledger or the archive layout.
 
 Each ending creates one child of the job item, already closed so it never
 enters the ready queue. Its description holds the full report, exit observation

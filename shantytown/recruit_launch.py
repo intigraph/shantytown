@@ -77,7 +77,9 @@ class Admission:
         if existing:
             record = next((r for r in rows if r['name'] == self.name), None)
             self.verify_record(record, live=False)
-        used = {r['name'] for r in rows if not existing or r['name'] != self.name}
+        from .ephemeral_archive import archived_names
+        used = ({r['name'] for r in rows if not existing or r['name'] != self.name}
+                | archived_names(ctx['root']))      # spent, if archived (aegis-wye3.2)
         fresh = job_launch.select(request, root=ctx['root'],
                                  harness=ephemeral.harness_for(request, ctx['policy']),
                                  used=used, native_probe=False)
