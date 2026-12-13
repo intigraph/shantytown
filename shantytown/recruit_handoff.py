@@ -88,7 +88,7 @@ def prepare(envelope, *, root, host, policy, actor, inside, role_of,
                     used={r['name'] for r in _records(root)}, native_probe=False)
                 if (type(selected['uid']) is not int or selected['uid'] < 10000
                         or selected['uid'] in (pin.uid, os.geteuid())
-                        or not re.fullmatch('eph-review-[0-9a-f]{6}', selected['principal'])
+                        or not ephemeral.is_job_name(selected['principal'], 'review')
                         or not re.fullmatch('[0-9a-f]{64}', digest)):
                     raise IdentityError('recruiter, controller and review job identities must differ')
                 plan = ephemeral.plan(request, root=root, policy=policy, actor=actor,
