@@ -182,3 +182,54 @@ def test_exhaustive_unread_still_uses_the_compatibility_list():
     trk = SimpleNamespace(message_inbox=lambda _: None, list_messages=lambda *a, **k:
                           Answer.complete_read([], how='compatibility fixture'))
     assert MessageGraphInbox(FakeLegacy([]), trk).unread('reader') == []
+
+
+# A busy quipu (a shed read) never widens to the compatibility
+# enumeration, even when the message says HTTP 408 (a background sd reports
+# a shed 408 with Retry-After as busy). A plain 408 keeps today's fallback.
+BUSY_408 = ('quipu read not started (busy): quipu /query is busy (HTTP 408); '
+            'retry after 2s (after 1 retries): request deadline exceeded')
+
+
+@pytest.mark.parametrize('failed', [
+    # sd with the BUSY kind: exit 9, JSON code BUSY.
+    SimpleNamespace(returncode=9, stderr='', stdout=json.dumps(
+        {'error': {'code': 'BUSY', 'message': BUSY_408,
+                   'details': {'code': 'read_not_started', 'http_status': 408}}})),
+    # Exit 9 alone, without a parseable envelope.
+    SimpleNamespace(returncode=9, stdout='', stderr=BUSY_408),
+    # The JSON code alone.
+    SimpleNamespace(returncode=1, stderr='', stdout=json.dumps(
+        {'error': {'code': 'BUSY', 'message': 'HTTP 408'}})),
+    # TRANSITIONAL: sd 0.39 .. 0.42.0 exits 1 with the busy wording.
+    SimpleNamespace(returncode=1, stdout='', stderr=BUSY_408),
+    SimpleNamespace(returncode=1, stdout='', stderr='quipu query timed out: quipu /query '
+                    'is busy (HTTP 408); retry after 2s (after 1 retries): {}'),
+])
+def test_a_busy_read_never_widens_to_the_compatibility_enumeration(failed):
+    trk, calls = tracker([ok({}), failed])
+    with pytest.raises(RuntimeError, match='busy.*not widening'):
+        trk.message_inbox('reader')
+    assert len(calls) == 2, 'the probe and the one inbox read; nothing wider'
+
+
+def test_a_plain_408_still_permits_the_compatibility_enumeration():
+    for stderr in ('quipu /query answered HTTP 408: query timeout',
+                   'quipu query timed out: quipu /query answered HTTP 408: {}'):
+        trk, _ = tracker([ok({}), SimpleNamespace(returncode=1, stdout='', stderr=stderr)])
+        assert trk.message_inbox('reader') is None, stderr
+
+
+def test_a_busy_inbox_read_stops_the_unread_view_before_any_wider_read():
+    """End to end through MessageGraphInbox: busy raises, and the unbounded
+    `sd msg list` window read is never called."""
+    wider = []
+    trk, calls = tracker([ok({}), SimpleNamespace(returncode=9, stdout='', stderr=BUSY_408)])
+    trk.inbox_snapshot = None          # no snapshot reader: exercise fetch() itself
+    box = object.__new__(MessageGraphInbox)
+    box._tracker = trk
+    box._legacy_read = False
+    box._window_unread = lambda me: wider.append(me) or []
+    with pytest.raises(RuntimeError, match='not widening'):
+        box._unread_parts('aegis/crew/reader')
+    assert wider == [] and len(calls) == 2
