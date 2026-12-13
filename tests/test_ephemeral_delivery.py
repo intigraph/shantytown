@@ -313,7 +313,7 @@ def spawn(tmp_path, monkeypatch):
                             "commit", "-q", "--allow-empty", "-m", "init"], check=True)
         monkeypatch.setattr(cli, "_resolve_repo", lambda name: src)
         rc = cli.main(["--root", str(root), "agent", "spawn", "--ephemeral", "--job",
-                       "task", "--item", "it-1", "--repo", "o/n"])
+                       "task", "--harness", "claude", "--item", "it-1", "--repo", "o/n"])
         (rec,) = eph.records(root)
         return rc, rec, panes
     return run

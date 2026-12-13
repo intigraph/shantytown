@@ -195,7 +195,7 @@ def test_private_job_item_fallback(store, tmp_path, monkeypatch, item, record_it
         eph.write(root, dict(name="eph-task-123abc", item=record_item, state=eph.DONE))
     info = dict(state="open", body="Public change without a tracker marker",
                 head=dict(ref=branch, sha=HEAD))
-    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    monkeypatch.setattr(cli, "_gh_json", lambda path: [] if "/comments?" in path else info)
     events = _write(tmp_path / "ev.jsonl", _ev(item=item))
     assert _st(root, "--drain-events", str(events)) == (cli.OK if want else cli.CANNOT_TELL)
     jobs = [r for r in eph.records(root) if r.get("state") != eph.DONE]
@@ -208,7 +208,7 @@ def test_a_job_that_worked_the_pr_names_its_item_without_a_wt_branch(store, tmp_
     eph.write(root, dict(name="eph-task-0c2dda", item="it-9", repo="o/n", pr=7,
                          state=eph.DONE, spawned_at=1.0))
     info = dict(state="open", body="no marker", head=dict(ref="crew/fix", sha=HEAD))
-    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    monkeypatch.setattr(cli, "_gh_json", lambda path: [] if "/comments?" in path else info)
     events = _write(tmp_path / "ev.jsonl", _ev(item=None, reason="ci-red"))
     assert _st(root, "--drain-events", str(events)) == cli.OK
     assert [r["item"] for r in eph.records(root) if r.get("state") != eph.DONE] == ["it-9"]
@@ -499,6 +499,8 @@ def _forge(monkeypatch, **info):
 
     def gh(*args):
         seen.append(args[0])
+        if "/comments?" in args[0]:
+            return []
         return {"state": "open", "merged": False, "head": {"sha": HEAD}, **info}
     monkeypatch.setattr(cli, "_gh_json", gh)
     return seen
@@ -1056,7 +1058,11 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
     from shantytown import ci_red_notify
     root, _, _ = store
     calls = []
-    monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: lambda path: {'state': 'open', 'head': {'sha': HEAD}})
+    def read(path):
+
+        return [] if '/comments?' in path else {'state': 'open', 'head': {'sha': HEAD}}
+
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: read)
     monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(kwargs['before_spawn']))
     if enabled:
         monkeypatch.setenv('SHANTY_CI_RED_NOTIFY', 'true')
