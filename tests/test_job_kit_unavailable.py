@@ -152,11 +152,15 @@ def source(monkeypatch):
 
 def test_only_a_source_that_never_answered_is_unavailable(source, tmp_path):
     from shantytown.answer import CouldNotLook, PartialAnswer
-    from shantytown.quipu import QuipuQueryRejected
-    source.behaviour = CouldNotLook("no answer")
+    from shantytown.quipu import (QuipuNotQuipu, QuipuQueryRejected, QuipuTransportUnavailable,
+                                  QuipuUnreachable)
+    source.behaviour = QuipuTransportUnavailable("no answer")
     with pytest.raises(tooling.ToolingUnavailable):
         tooling.load(tmp_path)
-    for definite in (PartialAnswer("truncated"), QuipuQueryRejected("rejected"),
+    # Could-not-look that is NOT a positive transport outage is an answer: refuse.
+    for definite in (CouldNotLook("unclassified"), QuipuUnreachable("decode failed"),
+                     QuipuNotQuipu("not a quipu"),
+                     PartialAnswer("truncated"), QuipuQueryRejected("rejected"),
                      [], [{"value": 1}], [{"value": "{not json"}], [{"value": "a"}, {"value": "b"}]):
         source.behaviour = definite
         with pytest.raises(tooling.ToolingError) as caught:
@@ -238,3 +242,73 @@ def test_provisioning_receipt_splits_kit_and_job_authority(tmp_path):
     eph.write(root, dict(base, kit_mcp_receipt=receipt(bound)))
     provision._record_job_mcp(card, root, ws, body)
     assert "kit_mcp_receipt" not in eph.read(root, name)
+
+
+# ── through the REAL registry parser: only a positive outage is bridged ───────
+import http.server
+import socket
+import threading
+
+
+def _serve(status, body, headers=()):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def _closed_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+@pytest.fixture
+def real_guard(job, tmp_path, monkeypatch):
+    """The final launch guard over the real tooling.load -> QuipuRegistry parser."""
+    _, rec = job
+    root = tmp_path / "root"; root.mkdir()
+    eph.write(root, rec)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(tooling, "deployment_default",
+                        lambda r, key: SOURCE if key == "SHANTY_TOOLING_MANIFEST" else None)
+    monkeypatch.setattr(provision, "expected_servers", lambda r: sorted(tooling.load(r).mcp))
+    guard = cli._job_trust_guard(SimpleNamespace(root=root), SimpleNamespace(name=rec["name"]))
+
+    def at(url):
+        monkeypatch.setenv("QUIPU_SERVER", url)
+        return guard()
+    return at
+
+
+@pytest.mark.parametrize("body", [b"{not json", b'{"head": {}}', b'{"rows": {"value": "x"}}', b'{"rows": []}'],
+                         ids=["invalid-json", "missing-rows", "non-list-rows", "empty-rows"])
+def test_a_malformed_response_through_the_parser_refuses(real_guard, body):
+    server, url = _serve(200, body)
+    try:
+        why = real_guard(url)
+    finally:
+        server.shutdown(); server.server_close()
+    assert "the provisioned kit is not established" in why, why
+
+
+def test_a_connection_refused_before_any_response_is_bridged(real_guard):
+    assert real_guard(_closed_port()) == ""
+
+
+def test_a_shed_read_with_retry_time_is_bridged(real_guard):
+    server, url = _serve(503, b"busy", [("Retry-After", "30")])
+    try:
+        assert real_guard(url) == ""
+    finally:
+        server.shutdown(); server.server_close()

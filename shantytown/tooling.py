@@ -159,7 +159,11 @@ def load(root, *, last_good=False) -> Manifest | None:
                               "freshness unproven", RuntimeWarning, stacklevel=2)
                 return manifest
         # Do not echo HTTP bodies: a misconfigured source might contain secrets.
-        if isinstance(error, CouldNotLook):
+        # Only a POSITIVE outage (no answer ever received) may be bridged by a
+        # caller. A malformed or non-quipu answer is CouldNotLook too, but it is
+        # an answer: it refuses like any other definite failure.
+        from .quipu import QuipuTransportUnavailable
+        if isinstance(error, QuipuTransportUnavailable):
             raise ToolingUnavailable("Quipu tooling source unavailable") from None
         raise ToolingError("Quipu tooling source rejected or truncated the read") from None
     if len(rows) != 1 or not isinstance(rows[0], dict) or not isinstance(rows[0].get("value"), str):
