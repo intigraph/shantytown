@@ -207,6 +207,8 @@ def ready_work_wire(ev: dict) -> dict:
 
 def _parse_ready_work(ev: dict) -> dict:
     item, revision, repo = ev.get("item"), ev.get("revision"), ev.get("repo")
+    if "repo" not in ev:
+        raise ValueError("ready-work repo is required (OWNER/NAME or null)")
     if not isinstance(item, str) or not _ITEM.fullmatch(item):
         raise ValueError("ready-work item is invalid")
     if isinstance(revision, bool) or not isinstance(revision, int) or not 0 <= revision < 2**53:

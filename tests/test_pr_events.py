@@ -1213,6 +1213,63 @@ def test_ready_context_reads_a_pr_list_for_every_named_repo(store, monkeypatch):
                              "repos/o/b/pulls?state=open&per_page=100"]   # o/c not named
     assert ctx["state"].pr_heads == {"o/a": [], "o/b": []}
 
+def test_ready_work_requires_the_repo_key():
+    ev = _ready()
+    del ev["repo"]
+    with pytest.raises(ValueError, match="repo is required"):
+        pe.parse(json.dumps(ev))
+    assert pe.parse(json.dumps(_ready(repo=None)))["repo"] is None   # explicit null still parses
+
+
+@pytest.mark.parametrize("answer", [
+    [None], ["x"], [{}], [{"head": None}], [{"head": {}}], [{"head": {"ref": ""}}],
+    [{"head": {"ref": 7}}], [{"head": {"ref": "ok"}}, None], None, {"rows": []},
+    [{"head": {"ref": f"b{i}"}} for i in range(100)],
+])
+def test_open_pr_heads_malformed_answer_is_unknown(answer):
+    assert cli._open_pr_heads("o/n", frozenset(), api=lambda path: answer) is None
+
+
+def test_open_pr_heads_reads_refs():
+    rows = [{"head": {"ref": "tim/aegis-x.1"}}, {"head": {"ref": "main-fix"}}]
+    assert cli._open_pr_heads("o/n", frozenset(), api=lambda path: rows) == ["tim/aegis-x.1", "main-fix"]
+
+
+@pytest.mark.parametrize("answer", [[None], [{"head": {}}], [{"head": {"ref": ""}}]])
+def test_ready_work_malformed_pr_list_stays_pending(store, tmp_path, monkeypatch, capsys, answer):
+    root, panes, launched = store
+    from types import SimpleNamespace
+    from shantytown import feed_check
+    rows = [_row()]
+    monkeypatch.setattr(feed_check, "backend_adapter",
+                        lambda r, _t: SimpleNamespace(recruitment_ready=lambda: SimpleNamespace(exact=lambda: rows)))
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: lambda path: answer)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: pytest.fail("nothing queued"))
+    path = _write(tmp_path / "ready.jsonl", _ready())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert eph.tickets(root) == [] and launched == []
+    text = capsys.readouterr()
+    assert "pr-unknown" in text.out + text.err
+    ledger = [json.loads(l) for l in pe.ledger_path(root).read_text().splitlines()]
+    assert ledger[-1]["outcome"] == "refused"
+
+
+def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_path, monkeypatch, capsys):
+    # One free slot, two admissible events in one drain: the second enqueue
+    # recounts under the lock, sees the first ticket, and stays pending.
+    root, panes, launched = store
+    from shantytown import recruit
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setattr(recruit, "free_slots",
+                        lambda root, policy, live=None, queued=None: 1 - len(queued or eph.tickets(root)))
+    _ready_ctx(monkeypatch, root, [_row(), _row(item="aegis-x.2")])
+    path = _write(tmp_path / "ready.jsonl", _ready(), _ready(item="aegis-x.2"))
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert [t["item"] for t in eph.tickets(root)] == ["aegis-x.1"]
+    text = capsys.readouterr()
+    assert "pool full" in text.out + text.err
+
+
 # --- fh6 attribution: requester chaski, source chaski:<condition>, request_id --
 
 CHASKI_CI_RED = {"requester": "chaski", "source": "chaski:pr-ci-red"}

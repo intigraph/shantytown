@@ -6632,6 +6632,26 @@ def _spawn_drain_events(a) -> int:
     return rc
 
 
+def _open_pr_heads(repo, forgejo, api=None):
+    """The open PR head branch names for `repo`, or None when UNKNOWN.
+
+    Any unreadable, possibly truncated or malformed answer is UNKNOWN: a row
+    that is not an object, or a head without a non-empty string ref, could hide
+    the open PR that should keep an item from being recruited."""
+    api = api or _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+    rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
+    if not isinstance(rows, list) or len(rows) >= 100:
+        return None
+    heads = []
+    for row in rows:
+        ref = (row.get("head") if isinstance(row, dict) else None)
+        ref = ref.get("ref") if isinstance(ref, dict) else None
+        if not isinstance(ref, str) or not ref:
+            return None
+        heads.append(ref)
+    return heads
+
+
 def _drain_ready_context(a, ctx: dict) -> dict:
     """One ready read, one live State and one crew census per drain, read
     lazily on the first ready-work event and shared by the rest. A failed read
@@ -6655,12 +6675,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
                      or getattr(policy, "forge_token_ref", None))
 
         def pr_heads(repo):
-            api = _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
-            got = api(f"repos/{repo}/pulls?state=open&per_page=100")
-            if not isinstance(got, list) or len(got) >= 100:
-                return None          # unreadable or possibly truncated: UNKNOWN
-            return [((row.get("head") or {}).get("ref") or "") for row in got
-                    if isinstance(row, dict)]
+            return _open_pr_heads(repo, forgejo)
 
         # Only the rows an event names need a PR list; the State is per drain.
         named = set(ctx.get("_items", ()))
@@ -7009,12 +7024,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
                         if forge == "forgejo")
 
     def pr_heads(repo):
-        api = _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
-        rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
-        if not isinstance(rows, list) or len(rows) >= 100:
-            return None          # unreadable or possibly truncated: UNKNOWN
-        return [((row.get("head") or {}).get("ref") or "") for row in rows
-                if isinstance(row, dict)]
+        return _open_pr_heads(repo, forgejo)
 
     def disk_hold():
         from . import disk as disk_mod
