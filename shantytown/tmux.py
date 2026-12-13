@@ -136,6 +136,20 @@ def _codex_launch_body(pane: str, text: str) -> bool:
             and bool(_STARTUP_MARKER.fullmatch(last)))
 
 
+def _codex_framed_body(pane: str, text: str) -> bool:
+    """Whether a Codex send must be one framed paste submitted only once settled.
+
+    Launch bodies always are. So is ANY body longer than one chunk: unframed
+    chunks arrive inside Codex's paste-burst heuristic, which folds them into
+    `[Pasted Content N chars]` placeholders that keep repainting after the
+    composer first looks nonempty. An Enter sent on that first frame was lost,
+    and a 3.2k-character tend notice sat unsubmitted in a planner's composer
+    while every later send was refused as occupied. A single framed paste
+    followed by the settled-composer wait is the path launch bodies already use.
+    """
+    return _codex_launch_body(pane, text) or len(text) > _SEND_CHUNK
+
+
 def _codex_submission_busy(screen: str) -> bool:
     from . import triage
     if triage.mid_flight(screen):
@@ -991,7 +1005,7 @@ class Tmux:
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
         trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
-        bracketed = codex and submit and _codex_launch_body(pane, text)
+        bracketed = codex and submit and _codex_framed_body(pane, text)
         if bracketed:
             # Unframed startup writes can still be draining after the composer
             # looks stable: Enter then joins Codex's heuristic paste burst and
@@ -1023,7 +1037,7 @@ class Tmux:
             # of a submit. Read the settled chrome before choosing its key.
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
-            launch = _codex_launch_body(pane, text)
+            launch = _codex_framed_body(pane, text)
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
