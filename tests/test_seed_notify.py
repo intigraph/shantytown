@@ -346,3 +346,22 @@ def test_invalid_triage_config_never_defaults_to_admin(tmp_path):
         (tmp_path / "shantytown.toml").write_text("[triage]\n" + entry)
         with pytest.raises(ConfigError, match="triage"):
             load(tmp_path)
+
+
+def test_triage_recipient_matches_a_stacked_role_and_admin_stays_tree_position():
+    from types import SimpleNamespace
+    from shantytown.protocols import Agent
+    from shantytown.tier import find_administrator, find_role_recipient
+
+    cards = [Agent(name="first-lead", role="lead"),
+             Agent(name="planning-lead", role="lead", roles=("lead", "planner")),
+             Agent(name="ops", role="worker", roles=("worker", "administrator"))]
+    reg = SimpleNamespace(all=lambda: SimpleNamespace(exact=lambda: cards))
+
+    # A lead that STACKS planner receives planner notices and keeps its lead position.
+    assert find_role_recipient(reg, "planner") == "planning-lead"
+    # A tree-position match still wins over a stacked one.
+    assert find_role_recipient(reg, "lead") == "first-lead"
+    # Administrator detection ignores stacked roles: no card holds that position.
+    assert find_administrator(reg) is None
+    assert find_role_recipient(reg, "absent") is None

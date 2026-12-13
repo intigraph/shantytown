@@ -523,12 +523,24 @@ def find_administrator(registry: Registry) -> str | None:
     the router it describes is worse than no diagnostic (aegis-j1dzp). One
     function, so the claim and the behaviour cannot drift apart.
     """
-    return find_role_recipient(registry, "administrator")
+    return find_role_recipient(registry, "administrator", stacked=False)
 
 
-def find_role_recipient(registry: Registry, role: str) -> str | None:
-    """Use the first matching card in registry order for a single recipient."""
-    return next((a.name for a in registry.all().exact() if a.role == role), None)
+def find_role_recipient(registry: Registry, role: str, *, stacked: bool = True) -> str | None:
+    """The single recipient for `role`, first matching card in registry order.
+
+    A card's tree position (`role`) wins; then, when `stacked`, a card that
+    holds `role` in its declared role set (`Agent.effective_roles`). A planner
+    role is a trait a lead stacks: the card keeps its lead position, its rules
+    and its hold exemptions. Matching the tree position alone would force the
+    card to give those up just to receive notices. The administrator lookup
+    passes stacked=False, so who counts as the administrator never changes.
+    """
+    cards = list(registry.all().exact())
+    exact = next((a.name for a in cards if a.role == role), None)
+    if exact or not stacked:
+        return exact
+    return next((a.name for a in cards if role in a.effective_roles()), None)
 
 
 # The old private name, kept because this module's own call sites are not the
