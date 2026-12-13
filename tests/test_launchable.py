@@ -344,3 +344,44 @@ def test_a_down_agent_gets_no_posture_verdict(tmp_path, monkeypatch, capsys):
 def test_unreadable_process_does_not_invent_manual_posture():
     for line in (None, ""):
         assert launchable.observed_posture(MANUAL_FOOTER, True, line) == launchable.UNKNOWN
+
+
+# --- attended ephemeral jobs: deliberately not `dangerous`, still not manual --
+
+EPH_SCREEN = "› Explain this codebase\n  gpt-5.6-terra default · /home/x/ws"
+
+
+def test_codex_job_launched_never_ask_is_not_manual():
+    """A Codex task job launches with `-c approval_policy="never"` and no bypass
+    flag. Nothing waits for a human there, so MANUAL ("a human must approve EVERY
+    bash call") was a false alarm on every such job. Both spellings, since the
+    shell strips the quotes the launcher typed."""
+    for launch in ('CODEX_HOME=/s/h codex --dangerously-bypass-hook-trust '
+                   '-c approval_policy=never --remote unix:///s/sock',
+                   'codex -c approval_policy="never"',
+                   "codex --config approval_policy='never'"):
+        assert launchable.observed_posture(EPH_SCREEN, ui_up=True, cmdline=launch) == \
+            launchable.NO_PROMPT
+
+
+def test_codex_asking_approval_policy_still_reads_manual():
+    """The check must still say no: a policy that asks, or a later override
+    that turns asking back on, is manual."""
+    for launch in ("codex -c approval_policy=on-request",
+                   'codex -c approval_policy="never" -c approval_policy=untrusted',
+                   "codex -c sandbox_mode=never",
+                   "codex approval_policy=never"):
+        assert launchable.observed_posture(EPH_SCREEN, ui_up=True, cmdline=launch) == \
+            launchable.MANUAL
+
+
+def test_an_ephemeral_job_card_is_not_flagged_cannot_work(tmp_path):
+    """Job cards carry dangerous=False on purpose; their permissions come from
+    the job profile. The card warning must not list a working job."""
+    card = Agent(name="eph-task-c6904b", role="worker", workspace=str(tmp_path))
+    assert launchable.launch_gaps(card) == []
+
+
+def test_a_crew_card_without_dangerous_is_still_flagged(tmp_path):
+    card = Agent(name="eph-crew", role="worker", workspace=str(tmp_path))
+    assert [g.short for g in launchable.launch_gaps(card)] == ["MANUAL MODE"]

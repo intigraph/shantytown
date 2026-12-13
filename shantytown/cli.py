@@ -2515,7 +2515,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("-n", "--dry-run", action="store_true", help="read inputs only, no Jev or writes")
 
     jb = leaf("jobs", help="declared jobs, from Quipu ([jobs] graph) — job files are "
-                           "deprecated: new | list | check [name] | run <name> | history [name]")
+                           "deprecated: new | declare | list | check [name] | run <name> | history [name]")
     jb.add_argument("--graph", help="read declarations from this explicit Quipu graph "
                     "(default: [jobs] graph in shantytown.toml); list/check only until "
                     "the signed execution lane is enabled")
@@ -2544,6 +2544,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="declare it disabled (visible, never fired)")
     jb_new.add_argument("-n", "--dry-run", action="store_true",
                         help="print the declaration only; write nothing")
+    jb_decl = jb_sub.add_parser(
+        "declare", help="write ONE Chaski quipu:ScheduledJob node (enabled false), "
+                        "read it back and print the job_digest to pin")
+    jb_decl.add_argument("name")
+    jb_decl.add_argument("--graph", dest="declare_graph", required=True, metavar="IRI",
+                         help="the named graph Chaski's scheduled-jobs config reads")
+    jb_decl.add_argument("--owner", required=True)
+    decl_when = jb_decl.add_mutually_exclusive_group(required=True)
+    decl_when.add_argument("--every", metavar="ISO_DURATION",
+                           help="repeat period, e.g. P7D or PT6H (no months; >= 60s)")
+    decl_when.add_argument("--deadline", metavar="TIMESTAMP",
+                           help="fire once at this ISO 8601 time")
+    jb_decl.add_argument("--start", metavar="TIMESTAMP",
+                         help="first due time --every repeats from (required with --every)")
+    jb_decl.add_argument("--tz", required=True, help="IANA timezone (required)")
+    jb_decl.add_argument("--workflow", required=True, metavar="NAME@VERSION")
+    jb_decl.add_argument("--digest", required=True, help="the workflow's SHA-256")
+    jb_decl.add_argument("--host", required=True, help="host scope Chaski must match")
+    jb_decl.add_argument("--grace", type=int, metavar="SECONDS",
+                         help="lateness allowed before a due time is stale (Chaski default 900)")
+    jb_decl.add_argument("--focus", metavar="IRI")
+    jb_decl.add_argument("--param", action="append", default=[], metavar="NAME=IRI")
+    jb_decl.add_argument("--shadow", action="store_true",
+                         help="declare shadow true: Chaski records would-start firings only")
+    jb_decl.add_argument("-n", "--dry-run", action="store_true",
+                         help="print the node and digest; write nothing")
     jb_sub.add_parser("list", help="every job: trigger, next due, last result")
     jb_check = jb_sub.add_parser(
         "check", help="would it fire NOW, and why — reads events, writes nothing")
@@ -4261,13 +4287,23 @@ def _spawn_verdict_approval(a, repo, pr, node_id, head, *, quipu=None) -> dict |
     policy, _cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph or not node_id:
         return None
+    quipu = quipu or _spawn_quipu(a)
+    signers = gv.trusted_signers()
     try:
-        return gv.approval(quipu or _spawn_quipu(a), repo=repo, pr=pr, node_id=node_id,
-                           head=head, graph=policy.verdict_graph,
-                           signers=gv.trusted_signers())
+        state = gv.approval(quipu, repo=repo, pr=pr, node_id=node_id,
+                            head=head, graph=policy.verdict_graph, signers=signers)
     except gv.VerdictError as exc:
         print(f"  verdict source unreadable ({exc}); counts as no approval", file=sys.stderr)
         return None
+    # A signed REQUEST CHANGES on an older head still stands.
+    try:
+        state["history"] = gv.history(quipu, repo=repo, pr=pr, node_id=node_id,
+                                      graph=policy.verdict_graph, signers=signers,
+                                      current=head, current_state=state)
+    except gv.VerdictError as exc:
+        print(f"  verdict history unreadable ({exc}); counts as no approval", file=sys.stderr)
+        return None
+    return state
 
 
 def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None, now=None):
@@ -4637,6 +4673,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     head = a.head or ""
     info = gh(f"repos/{repo}/pulls/{pr}")
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    comments = eph.pr_comments(gh, repo, pr)
     sha = (info.get("head") or {}).get("sha") or ""
     checks = (gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
               if sha else [])
@@ -4658,7 +4695,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
                              review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
-                             release_files=release_files, release_bots=cfg.ephemeral.release_bots)
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots,
+                             comments=comments)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
         raise eph.Refused(why)
@@ -4883,23 +4921,26 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
-        if type(receipt) is int:
-            return receipt
-        from .work_item import _comment_body
-        rows = _comments(tracker, item_id)
-        return next(index for index, row in enumerate(rows, 1)
-                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .job_evidence import comment_parts
+    from .work_item import exact
 
     def create(rec, body):
-        comment = _spawn_item_comment(a)
-        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
-        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
-        return f"{rec['item']} comments {span}"
+        tracker = _tracker(a)
+        # Some adapters silently ignore status on create, leaving work in triage.
+        if not getattr(tracker, '_supports_closed_children', False):
+            raise RuntimeError('tracker cannot create closed evidence children')
+        exact(tracker, rec['item'])
+        child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                               parent=rec['item'], description=body, status='closed',
+                               close_reason='Completed run evidence')
+        observed = exact(tracker, child.id)
+        if (child.id == rec['item'] or observed.status != 'closed'
+                or observed.description != body):
+            raise RuntimeError('report evidence readback unproven')
+        return child.id
     return create
 
 
@@ -18307,6 +18348,41 @@ def _cmd_jobs_new(a) -> int:
     return OK
 
 
+def _cmd_jobs_declare(a) -> int:
+    """st work jobs declare: one Chaski ScheduledJob node, written enabled false.
+    Exit 0 written, read back and digest matched; 1 refused (nothing written);
+    2 outcome unknown (read back before retrying — the write may have committed)."""
+    from . import quipu_scheduled_job as qsj
+    try:
+        decl = qsj.declare(
+            a.name, owner=a.owner, host=a.host, tz=a.tz, workflow=a.workflow,
+            digest=a.digest, every=a.every, start=a.start, deadline=a.deadline,
+            grace=a.grace, focus=a.focus, params=a.param, shadow=a.shadow)
+        graph = qsj.ScheduledJobGraph(a.declare_graph, root=a.root) if not a.dry_run else None
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    print(f"scheduled job {a.name} ({decl.iri}) -> graph {a.declare_graph}, enabled false"
+          f"{', shadow true' if a.shadow else ''}")
+    print(decl.turtle, end="")
+    print(f"job_digest {decl.digest}")
+    if a.dry_run:
+        print("dry run: nothing written")
+        return OK
+    try:
+        served = graph.write(decl)
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except qsj.JobsUnavailable as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    print(f"declared and read back: {decl.iri} job_digest {served}")
+    print(f"pin in Chaski's scheduled-jobs config: pins: {{{a.name}: {served}}}; "
+          "enabling is a separate reviewed change")
+    return OK
+
+
 def _cmd_jobs(a) -> int:
     """st work jobs [list] | check [name] | run <name> | history [name].
 
@@ -18317,6 +18393,10 @@ def _cmd_jobs(a) -> int:
     """
     from . import jobs as jobs_mod
     verb = getattr(a, "jobs_sub", None) or "list"
+    if verb == "declare":
+        # Chaski's ScheduledJob graph is named explicitly; never the [jobs]
+        # graph, whose catalogue reader does not know this node shape.
+        return _cmd_jobs_declare(a)
     if not getattr(a, "graph", None):
         # Job config lives in Quipu (directive crew/scheduled-jobs). Once a
         # deployment names its graph, the read surface goes there with no TOML
