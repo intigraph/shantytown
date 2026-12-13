@@ -492,7 +492,12 @@ def _retry_owner_projection(function):
             # moved watermark or store change (routine under fleet writes);
             # an HTTP 408 narrowing restart is not retried, because restarting
             # a read the store already timed out is what saturates Quipu.
-            budget["remaining"] = 2
+            # aegis-a5pr: the one-restart cap is its own counter. Setting the
+            # shared recovery tokens to 2 also left a Stop read exactly ONE
+            # entity repair, so a second concurrent write to any owner's item
+            # during a lead's roster read marked every plate UNKNOWN. Repairs
+            # keep the ordinary token allowance (and the time deadline).
+            budget["restarts"] = 1
             budget["hook"] = True
         error = "projection changed"
         moved = False
@@ -505,11 +510,14 @@ def _retry_owner_projection(function):
                 error = str(changed)
                 timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
                 moved = not timed_out
-                if budget.get("hook") and (timed_out or isinstance(
-                        changed, seeds_read_cache.RepairBudgetExhausted)):
-                    # A store still changing after the repair allowance will
-                    # change under a restart too; the hook reports this read.
-                    budget["remaining"] = 0
+                if budget.get("hook"):
+                    if (timed_out or budget["restarts"] <= 0 or isinstance(
+                            changed, seeds_read_cache.RepairBudgetExhausted)):
+                        # No restart after a store timeout, after the one
+                        # allowed restart, or when repairs used every token.
+                        budget["remaining"] = 0
+                    else:
+                        budget["restarts"] -= 1
                 if isinstance(changed, CandidateReadTimeout):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
@@ -900,23 +908,30 @@ def ranking_rows(proof, *, timeout: int = 30,
 
 
 @declared_read_operation("queue-rows")
-def queue_rows(proof, *, timeout=30):
-    """Only the two capped live lanes, at most 45 subjects; never a board scan."""
-    how = 'Seeds capped Now/Next queue; shared and ephemeral graphs'
+def queue_rows(proof, *, timeout=30, lanes=('now', 'next')):
+    """Only the capped live lanes asked for (both: at most 45 subjects); never a
+    board scan. A reorder within Now reads Now alone: Next's occupancy cannot
+    change Now's order, and an over-cap Next must not freeze it."""
+    from .queue_policy import LANE_CAPS
+    lanes = tuple(lanes)
+    if not lanes or any(lane not in LANE_CAPS for lane in lanes) or len(set(lanes)) != len(lanes):
+        raise ValueError(f'unknown queue lanes {lanes!r}')
+    budget = sum(LANE_CAPS[lane] for lane in lanes)
+    how = 'Seeds capped ' + '/'.join(lane.capitalize() for lane in lanes) + ' queue; shared and ephemeral graphs'
     try:
         graphs = (proof.graph, proof.graph + '#seeds-ephemeral')
         branches = []
         for graph in graphs:
-            for lane in ('now', 'next'):
+            for lane in lanes:
                 branches.append(
                     f'{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/lane> {json.dumps(lane)} . '
                     f'?s <{SEEDS}ontology/status> ?status . FILTER(?status != "closed") '
                     f'?s a <{SCHEMA}Action> ' + ask_record_filter() +
                     f'}} BIND({json.dumps(graph)} AS ?graph) }}')
         query = ('SELECT DISTINCT (STR(?s) AS ?subject) ?graph WHERE { '
-                 + ' UNION '.join(branches) + ' } LIMIT 46')
+                 + ' UNION '.join(branches) + f' }} LIMIT {budget + 1}')
         candidates = _query(proof, query, timeout)['rows']
-        if len(candidates) > 45:
+        if len(candidates) > budget:
             raise ValueError('live lane cap or candidate budget exceeded')
         selected = {}
         for candidate in candidates:
@@ -930,6 +945,8 @@ def queue_rows(proof, *, timeout=30):
             raise ValueError('queue fields incomplete')
         from .queue_policy import validate
         rows = validate(list(grouped.values()))
+        if any(row['lane'] not in lanes for row in rows):
+            raise ValueError('queue row outside the requested lanes')
         for subject, row in grouped.items():
             if subject != SEEDS + 'item/' + quote(row['id'], safe=''):
                 raise ValueError('queue subject changed')

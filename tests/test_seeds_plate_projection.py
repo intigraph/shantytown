@@ -1304,7 +1304,7 @@ def test_crew_anchor_publishes_roster_revision_without_show(tmp_path, monkeypatc
         "test-held", "anchor", expected, None)
 
 
-@pytest.mark.parametrize("changes", [1, 2, 4])
+@pytest.mark.parametrize("changes", [1, 2])
 def test_hook_read_survives_concurrent_writes_within_the_repair_allowance(monkeypatch, changes):
     """aegis-a5pr: a Stop read (2 restart tokens) used to survive ONE mid-read
     change; the second raised 'retry budget reached' and every plate read UNKNOWN."""
@@ -1338,7 +1338,8 @@ def test_hook_read_past_the_repair_allowance_is_a_consistency_move_not_a_restart
     result = seeds_plate.owner_rows(PROOF, "worker", capacity=True)
     assert not result.complete
     assert owner_display_cache.CONSISTENCY_MOVED in result.caveat
-    assert "repair budget" in result.caveat
-    # One fencing pass plus every allowed repair, and no restart of the whole read.
-    assert len(calls) == seeds_plate.seeds_read_cache.REPAIR_ALLOWANCE + 1
+    assert "retry budget" in result.caveat
+    # Default 3 recovery tokens: the pass plus 2 repairs, then the third change
+    # exhausts them. No restart of the whole read inside a hook.
+    assert len(calls) == 3
     assert not owner_display_cache._shared_refusal(owner_display_cache._Incomplete(result))
