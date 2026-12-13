@@ -488,10 +488,14 @@ def _retry_owner_projection(function):
                   "deadline": time.monotonic() + 3 * kwargs.get("timeout", 30)}
         from .owner_display_cache import single_attempt
         if single_attempt():
-            # n0wc: a Stop hook reads once. A moved watermark, store or a
-            # timeout leaves the plate UNKNOWN instead of restarting the read.
-            budget["remaining"] = 1
+            # n0wc: a Stop hook does not loop. It may restart ONCE after a
+            # moved watermark or store change (routine under fleet writes);
+            # an HTTP 408 narrowing restart is not retried, because restarting
+            # a read the store already timed out is what saturates Quipu.
+            budget["remaining"] = 2
+            budget["hook"] = True
         error = "projection changed"
+        moved = False
         while budget["remaining"]:
             budget["remaining"] -= 1
             try:
@@ -499,6 +503,10 @@ def _retry_owner_projection(function):
                     return function(*args, **kwargs)
             except seeds_read_cache.WatermarkMoved as changed:
                 error = str(changed)
+                timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
+                moved = not timed_out
+                if budget.get("hook") and timed_out:
+                    budget["remaining"] = 0
                 if isinstance(changed, CandidateReadTimeout):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
@@ -515,6 +523,10 @@ def _retry_owner_projection(function):
                 if budget["remaining"] and not seeds_read_cache.projection_pause(budget):
                     budget["remaining"] = 0
                     error = "owner projection total time budget reached"
+                    moved = False
+        if moved:
+            from .owner_display_cache import CONSISTENCY_MOVED
+            error = f"{CONSISTENCY_MOVED}: {error}"
         return Answer.capped(
             [], how="Seeds owner projection; shared and ephemeral graphs",
             caveat=f"owner plate unreadable within shared retry/time budget: {error}")
