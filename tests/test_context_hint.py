@@ -333,3 +333,71 @@ def test_identityless_stop_keeps_the_bound_session_for_soft_cycle(tmp_path, caps
     assert row["payload"] == {k: payload[k] for k in ("session_id", "transcript_path")}
     assert row["at"] == bound["at"], "an identityless Stop proves nothing is current"
     assert soft_cycle.snapshot(tmp_path, card.name)["identity"]["session_id"] == "session-one"
+
+
+# --- capacity by harness ------------------------------------------------------
+# A mixed fleet: the fleet window is sized for one harness, another harness's
+# model has a smaller one. Capacity follows the harness, policy follows the card.
+MIXED = {"context_window": 1000, "context_threshold_pct": 65,
+         "context_by_harness": {"codex": {"context_window": 400}},
+         "context_by_role": {"lead": {"context_threshold_pct": 60},
+                             "pinned": {"context_window": 900}},
+         "context_by_agent": {"tuned": {"context_threshold_pct": 55},
+                              "declared": {"context_window": 500}}}
+
+
+def test_harness_window_ranks_below_declarations_and_above_fleet():
+    limits = sb.parse(MIXED)
+    assert limits.context_for("worker", "w", "codex").window == 400
+    assert limits.context_for("worker", "w", "claude").window == 1000
+    assert limits.context_for("worker", "w").window == 1000, "no harness: fleet window"
+    lead = limits.context_for("lead", "l", "codex")
+    assert (lead.window, lead.threshold_pct) == (400, 60), "role policy, harness capacity"
+    tuned = limits.context_for("worker", "tuned", "codex")
+    assert (tuned.window, tuned.threshold_pct) == (400, 55), "agent policy, harness capacity"
+    assert limits.context_for("worker", "declared", "codex").window == 500
+    assert limits.context_for("pinned", "p", "codex").window == 900
+    # Unchanged contract for deployments that never declare a harness window.
+    assert sb.parse({"context_window": 1000}).context_for("worker", "w", "codex") == sb.ContextLimits(1000, 50)
+
+
+def test_harness_window_alone_arms_coverage_without_inventing_capacity():
+    limits = sb.parse({"context_by_harness": {"codex": {"context_window": 400}}})
+    assert limits.context_for("worker", "w", "codex") == sb.ContextLimits(400, 50)
+    assert limits.context_for("worker", "w", "claude") == sb.ContextLimits(), "never borrowed"
+
+
+@pytest.mark.parametrize("value", [
+    [], {"codex": 400}, {"codex": {}}, {"codex": {"context_window": 0}},
+    {"codex": {"context_window": True}}, {"codex": {"context_window": "400"}},
+    {"codex": {"context_window": 400, "context_threshold_pct": 60}},
+])
+def test_invalid_harness_window_fails_loud(value):
+    with pytest.raises(sb.BudgetError):
+        sb.parse({"context_by_harness": value})
+
+
+@pytest.mark.parametrize("card_harness,fleet,expected", [
+    ("codex", "", 400),                                   # the card names it
+    (None, '[harness]\ndefault = "codex"\n', 400),        # launched by fleet default
+    (None, '[harness]\ndefault = "codex"\n[harness.by_role]\nworker = "claude"\n', 1000),
+    ("claude", '[harness]\ndefault = "codex"\n', 1000),    # the card wins
+])
+def test_hook_policy_resolves_the_cards_harness(tmp_path, capsys, card_harness, fleet, expected):
+    card, payload = world(tmp_path, extra='[session_budget.context_by_harness.codex]\ncontext_window = 400\n')
+    (tmp_path / "shantytown.toml").write_text(fleet + (tmp_path / "shantytown.toml").read_text())
+    card = Agent(name="reader", role="worker", pane="p", harness=card_harness)
+    assert ch.policy(tmp_path, card)[0].window == expected
+    assert ch.emit(tmp_path, card, payload)
+    reason = json.loads(capsys.readouterr().out)["reason"]
+    # 700 tokens: over a 400 window, 70% of 1000 (the 70% threshold).
+    assert ("EXCEEDS" in reason) == (expected == 400)
+
+
+def test_unresolvable_harness_keeps_the_hint(tmp_path, monkeypatch):
+    card, _ = world(tmp_path, extra='[session_budget.context_by_harness.codex]\ncontext_window = 400\n')
+    from shantytown import harness
+    def broken(*args, **kwargs):
+        raise harness.UnknownHarness("unresolvable")
+    monkeypatch.setattr(harness, "name_for", broken)
+    assert ch.policy(tmp_path, card)[0].window == 1000
