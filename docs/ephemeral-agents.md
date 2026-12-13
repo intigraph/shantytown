@@ -633,14 +633,12 @@ samples. The exporter never queries the tracker. Check observation age before
 interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
 attempts by outcome (full, held, unknown, queued, refused or empty).
 
-For a 30-minute shortfall alert, use a Prometheus rule with `for: 30m` and
-the expression below. Missing observations cannot prove a healthy interval.
-
-```promql
-(st_eph_pool_live < st_eph_pool_target - 2)
-and (st_eph_pool_enabled == 1)
-and (st_eph_pool_ready_candidates > 0)
-```
+The example Prometheus rule in `examples/alerts/ephemeral-pool.yml` fires after
+30 minutes with live jobs more than two below target while recruitment is
+enabled and the last fill found eligible work. It ignores ready observations
+older than one hour. Missing or stale observations cannot prove a healthy
+interval. Run `promtool test rules examples/alerts/ephemeral-pool.test.yml`
+to check the threshold and recovery before installing the rule.
 
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads
