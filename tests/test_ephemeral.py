@@ -3838,20 +3838,25 @@ def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypa
 
 
 def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeypatch):
-    from shantytown import recruit
-    root, panes, launched = store
+    from shantytown import fleet_governor, recruit
+    root, _, _ = store
     monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
-    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
-                           during=lambda a: setattr(a, '_admission_busy', True))
+
+    def busy(a, lock):
+        raise fleet_governor.AdmissionUnavailable('account admission busy')
+
+    monkeypatch.setattr(cli, '_launch', cli._launch_locked)
+    monkeypatch.setattr(cli, '_launch_admission_lock', lambda *args: None)
+    monkeypatch.setattr(cli, '_held_admission', busy)
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
                '--item', 'it-1') == cli.OK
     ticket, = eph.tickets(root)
     assert ticket['item'] == 'it-1' and not eph.live(root)
-    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
-    # The queued ticket keeps the item claimed, so the failed-task backoff
-    # never strands it.
-    recs = eph.records(root)
-    assert 'it-1' in recruit.claimed(root, recs, eph.tickets(root))
+    rec, = eph.records(root)
+    assert rec['result']['cause'] == 'launch requeued'
+    assert 'it-1' in recruit.claimed(root, [rec], [ticket])
+    assert 'it-1' not in recruit.cooling(root, rec['ended_at'])
+    assert 'report_evidence' not in rec
 
 
 def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
@@ -3860,7 +3865,11 @@ def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
     panes.behaviour.update(rc=cli.REFUSED, delivered=False)
     _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1')
     assert eph.tickets(root) == []
-    assert eph.records(root)[0]['result']['cause'] == 'launch refused'
+    from shantytown import recruit
+    rec, = eph.records(root)
+    assert rec['result']['cause'] == 'launch refused'
+    assert 'it-1' in recruit.cooling(root, rec['ended_at'])
+    assert 'report_evidence' in rec
 
 
 def test_submission_retry_leads_its_priority_but_never_p0(tmp_path):
