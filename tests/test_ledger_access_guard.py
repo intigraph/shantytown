@@ -42,8 +42,36 @@ LAYOUT_NOT_THE_LEDGER: set[tuple[str, str]] = set()
 RECORD_GLOB = re.compile(r"(^|[/\\])eph-(\*|\[)")
 
 
+def _segmenter(source: str):
+    """ast.get_source_segment without re-splitting the file on every call.
+
+    The stdlib helper splits the whole source each time, so calling it per node
+    is quadratic: on the largest module that took over 60 s under Python 3.11
+    and tripped the per-test timeout. Offsets are UTF-8 byte columns, as in ast.
+    """
+    # Only \r\n, \r and \n end a line for ast; str.splitlines also splits on
+    # form feeds and Unicode separators, which would shift line numbers.
+    lines = [line.encode() for line in re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", source)]
+
+    def segment(node):
+        try:
+            start, end = node.lineno - 1, node.end_lineno - 1
+            first, last = node.col_offset, node.end_col_offset
+        except AttributeError:
+            return None
+        if end is None or last is None:
+            return None
+        if start == end:
+            return lines[start][first:last].decode()
+        parts = [lines[start][first:], *lines[start + 1:end], lines[end][:last]]
+        return b"".join(parts).decode()
+
+    return segment
+
+
 def _hits(source: str, path: str) -> list[str]:
     tree = ast.parse(source)
+    segment_of = _segmenter(source)
     found = []
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
@@ -54,7 +82,7 @@ def _hits(source: str, path: str) -> list[str]:
 
     ledger_vars: dict[ast.AST, set[str]] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and "ledger_dir" in (ast.get_source_segment(source, node.value) or ""):
+        if isinstance(node, ast.Assign) and "ledger_dir" in (segment_of(node.value) or ""):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     ledger_vars.setdefault(scope(node), set()).add(target.id)
@@ -68,7 +96,7 @@ def _hits(source: str, path: str) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and RECORD_GLOB.search(node.value):
             call = parents.get(node)
-            segment = ast.get_source_segment(source, call) if isinstance(call, ast.Call) else repr(node.value)
+            segment = segment_of(call) if isinstance(call, ast.Call) else repr(node.value)
             if (path, segment) not in NOT_THE_LEDGER:
                 found.append(f"{path}:{node.lineno}: record glob {segment}")
         if isinstance(node, ast.Call):
@@ -76,7 +104,7 @@ def _hits(source: str, path: str) -> list[str]:
             name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
             if name not in LISTERS:
                 continue
-            segment = ast.get_source_segment(source, node) or ""
+            segment = segment_of(node) or ""
             names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
             if ("ledger_dir" in segment or "PREFIX" in segment
                     or names & ledger_vars.get(scope(node), set())
