@@ -6887,7 +6887,13 @@ def _drain_events(a, discovery=None) -> int:
                 print(f"  superseded {label}: {stale}; no spawn")
                 continue
             if ev["job"] in ("task", "triage") and not thread and not main_red:
-                why_held = _drain_event_held(a, pe, ev, pr_info)
+                try:
+                    why_held = _drain_event_held(a, pe, ev, pr_info)
+                except _HoldUnknown as error:
+                    rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts,
+                                         f"hold check UNKNOWN: {error}")
+                    continue
                 if why_held and "held by live job" in why_held:
                     # Transient: the job ends. Re-offered next drain (aegis-bmu3).
                     rc = CANNOT_TELL
@@ -7276,13 +7282,18 @@ def _drain_event_pr_stale(ev, *, root=None, seen=None) -> str:
     return pe.pr_state(ev, info) or ""
 
 
+class _HoldUnknown(Exception):
+    """The verdict comments could not be read; decide nothing (aegis-z1p)."""
+
+
 def _drain_event_held(a, pe, ev, info) -> str:
     """Why this triage/fix event's job must not launch now, or "" (aegis-87h).
 
-    Same outage rule as _drain_event_pr_stale: an unreadable forge or tracker
-    read is noted loudly and that part of the check is skipped (an outage must
-    not settle live events; the launch cap still bounds the cost). The live-job
-    check is local and always runs."""
+    Unreadable verdict comments raise _HoldUnknown: the caller leaves this one
+    event pending (re-offered next drain, expired after PENDING_TTL_S) rather
+    than launch onto a head that may be approved (aegis-z1p). An incomplete
+    read raises Exhausted and defers the drain. An unreadable item only skips
+    the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
     if info.get("auto_merge"):
         return pe.held(ev, info, [], [], None) or ""
@@ -7300,8 +7311,7 @@ def _drain_event_held(a, pe, ev, info) -> str:
         except pr_preflight.Refused as error:
             raise Exhausted(f"verdict comments incomplete: {error}") from error
         except (RuntimeError, ValueError, OSError) as error:
-            print(f"  note: {ev['repo']}#{ev['pr']} verdict comments unreadable ({error}); "
-                  "approval hold not checked", file=sys.stderr)
+            raise _HoldUnknown(f"verdict comments unreadable ({error})") from error
     claim = None
     try:
         found = _tracker(a).get(ev["item"])
@@ -7314,10 +7324,17 @@ def _drain_event_held(a, pe, ev, info) -> str:
             except LookupError:
                 is_crew = False     # a human or retired name: not a crew claim
         claim = (getattr(found, "status", None), assignee, is_crew)
+    except _drain_budget_exhausted():
+        raise                       # a budget stop defers the drain; never "unread"
     except Exception as error:  # noqa: BLE001 - any tracker failure leaves the claim unread
         print(f"  note: {ev['item']} claim unreadable ({type(error).__name__}); "
               "crew-claim hold not checked", file=sys.stderr)
     return pe.held(ev, info, comments, eph.live(a.root), claim) or ""
+
+
+def _drain_budget_exhausted():
+    from .pr_drain_budget import Exhausted
+    return Exhausted
 
 
 def _drain_event_launch_failed(a, pe, ev, label, made, why, counts) -> bool:

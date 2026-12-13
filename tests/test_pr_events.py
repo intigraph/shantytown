@@ -1383,6 +1383,8 @@ def _triage_forge(monkeypatch, repairs=()):
                     "head": {"sha": HEAD, "ref": "b", "repo": {"full_name": "o/n"}},
                     "base": {"ref": "main", "repo": {"full_name": "o/n"}},
                     "user": {"login": "x"}, "author_association": "OWNER", "labels": []}
+        if path.startswith("repos/o/n/issues/7/comments"):
+            return []               # no verdicts: the hold check reads them (aegis-z1p)
         raise RuntimeError("offline fixture")
     monkeypatch.setattr(cli, "_gh_json", gh)
     monkeypatch.setattr(pr_triage, "discover", lambda events, gh, now: (list(repairs), []))
@@ -1680,3 +1682,38 @@ def test_a_crlf_verdict_line_still_counts():
     row = {"author_association": "MEMBER", "created_at": "t",
            "body": "APPROVE at head " + HEAD + "\r\n\r\nno findings"}
     assert pe.approved_at_head([row], HEAD) == "t"
+
+
+# aegis-z1p: an unreadable verdict read decides nothing for that event.
+
+@pytest.mark.parametrize("fail_page", [1, 2])
+def test_unreadable_verdict_comments_leave_the_event_pending(store, tmp_path, monkeypatch, capsys, fail_page):
+    root, _panes, launched = store
+    approval = {"author_association": "MEMBER", "created_at": "t", "body": f"APPROVE at head {HEAD}"}
+    pages = {1: [{}] * 100, 2: [approval]}
+    broken = [True]
+    def api(ev):
+        def gh(path):
+            repo, pr = ev.get("repo"), ev.get("pr")
+            if repo and path.startswith(f"repos/{repo}/issues/{pr}/comments"):
+                page = int(path.split("&page=")[1].split("&")[0]) if "&page=" in path else 1
+                if broken[0] and page == fail_page:
+                    raise RuntimeError("transport")
+                return list(pages.get(page, []))
+            if repo and path == f"repos/{repo}/pulls/{pr}":
+                return {"state": "open", "head": {"sha": ev["head"]}, "auto_merge": None}
+            raise RuntimeError("offline fixture")
+        return gh
+    monkeypatch.setattr(cli, "_lifecycle_api", api)
+    monkeypatch.setattr(cli, "_tracker", lambda a: SimpleNamespace(
+        get=lambda item: SimpleNamespace(status="open", assignee=None)))
+    path = _write(tmp_path / "ev.jsonl", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert launched == [] and eph.records(root) == [] and not pe.attempted(root)
+    assert "hold check UNKNOWN: verdict comments unreadable" in capsys.readouterr().err
+    assert {r.get("outcome") for r in pe.settled(root).values()} <= {"refused"}   # pending, dated
+    # Readable next drain: the page-2 approval holds it, and only now is it settled.
+    broken[0] = False
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert launched == []
+    assert [r["outcome"] for r in pe.settled(root).values()] == ["held"]
