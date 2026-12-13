@@ -97,8 +97,10 @@ def skip_reason(row, state: State) -> str | None:
         return "parked"
     if any("decision" in v for v in labels):
         return "decision-needed"
-    if (row.get("assignee") or "").strip():
-        # A crew plate is that member's own queue; the pool never takes it.
+    assignee = row.get("assignee")
+    if (assignee is not None and not isinstance(assignee, str)) or (assignee or "").strip():
+        # A crew plate is that member's own queue; the pool never takes it. An
+        # unreadable owner (not null or a string) is treated as owned.
         return "assigned"
     item = row.get("id")
     if item in state.claimed:
@@ -403,7 +405,11 @@ def ready_work_check(ev: dict, rows, state: State, stopped_crew) -> tuple[str, s
         return "pending", "item revision UNKNOWN in the ready read"
     if revision != ev["revision"]:
         return "superseded", f"item moved to revision {revision}"
-    assignee = (row.get("assignee") or "").strip()
+    assignee = row.get("assignee")
+    if assignee is not None and not isinstance(assignee, str):
+        # Ownership the read cannot state is not "unassigned": it stays pending.
+        return "pending", "assignee UNKNOWN in the ready read"
+    assignee = (assignee or "").strip()
     if assignee:
         if assignee not in stopped_crew:
             return "pending", f"assigned to {assignee}, not a stopped local crew member"

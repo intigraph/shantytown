@@ -1254,6 +1254,27 @@ def test_ready_work_malformed_pr_list_stays_pending(store, tmp_path, monkeypatch
     assert ledger[-1]["outcome"] == "refused"
 
 
+@pytest.mark.parametrize("owner", [True, False, 0, 7, ["ian"], {"name": "ian"}])
+def test_ready_work_malformed_assignee_stays_pending_and_the_drain_continues(
+        store, tmp_path, monkeypatch, capsys, owner):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _ready_ctx(monkeypatch, root, [_row(assignee=owner), _row(item="aegis-x.2")])
+    path = _write(tmp_path / "ready.jsonl", _ready(), _ready(item="aegis-x.2"))
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert [t["item"] for t in eph.tickets(root)] == ["aegis-x.2"]
+    text = capsys.readouterr()
+    assert "assignee UNKNOWN" in text.out + text.err
+
+
+def test_pool_pick_treats_a_malformed_assignee_as_owned():
+    from shantytown import recruit
+    state = recruit.State(pr_heads={"o/n": []})
+    for owner in (True, 0, ["ian"]):
+        assert recruit.skip_reason(_row(assignee=owner), state) == "assigned"
+    assert recruit.skip_reason(_row(assignee=None), state) is None
+
+
 def test_ready_work_counts_tickets_queued_earlier_in_the_same_drain(store, tmp_path, monkeypatch, capsys):
     # One free slot, two admissible events in one drain: the second enqueue
     # recounts under the lock, sees the first ticket, and stays pending.
