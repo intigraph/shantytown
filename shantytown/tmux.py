@@ -127,7 +127,9 @@ def _codex_launch_body(pane: str, text: str) -> bool:
     by the attributed sender and the completion marker launch delivery ends
     them with; an ordinary message never carries both.
     """
-    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane):
+    # Named-list jobs reuse a short name with a -N suffix once it is taken;
+    # without it, eph-task-dilo-3 got an unframed launch body.
+    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
         return True
     last = text.rstrip('\n').rsplit('\n', 1)[-1]
     return (text.startswith('[from st startup] ')
@@ -1197,7 +1199,7 @@ class Tmux:
         was_busy = _codex_submission_busy(before)
         # The experiment adds a retained-frame gate; flag OFF preserves
         # the existing owned-composer retry for launches and crew alike.
-        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane))
         guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)

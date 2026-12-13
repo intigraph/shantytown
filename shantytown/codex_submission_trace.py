@@ -71,7 +71,7 @@ class Trace:
 
 def for_launch(root, pane, text):
     """Default on for ephemeral panes; no screen collection for other sends."""
-    if root and re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane):
+    if root and re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
         return Trace(root, pane, text)
     return None
 
