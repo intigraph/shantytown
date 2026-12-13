@@ -675,6 +675,13 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     if refusal := cap_refusal(root, policy, harness, req.job):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
+    if getattr(policy, "foreground_signal", None):
+        from .offload import busy
+        if not host:
+            raise Refused("offload requires a named host")
+        if busy(Path(policy.foreground_signal)):
+            # A transient hold must release a claimed queue ticket, not drop it.
+            raise OverCap("offload awaits a fresh idle foreground signal")
     if req.job == "merge":
         if policy.review_enqueue_enabled:
             raise Refused("merge jobs are retired while review enqueue is enabled; "
@@ -1272,7 +1279,8 @@ def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
 
 def pooled(policy, pool: dict):
     """The policy with the administrator's runtime size applied."""
-    if pool.get("size") is None or policy.max_agents <= 0:
+    # A persisted pool resize may predate offload registration.
+    if getattr(policy, "foreground_signal", None) or pool.get("size") is None or policy.max_agents <= 0:
         return policy
     import dataclasses
     return dataclasses.replace(policy, max_agents=pool["size"])

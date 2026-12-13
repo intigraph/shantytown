@@ -81,3 +81,73 @@ Do these in order. Each step links to the page with the full commands.
   meaning on another host.
 - A durable inbox on the `files` backend persists on the receiving host only.
   Use a shared board when a message must be visible fleet-wide.
+
+## Single-job offload peer
+
+Use a dedicated Linux or WSL2 store with systemd user services, cgroup v2,
+and a tmux build that creates a private `tmux-spawn-*.scope` per pane. Complete
+the host identity, account, tracker, peer census and admission setup above
+first. Use the same work tracker as the controller. Keep the pool disabled
+until the heartbeat producer and the scope freezer have been verified.
+
+On the controller add a peer, substituting the registered host name and
+the SSH alias that reaches the Linux environment.
+
+```toml
+[host.peers.spare]
+ssh = "worker@spare.example"
+root = "/opt/crew/store"
+```
+
+On the offload peer merge these settings into its configuration.
+
+```toml
+[host]
+name = "spare"
+admission_owner = "controller"
+
+[host.peers.controller]
+ssh = "worker@controller.example"
+root = "/opt/crew/store"
+
+[ephemeral]
+max_agents = 1
+recruit = false
+foreground_signal = "/run/crew/foreground.json"
+```
+
+A trusted host adapter must atomically replace a small local JSON file at
+least every five seconds. Use a directory outside job write access. Send
+only these aggregate booleans, with no user identities, window titles or
+browser data.
+
+```json
+{"signed_in":true,"gaming":false,"heavy_video":false}
+```
+
+Set `gaming` for active play and `heavy_video` for foreground heavy video.
+An idle game launcher alone leaves both false. A signed-in user with either
+activity holds new requests in the ordinary queue. After the foreground
+clears, use the usual authorized `st agent spawn --drain` if no job end
+triggers a drain. A missing, malformed, future-dated or 15-second-old
+signal also counts as busy. The job shell starts at nice 10 or lower priority.
+An independent user service checks every five seconds and freezes the job's
+private scope, including descendants. It thaws on fresh idle evidence. The
+poll and three-second control timeout fit the 30-second yield target even on
+heartbeat loss. The job keeps its slot and normal lifetime limits while
+frozen. Failure to establish exclusive scope, priority, freezer or watcher
+readiness blocks runtime start.
+
+Use the peer's regular authorized spawn command over SSH. Optional Wake-on-LAN
+belongs to the host operator. Wait for a fresh idle heartbeat after wake.
+For example, from the controller with an authorized account on the peer,
+
+```sh
+ssh worker@spare.example 'st --root /opt/crew/store agent spawn --ephemeral --job task --repo owner/project --item task-1'
+```
+
+The peer's own governor and identity checks still apply. Its standard job
+ledger and report path deliver the result to the shared item. Inspect that
+item and the peer ledger before retrying an uncertain SSH response. To
+withdraw the peer, drain the pool and let the running job finish before
+disabling launches and removing the peer entries.
