@@ -911,6 +911,31 @@ def test_tend_never_respawns_an_ephemeral_card_it_reaps_it(tmp_path, monkeypatch
     assert [e.frm for e in FilesEvents(root / "events").pending("boss")] == [name]
 
 
+def test_tend_rotates_slow_orphans_before_admission(tmp_path, monkeypatch):
+    from tests.test_tend import _Args
+    from shantytown import ephemeral_worktrees as ew
+
+    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
+    for tree in trees:
+        tree.mkdir()
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
+    monkeypatch.setattr(cli, "_window_launch_gate", lambda a: cli.REFUSED)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes(live=set()))
+    walk = ew.reap_worktrees
+    seen = []
+
+    def slow_walk(root, **kwargs):
+        kwargs['pane_alive'] = lambda name: seen.append(name) or None
+        return walk(root, **kwargs, clock=lambda: 7 * len(seen))
+
+    monkeypatch.setattr(ew, 'reap_worktrees', slow_walk)
+    for tree in trees:
+        assert cli._tend_once(_Args(tmp_path, backend="files")) == cli.REFUSED
+        assert seen[-1] == 'st-' + tree.name
+        assert tree.exists()
+    assert len(seen) == len(trees)
+
+
 def test_tend_reaps_even_when_it_returns_early(tmp_path, monkeypatch):
     from tests.test_tend import _Args
     rec = _rec(tmp_path, state=eph.LIVE, deadline=1.0)        # long past, by the real clock
@@ -5277,28 +5302,3 @@ def test_the_drain_reads_item_state_without_holding_the_ledger_lock(store, monke
     assert second["item"] == "it-3" and len(launched) == 2
     assert [i for i, _ in reads][:2] == ["it-2", "it-3"]
     assert reads and all(free for _, free in reads), reads
-
-
-def test_tend_rotates_slow_orphans_before_admission(tmp_path, monkeypatch):
-    from tests.test_tend import _Args
-    from shantytown import ephemeral_worktrees as ew
-
-    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
-    for tree in trees:
-        tree.mkdir()
-    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
-    monkeypatch.setattr(cli, "_window_launch_gate", lambda a: cli.REFUSED)
-    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes(live=set()))
-    walk = ew.reap_worktrees
-    seen = []
-
-    def slow_walk(root, **kwargs):
-        kwargs['pane_alive'] = lambda name: seen.append(name) or None
-        return walk(root, **kwargs, clock=lambda: 7 * len(seen))
-
-    monkeypatch.setattr(ew, 'reap_worktrees', slow_walk)
-    for tree in trees:
-        assert cli._tend_once(_Args(tmp_path, backend="files")) == cli.REFUSED
-        assert seen[-1] == 'st-' + tree.name
-        assert tree.exists()
-    assert len(seen) == len(trees)
