@@ -203,6 +203,7 @@ def offer_merge(root, event, info):
     """Persist one verified merge observation per explicit terminal job binding."""
     from . import ephemeral as eph
     offered = []
+    from .ephemeral_archive import restore
 
     def matches_binding(row):
         return all(row.get(k) == event.get(k) for k in ('item', 'repo', 'pr', 'head'))
@@ -221,5 +222,8 @@ def offer_merge(root, event, info):
             if not out.get('prepared'):
                 out.update(state='pending', reason='merge-observed')
             eph.write(root, rec)
+            if out.get('state') in ('pending', 'unknown'):
+                # Back to the hot directory: an unsettled outbox is never archived.
+                restore(root, rec["name"])
             offered.append(rec['name'])
     return offered

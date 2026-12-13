@@ -51,6 +51,9 @@ def archive_dir(root) -> Path:
 
 
 def index_path(root) -> Path:
+    """Append-only, one row per move (about 200 B). Unbounded by design: about
+    4k rows today, growing with the job count. Rotate it per month if it ever
+    becomes a cost; a reader keeps the last row per name."""
     return archive_dir(root) / "index.jsonl"
 
 
@@ -146,6 +149,10 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     mini = rec.get("mini_outcome") if isinstance(rec.get("mini_outcome"), dict) else {}
     if rec.get("mini") and mini.get("phase") != "retired":
         return "mini not retired"
+    outbox = rec.get("terminal_reconciliation")
+    if isinstance(outbox, dict) and outbox.get("state") in ("pending", "unknown"):
+        # recover() reads hot records only: an unsettled outbox stays where it looks.
+        return "terminal reconciliation pending"
     if not result_event_delivered(root, rec["name"]):
         return "result not delivered"
     return None
@@ -168,6 +175,20 @@ def move(root, rec: dict) -> Path:
     dest = dest_dir / f"{rec['name']}.json"
     os.rename(_path(root, rec["name"]), dest)
     return dest
+
+
+def restore(root, name: str) -> bool:
+    """Move an archived record back to the hot directory. Caller holds the
+    ledger lock. Used when a late event makes it pending again (a merge observed
+    after archiving), so the hot-only readers that settle it see it. Its stale
+    index row then points at a missing file, which readers skip."""
+    from .ephemeral import _path
+    archived = archived_path(root, name)
+    hot = _path(root, name)
+    if archived is None or hot.exists():
+        return False
+    os.rename(archived, hot)
+    return True
 
 
 def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,

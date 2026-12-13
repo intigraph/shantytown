@@ -238,9 +238,14 @@ def test_source_acceptance_and_residual_gates(tmp_path, change, expected):
 def archived_job(tmp_path, monkeypatch):
     from shantytown import ephemeral_archive as archive
 
+    # archive_pass now holds an unsettled outbox hot; move() stands in for a
+    # record that reached the archive anyway, which recover() still reads.
     rec = ended(tmp_path)
     monkeypatch.setattr(archive, 'result_event_delivered', lambda root, name: True)
-    assert archive.archive_pass(tmp_path, 10 + archive.ARCHIVE_AFTER_S + 1)
+    assert archive.keep_reason(tmp_path, eph.read(tmp_path, rec['name']),
+                               10 + archive.ARCHIVE_AFTER_S + 1) == 'terminal reconciliation pending'
+    with eph.lock(tmp_path):
+        archive.move(tmp_path, eph.read(tmp_path, rec['name']))
     assert not eph.records(tmp_path)
     return rec
 
@@ -252,7 +257,7 @@ def test_archived_job_receives_late_merge_while_disabled(tmp_path, archived_job)
     name = archived_job['name']
     assert tr.offer_merge(tmp_path, event, merge_info()) == [name]
     assert tr.offer_merge(tmp_path, event, merge_info()) == []
-    assert not eph.records(tmp_path)
+    assert [r['name'] for r in eph.records(tmp_path)] == [name]   # restored hot
     out = eph.read(tmp_path, name)['terminal_reconciliation']
     assert out['merge']['verified']
     assert out['reason'] == 'merge-observed'
@@ -264,3 +269,41 @@ def test_recover_archived_outbox_once(tmp_path, archived_job):
     assert tr.recover(tmp_path, tracker) == []
     assert tracker.calls == 1
     assert not eph.records(tmp_path)
+# --- archived ledger records (aegis-wye3.2) ------------------------------------------
+
+def _archivable(root, rec, state):
+    """Make `rec` old, delivered and settled to `state`, as the archive requires."""
+    import hashlib
+    import json
+    rec = eph.read(root, rec['name'])
+    rec['torn_down_at'] = 10
+    rec['terminal_reconciliation'] = dict(rec['terminal_reconciliation'], state=state)
+    rec['terminal_reconciliation'].pop('prepared', None)
+    eph.write(root, rec)
+    key = hashlib.sha256(f"ephemeral:{rec['name']}:result".encode()).hexdigest()
+    (root / 'events').mkdir(exist_ok=True)
+    (root / 'events' / f'ev-key-{key}.json').write_text(json.dumps({'delivered': True}))
+    return rec
+
+
+def test_an_unsettled_outbox_keeps_its_record_hot(tmp_path):
+    from shantytown import ephemeral_archive as arc
+    rec = _archivable(tmp_path, ended(tmp_path), 'pending')
+    assert arc.keep_reason(tmp_path, rec, 10 + 3 * 86400) == 'terminal reconciliation pending'
+    assert arc.archive_pass(tmp_path, 10 + 3 * 86400) == []
+
+
+def test_a_late_merge_on_an_archived_job_is_recorded_and_returns_it_to_recover(tmp_path):
+    from shantytown import ephemeral_archive as arc
+    rec = _archivable(tmp_path, ended(tmp_path), 'confirmed')
+    assert arc.archive_pass(tmp_path, 10 + 3 * 86400) == [
+        'ledger archive: moved 1 finished records']
+    assert eph.records(tmp_path) == []
+    event = {k: rec[k] for k in ('item', 'repo', 'pr', 'head')}
+    assert tr.offer_merge(tmp_path, event, merge_info()) == [rec['name']]
+    got = eph.read(tmp_path, rec['name'])['terminal_reconciliation']
+    assert got['merge']['verified'] and got['state'] == 'pending'
+    # Back in the hot directory, where recover() looks, exactly once.
+    assert [r['name'] for r in eph.records(tmp_path)] == [rec['name']]
+    assert [r['name'] for r in eph.records(tmp_path, include_archive=True)] == [rec['name']]
+    assert tr.offer_merge(tmp_path, event, merge_info()) == []
