@@ -39,6 +39,18 @@ def hook_reads():
         _HOOK.reset(token)
 
 
+# An owner read given up because the store MOVED under it (watermark or
+# store change) describes that one attempt, not the store. It is never
+# broadcast to waiters as a shared refusal. Store refusals (HTTP errors, 408,
+# time budget) stay shared: the whole cohort would hit the same wall.
+CONSISTENCY_MOVED = "consistency moved during the read"
+
+
+def _shared_refusal(error) -> bool:
+    return not (isinstance(error, _Incomplete)
+                and CONSISTENCY_MOVED in (error.answer.caveat or ""))
+
+
 def single_attempt() -> bool:
     """True inside hook_reads(): owner projections must not retry in a loop."""
     return _HOOK.get()
@@ -94,8 +106,13 @@ def shared_owner_display(shape_type):
 
             try:
                 if hit is None:
+                    # A waiter gets the leader's full read timeout, and
+                    # an incomplete single attempt is the leader's own answer,
+                    # never a refusal broadcast to every waiting stop hook.
                     hit = coalesce(cache._directory(), parts, options['timeout'],
-                                   lookup=lookup, fetch=fetch)
+                                   lookup=lookup, fetch=fetch,
+                                   max_wait=min(max(float(options['timeout']), 1), 120),
+                                   shared_failure=_shared_refusal)
                 return Answer.complete_read(hit['rows'], how=(
                     'bounded-staleness owner display; ' + hit['how']))
             except _Incomplete as error:
