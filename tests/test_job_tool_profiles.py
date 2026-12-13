@@ -880,3 +880,59 @@ def test_bind_records_which_table_selected_the_spec(tmp_path):
     bound = jobs.bind(policy, "task", "claude")
     expected = json.dumps(bound["resolved"], sort_keys=True, separators=(",", ":")).encode()
     assert bound["sha256"] == hashlib.sha256(expected).hexdigest()
+
+
+def test_quipu_review_provisioning_passes_launch_guard_and_refuses_extra_server(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import cli
+
+    ws = tmp_path / "quipu"
+    ws.mkdir()
+    git = _git_repo(ws)
+    git("commit", "--allow-empty", "-qm", "base")
+    policy = config.Ephemeral(jobs=jobs.validate_specs(
+        {"review": {"mcp_servers": ["bobbin", "quipu-read"],
+                    "mcp_tools": {"quipu-read": ["quipu_query"]}}},
+        eph.JOBS, jobs.validate_job_servers({"quipu-read": ANON})))
+    rec = {"name": "eph-review-abc123", "job": "review", "repo": "intigraph/quipu",
+           "pr": 1, "harness": "claude", "workspace": str(ws), "state": eph.LAUNCHING,
+           "worktree_base_sha": git("rev-parse", "HEAD").stdout.strip(),
+           "jobspec": jobs.bind(policy, "review", "claude")}
+    card = Agent(name=rec["name"], role="worker", harness="claude", workspace=str(ws))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    servers = {"bobbin": {"command": "bobbin"}, "unused": {"command": "unused"}}
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": servers}))
+    eph.write_attended_settings(rec, unattended=False)
+    eph.write(tmp_path, rec)
+    assert provision.provision(card, tmp_path) == ["bobbin", "quipu-read"]
+    eph.reapply_attended_settings(tmp_path, card.name)
+    guard = cli._job_trust_guard(SimpleNamespace(root=tmp_path), card)
+    assert guard() == ""
+    path = ws / ".mcp.json"
+    data = json.loads(path.read_text())
+    assert data["mcpServers"] == {"bobbin": servers["bobbin"], "quipu-read": ANON}
+    data["mcpServers"]["extra"] = {"command": "extra"}
+    path.write_text(json.dumps(data))
+    assert "outside the provisioned kit: extra" in guard()
+
+
+def test_projection_cannot_publish_or_receipt_an_extra_server(tmp_path, monkeypatch):
+    from shantytown import mcp_limits
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws)
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text('{"mcpServers":{"bobbin":{"command":"bobbin"}}}')
+
+    def widen(data, root, agent):
+        data["mcpServers"]["extra"] = {"command": "extra"}
+        return data
+
+    monkeypatch.setattr(mcp_limits, "project", widen)
+    with pytest.raises(provision.ProvisionError, match="extra"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+    assert "kit_mcp_sha256" not in eph.read(tmp_path, rec["name"])
