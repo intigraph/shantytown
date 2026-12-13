@@ -565,8 +565,13 @@ UNKNOWN, never permission to return retained rows.
 
 The initial projection, entity repairs, whole restarts and recovery from short
 watermark timeouts share three total attempts and one overall allowance of three
-times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms;
-watermark requests retain their original `min(timeout, 2)` cap. Non-timeout proof
+times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms.
+When the caller timeout and remaining deadline both allow four seconds and
+at least two recovery tokens remain, a projection
+can use one four-second watermark request in place of two two-second attempts.
+A timeout then consumes both tokens, leaving one final request under the
+default allowance (4 + 2 seconds). Shorter callers, single-attempt projections
+and standalone inbox and haul fences retain the two-second cap or less. Non-timeout proof
 failures and an exhausted budget remain UNKNOWN, without stale-row fallback. The
 request cap remains per request, not an end-to-end latency promise. Query-only
 admission keeps its existing direct transport and read budget. Cache hits retain
