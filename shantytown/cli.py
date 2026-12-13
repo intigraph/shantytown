@@ -4921,23 +4921,26 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
-        if type(receipt) is int:
-            return receipt
-        from .work_item import _comment_body
-        rows = _comments(tracker, item_id)
-        return next(index for index, row in enumerate(rows, 1)
-                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .job_evidence import comment_parts
+    from .work_item import exact
 
     def create(rec, body):
-        comment = _spawn_item_comment(a)
-        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
-        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
-        return f"{rec['item']} comments {span}"
+        tracker = _tracker(a)
+        # Some adapters silently ignore status on create, leaving work in triage.
+        if not getattr(tracker, '_supports_closed_children', False):
+            raise RuntimeError('tracker cannot create closed evidence children')
+        exact(tracker, rec['item'])
+        child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                               parent=rec['item'], description=body, status='closed',
+                               close_reason='Completed run evidence')
+        observed = exact(tracker, child.id)
+        if (child.id == rec['item'] or observed.status != 'closed'
+                or observed.description != body):
+            raise RuntimeError('report evidence readback unproven')
+        return child.id
     return create
 
 

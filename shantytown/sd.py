@@ -84,6 +84,7 @@ SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
 
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
+    _supports_closed_children = True
 
     def terminal_read(self, item_id):
         return self.stranded_read(item_id)
