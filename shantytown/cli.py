@@ -13,7 +13,7 @@
     repo  → worktree [--gc] · push [--branch] · context · pr [--create]
     ops   → hygiene [paths ...] [--roots|--json] · doctor [--install] · provision [agent] · subscribe · hooks <register|list|check> · help <topic>
 
-THE SURFACE WAS REGROUPED, and the count did not move (Stiwi, 2026-09-17). Six
+THE SURFACE WAS REGROUPED, and the count did not move (the operator, 2026-09-17). Six
 verbs stay top-level — the ones typed all day, and the ones an external status
 bar shells out to (`anchor --short|--events|--harness`, `crew --count|--governor`,
 `inbox --count` are untouched). The other twenty-seven live under five groups:
@@ -36,14 +36,14 @@ commands, i.e. everything that runs a handler. A group runs nothing and earns
 no slot; it is a namespace, and the discipline this file argues is about what
 gets a handler.
 
-`work directive` earned the forty-ninth slot (aegis-za4f.20, Stiwi 2026-11-27: "Ya good
+`work directive` earned the forty-ninth slot (aegis-za4f.20, the operator 2026-11-27: "Ya good
 idea! Do that for auto directives / St is the right place fkr it too"). st captures
 every operator message verbatim itself; this is the administrator's one-keystroke
 WRITE that confirms a message is a Directive or links its seed. It is a command and
 not a flag on `item` because it writes to the graph, not the tracker, and its
 subject is a captured message that has no item yet.
 
-`agent spawn` earned the forty-seventh slot (aegis-c01c.2, Stiwi 2026-10-28: "I
+`agent spawn` earned the forty-seventh slot (aegis-c01c.2, the operator 2026-10-28: "I
 would like for st to support ephemeral agents that can handle pr reviews and merging
 and whatnot", "managed by the administrator"). It is a command and not a flag on
 `new` because `new` launches a card that already exists and refuses nothing about
@@ -51,7 +51,7 @@ its lifetime; spawn MINTS a card, owns its whole life (admission, deadline, budg
 report, teardown) and is the one place those supervision rules live.
 docs/ephemeral-agents.md.
 
-`fleet watch` earned the fortieth slot (aegis-az0a40, Stiwi 2026-09-29: "You should
+`fleet watch` earned the fortieth slot (aegis-az0a40, the operator 2026-09-29: "You should
 have an alert for this. And she should have an alert for if you can't be contacted.
 And each of you should try to fix that."). Each host's administrator watches the
 OTHER host's: probe, alert the local admin, relaunch via the peer's own `st agent
@@ -59,7 +59,7 @@ new`, escalate only when that fails. It is a command and not a flag on `tend`
 because tend supervises THIS host's cards and this reaches across a host boundary
 with its own state, rate limits and exit contract (0 ok, 1 down, 2 unknown).
 
-`harness <agent> [claude|codex]` earned the thirty-first slot (aegis-6glmer, Stiwi
+`harness <agent> [claude|codex]` earned the thirty-first slot (aegis-6glmer, the operator
 2026-09-04: "it should be easy for you to convert crew to claude"). It is a command
 and not a flag on `new` because it is a WRITE to identity that `new` does not do —
 `new` launches what the card says, this decides what the card says — and because the
@@ -80,7 +80,7 @@ They are flags and not commands on purpose: the surface is the thesis, and "a
 status bar wants this" does not earn a slot. Each prints ONE value and nothing
 else — docs/cli.md.
 
-TWO COMMANDS WERE RENAMED, and the count did not move (Stiwi, 2026-07-19):
+TWO COMMANDS WERE RENAMED, and the count did not move (the operator, 2026-07-19):
   · prime -> anchor — an agent's anchor is what holds it to its work. `prime`
     named the HARNESS's act, and we inherited the word from the tool we left.
   · mail  -> inbox  — because it is now a REAL inbox: a pluggable protocol with a
@@ -88,7 +88,7 @@ TWO COMMANDS WERE RENAMED, and the count did not move (Stiwi, 2026-07-19):
     the same --backend switch as the tracker, with a read side. `st mail -d`
     persisted a message nothing ever read back, onto the recipient's PLATE.
 
-The binary is `st`, not `shanty`: `shanty` is Stiwi's tmux command and ours would
+The binary is `st`, not `shanty`: `shanty` is the operator's tmux command and ours would
 shadow it on PATH. A harness that steals the operator's own command name has
 already made itself the centre of the world.
 
@@ -96,7 +96,7 @@ Gas Town ships ~110. This is not a smaller version of that list; it is the short
 set we measurably use, and the discipline is the point (docs/cli.md). The surface
 grew well past the original ten, each slot on a specific ask — not drift:
   · context — the bobbin Context protocol
-  · doctor  — out-of-box tool detect/install, Stiwi's direct ask
+  · doctor  — out-of-box tool detect/install, the operator's direct ask
   · tend    — crew supervision, native. Owner-directed, and it is a COMMAND and
               not a flag on `st crew` for one reason: `crew` is a read, and this
               is the only surface that can create a session and launch an agent.
@@ -284,7 +284,7 @@ def _registry(a):
 def _raw_registry(a):
     """Identity backend for this invocation, selected by --registry.
 
-    quipu is the SOURCE OF TRUTH (Stiwi: "quipu should be the source of truth");
+    quipu is the SOURCE OF TRUTH (the operator: "quipu should be the source of truth");
     files is the projection/cache and the leak detector. A deployment may select
     another default; an explicit --registry overrides it. With no declaration,
     files remains the offline default. The SAME roles.check runs over each.
@@ -512,7 +512,7 @@ def _inbox(a, default="files"):
 
 def _raw_inbox(a, default="files"):
     """The inbox for this invocation, selected by the SAME --backend switch as the
-    tracker (Stiwi: "an inbox concept we can map to beads or other ticket
+    tracker (the operator: "an inbox concept we can map to beads or other ticket
     modules"). No second selection mechanism — one switch, or an operator ends up
     sending on one backend and reading on another.
 
@@ -2792,7 +2792,7 @@ def build_parser() -> argparse.ArgumentParser:
               help="keep or cycle at a handoff: depth + measured cache TTL, "
                    "plus a relatedness signal anything outside st may post")
     ad.add_argument("agent", nargs="?", help="whose session; defaults to $SHANTY_AGENT")
-    # THE CALL-IN (Stiwi 2026-09-25: "allow a way for an agent, or process, to
+    # THE CALL-IN (the operator 2026-09-25: "allow a way for an agent, or process, to
     # call in"). st names no model and needs no key: Jev, the agent at its own
     # checkpoint or a script posts here, and with nothing posted st decides nothing.
     ad.add_argument("--related", type=float, metavar="P",
@@ -2831,7 +2831,7 @@ def build_parser() -> argparse.ArgumentParser:
     cy.add_argument("--checkpoint-bead", default="",
                     help="durable checkpoint item id; required for administrators and read back before a self-cycle request")
     _add_despite_hold(cy)
-    # --checkpoint-file is Stiwi's "an st command that does the needful"
+    # --checkpoint-file is the operator's "an st command that does the needful"
     # (aegis-x6yoq). Before it, a handoff was TWO hand-composed commands — a
     # `bd comment ... --file` and then an `st agent cycle --self -r '...'` repeating the
     # gist — and that composition is exactly where agents fumbled: they wrote the
@@ -2843,7 +2843,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "comment on the checkpoint/anchor item, and its first "
                          "line becomes the reason. Use INSTEAD of -r: one "
                          "command, no hand-composed summary")
-    # Stiwi, same directive: "would be nice to specify a quipu node(s) for the
+    # The operator, same directive: "would be nice to specify a quipu node(s) for the
     # handoff cycle". The point is that the resuming session starts from the graph
     # rather than re-deriving context it just shed — query-first, mechanized at the
     # exact moment context is dropped.
@@ -8222,7 +8222,7 @@ def _ceiling_transfer_sweep(a, agents, rep, *, dispatcher=None, plate=None,
                             log=None):
     """Move ceiling-held work to another harness with active-plate headroom.
 
-    Stiwi, 2026-10-14 (aegis-qbl): "Don't wait on usage ceilings move to
+    The operator, 2026-10-14 (aegis-qbl): "Don't wait on usage ceilings move to
     claude". The decisions live in `ceiling_transfer`; this binds the reads and
     hands every move to the ordinary dispatcher, which refuses busy panes,
     verifies the send and reads its write back. Every seam is injectable so a
@@ -8625,7 +8625,7 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     # the launcher's (GitHub #18) — the launch string also cd's, but a pane whose
     # own cwd is the checkout misleads every later shell opened in it.
     #
-    # reuse_session INVERTS ONLY THIS STEP, and only this one (Stiwi 2026-09-21:
+    # reuse_session INVERTS ONLY THIS STEP, and only this one (the operator 2026-09-21:
     # "it kicked me out of claude code and i had to reattach"). A cycle replaces
     # the PROCESS in a session it has already proved it owns; destroying the
     # session to do that detaches every client, which is how cycling an agent
@@ -10691,7 +10691,7 @@ def _send_or_read_inbox(a) -> int:
     reason: `--count` is polled by a status bar every few seconds, and a read
     that consumed what it reported would destroy the delivery it was reporting on.
 
-    ROUTINE SEND (default) — Stiwi, 2026-07-16: "st mail should just be tmux send keys."
+    ROUTINE SEND (default) — the operator, 2026-07-16: "st mail should just be tmux send keys."
     There is no bus, no queue, no store — nothing between the sender and the pane.
     We measured what wrapping it costs: 47 nudges sat queued for a mayor that does
     not exist, oldest 25 days, across FIVE spellings of the recipient — a queue
@@ -10787,19 +10787,19 @@ def _send_or_read_inbox(a) -> int:
         return _inbox_read(a, me)
 
     msg = " ".join(a.message)
-    # ATTRIBUTE THE SENDER (Stiwi, 2026-08-02): "crew comms could be more clear
+    # ATTRIBUTE THE SENDER (the operator, 2026-08-02): "crew comms could be more clear
     # as to who is saying what, some of those msgs could seem as they're from me."
     #
     # send-keys types into the recipient's pane at the SAME prompt the human uses,
     # so an unattributed agent message is INDISTINGUISHABLE FROM THE OPERATOR. That
-    # is not a cosmetic problem: Stiwi's word carries authority no agent has —
+    # is not a cosmetic problem: the operator's word carries authority no agent has —
     # approvals, one-way doors, permission to push a public repo, standing
     # directives. An unsigned coordinator message can be read as an operator
     # approval, and the recipient has no way to tell.
     #
     # Measured the same day: arnold's pane held the line "got the telegram,
     # confirming receipt — close 6te9n" — first person, naming the bead and the
-    # action. It was model-generated GHOST text, and it read exactly like Stiwi
+    # action. It was model-generated GHOST text, and it read exactly like the operator
     # confirming the one fact aegis-6te9n was blocked on. Attribution does not fix
     # ghosts, but it makes "no prefix" a visible anomaly rather than the norm.
     #
@@ -11690,7 +11690,7 @@ def _cmd_task(a) -> int:
     except (ValueError, AttributeError, RuntimeError, PartialAnswer) as error:
         print(f"  refused: {error}", file=sys.stderr)
         return REFUSED
-    # aegis-6vto.5 (Stiwi 2026-11-16): a new ask lands at the END of Next, so
+    # aegis-6vto.5 (the operator 2026-11-16): a new ask lands at the END of Next, so
     # assigning it at birth jumps every unassigned ranked item unless recorded.
     queue_refused = queue_override = None
     if queue_plan is not None and a.assignee:
@@ -13319,7 +13319,7 @@ def _cmd_crew(a) -> int:
     # for fifteen hours exactly that way. It is the fail-SILENT case this whole
     # file exists to convert: the number was on the pane the entire time. 400k is
     # a CYCLE threshold, not the ~1M limit — the depth shows as raw k tokens in the
-    # work cell, never as a "% of limit" (that framing was a lie, Stiwi's rule).
+    # work cell, never as a "% of limit" (that framing was a lie, the operator's rule).
     if saturated:
         print(f"  ⚠ {len(saturated)} agent(s) PAST THE 400k CYCLE THRESHOLD — NOT "
               f"free, a dispatch wall: {', '.join(saturated)}")
@@ -13714,7 +13714,7 @@ def _crew_states(agents, panes, runtime, cycling=(), untracked_root=None,
             # auth-dead pane prints `idle` — all 9 crew did, through a whole
             # expiry — and lands on the free list.
             ui_up = runtime.shows_ready_ui(plain)
-            # limited: the model is out of usage budget (Stiwi 2026-09-21,
+            # limited: the model is out of usage budget (the operator 2026-09-21,
             # "we hit fable limits"). Without it a limited pane prints `idle`
             # and lands on the free list — the same failure auth_dead above
             # exists to close, one axis over, and with the same consequence:
@@ -14218,7 +14218,7 @@ def _live_by_governor(cards, panes, cfg, governors, root):
 def _agent_counts(a, agents, panes, runtime):
     """Agent counts for the Prometheus export, or None for COULD NOT LOOK.
 
-    Stiwi's directive (aegis-ycqgyx) asks to "tell ... the number of Agents either
+    The operator's directive (aegis-ycqgyx) asks to "tell ... the number of Agents either
     codex or Claude through our Prometheus metrics", so the harness is the label
     that matters and it is resolved through `harness.name_for` — the same function
     `st anchor --harness` and the dispatch gate use, so the dashboard and the gate
@@ -15958,7 +15958,7 @@ def _cmd_cycle(a) -> int:
         print(f"  would: re-dispatch its plate item back to it")
         return OK
 
-    # THE BRIEF, WRITTEN BEFORE ANYTHING IS TOUCHED (Stiwi 2026-09-21: "an
+    # THE BRIEF, WRITTEN BEFORE ANYTHING IS TOUCHED (the operator 2026-09-21: "an
     # injection of whats expected for hte next sessions with the docs and quipu
     # node etc"). Everything in it is already known HERE and was, until now,
     # delivered nowhere the new session would look — the checkpoint went onto the
@@ -17440,7 +17440,7 @@ def _pull_failed_on_the_REMOTE(err: str) -> bool:
 
 def _keep_current(a, agent_name: str) -> str | None:
     """Bring `agent_name`'s workspace clone current (ff-only) — the crew 'Keep
-    Current' rule as MECHANISM instead of memory (aegis-4zld; Stiwi's ask).
+    Current' rule as MECHANISM instead of memory (aegis-4zld; the operator's ask).
 
     Returns None when the workspace is current (or the card names none —
     nothing to pull is not a failure), else a one-line WARNING the caller must
@@ -17976,7 +17976,7 @@ def _run_rc(argv) -> int:
 def _attach_argv(pane: str, socket, read_only: bool, has_shanty: bool):
     """Build (argv, env-overlay) for the attach — the pure, testable core.
 
-    THROUGH SHANTY when it is on PATH (the themed bar + segments Stiwi wants the
+    THROUGH SHANTY when it is on PATH (the themed bar + segments the operator wants the
     attach to be), falling back to bare tmux only when it is absent — the same
     self-hiding discipline the segments already use. Either way the operator never
     types the socket or the `shanty-`/`aegis-crew-` pane prefix: st resolved both.
@@ -19323,7 +19323,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                 for name, gov in governors.items()}
     setpoint_advisories = {}
     utilization_advisories = {}
-    # THE PROMETHEUS EXPORT (aegis-ycqgyx, Stiwi directive 2026-09-01). Collected
+    # THE PROMETHEUS EXPORT (aegis-ycqgyx, the operator directive 2026-09-01). Collected
     # in the loop below, where the decision and every input that produced it are
     # in hand, and pushed once at the end of it. Before this, tonight's decisions
     # — a cap hold, a -1 setpoint, a 1.02x pace hold, an unrated window — existed
@@ -19422,7 +19422,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print(f"  harness conversions pending relaunch ({len(_pending)}): "
               f"{', '.join(sorted(_pending))}", file=sys.stderr)
 
-    # THE CROSS-LANE RECOMMENDATION (aegis-6glmer, Stiwi 2026-09-04: "it should
+    # THE CROSS-LANE RECOMMENDATION (aegis-6glmer, the operator 2026-09-04: "it should
     # be easy for you to convert crew to claude and governor should recommend").
     #
     # Each lane's setpoint advisory above speaks only for its OWN budget, so a
@@ -19893,7 +19893,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                        label_item=label_item,
                                        rank_store=lambda: rank_store[0].prove_store())
         _fleet_sweep("role-ranking", _role_ranking_report)
-        # CEILING-HELD WORK MOVES TO CLAUDE (aegis-qbl, Stiwi 2026-10-14). A
+        # CEILING-HELD WORK MOVES TO CLAUDE (aegis-qbl, the operator 2026-10-14). A
         # fleet sweep: it reads the shared board and must run on one host only.
         _fleet_sweep("ceiling-transfer",
                      lambda: _ceiling_transfer_sweep(a, agents, rep, log=_log))

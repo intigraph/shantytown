@@ -273,7 +273,7 @@ def test_the_ratio_ships_with_its_own_arithmetic():
 
 
 def test_budget_balance_is_points_to_the_drain_ceiling():
-    """Stiwi's 'balance': what is still spendable before the drain stops us."""
+    """The operator's 'balance': what is still spendable before the drain stops us."""
     tiers = (gov_mod.Tier(at=90, action=gov_mod.DRAIN, window=gov_mod.SEVEN_DAY),)
     seen = _assess(policy=_policy(tiers=tiers,
                                   paces=(gov_mod.Pace(window=gov_mod.SEVEN_DAY,

@@ -1,6 +1,6 @@
 """harness — WHICH agent program a card runs, and everything that is specific to it.
 
-Stiwi, 2026-07-19: the agent harness should be mappable, *"like claude code"* —
+The operator, 2026-07-19: the agent harness should be mappable, *"like claude code"* —
 i.e. Claude Code is ONE harness, not the shape of the world. Until now it was the
 shape of the world in two separate places, and they were not next to each other:
 
@@ -369,7 +369,7 @@ class ClaudeHarness:
     # number and line count vary, so the marker is the stable prefix.
     stranded_markers = ("[Pasted text #",)
     # THE CLEAR COMMAND — what st types into a LIVE pane to empty its context
-    # without touching the process (aegis-3laza's successor, Stiwi 2026-09-21).
+    # without touching the process (aegis-3laza's successor, the operator 2026-09-21).
     #
     # The original module docstring says an agent cannot clear itself, and that
     # is still true and still the point: `/clear` is user-invoked, so the agent
@@ -404,7 +404,7 @@ class ClaudeHarness:
     def _remote_control(root=None) -> bool:
         """The deployment's explicit Remote Control posture.
 
-        Absent stays ``True`` for compatibility with Stiwi's 2026-07-19
+        Absent stays ``True`` for compatibility with the operator's 2026-07-19
         default-on decision.  A deployment can now record either posture under
         ``[env] SHANTY_REMOTE_CONTROL``; malformed values refuse the launch
         instead of silently exposing a session off-host or silently making it
@@ -430,14 +430,14 @@ class ClaudeHarness:
         # live and returns could-not-tell (2) for an agent that would be fine.
         # Live-fire confirmed (aegis-84z1): `claude --no-chrome` goes straight to
         # the ready UI, is_live True. This is the prod 0-path fix.
-        # Remote Control ON BY DEFAULT (Stiwi 2026-07-19). A fleet you cannot reach
+        # Remote Control ON BY DEFAULT (the operator 2026-07-19). A fleet you cannot reach
         # is a fleet you cannot run: this session sat unreachable for a day with an
         # unsubmitted prompt in its input line and no way to drive it from outside
         # (the gastown weaver stall). Naming the session after the agent is what
         # makes a 6-agent fleet addressable rather than a wall of anonymous panes.
         # Default, not opt-in — an agent you forgot to enable it on is exactly the
         # one you will need to reach.
-        # OPT-IN PER CARD (aegis-neffw, Stiwi asked for the capability). The
+        # OPT-IN PER CARD (aegis-neffw, the operator asked for the capability). The
         # DEFAULT stays --no-chrome, so every agent that does not ask for a
         # browser keeps the aegis-84z1 fix: flipping this globally re-breaks
         # `st agent new`'s liveness verify fleet-wide, which is the exact 0-path
@@ -1963,7 +1963,7 @@ def bypass_intact(card: Agent, screen: str, root=None) -> "bool | None":
 def resolve_fallback_model(card, root=None) -> str | None:
     """Where this card goes when its MODEL is out of budget, or None.
 
-    Stiwi, 2026-09-21: "we hit fable limits. we need to support this in st".
+    The operator, 2026-09-21: "we hit fable limits. we need to support this in st".
 
     A USAGE LIMIT IS NOT AN OUTAGE, and the whole feature turns on that. An
     expired login (aegis-arma) means nothing can run until a human logs in. A

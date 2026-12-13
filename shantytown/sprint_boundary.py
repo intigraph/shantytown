@@ -179,7 +179,7 @@ def produce(root, cfg, reg, tracker, event, *, digest=None, now=None) -> dict:
                 "Factual digest (tracker and job ledger, bounded; verify before quoting):\n"
                 f"{digest(lead)}\n\n"
                 "Write the lane section in plain language, to be read aloud: what shipped "
-                "(item IDs, PR or commit, before -> after, what Stiwi can now do); what slipped "
+                "(item IDs, PR or commit, before -> after, what the operator can now do); what slipped "
                 "or stalled and the measured cause; numbers (items closed, cycle time, rework, "
                 "review rounds, incidents); the lane's own improvement proposals. Put it on "
                 "this item as a comment, then close it. No implementation, PR, push, apply or "

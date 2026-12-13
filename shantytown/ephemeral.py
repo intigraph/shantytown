@@ -1350,7 +1350,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
 
 # --- pool management (aegis-za4f.3) --------------------------------------------
 #
-# Stiwi: "we'll need [queueing] and to be able to manage the ephemeral agent
+# The operator: "we'll need [queueing] and to be able to manage the ephemeral agent
 # pool." Before this the only way to resize the pool was editing max_agents in
 # shantytown.toml, and the only way to stop launches was max_agents = 0, which
 # REFUSES new work instead of holding it. ephemeral/pool.json is the
@@ -3334,7 +3334,7 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 
 
 #: The stored query that answers one repo's review policy (aegis-za4f.17.1,
-#: Stiwi 11-27 03:53Z: "configurable in quipu"). st holds no repo list: the
+#: the operator 11-27 03:53Z: "configurable in quipu"). st holds no repo list: the
 #: policy is a typed fact on the repo's node, and a change is a graph write.
 REVIEW_MODE_QUERY = "repo_review_mode"
 REVIEW_MODES = ("non-author", "none")

@@ -171,9 +171,9 @@ def test_a_vocabulary_kind_this_module_cannot_test_says_so():
 
 
 def test_prose_with_no_marker_never_guesses_a_condition():
-    """'Un-defer when Stiwi acts' names no testable thing. A guess here reports
+    """'Un-defer when the operator acts' names no testable thing. A guess here reports
     work as ready that is not, which is worse than the silence it replaces."""
-    rows = [_row(notes="Un-defer when Stiwi acts, or if a fifth copy is found.",
+    rows = [_row(notes="Un-defer when the operator acts, or if a fifth copy is found.",
                  defer_until=_iso(timedelta(days=-4)))]
     f = deferrals.evaluate(rows, NOW)[0]
     assert f.condition is None and f.lapsed_days == 4      # lapsed only
@@ -735,9 +735,9 @@ def test_recovered_read_resets_retry_budget(tmp_path):
 
 def test_approval_prose_cannot_be_overridden_by_closed_condition(tmp_path):
     for n, notes in enumerate([
-        'Needs Stiwi sign-off; resume_when: closed:X',
-        'Needs Stiwi sign-off\nresume_when: closed:X',
-        'resume_when: closed:X\nNeeds Stiwi sign-off',
+        'Needs the operator sign-off; resume_when: closed:X',
+        'Needs the operator sign-off\nresume_when: closed:X',
+        'resume_when: closed:X\nNeeds the operator sign-off',
     ]):
         h = MechanicalHarness(tmp_path / str(n), _row(notes=notes), is_closed=lambda _: True)
         h.alerter.sweep()
@@ -745,7 +745,7 @@ def test_approval_prose_cannot_be_overridden_by_closed_condition(tmp_path):
 
 
 def test_lapsed_date_with_prose_still_requires_judgment(tmp_path):
-    h = MechanicalHarness(tmp_path, _row(notes='Needs Stiwi sign-off',
+    h = MechanicalHarness(tmp_path, _row(notes='Needs the operator sign-off',
         defer_until=_iso(timedelta(days=-1))))
     h.alerter.sweep()
     assert not h.releases and len(h.sent) == 1

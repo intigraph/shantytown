@@ -1,4 +1,4 @@
-"""st fleet start — booting the town by MODE (Stiwi, owner-directed).
+"""st fleet start — booting the town by MODE (the operator, owner-directed).
 
 The property this whole command lives or dies on: it is IDEMPOTENT and
 DECLARATIVE. `already-up` is a SUCCESS, not a refusal, and a live agent is never
@@ -75,7 +75,7 @@ def _run(monkeypatch, root, argv, *, live=(), launch_rc=cli.OK, comes_up=True):
 # --- lite is the default, and lite is the administrator ---------------------
 
 def test_no_config_no_flags_starts_the_administrator_ALONE(tmp_path, monkeypatch, capsys):
-    """THE token-conservation floor, and the answer to Stiwi's first priority: one
+    """THE token-conservation floor, and the answer to the operator's first priority: one
     command brings up the one agent that can decide who else is needed."""
     root = _world(tmp_path, {"sattler": ADMIN, "arnold": LEAD, "billy": WORKER})
     rc, launched = _run(monkeypatch, root, [])

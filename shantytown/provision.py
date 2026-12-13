@@ -909,7 +909,7 @@ def _with_stale_hook(text: str, role: str, root) -> str:
 
 
 def _with_precompact_hook(text: str, role: str, root) -> str:
-    """Inject the PreCompact checkpoint (aegis-902vnu — Stiwi: "you should be
+    """Inject the PreCompact checkpoint (aegis-902vnu — the operator: "you should be
     handing off before compaction same with all st agents").
 
     HERE for the third time and the same measured reason: this consent file is

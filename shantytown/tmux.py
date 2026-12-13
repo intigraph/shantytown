@@ -1607,7 +1607,7 @@ class Tmux:
         """Replace the PROCESS in the session's pane, KEEPING the session.
 
         This is the difference between cycling an agent and evicting its
-        operator, and it is the whole of Stiwi's 2026-09-21 complaint: "it
+        operator, and it is the whole of the operator's 2026-09-21 complaint: "it
         kicked me out of claude code and i had to reattach". `kill_session`
         destroys the session, and destroying a session DETACHES every client
         attached to it — so the human watching an agent get cycled was dropped

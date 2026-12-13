@@ -150,7 +150,7 @@ def test_no_doc_advertises_a_command_the_cli_does_not_have():
 # --- the binary is `st`; `shanty` is somebody else's command -----------------
 
 def test_no_doc_tells_the_reader_to_run_shanty():
-    """`shanty` is Stiwi's tmux wrapper — a DIFFERENT program that is not us and
+    """`shanty` is the operator's tmux wrapper — a DIFFERENT program that is not us and
     is not on PATH here. Naming a command `shanty <cmd>` is not a typo; it sends
     the reader to another tool. vision.md may still MENTION shanty as a peer
     project; what it may not do is present it as our invocation.

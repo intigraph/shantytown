@@ -1,6 +1,6 @@
 """stop_policy rank 2a — the administrator's own P0 plate (aegis-c01c.1).
 
-Stiwi: "you keep stopping when there is much work to do". Measured: with the one
+The operator: "you keep stopping when there is much work to do". Measured: with the one
 crew member busy, Rule Zero allowed the administrator's stop over ~10 unstarted
 P0s, because it only ever looked at (free crew) x (unassigned ready work). Rank
 2a blocks when a READY P0 nobody is working on meets capacity to start it, and

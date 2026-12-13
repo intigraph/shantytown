@@ -1,6 +1,6 @@
 """quipu — identity from the graph. The source of truth.
 
-Stiwi: "quipu should be the source of truth." The hierarchy is a **query, not a
+The operator: "quipu should be the source of truth." The hierarchy is a **query, not a
 thing to store**: the graph holds `aegis:reports_to` edges, and role
 (worker / lead / administrator) is *derived* from the shape of those edges — it
 is a projection, never a stored field. See `docs/agent-card.md`.

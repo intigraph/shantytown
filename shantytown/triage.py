@@ -454,7 +454,7 @@ def input_state(screen: str) -> str:
     prompt line sat above SEVEN rows of padding, fell outside the raw 8-line
     window, and this returned ABSENT — which work_state reads as
     box-does-not-apply and falls through to IDLE. Twelve deliberately-typed,
-    never-submitted commands (bd ready, dispatch verdicts, a relayed Stiwi
+    never-submitted commands (bd ready, dispatch verdicts, a relayed the operator
     decision) printed `idle` that way in one coordination session, each needing
     a hand pane-capture to even find.
     """
@@ -539,7 +539,7 @@ SATURATED = "saturated"       # PAST THE 400k CYCLE THRESHOLD — looks free, is
                               # ~1M context limit: past it, an agent must
                               # checkpoint its state to its bead and /clear before
                               # taking a new task. Naming it "% of limit" was a lie
-                              # (Stiwi's correction) — 400k is not the ceiling.
+                              # (the operator's correction) — 400k is not the ceiling.
 AUTH_DEAD = "auth-dead"       # the runtime's LOGIN EXPIRED (aegis-arma). The UI is
                               # up, the box is empty, and every API call fails —
                               # measured 2026-07-22: an operator re-login left all
@@ -671,12 +671,12 @@ def work_state(screen: str, ui_up: bool, awaiting: bool = False,
 
 CTX_HINT = re.compile(r"/clear to save ([0-9.]+)k tokens")
 CONTEXT_HIGH_TOKENS_K = 400.0
-# The CYCLE THRESHOLD (Stiwi, aegis-h562): past this many k tokens, an agent must
+# The CYCLE THRESHOLD (the operator, aegis-h562): past this many k tokens, an agent must
 # checkpoint state to its bead and /clear BEFORE taking a new task. It is NOT the
 # context limit (~1M) — it is the point at which cycling is cheaper than carrying
 # on, so displaying depth as "% of limit" against 400k was a lie and was removed.
 CYCLE_THRESHOLD_K = 400.0
-# THE PRE-HANDOFF LINE (aegis-902vnu, Stiwi 2026-09-03: "you should be handing
+# THE PRE-HANDOFF LINE (aegis-902vnu, the operator 2026-09-03: "you should be handing
 # off before compaction same with all st agents"). One step BELOW the cycle line,
 # and it exists for the harness that has no PreCompact hook.
 #
@@ -714,7 +714,7 @@ def saturated(screen: str, limit_k: float = CYCLE_THRESHOLD_K) -> bool:
 
     Named for the DECISION it drives: past 400k the agent must checkpoint state to
     its bead and /clear before taking a new task — unconditional on relatedness
-    (Stiwi's rule). It is NOT a claim about the ~1M context limit. A deep agent
+    (the operator's rule). It is NOT a claim about the ~1M context limit. A deep agent
     does not just go slow: it loses earlier context, re-derives settled decisions,
     and misses constraints stated hundreds of thousands of tokens ago. Piling on
     produces worse output, not merely later output — so cycle first.
@@ -819,7 +819,7 @@ def triage(panes, target: str, new_work: str) -> Decision:
     # NUDGE never silently means "I couldn't see".
     tokens = context_tokens_k(screen)
     hi = context_high(screen)
-    # PAST THE CYCLE THRESHOLD -> CYCLE FIRST (Stiwi's rule, aegis-h562).
+    # PAST THE CYCLE THRESHOLD -> CYCLE FIRST (the operator's rule, aegis-h562).
     # UNCONDITIONAL on relatedness: past 400k, more work degrades the agent whether
     # or not it overlaps what it was doing, so there is no relatedness gate — an
     # earlier build gated on `unrelated` and a 687k agent handed RELATED work

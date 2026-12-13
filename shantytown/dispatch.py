@@ -726,7 +726,7 @@ class Dispatcher:
         tag = stores.hook_tag(self.tracker, agent.workspace) or ""
         if tag:
             text += f" — {tag}"
-        # GRAPH CONTEXT (aegis-x6yoq, Stiwi: "and when assigning work too").
+        # GRAPH CONTEXT (aegis-x6yoq, the operator: "and when assigning work too").
         # Named nodes ride the payload so the receiving agent starts from what the
         # graph already knows instead of re-deriving it — query-first, mechanized
         # at the moment work is handed over. Placed with the note, and for the same

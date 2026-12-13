@@ -30,7 +30,7 @@ and it defeats the throttle at exactly the moment the throttle is working.
 
 The fix is to remove the PUSH, not the escape hatch: `st go`'s refusal still
 offers the bump, because bd history records priority per revision so an inflation
-is auditable after the fact (ruled by Stiwi, who withdrew the decision that would
+is auditable after the fact (ruled by the operator, who withdrew the decision that would
 have reworded it). What this rank removes is the blocking hook demanding an action
 the governor forbids — nobody is herded toward the hatch, so a bump becomes a
 judgement someone made rather than one the mechanism extracted.
@@ -855,7 +855,7 @@ def run(root, me: str, **kw) -> int:
     payload = _drain_payload(root, me, kw)
     reason = verdict.reason if not payload else f"{verdict.reason}\n\n{payload}"
     # THE ROOT ENFORCES THIS RULE ON THE CREW AND HAD NO CHANNEL FOR ITSELF
-    # (aegis-902vnu item 3, Stiwi: "same with all st agents"). This block payload
+    # (aegis-902vnu item 3, the operator: "same with all st agents"). This block payload
     # is the one message a coordinator reads every turn, so it is where its own
     # depth belongs. Prepended, not appended — the drain below it is long, and a
     # handoff line at the bottom of a workflow digest is a line nobody reaches.

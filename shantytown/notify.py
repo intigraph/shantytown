@@ -109,7 +109,7 @@ def wake_recipient(reg, panes, worker: str, message: str, *, catalog=None) -> st
         return None
     # ATTRIBUTED (aegis-5vxmz). This lands in a coordinator's pane in the
     # imperative — "⚠ <worker> is BLOCKED and needs you" — at the same prompt
-    # the operator types at. Unsigned, it reads as Stiwi telling them to go look.
+    # the operator types at. Unsigned, it reads as the operator telling them to go look.
     try:
         panes.send(recipient.pane, attribute(message, ST_TEND))
     except PaneNotAgent:
@@ -238,7 +238,7 @@ def _cycle_message(*, restart=False) -> str:
     # lost if it never fires.
     #
     # SHORTENED and moved to handoff_text (aegis-x6yoq). This was ~110 words and
-    # fires on a timer; Stiwi's ask was to cut the recurring pane essays. The
+    # fires on a timer; the operator's ask was to cut the recurring pane essays. The
     # rationale above is preserved HERE, in the code, and for agents it now lives
     # in `st ops help handoff` — written once and read on demand, rather than
     # re-pushed into every pane every few minutes. A message that long is skimmed,

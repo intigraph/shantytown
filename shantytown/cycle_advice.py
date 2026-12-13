@@ -39,12 +39,12 @@ TTL_SCAN_RECORDS = 50
 class Policy:
     """[cycle_advice] in shantytown.toml. Every field has a default, so the table
     is optional. Automatic overlap is local; external judges remain optional."""
-    # THE FLOOR UNDER EVERYTHING (Stiwi: "there needs to be a configurable
+    # THE FLOOR UNDER EVERYTHING (the operator: "there needs to be a configurable
     # threshold where we always decide to just clear context"). At or above it the
     # answer is CYCLE and nobody is asked: `--json` says ask=false, so a caller
     # never ships a request judging a context nobody would keep anyway.
     always_cycle_above_k: int = 350
-    # What a caller is handed to judge from, bounded (Stiwi: "we dont want to
+    # What a caller is handed to judge from, bounded (the operator: "we dont want to
     # dump like 750k tokens on this request"). A judge that needs more asks for
     # it with --brief-chars, never past the max.
     brief_chars: int = 1500
