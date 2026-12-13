@@ -309,7 +309,7 @@ def test_tend_still_runs_file_jobs_without_a_jobs_graph(tmp_path, monkeypatch):
 
 
 def test_a_host_with_live_timed_files_can_keep_them_firing_while_it_migrates(tmp_path, capsys):
-    # vati was not measured when the refusal shipped: migrate first, then remove.
+    # alpha was not measured when the refusal shipped: migrate first, then remove.
     (tmp_path / "shantytown.toml").write_text('[jobs]\ntimed_files = "migrate"\n')
     _file(tmp_path, "podcast", '[trigger]\ncron = "17 9 * * 2"\n[action]\ninbox = "lex"\nmessage = "x"\n')
     loaded, errors = jobs.load(tmp_path)

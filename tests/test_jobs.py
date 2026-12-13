@@ -281,7 +281,7 @@ def test_a_host_scoped_job_runs_only_on_its_host(tmp_path):
     _write(tmp_path, "mac-only", 'host = "mac"\n[trigger]\nevery = "1h"\n'
                                  '[action]\ninbox = "h"\nmessage = "go"\n')
     calls = []
-    for host in ("vati", None):
+    for host in ("alpha", None):
         _runner(tmp_path, _Clock(1_000_000), host=host,
                 actions={"inbox": _recording_inbox(calls)}).sweep()
     assert calls == [], "ran on a host it was not scoped to (or on an undeclared one)"

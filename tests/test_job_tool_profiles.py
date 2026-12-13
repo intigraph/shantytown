@@ -605,7 +605,7 @@ def _opencode_job(tmp_path, monkeypatch, spec=None):
     base = tmp_path / "settings/opencode/worker/opencode.json"
     base.parent.mkdir(parents=True)
     bridge = (base.parent / PLUGIN_NAME).as_uri()
-    # The real shape (measured on vati, aegis-j550): the shared role file holds
+    # The real shape (measured on alpha, aegis-j550): the shared role file holds
     # no kit; provisioning writes this job's kit to the workspace .mcp.json.
     # A stale kit in the role file must never reach the job.
     base.write_text(json.dumps({
@@ -684,7 +684,7 @@ def test_opencode_profile_refuses_an_unprovisioned_selected_server(tmp_path, mon
 
 
 def test_opencode_preflight_compose_before_provisioning_does_not_refuse(tmp_path, monkeypatch):
-    # aegis-j550, vati 2026-11-27 eph-task-6a4351: st composes once BEFORE
+    # aegis-j550, alpha 2026-11-27 eph-task-6a4351: st composes once BEFORE
     # provisioning (pre-flight) and again at launch. With no workspace kit yet,
     # the job config gets an empty kit instead of refusing "not provisioned".
     rec, card, base, ws = _opencode_job(tmp_path, monkeypatch)
@@ -725,7 +725,7 @@ def test_opencode_profiled_provision_leaves_the_shared_role_file_alone(tmp_path,
 
 
 def test_opencode_profiled_job_verifies_against_its_kit_not_the_shared_role_file(tmp_path, monkeypatch):
-    # aegis-j550, measured on vati after #802: a manifest-provisioned opencode
+    # aegis-j550, measured on alpha after #802: a manifest-provisioned opencode
     # job refused "provisioned tooling failed verification: opencode-mcp(Quipu
     # drift)". Verification compared the kit with the SHARED role file, which
     # by design (#802) holds no kit; the job's kit is the workspace .mcp.json
@@ -794,7 +794,7 @@ def test_default_opencode_task_config_carries_no_quipu_server(tmp_path, monkeypa
     assert bridge_options(json.dumps(data))["mcp_servers"] == []
 
 
-# aegis-j550 ruling A: vati's operator [ephemeral.jobs.task] kit (za4f) outranks
+# aegis-j550 ruling A: alpha's operator [ephemeral.jobs.task] kit (za4f) outranks
 # the built-in opencode default, so the operator needs a per-harness override.
 _VATI_TASK = '''[ephemeral.jobs.task]
 mcp_servers = ["bobbin", "yupana", "quipu-read"]

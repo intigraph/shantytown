@@ -2,7 +2,7 @@
 
 A second host's tend (the Mac) read the shared board and pushed every fleet-wide
 nag to its OWN admin: the deferral sweep, governor advisories, stale-BLOCKED,
-deferred-but-unblocked. The vati tend already routes those to the coordinator.
+deferred-but-unblocked. The alpha tend already routes those to the coordinator.
 """
 import re
 from pathlib import Path
@@ -16,11 +16,11 @@ def _cfg(name, owner):
 
 
 def test_the_owner_host_runs_fleet_sweeps():
-    assert cli.runs_fleet_sweeps(_cfg("vati", "vati"))
+    assert cli.runs_fleet_sweeps(_cfg("alpha", "alpha"))
 
 
 def test_a_non_owner_host_does_not():
-    assert not cli.runs_fleet_sweeps(_cfg("macbookair-stiwi", "vati"))
+    assert not cli.runs_fleet_sweeps(_cfg("macbookair-stiwi", "alpha"))
 
 
 def test_a_single_host_with_no_declared_owner_still_runs_them():
