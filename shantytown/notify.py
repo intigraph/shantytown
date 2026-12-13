@@ -2061,12 +2061,17 @@ class DeferralAlerter:
 
         store_error = False
         try:
+            measured = ""
             if self._read is not None:
                 rows = self._read()
             else:
                 reader = getattr(backend(), "backstop_rows", None)
-                rows = (reader() if callable(reader) else backend().deferred()).exact()
-            self._log(f"deferral-sweep: store read complete candidates={len(rows)}")
+                answer = reader() if callable(reader) else backend().deferred()
+                rows = answer.exact()
+                # The phase timings that clear tracker-store belong next to the
+                # ones that raised it; a failed read already carries them.
+                measured = f" ({str(answer.how)[:240]})"
+            self._log(f"deferral-sweep: store read complete candidates={len(rows)}{measured}")
             from .frozen import eligible
             rows = eligible(rows, root=self._root, log=self._log)
         except Exception as e:                       # FAIL OPEN
