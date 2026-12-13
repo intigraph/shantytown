@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -362,25 +364,25 @@ def test_prime_disables_seeds_read_cache_writes(tmp_path, monkeypatch):
     assert result["status"] == "ok" and not touched
 
 
-@pytest.mark.parametrize('error', [PermissionError, ProcessLookupError])
-def test_completed_worker_cleanup_error_keeps_successful_cli_result(tmp_path, monkeypatch, capsys, error):
-    actual = subprocess.Popen
-    children = []
+@pytest.fixture
+def completed_worker(monkeypatch):
+    # Cleanup starts after a valid reply here. Interpreter startup racing the
+    # live deadline belongs to the separate real-process timeout tests.
+    reply = {"status": "absent", "summary": prime.empty_summary()}
+    worker = Mock(pid=12345, stdin=io.BytesIO(), stdout=io.BytesIO(json.dumps(reply).encode()))
+    worker.wait.return_value = 0
+    monkeypatch.setattr(prime.subprocess, "Popen", Mock(return_value=worker))
+    return worker
 
-    def launched(*args, **kwargs):
-        child = actual(*args, **kwargs)
-        children.append(child)
-        return child
 
-    def already_exited(group, sig):
-        assert group == children[0].pid
-        assert children[0].wait(timeout=1) == 0
-        # macOS reports EPERM for an exited/zombie-only group; Linux ESRCH.
-        raise error("worker group is already gone")
-
-    monkeypatch.setattr(prime.subprocess, 'Popen', launched)
-    monkeypatch.setattr(prime.os, 'killpg', already_exited)
-    assert cli.main(['--root', str(tmp_path / 'absent'), 'prime', '--json']) == 0
+@pytest.mark.parametrize("error", [PermissionError, ProcessLookupError])
+def test_completed_worker_cleanup_error_keeps_successful_cli_result(
+        tmp_path, monkeypatch, capsys, error, completed_worker):
+    # macOS reports EPERM for an exited/zombie-only group; Linux ESRCH.
+    killpg = Mock(side_effect=error("worker group is already gone"))
+    monkeypatch.setattr(prime.os, "killpg", killpg)
+    assert cli.main(["--root", str(tmp_path / "absent"), "prime", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert result['live']['status'] == 'absent'
-    assert children[0].poll() == 0
+    assert result["live"]["status"] == "absent"
+    killpg.assert_called_once_with(completed_worker.pid, prime.signal.SIGKILL)
+    completed_worker.wait.assert_called_once_with()
