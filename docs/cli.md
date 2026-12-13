@@ -970,7 +970,10 @@ identities through repository-scoped head-SHA lookup, bounded task pagination an
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
-status. The helper retains review, holds and serialization policy. This never
+status. Shantytown runs the helper with its Python interpreter, so a
+read-only script needs no executable bit. A nonzero exit leaves the outcome
+unconfirmed and requires inspection before retrying. The helper retains
+review, holds and serialization policy. This never
 arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
 exact-main CI verification remains a handoff.
 
