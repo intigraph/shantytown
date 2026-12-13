@@ -18607,6 +18607,25 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
+def _admission_denied_census(a, cfg, reg, panes):
+    """A busy launch lock must not also block the fleet owner's observations."""
+    if a.dry_run or not runs_fleet_sweeps(cfg):
+        return CANNOT_TELL
+    from .stranded_adapter import mode, sweep
+    try:
+        if mode() == 'off':
+            return CANNOT_TELL
+        with _measure_sweep('stranded-owner-census', enabled=True):
+            sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
+    except Exception as exc:
+        # The timer treats CANNOT_TELL as success. A missed publication must
+        # fail the unit, without leaking tracker errors or gateway addresses.
+        print(f'  admission held, census failed ({type(exc).__name__})', file=sys.stderr)
+        return REFUSED
+    print('  admission held, read-only census published', file=sys.stderr)
+    return CANNOT_TELL
+
+
 @_tend_read_scope
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
@@ -18949,7 +18968,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return CANNOT_TELL
+            return _admission_denied_census(a, cfg, reg, panes)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -18978,7 +18997,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return CANNOT_TELL
+        return _admission_denied_census(a, cfg, reg, panes)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:

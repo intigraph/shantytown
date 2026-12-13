@@ -71,7 +71,7 @@ def bindings(root, cards, panes, inbox, tracker, host, registry):
                 ensure_issue=ensure_issue, notify=notify, resolve_issue=resolve_issue)
 
 
-def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, dry_run=False):
+def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, dry_run=False, census_only=False):
     duties = Duties(root)
     if dry_run:
         if not duties.path.exists():
@@ -91,19 +91,23 @@ def sweep(root, cards, panes, inbox, tracker, host, registry, *, now, release, d
         duties.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_json_atomic(duties.root / 'report.json', dict(
             checked_at=now, complete=False, orphaned={}, unknown=1))
+        if census_only:
+            raise ValueError("duty inventory missing")
         publish(root, now=now)
         return []  # Existing item findings retain their established vocabulary.
     try:
         from .duty_discovery import refresh
-        refresh(root, host)
+        if not census_only:
+            refresh(root, host)
         result = duties.tick(**bindings(root, cards, panes, inbox, tracker, host, registry),
-                             now=now, release=release, host=host)
+                             now=now, release=release, host=host, census_only=census_only)
     except Exception:
         write_json_atomic(duties.root / 'report.json', dict(
             checked_at=now, complete=False, orphaned={}, unknown=1))
         raise
     finally:
-        publish(root, now=now)
+        if not census_only:
+            publish(root, now=now)
     return result
 
 
