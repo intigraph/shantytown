@@ -1038,6 +1038,12 @@ class Tmux:
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
             launch = _codex_framed_body(pane, text)
+            # Only startup bodies require the settled paste or nothing. A long
+            # ordinary body whose typed text Codex then takes out of the
+            # composer (into its queued follow-ups) ends the wait instead, and
+            # the checks after the key report what actually happened.
+            strict = _codex_launch_body(pane, text)
+            seen_typed = False
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
@@ -1061,12 +1067,15 @@ class Tmux:
                     # Compare only the composer, so unrelated chrome cannot
                     # keep a settled paste waiting forever. This authorizes
                     # the first key only, never a retry of clipped input.
+                    seen_typed = True
                     composer = triage.codex_composer(current) or current
                     stable_polls = stable_polls + 1 if composer == previous_composer else 0
                     previous_composer = composer
                     if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
                         break
                 else:
+                    if seen_typed and not strict:
+                        break
                     previous_composer = None
                     stable_polls = 0
             else:
