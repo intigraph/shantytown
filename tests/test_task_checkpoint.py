@@ -297,7 +297,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         head = git(ws, 'rev-parse', 'HEAD')
     base = rec['worktree_base_sha']
     branch = f"wt/{rec['name']}"
-    rec.update(item=item, forge=forge)
+    rec.update(item=item, forge=forge, administrator='admin', harness='claude')
     eph.write(root, rec)
     calls, writes, pushes = [], [], []
     visible = fault in ('base', 'changed', 'existing')
@@ -381,14 +381,18 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     else:
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
-    monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    # The real notify runs: the item comment is half of the unfinished-ending
+    # contract, and a stubbed notify could not show it dropping the branch.
+    comments = []
     def publish():
         if ending:
             # Non-DONE endings keep the WIP draft; the DONE rows finalize it.
             verdict = 'done' if done else 'blocked'
             result, _ = eph.finish(root, rec['name'], verdict, SUMMARY if done else '', 'report',
-                                   persist_event=lambda *a: None, comment=lambda *a: None,
+                                   persist_event=lambda **kw: None,
+                                   comment=lambda item, text: comments.append((item, text)),
                                    schedule_teardown=lambda *a: None, now=2)
+            assert [c[0] for c in comments] == [item]
             assert result['result']['verdict'] == verdict
             if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
                 assert result['end_publication']['state'] == ('published' if done else 'pushed'), result['end_publication']
@@ -417,6 +421,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             else:
                 assert outcome == {'state': 'pushed', 'head': head, 'branch': branch}, outcome
                 assert 'pr' not in result or not result['pr']
+                # The item comment is where the next reader finds the work.
+                assert f"pushed {branch} at {head}; no PR until done" in comments[0][1]
         elif refused:
             with pytest.raises((p.Refused, eph.Refused, OSError)):
                 publish()
