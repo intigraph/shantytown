@@ -526,6 +526,25 @@ def find_administrator(registry: Registry) -> str | None:
     return find_role_recipient(registry, "administrator", stacked=False)
 
 
+class AmbiguousRole(LookupError):
+    """More than one card holds a role that must have exactly one holder."""
+
+
+def sole_role_holder(registry: Registry, role: str, *, host: str | None = None) -> str | None:
+    """The ONE card whose tree position is `role`, or None when no card holds it.
+
+    Unlike find_role_recipient this never picks the first match: two holders
+    (say one card per host) raise AmbiguousRole naming them. With `host`, only
+    cards on that host or with no host count, so each host's own holder wins.
+    """
+    names = sorted(a.name for a in registry.all().exact()
+                   if a.role == role and (host is None or getattr(a, "host", None) in (None, host)))
+    if len(names) > 1:
+        raise AmbiguousRole(f"{len(names)} cards hold role {role!r}: {', '.join(names)}; "
+                            f"refusing to pick one")
+    return names[0] if names else None
+
+
 def find_role_recipient(registry: Registry, role: str, *, stacked: bool = True) -> str | None:
     """The single recipient for `role`, first matching card in registry order.
 

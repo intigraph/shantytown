@@ -1944,6 +1944,33 @@ def _blocked_kind(detail: dict) -> tuple[str, list[str]]:
     return ("work", open_ids) if open_ids else ("human", [])
 
 
+# Today's second hop, kept only until the deployment declares
+# [escalation] human_proxy (aegis-oo2); its absence is logged every pass.
+LEGACY_HUMAN_PROXY = "hammond"
+
+
+def backstop_administrator(root, reg):
+    """The sole card holding the administrator role on this host. Two holders
+    raise AmbiguousRole inside the sweep's guarded block, so nothing is
+    delivered and the ledger is retained."""
+    from .deployment import local_host
+    from .tier import sole_role_holder
+    return sole_role_holder(reg, "administrator", host=local_host(root))
+
+
+def backstop_human_proxy(root, log):
+    """The configured second hop. A missing [escalation] human_proxy keeps
+    today's hop and says so each time it is used."""
+    from .config import load_or_default
+    cfg, _err = load_or_default(root)
+    proxy = cfg.escalation_human_proxy
+    if proxy is None:
+        log(f"gate-backstop: [escalation] human_proxy is not configured; "
+            f"using the legacy default {LEGACY_HUMAN_PROXY!r}")
+        proxy = LEGACY_HUMAN_PROXY
+    return proxy
+
+
 class DeferralAlerter:
     """Record lapsed/met deferrals; interrupt for urgent or unreadable findings.
 
@@ -2070,8 +2097,9 @@ class DeferralAlerter:
 
         from .gate_backstop import Backstop
         delivery_errors = {}
+        administrator = human_proxy = None
         def deliver_backstop(recipient, text):
-            if recipient == "sattler":
+            if recipient == administrator:
                 return self._push(self._reg, self._panes, text)
             try:
                 card = self._reg.get(recipient)
@@ -2083,8 +2111,14 @@ class DeferralAlerter:
                 delivery_errors[recipient] = type(error).__name__[:64]
                 return None
         try:
+            def resolve_administrator():
+                nonlocal administrator
+                administrator = backstop_administrator(self._root, self._reg)
+                return administrator
             backstop_reported = ([] if store_error else Backstop(
-                self._root, now, deliver_backstop, self._log).run(
+                self._root, now, deliver_backstop, self._log,
+                administrator=resolve_administrator,
+                human_proxy=lambda: backstop_human_proxy(self._root, self._log)).run(
                     rows, show if self._show is not None else lambda identifier: backend().gate_detail(identifier),
                     lookup_many=None if self._show is not None else lambda identifiers: backend().gate_details(identifiers)))
         except Exception as exc:

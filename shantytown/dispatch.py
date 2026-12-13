@@ -1113,9 +1113,11 @@ class Dispatcher:
             if gate_target.id != active.arg:
                 raise DeferRefused("gate lookup returned a different target ID")
             try:
-                inherited_priority = validate_gate(item, gate_target, dependency_reason,
-                                                   sattler_reason, gate_authority)
-            except ValueError as exc:
+                from .tier import sole_role_holder
+                inherited_priority = validate_gate(
+                    item, gate_target, dependency_reason, sattler_reason, gate_authority,
+                    administrator=lambda: sole_role_holder(self.registry, "administrator"))
+            except (ValueError, LookupError) as exc:
                 raise DeferRefused(str(exc)) from exc
             reason += "\ndependency_reason: " + dependency_reason.strip()
             own_scope, target_scope = scope(item.notes or ""), scope(gate_target.notes or "")
