@@ -789,12 +789,17 @@ def push_to_admin(reg, panes, message: str) -> str | None:
     part of the failure mode and would otherwise have to remember to sweep.
     Returns the admin name on a delivered push, None when there is no admin or its
     pane is unreachable (a failed push stays pending, never a silent success)."""
-    from .tier import _find_administrator
-    admin = _find_administrator(reg)
-    if not admin:
+    return push_to_role(reg, panes, message, role="administrator")
+
+
+def push_to_role(reg, panes, message: str, *, role: str) -> str | None:
+    """A failed delivery stays pending for the selected role alone."""
+    from .tier import find_role_recipient
+    recipient = find_role_recipient(reg, role)
+    if not recipient:
         return None
     try:
-        card = reg.get(admin)
+        card = reg.get(recipient)
     except LookupError:
         return None
     if not card.pane or not panes.exists(card.pane):
@@ -803,7 +808,7 @@ def push_to_admin(reg, panes, message: str) -> str | None:
         panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
     except PaneNotAgent:
         return None
-    return admin
+    return recipient
 
 
 class IdleFleetAlerter:

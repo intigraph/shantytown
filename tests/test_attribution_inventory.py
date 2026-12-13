@@ -59,9 +59,11 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         ATTRIBUTED_HERE,
         "cycle prompt + haul feed/handoff into an agent's own pane. The chokepoint "
         "for those message composers, so a NEW tend message is signed by default."),
-    ("notify.py", "push_to_admin"): (
+    ("notify.py", "push_to_role"): (
         ATTRIBUTED_HERE,
-        "idle-fleet, blocked-stale and stalled escalations into the admin's pane."),
+        "idle-fleet, blocked-stale and stalled escalations into the admin's pane "
+        "(push_to_admin delegates here), and new-seed/unranked notices into the "
+        "[triage] recipient's pane."),
     ("notify.py", "deliver_backstop"): (
         ATTRIBUTED_HERE,
         "Steve-ask escalation to Hammond from the existing tend pass; "

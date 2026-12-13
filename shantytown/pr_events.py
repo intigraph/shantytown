@@ -69,15 +69,14 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# fh6 attribution: the Chaski condition a PR event's job is recorded under.
-# Only conditions listed here are attributed; other PR jobs keep no source.
-# Every TRIAGE reason is a PR-lifecycle condition (aegis-ym0): without a source
-# its launch read in the ledger as an operator hand-spawn (recruit None,
-# request_id None), and quipu#1623's merge-queue triage loop was blamed on a
-# lead. Derived from JOB_REASONS so a new triage reason cannot go unattributed.
-RECRUIT_SOURCES = {("task", "ci-red"): "chaski:pr-ci-red",
-                   **{("triage", reason): "chaski:" + (reason if reason.startswith("pr-") else "pr-" + reason)
-                      for reason in JOB_REASONS["triage"]}}
+# Without a source, automated triage looks like a manual launch in the ledger.
+RECRUIT_SOURCES = {
+    ("task", "ci-red"): "chaski:pr-ci-red",
+    **{
+        ("triage", reason): f"chaski:pr-{reason.removeprefix('pr-')}"
+        for reason in JOB_REASONS["triage"]
+    },
+}
 MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
 

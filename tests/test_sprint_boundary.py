@@ -36,8 +36,7 @@ def reading(pct, reset=RESET):
 
 
 def labels(item):
-    # FilesTracker keeps the comma string the real create receives.
-    return "".join(item.labels).split(",")
+    return list(item.labels)
 
 
 def step(tmp_path, cfg, reg, tracker, pct, reset=RESET):
