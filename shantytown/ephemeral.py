@@ -2765,12 +2765,19 @@ def prompt(rec: dict) -> str:
     if rec['job'] == 'task' and rec.get('task_publish_first', True):
         metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
                      "`" + validation_command() + " --focused -- <focused test command>`. "
-                     "A passing check publishes a draft immediately through --publish; continue broad "
-                     "validation on later commits without --focused and reuse that draft; never create a second PR. Continue broad "
-                     "validation afterward as CI. A draft checkpoint preserves unfinished work and "
-                     "does not claim broad validation passed. Keep the PR draft until validation is complete. "
-                     "On every ending the controller attempts a source WIP commit and draft publication; "
-                     "refused or uncertain writes remain unpublished in the ledger.")
+                     "A passing check pushes your job branch immediately through --publish; it opens no PR. "
+                     "Continue broad validation on later commits without --focused; each --publish pushes "
+                     "the same branch. The PR opens only when you report done, titled from your own "
+                     "conventional commit and described by your summary; never open a PR yourself. "
+                     "On every ending the controller commits unfinished source and pushes the branch; "
+                     "the result comment on the item names the branch and head, and the next job for the "
+                     "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
+    if rec.get("resume_branch"):
+        saved = rec["resume_branch"]
+        metadata += (f"\nResume unfinished work: job {rec.get('resumed_from', 'a previous job')} pushed "
+                     f"branch {saved['branch']} at {saved['head']}. Fetch it "
+                     f"(`git fetch origin {saved['branch']}`), verify that head, merge it into your "
+                     "branch, rerun focused checks and continue from there instead of redoing it.")
     if rec.get("resume_repair"):
         saved = rec["resume_repair"]
         metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "

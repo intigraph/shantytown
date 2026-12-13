@@ -5469,6 +5469,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 result = task_publication.publish(rec, a.head, gh=_publication_api(rec))
             title = getattr(a, "pr_title", None)
             body_file = getattr(a, "pr_body_file", None)
+            if not result.get("pr"):
+                # aegis-b3d9: unfinished work is a pushed branch, not a PR. The
+                # PR opens when the job ends DONE, titled from its own commit.
+                if title is not None or body_file is not None:
+                    result["metadata_deferred"] = "no PR yet; it opens when this job reports done"
+                print(json.dumps(result))
+                return OK
             if title is not None or body_file is not None:
                 from .task_checkpoint import update_metadata
                 body = None

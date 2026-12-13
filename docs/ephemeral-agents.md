@@ -2815,17 +2815,19 @@ declared sources leave publication unpublished with its reason retained.
 With `[ephemeral] task_publish_first = true` (the default), commit the focused
 change and run `python -m shantytown.job_validation --focused -- <test command>`.
 Passing checks immediately invoke the job's identity-bound `--publish --head`
-path. A new task opens a draft PR; an existing PR receives a normal fast-forward
-update through its publication binding. Broad validation continues afterward;
-a draft is preservation evidence, not proof that broad checks passed.
-New drafts require the concrete item from the job record before any publication
-write. Focused and ending publication retain the native forge adapter: GitHub
+path. A new task pushes its own `wt/<job>` branch and opens no pull request; an
+existing PR receives a normal fast-forward update through its publication binding.
+Broad validation continues afterward; a pushed branch is preservation evidence,
+not proof that broad checks passed. Unfinished work is never a public PR
+(aegis-b3d9): the PR opens only when the job reports `done`. Branch checkpoints
+require the concrete item from the job record, a matching origin and a clean
+public-text scan of every new commit before any push. Focused and ending publication retain the native forge adapter: GitHub
 missing-branch responses use the guarded first-push flow, and Forgejo retains
 its declared origin aliases, branch lookup and draft read-back checks.
 
 All task endings, including timeouts, turn limits, holds and blocked reports,
-attempt a WIP source commit and draft publication before result recording and
-teardown. Launcher files and scratch are excluded; staged launcher files and
+attempt a WIP source commit and a branch push before result recording and
+teardown; the result comment names the branch and head. Launcher files and scratch are excluded; staged launcher files and
 uncommitted instruction changes refuse the automatic commit. Hooks, metadata
 checks, origin checks and publication leases still apply. A prior publication
 refusal is never retried through recovery. Failed or uncertain attempts retain
@@ -2841,18 +2843,18 @@ inventing a title. The body is the result summary. Instead of refusing, the publ
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
-title and body updates are sanitized the same way. The checkpoint placeholder title,
-`chore(task): preserve source progress`, itself passes the PR title lint, so an
-unfinished draft does not fail CI on its title. A new PR is created ready
-for review; an existing job PR (including one already published at this head) has
+title and body updates are sanitized the same way. A new PR is created ready
+for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
 its title and body replaced and is marked ready for review, then read back. On
 GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows
 must listen on both so CI runs on the final title. On Forgejo the final title has
-no `WIP:` prefix. Blocked, partial and interrupted endings keep the WIP draft and
-its placeholder body. A finalized ending records `final: true` on `end_publication`.
+no `WIP:` prefix. Blocked, partial and interrupted endings without a PR record
+`end_publication` state `pushed` with the branch and head; a PR that already exists
+(adopted or explicit) keeps its WIP placeholder. A finalized ending records `final: true` on `end_publication`.
 
 A respawn selects the latest verified publication for the same item, repository
-and forge, then admission re-reads the PR and leases its current head. An explicit
+and forge. A PR is adopted, and admission re-reads it and leases its current head;
+a branch-only checkpoint is named in the new job's prompt to fetch, verify and merge. An explicit
 PR takes precedence. Closed or moved bindings remain subject to admission gates.
 The next twenty task endings must be inspected to measure the operational
 target of zero local-only endings; fixtures alone cannot establish that result.
