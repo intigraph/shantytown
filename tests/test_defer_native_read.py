@@ -198,3 +198,30 @@ def test_gate_lost_during_marker_repair_is_unconfirmed(tmp_path, monkeypatch):
     with pytest.raises(DeferUnconfirmed, match="changed during deferral"):
         defer(tmp_path, tracker)
     assert not any(call[0] == "blockers" for call in tracker.calls)
+
+
+@pytest.mark.parametrize("owned", [True, False])
+@pytest.mark.parametrize("record", [
+    {"state": None}, {"state": "unknown"}, {"state": "unexpected"},
+    {"state": []}, {}, None,
+])
+def test_indeterminate_gate_stops_redefer_before_writes(tmp_path, monkeypatch, owned, record):
+    tracker = native(monkeypatch)
+    if owned:
+        defer(tmp_path, tracker)
+    tracker.row["gates"]["gates"].append(record)
+    tracker.calls.clear()
+    tracker.writes.clear()
+
+    with pytest.raises(DeferUnconfirmed, match="external gate UNKNOWN"):
+        dispatcher(tmp_path, tracker).defer(
+            "item-1", "external", "provider response", until="2099-01-02")
+    assert not tracker.writes
+    assert all(call[0] == "show" for call in tracker.calls)
+
+
+def test_lapsed_gate_allows_new_deferral(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    tracker.row["gates"]["gates"].append({"state": "lapsed"})
+    assert not defer(tmp_path, tracker).noop
+    assert [call[1] for call in tracker.calls if call[0] == "blockers"] == ["gate"]

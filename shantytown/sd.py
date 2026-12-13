@@ -174,7 +174,14 @@ class SdTracker(BrTracker):
         ledger = row["gates"]
         if row["id"] != item_id or ledger["status"] != "exact" or not isinstance(ledger["gates"], list):
             raise RuntimeError("external gate read incomplete")
-        active = [g for g in ledger["gates"] if g["state"] == "active"]
+        active = []
+        for gate in ledger["gates"]:
+            # Even an exact ledger can report "unknown" without a live clock.
+            state = gate.get("state") if isinstance(gate, dict) else None
+            if state == "active":
+                active.append(gate)
+            elif state != "lapsed":
+                raise RuntimeError("external gate state indeterminate")
         if not active:
             return None
         if len(active) != 1 or not active[0]["reason"].startswith("st work defer external: "):
