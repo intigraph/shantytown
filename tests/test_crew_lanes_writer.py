@@ -120,6 +120,9 @@ def test_an_unreadable_existing_set_refuses_before_any_write():
 from shantytown.quipu import QuipuRegistry, QuipuUnreachable, QuipuQueryRejected, QuipuNotQuipu
 
 
+TEST_NS = "http://lanes.test/ontology/"
+
+
 class FakeRegistry(QuipuRegistry):
     """The real _query_answer over a scripted _query: truncation is quipu's flag."""
     rows: list = []
@@ -128,7 +131,7 @@ class FakeRegistry(QuipuRegistry):
     seen: list = []
 
     def __init__(self, *a, **k):
-        self.server, self.onto, self.timeout = "http://quipu.test", cl.NS, 1
+        self.server, self.onto, self.timeout = "http://quipu.test", TEST_NS, 1
 
     def _query(self, sparql):
         FakeRegistry.seen.append(sparql)
@@ -139,9 +142,14 @@ class FakeRegistry(QuipuRegistry):
 
 
 @pytest.fixture
-def cli(monkeypatch, tmp_path):
+def cli(monkeypatch, tmp_path, request):
+    request_finalizers = []
+    request.addfinalizer(lambda: [f() for f in request_finalizers])
     from shantytown import quipu
     monkeypatch.setattr(quipu, "QuipuRegistry", FakeRegistry)
+    # Fixture rows are built under the namespace the CLI will bind.
+    previous = cl.configure(TEST_NS)
+    request_finalizers.append(lambda: cl.configure(previous["NS"]))
     FakeRegistry.rows, FakeRegistry.truncated, FakeRegistry.error, FakeRegistry.seen = [], False, None, []
     projected = []
     monkeypatch.setattr(cl, "_adapter_project", lambda task, graph: projected.append)
@@ -258,3 +266,39 @@ def test_check_with_a_bad_graph_is_a_usage_error(cli, capsys):
     assert cl.main(["check", "--graph", "not an iri"]) == 2
     out = capsys.readouterr().out
     assert out.startswith("usage:") and "UNKNOWN" not in out
+
+
+# aegis-oo2: the namespace is the deployment's, never a literal in source.
+# The deployed value must stay byte-identical to the previous literal.
+PREVIOUS_LITERAL = "http://aegis.gastown.local/ontology/"
+
+
+def test_the_previous_literal_renders_byte_identical_lanes():
+    previous = cl.configure(PREVIOUS_LITERAL)
+    try:
+        lane = cl.Lane.from_dict({"name": "Ops", "selector": "lane:ops", "lead": "lead-a", "epic": "item-1",
+                                  "band": "normal", "share": "0.25", "source": "src-1"})
+        assert lane.iri == "http://aegis.gastown.local/ontology/crew-lane-ops"
+        assert cl.LANE_TRIPLES.startswith(
+            "SELECT ?lane ?p ?o WHERE { ?lane a <http://aegis.gastown.local/ontology/CrewLane> ; ?p ?o . ")
+        assert "<http://aegis.gastown.local/ontology/laneLead> <http://aegis.gastown.local/ontology/lead-a>" in cl.to_turtle([lane])
+    finally:
+        cl.configure(previous["NS"])
+
+
+def test_main_binds_the_registry_namespace_and_restores_it(cli):
+    before = cl.NS
+    assert cl.main(["check"]) in (0, 3)
+    assert any(TEST_NS + "CrewLane" in q for q in FakeRegistry.seen)
+    assert cl.NS == before
+
+
+def test_an_unconfigured_namespace_refuses(monkeypatch, capsys):
+    from shantytown.quipu import DEFAULT_ONTO
+
+    class Unconfigured(FakeRegistry):
+        def __init__(self, *a, **k):
+            self.server, self.onto, self.timeout = "http://quipu.test", DEFAULT_ONTO, 1
+    monkeypatch.setattr("shantytown.quipu.QuipuRegistry", Unconfigured)
+    assert cl.main(["check"]) == 2
+    assert "not configured" in capsys.readouterr().out
