@@ -1506,7 +1506,7 @@ event-triggered review with durable receipt and latency measurement.
 `shantytown.recruitment-request/v1` envelope offline. Its fixed fields admit
 only review launch or review stop; merge, arbitrary argv, environment, paths
 and request-supplied keys are refused. Ed25519 verification uses the declared runtime dependency
-`cryptography>=46,<47` and still refuses if it is unavailable. Source metadata
+`cryptography>=50.0.0,<51` and still refuses if it is unavailable. Source metadata
 does not prove that an installed controller has the dependency or a key binding.
 
 Authenticated requests expire within 120 seconds. A durable unique nonce is
