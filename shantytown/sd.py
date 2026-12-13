@@ -83,9 +83,13 @@ SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
 
 # sd's exit code for a read that could not start (ErrorKind::Busy).
 SD_EXIT_BUSY = 9
-# TRANSITIONAL: sd before the BUSY kind (0.39 .. 0.42.0) exits 1 for a shed
-# read, recognisable only by this wording. Remove once every host runs an sd
-# that exits 9 for it.
+# TRANSITIONAL: sd before the BUSY kind (seeds-ai 0.39 .. 0.42.0) exits 1
+# for a shed read, recognisable only by this busy wording. It matches ONLY that
+# wording, never a plain timeout ("answered HTTP 408"), which keeps the
+# compatibility fallback.
+# REMOVE WHEN: seeds-ai 0.42.1 or later (shed read = exit 9 / BUSY) is
+# installed on every host that runs st. Then delete this pattern and its
+# clause in _sd_busy, and the legacy-wording cases in the tests.
 _LEGACY_BUSY = re.compile(r'\bis busy \(HTTP (?:408|429|503)\)')
 
 

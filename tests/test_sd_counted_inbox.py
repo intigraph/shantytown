@@ -233,3 +233,36 @@ def test_a_busy_inbox_read_stops_the_unread_view_before_any_wider_read():
     with pytest.raises(RuntimeError, match='not widening'):
         box._unread_parts('aegis/crew/reader')
     assert wider == [] and len(calls) == 2
+
+
+@pytest.mark.parametrize('stderr', [
+    'quipu /query answered HTTP 408: query timeout',
+    'quipu query timed out: quipu /query answered HTTP 408: {}',
+    'HTTP 408 query timeout',
+    'the store is busy but this is not an sd busy answer',
+])
+def test_the_transitional_busy_match_never_takes_a_plain_timeout(stderr):
+    from shantytown.sd import _sd_busy
+    assert not _sd_busy(SimpleNamespace(returncode=1, stdout='', stderr=stderr))
+
+
+def test_a_busy_read_leaves_the_status_bar_count_unknown_not_zero(tmp_path, monkeypatch, capsys):
+    """`st inbox --count` on a busy quipu: exit CANNOT_TELL, nothing on stdout
+    (a parser must not read 0), and nothing cached."""
+    import argparse
+    from shantytown import cli, inbox_count_cache
+    monkeypatch.setenv('ST_INBOX_COUNT_TTL', '180')
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    trk, calls = tracker([ok({}), SimpleNamespace(returncode=9, stdout='', stderr=BUSY_408)])
+    trk.inbox_snapshot = trk.counted_inbox_snapshot = None
+    box = object.__new__(MessageGraphInbox)
+    box._tracker = trk
+    box._legacy_read = False
+    box._window_unread = lambda me: pytest.fail('busy must not widen')
+    monkeypatch.setattr(cli, '_inbox', lambda *a, **kw: box)
+    args = argparse.Namespace(count=True, read=False, read_id=[], dry_run=False)
+    assert cli._inbox_read(args, 'reader') == cli.CANNOT_TELL
+    out = capsys.readouterr()
+    assert out.out == '' and 'busy' in out.err
+    assert inbox_count_cache.get('reader') is None
+    assert len(calls) == 2
