@@ -292,3 +292,57 @@ def test_new_notice_uses_current_lane_and_directive_evidence(tmp_path):
     assert 'directive YES: label:stiwi-directive' in text
     assert 'board lane next; team lane:ops' in text
     assert 'st work item update aegis-d --lane next' in text
+
+
+def test_triage_routes_both_notices_and_retries_without_admin_fallback(tmp_path):
+    from unittest.mock import Mock
+    from shantytown.config import TomlRegistry
+
+    path = tmp_path / "shantytown.toml"
+    crew = """
+[roles.planner]
+[crew.dispatch]
+role = "administrator"
+pane = "dispatch"
+[crew.intake]
+role = "planner"
+pane = "intake"
+"""
+    path.write_text(crew + '[triage]\nrecipient_role = "planner"\n')
+    panes = Mock()
+    panes.exists.side_effect = lambda pane: pane == "dispatch"
+    board = list(EXISTING)
+    now = T0
+    notifier = NewSeedNotifier(tmp_path, TomlRegistry(tmp_path), panes,
+                               rows=lambda: board, now=lambda: now,
+                               directive_reader=lambda root: {})
+    assert notifier.sweep() == []
+    board.append(_row("sample-3", "Review incoming work", now, lane=None))
+    assert notifier.sweep() == []
+    now += timedelta(seconds=seed_notify.WINDOW + 1)
+    assert notifier.sweep() == []
+    panes.send.assert_not_called()
+
+    panes.exists.side_effect = None
+    panes.exists.return_value = True
+    assert notifier.sweep() == ["sample-3"]
+    reminders, batch = panes.send.call_args_list
+    assert reminders.args[0] == batch.args[0] == "intake"
+    assert "UNRANKED SEEDS" in reminders.args[1]
+    assert "NEW SEEDS" in batch.args[1] and "sample-3" in batch.args[1]
+
+    path.write_text(crew)
+    panes.send.reset_mock()
+    assert notifier.sweep() == []
+    panes.send.assert_called_once()
+    assert panes.send.call_args.args[0] == "dispatch"
+
+
+def test_invalid_triage_config_never_defaults_to_admin(tmp_path):
+    import pytest
+    from shantytown.config import ConfigError, load
+
+    for entry in ('recipient_role = "typo"', 'recipient_role = []', 'recipient = "lead"'):
+        (tmp_path / "shantytown.toml").write_text("[triage]\n" + entry)
+        with pytest.raises(ConfigError, match="triage"):
+            load(tmp_path)

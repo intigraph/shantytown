@@ -306,6 +306,7 @@ class Config:
     mode: str = DEFAULT_MODE
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
+    triage_recipient_role: str = "administrator"
     admin_wake_budget: AdminWakeBudget = field(default_factory=AdminWakeBudget)
     fleet: Fleet = field(default_factory=Fleet)
     # [crew.<name>] — identity declared IN THIS FILE (GitHub #11). Empty means the
@@ -514,7 +515,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+_TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
@@ -586,6 +587,13 @@ def _resolve(data: dict, path: Path) -> Config:
     # against what `[roles.*]` declares (GitHub #37). No ordering hazard: both
     # tables come out of the same already-parsed `data`.
     declared_roles = _roles(path, _table(path, data, "roles"))
+    from .tier import VALID_ROLES
+    triage = _table(path, data, "triage")
+    _refuse_unknown(path, "triage", triage, {"recipient_role"})
+    recipient = triage.get("recipient_role", "administrator")
+    if (not isinstance(recipient, str) or not recipient.strip()
+            or recipient not in set(VALID_ROLES) | set(declared_roles)):
+        raise ConfigError(f"{path}: [triage] recipient_role must be a built-in or declared role")
     harness_default, harness_by_role, harness_required_by_role = _harness(
         path, _table(path, data, "harness"), declared=set(declared_roles))
     (model_default, model_by_role,
@@ -673,6 +681,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   model_fallback=model_fallback,
                   model_fallback_by_role=model_fallback_by_role,
                   hibernate=_hibernate(path, _table(path, data, "hibernate")),
+                  triage_recipient_role=recipient,
                   admin_wake_budget=_admin_wake_budget(path, _table(path, data, "admin_wake_budget")),
                   fleet=_fleet(path, _table(path, data, "fleet")),
                   crew=_crew(path, _table(path, data, "crew"),

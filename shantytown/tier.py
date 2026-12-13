@@ -523,10 +523,12 @@ def find_administrator(registry: Registry) -> str | None:
     the router it describes is worse than no diagnostic (aegis-j1dzp). One
     function, so the claim and the behaviour cannot drift apart.
     """
-    for a in registry.all().exact():
-        if a.role == "administrator":
-            return a.name
-    return None
+    return find_role_recipient(registry, "administrator")
+
+
+def find_role_recipient(registry: Registry, role: str) -> str | None:
+    """Use the first matching card in registry order for a single recipient."""
+    return next((a.name for a in registry.all().exact() if a.role == role), None)
 
 
 # The old private name, kept because this module's own call sites are not the
