@@ -55,15 +55,19 @@ def test_four_lanes_with_all_fields_and_provenance():
     assert all(row.source == A['om-20261202T052808Z-d7db7a99ff9659e9'] for row in rows)
 
 
-def test_duplicate_selector_is_refused():
-    graph = lanes()
-    graph.set((A['crew-lane-extras'], A.laneSelectorLabel, Literal("lane:ops")))
-    assert not conforms(graph)
+def test_the_shape_is_core_only_and_loadable_by_quipu():
+    # Quipu refuses these predicates at registry load (SHACL-SPARQL and
+    # computed defaults); one of them would refuse the whole set.
+    shapes = Graph().parse(ROOT / "docs/knowledge/crew-lane.shapes.ttl")
+    refused = {SH.sparql, SH.select, SH.ask, SH.defaultValue, SH.values, SH.condition}
+    assert not {p for _, p, _ in shapes} & refused
 
 
-def test_combined_share_above_one_is_refused():
+def test_a_lane_iri_off_the_selector_form_is_refused_by_the_shape():
     graph = lanes()
-    graph.set((A['crew-lane-extras'], A.minCapacityShare, Literal("0.36", datatype=XSD.decimal)))
+    for p, o in list(graph.predicate_objects(A['crew-lane-ops'])):
+        graph.add((A['ops-lane'], p, o))
+    graph.remove((A['crew-lane-ops'], None, None))
     assert not conforms(graph)
 
 

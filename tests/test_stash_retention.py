@@ -530,3 +530,33 @@ def test_derived_names_a_book_dir_only_beside_book_toml(tmp_path):
     assert event_cleanup.derived(tmp_path / 'book')
     assert event_cleanup.derived(tmp_path / '.pytest_cache')
     assert not event_cleanup.derived(tmp_path / 'books')
+
+
+def test_one_stash_read_per_inspection_and_fresh_proof_after_claim(project, monkeypatch):
+    root, _, tree = project
+    reads = []
+    original = sr.kit_stashes
+
+    def observe(*args, **kwargs):
+        reads.append(tree.exists())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sr, 'kit_stashes', observe)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed')
+    assert reads == [True, True]
+
+
+def test_new_stash_between_inspection_and_claim_keeps_tree(project, monkeypatch):
+    root, _, tree = project
+    claim = ew._claim
+
+    def changed(*args, **kwargs):
+        stash(tree)
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(ew, '_claim', changed)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert 'kept (worktree changed or in use)' in result[0]
+    assert tree.exists()
+    assert git(tree, 'stash', 'list')

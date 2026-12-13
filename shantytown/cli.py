@@ -7472,7 +7472,7 @@ def _spawn_drain(a, policy) -> int:
             return rc
 
 
-def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
+def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     """End dead or expired ephemeral jobs. Code-side: st fleet tend calls this
     every pass, so no agent ever polls for it (DIRECTIVE 10/9).
 
@@ -7480,10 +7480,10 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     ended-tree sweep, never once per job tree."""
     from .event_cleanup import one_fetch_per_repository
     with one_fetch_per_repository():
-        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet)
+        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
 
 
-def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
+def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     from . import ephemeral as eph
     from . import job_launch
     from .actor_identity import IdentityError
@@ -7492,7 +7492,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
     problems = []
 
     if not dry_run:
-        for rec in eph.live(a.root):
+        jobs = eph.live(a.root)
+        if orphan_budget_s is not None:
+            print(f"  tend reap live_jobs={len(jobs)}", file=sys.stderr)
+        for rec in jobs:
             if 'uid_binding' not in rec or rec['state'] == eph.ENDING:
                 continue
             try:
@@ -7546,7 +7549,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
 
     from .submission_trace_retention import pane_snapshot
     lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
-                     dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes))
+                     dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
+                     orphan_budget_s=orphan_budget_s)
     if not dry_run:
         from .terminal_reconciliation import enabled, recover
         try:
@@ -19098,7 +19102,10 @@ def _tend_once(a, quiet: bool = False) -> int:
     # deadline for as long as some unrelated hold lasts (aegis-c01c.2).
     try:
         with _measure_sweep('ephemeral-reap', enabled=not getattr(a, "dry_run", False)):
-            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
+            # Leave room for terminal cleanup and pressure reclamation before
+            # admission. Rotate orphans between trees, never mid-proof.
+            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True,
+                        orphan_budget_s=6)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:
