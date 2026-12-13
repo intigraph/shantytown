@@ -269,6 +269,8 @@ def test_recover_archived_outbox_once(tmp_path, archived_job):
     assert tr.recover(tmp_path, tracker) == []
     assert tracker.calls == 1
     assert not eph.records(tmp_path)
+
+
 # --- archived ledger records (aegis-wye3.2) ------------------------------------------
 
 def _archivable(root, rec, state):

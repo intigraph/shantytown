@@ -444,10 +444,10 @@ def test_fill_reads_the_ledger_a_bounded_number_of_times_and_never_scans_under_t
     depth = [0]
     real, real_lock, real_cooling = eph.records, eph.lock, recruit.cooling
 
-    def counted(root):
+    def counted(root, **kw):
         calls["records"] += 1
         calls["under_lock"] += bool(depth[0])
-        return real(root)
+        return real(root, **kw)
 
     @contextlib.contextmanager
     def watched(root):

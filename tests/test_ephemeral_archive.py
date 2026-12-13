@@ -186,3 +186,44 @@ def test_live_readers_see_only_the_hot_directory(root):
     arc.archive_pass(root, NOW)
     assert [r["name"] for r in eph.live(root)] == ["eph-review-live"]
     assert _hot(root) == {"eph-review-live"}
+
+
+# --- third sweep: readers that must know something happened > 24 h ago -------------
+
+def test_a_done_task_still_holds_its_item_from_recruitment_after_archiving(root):
+    from shantytown import recruit
+    _job(root, "eph-task-boa", job="task", item="aegis-boa4",
+         result={"verdict": "done", "cause": "report", "summary": "merged", "at": NOW - 2 * DAY})
+    rows = [{"id": "aegis-boa4"}]
+    before = recruit.snapshot(root, rows, pr_heads=lambda repo: {}, now=NOW).done
+    arc.archive_pass(root, NOW)
+    assert _hot(root) == set()
+    assert recruit.snapshot(root, rows, pr_heads=lambda repo: {}, now=NOW).done == before == {"aegis-boa4"}
+
+
+def test_ci_red_owner_resolves_an_archived_job_by_name(root):
+    from shantytown import ci_red_notify
+    _job(root, "eph-task-old", job="task", reports_to="dearing")
+    arc.archive_pass(root, NOW)
+    registry = SimpleNamespace(get=lambda name: SimpleNamespace(name=name))
+    ev = {"repo": "o/r", "item": "it-1"}
+    info = {"head": {"ref": "wt/eph-task-old/fix"}}
+    args = dict(registry=registry, jobs=eph.records(root), assignee=lambda item: None,
+                fallbacks={})
+    assert ci_red_notify.recipient(ev, info, **args) is None                 # hot only
+    assert ci_red_notify.recipient(ev, info, read=lambda n: eph.read(root, n), **args) == "dearing"
+
+
+def test_an_archived_principal_stays_spent_for_protected_launch(root):
+    from shantytown import recruit_handoff
+    _job(root, "eph-task-spent", job="task")
+    arc.archive_pass(root, NOW)
+    assert "eph-task-spent" in recruit_handoff._used(root)
+
+
+def test_history_retention_finds_an_archived_record(root):
+    _job(root, "eph-task-cdx", job="task", harness="codex")
+    hot = eph.record_path(root, "eph-task-cdx")
+    arc.archive_pass(root, NOW)
+    moved = eph.record_path(root, "eph-task-cdx")
+    assert moved != hot and moved.is_file() and "archive" in moved.parts

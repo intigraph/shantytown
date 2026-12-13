@@ -170,6 +170,15 @@ def read(root, name: str) -> dict | None:
         return None
 
 
+def record_path(root, name: str) -> Path:
+    """The record's file: hot, else archived, else where a hot one would be."""
+    p = _path(root, name)
+    if p.exists():
+        return p
+    from .ephemeral_archive import archived_path
+    return archived_path(root, name) or p
+
+
 def ledger_names(root) -> set[str]:
     """Every job name the ledger holds, hot or archived, without parsing any."""
     from .ephemeral_archive import archived_names

@@ -156,7 +156,7 @@ def rebuildable(root, row, observe):
     path, source, kind = Path(row['path']), Path(row['source']), row['kind']
     physical(path.parent)
     if kind == 'catalog':
-        from .ephemeral import _path as record_path
+        from .ephemeral import record_path
         from .ephemeral_codex_retention import held
         card = root / 'crew' / (row['agent'] + '.json')
         if card.exists() or card.is_symlink():
