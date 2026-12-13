@@ -112,7 +112,8 @@ So `st crew` grows a **posture** column, on the same principle as the settings c
 | | means |
 |---|---|
 | `bypass` | the pane shows `⏵⏵ bypass permissions on`, or the observed launch carries Codex’s `--dangerously-bypass-approvals-and-sandbox` flag |
-| `MANUAL` | live, ready UI up, readable launch, and no bypass evidence |
+| `noask` | the observed launch carries Codex’s `-c approval_policy=never` (the last such override wins): nothing waits for a human, and a command outside the sandbox fails instead. Attended ephemeral Codex jobs launch this way |
+| `MANUAL` | live, ready UI up, readable launch, and no bypass or `noask` evidence |
 | `?` | no ready UI or unreadable process observation. Not rounded to either |
 | `—` | not live. A down pane has no posture; what its *card* lacks is a different block |
 
@@ -139,7 +140,10 @@ That is not a coincidence, and it is the reason the two checks are one list rath
 `retired = true` conceals **any** launch fault, so faults accumulate silently on retired cards and
 arrive together the moment one is re-armed. `launchable.launch_gaps(card)` is that list — the
 workspace half is `workspace.unlaunchable()` unchanged, the permission half is `dangerous`, and the
-next one belongs there too rather than in a third place.
+next one belongs there too rather than in a third place. An ephemeral job card is exempt from the
+`dangerous` half: it is never re-armed, and it carries `dangerous = false` on purpose because its
+permissions come from the job profile. A job that really does prompt still reads `MANUAL` in the
+posture column, which observes the process rather than the card.
 
 **Only one of them may refuse**, and the asymmetry is deliberate:
 
