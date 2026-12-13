@@ -258,3 +258,16 @@ def test_check_with_a_bad_graph_is_a_usage_error(cli, capsys):
     assert cl.main(["check", "--graph", "not an iri"]) == 2
     out = capsys.readouterr().out
     assert out.startswith("usage:") and "UNKNOWN" not in out
+
+
+
+def test_dry_run_stdout_is_turtle_only(cli, deployment, monkeypatch, capsys):
+    spec_file, projected, _ = cli
+    root, deep = deployment
+    monkeypatch.chdir(deep)
+    assert cl.main(["write", str(spec_file), "--task", "t", "--dry-run"]) == 0
+    captured = capsys.readouterr()
+    lines = [l for l in captured.out.splitlines() if l.strip()]
+    assert lines and lines[-1].rstrip().endswith(" .")
+    assert "would write" not in captured.out
+    assert captured.err.startswith("would write: ")
