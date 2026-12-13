@@ -4651,6 +4651,15 @@ def disk_build_caches() -> tuple[str, ...]:
     return disk.BUILD_CACHES
 
 
+def _settings_candidates(root) -> list[dict]:
+    """DONE records whose settings retirement would do or report something.
+
+    Read-only and unlocked: retire_settings(dry_run=True) only inspects. A record
+    that changes between this scan and the locked re-read is re-judged there."""
+    return [rec for rec in records(root)
+            if rec.get("state") == DONE and retire_settings(root, rec, dry_run=True) != "none"]
+
+
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
          trace_pane_alive=None) -> list[str]:
@@ -4664,22 +4673,29 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):
         out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
-    # Repair configurations left by older teardown versions. Keep the same
-    # ledger lock as teardown/provisioning; never sweep arbitrary settings.
-    with lock(root):
-        for rec in records(root):
-            if rec.get("state") != DONE:
-                continue
-            result = retire_settings(root, rec, dry_run=dry_run)
-            if result != "none":
-                if not dry_run and rec.get("settings_teardown") != result:
+    # Repair configurations left by older teardown versions; never sweep
+    # arbitrary settings. Selecting is a read-only dry run over every DONE
+    # record (4,096 on 2026-12-13, ~2 s) and runs OUTSIDE the ledger lock, which
+    # spawn admission waits on. The lock is held only per record that has work:
+    # re-read it, confirm it is still DONE, then retire and write, exactly as
+    # teardown/provisioning serialize on the same lock.
+    for seen in _settings_candidates(root):
+        if dry_run:
+            result = retire_settings(root, seen, dry_run=True)
+        else:
+            with lock(root):
+                rec = read(root, seen["name"])
+                if rec is None or rec.get("state") != DONE:
+                    continue
+                result = retire_settings(root, rec, dry_run=False)
+                if result != "none" and rec.get("settings_teardown") != result:
                     rec["settings_teardown"] = result
                     write(root, rec)
-                if result in ("retired", "would retire") or result.startswith(("kept", "removed", "would remove")):
-                    out.append(f"{rec['name']}: settings {result}")
-            # Build storage is reclaimed at the completion event, not by a
-            # later DONE-ledger sweep: that sweep could discard the newest
-            # warm target or output reused by another process (t8x).
+        if result in ("retired", "would retire") or result.startswith(("kept", "removed", "would remove")):
+            out.append(f"{seen['name']}: settings {result}")
+        # Build storage is reclaimed at the completion event, not by a
+        # later DONE-ledger sweep: that sweep could discard the newest
+        # warm target or output reused by another process (t8x).
     # Aggregate trace retention shares the ledger lock with launch/teardown.
     # Failures remain visible without preventing other reaper recovery work.
     from . import submission_trace_retention
