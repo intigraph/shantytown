@@ -46,7 +46,8 @@ LEDGER = "pr-events.jsonl"
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
-SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped")
+SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
+            "held")
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -69,9 +70,14 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# fh6 attribution: the Chaski condition a PR event's job is recorded under.
-# Only conditions listed here are attributed; other PR jobs keep no source.
-RECRUIT_SOURCES = {("task", "ci-red"): "chaski:pr-ci-red"}
+# Without a source, automated triage looks like a manual launch in the ledger.
+RECRUIT_SOURCES = {
+    ("task", "ci-red"): "chaski:pr-ci-red",
+    **{
+        ("triage", reason): f"chaski:pr-{reason.removeprefix('pr-')}"
+        for reason in JOB_REASONS["triage"]
+    },
+}
 MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
 
@@ -483,6 +489,22 @@ def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
     return {head for head, count in counts.items() if count >= 4}
 
 
+def _spawn_intents(root) -> list[dict]:
+    """Exclude only the intent of a proven pre-launch quota deferral.
+
+    The drain serializes attempts. Preserve earlier launches of the same
+    event so that a deferred retry cannot alter their job matching windows.
+    """
+    by_event = {}
+    for row in _ledger(root):
+        eid = row["event_id"]
+        if row.get("outcome") == "spawning":
+            by_event.setdefault(eid, []).append(row)
+        elif row.get("outcome") == "preflight-deferred" and by_event.get(eid):
+            by_event[eid].pop()
+    return [row for attempts in by_event.values() for row in attempts]
+
+
 def blocked_triages(root, jobs: list[dict]) -> set[str]:
     """Re-offer only an unsuccessful, fully torn-down admission.
 
@@ -490,7 +512,7 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
     different failing-check set at the same head. Admission can finish before
     the job record is written, so only the next spawn closes the window.
     """
-    intents = [r for r in _ledger(root) if r.get("outcome") == "spawning"]
+    intents = _spawn_intents(root)
     retry = set()
     for eid, event in settled(root).items():
         if event.get("job") != "triage" or event.get("outcome") != "admitted":
@@ -591,10 +613,9 @@ def attempted(root) -> dict[str, float]:
     """event_id -> when its spawn was first started: the intent line written
     just before it. in_flight() needs the time, not just the fact."""
     out: dict[str, float] = {}
-    for r in _ledger(root):
-        if r.get("outcome") == "spawning":
-            at = r.get("at")
-            out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
+    for r in _spawn_intents(root):
+        at = r.get("at")
+        out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
     return out
 
 
@@ -627,6 +648,70 @@ def in_flight(ev: dict, live: list[dict], tickets: list[dict], since: float) -> 
             if not isinstance(born, (int, float)) or born < since:
                 continue
         return r.get("name") or r.get("id") or "?"
+    return None
+
+
+# aegis-87h: crew verdicts are PR comments whose first line is "APPROVE at head
+# <sha>" or "REQUEST CHANGES at head <sha>" (the shared login cannot approve its
+# own PR through the reviews API). Only these associations are trusted.
+TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+_VERDICT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
+# Jobs that hold an item: a second fix/triage job must not work it in parallel.
+HOLDING_JOBS = ("task", "triage", "merge")
+
+
+def approved_at_head(comments: list, head: str) -> str | None:
+    """The trusted APPROVE comment's time for exactly `head`, or None. A later
+    trusted REQUEST CHANGES at the same head withdraws it."""
+    approved = None
+    for row in comments if isinstance(comments, list) else []:
+        if not isinstance(row, dict) or row.get("author_association") not in TRUSTED_ASSOCIATIONS:
+            continue
+        # The first line as written: only a CR line ending is dropped, so an
+        # indented or quoted example is never read as a verdict.
+        first = str(row.get("body") or "").split("\n", 1)[0].removesuffix("\r")
+        match = _VERDICT.fullmatch(first)
+        if not match or match.group(2) != head:
+            continue
+        approved = (row.get("created_at") or "?") if match.group(1) == "APPROVE" else None
+    return approved
+
+
+def live_holder(ev: dict, live: list[dict]) -> str | None:
+    """The live task/triage/merge job holding this event's item, or None. A
+    live job ends, so this hold is transient: the drain leaves the event
+    pending (as aegis-bmu3 does for an older head's job) instead of settling."""
+    item = ev.get("item")
+    for r in live:
+        if item and r.get("item") == item and r.get("job") in HOLDING_JOBS:
+            return r.get("name") or "?"
+    return None
+
+
+def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str | None:
+    """Why a triage/fix event must not launch a job now, or None (aegis-87h).
+
+    Measured 2026-12-13: a ci-red triage pushed a docs commit onto an armed
+    PR (#1332), which disarmed it and cancelled its CI; on #1328 three triage
+    and two fix jobs worked the PR while its author was revising it. The owner
+    still gets the CI-red notice; only the automatic job is withheld.
+
+    `claim` is the item's (status, assignee, is_crew) or None when unread."""
+    if ev.get("job") not in ("task", "triage") or is_main_red(ev) or is_thread(ev):
+        return None
+    if isinstance(info, dict) and info.get("auto_merge"):
+        return "PR is armed for auto-merge"
+    when = approved_at_head(comments, ev["head"])
+    if when:
+        return f"trusted APPROVE at head {ev['head'][:12]} ({when})"
+    item = ev.get("item")
+    job = live_holder(ev, live)
+    if job:
+        return f"item {item} held by live job {job}"
+    if claim is not None:
+        status, assignee, is_crew = claim
+        if status == "in_progress" and assignee and is_crew:
+            return f"item {item} is in progress under {assignee}"
     return None
 
 

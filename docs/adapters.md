@@ -435,15 +435,21 @@ An unknown lane value or unsupported lane datatype emits one stderr warning
 naming the item and value, and displays the lane as `null` (UNKNOWN). Other
 fields retain their validation. Reading a lane does not add it to the live-lane
 candidate query, which selects only `now` and `next`.
-These reads
-declare a bounded verbose primary read under `QUIPU_AGENT=st-typed-cells` before
-dispatch, whether push reads are enabled or disabled. Episode and ruling
-context reads are outside the Seeds projection and declare their primary route
-under `QUIPU_AGENT=st-context-root`. These reads bypass neither a failed push
-attempt nor the primary-profiling refusal: they never attempt push or retry on
-error. An incomplete or failed typed/ROOT read leaves its section UNKNOWN.
-Ordinary board projections retain their existing push route. Lossless typed
-cells in the push protocol remain a separate contract change.
+By default, item and comment reads declare a bounded verbose primary read
+under `QUIPU_AGENT=st-typed-cells`. Episode and ruling context always use
+the separate `st-context-root` primary route outside the board projection.
+
+To opt in to strict RDF cells, first verify the installed primary advertises
+`quipu.query/rdf-terms-v2` and the admitted SDK and reader accept an explicit
+`rdf-terms-v2` projection query. Check the response contract on a known
+board fixture through both routes. Missing proof leaves compatibility unknown.
+With `ST_SEEDS_TYPED_CELLS=rdf-terms-v2`, item and comment reads select the
+strict HTTP media type if push is off or strict SDK projection if push is on.
+The SDK owns scope and freshness. Primary profiling on the projection refuses.
+An unavailable peer, incomplete response or malformed cell leaves the read
+unknown. Neither strict route retries through another representation.
+Blank node labels are local to a response. Restore the default
+`ST_SEEDS_TYPED_CELLS=0` before downgrading either peer.
 
 ### Optional Python read-dispatch budget
 
@@ -559,8 +565,13 @@ UNKNOWN, never permission to return retained rows.
 
 The initial projection, entity repairs, whole restarts and recovery from short
 watermark timeouts share three total attempts and one overall allowance of three
-times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms;
-watermark requests retain their original `min(timeout, 2)` cap. Non-timeout proof
+times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms.
+When the caller timeout and remaining deadline both allow four seconds and
+at least two recovery tokens remain, a projection
+can use one four-second watermark request in place of two two-second attempts.
+A timeout then consumes both tokens, leaving one final request under the
+default allowance (4 + 2 seconds). Shorter callers, single-attempt projections
+and standalone inbox and haul fences retain the two-second cap or less. Non-timeout proof
 failures and an exhausted budget remain UNKNOWN, without stale-row fallback. The
 request cap remains per request, not an end-to-end latency promise. Query-only
 admission keeps its existing direct transport and read budget. Cache hits retain

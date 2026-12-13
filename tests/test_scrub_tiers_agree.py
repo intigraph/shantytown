@@ -49,7 +49,7 @@ WARN_TIER_CLASS = "internal ticket id"
 
 def test_the_ratchet_keeps_bead_ids_out_of_its_block_tier():
     """The ratchet's half of the agreement, asserted directly rather than
-    assumed. Since aegis-0mhzqo (sattler, under Stiwi's 2026-09-24 ruling that
+    assumed. Since aegis-0mhzqo (sattler, under the operator's 2026-09-24 ruling that
     internal ids are not secrets) the ratchet does not gate bead ids AT ALL: a
     test ratchet cannot warn, so the class was dropped rather than left
     blocking. The invariant this file exists for is unchanged, and it is

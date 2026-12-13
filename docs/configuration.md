@@ -57,6 +57,7 @@ for the restrictions.
 
 | table | what it controls | explained in |
 |---|---|---|
+| `[triage]` | Set `recipient_role = "planner"` to send new-seed batches and unranked reminders to the first matching registry card. Use a built-in role or declare a custom role under `[roles.planner]`; a card in that tree position wins, otherwise the first card that stacks the role in its `roles` set (so a lead can take it without losing its lead position). Remove the key to restore `administrator`. Missing or unreachable recipients leave delivery pending without forwarding to the administrator. | [Ranking action lists](cli-supervision.md#ranking-action-lists) |
 | `[fleet]`, `[modes.<name>]`, `[admin_wake_budget]` | stand-down, load limits, named crew sets, administrator wake limits | the [example file](shantytown.toml.example) |
 | `[governor]` and its tiers, `[session_budget]` | holds on provider usage, per-session ceilings | the example file |
 | `[harness]`, `[model]` | which agent program and model a card runs | the example file, [Harnesses](harnesses.md) |
@@ -162,6 +163,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_GRAPH_CONTEXT` | how hard `st go` and `st agent cycle` insist on graph context: `advise` (default) warns and RECORDS the gap, `require` refuses a dispatch that names neither a `--quipu-node` nor a `--no-graph-context` reason. Advise is the default because this landed on a fleet whose scripts and crons already call `st go`, and a flag that refuses every existing caller the day it ships is a fleet-stopping change dressed as a measurement — so the ledger measures the habit first and the flip is one line once the callers carry it. Independent of the mode: a node the graph positively does NOT hold is refused either way (a wrong claim, not an absent one), while a graph that cannot be reached never refuses. Read the numbers with `st agent stats --graph`. | `advise` |
 | `SHANTY_ENTITY_LINK` | the graph-node SUGGESTION for work that names none (aegis-4hhqoe.12): `write` (default) suggests and records the link as an inferred, quarantined `aegis:about`; `suggest` only prints it; `off` asks nothing. When `st go` names no `--quipu-node`, and when a resume brief carries no node, st runs camayoc `scripts/entity_link.py` (quipu `/search`, then one Jev choice with none-of-these) and SHOWS the result as a suggestion. It is never added to the dispatch's nodes: citing it with `--quipu-node` is the agent's act, and `st agent stats --graph` reads that act as accepted/rejected, the live precision. Any failure (no camayoc at `CAMAYOC_SOURCE`, default `~/.local/share/camayoc-src/camayoc`, no Jev key, a timeout) is "no suggestion" and never blocks a dispatch. | `write` |
 | `SHANTY_JOB_RUNS` | whether each ephemeral job is one Shuttle workflow run (aegis-za4f.19.1): `shuttle` (default) starts a run at spawn, claims it on delivery and ends it on the report, signing with the administrator's EXISTING registered key (`--require-existing-keys`; no per-job key); `none` records no run. A host with no `shuttle` on PATH records why on the ledger's `shuttle_run` and the job still runs. See docs/ephemeral-agents.md. | `shuttle` |
+| `SHANTY_RECORD_JOB_RUNS` | Off by default. Set to `1` on the finishing controller to [publish finished Shuttle runs](finished-job-runs.md) through Camayoc. Requires access to the signed run ledger and a `cy record workflow-run` version that accepts the jobs pack’s `st:` AgentTypes. An unconfirmed write logs a warning and job teardown continues. | unset |
 | `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator (aegis-0dh5). Ready items are counted after the same governor admission the haul applies, and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
 | `SHANTY_STALL_ESCALATE_MIN` | minutes a still-frozen anchor waits AFTER the self-heal nudge before tend escalates it to the coordinator (aegis-es1tt). Default = `SHANTY_STALL_MIN`: the agent gets the same grace to act on the nudge that it got to be noticed. Any progress in the window re-arms the episode, so an agent that acts is never escalated; a decision/blocked-labelled anchor is never nudged or escalated at all. | `SHANTY_STALL_MIN` |
 | `SHANTY_GOVERNOR_WAKE` | **set by `st`, not by you** — the window name (`five_hour`\|`seven_day`) on the tend pass a governor reset-wake timer started. tend prints it when a tier is released, so the log says whether the crew came back via the one-shot wake or via the ordinary five-minute pass. Setting it by hand only mislabels a line; it changes no decision, because the timer never decides anything — it schedules a READING, and the reading releases the tier. Unset = an ordinary pass. | unset |
@@ -237,6 +239,33 @@ default. Claude and Codex launches materialize per-agent settings from the local
 store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
+
+## Gate backstop recipients (`[escalation]`)
+
+The gate backstop sends stalled-gate notices and a Steve ask that has not been
+started to the administrator. The administrator is the one crew card whose role
+is `administrator`. On a host whose `[host] name` is set, only that host's cards
+and cards with no host count. If two cards hold the role, the backstop refuses:
+it delivers nothing, logs the error naming both, and keeps its ledger.
+`st work defer` refuses its administrator-reason path the same way.
+
+An ask still not started after the administrator's notice goes to a second
+recipient, `[escalation] human_proxy`:
+
+```toml
+[escalation]
+human_proxy = "agent-name"   # one agent name
+```
+
+- Key absent from a config that loads: there is no second hop. The ask stays with
+  the administrator, and every use logs `[escalation] human_proxy is not configured;
+  the second hop is skipped`. There is no built-in recipient name.
+- Config that does not load (for example `human_proxy = 42`): the second hop is
+  refused, nothing is delivered and the ledger does not advance.
+
+**Upgrade order:** install the st release that knows this key first, then add the
+key. An older st refuses unknown top-level keys, so adding the key earlier
+breaks its config load.
 
 ## Scheduled jobs (`[jobs]`)
 
@@ -360,7 +389,12 @@ establish that a real subscription or its native refresh works.
 (default 50% when context monitoring is declared);
 `context_window` supplies capacity when the transcript does not report it. Role
 and agent overrides use the existing `context_by_role` and `context_by_agent`
-tables. A threshold crossing produces a visible hook instruction to checkpoint
+tables. `[session_budget.context_by_harness.<harness>]` declares only a
+`context_window` for every agent whose card resolves to that harness (card, role,
+fleet default, as launched), including agents named at launch. For capacity, a
+window declared in the agent's or role's own table wins, then the harness window,
+then the fleet `context_window`; thresholds still come from fleet, role and agent.
+A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
 the target and at most 80%). At that line every Stop instructs handoff before
@@ -483,6 +517,13 @@ that same base. The default is `http://shantytown.example/ontology/` on these pa
 `[env] SHANTY_DARK_AGENTS` supplies excluded agent names separated by spaces or
 commas; the default excludes nobody. Declare deployment exclusions explicitly.
 
+### Foreground protection on an offload peer
+
+Set `[ephemeral] foreground_signal` to an absolute local heartbeat path only
+on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
+`max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
+raise this limit. Other peers retain normal pool sizing and launch behavior.
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching
@@ -528,10 +569,11 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
-`[ephemeral] task_publish_first` defaults to `true`. Task jobs publish a draft
-after their first committed focused validation passes, preserve unfinished source
-at every ending, and resume the most recent published PR for the same item and
-repository. Set it to `false` to disable these automatic checkpoints and resume
+`[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
+branch after their first committed focused validation passes, preserve unfinished
+source as that pushed branch at every ending, and resume the most recent pushed
+branch or published PR for the same item and repository. Unfinished work never
+opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
 `[ephemeral] recruit` defaults to `true`: the pool fills its own
@@ -704,9 +746,12 @@ retaining their existing order within each group.
 `ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
 
-CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`
-to notify after the existing PR-event drain settles a spawn decision, including
-refusals and caps. The durable inbox uses the same backend as `st inbox -d`.
+CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`.
+The PR-event drain sends them BEFORE it spawns any job, so a slow or refused
+launch cannot delay a notice; such a notice reports the job as
+`pending (spawned separately)`. A second pass after the spawns sends what the
+first pass left (with the spawn outcome, including refusals and caps) and the
+one retry of a failed delivery. The durable inbox uses the same backend as `st inbox -d`.
 The recipient is the item's crew assignee (an ephemeral assignee resolves to its
 job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
 `[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
@@ -715,7 +760,7 @@ Without a proven recipient the event ledger records `owner UNKNOWN`.
 
 Each event receives at most one keyed notice. A failed delivery is recorded and
 retried once on the next drain. Notices include up to five failing check names,
-the spawn outcome and a short event identifier. An unavailable status read says
+the spawn outcome (or `pending`) and a short event identifier. An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 

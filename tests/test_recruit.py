@@ -61,7 +61,6 @@ def test_rank_keeps_priority_then_seeds_rank_inside_a_tier():
     ({"labels": []}, {}, "repo-unknown"),
     ({"labels": ["repo:o/n", "repo:o/m"]}, {}, "repo-unknown"),
     ({"labels": ["repo:not-a-slug"]}, {}, "repo-unknown"),
-    ({}, {"repo_full": frozenset({"o/n"})}, "repo-full"),
     ({}, {"forgejo": frozenset({"o/n"})}, "forge-token"),
     ({}, {"pr_heads": {}}, "pr-unknown"),
     ({}, {"pr_heads": {"o/n": None}}, "pr-unknown"),
@@ -252,7 +251,7 @@ def recruiting(store, monkeypatch):
     monkeypatch.setattr(feed_check, "backend_adapter", lambda root, reg, cwd=None: Adapter())
     monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda a, card: "")
     monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: lambda path: [])
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda item, body: 1)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: lambda item, body: 1)
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     return root, panes, launched
 
@@ -445,10 +444,10 @@ def test_fill_reads_the_ledger_a_bounded_number_of_times_and_never_scans_under_t
     depth = [0]
     real, real_lock, real_cooling = eph.records, eph.lock, recruit.cooling
 
-    def counted(root):
+    def counted(root, **kw):
         calls["records"] += 1
         calls["under_lock"] += bool(depth[0])
-        return real(root)
+        return real(root, **kw)
 
     @contextlib.contextmanager
     def watched(root):

@@ -7,7 +7,7 @@ is a comment. This test makes the docstring and the code prove each other: the
 surface named in the docstring must equal the surface actually wired. Add a command
 without updating the docstring (or vice versa) and this goes red.
 
-SINCE 2026-09-17 THE SURFACE HAS SHAPE, not just size (Stiwi's ruling): six verbs
+SINCE 2026-09-17 THE SURFACE HAS SHAPE, not just size (the operator's ruling): six verbs
 stay top-level and the other twenty-seven live under five groups. So this file
 pins three things that have to move together:
 

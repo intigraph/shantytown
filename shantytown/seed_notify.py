@@ -1,6 +1,6 @@
-"""Tell the administrator about every NEW seed, batched, with its likely duplicates.
+"""Tell the triage recipient about every NEW seed, batched, with its likely duplicates.
 
-Stiwi 2026-11-27, verbatim: "I feel st should notify you when new seeds are
+The operator 2026-11-27, verbatim: "I feel st should notify you when new seeds are
 created so you can prioritize and also reject or modify or link to others".
 Before this, a new seed reached the administrator only through a hand sweep or a
 ranking check, so duplicates, unranked items and missing links piled up (the
@@ -14,7 +14,7 @@ other creator. The sweep then delivers ONE notice per burst:
   pending   new items wait until the burst has been quiet for WINDOW seconds,
             or until the oldest has waited MAX_WAIT, so five creates in a row
             are one notice, not five.
-  flushed   one push to the administrator: id, title, priority, labels,
+  flushed   one push to the triage recipient: id, title, priority, labels,
             creator, and the top RELATED_TOP likely duplicates or related open
             items, with the four dispositions spelled out.
 
@@ -27,7 +27,7 @@ cannot hide a duplicate or stall the notice; it is a hint, and the notice says s
 
 FAIL OPEN, like every tend sweep: an unreadable board is logged and retried. The
 cursor advances and the pending batch clears ONLY after the push landed, so an
-unreachable administrator pane leaves the batch for the next pass.
+unreachable recipient pane leaves the batch for the next pass.
 
 The first pass has no cursor. It records the newest creation time and notifies
 nothing: announcing the whole existing backlog as "new" would be one useless wall.
@@ -40,7 +40,7 @@ added to tracker.repos, an imported item) was never announced. Only a row stampe
 more than LOOKBACK before the cursor is still out of reach.
 
 A notice lists at most LISTED_CAP seeds; the rest stay pending for the next pass,
-so every seed is NAMED to the administrator, never just counted.
+so every seed is NAMED to the recipient, never just counted.
 
 Burst timing (WINDOW, MAX_WAIT) runs on first_seen: the created_at stamp, clamped
 to no later than the pass that first saw the seed. On the raw stamp, a seed
@@ -243,7 +243,11 @@ class NewSeedNotifier:
         except Exception as e:
             self._log(f"new-seeds: could not read the board ({e!r}); retry next pass")
             return []
+        from functools import partial
+        from . import config
+        from .notify import push_to_role
         from .directive_rank import load, details
+        push = self._push or partial(push_to_role, role=config.load(self._root).triage_recipient_role)
         board = load(self._root, board, reader=self._directive_reader, log=self._log)
         unlaned = sorted((r for r in board if r.get('status') == 'open'
                           and not r.get('lane') and not excluded(r)),
@@ -252,8 +256,7 @@ class NewSeedNotifier:
             text = f"UNRANKED SEEDS ({len(unlaned)}) — oldest {min(10, len(unlaned))}; set a board lane this cycle:\n"
             text += "\n".join(f"• {r['id']} P{r.get('priority', '?')}: {r.get('title', '')[:100]}\n    {details(r)}"
                               for r in unlaned[:10])
-            from .notify import push_to_admin
-            if not (self._push or push_to_admin)(self._reg, self._panes, text):
+            if not push(self._reg, self._panes, text):
                 self._log('unranked-seeds: notice did not land; retry next pass')
         created = [(t, row) for row in board
                    if isinstance(row, dict) and row.get("id")
@@ -306,8 +309,6 @@ class NewSeedNotifier:
         for pending in batch:
             row = by_id.get(pending["id"], pending)
             entries.append({**pending, **row, "creator": _creator(row), "related": related(row, board)})
-        from .notify import push_to_admin
-        push = self._push or push_to_admin
         if not push(self._reg, self._panes, render(entries, now, held=len(held))):
             self._log(f"new-seeds: notice for {len(entries)} seed(s) did not land; retry next pass")
             self._save(state)

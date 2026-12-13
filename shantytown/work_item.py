@@ -251,7 +251,9 @@ def _command(args, tracker):
             item = read_item(tracker, args.item)
         else:
             item = exact(tracker, args.item)
-        return asdict(item)
+        result = asdict(item)
+        result.pop("assignee_missing", None)
+        return result
     # Mutation preconditions and read-backs retain the full SDK read.
     item = exact(tracker, args.item)
     if args.item_action == "comment":
@@ -336,7 +338,7 @@ def _command(args, tracker):
     queue_comment = None
     if 'lane' in fields or 'rank' in fields:
         from .sd import SdTracker
-        from .queue_policy import promotion, validate, setting
+        from .queue_policy import promotion, reorder, require_lane_room, validate, setting
         from .protocols import rank_order
         if not isinstance(tracker, SdTracker):
             raise ValueError('lane/rank transition requires native Seeds CAS; no fallback')
@@ -344,15 +346,35 @@ def _command(args, tracker):
             raise ValueError('lane/rank transition revision UNKNOWN')
         if 'rank' in fields:
             rank_order(fields['rank'])
+        # Only entering Now, or reordering WITHIN Now, needs the capped queue read.
+        # Leaving Now only lowers occupancy, so it never reads the queue: an
+        # over-cap Now (which refuses that read) must stay recoverable (aegis-4uog).
         if (fields.get('lane') == 'now' and item.lane != 'now'
-                or 'rank' in fields and item.lane == 'now' and fields['rank'] != item.rank):
-            rows = validate(tracker.queue_rows())
-            queue_comment = promotion(getattr(args, 'quote', None),
-                getattr(args, 'requester', None), getattr(args, 'urgent', False),
-                expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
-                displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
+                or 'rank' in fields and item.lane == 'now' and fields.get('lane', 'now') == 'now'
+                and fields['rank'] != item.rank):
+            # Both cases need a COMPLETE capped read: an incomplete or over-cap
+            # read refuses here, fail-closed, before any write. Entering Now reads
+            # both lanes. A reorder within Now reads Now alone: it cannot change
+            # either lane's occupancy, so an over-cap Next must not block it.
+            if item.lane == 'now' and (getattr(args, 'quote', None) or getattr(args, 'requester', None)
+                                       or getattr(args, 'urgent', False)):
+                # A reorder needs no operator quote; refuse it rather than ignore it.
+                raise ValueError('--quote, --requester and --urgent apply only to entering Now; '
+                                 'a reorder within Now takes --rank alone')
+            entering = item.lane != 'now'
+            rows = validate(tracker.queue_rows() if entering else tracker.queue_rows(lanes=('now',)))
+            if item.lane != 'now':
+                queue_comment = promotion(getattr(args, 'quote', None),
+                    getattr(args, 'requester', None), getattr(args, 'urgent', False),
+                    expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
+                    displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
+            else:
+                # Changing order leaves Now membership unchanged.
+                queue_comment = reorder(item.rank, fields['rank'])
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')
+            if item.lane != 'now':
+                require_lane_room(rows, 'now')
         expected_revision = item.revision if expected_revision is None else expected_revision
     if owner and ("assignee" in fields or "status" in fields):
         current = exact(tracker, item.id)
@@ -379,7 +401,7 @@ def _command(args, tracker):
                 fields["assignee"], reason=override_reason, actor=os.environ.get("SHANTY_AGENT"),
                 audit=FeedAudit(Path(root)) if root else None, dry_run=args.dry_run)
             if record and queue_comment is not None:
-                raise ValueError("a queue override and a Now promotion are separate "
+                raise ValueError("a queue override and a Now promotion or reorder are separate "
                                  "commands; run them one at a time")
             queue_comment = record or queue_comment
         elif override_reason is not None:
@@ -405,10 +427,19 @@ def _command(args, tracker):
         tracker.update(item.id, **options, **fields)
         phase("READBACK")
         after = exact(tracker, item.id)
-        if any(getattr(after, key, None) != value for key, value in fields.items()):
-            raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
+        for key, value in fields.items():
+            actual = getattr(after, key, object())
+            # Native readers represent an explicitly cleared owner as null.
+            # Missing evidence and other falsey values must still fail readback.
+            if (key == "assignee" and value == "" and actual is None
+                    and not getattr(after, "assignee_missing", False)):
+                continue
+            if actual != value:
+                raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:
-        result['queue_promotion'] = json.loads(queue_comment)
+        record = json.loads(queue_comment)
+        result['queue_reorder' if record.get('schema') == 'queue-reorder/v1'
+               else 'queue_promotion'] = record
     return result

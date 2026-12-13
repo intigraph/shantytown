@@ -313,7 +313,7 @@ def spawn(tmp_path, monkeypatch):
                             "commit", "-q", "--allow-empty", "-m", "init"], check=True)
         monkeypatch.setattr(cli, "_resolve_repo", lambda name: src)
         rc = cli.main(["--root", str(root), "agent", "spawn", "--ephemeral", "--job",
-                       "task", "--item", "it-1", "--repo", "o/n"])
+                       "task", "--harness", "claude", "--item", "it-1", "--repo", "o/n"])
         (rec,) = eph.records(root)
         return rc, rec, panes
     return run
@@ -600,7 +600,7 @@ def test_opencode_suggestion_stays_empty_when_gray_is_still_in_force(code):
 
 
 # -- a box still filling with the job (aegis-j550) ------------------------------
-# opencode 1.18.35 on vati renders a typed ~4KB job over 10-20s (measured with a
+# opencode 1.18.35 on alpha renders a typed ~4KB job over 10-20s (measured with a
 # throwaway pane: nothing is lost, the last line arrives late). The live b1n7
 # retry eph-task-db96a9 was refused "never showed in the composer (partial)"
 # after the 8s window while the job was still arriving.

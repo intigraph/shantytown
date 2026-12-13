@@ -51,12 +51,13 @@ def test_observation_does_not_change_item_identity_or_dispatch_receipt_scope():
     from shantytown.protocols import WorkItem
     from shantytown.dispatch_binding import task_digest, digest
     original = WorkItem(id='fixture-item', title='original task', rank='22', revision=17)
-    observed = replace(original, tx=42)
+    observed = replace(original, tx=42, assignee_missing=True)
     assert observed == original
     assert task_digest(observed) == task_digest(original)
-    # The old reader had no tx key at all; its receipt still has the same scope.
+    # Older receipts predate both observation fields.
     fields = asdict(original)
     fields.pop('tx')
+    fields.pop('assignee_missing')
     old_scope = {k: v for k, v in fields.items()
                  if k not in {'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane'}}
     assert task_digest(observed) == digest(old_scope)

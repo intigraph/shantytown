@@ -569,8 +569,10 @@ class Plan:
 class Dispatcher:
     def __init__(self, registry: Registry, tracker: Tracker, panes: Panes,
                  governor=None, sender: str | None = None, audit=None, handoff=None,
-                 binding=None, dependency_defer=None):
+                 binding=None, dependency_defer=None, root=None):
         self.registry = registry
+        # The deployment root, for host-scoped administrator resolution.
+        self.root = root
         self.tracker = tracker
         self.panes = panes
         self.handoff = handoff
@@ -724,7 +726,7 @@ class Dispatcher:
         tag = stores.hook_tag(self.tracker, agent.workspace) or ""
         if tag:
             text += f" — {tag}"
-        # GRAPH CONTEXT (aegis-x6yoq, Stiwi: "and when assigning work too").
+        # GRAPH CONTEXT (aegis-x6yoq, the operator: "and when assigning work too").
         # Named nodes ride the payload so the receiving agent starts from what the
         # graph already knows instead of re-deriving it — query-first, mechanized
         # at the moment work is handed over. Placed with the note, and for the same
@@ -1113,9 +1115,11 @@ class Dispatcher:
             if gate_target.id != active.arg:
                 raise DeferRefused("gate lookup returned a different target ID")
             try:
-                inherited_priority = validate_gate(item, gate_target, dependency_reason,
-                                                   sattler_reason, gate_authority)
-            except ValueError as exc:
+                from .tier import local_administrator
+                inherited_priority = validate_gate(
+                    item, gate_target, dependency_reason, sattler_reason, gate_authority,
+                    administrator=lambda: local_administrator(self.registry, self.root))
+            except (ValueError, LookupError) as exc:
                 raise DeferRefused(str(exc)) from exc
             reason += "\ndependency_reason: " + dependency_reason.strip()
             own_scope, target_scope = scope(item.notes or ""), scope(gate_target.notes or "")

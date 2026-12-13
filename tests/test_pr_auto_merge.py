@@ -10,6 +10,7 @@ from test_ephemeral import store  # noqa: F401
 from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events as pe
 
 HEAD = 'a' * 40
+_budgeted_gh = cli._gh_json
 
 
 def no_open_prs(path):
@@ -31,6 +32,7 @@ class Forge:
         self.rules = []
         self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
         self.reviews = []
+        self.issue_comments = []
         self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
                          isInMergeQueue=False, autoMergeRequest=None)
         self.calls = []
@@ -42,6 +44,8 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
+            return self.issue_comments
         if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
             page = int(path.rsplit('=', 1)[1])
             return self.changed[(page - 1) * 100:page * 100]
@@ -535,6 +539,12 @@ def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp
         gv.write(veto, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     if scope == "current-peer":
         with pytest.raises(eph.Refused, match="requests changes"):
+            arm()
+        assert not f.calls
+    elif scope == "old-head":
+        # Review ruling B: a REQUEST CHANGES on an older head still
+        # stands until a later APPROVE at the current head clears it.
+        with pytest.raises(eph.Refused, match="outstanding REQUEST CHANGES .* at head bbbbbbbbbbbb"):
             arm()
         assert not f.calls
     else:
@@ -1069,3 +1079,143 @@ def test_trust_root_registration_refusal_still_arms_attended_approval(monkeypatc
         review_job=job, quipu=q, review_reader=lambda *a, **k: [{'mode': 'non-author'}])[0] == 'auto-merge'
     assert len(verified) == 2 and len(f.calls) == 1
     assert f.node['autoMergeRequest'] is not None
+
+
+@pytest.mark.parametrize("remaining", [1000, 999, None, True, "2000"])
+def test_drain_reserve_defers_before_any_rest_work(store, tmp_path, monkeypatch, remaining):
+    from test_ephemeral import _st
+    from shantytown.pr_drain_budget import active
+    root, _, launched = store
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(ev) + "\n")
+    calls = []
+
+    def request(endpoint):
+        calls.append(endpoint)
+        return {"resources": {"core": {"remaining": remaining}}}
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    assert _st(root, "--drain-events", str(path), "--github-rest-budget", "200", "1000") == cli.CANNOT_TELL
+    assert calls == ["rate_limit"]
+    assert not launched and not pe.settled(root) and active.get() is None
+    assert json.loads(path.read_text()) == ev
+
+
+def test_reconciliation_skips_history_but_rechecks_reopened_pr(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, _, launched = store
+    events = []
+    for pr in range(1, 51):
+        ev = dict(event_id=pe.event_id("o/n", pr, HEAD, "auto-merge"), repo="o/n", pr=pr,
+                  head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+        pe.settle(root, ev, "admitted", 1, "auto-merge enabled")
+        events.append(ev)
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    calls = []
+    rows = []
+
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": 2000}}}
+        calls.append(endpoint)
+        if "pulls?" in endpoint:
+            return rows
+        assert endpoint == "repos/o/n/pulls/7"
+        return {"number": 7, "state": "closed"}
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    args = ("--drain-events", str(path), "--github-rest-budget")
+    assert _st(root, *args, "1", "1000") == cli.OK
+    assert len(calls) == 1
+    rows.append({"number": 7})
+    assert _st(root, *args, "1", "1000") == cli.CANNOT_TELL
+    assert len(calls) == 2
+    assert _st(root, *args, "2", "1000") == cli.OK
+    assert len(calls) == 4 and not launched
+    assert len(pe.settled(root)) == 50
+
+
+def test_detail_reuse_is_limited_to_discovery_and_one_drain():
+    from shantytown.pr_drain_budget import Discovery
+    calls = []
+    path = "repos/o/n/pulls/7"
+    def read(endpoint):
+        calls.append(endpoint)
+        return {"number": 7}
+    for _ in range(2):
+        scan = Discovery(read)
+        assert scan.read(path) == scan.read(path)
+        with pytest.raises(ValueError):
+            scan.candidate("o/n", 7)
+    assert calls == [path, path]
+
+
+def test_reserve_is_checked_again_before_event_action(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, _, launched = store
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(ev) + "\n")
+    quota = iter([1100, 1000, 2000, 2000])
+    calls = []
+
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": next(quota)}}}
+        calls.append(endpoint)
+        return [] if "pulls?" in endpoint else {"state": "closed", "merged": False}
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    args = ("--drain-events", str(path), "--github-rest-budget", "200", "1000")
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert len(calls) == 1 and not pe.settled(root)
+    assert _st(root, *args) == cli.OK
+    assert len(calls) == 3 and not launched
+    assert pe.settled(root)[ev["event_id"]]["outcome"] == "superseded"
+
+
+def test_budget_defers_policy_without_expiring_old_refusal(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+
+    root, _, launched = store
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(ev) + "\n")
+    pe.settle(root, ev, "refused", cli.time.time() - 86410, "previous refusal")
+    before = pe.ledger_path(root).read_bytes()
+    f = Forge()
+    calls = []
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": remaining}}}
+        if "pulls?" in endpoint:
+            return []
+        return f.gh(endpoint)
+
+    def arm(*args):
+        nonlocal remaining
+        if low:
+            remaining = 1000
+        auto.admission_policy("o/n", f.info, gh=cli._gh_json)
+        calls.append(args)
+        return "auto-merge", "armed"
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
+    args = ("--drain-events", str(path), "--github-rest-budget", "200", "1000")
+    low, remaining = True, 5000
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert pe.ledger_path(root).read_bytes() == before and not calls
+    low, remaining = False, 5000
+    for _ in range(2):
+        assert _st(root, *args) == cli.OK
+        assert len(calls) == 1 and not launched

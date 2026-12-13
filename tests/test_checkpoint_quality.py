@@ -1,8 +1,13 @@
 import argparse
+import errno
 import json
+import os
+import select
 import shlex
+import signal
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -90,14 +95,16 @@ def _descendant_running(proc):
     # A successful kill can remove /proc between lookup and read (PR264 CI).
     # Only disappearance proves gone; permission and malformed data must fail.
     try:
-        return proc.read_text().split()[2] != 'Z'
+        # The parenthesized command can contain spaces and closing parentheses.
+        _, state = proc.read_text().rsplit(')', 1)
+        return state.split()[0] != 'Z'
     except (FileNotFoundError, ProcessLookupError):
         return False
 
 
 @pytest.mark.parametrize('state', ['R', 'S', 'T', 'Z'])
 def test_descendant_reader_preserves_live_process_refusal(state):
-    proc = SimpleNamespace(read_text=lambda: f'123 (child) {state} 1')
+    proc = SimpleNamespace(read_text=lambda: f'123 (child ) worker) {state} 1')
     assert _descendant_running(proc) is (state != 'Z')
 
 
@@ -116,34 +123,65 @@ def test_descendant_reader_handles_only_disappearance(error):
 def test_hung_server_is_bounded_and_descendants_are_killed(tmp_path, monkeypatch):
     script = tmp_path / 'hang.py'
     child_pid = tmp_path / 'child.pid'
-    script.write_text("import subprocess,sys,time\nfrom pathlib import Path\np=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\nPath(" + repr(str(child_pid)) + ").write_text(str(p.pid))\ntime.sleep(60)\n")
+    # Signal readiness from the descendant itself, after interpreter startup.
+    script.write_text("""import os, subprocess, sys, time
+from pathlib import Path
+if len(sys.argv) == 1:
+    subprocess.Popen([sys.executable, __file__, 'child'])
+else:
+    marker = Path(__file__).with_name('child.pid')
+    pending = marker.with_suffix('.tmp')
+    pending.write_text(str(os.getpid()))
+    pending.replace(marker)
+time.sleep(60)
+""")
+    pidfd = None
     popen = q.subprocess.Popen
     started = []
 
     def ready_worker(*args, **kwargs):
+        nonlocal pidfd
         # Starting Python under CI contention can exceed the timeout under test.
         # Use a ready worker so this measures group cleanup after a hang.
         process = popen([sys.executable, str(script)], **kwargs)
         deadline = time.monotonic() + 10
         while not child_pid.exists() and time.monotonic() < deadline:
             time.sleep(.01)
-        if not child_pid.exists():
-            import os
-            import signal
+        try:
+            assert child_pid.exists(), 'server must have launched its child'
+            pid = int(child_pid.read_text())
+            assert os.getpgid(pid) == process.pid
+            # Pin this child before cleanup. Looking up its numeric PID after
+            # the group exits can observe an unrelated process.
+            if hasattr(os, 'pidfd_open'):
+                try:
+                    pidfd = os.pidfd_open(pid)
+                except OSError as exc:
+                    if exc.errno != errno.ENOSYS:  # Python newer than the kernel
+                        raise
+        except BaseException:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-            pytest.fail('positive control: server must have launched its child')
+            raise
         started.append(time.monotonic())
         return process
 
     monkeypatch.setattr(q.subprocess, 'Popen', ready_worker)
     monkeypatch.setattr(q, 'BUDGET_SECONDS', .3)
-    result = q.judge('checkpoint', shlex.join([sys.executable, str(script)]))
-    assert result['outcome'] == 'unknown' and 'budget exhausted' in result['reason']
-    assert time.monotonic() - started[0] < 2
-    assert child_pid.exists(), 'positive control: server must have launched its child'
+    try:
+        result = q.judge('checkpoint', shlex.join([sys.executable, str(script)]))
+        assert result['outcome'] == 'unknown' and 'budget exhausted' in result['reason']
+        assert time.monotonic() - started[0] < 2
+        if pidfd is not None:
+            poll = select.poll()
+            poll.register(pidfd, select.POLLIN)
+            events = poll.poll(1000)
+            assert events and events[0][1] & select.POLLIN, 'descendant survived timeout'
+            return
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
     pid = int(child_pid.read_text())
-    from pathlib import Path
     proc = Path(f'/proc/{pid}/stat')
     deadline = time.monotonic() + 1
     while _descendant_running(proc) and time.monotonic() < deadline:

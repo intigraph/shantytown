@@ -559,7 +559,7 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
 
 # --- the HAUL advance (the sequenced-worker self-feed) -----------------------
 
-# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (Stiwi's call,
+# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (the operator's call,
 # on the design bead). Deliberately NOT derived from triage's 400k
 # CYCLE_THRESHOLD_K — the two lines answer different questions. 400k is the
 # NEW-work dispatch wall: past it, an agent must cycle before TAKING work. A
@@ -1348,10 +1348,21 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             return ""
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
+    # A short roster is still worth prioritizing, but it must SAY it is short: the
+    # workflow below has no other way to show that crew members are missing from it.
     try:
-        agents = [a for a in reg.all().exact() if a.name != me]   # never prioritize itself
-    except (OSError, PartialAnswer):
+        roster = reg.all()
+        try:
+            cards = roster.exact()
+        except PartialAnswer:
+            cards = roster.at_least()
+            print(f"  note: crew roster is PARTIAL ({roster.note() or 'capped read'}); "
+                  "this workflow covers only the cards that were read", file=sys.stderr)
+        agents = [a for a in cards if a.name != me]   # never prioritize itself
+    except OSError as exc:
         agents = []                               # no crew dir -> events-only workflow
+        print(f"  note: crew registry UNREADABLE ({type(exc).__name__}); "
+              "this workflow covers events only", file=sys.stderr)
     candidates = workflow.classify(agents, panes, plate,
                                    stopped=stopped, now=now)
     candidates = workflow.fold_events(
@@ -1418,6 +1429,18 @@ def _main(argv: list[str] | None = None) -> int:
     me = _stop_identity(reg, panes, me_env)
     if me is None:
         return 1
+    # n0wc: every Stop runs send, haul and (leads) drain as separate processes,
+    # and each read the owner plate with exact projections: about 10 /query per
+    # stop, about 20 s each when Quipu read dispatch is saturated. Inside the
+    # hook scope, complete owner projections are shared for at most the stale
+    # TTL (own writes invalidate) and each read gets one attempt: an
+    # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
+    from .owner_display_cache import hook_reads
+    with hook_reads():
+        return _dispatch(mode, reg, events, panes, me, root)
+
+
+def _dispatch(mode, reg, events, panes, me, root) -> int:
     if mode == "send":
         result = _send(reg, events, panes, me, root)
         from . import agent_hold

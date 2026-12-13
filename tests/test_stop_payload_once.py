@@ -1,6 +1,6 @@
 """aegis-zxor: the haul Stop hook reads its stdin payload ONCE.
 
-On vati (overdue_spec_changes on) the spec-boundary read drained the hook's
+On alpha (overdue_spec_changes on) the spec-boundary read drained the hook's
 stdin, then stop_advice json-loaded an empty stream and wrote a NULL session
 identity into context_budget on every such Stop, so soft self-cycles failed
 "incomplete hook session identity" (wu, 2026-11-12).

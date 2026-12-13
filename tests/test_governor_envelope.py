@@ -1,6 +1,6 @@
 """The seven_day pace bound as a SPENDING ENVELOPE (aegis-zowv5j).
 
-Stiwi 2026-09-27: "I want the big up front burst like we did, but we need to
+The operator 2026-09-27: "I want the big up front burst like we did, but we need to
 conserve some budget for the final days of the limit."
 
 A constant ratio cannot say that, and it fails in BOTH directions:
@@ -124,7 +124,7 @@ def test_the_envelope_interpolates_the_declared_points(tmp_path):
 # THE BEAD'S FIRST ARM WAS (10%, 35%) GROWS, AND ITS OWN CURVE SAYS OTHERWISE:
 # the envelope at 10% elapsed is 20 + 20 x 10/14 = 34.3%, so 35% is 0.7 points
 # outside it. Both rows are pinned so the boundary is visible, not smoothed over;
-# which one Stiwi meant is a curve edit, not a code change (reported on the bead).
+# which one the operator meant is a curve edit, not a code change (reported on the bead).
 @pytest.mark.parametrize("elapsed,used,grows", [
     (0.10, 33.0, True),    # the front-loaded burst: 3.3x pace, inside envelope
     (0.10, 35.0, False),   # the bead's arm: 0.7 points OUTSIDE its own curve

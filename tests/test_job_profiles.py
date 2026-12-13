@@ -22,12 +22,11 @@ def plan(tmp_path, kind='task', policy=None):
                     role_of=lambda _: 'administrator', name='eph-'+kind+'-123abc')
 
 
-@pytest.mark.parametrize('kind,harness', [('review','codex'), ('task','claude'),
-                                         ('merge','claude'), ('triage','claude')])
-def test_local_bootstrap_golden(tmp_path, monkeypatch, kind, harness):
+@pytest.mark.parametrize('kind', ['review', 'task', 'merge', 'triage'])
+def test_local_bootstrap_golden(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(jp, 'from_quipu', lambda: pytest.fail('unexpected registry read'))
     rec = plan(tmp_path, kind)
-    assert rec['harness'] == harness
+    assert rec['harness'] == 'codex'
     assert rec['max_turns'] == 40 and rec['deadline'] == 4600
     assert 'agent_type' not in rec
     assert eph.job_verdicts(rec) == eph.VERDICTS

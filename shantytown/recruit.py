@@ -49,8 +49,6 @@ class State:
     claimed: frozenset = frozenset()
     #: repo -> open PR head branch names; a missing repo or None is UNKNOWN.
     pr_heads: dict = field(default_factory=dict)
-    #: Repositories with no room for another job.
-    repo_full: frozenset = frozenset()
     forgejo: frozenset = frozenset()
     forge_token: bool = False
     #: Items whose last recruit failed recently; a refill would repeat it.
@@ -114,8 +112,6 @@ def skip_reason(row, state: State) -> str | None:
     repo = repo_of(row)
     if repo is None:
         return "repo-unknown"
-    if repo in state.repo_full:
-        return "repo-full"
     if repo in state.forgejo and not state.forge_token:
         return "forge-token"
     heads = state.pr_heads.get(repo)
@@ -264,12 +260,20 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             repo_full=frozenset(), now=None) -> State:
+             now=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown)."""
     now = time.time() if now is None else now
-    recs, queued, drops = eph.records(root), eph.tickets(root), eph.dropped(root, now)
+    # A done or merged report holds its item for good, not just while the
+    # record is hot: archived task records for the candidate items are read too
+    # (aegis-wye3.2; otherwise an item left open after its merge relaunches).
+    # claimed() reads only live records and cooling() a 6 h window, so neither
+    # changes by including them.
+    items = {r.get("id") for r in rows} - {None}
+    recs = eph.records(root, include_archive=True, where=lambda row: (
+        row.get("job") == "task" and row.get("item") in items))
+    queued, drops = eph.tickets(root), eph.dropped(root, now)
     held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
     repos = {repo_of(r) for r in rows} - {None}
     heads = {}
@@ -282,12 +286,12 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
         except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
             heads[repo] = None
     return State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
-                 repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
+                 forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
-         forge_token=False, repo_full=frozenset(), disk_hold=lambda: "",
+         forge_token=False, disk_hold=lambda: "",
          source="event", now=None, comment=None, log=print) -> Fill:
     """Queue task tickets for ranked ready work into the pool's free slots.
 
@@ -318,7 +322,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return result
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
-                     forge_token=forge_token, repo_full=repo_full, now=now)
+                     forge_token=forge_token, now=now)
     picks = rank(rows, state)[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
@@ -387,8 +391,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
 #   superseded  the event can never apply again (the item moved to a new
 #               revision, left the ready set, closed, was finished, or carries a
 #               hold); a later revision is a new event and re-arms it.
-#   pending     it may apply later (a job holds it, it is cooling, an open PR or
-#               a full repository, a live crew member owns it); the drain offers
+#   pending     it may apply later (a job holds it, it is cooling, an open PR,
+#               a live crew member owns it); the drain offers
 #               it again until pr_events.PENDING_TTL_S expires it.
 
 #: skip_reason() answers that a new item revision is needed to clear.

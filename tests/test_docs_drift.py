@@ -150,7 +150,7 @@ def test_no_doc_advertises_a_command_the_cli_does_not_have():
 # --- the binary is `st`; `shanty` is somebody else's command -----------------
 
 def test_no_doc_tells_the_reader_to_run_shanty():
-    """`shanty` is Stiwi's tmux wrapper — a DIFFERENT program that is not us and
+    """`shanty` is the operator's tmux wrapper — a DIFFERENT program that is not us and
     is not on PATH here. Naming a command `shanty <cmd>` is not a typo; it sends
     the reader to another tool. vision.md may still MENTION shanty as a peer
     project; what it may not do is present it as our invocation.
@@ -313,8 +313,8 @@ def test_config_table_lists_every_shanty_env_var_the_code_reads():
         if n not in documented and n not in _ENV_ALLOWLIST
     }
     assert not undocumented, (
-        f"these SHANTY_* env vars are read by the code but absent from the README "
-        f"Configuration table (which claims to list everything): {sorted(undocumented)}. "
+        f"these SHANTY_* env vars are read by the code but absent from "
+        f"docs/configuration.md: {sorted(undocumented)}. "
         f"Add each to the table, or to _ENV_ALLOWLIST with a reason if it is not "
         f"operator-facing. SHANTY_ROOT is the one that already bit us."
     )

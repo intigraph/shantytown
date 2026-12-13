@@ -5,7 +5,10 @@ import os
 import re
 
 KINDS = ('review', 'merge', 'triage', 'task')
-HARNESS = dict(review='codex', merge='claude', triage='claude', task='claude')
+# aegis-87h (sattler 2026-12-13): every PR-lifecycle job defaults to codex. The
+# deployed [ephemeral.harness_by_job] already said so; this makes the code agree
+# when that table is absent. An explicit --harness still wins.
+HARNESS = dict(review='codex', merge='codex', triage='codex', task='codex')
 VERDICTS = ('approve', 'request-changes', 'merged', 'blocked', 'done', 'failed', 'enqueued')
 
 

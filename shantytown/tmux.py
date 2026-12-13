@@ -127,11 +127,27 @@ def _codex_launch_body(pane: str, text: str) -> bool:
     by the attributed sender and the completion marker launch delivery ends
     them with; an ordinary message never carries both.
     """
-    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane):
+    # Named-list jobs reuse a short name with a -N suffix once it is taken;
+    # without it, eph-task-dilo-3 got an unframed launch body.
+    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
         return True
     last = text.rstrip('\n').rsplit('\n', 1)[-1]
     return (text.startswith('[from st startup] ')
             and bool(_STARTUP_MARKER.fullmatch(last)))
+
+
+def _codex_framed_body(pane: str, text: str) -> bool:
+    """Whether a Codex send must be one framed paste submitted only once settled.
+
+    Launch bodies always are. So is ANY body longer than one chunk: unframed
+    chunks arrive inside Codex's paste-burst heuristic, which folds them into
+    `[Pasted Content N chars]` placeholders that keep repainting after the
+    composer first looks nonempty. An Enter sent on that first frame was lost,
+    and a 3.2k-character tend notice sat unsubmitted in a planner's composer
+    while every later send was refused as occupied. A single framed paste
+    followed by the settled-composer wait is the path launch bodies already use.
+    """
+    return _codex_launch_body(pane, text) or len(text) > _SEND_CHUNK
 
 
 def _codex_submission_busy(screen: str) -> bool:
@@ -989,7 +1005,7 @@ class Tmux:
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
         trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
-        bracketed = codex and submit and _codex_launch_body(pane, text)
+        bracketed = codex and submit and _codex_framed_body(pane, text)
         if bracketed:
             # Unframed startup writes can still be draining after the composer
             # looks stable: Enter then joins Codex's heuristic paste burst and
@@ -1021,7 +1037,13 @@ class Tmux:
             # of a submit. Read the settled chrome before choosing its key.
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
-            launch = _codex_launch_body(pane, text)
+            launch = _codex_framed_body(pane, text)
+            # Only startup bodies require the settled paste or nothing. A long
+            # ordinary body whose typed text Codex then takes out of the
+            # composer (into its queued follow-ups) ends the wait instead, and
+            # the checks after the key report what actually happened.
+            strict = _codex_launch_body(pane, text)
+            seen_typed = False
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
@@ -1045,12 +1067,15 @@ class Tmux:
                     # Compare only the composer, so unrelated chrome cannot
                     # keep a settled paste waiting forever. This authorizes
                     # the first key only, never a retry of clipped input.
+                    seen_typed = True
                     composer = triage.codex_composer(current) or current
                     stable_polls = stable_polls + 1 if composer == previous_composer else 0
                     previous_composer = composer
                     if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
                         break
                 else:
+                    if seen_typed and not strict:
+                        break
                     previous_composer = None
                     stable_polls = 0
             else:
@@ -1197,7 +1222,7 @@ class Tmux:
         was_busy = _codex_submission_busy(before)
         # The experiment adds a retained-frame gate; flag OFF preserves
         # the existing owned-composer retry for launches and crew alike.
-        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane))
         guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
@@ -1582,7 +1607,7 @@ class Tmux:
         """Replace the PROCESS in the session's pane, KEEPING the session.
 
         This is the difference between cycling an agent and evicting its
-        operator, and it is the whole of Stiwi's 2026-09-21 complaint: "it
+        operator, and it is the whole of the operator's 2026-09-21 complaint: "it
         kicked me out of claude code and i had to reattach". `kill_session`
         destroys the session, and destroying a session DETACHES every client
         attached to it — so the human watching an agent get cycled was dropped

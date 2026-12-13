@@ -3,7 +3,7 @@
     <root>/shantytown.toml    (optional; absent means the built-in defaults)
 
 THE FILENAME IS `shantytown.toml`, NOT `shanty.toml`, for the same reason the
-binary is `st` and not `shanty` (cli.py's docstring): `shanty` is Stiwi's tmux
+binary is `st` and not `shanty` (cli.py's docstring): `shanty` is the operator's tmux
 command — a DIFFERENT program on the same operator's PATH and in the same
 workspaces. `shanty.toml` in a repo root is a file that program has every right
 to claim, and a config file two tools each believe they own is a config file that
@@ -155,6 +155,7 @@ class Ephemeral:
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    foreground_signal: str | None = field(default=None, kw_only=True)
     names: tuple = ()
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
@@ -297,6 +298,9 @@ class Config:
     jobs_timed_files: str = "refuse"
     # Activation belongs to the producer's declared config, never ambient env.
     escalation_poller_carrier_enabled: bool = False
+    # [escalation] human_proxy: the agent a gate-backstop ask goes to after the
+    # administrator's delivery (aegis-oo2). None = the deployment never said.
+    escalation_human_proxy: str | None = None
     publication_denylist: dict[str, str] = field(default_factory=dict)
     publication_item_prefix: str = ""
     publication_public_forgejo_repos: tuple[str, ...] = ()
@@ -306,6 +310,7 @@ class Config:
     mode: str = DEFAULT_MODE
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
+    triage_recipient_role: str = "administrator"
     admin_wake_budget: AdminWakeBudget = field(default_factory=AdminWakeBudget)
     fleet: Fleet = field(default_factory=Fleet)
     # [crew.<name>] — identity declared IN THIS FILE (GitHub #11). Empty means the
@@ -416,7 +421,7 @@ class Config:
     # reads as applied).
     model_default: str | None = None
     model_by_role: dict[str, str] = field(default_factory=dict)
-    # WHERE AN AGENT GOES WHEN ITS MODEL IS OUT OF BUDGET (Stiwi 2026-09-21:
+    # WHERE AN AGENT GOES WHEN ITS MODEL IS OUT OF BUDGET (the operator 2026-09-21:
     # "we hit fable limits. we need to support this in st"). A usage limit is
     # not an outage and not an expired login: the account is fine, the agent is
     # fine, and ONE model is unavailable for a while. Nothing in st could say
@@ -514,11 +519,11 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+_TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
+             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -586,6 +591,13 @@ def _resolve(data: dict, path: Path) -> Config:
     # against what `[roles.*]` declares (GitHub #37). No ordering hazard: both
     # tables come out of the same already-parsed `data`.
     declared_roles = _roles(path, _table(path, data, "roles"))
+    from .tier import VALID_ROLES
+    triage = _table(path, data, "triage")
+    _refuse_unknown(path, "triage", triage, {"recipient_role"})
+    recipient = triage.get("recipient_role", "administrator")
+    if (not isinstance(recipient, str) or not recipient.strip()
+            or recipient not in set(VALID_ROLES) | set(declared_roles)):
+        raise ConfigError(f"{path}: [triage] recipient_role must be a built-in or declared role")
     harness_default, harness_by_role, harness_required_by_role = _harness(
         path, _table(path, data, "harness"), declared=set(declared_roles))
     (model_default, model_by_role,
@@ -661,6 +673,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   jobs_timed_files=_jobs_timed_files(path, _table(path, data, "jobs")),
                   escalation_poller_carrier_enabled=_escalation_poller(
                       path, _table(path, data, "escalation_poller")),
+                  escalation_human_proxy=_escalation(path, _table(path, data, "escalation")),
                   overdue_external_unlocks=external_unlocks,
                   accounts=_accounts(path, _table(path, data, "accounts")),
                   memory=_memory(path, _table(path, data, "memory")),
@@ -673,6 +686,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   model_fallback=model_fallback,
                   model_fallback_by_role=model_fallback_by_role,
                   hibernate=_hibernate(path, _table(path, data, "hibernate")),
+                  triage_recipient_role=recipient,
                   admin_wake_budget=_admin_wake_budget(path, _table(path, data, "admin_wake_budget")),
                   fleet=_fleet(path, _table(path, data, "fleet")),
                   crew=_crew(path, _table(path, data, "crew"),
@@ -703,6 +717,16 @@ def _resolve(data: dict, path: Path) -> Config:
 
 
 INBOX_STORES = ("seed", "message-graph")
+
+
+def _escalation(path: Path, tbl: dict) -> str | None:
+    _refuse_unknown(path, "escalation", tbl, {"human_proxy"})
+    proxy = tbl.get("human_proxy")
+    if proxy is None:
+        return None
+    if type(proxy) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", proxy):
+        raise ConfigError(f"{path}: escalation.human_proxy must be one agent name")
+    return proxy
 
 
 def _escalation_poller(path: Path, tbl: dict) -> bool:
@@ -1444,7 +1468,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"foreground_signal", "mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1498,6 +1522,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if "foreground_signal" in tbl:
+        signal = tbl["foreground_signal"]
+        if not isinstance(signal, str) or not Path(signal).is_absolute():
+            raise ConfigError(f"{path}: ephemeral.foreground_signal needs an absolute path")
+        if values["max_agents"] > 1:
+            raise ConfigError(f"{path}: foreground offload requires max_agents = 1 or 0")
+        values["foreground_signal"] = signal
     names = tbl.get("names", [])
     if (not isinstance(names, list)
             or any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9]{1,15}", n)

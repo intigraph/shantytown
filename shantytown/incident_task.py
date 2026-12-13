@@ -10,7 +10,7 @@ import json
 import os
 import re
 
-from .ephemeral import Request, validate
+from .ephemeral import Request, is_ephemeral_name, validate
 from .incident_consumer import _canonical, _create_once, _digest, _journal_dir_ok
 from .incident_report import Refusal
 from .incident_review import Jobs, _receipt
@@ -31,7 +31,8 @@ def _bound(row, request):
                 'job': 'task', 'item': request.item, 'repo': request.repo,
                 'pr': None, 'head': None}.items())
             and isinstance(row.get('name'), str)
-            and re.fullmatch('eph-task-[0-9a-f]{6}', row['name']) is not None)
+            # The shared name rule: a configured names list allocates non-hex tokens.
+            and is_ephemeral_name(row['name']) and row['name'].startswith('eph-task-'))
 
 
 def dispatch(*, frozen, frozen_sha256, journal, read_fix, admit, jobs: Jobs):

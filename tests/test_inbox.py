@@ -163,7 +163,7 @@ def test_the_tracker_mapping_is_an_ordinary_item_a_human_can_see(tmp_path: Path)
     raw = json.loads((tmp_path / "items" / f"{msg.id}.json").read_text())
     assert raw["title"] == "inbox: read st-1"
     assert raw["assignee"] == "ellie"
-    assert raw["labels"] == "inbox"
+    assert raw["labels"] == ["inbox"]
     assert "sattler" in raw["description"]
 
 
@@ -237,10 +237,10 @@ def test_a_backend_with_no_title_cap_carries_a_long_message(tmp_path: Path):
 
 
 # --- ATTRIBUTION: an unsigned pane message reads as the OPERATOR -------------
-# Stiwi, 2026-08-02: "crew comms could be more clear afa who is saying what,
+# The operator, 2026-08-02: "crew comms could be more clear afa who is saying what,
 # some of those msgs could seem as they're from me."
 #
-# send-keys types at the SAME prompt the human uses. Stiwi's word carries
+# send-keys types at the SAME prompt the human uses. The operator's word carries
 # authority no agent has (approvals, one-way doors, permission to push a public
 # repo), so an unsigned coordinator message can be read as an operator approval
 # and the recipient cannot tell. These two tests are a DIFFERENTIAL: the second

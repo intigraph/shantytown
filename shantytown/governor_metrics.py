@@ -1,6 +1,6 @@
 """governor_metrics — every governor DECISION and its INPUTS, as Prometheus series.
 
-Stiwi, 2026-09-01 (aegis-ycqgyx), verbatim: *"I want to ensure that we have
+The operator, 2026-09-01 (aegis-ycqgyx), verbatim: *"I want to ensure that we have
 visibility and instrumentation for this balance that the governor is giving
 whenever a governor makes a decision or uses some type of inputs we should be
 tracking that in our Prometheus export we should also be able to tell the balance
@@ -407,7 +407,7 @@ def _window_rows(out: _Out, lane: str, utilization, readings, now: float) -> Non
         # The spending envelope's allowance at this elapsed (aegis-zowv5j);
         # absent for a constant-ratio row, never a fabricated 100.
         out.add("st_governor_pace_envelope_percent", use.envelope_pct, **lb)
-        # THE BALANCE Stiwi asked for: points still spendable before this
+        # THE BALANCE the operator asked for: points still spendable before this
         # window's own drain ceiling stops the fleet.  Read off `WindowUse`,
         # which derives the ceiling from the drain tier rather than from a second
         # configured number that could drift away from it.

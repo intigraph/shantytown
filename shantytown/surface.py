@@ -8,7 +8,7 @@ tests/test_command_count.py pins this table to the parser and the docstring.
 """
 from __future__ import annotations
 
-#: THE SURFACE, declared once (Stiwi, 2026-09-17): eight verbs stay top-level and
+#: THE SURFACE, declared once (the operator, 2026-09-17): eight verbs stay top-level and
 #: the other forty live under five groups. `None` marks a verb; a tuple
 #: is a group's leaves, in `--help` order. This is the one copy of the count
 #: that is code, and every other copy has to agree with it.

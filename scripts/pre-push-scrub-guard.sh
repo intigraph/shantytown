@@ -1027,7 +1027,7 @@ while read -r _lref lsha _rref rsha; do
     # arnold after exactly that: the guard refused his first push correctly, he
     # added a scrub COMMIT because the leaking commit had already reached the
     # internal forge and could no longer be amended, and the second push PASSED
-    # while `braino@vati` went into public history at bb40959.
+    # while `user@host` went into public history at bb40959.
     #
     # The trap punished the right instinct: a scrub commit is what a careful
     # author reaches for FIRST when refused, and the guard's own remedy text said

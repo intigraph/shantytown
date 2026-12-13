@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from .answer import Answer
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity
-from . import seeds_read_cache, seeds_push_read
+from . import seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
 SEEDS = "https://seeds.local/"
@@ -143,17 +143,21 @@ def _query_live(proof, query: str, timeout: int, *, verbose: bool = False) -> di
 
 
 def typed_cells_query(proof, query: str, timeout: int, *, verbose: bool = True) -> dict:
-    """Declare an expanded, typed result read before choosing its transport.
-
-    Item identity cannot be reconstructed from the projection's compact cells.
-    This is a separate supported primary read, never recovery from a push
-    refusal and never evidence about the projection's execution time.
-    """
+    """Select one representation and transport before reading any rows."""
     if verbose is not True:
         raise ValueError("typed cells require the verbose wire representation")
     with declared_query_identity("st-typed-cells", operation="typed-cells"):
-        return _query_wire(proof, query, seeds_read_cache.projection_timeout(timeout),
-                           verbose=True, declared_agent="st-typed-cells")
+        timeout = seeds_read_cache.projection_timeout(timeout)
+        if query_terms.enabled():
+            if seeds_push_read.enabled():
+                if seeds_read_cache.primary_reads_required():
+                    raise ValueError("primary profiling unavailable on the projection")
+                result = seeds_push_read.read(proof, query, timeout, typed=True)
+            else:
+                result = _query_wire(proof, query, timeout, typed=True,
+                                     declared_agent="st-typed-cells")
+            return query_terms.validate(result)
+        return _query_wire(proof, query, timeout, verbose=True, declared_agent="st-typed-cells")
 
 
 def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True) -> dict:
@@ -166,7 +170,7 @@ def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True)
 
 
 def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
-                declared_agent: str | None = None) -> dict:
+                declared_agent: str | None = None, typed=False) -> dict:
     headers = {"Content-Type": "application/json", "X-Quipu-Client": "seeds"}
     headers.update(read_headers())
     if declared_agent is not None:
@@ -175,6 +179,8 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
         # An inherited QUIPU_AGENT normally wins caller attribution. These two
         # explicit read contracts must remain separately measurable even then.
         headers["X-Quipu-Agent"] = declared_agent
+    if typed:
+        headers["Accept"] = query_terms.MEDIA
     payload = {"query": query}
     if verbose:
         payload["verbose"] = True
@@ -188,8 +194,11 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
     with open_read(proof.quipu_url, request, timeout=timeout, opener=urlopen) as response:
         if response.status != 200:
             raise ValueError("plate query did not succeed")
-        body = response.read(8 * 1024 * 1024 + 1)
-        if len(body) > 8 * 1024 * 1024:
+        if typed and response.headers.get("Content-Type") != query_terms.MEDIA:
+            raise ValueError("typed projection media type mismatch")
+        limit = query_terms.LIMIT if typed else 8 * 1024 * 1024
+        body = response.read(limit + 1)
+        if len(body) > limit:
             raise ValueError("plate response byte budget reached")
         result = json.loads(body)
     return _validate_query(result, query)
@@ -477,7 +486,21 @@ def _retry_owner_projection(function):
             raise ValueError("owner projection recovery allowance must be 3..8")
         budget = {"remaining": tokens,
                   "deadline": time.monotonic() + 3 * kwargs.get("timeout", 30)}
+        from .owner_display_cache import single_attempt
+        if single_attempt():
+            # n0wc: a Stop hook does not loop. It may restart ONCE after a
+            # moved watermark or store change (routine under fleet writes);
+            # an HTTP 408 narrowing restart is not retried, because restarting
+            # a read the store already timed out is what saturates Quipu.
+            # aegis-a5pr: the one-restart cap is its own counter. Setting the
+            # shared recovery tokens to 2 also left a Stop read exactly ONE
+            # entity repair, so a second concurrent write to any owner's item
+            # during a lead's roster read marked every plate UNKNOWN. Repairs
+            # keep the ordinary token allowance (and the time deadline).
+            budget["restarts"] = 1
+            budget["hook"] = True
         error = "projection changed"
+        moved = False
         while budget["remaining"]:
             budget["remaining"] -= 1
             try:
@@ -485,6 +508,16 @@ def _retry_owner_projection(function):
                     return function(*args, **kwargs)
             except seeds_read_cache.WatermarkMoved as changed:
                 error = str(changed)
+                timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
+                moved = not timed_out
+                if budget.get("hook"):
+                    if (timed_out or budget["restarts"] <= 0 or isinstance(
+                            changed, seeds_read_cache.RepairBudgetExhausted)):
+                        # No restart after a store timeout, after the one
+                        # allowed restart, or when repairs used every token.
+                        budget["remaining"] = 0
+                    else:
+                        budget["restarts"] -= 1
                 if isinstance(changed, CandidateReadTimeout):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
@@ -501,6 +534,10 @@ def _retry_owner_projection(function):
                 if budget["remaining"] and not seeds_read_cache.projection_pause(budget):
                     budget["remaining"] = 0
                     error = "owner projection total time budget reached"
+                    moved = False
+        if moved:
+            from .owner_display_cache import CONSISTENCY_MOVED
+            error = f"{CONSISTENCY_MOVED}: {error}"
         return Answer.capped(
             [], how="Seeds owner projection; shared and ephemeral graphs",
             caveat=f"owner plate unreadable within shared retry/time budget: {error}")
@@ -871,23 +908,30 @@ def ranking_rows(proof, *, timeout: int = 30,
 
 
 @declared_read_operation("queue-rows")
-def queue_rows(proof, *, timeout=30):
-    """Only the two capped live lanes, at most 45 subjects; never a board scan."""
-    how = 'Seeds capped Now/Next queue; shared and ephemeral graphs'
+def queue_rows(proof, *, timeout=30, lanes=('now', 'next')):
+    """Only the capped live lanes asked for (both: at most 45 subjects); never a
+    board scan. A reorder within Now reads Now alone: Next's occupancy cannot
+    change Now's order, and an over-cap Next must not freeze it."""
+    from .queue_policy import LANE_CAPS
+    lanes = tuple(lanes)
+    if not lanes or any(lane not in LANE_CAPS for lane in lanes) or len(set(lanes)) != len(lanes):
+        raise ValueError(f'unknown queue lanes {lanes!r}')
+    budget = sum(LANE_CAPS[lane] for lane in lanes)
+    how = 'Seeds capped ' + '/'.join(lane.capitalize() for lane in lanes) + ' queue; shared and ephemeral graphs'
     try:
         graphs = (proof.graph, proof.graph + '#seeds-ephemeral')
         branches = []
         for graph in graphs:
-            for lane in ('now', 'next'):
+            for lane in lanes:
                 branches.append(
                     f'{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/lane> {json.dumps(lane)} . '
                     f'?s <{SEEDS}ontology/status> ?status . FILTER(?status != "closed") '
                     f'?s a <{SCHEMA}Action> ' + ask_record_filter() +
                     f'}} BIND({json.dumps(graph)} AS ?graph) }}')
         query = ('SELECT DISTINCT (STR(?s) AS ?subject) ?graph WHERE { '
-                 + ' UNION '.join(branches) + ' } LIMIT 46')
+                 + ' UNION '.join(branches) + f' }} LIMIT {budget + 1}')
         candidates = _query(proof, query, timeout)['rows']
-        if len(candidates) > 45:
+        if len(candidates) > budget:
             raise ValueError('live lane cap or candidate budget exceeded')
         selected = {}
         for candidate in candidates:
@@ -901,6 +945,8 @@ def queue_rows(proof, *, timeout=30):
             raise ValueError('queue fields incomplete')
         from .queue_policy import validate
         rows = validate(list(grouped.values()))
+        if any(row['lane'] not in lanes for row in rows):
+            raise ValueError('queue row outside the requested lanes')
         for subject, row in grouped.items():
             if subject != SEEDS + 'item/' + quote(row['id'], safe=''):
                 raise ValueError('queue subject changed')
@@ -1117,6 +1163,52 @@ def _retry_deferred_projection(function):
     return read
 
 
+SHED_RETRIES = 2  # per read, across all candidate queries
+
+
+def _shed_retry(call, deadline, retries, server):
+    """Run call(time_left); re-send it once quipu stops shedding (aegis-zknv).
+
+    A 429, or this host's busy gate refusing a background read because of one
+    (QuipuBusy), means the query never ran, so the same query re-sent returns
+    the same candidate set; certification still fences the snapshot. The wait
+    is the longer of the response's Retry-After and the recorded busy window;
+    it and the retry come out of the caller's deadline, never extending it. When
+    the retry would not fit, the refusal stands and the read stays UNKNOWN."""
+    from urllib.error import HTTPError
+
+    from . import quipu_busy
+    while True:
+        time_left = deadline - time.monotonic()
+        if time_left <= 0:
+            raise ValueError("deferral candidate time budget reached")
+        try:
+            return call(time_left)
+        except (HTTPError, quipu_busy.QuipuBusy) as error:
+            if isinstance(error, HTTPError) and error.code != 429:
+                raise
+            if retries["left"] <= 0:
+                raise
+            # The longer of the server's Retry-After and the recorded busy
+            # window. If the busy file could not be written, remaining() is 0;
+            # the response's own Retry-After (else quipu_busy's default) still
+            # holds, so a retry never lands inside the server's cooldown.
+            advertised = 0.0
+            if isinstance(error, HTTPError):
+                header = error.headers.get("Retry-After") if error.headers is not None else None
+                try:
+                    advertised = float(header) if header is not None else quipu_busy.DEFAULT_SECONDS
+                except (TypeError, ValueError):
+                    advertised = quipu_busy.DEFAULT_SECONDS
+            wait = max(advertised, quipu_busy.remaining(server), 0.0) + 0.05
+            # Leave room for the query itself, not just the wait. A wait that
+            # does not fit leaves the refusal standing: UNKNOWN, no retry.
+            if time.monotonic() + wait + 1.0 > deadline:
+                raise
+            retries["left"] -= 1
+            time.sleep(wait)
+
+
 @declared_read_operation("deferred-rows")
 @_retry_deferred_projection
 def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=None) -> Answer[list[dict]]:
@@ -1139,22 +1231,19 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     f'BIND({json.dumps(graph)} AS ?graph) }}'
                 )
         if include_asks:
+            # One notes scan per (graph, status) selects both asks (open, blocked,
+            # in_progress) and resume_when gates (open, blocked). Scanning the same
+            # notes twice cost about 3.6 of the 27.8 s budget (aegis-zknv).
             for graph in graphs:
                 for status in ("open", "blocked", "in_progress"):
+                    test = 'CONTAINS(?markerNotes, "steve_quote:")'
+                    if status != "in_progress":
+                        test += ' || CONTAINS(?markerNotes, "resume_when:")'
                     branches.append(
                         f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
                         f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
-                        f'<{SEEDS}ontology/notes> ?askNotes . '
-                        'FILTER(CONTAINS(?askNotes, "steve_quote:")) } '
-                        f'BIND({json.dumps(graph)} AS ?graph) }}')
-        if include_asks:
-            for graph in graphs:
-                for status in ("open", "blocked"):
-                    branches.append(
-                        f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
-                        f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
-                        f'<{SEEDS}ontology/notes> ?gateNotes . '
-                        'FILTER(CONTAINS(?gateNotes, "resume_when:")) } '
+                        f'<{SEEDS}ontology/notes> ?markerNotes . '
+                        f'FILTER({test}) }} '
                         f'BIND({json.dumps(graph)} AS ?graph) }}')
         if target_ids is not None:
             if not target_ids or len(target_ids) > 25:
@@ -1174,13 +1263,16 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
         groups = [branches] if target_ids is not None else [[branch] for branch in branches]
         candidates = []
         deadline = time.monotonic() + timeout
+        retries = {"left": SHED_RETRIES}
         for group in groups:
             time_left = deadline - time.monotonic()
             if time_left <= 0:
                 raise ValueError("deferral candidate time budget reached")
             remaining = 10000 - len(candidates)
-            rows = _query(proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
-                          + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left)["rows"]
+            rows = _shed_retry(lambda time_left, remaining=remaining, group=group: _query(
+                proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
+                + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left),
+                deadline, retries, proof.quipu_url)["rows"]
             if time.monotonic() >= deadline:
                 raise ValueError("deferral candidate time budget reached")
             candidates.extend(rows)

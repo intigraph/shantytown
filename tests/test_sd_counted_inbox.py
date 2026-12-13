@@ -143,7 +143,7 @@ def test_counted_snapshot_movement_stays_unknown(wire):
 
 @pytest.mark.parametrize('reader', ['count', 'view'])
 def test_count_without_native_inbox_is_unknown_never_the_unbounded_list(reader):
-    """Stiwi's Mac (sd 0.30.2, no `sd msg inbox`) fell back to `sd msg list
+    """The operator's Mac (sd 0.30.2, no `sd msg inbox`) fell back to `sd msg list
     --all-windows` on every status refresh; it outgrew quipu's 10 s query
     timeout (HTTP 408 every ~75 s, QuipuRepeatedTimeouts)."""
     listed = []
@@ -182,3 +182,87 @@ def test_exhaustive_unread_still_uses_the_compatibility_list():
     trk = SimpleNamespace(message_inbox=lambda _: None, list_messages=lambda *a, **k:
                           Answer.complete_read([], how='compatibility fixture'))
     assert MessageGraphInbox(FakeLegacy([]), trk).unread('reader') == []
+
+
+# A busy quipu (a shed read) never widens to the compatibility
+# enumeration, even when the message says HTTP 408 (a background sd reports
+# a shed 408 with Retry-After as busy). A plain 408 keeps today's fallback.
+BUSY_408 = ('quipu read not started (busy): quipu /query is busy (HTTP 408); '
+            'retry after 2s (after 1 retries): request deadline exceeded')
+
+
+@pytest.mark.parametrize('failed', [
+    # sd with the BUSY kind: exit 9, JSON code BUSY.
+    SimpleNamespace(returncode=9, stderr='', stdout=json.dumps(
+        {'error': {'code': 'BUSY', 'message': BUSY_408,
+                   'details': {'code': 'read_not_started', 'http_status': 408}}})),
+    # Exit 9 alone, without a parseable envelope.
+    SimpleNamespace(returncode=9, stdout='', stderr=BUSY_408),
+    # The JSON code alone.
+    SimpleNamespace(returncode=1, stderr='', stdout=json.dumps(
+        {'error': {'code': 'BUSY', 'message': 'HTTP 408'}})),
+    # TRANSITIONAL: sd 0.39 .. 0.42.0 exits 1 with the busy wording.
+    SimpleNamespace(returncode=1, stdout='', stderr=BUSY_408),
+    SimpleNamespace(returncode=1, stdout='', stderr='quipu query timed out: quipu /query '
+                    'is busy (HTTP 408); retry after 2s (after 1 retries): {}'),
+])
+def test_a_busy_read_never_widens_to_the_compatibility_enumeration(failed):
+    trk, calls = tracker([ok({}), failed])
+    with pytest.raises(RuntimeError, match='busy.*not widening'):
+        trk.message_inbox('reader')
+    assert len(calls) == 2, 'the probe and the one inbox read; nothing wider'
+
+
+def test_a_plain_408_still_permits_the_compatibility_enumeration():
+    for stderr in ('quipu /query answered HTTP 408: query timeout',
+                   'quipu query timed out: quipu /query answered HTTP 408: {}'):
+        trk, _ = tracker([ok({}), SimpleNamespace(returncode=1, stdout='', stderr=stderr)])
+        assert trk.message_inbox('reader') is None, stderr
+
+
+def test_a_busy_inbox_read_stops_the_unread_view_before_any_wider_read():
+    """End to end through MessageGraphInbox: busy raises, and the unbounded
+    `sd msg list` window read is never called."""
+    wider = []
+    trk, calls = tracker([ok({}), SimpleNamespace(returncode=9, stdout='', stderr=BUSY_408)])
+    trk.inbox_snapshot = None          # no snapshot reader: exercise fetch() itself
+    box = object.__new__(MessageGraphInbox)
+    box._tracker = trk
+    box._legacy_read = False
+    box._window_unread = lambda me: wider.append(me) or []
+    with pytest.raises(RuntimeError, match='not widening'):
+        box._unread_parts('aegis/crew/reader')
+    assert wider == [] and len(calls) == 2
+
+
+@pytest.mark.parametrize('stderr', [
+    'quipu /query answered HTTP 408: query timeout',
+    'quipu query timed out: quipu /query answered HTTP 408: {}',
+    'HTTP 408 query timeout',
+    'the store is busy but this is not an sd busy answer',
+])
+def test_the_transitional_busy_match_never_takes_a_plain_timeout(stderr):
+    from shantytown.sd import _sd_busy
+    assert not _sd_busy(SimpleNamespace(returncode=1, stdout='', stderr=stderr))
+
+
+def test_a_busy_read_leaves_the_status_bar_count_unknown_not_zero(tmp_path, monkeypatch, capsys):
+    """`st inbox --count` on a busy quipu: exit CANNOT_TELL, nothing on stdout
+    (a parser must not read 0), and nothing cached."""
+    import argparse
+    from shantytown import cli, inbox_count_cache
+    monkeypatch.setenv('ST_INBOX_COUNT_TTL', '180')
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    trk, calls = tracker([ok({}), SimpleNamespace(returncode=9, stdout='', stderr=BUSY_408)])
+    trk.inbox_snapshot = trk.counted_inbox_snapshot = None
+    box = object.__new__(MessageGraphInbox)
+    box._tracker = trk
+    box._legacy_read = False
+    box._window_unread = lambda me: pytest.fail('busy must not widen')
+    monkeypatch.setattr(cli, '_inbox', lambda *a, **kw: box)
+    args = argparse.Namespace(count=True, read=False, read_id=[], dry_run=False)
+    assert cli._inbox_read(args, 'reader') == cli.CANNOT_TELL
+    out = capsys.readouterr()
+    assert out.out == '' and 'busy' in out.err
+    assert inbox_count_cache.get('reader') is None
+    assert len(calls) == 2

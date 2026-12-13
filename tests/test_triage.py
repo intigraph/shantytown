@@ -140,7 +140,7 @@ def test_over_limit_REFUSES_even_related_work():
     relatedness gate: past the line, cycle first — related or not.
 
     737.6k is well past the 400k cycle threshold. It refuses now, with NO
-    relatedness recorded (Stiwi's corrected rule: unconditional) and NO
+    relatedness recorded (the operator's corrected rule: unconditional) and NO
     "% of limit" (400k is a cycle point, not the ~1M ceiling).
     """
     screen = "\n".join(

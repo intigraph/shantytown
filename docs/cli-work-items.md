@@ -2,6 +2,16 @@
 
 The commands under `st work` that change an item, hold it behind a gate or account for what it cost. This page is part of [the CLI reference](cli.md).
 
+## Reordering items in Now
+
+On Seeds, use `st work item update ITEM --if-revision N --rank 3.5` to
+change the rank of an item already in Now. The queue read must be complete
+and within its caps. The update records the previous and new ranks in
+`queue_reorder`. Moving an item into Now still requires an explicit rank,
+`--quote`, `--urgent` and a `--requester` matching `SHANTY_QUEUE_REQUESTER`.
+Those three flags apply only to entering Now: a reorder that passes any of them
+is refused, not silently stripped.
+
 ## Replacing work-item text
 
 `st work item update ITEM --notes-file FILE` fills empty notes or verifies an
@@ -64,6 +74,12 @@ SUBMIT timeouts and READBACK failures preserve UNKNOWN. Verified operations
 report COMMITTED, including already satisfied state; this does not promise a
 new transaction. Dry runs have NOT_APPLICABLE mutation outcome. The operation
 ID correlates diagnostics and does not replace native idempotence or CAS.
+
+For `update --assignee ''`, an exact readback of either an empty string or null
+verifies the cleared owner. An omitted native assignee field leaves the outcome
+UNKNOWN. Other fields retain exact comparison. A nonempty
+owner, failed submission or unreadable readback remains unproven; the command
+never resubmits automatically.
 
 Known SDK exit codes and categories survive wrapping. HTTP auth, policy and
 timeout responses, missing input, malformed JSON, conflicts and indeterminate

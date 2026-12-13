@@ -478,7 +478,7 @@ def checkpoint_since(comments, who: str, since) -> bool:
     borrows the harness-neutral policy rather than inventing a parallel one.
 
     ANY comment by the agent counts, not only a marked one. The directive
-    (Stiwi 2026-09-03) asks for a handoff written by the agent; a gate that
+    (the operator 2026-09-03) asks for a handoff written by the agent; a gate that
     accepted only its own machine-written marker would refuse the exact behaviour
     it exists to produce.
 
@@ -505,7 +505,7 @@ def checkpoint_since(comments, who: str, since) -> bool:
 @dataclass
 class DurableGate:
     """Is there a DURABLE handoff on the held bead, written since the last
-    relaunch? (aegis-902vnu, Stiwi 2026-09-03: "you should be handing off before
+    relaunch? (aegis-902vnu, the operator 2026-09-03: "you should be handing off before
     compaction same with all st agents".)
 
     Separate from `assess`'s checkpoint gate, and the difference is the whole
@@ -576,7 +576,7 @@ def stuck_after() -> float:
     judges it by its pane (up/down), and marks the request stale in its JSON.
 
     A request is consumed by `st fleet tend`. On a host where nothing consumes
-    it (measured: the MacBook, 00:33Z to past 02:55Z on 2026-09-30) it used to
+    it (measured: the second host, 00:33Z to past 02:55Z on 2026-09-30) it used to
     read as a cycle in flight FOREVER, and `st fleet watch` treats a cycle in
     flight as cannot-tell, so the peer administrator became unwatchable.
     Seconds, from $SHANTY_CYCLE_STUCK_AFTER; a bad value falls back to 30 min."""
@@ -927,7 +927,7 @@ def requires_checkpoint_bead(role: str, checkpoint_bead: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# HOW a cycle is performed. Three mechanisms, one policy (Stiwi, 2026-09-21).
+# HOW a cycle is performed. Three mechanisms, one policy (the operator, 2026-09-21).
 # ---------------------------------------------------------------------------
 #
 # Until now there was exactly one: stop the session, start a new one. It is the
@@ -936,7 +936,7 @@ def requires_checkpoint_bead(role: str, checkpoint_bead: str) -> bool:
 # prompt, whose only problem is that its conversation is too long.
 #
 # It also had a cost nobody had named: `kill_session` DETACHES EVERY ATTACHED
-# CLIENT. A cycle therefore ejected the human watching it. Stiwi, verbatim:
+# CLIENT. A cycle therefore ejected the human watching it. The operator, verbatim:
 # "it kicked me out of claude code and i had to reattach". Two of the three
 # mechanisms below fix that outright, because neither destroys the session.
 #

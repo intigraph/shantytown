@@ -101,7 +101,7 @@ def _guard_commands(settings: dict) -> list[str]:
 
 def test_every_role_gets_the_yupana_policy_guard():
     """First-class means you cannot launch an UNGUARDED agent by forgetting a flag
-    (Stiwi 2026-07-19). Every role wires yupana's pre-edit guard on edit-shaped tools."""
+    (the operator 2026-07-19). Every role wires yupana's pre-edit guard on edit-shaped tools."""
     for role in ("worker", "lead", "administrator"):
         cmds = _guard_commands(settings_for_role(role))
         assert cmds, f"{role} has no yupana guard — an unguarded agent is launchable"

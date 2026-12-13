@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -113,6 +114,17 @@ def is_ephemeral_name(name: str | None) -> bool:
     return bool(name) and bool(_NAME.fullmatch(name))
 
 
+def is_job_name(name, *kinds: str) -> bool:
+    """`name` is an allocated job name of one of `kinds` (review, task, ...).
+
+    The ONE rule for identity checks outside this module: hex tokens and
+    configured list names (with their -N reuse suffix) both qualify, exactly
+    what new_name issues. A hex-only regex elsewhere refused list names
+    (aegis-6b6, aegis-j91)."""
+    return (isinstance(name, str) and is_ephemeral_name(name)
+            and any(name.startswith(f"{PREFIX}{kind}-") for kind in kinds))
+
+
 def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
              *, root=None, names: tuple = ()) -> str:
     """Choose under the spawn lock; the caller writes the ledger before unlocking."""
@@ -122,7 +134,8 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
     # removes it. Reading only live jobs would make old receipts ambiguous.
-    used = {p.stem for p in ledger_dir(root).glob("*.json")}
+    from .ephemeral_archive import archived_names
+    used = {p.stem for p in ledger_dir(root).glob("*.json")} | archived_names(root)
     suffix = 1
     while True:
         for short in names:
@@ -143,10 +156,75 @@ def _path(root, name: str) -> Path:
 
 
 def read(root, name: str) -> dict | None:
+    """The record by name: hot first, then the archive (aegis-wye3.2)."""
     try:
         return json.loads(_path(root, name).read_text())
     except FileNotFoundError:
+        pass
+    from .ephemeral_archive import archived_path
+    archived = archived_path(root, name)
+    if archived is None:
         return None
+    try:
+        return json.loads(archived.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def record_path(root, name: str) -> Path:
+    """The record's file: hot, else archived, else where a hot one would be."""
+    p = _path(root, name)
+    if p.exists():
+        return p
+    from .ephemeral_archive import archived_path
+    return archived_path(root, name) or p
+
+
+def hot_names(root) -> set[str]:
+    """Names of the hot (not archived) records, without parsing any."""
+    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")}
+
+
+def ledger_names(root) -> set[str]:
+    """Every job name the ledger holds, hot or archived, without parsing any."""
+    from .ephemeral_archive import archived_names
+    return hot_names(root) | archived_names(root)
+
+
+def ledger_entries(directory, *, since: float | None = None, on_error=None,
+                   _parent=None, _depth=0):
+    """Every entry of a ledger directory and its archive months, as
+    (directory fd, name or None), for readers that open files themselves
+    (job_economics' bounded, no-follow reader). A directory entry is yielded
+    too, with name None for a month, so a caller's scan bound counts it.
+
+    Every lookup is relative to an open directory opened O_NOFOLLOW: a swapped
+    archive or month symlink cannot lead the reader outside the ledger.
+    `since` skips archive months before the month of that time, since a
+    record is archived under the month it ended. `on_error(kind)` is called
+    for an unreadable archive directory, which is skipped.
+
+    This module and ephemeral_archive are the only code that lists the
+    ledger; tests/test_ledger_access_guard.py fails on any other (aegis-wye3.2)."""
+    from .ephemeral_archive import _MONTH, ARCHIVE_DIR
+    first = time.strftime("%Y-%m", time.gmtime(since)) if since is not None else None
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=_parent)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                yield fd, entry.name if _depth != 1 else None
+                deeper = ((_depth == 0 and entry.name == ARCHIVE_DIR)
+                          or (_depth == 1 and _MONTH.fullmatch(entry.name)
+                              and (first is None or entry.name >= first)))
+                if deeper:
+                    try:
+                        yield from ledger_entries(entry.name, since=since, on_error=on_error,
+                                                  _parent=fd, _depth=_depth + 1)
+                    except OSError:
+                        if on_error is not None:
+                            on_error("unreadable archive directory")
+    finally:
+        os.close(fd)
 
 
 def write(root, rec: dict, *, _run_update: bool = False) -> None:
@@ -156,6 +234,20 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     p = _path(root, rec["name"])
+    if not p.exists():
+        # An archived record is updated where it lies: writing it to the hot
+        # directory would leave two copies of one job. Callers must hold the
+        # ledger lock to exclude a move between this check and os.replace.
+        # Otherwise readers prefer the hot copy until the next eligible move.
+        # A concurrent restore would hide a late archived write behind the
+        # older hot copy. Both restore and archived updates require this lock.
+        from .ephemeral_archive import INDEX_KEYS, append_index, archived_path
+        archived = archived_path(root, rec["name"])
+        if archived is not None:
+            p = archived
+            if current is None or any(current.get(k) != rec.get(k)
+                                      for k in (*INDEX_KEYS, "result", "terminal_reconciliation")):
+                append_index(root, rec, p.parent.name, previous=current)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
     with tmp.open('w') as stream:
@@ -176,7 +268,7 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
     The ordinary ledger lock serializes this with result recording and teardown.
     Persistent agents use the existing provisioner without creating a ledger.
     """
-    from .workspace import ensure_worktree, worktree_for, _shared_repo, WorkspaceError
+    from .workspace import WorkspaceError, _shared_repo, ensure_worktree, worktree_for
     ensure = ensure_worktree if ensure is None else ensure
     if not is_ephemeral_name(name):
         return ensure(repo, name)
@@ -194,19 +286,41 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
+    """Hot ledger records: every job not yet archived (aegis-wye3.2).
+
+    History readers pass include_archive=True. `where(row)` then narrows the
+    ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
+    files that can match are opened; hot records are always all returned."""
     out = []
     for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
         try:
             out.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
+    if include_archive:
+        from .ephemeral_archive import archived_records
+        hot = {r.get("name") for r in out}
+        out.extend(r for r in archived_records(root, where) if r.get("name") not in hot)
     return out
 
 
 def live(root) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
     return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+
+
+def unreserve(root, name: str) -> bool:
+    """Drop a spawn's bare admission reservation (aegis-wye3.2). Call under lock().
+
+    Only a LAUNCHING record with no workspace yet is removed: once a worktree,
+    scratch dir or mini exists the job ends through the ordinary teardown
+    instead, so nothing created is ever orphaned by this path."""
+    rec = read(root, name)
+    if rec is None or rec.get("state") != LAUNCHING or rec.get("workspace") or rec.get("mini"):
+        return False
+    _path(root, name).unlink(missing_ok=True)
+    return True
 
 
 def source_job(rec: dict) -> bool:
@@ -397,10 +511,21 @@ def lock(root):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / ".lock", "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
+        token = _LOCKED.set(_LOCKED.get() | {str(d.resolve())})
         try:
             yield
         finally:
+            _LOCKED.reset(token)
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+_LOCKED = ContextVar("ephemeral_ledger_locked", default=frozenset())
+
+
+def lock_held(root) -> bool:
+    """Whether this context holds lock(root). restore() checks it, so a move
+    back to the hot directory never races an archived write (aegis-wye3.2)."""
+    return str(ledger_dir(root).resolve()) in _LOCKED.get()
 
 
 # --- admission ----------------------------------------------------------------
@@ -530,8 +655,8 @@ def authority(actor: str | None, role_of: Callable[[str], str | None], *,
     migration mode also admits a human shell. With verified identity required,
     callers resolve the protected principal first."""
     if recruiter_scope is not None:
-        from .recruiter import Scope
         from .actor_identity import IdentityError
+        from .recruiter import Scope
         if (not require_verified or not isinstance(recruiter_scope, Scope)
                 or actor != recruiter_scope.principal or os.geteuid() != recruiter_scope.uid
                 or request is None):
@@ -662,6 +787,13 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     if refusal := cap_refusal(root, policy, harness, req.job):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
+    if getattr(policy, "foreground_signal", None):
+        from .offload import busy
+        if not host:
+            raise Refused("offload requires a named host")
+        if busy(Path(policy.foreground_signal)):
+            # A transient hold must release a claimed queue ticket, not drop it.
+            raise OverCap("offload awaits a fresh idle foreground signal")
     if req.job == "merge":
         if policy.review_enqueue_enabled:
             raise Refused("merge jobs are retired while review enqueue is enabled; "
@@ -701,7 +833,11 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         record["recruit"] = dict(req.recruit)
 
     if req.job == "triage":
-        previous = [j for j in records(root) if j.get("job") == "triage"
+        head = (req.repo, req.pr, req.head)
+        previous = [j for j in records(root, include_archive=True, where=lambda row:
+                                       row.get("job") == "triage" and
+                                       (row.get("repo"), row.get("pr"), row.get("head")) == head)
+                    if j.get("job") == "triage"
                     and (j.get("repo"), j.get("pr"), j.get("head")) ==
                     (req.repo, req.pr, req.head) and j.get("repair_bundle")]
         if previous:
@@ -1049,7 +1185,11 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     missing tickets are dropped, never launched; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
     lines = []
-    launched = {r.get("ticket") for r in records(root) if r.get("ticket")}
+    claimed = {t["id"] for t in tickets(root) if t.get("state") == CLAIMED}
+    # A claimed ticket whose job was archived must still read as launched.
+    launched = {r.get("ticket") for r in records(
+        root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
+        if r.get("ticket")}
     for t in tickets(root):
         if t.get("state") != CLAIMED:
             continue
@@ -1177,6 +1317,7 @@ def claim_queue_notice(root, tid):
 def account_slot_released(root, *, source=None):
     """Fan out a release event to configured hosts, without a timer or retry loop."""
     import shlex
+
     from . import config
     if source is None:
         kick_drain(root)
@@ -1209,7 +1350,7 @@ def render_tickets(ts: list[dict], now: float) -> list[str]:
 
 # --- pool management (aegis-za4f.3) --------------------------------------------
 #
-# Stiwi: "we'll need [queueing] and to be able to manage the ephemeral agent
+# The operator: "we'll need [queueing] and to be able to manage the ephemeral agent
 # pool." Before this the only way to resize the pool was editing max_agents in
 # shantytown.toml, and the only way to stop launches was max_agents = 0, which
 # REFUSES new work instead of holding it. ephemeral/pool.json is the
@@ -1259,7 +1400,8 @@ def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
 
 def pooled(policy, pool: dict):
     """The policy with the administrator's runtime size applied."""
-    if pool.get("size") is None or policy.max_agents <= 0:
+    # A persisted pool resize may predate offload registration.
+    if getattr(policy, "foreground_signal", None) or pool.get("size") is None or policy.max_agents <= 0:
         return policy
     import dataclasses
     return dataclasses.replace(policy, max_agents=pool["size"])
@@ -1706,8 +1848,29 @@ def _bound_job_servers(rec: dict) -> set:
     return set(spec["server_defs"]) & set(spec.get("mcp_servers") or ())
 
 
+def _receipt_refusal(rec: dict, servers: set, kit_source: str | None) -> str:
+    """Why provisioning's MCP receipt cannot stand in for an unreadable kit, or ""."""
+    receipt = rec.get("kit_mcp_receipt")
+    names = lambda value: isinstance(value, list) and all(isinstance(n, str) for n in value)
+    if not (isinstance(receipt, dict) and names(receipt.get("kit")) and names(receipt.get("job"))):
+        return "provisioning recorded no valid receipt for this job"
+    if not kit_source or receipt.get("source") != kit_source:
+        return "the receipt is not bound to the configured kit source"
+    kit, job = set(receipt["kit"]), set(receipt["job"])
+    if kit & job or servers != kit | job:
+        return "the file's servers differ from the provisioning receipt"
+    if job:
+        spec = rec.get("jobspec") if isinstance(rec.get("jobspec"), dict) else {}
+        if not spec.get("sha256") or spec.get("sha256") != receipt.get("jobspec_sha256"):
+            return "the job spec changed since provisioning"
+        if not job <= _bound_job_servers(rec):
+            return "job-only servers are no longer bound by a valid job spec"
+    return ""
+
+
 def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
-                          before_provision=False) -> str:
+                          before_provision=False, kit_unavailable: str | None = None,
+                          kit_error: str | None = None, kit_source: str | None = None) -> str:
     """Why the launcher must NOT accept Claude Code's folder-trust dialog for this
     job's worktree, or "" when it may (sattler ruling, aegis-e579, 11-21).
 
@@ -1768,11 +1931,31 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
         if not isinstance(servers, dict):
             return f"mcpServers must be a JSON object: {diagnostic}"
         servers = set(servers)
-        allowed = set(expected_servers if expected_servers is not None else ())
-        # The job-only servers st bound into THIS job's hashed spec (za4f.2:
-        # an anonymous quipu-read) are st's kit too; provisioning writes
-        # them into .mcp.json before the trust dialog appears.
-        allowed |= _bound_job_servers(rec)
+        if kit_error is not None:
+            # The kit source ANSWERED, and the answer was empty, rejected,
+            # truncated or malformed: a definite answer, never an outage.
+            return f"{diagnostic}: the provisioned kit is not established ({kit_error})"
+        if kit_unavailable is None:
+            allowed = set(expected_servers if expected_servers is not None else ())
+            # The job-only servers st bound into THIS job's hashed spec (za4f.2:
+            # an anonymous quipu-read) are st's kit too; provisioning writes
+            # them into .mcp.json before the trust dialog appears.
+            allowed |= _bound_job_servers(rec)
+        else:
+            # The kit source NEVER ANSWERED at launch (an outage, not "no kit").
+            # An empty comparison set would blame the kit's own servers, so use
+            # the receipt provisioning wrote for THIS job instead, under the same
+            # rules the live check applies, and refuse on any doubt:
+            #   - the receipt is well formed and bound to the configured source;
+            #   - the file names EXACTLY the receipted crew-kit and job-only names;
+            #   - job-only names are re-authorized now: the job spec is the one
+            #     that authorized them (same digest) and still binds them.
+            # The digest check below still pins the exact bytes.
+            why = _receipt_refusal(rec, servers, kit_source)
+            if why:
+                return f"{diagnostic}: the kit could not be read ({kit_unavailable}); {why}"
+            receipt = rec["kit_mcp_receipt"]
+            allowed = set(receipt["kit"]) | set(receipt["job"])
         if not allowed or not servers <= allowed:
             return f"{diagnostic} names servers outside the provisioned kit: " + \
                    ", ".join(sorted(servers - allowed)[:5] or ["(no kit to compare)"])
@@ -2692,12 +2875,22 @@ def prompt(rec: dict) -> str:
     if rec['job'] == 'task' and rec.get('task_publish_first', True):
         metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
                      "`" + validation_command() + " --focused -- <focused test command>`. "
-                     "A passing check publishes a draft immediately through --publish; continue broad "
-                     "validation on later commits without --focused and reuse that draft; never create a second PR. Continue broad "
-                     "validation afterward as CI. A draft checkpoint preserves unfinished work and "
-                     "does not claim broad validation passed. Keep the PR draft until validation is complete. "
-                     "On every ending the controller attempts a source WIP commit and draft publication; "
-                     "refused or uncertain writes remain unpublished in the ledger.")
+                     "A passing check pushes your job branch immediately through --publish; it opens no PR. "
+                     "Continue broad validation on later commits without --focused; each --publish pushes "
+                     "the same branch. The PR opens only when you report done, titled from your own "
+                     "conventional commit and described by your summary; never open a PR yourself. "
+                     "On every ending the controller commits unfinished source and pushes the branch; "
+                     "the result comment on the item names the branch and head, and the next job for the "
+                     "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
+    if rec.get("resume_branch"):
+        saved = rec["resume_branch"]
+        metadata += (f"\nResume unfinished work: job {rec.get('resumed_from', 'a previous job')} pushed "
+                     f"branch {saved['branch']} at {saved['head']}. Fetch it "
+                     f"(`git fetch origin {saved['branch']}`), verify that head, merge it into your "
+                     "branch, rerun focused checks and continue from there instead of redoing it.")
+        if saved.get("pr") == "unknown":
+            metadata += (" A PR for that branch may already exist (its create reply was lost); "
+                         "st refuses a second one until the forge shows none.")
     if rec.get("resume_repair"):
         saved = rec["resume_repair"]
         metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
@@ -2979,7 +3172,7 @@ def box_state(screen: str, text: str) -> str:
     EMPTY (nothing, or only the dimmed suggestion), OURS (only our text and the
     job's last line is in), PARTIAL (only our text, still arriving), FOREIGN
     (anything we did not type) or UNSEEN (no composer frame on screen)."""
-    from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
+    from .triage import INPUT_EMPTY, INPUT_PLACEHOLDER, input_state
     frame = _composer(screen)
     if frame is None:
         box = _opencode_box(screen)
@@ -3141,7 +3334,7 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 
 
 #: The stored query that answers one repo's review policy (aegis-za4f.17.1,
-#: Stiwi 11-27 03:53Z: "configurable in quipu"). st holds no repo list: the
+#: the operator 11-27 03:53Z: "configurable in quipu"). st holds no repo list: the
 #: policy is a typed fact on the repo's node, and a change is a graph write.
 REVIEW_MODE_QUERY = "repo_review_mode"
 REVIEW_MODES = ("non-author", "none")
@@ -3183,7 +3376,8 @@ def latest_check_runs(checks: list) -> list:
 
 def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: list,
                verdict: dict | None = None, review_mode: str = "non-author",
-               release_files: list | None = None, release_bots: tuple | None = None) -> str:
+               release_files: list | None = None, release_bots: tuple | None = None,
+               comments: list | None = None) -> str:
     """Why this merge must NOT happen, or "". Pure: the caller fetched `pr`
     (GET /repos/R/pulls/N), `reviews` and the head's check runs. Enforced in
     code so "reviews never merge", the pinned head and the lane do not rest on
@@ -3202,7 +3396,7 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
                 f"--head {head[:12]} is a different commit")
     if why := auto_merge_gate(head, pr, reviews, verdict, review_mode,
                               repo=rec.get("repo"), release_files=release_files,
-                              release_bots=release_bots):
+                              release_bots=release_bots, comments=comments):
         return why
     if not checks:
         return "no check runs on the head; green is unproven"
@@ -3214,11 +3408,71 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
     return ""
 
 
+#: The first line of st's own review verdict comment (cli._spawn_post_review_comment).
+_VERDICT_COMMENT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
+
+
+def review_verdicts(reviews: list, comments: list | None = None,
+                    verdict: dict | None = None) -> list[dict]:
+    """Every review verdict on the PR, from ANY head: {verdict, head, at, source}.
+
+    Pure. Sources: GitHub reviews (APPROVED / CHANGES_REQUESTED with their
+    commit), st's verdict comments from an inside author, and the signed-verdict
+    history the caller read (`verdict["history"]`). A row without a full head or
+    a timestamp cannot be ordered and is left out."""
+    rows = []
+    for r in reviews or []:
+        word = {"APPROVED": "approve", "CHANGES_REQUESTED": "changes"}.get(r.get("state"))
+        rows.append({"verdict": word, "head": r.get("commit_id"), "at": r.get("submitted_at"),
+                     "source": "review by " + str((r.get("user") or {}).get("login"))})
+    for c in comments or []:
+        first = (c.get("body") or "").split("\n", 1)[0].strip()
+        match = _VERDICT_COMMENT.fullmatch(first)
+        if match and c.get("author_association") in INSIDE:
+            rows.append({"verdict": "approve" if match[1] == "APPROVE" else "changes",
+                         "head": match[2], "at": c.get("created_at"), "source": "verdict comment"})
+    for h in (verdict or {}).get("history") or []:
+        rows.append({**h, "source": "signed verdict by " + str(h.get("by"))})
+    return [r for r in rows if r["verdict"] and _SHA.fullmatch(r.get("head") or "")
+            and isinstance(r.get("at"), str) and r["at"]]
+
+
+def pr_comments(gh, repo: str, pr: int) -> list:
+    """The PR's issue comments, complete, or Refused: a verdict comment beyond
+    one page could be the standing REQUEST CHANGES."""
+    comments = gh(f"repos/{repo}/issues/{pr}/comments?per_page=100")
+    if (not isinstance(comments, list) or len(comments) >= 100
+            or any(not isinstance(c, dict) for c in comments)):
+        raise Refused("complete comment history is unproved")
+    return comments
+
+
+def outstanding_change_request(head: str, verdicts: list[dict]) -> str:
+    """Why a REQUEST CHANGES still stands, or "" (review ruling B).
+
+    The latest REQUEST CHANGES on the PR, from any head, blocks until a LATER
+    review verdict at the CURRENT head approves. An approval at an older head,
+    or a new push with no review, clears nothing. No review at all blocks
+    nothing: this adds no required review."""
+    changes = [v for v in verdicts if v["verdict"] == "changes"]
+    if not changes:
+        return ""
+    last = max(changes, key=lambda v: v["at"])
+    if any(v["verdict"] == "approve" and v["head"] == head and v["at"] > last["at"]
+           for v in verdicts):
+        return ""
+    return (f"an outstanding REQUEST CHANGES ({last['source']}, at head {last['head'][:12]}, "
+            f"{last['at']}) has no later APPROVE at the current head {head[:12]}")
+
+
 def auto_merge_gate(head: str, pr: dict, reviews: list,
                     verdict: dict | None = None, review_mode: str = "non-author", *,
                     repo: str | None = None, release_files: list | None = None,
-                    release_bots: tuple | None = None) -> str:
-    """Approval and current-head checks; the forge owns the later CI wait."""
+                    release_bots: tuple | None = None, comments: list | None = None) -> str:
+    """Approval and current-head checks; the forge owns the later CI wait.
+
+    `comments` are the PR's issue comments, read so that st's own verdict
+    comments count; None (not read) leaves that source out."""
     if not _SHA.fullmatch(head or ""):
         return "the approved head must be a full 40-hex SHA"
     if (pr.get("head") or {}).get("sha") != head:
@@ -3254,6 +3508,8 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
     # Quipu) stands in for the GitHub approval the shared account cannot give.
     if verdict and verdict.get("blocking"):
         return "a reviewer agent's signed verdict requests changes on this head"
+    if why := outstanding_change_request(head, review_verdicts(reviews, comments, verdict)):
+        return why
     github_ok = any(login != author and r.get("state") == "APPROVED" and r.get("commit_id") == head
                     for login, r in latest.items())
     if review_mode != "none" and not github_ok and not (verdict and verdict.get("approved")):
@@ -3508,8 +3764,15 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
             rec = read(root, name)
             if rec is None or not (rec.get("shuttle_run") or {}).get("state"):
                 return None
+            def save(entry):
+                _store_run(root, name, entry)
+
+            def observe(entry):
+                from .job_run_record import observe as record_finished
+                record_finished(rec, entry, save)
+
             entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec),
-                                 on_step=lambda e: _store_run(root, name, e))
+                                 on_step=save, on_terminal=observe)
             _store_run(root, name, entry)
             return entry
     return _run_guarded(root, name, "end", go)
@@ -3785,7 +4048,11 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     problems = []
     if rec.get('report_evidence', {}).get('item'):
         from .job_evidence import summary
-        text = summary(rec, rec['report_evidence']['item'])
+        try:
+            text = summary(rec, rec['report_evidence']['item'])
+        except ValueError:
+            # A pointer too large for delivery must not also prevent teardown.
+            text = "Result evidence UNKNOWN. Inspect the job ledger."
     elif rec.get('report_evidence'):
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
@@ -3793,6 +4060,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     detail = (f"({why}) " if why else "") + text
+    if rec.get("report_evidence") and len(detail) > 600:
+        # The routing note is optional. The evidence ID at the end is essential.
+        detail = text
     try:
         persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
                       rose=bool(why), item=rec["item"], item_status=None,
@@ -3843,7 +4113,8 @@ def _push_timeout():
 def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool:
     """Any tracked change, any untracked path that is not the launcher's kit,
     or any commit past base is the agent's output: keep it. Uncertain = keep."""
-    from .kit_projection import RECEIPT, read as read_projection
+    from .kit_projection import RECEIPT
+    from .kit_projection import read as read_projection
 
     # Clean-tree validation excludes launcher scratch, but teardown must still
     # preserve unfinished work beside the projection receipt in that directory.
@@ -3882,13 +4153,18 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     return ahead.returncode != 0 or ahead.stdout.strip() not in ("0", "")
 
 
-def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None) -> str:
+def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None,
+                       expected: str | None = None) -> str:
     """Source jobs ending blocked/failed recover committed work before reporting.
 
     PR triage uses its existing publication lease. A task pushes its own branch so
     work is never local-only (aegis-za4f.15: two jobs ended BLOCKED with their
     commits unpushed behind a failed `st repo pr`). Returns a one-line note for
-    the report, or "" when there is nothing to push. Never force, never main."""
+    the report, or "" when there is nothing to push. Never force, never main.
+
+    ``expected`` is a commit the caller already scanned (aegis-b3d9). When given,
+    exactly that commit is pushed and HEAD is never re-read, so a commit made
+    after the caller's scan cannot reach the public branch."""
     if rec.get("job") == "triage":
         return _publish_stranded_triage(rec, git=git, gh=gh)
     ws, name = rec.get("workspace"), rec.get("name")
@@ -3900,13 +4176,18 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
         current = git("-C", ws, "symbolic-ref", "--quiet", "--short", "HEAD")
         if current.returncode or current.stdout.strip() != branch:
             return f"branch NOT pushed: worktree is not on {branch}"
-        ahead = git("-C", ws, "rev-list", "--count", f"{base}..HEAD")
+        if expected is not None and not _SHA.fullmatch(expected):
+            return f"branch {branch} NOT pushed: expected commit unverified"
+        tip = expected or "HEAD"
+        ahead = git("-C", ws, "rev-list", "--count", f"{base}..{tip}")
         if ahead.returncode == 0 and ahead.stdout.strip() == "0":
             return ""
-        head = git("-C", ws, "rev-parse", "HEAD")
+        head = git("-C", ws, "rev-parse", "--verify", f"{tip}^{{commit}}")
         if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
             return f"branch {branch} NOT pushed: local HEAD unverified"
         sha = head.stdout.strip()
+        if expected is not None and sha != expected:
+            return f"branch {branch} NOT pushed: expected commit unverified"
         def run(checkout, *args):
             result = git("-C", str(checkout), *args)
             return result.returncode, result.stdout
@@ -3991,6 +4272,19 @@ def record_publication(root, name, receipt, workspace):
             raise Refused("publication receipt is not bound to a live source-job checkout")
         rec["publication"] = receipt
         rec.pop("publication_refusal", None)
+        write(root, rec)
+
+
+def record_branch_checkpoint(root, name, checkpoint, workspace):
+    """A verified pushed job branch, kept apart from PR bindings (aegis-b3d9)."""
+    with lock(root):
+        rec = read(root, name)
+        if (not rec or not source_job(rec) or rec.get("state") not in (LIVE, LAUNCHING)
+                or rec.get("workspace") != str(workspace)
+                or checkpoint.get("branch") != f"wt/{name}"
+                or not _SHA.fullmatch(checkpoint.get("head") or "")):
+            raise Refused("branch checkpoint is not bound to a live source-job checkout")
+        rec["branch_checkpoint"] = dict(checkpoint)
         write(root, rec)
 
 
@@ -4081,8 +4375,10 @@ def retire_settings(root, rec: dict, *, dry_run: bool = False) -> str:
     follow settings symlinks or sweep a shared role settings directory.
     """
     from types import SimpleNamespace
+
     from . import job_tools
-    from .harness import UnknownHarness, get as get_harness
+    from .harness import UnknownHarness
+    from .harness import get as get_harness
     name = rec.get("name")
     if not is_ephemeral_name(name) or rec.get("state") != DONE:
         return "kept (job termination unproven)"
@@ -4150,6 +4446,47 @@ def _retire_one(root: Path, path: Path, dry_run: bool, *, directory=False) -> st
         return f"kept (settings retirement uncertain: {type(error).__name__})"
 
 
+@contextmanager
+def _teardown_lock(root, name: str):
+    """Serialize two teardowns of ONE job without holding the ledger lock."""
+    d = ledger_dir(root)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f".teardown-{name}.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
+    """Remove a frozen job's destinations. Runs WITHOUT the ledger lock."""
+    out = {"workspace_teardown": _try_remove_workspace(rec, root, git=git)}
+    if rec.get("codex_trust_config"):
+        out["codex_trust_teardown"] = untrust_codex_workspace(rec)
+    results = []
+    seen = {str(Path(rec['workspace']).resolve())} if rec.get('workspace') else set()
+    for entry in rec.get('worktrees', []):
+        dest = str(Path(entry['workspace']).resolve())
+        if dest in seen:
+            continue
+        seen.add(dest)
+        owned = dict(rec)
+        owned.update(entry, name=name)
+        results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
+    out['worktree_teardowns'] = results
+    # Workspace stashes preserve source, not unrelated database/test scratch.
+    # The job has ended; TMPDIR retains its own identity checks and receipt.
+    out['tmpdir_teardown'] = remove_job_tmpdir(rec)
+    # Exact external owner declarations also apply to scratch-only jobs.
+    from . import event_cleanup
+    try:
+        out['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        out['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
+    return out
+
+
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
@@ -4182,38 +4519,31 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     ended = read(root, name) or rec
     if ended.get("result") and (ended.get("shuttle_run") or {}).get("state"):
         run_end(root, name, ended["result"]["verdict"])
-    # A provisioner may have held the ledger lock while the pane was killed.
-    # Re-read AFTER that lock is released: never overwrite its new destinations
-    # with the stale spawn record read at the beginning of teardown.
-    with lock(root):
-        rec = read(root, name)
-        rec["workspace_teardown"] = _try_remove_workspace(rec, root, git=git)
-        if rec.get("codex_trust_config"):
-            rec["codex_trust_teardown"] = untrust_codex_workspace(rec)
-        results = []
-        seen = {str(Path(rec['workspace']).resolve())} if rec.get('workspace') else set()
-        for entry in rec.get('worktrees', []):
-            dest = str(Path(entry['workspace']).resolve())
-            if dest in seen:
-                continue
-            seen.add(dest)
-            owned = dict(rec)
-            owned.update(entry, name=name)
-            results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
-        rec['worktree_teardowns'] = results
-        # Workspace stashes preserve source, not unrelated database/test scratch.
-        # The job has ended; TMPDIR retains its own identity checks and receipt.
-        rec['tmpdir_teardown'] = remove_job_tmpdir(rec)
-        # Exact external owner declarations also apply to scratch-only jobs.
-        from . import event_cleanup
-        try:
-            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            rec['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
-        rec["state"] = DONE
-        rec["settings_teardown"] = retire_settings(root, rec)
-        rec["torn_down_at"] = time.time() if now is None else now
-        write(root, rec)
+    # The ledger lock is held only to freeze and to commit (aegis-wye3.2). Every
+    # spawn, drain and report admission queues on it, so the git worktree
+    # removals, TMPDIR removal and external cleanup run OUTSIDE it: measured,
+    # a teardown holding it across that I/O delayed admissions up to 6.3 s.
+    # A per-job lock serializes two teardowns of the same job instead.
+    with _teardown_lock(root, name):
+        # Freeze: a provisioner may have held the ledger lock while the pane was
+        # killed. Re-read AFTER it is released, and leave LAUNCHING/LIVE so no
+        # provisioner can add a destination after this snapshot (it refuses
+        # outside those states). ENDING still counts toward the cap in live().
+        with lock(root):
+            snapshot = read(root, name)
+            if snapshot.get("state") in (LAUNCHING, LIVE):
+                snapshot["state"] = ENDING
+                write(root, snapshot)
+        done = _teardown_io(root, name, snapshot, git=git)
+        # Commit: merge the results into a fresh read, so a field another writer
+        # set meanwhile (a recorded result, a delivery) is kept.
+        with lock(root):
+            rec = read(root, name) or snapshot
+            rec.update(done)
+            rec["state"] = DONE
+            rec["settings_teardown"] = retire_settings(root, rec)
+            rec["torn_down_at"] = time.time() if now is None else now
+            write(root, rec)
     from .task_order_projection import retire
     try:
         retire(root, name)
@@ -4290,9 +4620,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         current = read(root, name)
         if (current and current.get('result') is None and policy.ephemeral.task_publish_first
                 and current.get('job') == 'task' and current.get('workspace')):
+            from contextlib import contextmanager
+
             from .forge_lifecycle import api
             from .pr_preflight import github
-            from contextlib import contextmanager
             @contextmanager
             def request():
                 from .credentials import delivery_environment
@@ -4320,12 +4651,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         wake = _wake_once(root, name, wake)
     evidence_problems = []
     if create_evidence is not None:
-        from .job_evidence import deliver
+        from .job_evidence import deliver, failure_class
         try:
             rec = deliver(root, name, create=create_evidence, comment=comment)
         except Exception as error:
             rec = read(root, name)
-            evidence_problems.append(f"report evidence UNKNOWN ({type(error).__name__}); inspect before retrying")
+            # A repeat ending must still name the first write's recorded cause.
+            cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
+            evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
     problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
@@ -4399,7 +4732,10 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
             current["last_reap_at"] = now
             current.setdefault("reaps", []).append(receipt)
             write(root, current)
-    return dict(receipt, name=rec["name"], item=rec.get("item"),
+    # Older receipts can name comment ranges, which are not tracker IDs.
+    evidence = (current or rec).get("report_evidence") or {}
+    target = evidence.get("item") if evidence.get("kind") == "child" else rec.get("item")
+    return dict(receipt, name=rec["name"], item=target,
                 line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
 
 
@@ -4512,9 +4848,18 @@ def disk_build_caches() -> tuple[str, ...]:
     return disk.BUILD_CACHES
 
 
+def _settings_candidates(root) -> list[dict]:
+    """DONE records whose settings retirement would do or report something.
+
+    Read-only and unlocked: retire_settings(dry_run=True) only inspects. A record
+    that changes between this scan and the locked re-read is re-judged there."""
+    return [rec for rec in records(root)
+            if rec.get("state") == DONE and retire_settings(root, rec, dry_run=True) != "none"]
+
+
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
@@ -4524,23 +4869,38 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):
-        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
-    # Repair configurations left by older teardown versions. Keep the same
-    # ledger lock as teardown/provisioning; never sweep arbitrary settings.
-    with lock(root):
-        for rec in records(root):
-            if rec.get("state") != DONE:
-                continue
-            result = retire_settings(root, rec, dry_run=dry_run)
-            if result != "none":
-                if not dry_run and rec.get("settings_teardown") != result:
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run, budget_s=orphan_budget_s)
+    # Repair configurations left by older teardown versions; never sweep
+    # arbitrary settings. Selecting is a read-only dry run over every DONE
+    # record (4,096 on 2026-12-13, ~2 s) and runs OUTSIDE the ledger lock, which
+    # spawn admission waits on. The lock is held only per record that has work:
+    # re-read it, confirm it is still DONE, then retire and write, exactly as
+    # teardown/provisioning serialize on the same lock.
+    settings_work = _settings_candidates(root)
+    for seen in settings_work:
+        if dry_run:
+            result = retire_settings(root, seen, dry_run=True)
+        else:
+            with lock(root):
+                rec = read(root, seen["name"])
+                if rec is None or rec.get("state") != DONE:
+                    continue
+                result = retire_settings(root, rec, dry_run=False)
+                if result != "none" and rec.get("settings_teardown") != result:
                     rec["settings_teardown"] = result
                     write(root, rec)
-                if result in ("retired", "would retire") or result.startswith(("kept", "removed", "would remove")):
-                    out.append(f"{rec['name']}: settings {result}")
-            # Build storage is reclaimed at the completion event, not by a
-            # later DONE-ledger sweep: that sweep could discard the newest
-            # warm target or output reused by another process (t8x).
+        if result in ("retired", "would retire") or result.startswith(("kept", "removed", "would remove")):
+            out.append(f"{seen['name']}: settings {result}")
+        # Build storage is reclaimed at the completion event, not by a
+        # later DONE-ledger sweep: that sweep could discard the newest
+        # warm target or output reused by another process (t8x).
+    # Finished, delivered, day-old records leave the hot directory that every
+    # locked scan parses (aegis-wye3.2). A record with settings work this pass
+    # waits for the next one, so its teardown receipt is archived with it.
+    from .ephemeral_archive import archive_pass
+    with measure("ledger-archive", enabled=not dry_run):
+        out.extend(archive_pass(root, now, skip={r["name"] for r in settings_work},
+                                dry_run=dry_run))
     # Aggregate trace retention shares the ledger lock with launch/teardown.
     # Failures remain visible without preventing other reaper recovery work.
     from . import submission_trace_retention
@@ -4607,14 +4967,28 @@ def _left(rec, now) -> str:
     return f"{left}m left" if left >= 0 else f"{-left}m OVER"
 
 
+def listing(root, recs):
+    """Keep started turns in the view and completed Stop counts in the ledger."""
+    from . import job_usage
+    rows = []
+    for rec in recs:
+        if rec.get("harness") == "codex" and rec.get("state") in (LAUNCHING, LIVE, ENDING):
+            rec = dict(rec, turns=job_usage.live_codex_turns(rec, root))
+        rows.append(rec)
+    return rows
+
+
 def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     """Lines for `st agent spawn --list`, `st crew` and the admin's anchor."""
     lines = []
     running = [r for r in recs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
     for r in running:
         target = f" {r['repo']}#{r['pr']}" if r.get("pr") else ""
+        turns = r.get("turns", 0)
+        if r["harness"] == "codex" and not turns:
+            turns = "UNKNOWN"
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
-                     f"{track_of(r)} · {r['state']} · turn {r.get('turns', 0)}/{r['max_turns']} · {_left(r, now)}")
+                     f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}")
     done = sorted((r for r in recs if r.get("state") == DONE),
                   key=lambda r: r.get("ended_at") or 0, reverse=True)[:recent]
     for r in done:

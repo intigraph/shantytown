@@ -400,7 +400,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
     """Of the ready beads, those the COORDINATOR has to hand out: the UNASSIGNED
     ones, only.
 
-    THE THREAD REINTERPRETATION (aegis-wjgt groundwork, Stiwi's call): an
+    THE THREAD REINTERPRETATION (aegis-wjgt groundwork, the operator's call): an
     assigned bead is its worker's OWN QUEUE, not coordinator-dispatch material.
     This used to also count beads assigned to a free worker — which made the
     coordinator the delivery mechanism for work the worker already owned (N
@@ -550,7 +550,7 @@ def held_reason(free: list[str], held: list[tuple[str, str, str]]) -> str:
     the coordinator cannot tell them apart from silence, and the one it will
     assume is the one that makes it act.
 
-    IT DOES NOT FORBID THE PRIORITY BUMP (ruled by Stiwi on aegis-diasw, which
+    IT DOES NOT FORBID THE PRIORITY BUMP (ruled by the operator on aegis-diasw, which
     withdrew the decision that would have removed the escape hatch from `st go`).
     The hatch is legitimate BECAUSE the bump is recorded — bd history carries
     priority per revision with timestamps, so an inflation is visible and

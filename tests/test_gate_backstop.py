@@ -1,7 +1,10 @@
 from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 import pytest
-from shantytown.gate_backstop import Backstop, validate_gate, steve_ask
+from functools import partial
+from shantytown.gate_backstop import Backstop as _Backstop, validate_gate, steve_ask
+from shantytown.protocols import Agent
+Backstop=partial(_Backstop,administrator='sattler',human_proxy='hammond')
 from shantytown.dispatch import Dispatcher, DeferRefused
 from shantytown.files import FilesTracker, FilesRegistry
 from shantytown.tmux import NullPanes
@@ -46,7 +49,7 @@ def test_ask_requires_original_precise_provenance(tmp_path):
  r=[{'id':'x','status':'open','notes':ASK.replace('2026-10-05','2026-10-12')}]
  assert Backstop(tmp_path,NOW,lambda *a:pytest.fail('early')).run(r,lambda _:None)==[]
 def test_gate_priority_and_technical_reason(tmp_path):
- tr=FilesTracker(tmp_path/'items');reg=FilesRegistry(tmp_path/'crew');d=Dispatcher(reg,tr,NullPanes())
+ tr=FilesTracker(tmp_path/'items');reg=FilesRegistry(tmp_path/'crew');reg.set(Agent(name='sattler',role='administrator'));d=Dispatcher(reg,tr,NullPanes())
  tr.update('paper',status='open',priority=0,notes=ASK)
  tr.update('code',status='open',priority=3)
  with pytest.raises(DeferRefused):d.defer('paper','bead','resume_when: closed:code')
@@ -229,3 +232,116 @@ def test_verdict_cools_pending_ask_escalation_without_resetting_stage(tmp_path):
  calls=[]
  assert Backstop(tmp_path,NOW+timedelta(hours=24),lambda *a:calls.append(a) or True).run(r,lambda _:None)==['ask']
  assert len(calls)==1 and calls[0][0]=='hammond'
+
+
+# aegis-oo2: recipients come from cards and config, never from source.
+def test_recipients_are_whoever_the_caller_resolved(tmp_path):
+ r=[{'id':'paper','status':'open','notes':ASK}];calls=[]
+ def deliver(who,msg):calls.append(who);return who
+ for _ in range(3):_Backstop(tmp_path,NOW,deliver,administrator='admin-a',human_proxy='proxy-p').run(r,lambda _:None)
+ assert calls==['admin-a','proxy-p']
+def test_no_proxy_skips_only_the_second_hop(tmp_path):
+ r=[{'id':'paper','status':'open','notes':ASK}];calls=[]
+ def deliver(who,msg):calls.append(who);return who
+ for _ in range(3):_Backstop(tmp_path,NOW,deliver,administrator='admin-a').run(r,lambda _:None)
+ assert calls==['admin-a']
+def test_no_administrator_refuses_the_pass_and_keeps_the_ledger(tmp_path):
+ with pytest.raises(LookupError):_Backstop(tmp_path,NOW,lambda *a:pytest.fail('delivered')).run(rows(),lambda _:None)
+ assert not (tmp_path/'notify'/'gate-backstop.json').exists()
+def test_verdict_cooling_follows_the_resolved_administrator(tmp_path):
+ r=[{'id':'paper','status':'open','notes':ASK+'\ngate_verdict: on it\ngate_verdict_by: admin-a\ngate_verdict_at: 2026-10-13T15:00:00Z'}]
+ assert _Backstop(tmp_path,NOW,lambda *a:pytest.fail('cooling'),administrator='admin-a').run(r,lambda _:None)==[]
+def test_validate_gate_authority_is_the_administrator_card(tmp_path):
+ item=SimpleNamespace(id='a',priority=0,notes=ASK,agent_context=None);target=SimpleNamespace(id='b',priority=3,notes='',agent_context=None)
+ with pytest.raises(ValueError):validate_gate(item,target,'Real dependency','why','admin-a',administrator=None)
+ with pytest.raises(ValueError):validate_gate(item,target,'Real dependency','why','someone-else',administrator='admin-a')
+ assert validate_gate(item,target,'Real dependency','why','admin-a',administrator=lambda:'admin-a')==0
+def test_two_administrator_cards_refuse_with_a_named_error(tmp_path):
+ from shantytown.tier import sole_role_holder, AmbiguousRole
+ reg=FilesRegistry(tmp_path/'crew');reg.set(Agent(name='admin-a',role='administrator',host='h1'));reg.set(Agent(name='admin-b',role='administrator',host='h2'))
+ with pytest.raises(AmbiguousRole,match='admin-a, admin-b'):sole_role_holder(reg,'administrator')
+ assert sole_role_holder(reg,'administrator',host='h1')=='admin-a'
+ tr=FilesTracker(tmp_path/'items');tr.update('paper',status='open',priority=0,notes=ASK);tr.update('code',status='open',priority=3)
+ with pytest.raises(DeferRefused,match='refusing to pick one'):
+  Dispatcher(reg,tr,NullPanes()).defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',sattler_reason='why',gate_authority='admin-a')
+ assert tr.get('code').priority==3
+def test_missing_proxy_key_skips_the_second_hop_and_says_so(tmp_path):
+ import shantytown.notify as notify
+ from shantytown.notify import backstop_administrator, backstop_human_proxy
+ reg=FilesRegistry(tmp_path/'crew');reg.set(Agent(name='admin-a',role='administrator'));logs=[]
+ assert backstop_administrator(tmp_path,reg)=='admin-a'
+ assert backstop_human_proxy(tmp_path,logs.append) is None   # no built-in recipient name
+ assert len(logs)==1 and 'human_proxy is not configured' in logs[0] and 'skipped' in logs[0]
+ assert not hasattr(notify,'LEGACY_HUMAN_PROXY')
+ # through the sweep: an unset key delivers to the administrator only, every pass
+ r=[{'id':'paper','status':'open','notes':ASK}];calls=[]
+ def deliver(who,msg):calls.append(who);return who
+ for _ in range(3):
+  _Backstop(tmp_path,NOW,deliver,administrator='admin-a',
+            human_proxy=lambda:backstop_human_proxy(tmp_path,logs.append)).run(r,lambda _:None)
+ assert calls==['admin-a']
+ (tmp_path/'shantytown.toml').write_text('[escalation]\nhuman_proxy = "proxy-p"\n');logs.clear()
+ assert backstop_human_proxy(tmp_path,logs.append)=='proxy-p' and logs==[]
+def test_recipients_resolve_only_when_a_delivery_needs_them(tmp_path):
+ def boom():raise AssertionError('resolved')
+ r=rows();r[1]['updated_at']=NOW.isoformat();r[1]['status']='open';r[1]['notes']='repo: paper'
+ assert _Backstop(tmp_path,NOW,lambda *a:pytest.fail('fresh'),administrator=boom,human_proxy=boom).run(r,lambda _:None)==[]
+
+def _stage_one(tmp_path):
+ r=[{'id':'paper','status':'open','notes':ASK}];calls=[]
+ _Backstop(tmp_path,NOW,lambda who,msg:calls.append(who) or who,administrator='admin-a',human_proxy='proxy-p').run(r,lambda _:None)
+ assert calls==['admin-a']
+ return r,(tmp_path/'notify'/'gate-backstop.json').read_text()
+def test_removed_administrator_refuses_the_second_hop(tmp_path):
+ r,ledger=_stage_one(tmp_path)
+ with pytest.raises(LookupError):
+  _Backstop(tmp_path,NOW,lambda *a:pytest.fail('proxy delivered'),administrator=lambda:None,human_proxy='proxy-p').run(r,lambda _:None)
+ assert (tmp_path/'notify'/'gate-backstop.json').read_text()==ledger
+def test_second_administrator_refuses_the_second_hop(tmp_path):
+ from shantytown.tier import sole_role_holder, AmbiguousRole
+ r,ledger=_stage_one(tmp_path)
+ reg=FilesRegistry(tmp_path/'crew');reg.set(Agent(name='admin-a',role='administrator'));reg.set(Agent(name='admin-b',role='administrator'))
+ with pytest.raises(AmbiguousRole):
+  _Backstop(tmp_path,NOW,lambda *a:pytest.fail('proxy delivered'),administrator=lambda:sole_role_holder(reg,'administrator'),human_proxy='proxy-p').run(r,lambda _:None)
+ assert (tmp_path/'notify'/'gate-backstop.json').read_text()==ledger
+def test_invalid_proxy_config_delivers_nothing_and_keeps_the_ledger(tmp_path):
+ from shantytown.notify import backstop_human_proxy
+ r,ledger=_stage_one(tmp_path)
+ (tmp_path/'shantytown.toml').write_text('[escalation]\nhuman_proxy = 42\n')
+ with pytest.raises(ValueError,match='human_proxy UNKNOWN'):
+  _Backstop(tmp_path,NOW,lambda *a:pytest.fail('legacy delivered'),administrator='admin-a',
+            human_proxy=lambda:backstop_human_proxy(tmp_path,lambda _:None)).run(r,lambda _:None)
+ assert (tmp_path/'notify'/'gate-backstop.json').read_text()==ledger
+def test_second_hop_message_is_role_neutral(tmp_path):
+ r,_=_stage_one(tmp_path);sent=[]
+ _Backstop(tmp_path,NOW,lambda who,msg:sent.append(msg) or who,administrator='admin-a',human_proxy='proxy-p').run(r,lambda _:None)
+ assert 'prior administrator delivery verified' in sent[0]
+
+def _h1_dispatcher(tmp_path, *cards):
+ root=tmp_path/'root';root.mkdir();(root/'shantytown.toml').write_text('[host]\nname = "h1"\n')
+ reg=FilesRegistry(tmp_path/'crew')
+ for card in cards:reg.set(card)
+ tr=FilesTracker(tmp_path/'items');tr.update('paper',status='open',priority=0,notes=ASK);tr.update('code',status='open',priority=3)
+ return Dispatcher(reg,tr,NullPanes(),root=root),tr
+def _defer(d,who):
+ return d.defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',sattler_reason='why',gate_authority=who)
+def test_defer_accepts_the_local_administrator_beside_a_remote_one(tmp_path,monkeypatch):
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-b',role='administrator',host='h2'))
+ _defer(d,'admin-a')
+ assert tr.get('code').priority==0
+def test_defer_refuses_a_remote_only_administrator(tmp_path,monkeypatch):
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-b',role='administrator',host='h2'))
+ with pytest.raises(DeferRefused):_defer(d,'admin-b')
+ assert tr.get('code').priority==3
+def test_defer_refuses_two_administrators_on_the_same_host(tmp_path,monkeypatch):
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-c',role='administrator',host='h1'))
+ with pytest.raises(DeferRefused,match='refusing to pick one'):_defer(d,'admin-a')
+ assert tr.get('code').priority==3
+def test_backstop_and_defer_share_one_eligibility_rule(tmp_path,monkeypatch):
+ from shantytown.notify import backstop_administrator
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,_=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-b',role='administrator',host='h2'))
+ assert backstop_administrator(d.root,d.registry)=='admin-a'

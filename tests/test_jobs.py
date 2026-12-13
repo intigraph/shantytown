@@ -281,7 +281,7 @@ def test_a_host_scoped_job_runs_only_on_its_host(tmp_path):
     _write(tmp_path, "mac-only", 'host = "mac"\n[trigger]\nevery = "1h"\n'
                                  '[action]\ninbox = "h"\nmessage = "go"\n')
     calls = []
-    for host in ("vati", None):
+    for host in ("alpha", None):
         _runner(tmp_path, _Clock(1_000_000), host=host,
                 actions={"inbox": _recording_inbox(calls)}).sweep()
     assert calls == [], "ran on a host it was not scoped to (or on an undeclared one)"
@@ -741,7 +741,7 @@ def test_a_runner_under_systemd_leaves_the_tend_units_cgroup(tmp_path, monkeypat
     argv = _spawned_argv(tmp_path, monkeypatch, _systemd_env(bin_dir), ["sh", "-c", "echo ${USER} $$"])
     assert argv[:5] == [str(bin_dir / "systemd-run"), "--user", "--scope", "--quiet", "--collect"]
     assert argv[5].startswith("--unit=st-job-sweep.result-")
-    # Without this, systemd-run rewrites the job's own argv: ${USER} -> braino, $$ -> $.
+    # Without this, systemd-run rewrites the job's own argv: ${USER} -> <user>, $$ -> $.
     assert argv[6] == "--expand-environment=no"
     assert argv[7:10] == [jobs.sys.executable, "-m", "shantytown.jobs"]
     assert argv[-3:] == ["sh", "-c", "echo ${USER} $$"]

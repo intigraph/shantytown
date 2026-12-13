@@ -302,3 +302,26 @@ def test_durable_dry_run_persists_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "Tmux", lambda *a, **k: Boom())
     rc = main(["--root", str(_root(tmp_path)), "inbox", "-d", "-n", "ian", "planned"])
     assert rc == OK
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_codex_welcome_wake_requires_turn_receipt(tmp_path, monkeypatch, observed):
+    from test_codex_0177_composer import capture, with_body
+    from test_codex_submission import BODY, BUSY, keys, transport
+    root = _root(tmp_path)
+    (root / "crew" / "ian.json").write_text(json.dumps(
+        dict(role="worker", harness="codex", pane="crew-ian")))
+    box = _RecordingInbox()
+    monkeypatch.setattr(cli, "_inbox", lambda a, **kw: box)
+    panes, calls = transport(monkeypatch, [capture(), BUSY], typed_frame=with_body(BODY))
+    monkeypatch.setattr(panes, "exists", lambda pane: True)
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **kw: panes)
+    if not observed:
+        monkeypatch.setattr(panes, "send", lambda pane, text: None)
+    assert main(["--root", str(root), "inbox", "-d", "ian", BODY]) == OK
+    assert len(box.delivered) == 1
+    if observed:
+        assert [c[-1] for c in keys(calls)] == [BODY, "Enter"]
+        assert box.marked == [("ian", ["st-dur1"])]
+    else:
+        assert box.marked == []

@@ -25,11 +25,12 @@ def task_digest(item):
     # All other task data and the independent exact revision remain bound.
     # Queue admission is checked separately before a fresh send. Adding lane
     # to WorkItem must not invalidate a receipt already submitted by the older
-    # reader which could not expose it. The read's source tx is observation
-    # metadata, not task scope, and must not invalidate older receipts either.
+    # reader which could not expose it. Source tx and the missing assignee
+    # flag describe the read and must not invalidate older receipts either.
     # Rank and all original scope stay bound.
     return digest({k: v for k, v in asdict(item).items()
-                   if k not in {'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane', 'tx'}})
+                   if k not in {'revision', 'status', 'assignee', 'assignee_missing',
+                                'defer_until', 'updated_at', 'lane', 'tx'}})
 
 
 class FilesAssignments:

@@ -43,7 +43,7 @@ T0 = 1_785_600_000.0
 HOUR = 3600.0
 WEEK = 7 * 24 * HOUR
 
-# Stiwi's spoken ladder (50/70/80/95), which this feature deliberately does NOT
+# The operator's spoken ladder (50/70/80/95), which this feature deliberately does NOT
 # reopen — plus a pace row on the weekly only. The five-hour window has no pace
 # row on purpose: five hours is short enough that absolute thresholds behave
 # sanely, and a fresh five-hour window is 0% consumed at 0% elapsed, which is an

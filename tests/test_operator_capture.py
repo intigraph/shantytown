@@ -331,7 +331,7 @@ def _cli_store(tmp_path, **card):
     return tmp_path
 
 
-def _inbox(monkeypatch, root, *, operator, sender="stiwi"):
+def _inbox(monkeypatch, root, *, operator, sender="operator-a"):
     from shantytown import cli
     monkeypatch.setattr(cli, "_panes", lambda a: _NoPanes())
     spawned = []
@@ -346,7 +346,7 @@ def _inbox(monkeypatch, root, *, operator, sender="stiwi"):
 
 def test_st_inbox_from_the_operator_is_captured_and_flushed_detached(tmp_path, monkeypatch):
     root = _cli_store(tmp_path)
-    rc, spawned = _inbox(monkeypatch, root, operator="stiwi")
+    rc, spawned = _inbox(monkeypatch, root, operator="operator-a")
     found = oc.records(root)
     assert [(r.text, r.recipient, r.channel) for r in found] == [("ship it", "dearing", "inbox")]
     assert spawned == [found[0].key]
@@ -363,7 +363,7 @@ def test_st_inbox_without_a_matching_operator_captures_nothing(tmp_path, monkeyp
 def test_st_inbox_relayed_off_host_is_captured_by_the_far_side_only(tmp_path, monkeypatch):
     root = _cli_store(tmp_path, host="far-host")
     monkeypatch.setenv("SHANTY_HOST", "this-host")
-    _inbox(monkeypatch, root, operator="stiwi")
+    _inbox(monkeypatch, root, operator="operator-a")
     assert not oc.spool_dir(root).exists() or oc.records(root) == []
 
 
@@ -439,7 +439,7 @@ def test_an_env_only_operator_sender_is_claimed_not_verbatim(tmp_path, monkeypat
     """`SHANTY_AGENT=<operator> st inbox ...` from any agent shell must not mint
     the vocabulary real operator directives carry."""
     root = _cli_store(tmp_path)
-    _inbox(monkeypatch, root, operator="stiwi")
+    _inbox(monkeypatch, root, operator="operator-a")
     (record,) = oc.records(root)
     assert record.source_kind == oc.CLAIMED_KIND
     ttl = oc.turtle(ONTO, record, "message")
@@ -448,9 +448,9 @@ def test_an_env_only_operator_sender_is_claimed_not_verbatim(tmp_path, monkeypat
 
 def test_an_authenticated_operator_sender_is_verbatim(tmp_path, monkeypatch):
     from shantytown import actor_identity
-    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda **k: "stiwi")
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda **k: "operator-a")
     root = _cli_store(tmp_path)
-    _inbox(monkeypatch, root, operator="stiwi")
+    _inbox(monkeypatch, root, operator="operator-a")
     (record,) = oc.records(root)
     assert record.source_kind == oc.SOURCE_KIND
     assert 'a:sourceKind "operator-verbatim"' in oc.turtle(ONTO, record, "message")
@@ -527,7 +527,7 @@ def test_a_relayed_off_host_send_is_captured_by_the_far_side(tmp_path, monkeypat
 
     monkeypatch.setattr(subprocess, "run", ssh)
     monkeypatch.setenv("SHANTY_HOST", "this-host")
-    _inbox(monkeypatch, near, operator="stiwi")
+    _inbox(monkeypatch, near, operator="operator-a")
     assert remote, "the send did not relay"
     assert not oc.spool_dir(near).exists() or oc.records(near) == []
     (record,) = oc.records(far)

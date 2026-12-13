@@ -1,9 +1,9 @@
-"""ASK-class items stay visible; only Stiwi records Brief's Later choice."""
+"""ASK-class items stay visible; only the operator records Brief's Later choice."""
 from collections.abc import Mapping
 
 ASK_LABELS = frozenset({'needs-stiwi', 'blocked:human', 'desk', 'decision-needed', 'decision-stiwi'})
-REFUSAL = ('Stiwi bsf8: ASK-class items must stay visible and cannot be deferred; '
-           "use Brief's Later choice, recorded by Stiwi, not by an agent")
+REFUSAL = ('Operator ruling bsf8: ASK-class items must stay visible and cannot be deferred; '
+           "use Brief's Later choice, recorded by the operator, not by an agent")
 
 
 def _fields(item):
