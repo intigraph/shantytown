@@ -314,3 +314,15 @@ def test_archived_ticket_update_is_searchable(root):
     with eph.lock(root):
         eph.write(root, dict(rec, ticket="new"))
     assert eph.records(root, include_archive=True, where=lambda row: row["ticket"] == "new")
+
+
+def test_ledger_entries_skips_archive_months_before_since(root):
+    _job(root, "eph-review-may", ended=NOW - 40 * DAY)
+    _job(root, "eph-review-now", ended=NOW - 2 * DAY)
+    arc.archive_pass(root, NOW)
+
+    def names(**kw):
+        return sorted(n for _, n in eph.ledger_entries(eph.ledger_dir(root), **kw)
+                      if n and n.startswith("eph-"))
+    assert names() == ["eph-review-may.json", "eph-review-now.json"]
+    assert names(since=NOW - 3 * DAY) == ["eph-review-now.json"]

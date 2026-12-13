@@ -43,11 +43,12 @@ INDEX_KEYS = ("name", "job", "repo", "pr", "head", "forge", "item", "ticket",
               "workflow_run", "step", "requester", "by", "state", "spawned_at",
               "ended_at")
 _MONTH = re.compile(r"\d{4}-\d{2}")
+ARCHIVE_DIR = "archive"
 
 
 def archive_dir(root) -> Path:
     from .ephemeral import ledger_dir
-    return ledger_dir(root) / "archive"
+    return ledger_dir(root) / ARCHIVE_DIR
 
 
 def index_path(root) -> Path:

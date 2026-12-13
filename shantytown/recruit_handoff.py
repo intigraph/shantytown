@@ -36,11 +36,11 @@ def _used(root):
 def _records(root):
     # Existing records() skips unreadable entries. An automated handoff cannot
     # interpret that as spare capacity or an unused protected UID.
-    paths = list(ephemeral.ledger_dir(root).glob('eph-*.json'))
-    if len(paths) > 1024:
+    names = ephemeral.hot_names(root)
+    if len(names) > 1024:
         raise IdentityError('controller job inventory exceeds bound')
     rows = ephemeral.records(root)
-    if ({p.stem for p in paths} != {r.get('name') for r in rows}
+    if (names != {r.get('name') for r in rows}
             or any(r.get('state') not in (ephemeral.LAUNCHING, ephemeral.LIVE,
                                          ephemeral.ENDING, ephemeral.DONE) for r in rows)):
         raise IdentityError('controller job inventory incomplete')

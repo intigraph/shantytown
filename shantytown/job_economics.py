@@ -11,7 +11,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import stat
 import time
 
@@ -36,25 +35,6 @@ def percentile(values, p):
     return sorted(values)[max(0, math.ceil(len(values) * p) - 1)] if values else None
 
 
-def _ledger_entries(directory, errors, *, parent=None, depth=0):
-    # Keep every lookup relative to an open directory. A swapped archive or
-    # month symlink must not let the report read outside the ledger.
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                # Charge metadata and directories against the same scan limit.
-                yield fd, entry.name if depth != 1 else None
-                if ((depth == 0 and entry.name == 'archive') or
-                        (depth == 1 and re.fullmatch(r'[0-9]{4}-[0-9]{2}', entry.name))):
-                    try:
-                        yield from _ledger_entries(entry.name, errors, parent=fd, depth=depth + 1)
-                    except OSError:
-                        errors['unreadable archive directory'] += 1
-    finally:
-        os.close(fd)
-
-
 def read_ledger(directory, *, start=None, end=None):
     """Stream bounded records and retain only the optional spawn cohort.
 
@@ -68,7 +48,12 @@ def read_ledger(directory, *, start=None, end=None):
             raise ValueError('require both finite spawn window bounds with start < end')
     records, errors, digest, retained = [], Counter(), hashlib.sha256(), 0
     started = time.monotonic()
-    with closing(_ledger_entries(directory, errors)) as entries:
+    from .ephemeral import ledger_entries
+
+    def note(kind):
+        errors[kind] += 1
+    # Hot and archived records (aegis-wye3.2), through the ledger module.
+    with closing(ledger_entries(directory, since=start, on_error=note)) as entries:
         for index, (parent, name) in enumerate(entries):
             if index >= MAX_FILES or time.monotonic() - started > 3:
                 errors['scan bound reached'] += 1
