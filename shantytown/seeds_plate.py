@@ -492,7 +492,12 @@ def _retry_owner_projection(function):
             # moved watermark or store change (routine under fleet writes);
             # an HTTP 408 narrowing restart is not retried, because restarting
             # a read the store already timed out is what saturates Quipu.
-            budget["remaining"] = 2
+            # aegis-a5pr: the one-restart cap is its own counter. Setting the
+            # shared recovery tokens to 2 also left a Stop read exactly ONE
+            # entity repair, so a second concurrent write to any owner's item
+            # during a lead's roster read marked every plate UNKNOWN. Repairs
+            # keep the ordinary token allowance (and the time deadline).
+            budget["restarts"] = 1
             budget["hook"] = True
         error = "projection changed"
         moved = False
@@ -505,8 +510,14 @@ def _retry_owner_projection(function):
                 error = str(changed)
                 timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
                 moved = not timed_out
-                if budget.get("hook") and timed_out:
-                    budget["remaining"] = 0
+                if budget.get("hook"):
+                    if (timed_out or budget["restarts"] <= 0 or isinstance(
+                            changed, seeds_read_cache.RepairBudgetExhausted)):
+                        # No restart after a store timeout, after the one
+                        # allowed restart, or when repairs used every token.
+                        budget["remaining"] = 0
+                    else:
+                        budget["restarts"] -= 1
                 if isinstance(changed, CandidateReadTimeout):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
