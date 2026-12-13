@@ -5,16 +5,20 @@
 
 Each metric named in the spec's limits has exactly one reviewed PromQL query. A
 sample at a grid point asks Prometheus for that query AT that instant. The answer
-counts only when it is one finite, nonnegative scalar: an empty result, several
-series, NaN/Inf, a non-success status, a timeout or any malformed body leaves the
-metric OUT of the observation. The evaluator then reports incomplete coverage
+counts only when it is one finite, nonnegative scalar stamped with exactly that
+instant: an empty result, several series, NaN/Inf, a sample time other than the
+one asked for (a cached or replayed answer), a non-success status, a timeout, a
+broken HTTP exchange or any malformed body leaves the metric OUT of the
+observation. The evaluator then reports incomplete coverage
 (UNKNOWN), so a failed read can never pass as zero.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,16 +53,35 @@ class QuerySet:
         return cls(queries=tuple(sorted(value.items())))
 
 
-def _http_fetch(url: str, timeout: float) -> bytes:
-    with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310 - fixed http(s) base
-        body = response.read(MAX_RESPONSE_BYTES + 1)
-    if len(body) > MAX_RESPONSE_BYTES:
-        raise ValueError('response over bound')
-    return body
+READ_CHUNK = 16 * 1024
 
 
-def _scalar(body: bytes) -> float | None:
-    """One finite nonnegative value, or None (UNKNOWN)."""
+def _http_fetch(url: str, timeout: float, *, opener=urllib.request.urlopen,
+                clock=time.monotonic) -> bytes:
+    """One bounded GET. `timeout` is a deadline for the whole exchange, not
+    per socket operation: a body that trickles in is abandoned once the deadline
+    passes, whatever each read takes. Each read is a short read of what has
+    arrived, so it returns no later than one socket timeout after the deadline."""
+    deadline = clock() + timeout
+    with opener(url, timeout=timeout) as response:  # noqa: S310 - fixed http(s) base
+        chunks, size = [], 0
+        while True:
+            if clock() >= deadline:
+                raise TimeoutError('query deadline passed while reading the body')
+            chunk = response.read1(READ_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise ValueError('response over bound')
+            chunks.append(chunk)
+    if clock() > deadline:
+        raise TimeoutError('query deadline passed')
+    return b''.join(chunks)
+
+
+def _scalar(body: bytes, at: int) -> float | None:
+    """One finite nonnegative value sampled at exactly `at`, or None (UNKNOWN)."""
     try:
         doc = json.loads(body, parse_constant=lambda _: None)
     except (ValueError, RecursionError):
@@ -76,6 +99,11 @@ def _scalar(body: bytes) -> float | None:
     else:
         return None
     if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str):
+        return None
+    # The answer must be for the instant asked: a cached or stale response
+    # repeated across the grid could otherwise hide a breach.
+    stamp = pair[0]
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or stamp != at:
         return None
     try:
         value = float(pair[1])
@@ -111,9 +139,12 @@ def sample_at(spec: WatchSpec, queries: QuerySet, at: int, *, identity: str,
     for name, url in urls:
         try:
             body = fetch(url, timeout)
-        except (OSError, urllib.error.URLError, ValueError, TimeoutError):
+        except (OSError, urllib.error.URLError, ValueError, TimeoutError,
+                http.client.HTTPException):
+            # HTTPException covers a truncated or malformed exchange
+            # (IncompleteRead, BadStatusLine): this metric is unread, not the run.
             continue
-        value = _scalar(body) if isinstance(body, (bytes, bytearray)) else None
+        value = _scalar(body, at) if isinstance(body, (bytes, bytearray)) else None
         if value is not None:
             metrics[name] = value
     return Observation(at=at, identity=identity, metrics=metrics)
