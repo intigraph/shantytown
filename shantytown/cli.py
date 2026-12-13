@@ -1982,8 +1982,10 @@ def build_parser() -> argparse.ArgumentParser:
     wi.add_argument("--session", help="session provenance; defaults to the actor's current recorded session")
     wi.add_argument("--description-file", type=Path)
     wi.add_argument("--notes-file", type=Path)
+    wi.add_argument("--add-label", action="append", help="add one label (repeatable, guarded update)")
+    wi.add_argument("--remove-label", action="append", help="remove one label (repeatable, guarded update)")
     wi.add_argument("--if-revision", type=int,
-                    help="Seeds only: refuse unless the item still has this revision; reread and rebase on conflict")
+                    help="Seeds or files: refuse unless the item still has this revision; reread and rebase on conflict")
     wi.add_argument("--replace-text", action="store_true",
                     help="explicitly replace non-empty notes/description from the supplied file; read back first")
     wi.add_argument("--file", type=Path)
@@ -2508,6 +2510,8 @@ def build_parser() -> argparse.ArgumentParser:
     bt = leaf("triage", help="Jev advisory routing, duplicate and severity suggestions")
     bt.add_argument("items", nargs="*")
     bt.add_argument("--limit", type=int, default=5)
+    bt.add_argument("--repo-labels", type=Path, metavar="FILE",
+                    help="count repository coverage in up to 1000 saved JSON rows without board reads")
     bt.add_argument("--jev-command", help="quoted argv for the installed Camayoc Jev MCP server")
     bt.add_argument("--publish", action="store_true", help="append advisory comments; never assign")
     bt.add_argument("--benchmark", help="JSONL of at least 30 previously routed issues")
@@ -3462,6 +3466,13 @@ def _run_command(a) -> int:
         try:
             if a.limit < 1 or a.limit > 100 or (a.publish and (a.dry_run or a.benchmark)):
                 raise ValueError("limit must be 1..100; publish cannot combine with dry-run/benchmark")
+            if getattr(a, "repo_labels", None) is not None:
+                from .work_labels import saved_counts
+                if (a.items or a.publish or a.benchmark or a.jev_command or a.limit != 5
+                        or any(v for k, v in vars(a).items() if k.startswith("rank_"))):
+                    raise ValueError("--repo-labels takes only a saved sample")
+                print(json.dumps(saved_counts(a.repo_labels)))
+                return OK
             if getattr(a, "rank_proposals", False):
                 from . import board_rank, fleet as fleet_mod
                 from .deployment import local_host

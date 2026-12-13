@@ -275,3 +275,23 @@ def test_redefer_twice_keeps_one_new_marker_in_real_scratch_store(tmp_path):
     before = row.notes
     d.defer(issue['id'], 'external', 'resume_when: date:2026-10-21T17:00:00Z\nReal event 21', until='2026-10-21T17:00:00Z')
     assert t.get(issue['id']).notes == before
+
+
+def test_guarded_label_mapping_in_real_scratch_store(tmp_path):
+    from argparse import Namespace
+    from shantytown import work_item
+
+    proj, store = _project(tmp_path)
+    item = json.loads(_sd(proj, store, "create", "confirmed owner/project",
+                          "--labels=keep,no-repo", "--json"))
+    tracker = _tracker(proj, store)
+    before = tracker.get(item["id"])
+    args = Namespace(item=before.id, item_action="update", add_label=["repo:owner/project"],
+                     remove_label=["no-repo"], dry_run=False, if_revision=before.revision)
+    assert work_item.command(args, tracker)["result"] == "verified"
+    after = tracker.get(before.id)
+    assert set(after.labels) == {"keep", "repo:owner/project"}
+    assert after.revision == before.revision + 1
+    args.if_revision = after.revision
+    assert work_item.command(args, tracker)["result"] == "verified"
+    assert tracker.get(before.id).revision == after.revision
