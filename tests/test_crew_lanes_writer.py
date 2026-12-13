@@ -269,28 +269,57 @@ def test_check_with_a_bad_graph_is_a_usage_error(cli, capsys):
 
 
 # aegis-oo2: the namespace is the deployment's, never a literal in source.
-# The deployed value must stay byte-identical to the previous literal.
-PREVIOUS_LITERAL = "http://aegis.gastown.local/ontology/"
+# (The deployment's own value is compared on the tracking item as evidence.)
+EXAMPLE_NS = "https://example.org/ontology/"
 
 
-def test_the_previous_literal_renders_byte_identical_lanes():
-    previous = cl.configure(PREVIOUS_LITERAL)
+def test_a_namespace_renders_fixed_lane_iri_query_and_turtle():
+    previous = cl.configure(EXAMPLE_NS)
     try:
         lane = cl.Lane.from_dict({"name": "Ops", "selector": "lane:ops", "lead": "lead-a", "epic": "item-1",
                                   "band": "normal", "share": "0.25", "source": "src-1"})
-        assert lane.iri == "http://aegis.gastown.local/ontology/crew-lane-ops"
-        assert cl.LANE_TRIPLES.startswith(
-            "SELECT ?lane ?p ?o WHERE { ?lane a <http://aegis.gastown.local/ontology/CrewLane> ; ?p ?o . ")
-        assert "<http://aegis.gastown.local/ontology/laneLead> <http://aegis.gastown.local/ontology/lead-a>" in cl.to_turtle([lane])
+        assert lane.iri == "https://example.org/ontology/crew-lane-ops"
+        assert cl.LANE_TRIPLES == (
+            "SELECT ?lane ?p ?o WHERE { ?lane a <https://example.org/ontology/CrewLane> ; ?p ?o . "
+            "VALUES ?p { <http://www.w3.org/2000/01/rdf-schema#label> "
+            "<https://example.org/ontology/laneLead> <https://example.org/ontology/laneSelectorLabel> "
+            "<https://example.org/ontology/laneEpic> <https://example.org/ontology/priorityBand> "
+            "<https://example.org/ontology/minCapacityShare> <https://example.org/ontology/laneExecutor> "
+            "<https://example.org/ontology/unattendedAfterHours> <http://www.w3.org/ns/prov#wasDerivedFrom> } }")
+        turtle = cl.to_turtle([lane])
+        assert ("<https://example.org/ontology/crew-lane-ops> a <https://example.org/ontology/CrewLane> ;\n" in turtle)
+        assert ("    <https://example.org/ontology/laneLead> <https://example.org/ontology/lead-a> ;\n" in turtle)
+        assert ("    <http://www.w3.org/ns/prov#wasDerivedFrom> <https://example.org/ontology/src-1> .\n" in turtle)
     finally:
         cl.configure(previous["NS"])
 
 
-def test_main_binds_the_registry_namespace_and_restores_it(cli):
-    before = cl.NS
-    assert cl.main(["check"]) in (0, 3)
-    assert any(TEST_NS + "CrewLane" in q for q in FakeRegistry.seen)
-    assert cl.NS == before
+def test_main_binds_the_registry_namespace_and_restores_it(monkeypatch, tmp_path):
+    from shantytown import quipu
+    ns_a, ns_b = "https://a.example/ontology/", "https://b.example/ontology/"
+    roots = []
+
+    class Registry(FakeRegistry):
+        def __init__(self, *a, root=None, **k):
+            roots.append(root)
+            self.server, self.onto, self.timeout = "http://quipu.test", ns_b, 1
+    monkeypatch.setattr(quipu, "QuipuRegistry", Registry)
+    previous = cl.configure(ns_a)
+    try:
+        lanes = [cl.Lane.from_dict({"name": "lab", "lead": "lead-a", "selector": "lane:lab", "epic": "item-1",
+                                    "band": "normal", "share": "0.5", "source": "src-1"})]
+        FakeRegistry.rows, FakeRegistry.truncated, FakeRegistry.error, FakeRegistry.seen = [], False, None, []
+        cl.configure(ns_b)
+        FakeRegistry.rows = triples(lanes)
+        cl.configure(ns_a)
+        root = tmp_path / "deployment"
+        root.mkdir()
+        assert cl.main(["check", "--root", str(root)]) == 0
+        assert FakeRegistry.seen and all(f"<{ns_b}CrewLane>" in q and ns_a not in q for q in FakeRegistry.seen)
+        assert roots == [root]
+        assert cl.NS == ns_a and cl.LANE_TRIPLES.startswith(f"SELECT ?lane ?p ?o WHERE {{ ?lane a <{ns_a}CrewLane>")
+    finally:
+        cl.configure(previous["NS"])
 
 
 def test_an_unconfigured_namespace_refuses(monkeypatch, capsys):
