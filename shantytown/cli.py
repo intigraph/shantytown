@@ -2251,6 +2251,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--repo", dest="pr_repo", default=None, metavar="OWNER/NAME",
                     help="forge repository the job works on")
     sp.add_argument("--pr", type=int, default=None, help="pull request number")
+    sp.add_argument("--no-pr", action="store_true",
+                    help="with --job task: work without any PR, even one the item links "
+                         "(watch or main-only work); without it a task job adopts the "
+                         "item's unique open linked PR and says so")
     sp.add_argument("--checkout", type=Path, default=None,
                     help="local shared checkout to cut the worktree from "
                          "(default: $GT_ROOT/<name>, else a scratch dir)")
@@ -3996,6 +4000,29 @@ def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
     return False
 
 
+def _kit_for_guard(root):
+    """The launch guards' kit: (servers, unavailable, error, source).
+
+    Only a source that NEVER ANSWERED (ToolingUnavailable) is an outage the
+    guard may bridge with provisioning's receipt. Any other failure, including
+    an empty, rejected, truncated or malformed answer, is a definite refusal.
+    Reasons are bounded and never carry an HTTP body or secret."""
+    from .provision import expected_servers
+    from .tooling import ToolingError, ToolingUnavailable, source_identity
+    try:
+        source = source_identity(root)
+    except Exception:  # noqa: BLE001 -- no source identity: the fallback refuses
+        source = None
+    try:
+        return expected_servers(root), None, None, source
+    except ToolingUnavailable as error:
+        return (), str(error)[:120], None, source
+    except ToolingError as error:
+        return (), None, str(error)[:120], source
+    except Exception as error:  # noqa: BLE001 -- unclassified: refuse, never bridge
+        return (), None, type(error).__name__, source
+
+
 def _job_trust_guard(a, card):
     """For an ephemeral job, the check that must pass before its folder-trust
     dialog is accepted (aegis-e579); None for a crew card, whose workspace the
@@ -4005,13 +4032,11 @@ def _job_trust_guard(a, card):
         return None
 
     def guard():
-        try:
-            from .provision import expected_servers
-            servers = expected_servers(a.root)
-        except Exception:  # noqa: BLE001 -- no kit to compare: .mcp.json refuses
-            servers = ()
+        servers, unavailable, error, source = _kit_for_guard(a.root)
         return _eph.trust_surface_refusal(_eph.read(a.root, card.name),
-                                          expected_servers=servers)
+                                          expected_servers=servers,
+                                          kit_unavailable=unavailable,
+                                          kit_error=error, kit_source=source)
     return guard
 
 
@@ -5759,6 +5784,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # recorded reason carries over rather than the retry being refused
             # by the sibling it was deliberately launched beside.
             despite = ((old.get("despite_live") or {}).get("reason") or "").strip() or None
+        if a.retry and old.get("no_pr"):
+            # A retried main-only job stays main-only (aegis-prt).
+            a.no_pr = True
         if a.retry and (req.job == "task" or req.job == "triage" and req.pr) and not despite:
             # Checked again under the lock below; this pass exists because the
             # supersede that follows ends the original, and a retry refused for
@@ -5778,8 +5806,23 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Read once, outside the ledger lock: a job's sandbox has no network.
         item_ctx = _spawn_item_context(a, req.item)
         adopted_pr = None
-        if not unattended:
+        no_pr = bool(getattr(a, "no_pr", False))
+        if no_pr:
+            # aegis-prt: an explicit opt-out for watch/main-only task jobs. The
+            # item's linked PR used to bind silently and the job worked THAT PR.
+            if req.job != "task":
+                raise eph.Refused("--no-pr applies only to --job task")
+            if req.pr is not None:
+                raise eph.Refused("--no-pr conflicts with --pr; pass one of them")
+            print(f"  no PR binding (--no-pr): the job works {req.repo or 'its repo'} "
+                  "without any linked PR")
+        elif not unattended:
             req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx, cfg=cfg)
+            if adopted_pr is not None:
+                # Never silent: the launcher passed no --pr, so say which PR the
+                # job will work and how to refuse it.
+                print(f"  bound to PR {adopted_pr['repo']}#{adopted_pr['pr']}: linked from "
+                      f"{req.item} (no --pr given); pass --no-pr to work without it")
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
@@ -5980,7 +6023,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if workflow is not None and head != req.head:
                 raise eph.Refused('workflow focus head moved during admission')
             rec['head'] = head
-        if policy.task_publish_first:
+        if policy.task_publish_first and not no_pr:
+            # --no-pr also refuses resuming a previous job's published PR.
             from .task_checkpoint import resume
             resume(a.root, rec)
         rec['task_publish_first'] = policy.task_publish_first
@@ -5990,6 +6034,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
             if adopted_pr is not None:
                 rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        if no_pr:
+            rec["no_pr"] = True
         # From checkout onwards, never infer that launch had no effects.
         reservation = None
         shared = _spawn_checkout(rec)
@@ -6067,13 +6113,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # workspace with no dialog at all, so this is its only gate; Claude
         # re-checks at its trust dialog. Fail closed: nothing is launched.
         if rec.get("worktree_of"):
-            try:
-                from .provision import expected_servers
-                kit = expected_servers(a.root)
-            except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
-                kit = ()
+            kit, unavailable, kit_error, kit_source = _kit_for_guard(a.root)
             if why := eph.trust_surface_refusal(
-                    rec, expected_servers=kit, before_provision=True):
+                    rec, expected_servers=kit, before_provision=True,
+                    kit_unavailable=unavailable, kit_error=kit_error,
+                    kit_source=kit_source):
                 raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
         # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
         # report and a teardown, including a launch that is refused.
@@ -6196,7 +6240,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
                                 started=True)
         print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
-              f"({rec['harness']}), reports to {rec['administrator']}, "
+              + (f"for PR {rec['repo']}#{rec['pr']} " if rec.get("pr") else "")
+              + f"({rec['harness']}), reports to {rec['administrator']}, "
               + (f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}"
                if rec["deadline"] is not None else "no deadline"))
         # Delivered is what spawn promises. Unverifiable hooks (every macOS
@@ -6262,6 +6307,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
             replacement[key] = getattr(a, attr)
             replacement["request_id"] = req.request_id
     replacement["despite_live"] = (rec.get("despite_live") or {}).get("reason")
+    if rec.get("no_pr"):
+        replacement["no_pr"] = True
     if unverified:
         replacement["submission_retry"] = True
     with eph.lock(a.root):
@@ -6407,6 +6454,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
                             not_before=getattr(over, "not_before", None))
     if getattr(a, "_spawn_preflight_overrides", None):
         ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
+    if getattr(a, "no_pr", False):
+        ticket["no_pr"] = True          # replayed by the drain as --no-pr
     if req.recruit is not None:
         ticket["recruit"] = dict(req.recruit)
         ticket["request_id"] = req.request_id
@@ -7428,6 +7477,8 @@ def _spawn_drain(a, policy) -> int:
                           ("--despite-live", "despite_live")):
             if ticket.get(key) is not None:
                 argv += [flag, str(ticket[key])]
+        if ticket.get("no_pr"):
+            argv.append("--no-pr")
         ns, crash = None, None
         try:
             ns = _parse_args(argv)
