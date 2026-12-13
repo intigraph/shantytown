@@ -561,3 +561,25 @@ def test_invalid_recruit_priority_ceiling(tmp_path, value):
         f"[ephemeral.pool]\nrecruit_max_priority = {value}\n")
     with pytest.raises(config.ConfigError, match="recruit_max_priority"):
         config.load(tmp_path)
+
+
+def test_review_reserve_applies_to_ranked_and_event_recruits(tmp_path):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 2\n[ephemeral.pool]\nreserve = 1\n")
+    pol = config.load(tmp_path).ephemeral
+    out, _ = fill(tmp_path, [row("a"), row("b")], pol=pol)
+    assert len(out.queued) == 1
+    assert pol.max_agents == 2
+    assert recruit.enqueue_ready_work(
+        tmp_path, pol, {"item": "c", "event_id": "event", "revision": 1},
+        row("c"), admits=lambda h: True) == (None, "pool full")
+    assert recruit.target(policy(recruit_reserve=3)) == 0
+
+
+@pytest.mark.parametrize("value", ["true", "-1", "1.5"])
+def test_invalid_review_reserve(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(f"[ephemeral.pool]\nreserve = {value}\n")
+    with pytest.raises(config.ConfigError, match="ephemeral.pool.reserve"):
+        config.load(tmp_path)

@@ -175,6 +175,7 @@ class Ephemeral:
     # disk floor are the brakes, and `recruit = false` is the off switch.
     recruit: bool = True
     recruit_max_priority: int | None = None
+    recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
     # Independent activation gate for the signed controller launch bridge.
@@ -1496,7 +1497,11 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
     pool = _table(path, tbl, "pool")
-    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority"})
+    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve"})
+    reserve = pool.get("reserve", 0)
+    if type(reserve) is not int or reserve < 0:
+        raise ConfigError(f"{path}: ephemeral.pool.reserve must be a nonnegative integer")
+    values["recruit_reserve"] = reserve
     if "recruit_max_priority" in pool:
         ceiling = pool["recruit_max_priority"]
         if type(ceiling) is not int or not 0 <= ceiling <= 4:

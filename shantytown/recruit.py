@@ -190,6 +190,11 @@ class Fill:
                 + (f"; skipped {skips}" if skips else ""))
 
 
+def target(policy) -> int:
+    """Keep room for review launches even when ranked work is plentiful."""
+    return max(0, policy.max_agents - policy.recruit_reserve)
+
+
 def free_slots(root, policy, live=None, queued=None) -> int:
     """target - live - queued. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
@@ -198,7 +203,7 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    return policy.max_agents - len(live) - len(queued)
+    return target(policy) - len(live) - len(queued)
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:

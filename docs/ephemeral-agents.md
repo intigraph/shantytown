@@ -577,8 +577,11 @@ launches at any priority. The default allows all priorities.
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
 ready-work event (an item became ready or was ranked), authorized for an
-administrator, lead or human shell under the normal identity policy. Each fill counts
-`free = max_agents - live - queued` and returns without
+administrator, lead or human shell under the normal identity policy. Set `reserve = 2` in
+`[ephemeral.pool]` to leave two slots for reviews and other explicit launches.
+The default is zero. Both ranked fills and ready-work events use
+`target = max(0, max_agents - reserve)`. Each fill counts
+`free = target - live - queued` and returns without
 reading anything when it is zero, when the pool is paused or draining, or when
 the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
