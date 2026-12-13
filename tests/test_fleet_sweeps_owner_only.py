@@ -20,7 +20,7 @@ def test_the_owner_host_runs_fleet_sweeps():
 
 
 def test_a_non_owner_host_does_not():
-    assert not cli.runs_fleet_sweeps(_cfg("macbookair-stiwi", "alpha"))
+    assert not cli.runs_fleet_sweeps(_cfg("charlie", "alpha"))
 
 
 def test_a_single_host_with_no_declared_owner_still_runs_them():

@@ -576,7 +576,7 @@ def stuck_after() -> float:
     judges it by its pane (up/down), and marks the request stale in its JSON.
 
     A request is consumed by `st fleet tend`. On a host where nothing consumes
-    it (measured: the MacBook, 00:33Z to past 02:55Z on 2026-09-30) it used to
+    it (measured: the second host, 00:33Z to past 02:55Z on 2026-09-30) it used to
     read as a cycle in flight FOREVER, and `st fleet watch` treats a cycle in
     flight as cannot-tell, so the peer administrator became unwatchable.
     Seconds, from $SHANTY_CYCLE_STUCK_AFTER; a bad value falls back to 30 min."""

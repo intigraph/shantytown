@@ -741,7 +741,7 @@ def test_a_runner_under_systemd_leaves_the_tend_units_cgroup(tmp_path, monkeypat
     argv = _spawned_argv(tmp_path, monkeypatch, _systemd_env(bin_dir), ["sh", "-c", "echo ${USER} $$"])
     assert argv[:5] == [str(bin_dir / "systemd-run"), "--user", "--scope", "--quiet", "--collect"]
     assert argv[5].startswith("--unit=st-job-sweep.result-")
-    # Without this, systemd-run rewrites the job's own argv: ${USER} -> braino, $$ -> $.
+    # Without this, systemd-run rewrites the job's own argv: ${USER} -> <user>, $$ -> $.
     assert argv[6] == "--expand-environment=no"
     assert argv[7:10] == [jobs.sys.executable, "-m", "shantytown.jobs"]
     assert argv[-3:] == ["sh", "-c", "echo ${USER} $$"]
