@@ -1,6 +1,6 @@
 """Tell the triage recipient about every NEW seed, batched, with its likely duplicates.
 
-Stiwi 2026-11-27, verbatim: "I feel st should notify you when new seeds are
+The operator 2026-11-27, verbatim: "I feel st should notify you when new seeds are
 created so you can prioritize and also reject or modify or link to others".
 Before this, a new seed reached the administrator only through a hand sweep or a
 ranking check, so duplicates, unranked items and missing links piled up (the

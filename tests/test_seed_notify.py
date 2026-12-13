@@ -1,6 +1,6 @@
 """Every new non-pointer seed reaches the administrator in ONE batched notice.
 
-Stiwi 2026-11-27: "st should notify you when new seeds are created so you can
+The operator 2026-11-27: "st should notify you when new seeds are created so you can
 prioritize and also reject or modify or link to others"."""
 from datetime import datetime, timedelta, timezone
 

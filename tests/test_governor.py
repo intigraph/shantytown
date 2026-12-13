@@ -39,7 +39,7 @@ from shantytown.stopped import FilesStops
 from shantytown.tmux import NullPanes
 
 
-# The tiers exactly as Stiwi spoke them. Written as TOML in most tests rather
+# The tiers exactly as the operator spoke them. Written as TOML in most tests rather
 # than as Tier objects, because "thresholds changed in shantytown.toml take
 # effect with NO code edit" is itself an acceptance item — a test that built the
 # policy in Python would prove the mechanism while skipping the deliverable.

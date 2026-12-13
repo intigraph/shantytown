@@ -53,7 +53,7 @@ HANDOFF / CYCLE — what to do when st fleet tend says your context is high
     uncommitted or unpushed work; commit or push it and the pending request is
     honoured on a later pass.
 
-  BEFORE COMPACTION, NOT AFTER (Stiwi, 2026-09-03)
+  BEFORE COMPACTION, NOT AFTER (the operator, 2026-09-03)
     "you should be handing off before compaction same with all st agents".
     Compaction keeps a SUMMARY and drops the reasoning, so a handoff written
     after it is a handoff written from the summary. Three surfaces now fire in

@@ -237,10 +237,10 @@ def test_a_backend_with_no_title_cap_carries_a_long_message(tmp_path: Path):
 
 
 # --- ATTRIBUTION: an unsigned pane message reads as the OPERATOR -------------
-# Stiwi, 2026-08-02: "crew comms could be more clear afa who is saying what,
+# The operator, 2026-08-02: "crew comms could be more clear afa who is saying what,
 # some of those msgs could seem as they're from me."
 #
-# send-keys types at the SAME prompt the human uses. Stiwi's word carries
+# send-keys types at the SAME prompt the human uses. The operator's word carries
 # authority no agent has (approvals, one-way doors, permission to push a public
 # repo), so an unsigned coordinator message can be read as an operator approval
 # and the recipient cannot tell. These two tests are a DIFFERENTIAL: the second

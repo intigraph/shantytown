@@ -1,6 +1,6 @@
 """`--chrome` is per-card opt-in; `--no-chrome` stays the default (aegis-neffw).
 
-Stiwi 2026-08-02: "lets configure st to enable the --chrome parameter".
+The operator 2026-08-02: "lets configure st to enable the --chrome parameter".
 
 WHY THIS IS NOT A ONE-CHARACTER CHANGE, and why the default test below matters
 more than the feature test. `harness.py` passes `--no-chrome` on every crew launch

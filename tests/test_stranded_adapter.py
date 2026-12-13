@@ -288,7 +288,7 @@ def test_whole_harness_stopped_releases_every_owned_item_in_one_pass(setup, monk
         store[f'work-{i}'] = dict(id=f'work-{i}', assignee=harness[i % 6], status=status,
             priority=i % 3, title='work', labels=[], revision=1,
             defer_until='2999-01-01T00:00:00Z' if status == 'deferred' else None)
-    for i, extra in enumerate([dict(title='ASK Stiwi: decide'), dict(labels=['desk']),
+    for i, extra in enumerate([dict(title='ASK the operator: decide'), dict(labels=['desk']),
                                dict(labels=['needs-stiwi'], status='deferred')]):
         store[f'ask-{i}'] = dict(dict(id=f'ask-{i}', assignee=harness[i], status='open', priority=0,
             title='decision', labels=[], revision=1), **extra)

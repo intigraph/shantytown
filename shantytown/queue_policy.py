@@ -134,7 +134,7 @@ def _owner(row):
 
 
 def assignment_refusal(candidate, rows, owner):
-    """Stiwi 2026-11-16 (aegis-6vto.5): assigning unranked work, or work that
+    """The operator 2026-11-16 (aegis-6vto.5): assigning unranked work, or work that
     ranks below an unassigned ranked item on the board, needs a recorded override.
 
     ``rows`` is the complete capped Now/Next projection. An unreadable or

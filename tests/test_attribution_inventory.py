@@ -1,6 +1,6 @@
 """EVERY send site is CLASSIFIED, and a new one cannot appear unclassified.
 
-aegis-5vxmz. Stiwi asked for the agent name on "all send keys". The obvious way
+aegis-5vxmz. The operator asked for the agent name on "all send keys". The obvious way
 to guarantee "all" is to prefix at the transport, where every send necessarily
 passes — and that is exactly what this repo must not do: two of the send sites
 carry a shell command line and a prompt answer, not prose (see
@@ -179,7 +179,7 @@ def test_no_pane_send_site_is_unclassified():
     assert not new, (
         f"UNCLASSIFIED pane send site(s): {sorted(new)}. Every send-keys call types "
         f"at the same prompt the operator uses, so an unsigned one is "
-        f"indistinguishable from Stiwi (aegis-5vxmz). Wrap the text in "
+        f"indistinguishable from the operator (aegis-5vxmz). Wrap the text in "
         f"attribution.attribute(text, sender) and add it here as "
         f"{ATTRIBUTED_HERE!r} — or, if it carries a command line or a prompt "
         f"answer rather than prose, add it as {BARE!r} with the reason.")

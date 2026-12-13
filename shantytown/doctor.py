@@ -1,6 +1,6 @@
 """st ops doctor — what tools are here, what version, what's missing, what's stale.
 
-The out-of-box feature (Stiwi's ask: "I want `st` to facilitate
+The out-of-box feature (the operator's ask: "I want `st` to facilitate
 installing these other tools"). DETECT is the product; install is a flag. Detect
 is where the value measured out — "most users need to know the state far more
 often than they need a fresh install" — so this module earns its slot on the

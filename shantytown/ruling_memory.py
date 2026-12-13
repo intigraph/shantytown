@@ -208,7 +208,7 @@ def check(root, me, payload):
                 return None
             ledger.record(me, state)
         commands = '\n'.join(command(r) for r in list(rulings.values())[:4])
-        return ('Possible explicit Stiwi ruling; no confirmed subsequent Quipu write '
+        return ('Possible explicit the operator ruling; no confirmed subsequent Quipu write '
                 'receipt in this bounded session transcript. Held once for this ruling state; '
                 'the same state will not block again. Verify the attribution and scope, '
                 'then record it with Camayoc (fill any required RULING_ABOUT/RULING_TOPIC '
