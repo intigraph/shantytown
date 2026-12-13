@@ -24,6 +24,13 @@ class ToolingError(RuntimeError):
     """Cannot establish or realize the canonical tooling content."""
 
 
+class ToolingUnavailable(ToolingError):
+    """The tooling source NEVER ANSWERED (no connection, timeout): it says
+    nothing about the kit. Only this may let a launch guard fall back to what
+    provisioning recorded. An answer that is empty, rejected, truncated or
+    malformed is a definite ToolingError and must refuse."""
+
+
 BEGIN = "<!-- shantytown:tooling begin -->"
 END = "<!-- shantytown:tooling end -->"
 VALUE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#value"
@@ -109,6 +116,13 @@ def parse(text: str, entity: str, *, root=None) -> Manifest:
                     instructions)
 
 
+def source_identity(root) -> str | None:
+    """The configured tooling source (its entity IRI), from local deployment
+    configuration only: no read of the source itself. A job's MCP receipt is
+    bound to it, so an outage fallback can tell the source was not swapped."""
+    return deployment_default(root, "SHANTY_TOOLING_MANIFEST")
+
+
 def load(root, *, last_good=False) -> Manifest | None:
     entity = deployment_default(root, "SHANTY_TOOLING_MANIFEST")
     if entity is None:
@@ -134,7 +148,7 @@ def load(root, *, last_good=False) -> Manifest | None:
                   if last_good else QuipuRegistry(root=root, client_label="shantytown-tooling",
                                                  read_operation="reconcile"))
         rows = client._query_answer(f"SELECT ?value WHERE {{ <{entity}> <{VALUE}> ?value }}").exact()
-    except (CouldNotLook, PartialAnswer, QuipuQueryRejected):
+    except (CouldNotLook, PartialAnswer, QuipuQueryRejected) as error:
         if cache is not None:
             try:
                 manifest = parse(cache.read_text(), entity, root=root)
@@ -145,7 +159,9 @@ def load(root, *, last_good=False) -> Manifest | None:
                               "freshness unproven", RuntimeWarning, stacklevel=2)
                 return manifest
         # Do not echo HTTP bodies: a misconfigured source might contain secrets.
-        raise ToolingError("Quipu tooling source unavailable, rejected, or truncated") from None
+        if isinstance(error, CouldNotLook):
+            raise ToolingUnavailable("Quipu tooling source unavailable") from None
+        raise ToolingError("Quipu tooling source rejected or truncated the read") from None
     if len(rows) != 1 or not isinstance(rows[0], dict) or not isinstance(rows[0].get("value"), str):
         raise ToolingError("Quipu tooling source must have exactly one JSON rdf:value")
     text = rows[0]["value"]

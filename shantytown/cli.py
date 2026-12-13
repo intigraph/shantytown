@@ -3994,12 +3994,27 @@ def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
     return False
 
 
-def _kit_unavailable(error) -> str:
-    """A bounded reason for an unreadable kit; never an HTTP body or secret."""
-    from .tooling import ToolingError
-    if isinstance(error, ToolingError):
-        return str(error)[:120]
-    return type(error).__name__
+def _kit_for_guard(root):
+    """The launch guards' kit: (servers, unavailable, error, source).
+
+    Only a source that NEVER ANSWERED (ToolingUnavailable) is an outage the
+    guard may bridge with provisioning's receipt. Any other failure, including
+    an empty, rejected, truncated or malformed answer, is a definite refusal.
+    Reasons are bounded and never carry an HTTP body or secret."""
+    from .provision import expected_servers
+    from .tooling import ToolingError, ToolingUnavailable, source_identity
+    try:
+        source = source_identity(root)
+    except Exception:  # noqa: BLE001 -- no source identity: the fallback refuses
+        source = None
+    try:
+        return expected_servers(root), None, None, source
+    except ToolingUnavailable as error:
+        return (), str(error)[:120], None, source
+    except ToolingError as error:
+        return (), None, str(error)[:120], source
+    except Exception as error:  # noqa: BLE001 -- unclassified: refuse, never bridge
+        return (), None, type(error).__name__, source
 
 
 def _job_trust_guard(a, card):
@@ -4011,15 +4026,11 @@ def _job_trust_guard(a, card):
         return None
 
     def guard():
-        unavailable = None
-        try:
-            from .provision import expected_servers
-            servers = expected_servers(a.root)
-        except Exception as error:  # noqa: BLE001 -- the guard refuses or uses provisioning's record
-            servers, unavailable = (), _kit_unavailable(error)
+        servers, unavailable, error, source = _kit_for_guard(a.root)
         return _eph.trust_surface_refusal(_eph.read(a.root, card.name),
                                           expected_servers=servers,
-                                          kit_unavailable=unavailable)
+                                          kit_unavailable=unavailable,
+                                          kit_error=error, kit_source=source)
     return guard
 
 
@@ -6040,15 +6051,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # workspace with no dialog at all, so this is its only gate; Claude
         # re-checks at its trust dialog. Fail closed: nothing is launched.
         if rec.get("worktree_of"):
-            unavailable = None
-            try:
-                from .provision import expected_servers
-                kit = expected_servers(a.root)
-            except Exception as error:  # noqa: BLE001 -- refuses, or uses provisioning's record
-                kit, unavailable = (), _kit_unavailable(error)
+            kit, unavailable, kit_error, kit_source = _kit_for_guard(a.root)
             if why := eph.trust_surface_refusal(
                     rec, expected_servers=kit, before_provision=True,
-                    kit_unavailable=unavailable):
+                    kit_unavailable=unavailable, kit_error=kit_error,
+                    kit_source=kit_source):
                 raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
         # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
         # report and a teardown, including a launch that is refused.
