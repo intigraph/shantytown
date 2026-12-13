@@ -49,8 +49,6 @@ class State:
     claimed: frozenset = frozenset()
     #: repo -> open PR head branch names; a missing repo or None is UNKNOWN.
     pr_heads: dict = field(default_factory=dict)
-    #: Repositories with no room for another job.
-    repo_full: frozenset = frozenset()
     forgejo: frozenset = frozenset()
     forge_token: bool = False
     #: Items whose last recruit failed recently; a refill would repeat it.
@@ -114,8 +112,6 @@ def skip_reason(row, state: State) -> str | None:
     repo = repo_of(row)
     if repo is None:
         return "repo-unknown"
-    if repo in state.repo_full:
-        return "repo-full"
     if repo in state.forgejo and not state.forge_token:
         return "forge-token"
     heads = state.pr_heads.get(repo)
@@ -264,7 +260,7 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             repo_full=frozenset(), now=None) -> State:
+             now=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown)."""
@@ -282,12 +278,12 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
         except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
             heads[repo] = None
     return State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
-                 repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
+                 forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
-         forge_token=False, repo_full=frozenset(), disk_hold=lambda: "",
+         forge_token=False, disk_hold=lambda: "",
          source="event", now=None, comment=None, log=print) -> Fill:
     """Queue task tickets for ranked ready work into the pool's free slots.
 
@@ -318,7 +314,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return result
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
-                     forge_token=forge_token, repo_full=repo_full, now=now)
+                     forge_token=forge_token, now=now)
     picks = rank(rows, state)[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
@@ -387,8 +383,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
 #   superseded  the event can never apply again (the item moved to a new
 #               revision, left the ready set, closed, was finished, or carries a
 #               hold); a later revision is a new event and re-arms it.
-#   pending     it may apply later (a job holds it, it is cooling, an open PR or
-#               a full repository, a live crew member owns it); the drain offers
+#   pending     it may apply later (a job holds it, it is cooling, an open PR,
+#               a live crew member owns it); the drain offers
 #               it again until pr_events.PENDING_TTL_S expires it.
 
 #: skip_reason() answers that a new item revision is needed to clear.
@@ -434,8 +430,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
     (requester REQUESTER, so it launches on the administrator's standing
-    authority, exactly like a recruit) with request_id = the event's consumer
-    id, so the event ledger and the job agree on which event made it. The free
+    authority, exactly like a recruit). Chase tasks retain the triggering
+    producer ID separately from the drain's settlement hash. The free
     slot, the item claim and the harness cap are recounted under the same lock
     that enqueues; the governor and the disk floor are re-checked at launch.
     Nothing here overrides a cap, a governor or a priority."""
@@ -443,6 +439,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
     now = time.time() if now is None else now
     repo = repo_of(row)
     pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
+    chase = ev.get("reason") == "stale-blocker"
+    request_id = ev["producer_event_id"] if chase else ev["event_id"]
     admission = {}
     for harness in (HARNESS_PRIMARY, HARNESS_FALLBACK):
         try:
@@ -451,7 +449,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
             admission[harness] = False
     with eph.lock(root):
         live_now, queued_now = eph.live(root), eph.tickets(root)
-        if any(t.get("request_id") == ev["event_id"] for t in [*live_now, *queued_now]):
+        if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
             return None, "already queued or live for this event"
         if ev["item"] in ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}):
             return None, "claimed"
@@ -468,8 +466,13 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
                           forge="forgejo" if repo in forgejo else "github")
         ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                 requester=REQUESTER, now=now)
-        ticket["request_id"] = ev["event_id"]
+        ticket["request_id"] = request_id
         ticket["recruit"] = {"requester": "chaski", "source": READY_WORK_SOURCE,
                              "tier": "focus", "revision": ev["revision"]}
+        if chase:
+            from .stale_blocker import SOURCE
+            ticket["source"] = SOURCE
+            ticket["recruit"] = dict(source=SOURCE, requester="chaski", dependent=ev["dependent"],
+                                     revision=ev["revision"])
         eph.enqueue(root, ticket)
     return ticket, ""

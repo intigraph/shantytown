@@ -2515,7 +2515,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("-n", "--dry-run", action="store_true", help="read inputs only, no Jev or writes")
 
     jb = leaf("jobs", help="declared jobs, from Quipu ([jobs] graph) — job files are "
-                           "deprecated: new | list | check [name] | run <name> | history [name]")
+                           "deprecated: new | declare | list | check [name] | run <name> | history [name]")
     jb.add_argument("--graph", help="read declarations from this explicit Quipu graph "
                     "(default: [jobs] graph in shantytown.toml); list/check only until "
                     "the signed execution lane is enabled")
@@ -2544,6 +2544,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="declare it disabled (visible, never fired)")
     jb_new.add_argument("-n", "--dry-run", action="store_true",
                         help="print the declaration only; write nothing")
+    jb_decl = jb_sub.add_parser(
+        "declare", help="write ONE Chaski quipu:ScheduledJob node (enabled false), "
+                        "read it back and print the job_digest to pin")
+    jb_decl.add_argument("name")
+    jb_decl.add_argument("--graph", dest="declare_graph", required=True, metavar="IRI",
+                         help="the named graph Chaski's scheduled-jobs config reads")
+    jb_decl.add_argument("--owner", required=True)
+    decl_when = jb_decl.add_mutually_exclusive_group(required=True)
+    decl_when.add_argument("--every", metavar="ISO_DURATION",
+                           help="repeat period, e.g. P7D or PT6H (no months; >= 60s)")
+    decl_when.add_argument("--deadline", metavar="TIMESTAMP",
+                           help="fire once at this ISO 8601 time")
+    jb_decl.add_argument("--start", metavar="TIMESTAMP",
+                         help="first due time --every repeats from (required with --every)")
+    jb_decl.add_argument("--tz", required=True, help="IANA timezone (required)")
+    jb_decl.add_argument("--workflow", required=True, metavar="NAME@VERSION")
+    jb_decl.add_argument("--digest", required=True, help="the workflow's SHA-256")
+    jb_decl.add_argument("--host", required=True, help="host scope Chaski must match")
+    jb_decl.add_argument("--grace", type=int, metavar="SECONDS",
+                         help="lateness allowed before a due time is stale (Chaski default 900)")
+    jb_decl.add_argument("--focus", metavar="IRI")
+    jb_decl.add_argument("--param", action="append", default=[], metavar="NAME=IRI")
+    jb_decl.add_argument("--shadow", action="store_true",
+                         help="declare shadow true: Chaski records would-start firings only")
+    jb_decl.add_argument("-n", "--dry-run", action="store_true",
+                         help="print the node and digest; write nothing")
     jb_sub.add_parser("list", help="every job: trigger, next due, last result")
     jb_check = jb_sub.add_parser(
         "check", help="would it fire NOW, and why — reads events, writes nothing")
@@ -4261,13 +4287,23 @@ def _spawn_verdict_approval(a, repo, pr, node_id, head, *, quipu=None) -> dict |
     policy, _cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph or not node_id:
         return None
+    quipu = quipu or _spawn_quipu(a)
+    signers = gv.trusted_signers()
     try:
-        return gv.approval(quipu or _spawn_quipu(a), repo=repo, pr=pr, node_id=node_id,
-                           head=head, graph=policy.verdict_graph,
-                           signers=gv.trusted_signers())
+        state = gv.approval(quipu, repo=repo, pr=pr, node_id=node_id,
+                            head=head, graph=policy.verdict_graph, signers=signers)
     except gv.VerdictError as exc:
         print(f"  verdict source unreadable ({exc}); counts as no approval", file=sys.stderr)
         return None
+    # A signed REQUEST CHANGES on an older head still stands.
+    try:
+        state["history"] = gv.history(quipu, repo=repo, pr=pr, node_id=node_id,
+                                      graph=policy.verdict_graph, signers=signers,
+                                      current=head, current_state=state)
+    except gv.VerdictError as exc:
+        print(f"  verdict history unreadable ({exc}); counts as no approval", file=sys.stderr)
+        return None
+    return state
 
 
 def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None, now=None):
@@ -4637,6 +4673,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     head = a.head or ""
     info = gh(f"repos/{repo}/pulls/{pr}")
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    comments = eph.pr_comments(gh, repo, pr)
     sha = (info.get("head") or {}).get("sha") or ""
     checks = (gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
               if sha else [])
@@ -4658,7 +4695,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
                              review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
-                             release_files=release_files, release_bots=cfg.ephemeral.release_bots)
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots,
+                             comments=comments)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
         raise eph.Refused(why)
@@ -4794,7 +4832,10 @@ def _spawn_governor_refusal(a, card) -> str:
                 verdict, item, policy=getattr(cfg.governor, "dream", dream_admission.Policy()),
                 label=cfg.dream.class_label,
                 cycles=dream_admission.cycle_membership(state, _tracker(a), getattr(item, "assignee", None)),
-                live_jobs=dream_admission.fleet_jobs(a, cfg, ephemeral.live(a.root)),
+                live_jobs=dream_admission.fleet_jobs(a, cfg, [
+                    job for job in ephemeral.live(a.root)
+                    # This spawn's own reservation is not another job (aegis-wye3.2).
+                    if rec is None or job.get("name") != rec.get("name")]),
                 lane=getattr(item, "assignee", None))
             state.count_admission(not refusal)
             if refusal:
@@ -4883,27 +4924,33 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
-        if type(receipt) is int:
-            return receipt
-        from .work_item import _comment_body
-        rows = _comments(tracker, item_id)
-        return next(index for index, row in enumerate(rows, 1)
-                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .job_evidence import comment_parts
+    from .work_item import exact, evidence_parent_verified
 
     def create(rec, body):
         from . import investigate_alert
-        if investigate_alert.alert_ticket(rec):
+        alert = investigate_alert.alert_ticket(rec) or investigate_alert.bound_triage(rec)
+        if alert:
             investigate_alert.check_job(a.root, rec)
             body = f"Investigate alert episode {rec['request_id']}\n" + body
-        comment = _spawn_item_comment(a)
-        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
-        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
-        return f"{rec['item']} comments {span}"
+        tracker = _tracker(a)
+        # Some adapters silently ignore status on create, leaving work in triage.
+        if not getattr(tracker, '_supports_closed_children', False):
+            raise RuntimeError('tracker cannot create closed evidence children')
+        exact(tracker, rec['item'])
+        child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                               parent=rec['item'], description=body, status='closed',
+                               close_reason='Completed run evidence')
+        observed = exact(tracker, child.id)
+        if (child.id == rec['item'] or observed.status != 'closed'
+                or observed.description != body
+                or (alert and (observed.assignee or not evidence_parent_verified(
+                    tracker, child.id, rec['item'])))):
+            raise RuntimeError('report evidence readback unproven')
+        return child.id
     return create
 
 
@@ -5506,16 +5553,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .stale_blocker import SOURCE as chase_source
         from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
         if (ticket is not None and ticket.get("requester") == pool_requester
-                and (ticket.get("recruit") or {}).get("source") == READY_WORK_SOURCE
+                and (ticket.get("recruit") or {}).get("source") in (READY_WORK_SOURCE, chase_source)
                 and ticket.get("request_id") and req.request_id is None):
-            # A chaski ready-work recruit (aegis-fh6.1.2): the job keeps the
-            # event's consumer id so the event ledger can find what it made, and
-            # carries the fh6 attribution (dearing ruling) through ian's recruit field.
+            # Keep the ticket's condition and request id through launch. A
+            # blocker chase uses the producer id, ready work the consumer id.
             import dataclasses
             req = dataclasses.replace(req, request_id=ticket["request_id"],
-                                      recruit={"requester": "chaski", "source": READY_WORK_SOURCE})
+                                      recruit={"requester": "chaski", "source": ticket["recruit"]["source"]})
         pr_recruit = (getattr(a, "_event_recruit", None)
                       or ({"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
                           if isinstance((ticket or {}).get("recruit"), dict)
@@ -5798,6 +5845,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
                         read_current=alert_reader)
                     investigate_alert.attribute_job(rec, ticket)
+                elif (ticket.get("requester") == pool_requester
+                      and (ticket.get("recruit") or {}).get("source") == chase_source):
+                    rec["recruit"] = ticket["recruit"]
+                    rec["source"] = chase_source
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:
@@ -5847,155 +5898,175 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             a._spawn_candidate_record = rec
-            governor_refusal = _spawn_governor_refusal(a, probe)
-            # Only a measured exclusion can be deliberately overridden. Account
-            # identity, UNKNOWN accounting and capacity waits keep their gates.
-            if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
-                    and "governor" in preflight_overrides):
-                rec["governor_preflight_refusal"] = str(governor_refusal)
-                governor_refusal = ""
-            if refusal := governor_refusal:
-                if isinstance(refusal, spawn_preflight.GovernorExclusion):
-                    raise eph.Refused(str(refusal) + "; --despite-governor REASON")
-                from .fleet_governor import CapacityWait
-                if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
-                        and recruiter_scope is None and recruitment is None and workflow is None):
+            # aegis-wye3.2: reserve under the lock, then release it. The LAUNCHING
+            # record counts toward the cap and the duplicate checks of every other
+            # spawn (live(), task/merge/review holders), so admission stays
+            # serialised while the slow steps below (governor, GitHub binding, git
+            # worktree, mini registration, provisioning, tracker and Quipu writes)
+            # run without it. Before, they ran inside it and queued every spawn
+            # and drain behind them: max 103 s measured 2026-12-13.
+            if not a.dry_run:
+                eph.write(a.root, rec)
+        governor_refusal = _spawn_governor_refusal(a, probe)
+        # Only a measured exclusion can be deliberately overridden. Account
+        # identity, UNKNOWN accounting and capacity waits keep their gates.
+        if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
+                and "governor" in preflight_overrides):
+            rec["governor_preflight_refusal"] = str(governor_refusal)
+            governor_refusal = ""
+        if refusal := governor_refusal:
+            if isinstance(refusal, spawn_preflight.GovernorExclusion):
+                raise eph.Refused(str(refusal) + "; --despite-governor REASON")
+            from .fleet_governor import CapacityWait
+            if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
+                    and recruiter_scope is None and recruitment is None and workflow is None):
+                # Outside the admission lock now (aegis-wye3.2): retake it to drop
+                # this spawn's reservation and requeue, as one step.
+                with eph.lock(a.root):
+                    eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
                         eph.release(a.root, ticket["id"])
                         a._ticket_requeued = True
                         return OK
                     return _spawn_enqueue(a, req, policy, actor, refusal)
-                raise eph.Refused(refusal)
-            if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
-                from . import review_enqueue
-                try:
-                    review_enqueue.attended_directory(policy)
-                except Exception as error:
-                    raise eph.Refused('attended enqueue custody admission unproved ('
-                                      + type(error).__name__ + ')') from None
-                info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
-                head = info.get('head', {}).get('sha') or ''
-                if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
-                        or info.get('number') != rec['pr']
-                        or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
-                    raise eph.Refused('attended review launch PR/head binding unproved')
-                if workflow is not None and head != req.head:
-                    raise eph.Refused('workflow focus head moved during admission')
-                rec['head'] = head
-            if policy.task_publish_first:
-                from .task_checkpoint import resume
-                resume(a.root, rec)
-            rec['task_publish_first'] = policy.task_publish_first
-            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                _spawn_drop_landed_resume(rec, cfg=cfg)
-            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
-                if adopted_pr is not None:
-                    rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
-            shared = _spawn_checkout(rec)
-            if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
-                # aegis-za4f D4: a named repo that resolves no checkout used to
-                # fall back to a scratch dir silently, so a task job had no
-                # source to edit and could only report blocked. Refuse instead.
-                raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
-                                  "the job's worktree from; pass --checkout <path> or clone "
-                                  "it first. Not falling back to a scratch dir.")
-            if a.dry_run:
-                from .grants import bind_job
-                bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
-                         tracker=_tracker(a), persist=False, admins=_grant_admins(a))
-                if recruiter_scope is not None and a.json:
-                    print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
-                                      'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
-                                      'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
-                                      'head': req.head, 'item': req.item, 'job': req.job}))
-                    return OK
-                print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
-                      f"{rec['harness']}, worktree of {shared or 'scratch'}, "
-                      f"reports to {rec['administrator']})")
-                # Preview the prompt the job would get: a real launch records
-                # the source checkout before the prompt is built (aegis-za4f).
-                print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
-                return OK
-            if alert_bound:
-                investigate_alert.check_job(a.root, rec, reserve=True)
-            if uid_launch:
-                # Staged by the operator under the target UID. Never copy the
-                # controller's credentials or equip it with the crew's MCP kit.
-                rec['workspace'] = uid_launch[0]['workspace']
-                rec['worktree_of'] = str(shared) if shared else None
-            elif shared is not None:
-                from .workspace import ensure_worktree
-                # Persist ownership before Git or settings provisioning can fail.
-                # This block already holds the spawn ledger lock.
-                rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
-                rec["worktree_of"] = str(shared)
-                rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
-                eph.write(a.root, rec)
-                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
-            else:
-                scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
-                scratch.mkdir(parents=True, exist_ok=True)
-                rec["workspace"] = str(scratch)
-            from .mini_dispatch import enroll
+            raise eph.Refused(refusal)
+        if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
+            from . import review_enqueue
             try:
-                enroll(a.root, rec, policy.mini)
-            finally:
-                if rec.get('mini'):
-                    eph.write(a.root, rec)
-            # Attended jobs get their exact per-job allowlist (aegis-e579 B).
-            # Git destinations already have a receipt if this step fails.
-            eph.write_attended_settings(rec, unattended=unattended)
-            if rec.get("harness") == "codex":
-                # The Codex spelling of the same allowlist, in the job's own
-                # daemon home: without it every gh call waits on a prompt.
-                from .codex_daemon import runtime_home
-                rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
-                                                  unattended=unattended)
-                rec["codex_rules"] = str(rules) if rules else None
-                sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
-                                                      unattended=unattended)
-                rec["codex_sandbox"] = str(sandbox) if sandbox else None
-            # What the trust guard compares against (aegis-e579): the exact base
-            # commit the worktree was cut from, and the settings st just wrote.
-            rec.setdefault("kit_settings_sha256", None)
-            if rec.get("worktree_of"):
-                import subprocess as _sp
-                head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],
-                               capture_output=True, text=True, timeout=30)
-                rec["worktree_base_sha"] = head.stdout.strip() if head.returncode == 0 else None
-            # BOTH HARNESSES, BEFORE ANY LAUNCH (aegis-e579): codex trusts the
-            # workspace with no dialog at all, so this is its only gate; Claude
-            # re-checks at its trust dialog. Fail closed: nothing is launched.
-            if rec.get("worktree_of"):
-                try:
-                    from .provision import expected_servers
-                    kit = expected_servers(a.root)
-                except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
-                    kit = ()
-                if why := eph.trust_surface_refusal(
-                        rec, expected_servers=kit, before_provision=True):
-                    raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
-            # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
-            # report and a teardown, including a launch that is refused.
-            if recruitment is not None:
-                try:
-                    recruitment.recheck(req, uid_launch)
-                    if _spawn_governor_refusal(a, probe) != '':
-                        raise eph.Refused('controller governor did not admit the review')
-                except Exception as error:
-                    raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+                review_enqueue.attended_directory(policy)
+            except Exception as error:
+                raise eph.Refused('attended enqueue custody admission unproved ('
+                                  + type(error).__name__ + ')') from None
+            info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+            head = info.get('head', {}).get('sha') or ''
+            if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
+                    or info.get('number') != rec['pr']
+                    or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
+                raise eph.Refused('attended review launch PR/head binding unproved')
+            if workflow is not None and head != req.head:
+                raise eph.Refused('workflow focus head moved during admission')
+            rec['head'] = head
+        if policy.task_publish_first:
+            from .task_checkpoint import resume
+            resume(a.root, rec)
+        rec['task_publish_first'] = policy.task_publish_first
+        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+            _spawn_drop_landed_resume(rec, cfg=cfg)
+        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+            rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
+            if adopted_pr is not None:
+                rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        shared = _spawn_checkout(rec)
+        if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
+            # aegis-za4f D4: a named repo that resolves no checkout used to
+            # fall back to a scratch dir silently, so a task job had no
+            # source to edit and could only report blocked. Refuse instead.
+            raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
+                              "the job's worktree from; pass --checkout <path> or clone "
+                              "it first. Not falling back to a scratch dir.")
+        if a.dry_run:
             from .grants import bind_job
-            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
-                     admins=_grant_admins(a))
+            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
+                     tracker=_tracker(a), persist=False, admins=_grant_admins(a))
+            if recruiter_scope is not None and a.json:
+                print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
+                                  'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
+                                  'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
+                                  'head': req.head, 'item': req.item, 'job': req.job}))
+                return OK
+            print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
+                  f"{rec['harness']}, worktree of {shared or 'scratch'}, "
+                  f"reports to {rec['administrator']})")
+            # Preview the prompt the job would get: a real launch records
+            # the source checkout before the prompt is built (aegis-za4f).
+            print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
+            return OK
+        if alert_bound:
+            investigate_alert.check_job(a.root, rec, reserve=True)
+        if uid_launch:
+            # Staged by the operator under the target UID. Never copy the
+            # controller's credentials or equip it with the crew's MCP kit.
+            rec['workspace'] = uid_launch[0]['workspace']
+            rec['worktree_of'] = str(shared) if shared else None
+        elif shared is not None:
+            from .workspace import ensure_worktree
+            # Persist ownership before Git or settings provisioning can fail.
+            # The record is this spawn's LAUNCHING reservation: no other writer
+            # touches it until it is live or ended, so no lock is held here.
+            rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
+            rec["worktree_of"] = str(shared)
+            rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
             eph.write(a.root, rec)
-            # Publish before any harness starts. Never borrow the dispatcher's
-            # session; an unknown job session stays explicitly unscoped.
-            snapshot = getattr(a, "_spawn_item_snapshot", None)
-            plate_publish.publish_id(
-                a.root, rec["name"], rec["item"], session=rec.get("session"),
-                source="spawn", revision=getattr(snapshot, "revision", None),
-                tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
+            rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+        else:
+            scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
+            scratch.mkdir(parents=True, exist_ok=True)
+            rec["workspace"] = str(scratch)
+        from .mini_dispatch import enroll
+        try:
+            enroll(a.root, rec, policy.mini)
+        finally:
+            if rec.get('mini'):
+                eph.write(a.root, rec)
+        # Attended jobs get their exact per-job allowlist (aegis-e579 B).
+        # Git destinations already have a receipt if this step fails.
+        eph.write_attended_settings(rec, unattended=unattended)
+        if rec.get("harness") == "codex":
+            # The Codex spelling of the same allowlist, in the job's own
+            # daemon home: without it every gh call waits on a prompt.
+            from .codex_daemon import runtime_home
+            rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
+                                              unattended=unattended)
+            rec["codex_rules"] = str(rules) if rules else None
+            sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
+                                                  unattended=unattended)
+            rec["codex_sandbox"] = str(sandbox) if sandbox else None
+        # What the trust guard compares against (aegis-e579): the exact base
+        # commit the worktree was cut from, and the settings st just wrote.
+        rec.setdefault("kit_settings_sha256", None)
+        if rec.get("worktree_of"):
+            import subprocess as _sp
+            head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=30)
+            rec["worktree_base_sha"] = head.stdout.strip() if head.returncode == 0 else None
+        # BOTH HARNESSES, BEFORE ANY LAUNCH (aegis-e579): codex trusts the
+        # workspace with no dialog at all, so this is its only gate; Claude
+        # re-checks at its trust dialog. Fail closed: nothing is launched.
+        if rec.get("worktree_of"):
+            try:
+                from .provision import expected_servers
+                kit = expected_servers(a.root)
+            except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
+                kit = ()
+            if why := eph.trust_surface_refusal(
+                    rec, expected_servers=kit, before_provision=True):
+                raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+        # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
+        # report and a teardown, including a launch that is refused.
+        if recruitment is not None:
+            try:
+                recruitment.recheck(req, uid_launch)
+                if _spawn_governor_refusal(a, probe) != '':
+                    raise eph.Refused('controller governor did not admit the review')
+            except Exception as error:
+                raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+        from .grants import bind_job
+        bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
+                 admins=_grant_admins(a))
+        # Publish before any harness starts. Never borrow the dispatcher's
+        # session; an unknown job session stays explicitly unscoped.
+        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        plate_publish.publish_id(
+            a.root, rec["name"], rec["item"], session=rec.get("session"),
+            source="spawn", revision=getattr(snapshot, "revision", None),
+            tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
+        with eph.lock(a.root):
+            # The reservation must still be ours: a record that vanished or left
+            # LAUNCHING (stopped or reaped meanwhile) is not finished from here.
+            current = eph.read(a.root, rec["name"])
+            if current is None or current.get("state") != eph.LAUNCHING:
+                raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+            eph.write(a.root, rec)
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)
@@ -6095,7 +6166,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
-        if owned and (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING:
+        current = (eph.read(a.root, owned["name"]) or {}) if owned else {}
+        if current.get("state") == eph.LAUNCHING and not current.get("workspace"):
+            # A bare admission reservation (aegis-wye3.2): nothing was created,
+            # so the refusal leaves no trace, as before reservations existed.
+            with eph.lock(a.root):
+                eph.unreserve(a.root, owned["name"])
+        elif current.get("state") == eph.LAUNCHING:
             _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
                        detached=False, drain=False)
         print(f"  refused: {e}", file=sys.stderr)
@@ -6156,6 +6233,11 @@ def _spawn_job_prompt(rec):
 def _spawn_main_red_prompt(rec):
     from . import ephemeral as eph
     text = eph.prompt(rec)
+    from .stale_blocker import SOURCE
+    if (rec.get("recruit") or {}).get("source") == SOURCE:
+        text += ("\n\nThis item is blocking other work. Check the current dependency and work "
+                 "the blocker within scope. If it cannot move, report the exact impediment "
+                 "and required next action on the blocker.")
     event = rec.get("main_red_event")
     if event:
         text += ("\n\nMAIN-RED TRIAGE: investigate the failed default-branch head "
@@ -6809,7 +6891,16 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     if ctx.get("error"):
         _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
         return False
+    reason = ev["reason"]
     verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is None and reason == "stale-blocker":
+        from . import feed_check, stale_blocker
+        candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+        try:
+            adapter = feed_check.backend_adapter(a.root, None)
+            verdict = stale_blocker.check(adapter, ev, candidate)
+        except Exception as exc:
+            verdict = "pending", f"blocker read UNKNOWN ({type(exc).__name__})"
     if verdict is not None:
         kind, why = verdict
         if kind == "superseded":
@@ -6826,19 +6917,19 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
     if a.dry_run:
         counts["admitted"] += 1
-        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  (ready-work)")
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
     ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
                                                  admits=ctx["admits"], forgejo=ctx["forgejo"])
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
-    pe.settle(a.root, ev, "admitted", time.time(), f"ready-work queued {ticket['id']} ({ticket['harness']})")
+    pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
     counts["admitted"] += 1
     print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
     comment = _spawn_item_comment(a)
     try:
-        comment(ev["item"], f"[pool] chaski ready-work event at revision {ev['revision']} queued "
+        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
                             f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
                             "as a task job.")
     except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
@@ -18335,6 +18426,41 @@ def _cmd_jobs_new(a) -> int:
     return OK
 
 
+def _cmd_jobs_declare(a) -> int:
+    """st work jobs declare: one Chaski ScheduledJob node, written enabled false.
+    Exit 0 written, read back and digest matched; 1 refused (nothing written);
+    2 outcome unknown (read back before retrying — the write may have committed)."""
+    from . import quipu_scheduled_job as qsj
+    try:
+        decl = qsj.declare(
+            a.name, owner=a.owner, host=a.host, tz=a.tz, workflow=a.workflow,
+            digest=a.digest, every=a.every, start=a.start, deadline=a.deadline,
+            grace=a.grace, focus=a.focus, params=a.param, shadow=a.shadow)
+        graph = qsj.ScheduledJobGraph(a.declare_graph, root=a.root) if not a.dry_run else None
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    print(f"scheduled job {a.name} ({decl.iri}) -> graph {a.declare_graph}, enabled false"
+          f"{', shadow true' if a.shadow else ''}")
+    print(decl.turtle, end="")
+    print(f"job_digest {decl.digest}")
+    if a.dry_run:
+        print("dry run: nothing written")
+        return OK
+    try:
+        served = graph.write(decl)
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except qsj.JobsUnavailable as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    print(f"declared and read back: {decl.iri} job_digest {served}")
+    print(f"pin in Chaski's scheduled-jobs config: pins: {{{a.name}: {served}}}; "
+          "enabling is a separate reviewed change")
+    return OK
+
+
 def _cmd_jobs(a) -> int:
     """st work jobs [list] | check [name] | run <name> | history [name].
 
@@ -18345,6 +18471,10 @@ def _cmd_jobs(a) -> int:
     """
     from . import jobs as jobs_mod
     verb = getattr(a, "jobs_sub", None) or "list"
+    if verb == "declare":
+        # Chaski's ScheduledJob graph is named explicitly; never the [jobs]
+        # graph, whose catalogue reader does not know this node shape.
+        return _cmd_jobs_declare(a)
     if not getattr(a, "graph", None):
         # Job config lives in Quipu (directive crew/scheduled-jobs). Once a
         # deployment names its graph, the read surface goes there with no TOML
@@ -18792,6 +18922,25 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
+def _admission_denied_census(a, cfg, reg, panes):
+    """A busy launch lock must not also block the fleet owner's observations."""
+    if a.dry_run or not runs_fleet_sweeps(cfg):
+        return CANNOT_TELL
+    from .stranded_adapter import mode, sweep
+    try:
+        if mode() == 'off':
+            return CANNOT_TELL
+        with _measure_sweep('stranded-owner-census', enabled=True):
+            sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
+    except Exception as exc:
+        # The timer treats CANNOT_TELL as success. A missed publication must
+        # fail the unit, without leaking tracker errors or gateway addresses.
+        print(f'  admission held, census failed ({type(exc).__name__})', file=sys.stderr)
+        return REFUSED
+    print('  admission held, read-only census published', file=sys.stderr)
+    return CANNOT_TELL
+
+
 @_tend_read_scope
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
@@ -19134,7 +19283,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return CANNOT_TELL
+            return _admission_denied_census(a, cfg, reg, panes)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -19163,7 +19312,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return CANNOT_TELL
+        return _admission_denied_census(a, cfg, reg, panes)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:

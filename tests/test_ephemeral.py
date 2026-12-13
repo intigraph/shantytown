@@ -1090,7 +1090,7 @@ def _timeout(*_a, **_k):
 def test_guarded_merge_reads_the_repos_review_mode_from_quipu(store, reader, merged):
     root, _panes, _launched = store
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran, asked = [], []
 
@@ -1118,7 +1118,7 @@ def test_guarded_merge_refuses_a_review_job_and_merges_only_when_the_gate_passes
     root, _panes, _launched = store
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
     monkeypatch.setenv("SHANTY_AGENT", rec["name"])
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran = []
 
@@ -1144,7 +1144,7 @@ def test_guarded_merge_records_decisions_without_changing_outcome(
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
     info = _pr(draft=refused)
     reads = {"repos/o/n/pulls/5": info,
-             "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+             "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
     a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
@@ -3237,7 +3237,7 @@ def test_spawn_never_rewrites_an_existing_role_artifact(store):
 
 def _guarded(root):
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
     a.root = root
@@ -4983,3 +4983,93 @@ def test_pressure_batch_counts_hourly_receipts_and_rotates(tmp_path, monkeypatch
     jobs[0]['reaps'] = [dict(at=now, bytes=0)]
     third = eph.reap_ended(tmp_path, policy, usage=usage, now=now + 2)
     assert [r['name'] for r in third] == [r['name'] for r in jobs[1:3]]
+
+
+# --- aegis-wye3.2: spawn admission does not hold the ledger lock across I/O ----
+
+def _admits_within(root, seconds=2.0):
+    """Whether another spawn's admission (the ledger lock) gets in within `seconds`."""
+    import threading
+    got = threading.Event()
+
+    def admit():
+        with eph.lock(root):
+            got.set()
+    threading.Thread(target=admit, daemon=True).start()
+    return got.wait(seconds)
+
+
+def test_a_spawn_admits_within_2s_while_another_is_mid_worktree(store, monkeypatch):
+    # Measured 2026-12-13: spawns waited up to 103 s on the ledger lock while
+    # another spawn ran git worktree add, mini registration and provisioning
+    # inside it. On main this test blocks: the worktree step held the lock.
+    root, _, launched = store
+    seen = {}
+    real = eph.prepare_source_worktree
+
+    def slow_worktree(shared, rec, *, ensure):
+        seen["admits"] = _admits_within(root)
+        seen["reserved"] = (eph.read(root, rec["name"]) or {}).get("state")
+        return real(shared, rec, ensure=ensure)
+    monkeypatch.setattr(eph, "prepare_source_worktree", slow_worktree)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert seen == {"admits": True, "reserved": eph.LAUNCHING}
+    (rec,) = eph.records(root)
+    assert rec["state"] == eph.LIVE and len(launched) == 1
+
+
+def test_the_reservation_keeps_cap_and_duplicates_serialised(store, monkeypatch, capsys):
+    # max_agents = 1: a second spawn that arrives while the first is mid-worktree
+    # sees the first's LAUNCHING reservation and queues; it never launches
+    # beside it. A same-item task spawn is refused as a duplicate.
+    root, _, launched = store
+    second = {}
+    real = eph.prepare_source_worktree
+
+    def concurrent(shared, rec, *, ensure):
+        if not second:
+            second["other"] = _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+                                  "--item", "it-2")
+            second["dup"] = _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+                                "--item", "it-1")
+        return real(shared, rec, ensure=ensure)
+    monkeypatch.setattr(eph, "prepare_source_worktree", concurrent)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    out = capsys.readouterr()
+    assert second["other"] == cli.OK and "QUEUED q-" in out.out
+    assert second["dup"] == cli.REFUSED and "already has a task job" in out.err
+    assert len(launched) == 1 and len(eph.records(root)) == 1
+
+
+def test_a_refusal_before_any_workspace_leaves_no_ledger_record(store, monkeypatch, capsys):
+    # The governor now runs after the reservation. Its refusal must leave the
+    # ledger exactly as before reservations existed: no record, no teardown.
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda a, card: "governor says no")
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.REFUSED
+    assert "governor says no" in capsys.readouterr().err
+    assert eph.records(root) == [] and launched == []
+
+
+def test_a_capacity_wait_drops_the_reservation_and_queues(store, monkeypatch, capsys):
+    from shantytown.fleet_governor import CapacityWait
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_governor_refusal",
+                        lambda a, card: CapacityWait("account cap claude 2/2"))
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert "QUEUED q-" in capsys.readouterr().out
+    assert eph.records(root) == [] and launched == [] and len(eph.tickets(root)) == 1
+
+
+def test_unreserve_never_removes_a_record_that_created_anything(tmp_path):
+    root = tmp_path
+    for extra in ({"workspace": "/w"}, {"mini": {"journal": "/j"}}, {"state": eph.LIVE}):
+        rec = dict({"name": "eph-task-abc123", "state": eph.LAUNCHING}, **extra)
+        eph.write(root, rec)
+        with eph.lock(root):
+            assert eph.unreserve(root, rec["name"]) is False
+        assert eph.read(root, rec["name"]) is not None
+    eph.write(root, {"name": "eph-task-abc123", "state": eph.LAUNCHING})
+    with eph.lock(root):
+        assert eph.unreserve(root, "eph-task-abc123") is True
+    assert eph.read(root, "eph-task-abc123") is None

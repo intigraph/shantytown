@@ -178,7 +178,8 @@ class Recorder:
         return subprocess.CompletedProcess(argv, rc, "", err)
 
 
-def test_registered_key_signer_never_generates_or_passes_a_key():
+def test_registered_key_signer_never_generates_or_passes_a_key(monkeypatch):
+    monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
     run = Recorder()
     s = jr.RegisteredKeySigner(identity="sattler", binary="shuttle", run=run)
     s.start(jr.TASK, "eph-task-abc123")
@@ -189,7 +190,19 @@ def test_registered_key_signer_never_generates_or_passes_a_key():
         assert argv[argv.index("--agent") + 1] == "sattler"   # never an eph-* identity
 
 
-def test_registered_key_signer_defines_once_on_an_unknown_workflow():
+@pytest.mark.parametrize("job", ["task", "review", "merge", "triage"])
+def test_published_start_requires_the_ledger_pin_without_local_retry(job):
+    run = Recorder([(1, "unknown workflow")])
+    rec = _rec(job)
+    entry = jr.begin(rec, jr.RegisteredKeySigner(identity="admin", run=run))
+    assert entry["state"] is None and "unknown workflow" in entry["error"]
+    assert run.argv == [["shuttle", "--require-existing-keys", "start", entry["definition"],
+                         rec["name"], "--agent", "admin", "--version", entry["definition_version"],
+                         "--digest", entry["definition_digest"]]]
+
+
+def test_registered_key_signer_defines_once_on_an_unknown_workflow(monkeypatch):
+    monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
     run = Recorder([(1, "shuttle: unknown workflow 'st-ephemeral-task-v1'"), (0, ""), (0, "")])
     jr.RegisteredKeySigner(identity="sattler", run=run).start(jr.TASK, "eph-task-abc123")
     assert [a[2] for a in run.argv] == ["start", "define", "start"]
@@ -402,6 +415,23 @@ print(json.dumps({"n": len(events), "ok": ok}))
 """
 
 
+# Keep the real CLI, state, digest checks and signer. Only the registry
+# transport is offline, so a test can never query a deployment.
+_OFFLINE_SHUTTLE = """
+import json, sys
+from shuttle import cli, definitions
+raw = json.loads(sys.argv.pop(1))
+definitions._read = lambda iri: raw
+sys.exit(cli.main())
+"""
+
+
+def _offline_run(argv, **kw):
+    raw, _ = jr.job_definitions.resolve("task")
+    return jr._run([_shuttle_python(), "-I", "-c", _OFFLINE_SHUTTLE,
+                    json.dumps(raw), *argv[1:]], **kw)
+
+
 @pytest.mark.skipif(_shuttle_python() is None, reason="shuttle CLI not installed")
 def test_real_shuttle_run_verifies_for_the_registered_key_signer(tmp_path, monkeypatch):
     state, keys = tmp_path / "state", tmp_path / "keys"
@@ -409,13 +439,23 @@ def test_real_shuttle_run_verifies_for_the_registered_key_signer(tmp_path, monke
     monkeypatch.setenv("SHUTTLE_KEY_DIR", str(keys))   # a test key, never the crew's
     subprocess.run(["shuttle", "keys", "init", "admin"], check=True,
                    capture_output=True, timeout=60)
-    s = jr.RegisteredKeySigner(identity="admin", binary=shutil.which("shuttle"))
+    s = jr.RegisteredKeySigner(identity="admin", binary=shutil.which("shuttle"), run=_offline_run)
+    # Even with a same-name workflow in the local store, a definition
+    # changed between resolution and start must refuse without a start.
+    s.define(jr.TASK)
+    raw, _ = jr.job_definitions.resolve("task")
+    with pytest.raises(jr.RunRefused, match="digest mismatch"):
+        s.start(dict(raw, note="different published content"), "stale-run")
     rec = dict(_rec(), administrator="admin", workflow_run="urn:shuttle:run:recruit")
     rec["shuttle_run"] = jr.begin(rec, s)
     assert rec["shuttle_run"]["error"] is None
     jr.step(rec, "claim", s)
     assert jr.end(rec, "done", s)["state"] == "reported"
     log = next(state.glob("*.jsonl"))
+    starts = [e for e in map(json.loads, log.read_text().splitlines()) if e["type"] == "start"]
+    start, = starts
+    for field in ("definition_version", "definition_digest"):
+        assert start[field] == rec["shuttle_run"][field]
     assert rec["shuttle_run"]["wasInformedBy"] == rec["workflow_run"]
 
     def verify(tamper):
@@ -440,7 +480,7 @@ def test_real_shuttle_refuses_an_unregistered_signer_and_mints_no_key(tmp_path, 
     keys.mkdir()
     monkeypatch.setenv("SHUTTLE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("SHUTTLE_KEY_DIR", str(keys))
-    s = jr.RegisteredKeySigner(identity="eph-task-abc123", binary=shutil.which("shuttle"))
+    s = jr.RegisteredKeySigner(identity="eph-task-abc123", binary=shutil.which("shuttle"), run=_offline_run)
     rec = dict(_rec(), administrator="eph-task-abc123")
     rec["shuttle_run"] = jr.begin(rec, s)
     # Released Shuttle 0.10 signs START too. Assert its concrete key refusal,

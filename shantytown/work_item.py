@@ -20,6 +20,20 @@ def exact(tracker, item_id):
     return item
 
 
+def evidence_parent_verified(tracker, item_id, parent):
+    """Check the stored edge after exact child readback. WorkItem omits parent."""
+    from .br import BrTracker, show
+    from .files import FilesTracker
+
+    if isinstance(tracker, BrTracker):
+        row = show(tracker, item_id)
+    elif isinstance(tracker, FilesTracker):
+        row = json.loads(tracker._path(item_id).read_text())
+    else:
+        return False
+    return row.get("parent") == parent
+
+
 ADMISSION_TERMINAL = frozenset({"drained", "cancelled"})
 
 
