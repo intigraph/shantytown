@@ -397,3 +397,18 @@ def test_prompt_lead_with_background_shell_still_needs_continuation(tmp_path):
     clock["t"] += 16 * 60
     assert mk().sweep(agents) == ["ellie"]
     assert len(pushed) == 1
+
+
+def test_failed_work_read_is_logged_not_silent(tmp_path):
+    reg = _Reg([ADMIN, LEAD])
+    logged, pushed = [], []
+
+    def boom():
+        raise TimeoutError("tracker read timed out")
+    alerter = LeadStallAlerter(tmp_path, reg, _Panes({"p-s": "", "p-e": IDLE}), _Runtime(),
+                               push=lambda *a: pushed.append(a) or "admin",
+                               in_progress=boom, ready=lambda: [], live_jobs=lambda: [],
+                               threshold_min=15, now=lambda: 1000.0, log=logged.append)
+    assert alerter.sweep(reg.all().exact()) == []
+    assert pushed == []
+    assert any("work read FAILED (TimeoutError" in m and "UNKNOWN" in m for m in logged)

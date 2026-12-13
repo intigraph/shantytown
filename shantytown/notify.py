@@ -1787,7 +1787,12 @@ class LeadStallAlerter:
             active = list(self._in_progress())
             ready = list(self._ready())
             waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
-        except Exception:
+        except Exception as exc:
+            # Nothing is raised on a failed read, and nothing is recorded either, so
+            # the next good pass resumes every episode. Say so: a silent [] reads
+            # exactly like "no lead is stalled".
+            self._log(f"lead-stall: work read FAILED ({type(exc).__name__}: {str(exc)[:120]}); "
+                      "stall state UNKNOWN this pass, no notice raised")
             return []
         store = self._load()
         now = self._now()
