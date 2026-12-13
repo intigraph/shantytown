@@ -204,3 +204,30 @@ def test_policy_path_follows_the_identity_policy_directory_per_platform():
     assert signing._policy_path('linux') == Path('/etc/shantytown/advise-signing.json')
     assert signing.POLICY_PATH == signing._policy_path(sys.platform)
     assert signing.POLICY_PATH.parent == actor_identity.POLICY_PATH.parent
+
+
+@pytest.mark.real_store
+@pytest.mark.parametrize('declared, asserted', [('eph-task-example', 'eph-task-example'), (None, 'worker')])
+def test_a_declared_job_actor_is_asserted_while_the_principal_stays_the_process(
+        profile, monkeypatch, declared, asserted):
+    from shantytown.sd import SdTracker
+    monkeypatch.setenv('SHANTY_AGENT', 'worker')
+    monkeypatch.setattr('shantytown.actor_identity.authenticated_actor', lambda: None)
+    monkeypatch.setattr(SdTracker, 'prove_store', lambda self: None)
+    monkeypatch.setattr('shantytown.sd.sdk_subprocess_options',
+                        lambda **kw: {'env': {'XDG_CONFIG_HOME': '/synthetic/original'}})
+    seen = []
+    def run(cmd, **opts):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, identity() if 'identity' in cmd else '')
+    monkeypatch.setattr('shantytown.sd.subprocess.run', run)
+    tracker = SdTracker(quipu='http://example.invalid', prefix='test')
+    tracker.declared_actor = declared
+    tracker._bd_in(None, 'comments', 'add', 'synthetic', '--text', 'body')
+    [write] = [cmd for cmd in seen if 'identity' not in cmd]
+    assert write[write.index('--actor') + 1] == asserted
+    assert write.count('--actor') == 1
+    event = json.loads((profile[0] / 'writes.jsonl').read_text())
+    # The signing profile, and so the verified principal, is the process's own.
+    assert event['actor'] == asserted and event['principal'] == 'worker'
+    assert event['match'] is (asserted == 'worker')

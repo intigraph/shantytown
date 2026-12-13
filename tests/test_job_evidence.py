@@ -180,3 +180,61 @@ def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_
         assert len(comments) == 1 and event['detail'].endswith(comments[0])
         assert '#42' in comments[0] and 'a' * 40 in comments[0]
         assert comments[0].endswith(f'Evidence: {child}.')
+
+
+@pytest.mark.parametrize('cause, never_ran', [
+    ('launch refused', True), ('launch failed', True), ('report', False),
+])
+def test_summary_says_plainly_when_the_job_never_ran(tmp_path, cause, never_ran):
+    rec = _rec(tmp_path)
+    comments = []
+    _, problems = eph.finish(
+        tmp_path, rec['name'], 'failed', 'account admission busy', cause,
+        persist_event=lambda **kw: None,
+        comment=lambda item, body: comments.append(body),
+        create_evidence=lambda record, body: 'run-9',
+        schedule_teardown=lambda name: None, now=NOW)
+    assert problems == []
+    [body] = comments
+    assert body.startswith('Ephemeral ') and body.endswith('Evidence: run-9.')
+    assert ('the job never ran; result recorded by the st controller' in body) is never_ran
+    if never_ran:
+        assert f'{cause.capitalize()} before start' in body
+
+
+def _sd_writes(monkeypatch):
+    """An SdTracker whose store calls record the actor each write declared."""
+    from shantytown.sd import SdTracker
+    from shantytown import work_item
+    tracker = SdTracker()
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    monkeypatch.setattr(work_item, 'comment_verified', lambda *a: True)
+    monkeypatch.setattr(tracker, 'get', lambda key: SimpleNamespace(
+        id=key, status='closed', description='full result'))
+    seen = []
+
+    def store(*args, **kwargs):
+        seen.append((args[0], getattr(tracker, 'declared_actor', None)))
+        return SimpleNamespace(returncode=0, stdout='{"id":"work-1.1"}', stderr='')
+
+    # `_bd` is the store seam (see BeadsTracker._bd_for); _bd_in reads the
+    # declaration, so recording it at the seam is what the store would get.
+    monkeypatch.setattr(tracker, '_bd', store)
+    return tracker, seen
+
+
+def test_controller_recorded_result_writes_carry_the_job_actor(monkeypatch):
+    tracker, seen = _sd_writes(monkeypatch)
+    rec = {'item': 'work-1', 'name': 'eph-task-example'}
+    assert cli._spawn_result_evidence(None)(rec, 'full result') == 'work-1.1'
+    cli._spawn_item_comment(None, actor=rec['name'])('work-1', 'Ephemeral task: FAILED.')
+    assert [verb for verb, actor in seen] == ['create', 'comments']
+    assert all(actor == 'eph-task-example' for verb, actor in seen)
+    # The declaration is scoped to the job's own writes; nothing leaks after.
+    assert getattr(tracker, 'declared_actor', None) is None
+
+
+def test_an_item_comment_without_a_job_keeps_the_process_actor(monkeypatch):
+    tracker, seen = _sd_writes(monkeypatch)
+    cli._spawn_item_comment(None)('work-1', 'queue ticket expired')
+    assert seen == [('comments', None)]
