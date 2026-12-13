@@ -318,7 +318,7 @@ def _pinned(monkeypatch):
 def test_guarded_merge_merges_on_a_signed_verdict_with_no_github_review(root, q):
     gv.write(_record(), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     rec = _rec(root, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran = []
     a = _args(root, "--merge", "--head", HEAD)
@@ -333,7 +333,7 @@ def test_guarded_merge_merges_on_a_signed_verdict_with_no_github_review(root, q)
 def test_guarded_merge_refuses_a_forged_unsigned_verdict(root, q):
     q.knot(_record().turtle(), GRAPH)
     rec = _rec(root, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     with pytest.raises(eph.Refused, match="no non-author APPROVE"):
         cli._spawn_merge(_args(root, "--merge", "--head", HEAD), rec["name"],

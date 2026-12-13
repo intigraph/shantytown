@@ -31,6 +31,7 @@ class Forge:
         self.rules = []
         self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
         self.reviews = []
+        self.issue_comments = []
         self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
                          isInMergeQueue=False, autoMergeRequest=None)
         self.calls = []
@@ -42,6 +43,8 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
+            return self.issue_comments
         if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
             page = int(path.rsplit('=', 1)[1])
             return self.changed[(page - 1) * 100:page * 100]
@@ -535,6 +538,12 @@ def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp
         gv.write(veto, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     if scope == "current-peer":
         with pytest.raises(eph.Refused, match="requests changes"):
+            arm()
+        assert not f.calls
+    elif scope == "old-head":
+        # Review ruling B: a REQUEST CHANGES on an older head still
+        # stands until a later APPROVE at the current head clears it.
+        with pytest.raises(eph.Refused, match="outstanding REQUEST CHANGES .* at head bbbbbbbbbbbb"):
             arm()
         assert not f.calls
     else:
