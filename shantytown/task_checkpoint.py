@@ -260,13 +260,31 @@ def reconcile_resumed_pr(rec, api):
     branch = saved.get('branch')
     if not branch:
         return
-    try:
-        found = preflight.candidate_prs(api, rec['repo'], branch)
-    except Exception as error:
-        raise eph.Refused(f'resumed branch {branch} PR state UNKNOWN; refusing a second PR') from error
-    if found:
-        raise eph.Refused(f'resumed branch {branch} already has PR #{found[0]}; '
-                          'update that PR instead of opening another')
+    # Every earlier branch in the resume chain, not just the latest: a job two
+    # hops back may hold the PR whose create reply was lost (aegis-b3d9.8).
+    for candidate in [*resume_lineage(saved), branch]:
+        try:
+            found = preflight.candidate_prs(api, rec['repo'], candidate)
+        except Exception as error:
+            raise eph.Refused(f'resumed branch {candidate} PR state UNKNOWN; refusing a second PR') from error
+        if found:
+            raise eph.Refused(f'resumed branch {candidate} already has PR #{found[0]}; '
+                              'update that PR instead of opening another')
+
+
+_LINEAGE_MAX = 16
+
+
+def resume_lineage(saved):
+    """The earlier job branches a resume chain passed through, oldest first.
+
+    A chain longer than the bound is refused rather than truncated, so a PR on
+    a dropped branch can never be missed."""
+    lineage = saved.get('lineage') or []
+    if (not isinstance(lineage, list) or len(lineage) > _LINEAGE_MAX
+            or not all(isinstance(b, str) and b.startswith('wt/') for b in lineage)):
+        raise eph.Refused('resume lineage is malformed or too long; reconcile by hand before any PR')
+    return lineage
 
 
 def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
@@ -425,5 +443,12 @@ def resume(root, rec):
             rec['pr'] = pub['pr']
         else:
             rec['resume_branch'] = {'branch': pub['branch'], 'head': pub['head']}
+            # Carry the predecessor's own chain forward (aegis-b3d9.8).
+            prior = latest.get('resume_branch') or {}
+            lineage = [*resume_lineage(prior), *([prior['branch']] if prior.get('branch') else [])]
+            if lineage:
+                if len(lineage) > _LINEAGE_MAX:
+                    raise eph.Refused('resume chain exceeds its bound; reconcile by hand before any PR')
+                rec['resume_branch']['lineage'] = lineage
             if pub.get('pr') == 'unknown':
                 rec['resume_branch']['pr'] = 'unknown'
