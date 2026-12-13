@@ -1645,3 +1645,16 @@ def test_approved_at_head_reads_only_the_first_line_of_trusted_comments():
                                  "body": "quoting: APPROVE at head " + HEAD}], HEAD) is None
     assert pe.approved_at_head([_verdict("APPROVE", HEAD, assoc="COLLABORATOR")], HEAD)
     assert pe.approved_at_head("not a list", HEAD) is None
+
+
+@pytest.mark.parametrize("body", ["\n    APPROVE at head " + HEAD, "APPROVE at head " + HEAD + "?"])
+def test_only_complete_first_line_verdict_holds(body):
+    assert pe.approved_at_head([{"author_association": "OWNER", "body": body}], HEAD) is None
+
+
+def test_invalid_comment_page_defers_even_without_rest_limit(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    _forge_and_tracker(monkeypatch, comments=[{}] * 101)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert not launched and not pe.attempted(root) and not pe.settled(root)

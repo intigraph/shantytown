@@ -713,6 +713,10 @@ before any retry.
   - the item is `in_progress` under a crew member (a registered agent that is
     not an ephemeral job).
 
+  The verdict must occupy the entire first line. The drain reads comments
+  in order across pages. If the REST budget runs out, the event stays pending
+  without consuming a launch attempt.
+
   The drain prints `held <event>: <reason>; no <job> job launched`, adds it to
   the `held` count in its summary line, and settles the event with the reason
   as its detail. The owner's CI RED notice is separate and still goes out. On

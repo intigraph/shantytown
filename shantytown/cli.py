@@ -6564,19 +6564,20 @@ def _spawn_pool(a, cfg, actor) -> int:
 def _spawn_drain_events(a) -> int:
     from .pr_drain_budget import Budget, Discovery, Exhausted, active
     limits = getattr(a, "github_rest_budget", None)
-    if limits is None:
-        return _drain_events(a)
-    if min(limits) < 0:
+    if limits is not None and min(limits) < 0:
         print("negative GitHub REST budget or reserve", file=sys.stderr)
         return CANNOT_TELL
-    token = active.set(Budget(*limits))
+    token = active.set(Budget(*limits)) if limits is not None else None
     try:
+        if token is None:
+            return _drain_events(a)
         return _drain_events(a, Discovery(_gh_json))
     except Exhausted as error:
         print(f"  drain deferred: {error}; unprocessed events stay pending", file=sys.stderr)
         return CANNOT_TELL
     finally:
-        active.reset(token)
+        if token is not None:
+            active.reset(token)
 
 
 def _drain_events(a, discovery=None) -> int:
@@ -7286,14 +7287,20 @@ def _drain_event_held(a, pe, ev, info) -> str:
         return pe.held(ev, info, [], [], None) or ""
     comments = []
     if info:                       # the PR itself was readable
+        from . import pr_preflight
+        from .pr_drain_budget import Exhausted
+        # A later page can grant or withdraw approval. Let REST exhaustion
+        # reach the drain before it records a hold or a launch attempt.
+        total = info.get("comments")
         try:
-            comments = _lifecycle_api(ev)(
-                f"repos/{ev['repo']}/issues/{ev['pr']}/comments?per_page=100")
+            comments = pr_preflight.pages(
+                _lifecycle_api(ev), f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
+                maximum=max(3200, total + 1) if isinstance(total, int) else 3200)
+        except pr_preflight.Refused as error:
+            raise Exhausted(f"verdict comments incomplete: {error}") from error
         except (RuntimeError, ValueError, OSError) as error:
             print(f"  note: {ev['repo']}#{ev['pr']} verdict comments unreadable ({error}); "
                   "approval hold not checked", file=sys.stderr)
-        if not isinstance(comments, list):
-            comments = []
     claim = None
     try:
         found = _tracker(a).get(ev["item"])

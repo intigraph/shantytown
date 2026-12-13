@@ -655,7 +655,7 @@ def in_flight(ev: dict, live: list[dict], tickets: list[dict], since: float) -> 
 # <sha>" or "REQUEST CHANGES at head <sha>" (the shared login cannot approve its
 # own PR through the reviews API). Only these associations are trusted.
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
-_VERDICT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})\b")
+_VERDICT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
 # Jobs that hold an item: a second fix/triage job must not work it in parallel.
 HOLDING_JOBS = ("task", "triage", "merge")
 
@@ -667,8 +667,8 @@ def approved_at_head(comments: list, head: str) -> str | None:
     for row in comments if isinstance(comments, list) else []:
         if not isinstance(row, dict) or row.get("author_association") not in TRUSTED_ASSOCIATIONS:
             continue
-        first = str(row.get("body") or "").lstrip().split("\n", 1)[0]
-        match = _VERDICT.match(first)
+        first = str(row.get("body") or "").split("\n", 1)[0].strip()
+        match = _VERDICT.fullmatch(first)
         if not match or match.group(2) != head:
             continue
         approved = (row.get("created_at") or "?") if match.group(1) == "APPROVE" else None

@@ -42,7 +42,8 @@ def forge(pr, *, status='success', conclusion='success', queue=None, reads=None)
             return dict(total_count=1, check_runs=[dict(name='test', head_sha=pr['head']['sha'],
                 status='completed' if conclusion else 'in_progress', conclusion=conclusion)])
         if '/issues/' in path and '/comments' in path:
-            return list(pr.get('verdict_comments') or [])   # aegis-87h hold check
+            page = int(path.split('&page=')[1]) if '&page=' in path else 1
+            return pr.get('verdict_comments', [])[(page - 1) * 100:page * 100]
         raise RuntimeError('unexpected fixture endpoint: ' + path)
     return gh
 
@@ -570,8 +571,8 @@ def test_a_pr_with_no_repair_reason_never_reads_the_queue():
 _budgeted_gh = cli._gh_json
 
 
-def _budgeted_ci_drain(tmp_path, monkeypatch):
-    pr = info()
+def _budgeted_ci_drain(tmp_path, monkeypatch, comments=None):
+    pr = info(verdict_comments=comments or [])
     pr["created_at"] = "2026-11-28T12:00:00Z"
     monkeypatch.setattr(cli.time, "time", lambda: NOW)
     gh = forge(pr, conclusion="failure")
@@ -682,3 +683,19 @@ def test_discovered_triage_still_launches_without_a_hold(store, tmp_path, monkey
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert len(launched) == 1
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_second_page_verdict_controls_triage(store, tmp_path, monkeypatch, withdraw):
+    root, _, launched = store
+    approval = {"author_association": "MEMBER", "body": f"APPROVE at head {HEAD}"}
+    changes = {"author_association": "MEMBER", "body": f"REQUEST CHANGES at head {HEAD}"}
+    comments = [{}] * 99 + ([approval, changes] if withdraw else [{}, approval])
+    args = _budgeted_ci_drain(tmp_path, monkeypatch, comments)
+
+    # The first page alone would give the opposite decision in both cases.
+    assert _st(root, *args, "7", "1000") == cli.CANNOT_TELL
+    assert not launched and not pe.attempted(root) and not pe.settled(root)
+    assert _st(root, *args, "200", "1000") == cli.OK
+    assert len(launched) == int(withdraw)
+    assert any(r["outcome"] == "held" for r in pe.settled(root).values()) == (not withdraw)
