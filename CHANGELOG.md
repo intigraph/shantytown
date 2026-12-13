@@ -36,6 +36,53 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.48.0](https://github.com/intigraph/shantytown/compare/v0.47.0...v0.48.0) (2026-12-13)
+
+
+### Features
+
+* **crew-lanes:** Core-only lane shape, one serialized writer, consumer re-check ([#1315](https://github.com/intigraph/shantytown/issues/1315)) ([be03d70](https://github.com/intigraph/shantytown/commit/be03d70ee230bb37413d7057bd4ed2f7a9a5b81a))
+* **session_budget:** declare context capacity per harness ([#1300](https://github.com/intigraph/shantytown/issues/1300)) ([3b9537b](https://github.com/intigraph/shantytown/commit/3b9537be5b6dea9546bb4a7a795a998a4918a806))
+* **watch:** run one frozen watch to its window end without a crew pane ([#1324](https://github.com/intigraph/shantytown/issues/1324)) ([b04e56b](https://github.com/intigraph/shantytown/commit/b04e56b9346f2da5c71bd39888148165c45c2671))
+* **watch:** sample a frozen watch spec from Prometheus, failing closed ([#1322](https://github.com/intigraph/shantytown/issues/1322)) ([acafe38](https://github.com/intigraph/shantytown/commit/acafe3877b8c9c6a7baa1c31b5408c767917b136))
+
+
+### Bug Fixes
+
+* **codex:** verify crew startup and inbox delivery and show active turns ([#1278](https://github.com/intigraph/shantytown/issues/1278)) ([f9cac75](https://github.com/intigraph/shantytown/commit/f9cac75bb82b257ec5f0419951082a01ed23769b))
+* **codex:** wait for crew input readiness and show active rollout turns ([f9cac75](https://github.com/intigraph/shantytown/commit/f9cac75bb82b257ec5f0419951082a01ed23769b))
+* **ephemeral:** an unreadable kit at launch no longer blames the job's own MCP servers ([#1320](https://github.com/intigraph/shantytown/issues/1320)) ([9033620](https://github.com/intigraph/shantytown/commit/9033620e8fb7a9f07566c92e9df60b1b58f6ee83))
+* **ephemeral:** controller-recorded job results carry the job identity ([#1309](https://github.com/intigraph/shantytown/issues/1309)) ([57f79bc](https://github.com/intigraph/shantytown/commit/57f79bcdddb52f0a96be0663ef2ec414409574a0))
+* **ephemeral:** give the evidence child create its own bound; record why a write is unknown ([#1310](https://github.com/intigraph/shantytown/issues/1310)) ([89cc498](https://github.com/intigraph/shantytown/commit/89cc49812381e0dd282040660d0552813337f1bb))
+* **ephemeral:** requeue a launch refused only because admission was busy ([#1317](https://github.com/intigraph/shantytown/issues/1317)) ([0fd3660](https://github.com/intigraph/shantytown/commit/0fd3660c6c617dac5039888879009d9788a4ab6c))
+* **queue:** a reorder within Now reads Now alone ([#1319](https://github.com/intigraph/shantytown/issues/1319)) ([cb942b8](https://github.com/intigraph/shantytown/commit/cb942b826263ef2da71c08d015b75dba0abaa970))
+* **queue:** refuse promotion flags on a reorder within Now ([#1313](https://github.com/intigraph/shantytown/issues/1313)) ([d2babb2](https://github.com/intigraph/shantytown/commit/d2babb2aeba71d6ff8f436bf1c7536bd188fbe00))
+* **queue:** reordering within Now needs a complete read, not the operator quote ([#1308](https://github.com/intigraph/shantytown/issues/1308)) ([2321742](https://github.com/intigraph/shantytown/commit/2321742925922fec5a31e793a7323bf2d823b7ca))
+* **sd:** a busy sd read never widens the inbox to the compatibility listing ([#1306](https://github.com/intigraph/shantytown/issues/1306)) ([388ccc7](https://github.com/intigraph/shantytown/commit/388ccc75af6d0f2767d1690e1246bdfff7dc6f69))
+* **seeds:** bound projection watermark retries with two timeout slots ([#1299](https://github.com/intigraph/shantytown/issues/1299)) ([38c4596](https://github.com/intigraph/shantytown/commit/38c45969eb282b8df74998593de31437541a0742))
+* **seeds:** cap hook restarts separately so a Stop read keeps its entity repairs ([#1329](https://github.com/intigraph/shantytown/issues/1329)) ([83f1f31](https://github.com/intigraph/shantytown/commit/83f1f31854ef6781f22ec7579e78dee91fe98eba))
+* **seeds:** pool bounded projection watermark timeout attempts (aegis-jpgj) ([38c4596](https://github.com/intigraph/shantytown/commit/38c45969eb282b8df74998593de31437541a0742))
+* **spawn:** announce an adopted item PR and add --no-pr for task jobs ([#1331](https://github.com/intigraph/shantytown/issues/1331)) ([98f81c0](https://github.com/intigraph/shantytown/commit/98f81c0a1007b472a406d65942fc04d98af00779))
+* **spawn:** bound GitHub REST drains and skip closed PR history ([#1311](https://github.com/intigraph/shantytown/issues/1311)) ([153920f](https://github.com/intigraph/shantytown/commit/153920f13369777e0cd6fecebf29759a71598d5c))
+* **spawn:** scan ended jobs' settings outside the ledger lock during reap ([#1312](https://github.com/intigraph/shantytown/issues/1312)) ([23881d7](https://github.com/intigraph/shantytown/commit/23881d778c0be693ceac1b4225e833b5d768e3f3))
+* **stop hooks:** one owner projection per stop, shared by every hook ([#1318](https://github.com/intigraph/shantytown/issues/1318)) ([916aef7](https://github.com/intigraph/shantytown/commit/916aef7c6645b00cd9f221469c82a53356011ddc))
+* **stop:** keep a moved-watermark owner read from blanking every waiting stop hook ([#1302](https://github.com/intigraph/shantytown/issues/1302)) ([533ce77](https://github.com/intigraph/shantytown/commit/533ce77c11008d73309b990e6b4fc20959c39940))
+* **tend:** reserve the new-seeds notice next to the shared notifier ([#1307](https://github.com/intigraph/shantytown/issues/1307)) ([499a0a7](https://github.com/intigraph/shantytown/commit/499a0a738216a3b4ceee655010d88c5d93ad6d06))
+* **tmux:** frame long Codex bodies and submit only once the paste settles ([#1323](https://github.com/intigraph/shantytown/issues/1323)) ([d395f47](https://github.com/intigraph/shantytown/commit/d395f471d7ff07f73698ab53b7866c56bd6de8c6))
+* **watch:** bind samples to their instant, bound the whole read, survive broken HTTP ([#1327](https://github.com/intigraph/shantytown/issues/1327)) ([58c869f](https://github.com/intigraph/shantytown/commit/58c869faec4ba4f70a43fe6a96f3fe72386b9f19))
+
+
+### Performance Improvements
+
+* **tend:** bound orphan inspection before admission and reuse stash proofs ([#1316](https://github.com/intigraph/shantytown/issues/1316)) ([41d74a1](https://github.com/intigraph/shantytown/commit/41d74a1386c16d25ba35d37cad0e16bb5f63bb61))
+
+
+### Tests
+
+* **memory:** inject lost reply after durable commit instead of racing cleanup ([94ba3f1](https://github.com/intigraph/shantytown/commit/94ba3f18bcf73acf354db6382c0ea12c8deed217))
+* **memory:** isolate durable evidence from worker cleanup latency ([#1305](https://github.com/intigraph/shantytown/issues/1305)) ([94ba3f1](https://github.com/intigraph/shantytown/commit/94ba3f18bcf73acf354db6382c0ea12c8deed217))
+* **recruit:** drive success-path socket budgets by readiness, not wall clock ([#1314](https://github.com/intigraph/shantytown/issues/1314)) ([3c13124](https://github.com/intigraph/shantytown/commit/3c1312427d48f813476c48015af45d9f0e32bef2))
+
 ## [0.47.0](https://github.com/intigraph/shantytown/compare/v0.46.0...v0.47.0) (2026-12-13)
 
 
