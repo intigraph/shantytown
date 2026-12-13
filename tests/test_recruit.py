@@ -251,7 +251,7 @@ def recruiting(store, monkeypatch):
     monkeypatch.setattr(feed_check, "backend_adapter", lambda root, reg, cwd=None: Adapter())
     monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda a, card: "")
     monkeypatch.setattr(cli, "_lifecycle_api", lambda rec: lambda path: [])
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda item, body: 1)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: lambda item, body: 1)
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
     return root, panes, launched
 

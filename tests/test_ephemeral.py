@@ -4970,14 +4970,14 @@ def test_spawn_reap_posts_a_receipt_on_the_job_item(tmp_path, monkeypatch, capsy
         dict(name="eph-task-b", item="it-2", trigger="sweep", bytes=0, removed=[],
              line="eph-task-b: sweep reap freed 0 bytes")])
     monkeypatch.setattr(cli, "_spawn_item_comment",
-                        lambda a: lambda item, body: posted.append((item, body)))
+                        lambda a, **_: lambda item, body: posted.append((item, body)))
     lines = cli._pressure_reap(SimpleNamespace(root=tmp_path), None)
     assert lines == ["eph-task-a: sweep reap freed 4096 bytes"]
     assert posted == [("it-1", "[workspace reap] eph-task-a (sweep): freed 4096 bytes; removed 1 path(s).")]
 
     def refused(item, body):
         raise RuntimeError("tracker down")
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: refused)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: refused)
     cli._pressure_reap(SimpleNamespace(root=tmp_path), None)   # never blocks a spawn
     assert "item receipt NOT written (RuntimeError)" in capsys.readouterr().err
 
@@ -5002,7 +5002,7 @@ def test_spawn_above_the_floor_skips_the_reap_and_never_holds_the_cleanup_lock(t
     import functools
     monkeypatch.setattr(eph, "reap_ended", functools.partial(eph.reap_ended, git=slow_git))
     monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda item, body: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: lambda item, body: None)
     free = {"gb": 90}
     monkeypatch.setattr(disk_mod.shutil, "disk_usage",
                         lambda _p: SimpleNamespace(free=free["gb"] * disk_mod.GB, total=500 * disk_mod.GB))
@@ -5277,3 +5277,42 @@ def test_the_drain_reads_item_state_without_holding_the_ledger_lock(store, monke
     assert second["item"] == "it-3" and len(launched) == 2
     assert [i for i, _ in reads][:2] == ["it-2", "it-3"]
     assert reads and all(free for _, free in reads), reads
+
+
+def test_a_spawn_admits_within_2s_while_reap_scans_every_done_record(tmp_path, monkeypatch):
+    # Measured 2026-12-13: reap held the ledger lock for ~2-3.5 s while it ran
+    # retire_settings over all 4,096 DONE records, 3,926 of them "none".
+    for i in range(6):
+        _rec(tmp_path, name=f"eph-task-{i:06x}", harness="claude", state=eph.DONE, deadline=NOW + 1000)
+    seen = {}
+
+    def slow(root, rec, *, dry_run=False):
+        if dry_run and "admits" not in seen:
+            seen["admits"] = _admits_within(tmp_path, 0.5)
+        time.sleep(0.4)  # a slow scan per record: 6 x 0.4 s > 2 s if held
+        return "none"
+    monkeypatch.setattr(eph, "retire_settings", slow)
+    eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
+    assert seen == {"admits": True}
+
+
+def test_reap_rejudges_a_candidate_under_the_lock_before_retiring(tmp_path, monkeypatch):
+    _rec(tmp_path, name="eph-task-aaaaaa", harness="claude", state=eph.DONE, deadline=NOW + 1000)
+    _rec(tmp_path, name="eph-task-bbbbbb", harness="claude", state=eph.DONE, deadline=NOW + 1000)
+    calls = []
+
+    def retire(root, rec, *, dry_run=False):
+        calls.append((rec["name"], dry_run))
+        if dry_run and rec["name"] == "eph-task-aaaaaa":
+            # changes between the unlocked scan and the locked re-read
+            with eph.lock(tmp_path):
+                cur = eph.read(tmp_path, "eph-task-aaaaaa")
+                cur["state"] = eph.LIVE
+                eph.write(tmp_path, cur)
+        return "would retire" if dry_run else "retired"
+    monkeypatch.setattr(eph, "retire_settings", retire)
+    lines = eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
+    assert ("eph-task-aaaaaa", False) not in calls          # no longer DONE: untouched
+    assert ("eph-task-bbbbbb", False) in calls
+    assert eph.read(tmp_path, "eph-task-bbbbbb")["settings_teardown"] == "retired"
+    assert "eph-task-bbbbbb: settings retired" in lines

@@ -34,9 +34,11 @@ def _codex_meta(path: Path) -> tuple[str | None, str | None, str | None, int]:
     transcript's turn count. Zero means none was observed, never "no turns"."""
     sid = cwd = model = None
     turns = 0
+    started = set()
     with path.open(encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            if '"session_meta"' not in line and '"turn_context"' not in line:
+            if ('"session_meta"' not in line and '"turn_context"' not in line
+                    and '"task_started"' not in line):
                 continue
             try:
                 rec = json.loads(line)
@@ -52,7 +54,12 @@ def _codex_meta(path: Path) -> tuple[str | None, str | None, str | None, int]:
                 turns += 1
                 if isinstance(payload.get("model"), str):
                     model = payload["model"]
-    return sid, cwd, model, turns
+            elif rec.get("type") == "event_msg" and payload.get("type") == "task_started":
+                turn = payload.get("turn_id")
+                if isinstance(turn, str) and turn:
+                    started.add(turn)
+    # The newest turn can start before its context has flushed.
+    return sid, cwd, model, max(turns, len(started))
 
 
 def _claude_model(path: Path) -> str | None:
@@ -78,6 +85,32 @@ def _codex_bases(rec: dict, state_base: Path, root) -> list[Path]:
     return bases
 
 
+def _codex_sessions(rec, state_base, root):
+    workspace = rec["workspace"]
+    seen = set()
+    for base in _codex_bases(rec, state_base, root):
+        for path in sorted(base.glob("*/*/*/*.jsonl")):
+            real = path.resolve()
+            if real in seen:        # the durable link can name the same file
+                continue
+            seen.add(real)
+            sid, cwd, model, turns = _codex_meta(path)
+            if cwd == str(workspace):
+                yield sid or path.stem, model, path, turns
+
+
+def live_codex_turns(rec, root):
+    """Read only rollout metadata, even when the first usage event is pending."""
+    if not rec.get("workspace"):
+        return None
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    try:
+        counts = [turns for _, _, _, turns in _codex_sessions(rec, state, root)]
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return sum(counts) if counts and len(counts) <= MAX_SESSIONS and all(counts) else None
+
+
 def _sessions(rec: dict, home: Path, state_base: Path, root=None):
     from .harness import get as harness_get
     from .stats import _claude_project_dir
@@ -86,16 +119,8 @@ def _sessions(rec: dict, home: Path, state_base: Path, root=None):
         raise LookupError(f"usage capture does not support harness {harness!r}")
     reader = harness_get(harness)
     if harness == "codex":
-        seen = set()
-        for base in _codex_bases(rec, state_base, root):
-            for path in sorted(base.glob("*/*/*/*.jsonl")):
-                real = path.resolve()
-                if real in seen:        # the durable link can name the same file
-                    continue
-                seen.add(real)
-                sid, cwd, model, turns = _codex_meta(path)
-                if cwd == str(workspace):
-                    yield sid or path.stem, model, reader.read_usage(path), turns
+        for sid, model, path, turns in _codex_sessions(rec, state_base, root):
+            yield sid, model, reader.read_usage(path), turns
     else:
         base = home / ".claude" / "projects" / _claude_project_dir(str(workspace))
         for path in sorted(base.glob("*.jsonl")):
