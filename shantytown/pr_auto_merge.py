@@ -240,6 +240,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused("complete review history is unproved")
+    # st's own review verdicts are comments (seeds#468 merged past one).
+    comments = eph.pr_comments(gh, repo, pr)
     if info.get("merged") and (info.get("head") or {}).get("sha") == head:
         return read_back()
     from .release_author import DEFAULT_BOTS, release_identity, release_contents
@@ -269,7 +271,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             run=run, dry_run=dry_run)
     workflow_definition_guard(repo, pr, head, info, gh)
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
-                                  repo=repo, release_files=release_files, release_bots=bots):
+                                  repo=repo, release_files=release_files, release_bots=bots,
+                                  comments=comments):
         if why.startswith("no non-author APPROVE on the current head:"):
             raise ReviewRequired(why)
         raise eph.Refused(why)

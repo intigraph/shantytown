@@ -302,8 +302,9 @@ enters the ready queue. Its description holds the full report, exit observation
 and publication receipts. After verifying the closed status and full description,
 the controller posts one parent comment of at most 600 characters with the verdict,
 available PR and SHA, and child ID. The stop event points to the same child.
+Later workspace cleanup receipts go to that child as well.
 The files and Seeds trackers support this operation. Seeds requires atomic
-`sd create --status closed --close-reason ...`. Unsupported trackers leave
+`sd create --status closed --reason ...`. Unsupported trackers leave
 delivery UNKNOWN without creating open work.
 The ledger records the write before sending it; repeated endings reuse its
 receipt, and uncertain writes remain UNKNOWN without automatic resend.
@@ -541,10 +542,10 @@ rank within the tier: directive-linked work, children of `[fleet] focus_epics`,
 lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
 blocked, parked and decision-gated items; items assigned to a crew member (a crew
 plate is theirs); items a live job or a queued ticket already references; items
-whose pool ticket was dropped in the last 24 h or whose task reported blocked in
-the last 2 h; closed items, and items whose newest finished task job reported
+whose pool ticket was dropped in the last 24 h or whose task failed or reported
+blocked in the last 6 h; closed items, and items whose newest finished task job reported
 `done` or `merged` (the item is open only until someone closes it; a later
-`blocked` or `failed` report makes it eligible again); items with no single `repo:owner/name` label; Forgejo repositories
+`blocked` or `failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
 when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
@@ -565,7 +566,8 @@ trigger. A pool launch sends no queue notice (the item comment and the job's
 result already report it); a dropped pool ticket wakes the administrator live.
 Queue notices are live wakes, never stop events: the spawn queue is not an
 agent, and as a stop event every launch read "spawn-queue stopped ...
-re-dispatch spawn-queue".
+re-dispatch spawn-queue". If account admission is busy, the job records the
+refusal reason and the drain stops. Remaining tickets wait for the next drain.
 
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads
@@ -2346,6 +2348,52 @@ idle check and the send. Without that evidence, the original
 UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
 marker may be wrapped or out of the captured history), so st never resends it.
 
+
+### Ready-work events
+
+The event drain also accepts Chaski `ready-work` actions (aegis-fh6.1): one per
+ready item revision in a configured focus epic. `pr` is null, `job` is `task`,
+`item` and an integer `revision` identify the event, and `repo` is OWNER/NAME
+or null. The producer digest is SHA256 of
+`chaski.ready-work/v1\n<item>|<revision>|task`; the consumer verifies it and
+keeps a separate ledger namespace. A new item revision is a new event.
+
+The event is a hint. Before queueing anything the drain re-reads the ready set
+once per drain and applies the pool's own pick rules (recruit `skip_reason`):
+
+- superseded (never offered again): the item left the ready set, moved to a
+  newer revision, closed, carries a hold, block, park or decision label, names
+  no single repository, or its last task job reported done or merged;
+- pending (offered again until `PENDING_TTL_S`): a live job or ticket holds the
+  item, it is cooling after a drop or block, an open PR carries its id, the PR
+  list is unreadable, the pool or harness cap is full, the governor refuses, or
+  the disk floor holds;
+- an assigned item is taken only when its assignee has a local crew card with
+  no live pane; any other owner keeps it.
+
+An admitted event queues ONE pool ticket (requester `pool`, so it launches on
+the administrator's standing authority exactly like a recruit) with
+`request_id` = the event's consumer id and `recruit.source` =
+`chaski:ready-work`; the launched job keeps that `request_id`. The drain then
+comments on the item and kicks the queue drain. A failed ready read keeps every
+ready-work event pending: UNKNOWN never recruits.
+
+The same intake handles a `stale-blocker` task. The producer hashes
+`chaski.stale-blocker/v1\n<item>|<revision>|task` with SHA-256. The item
+is the blocker. The separate `dependent` ID identifies an open blocking
+edge to verify. Two dependents share one event for the same blocker revision.
+
+The drain checks the ready set, ownership and pool rules, then reads both
+items and the full blocker comment history. An open task, bug, feature or
+chore must have gone more than 24 hours without an update or comment.
+An external gate, a decision or a missing edge prevents admission.
+Incomplete reads leave the event pending. The ticket retains the pool
+launch identity and records `recruit.requester=chaski` with source
+`chaski:stale-blocker`. Both the ticket and the job carry this source and
+the producer's event ID as `request_id`. The drain ledger keeps the same
+`request_id` alongside its separate internal event hash for replay.
+Hand-spawned tasks carry no Chaski source. The job works the blocker or
+reports the specific impediment on that item.
 
 ### Red default-branch events
 

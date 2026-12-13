@@ -4,7 +4,7 @@ from . import ephemeral
 
 def summary(rec, evidence):
     result = rec['result']
-    publication = rec.get('publication') or {}
+    publication = rec.get('publication') or rec.get('end_publication') or {}
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
@@ -33,7 +33,7 @@ def deliver(root, name, *, create, comment):
         rec = ephemeral.read(root, name)
         receipt = rec.get('report_evidence')
         if receipt is None:
-            receipt = {'state': 'creating'}
+            receipt = {'state': 'creating', 'kind': 'child'}
             rec['report_evidence'] = receipt
             _save(root, name, receipt)
             try:

@@ -2515,7 +2515,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("-n", "--dry-run", action="store_true", help="read inputs only, no Jev or writes")
 
     jb = leaf("jobs", help="declared jobs, from Quipu ([jobs] graph) — job files are "
-                           "deprecated: new | list | check [name] | run <name> | history [name]")
+                           "deprecated: new | declare | list | check [name] | run <name> | history [name]")
     jb.add_argument("--graph", help="read declarations from this explicit Quipu graph "
                     "(default: [jobs] graph in shantytown.toml); list/check only until "
                     "the signed execution lane is enabled")
@@ -2544,6 +2544,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="declare it disabled (visible, never fired)")
     jb_new.add_argument("-n", "--dry-run", action="store_true",
                         help="print the declaration only; write nothing")
+    jb_decl = jb_sub.add_parser(
+        "declare", help="write ONE Chaski quipu:ScheduledJob node (enabled false), "
+                        "read it back and print the job_digest to pin")
+    jb_decl.add_argument("name")
+    jb_decl.add_argument("--graph", dest="declare_graph", required=True, metavar="IRI",
+                         help="the named graph Chaski's scheduled-jobs config reads")
+    jb_decl.add_argument("--owner", required=True)
+    decl_when = jb_decl.add_mutually_exclusive_group(required=True)
+    decl_when.add_argument("--every", metavar="ISO_DURATION",
+                           help="repeat period, e.g. P7D or PT6H (no months; >= 60s)")
+    decl_when.add_argument("--deadline", metavar="TIMESTAMP",
+                           help="fire once at this ISO 8601 time")
+    jb_decl.add_argument("--start", metavar="TIMESTAMP",
+                         help="first due time --every repeats from (required with --every)")
+    jb_decl.add_argument("--tz", required=True, help="IANA timezone (required)")
+    jb_decl.add_argument("--workflow", required=True, metavar="NAME@VERSION")
+    jb_decl.add_argument("--digest", required=True, help="the workflow's SHA-256")
+    jb_decl.add_argument("--host", required=True, help="host scope Chaski must match")
+    jb_decl.add_argument("--grace", type=int, metavar="SECONDS",
+                         help="lateness allowed before a due time is stale (Chaski default 900)")
+    jb_decl.add_argument("--focus", metavar="IRI")
+    jb_decl.add_argument("--param", action="append", default=[], metavar="NAME=IRI")
+    jb_decl.add_argument("--shadow", action="store_true",
+                         help="declare shadow true: Chaski records would-start firings only")
+    jb_decl.add_argument("-n", "--dry-run", action="store_true",
+                         help="print the node and digest; write nothing")
     jb_sub.add_parser("list", help="every job: trigger, next due, last result")
     jb_check = jb_sub.add_parser(
         "check", help="would it fire NOW, and why — reads events, writes nothing")
@@ -4261,13 +4287,23 @@ def _spawn_verdict_approval(a, repo, pr, node_id, head, *, quipu=None) -> dict |
     policy, _cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph or not node_id:
         return None
+    quipu = quipu or _spawn_quipu(a)
+    signers = gv.trusted_signers()
     try:
-        return gv.approval(quipu or _spawn_quipu(a), repo=repo, pr=pr, node_id=node_id,
-                           head=head, graph=policy.verdict_graph,
-                           signers=gv.trusted_signers())
+        state = gv.approval(quipu, repo=repo, pr=pr, node_id=node_id,
+                            head=head, graph=policy.verdict_graph, signers=signers)
     except gv.VerdictError as exc:
         print(f"  verdict source unreadable ({exc}); counts as no approval", file=sys.stderr)
         return None
+    # A signed REQUEST CHANGES on an older head still stands.
+    try:
+        state["history"] = gv.history(quipu, repo=repo, pr=pr, node_id=node_id,
+                                      graph=policy.verdict_graph, signers=signers,
+                                      current=head, current_state=state)
+    except gv.VerdictError as exc:
+        print(f"  verdict history unreadable ({exc}); counts as no approval", file=sys.stderr)
+        return None
+    return state
 
 
 def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None, now=None):
@@ -4637,6 +4673,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     head = a.head or ""
     info = gh(f"repos/{repo}/pulls/{pr}")
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    comments = eph.pr_comments(gh, repo, pr)
     sha = (info.get("head") or {}).get("sha") or ""
     checks = (gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
               if sha else [])
@@ -4658,7 +4695,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
                              review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
-                             release_files=release_files, release_bots=cfg.ephemeral.release_bots)
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots,
+                             comments=comments)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
         raise eph.Refused(why)
@@ -5490,6 +5528,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .stale_blocker import SOURCE as chase_source
+        from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
+        if (ticket is not None and ticket.get("requester") == pool_requester
+                and (ticket.get("recruit") or {}).get("source") in (READY_WORK_SOURCE, chase_source)
+                and ticket.get("request_id") and req.request_id is None):
+            # Keep the ticket's condition and request id through launch. A
+            # blocker chase uses the producer id, ready work the consumer id.
+            import dataclasses
+            req = dataclasses.replace(req, request_id=ticket["request_id"],
+                                      recruit={"requester": "chaski", "source": ticket["recruit"]["source"]})
         pr_recruit = (getattr(a, "_event_recruit", None)
                       or ({"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
                           if isinstance((ticket or {}).get("recruit"), dict)
@@ -5762,6 +5810,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+                if (ticket.get("requester") == pool_requester
+                        and (ticket.get("recruit") or {}).get("source") == chase_source):
+                    rec["recruit"] = ticket["recruit"]
+                    rec["source"] = chase_source
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:
@@ -6114,6 +6166,11 @@ def _spawn_job_prompt(rec):
 def _spawn_main_red_prompt(rec):
     from . import ephemeral as eph
     text = eph.prompt(rec)
+    from .stale_blocker import SOURCE
+    if (rec.get("recruit") or {}).get("source") == SOURCE:
+        text += ("\n\nThis item is blocking other work. Check the current dependency and work "
+                 "the blocker within scope. If it cannot move, report the exact impediment "
+                 "and required next action on the blocker.")
     event = rec.get("main_red_event")
     if event:
         text += ("\n\nMAIN-RED TRIAGE: investigate the failed default-branch head "
@@ -6329,12 +6386,14 @@ def _spawn_drain_events(a) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         from . import pr_triage
-        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e) and e.get("forge", "github") == "github"]
+        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
+                   and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
-        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
+        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
+                                           and not pe.is_ready_work(e)] + repairs)
         jobs = eph.records(a.root)
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
@@ -6373,7 +6432,7 @@ def _spawn_drain_events(a) -> int:
         # Repair before review or auto-merge; never launch both on the same PR.
         # Recorded red observations can outlive a rerun. Only fresh discovery
         # may recruit CI triage; the stream still supplies repository coverage.
-        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
+        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         # The owner's CI RED notice goes out BEFORE any spawn (aegis-fh6.6):
@@ -6385,6 +6444,9 @@ def _spawn_drain_events(a) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        # Every ready-work item in this file, so the one State built for the
+        # drain reads a PR list for each repository they name.
+        ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
         seen = set()
         for ev in events:
             eid = ev["event_id"]
@@ -6410,6 +6472,10 @@ def _spawn_drain_events(a) -> int:
             # and crashes. Reoffering the same red head caused triage storms.
             if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
+                continue
+            if pe.is_ready_work(ev):
+                if not _drain_ready_work(a, pe, ev, refused, counts, ready_ctx):
+                    rc = CANNOT_TELL
                 continue
             main_red = pe.is_main_red(ev)
             thread = pe.is_thread(ev)
@@ -6677,6 +6743,143 @@ def _drain_ci_red_notices(a, events, *, before_spawn) -> bool:
     return True
 
 
+def _open_pr_heads(repo, forgejo, api=None):
+    """The open PR head branch names for `repo`, or None when UNKNOWN.
+
+    Any unreadable, possibly truncated or malformed answer is UNKNOWN: a row
+    that is not an object, or a head without a non-empty string ref, could hide
+    the open PR that should keep an item from being recruited."""
+    api = api or _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+    rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
+    if not isinstance(rows, list) or len(rows) >= 100:
+        return None
+    heads = []
+    for row in rows:
+        ref = (row.get("head") if isinstance(row, dict) else None)
+        ref = ref.get("ref") if isinstance(ref, dict) else None
+        if not isinstance(ref, str) or not ref:
+            return None
+        heads.append(ref)
+    return heads
+
+
+def _drain_ready_context(a, ctx: dict) -> dict:
+    """One ready read, one live State and one crew census per drain, read
+    lazily on the first ready-work event and shared by the rest. A failed read
+    is kept as ctx["error"]: every ready-work event in this drain stays
+    pending, since UNKNOWN never recruits."""
+    if "rows" in ctx or "error" in ctx:
+        return ctx
+    from . import feed_check, recruit as recruit_mod
+    from .protocols import Agent
+    try:
+        cfg, error = config.load_or_default(Path(a.root))
+        if error:
+            raise RuntimeError("configuration unproved")
+        policy = cfg.ephemeral
+        rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("malformed ready answer")
+        forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
+                            if forge == "forgejo")
+        token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                     or getattr(policy, "forge_token_ref", None))
+
+        def pr_heads(repo):
+            return _open_pr_heads(repo, forgejo)
+
+        # Only the rows an event names need a PR list; the State is per drain.
+        named = set(ctx.get("_items", ()))
+        state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
+                                     pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
+                                     forgejo=forgejo, forge_token=token)
+        registry = FilesRegistry(Path(a.root) / "crew")
+        panes = _panes(a)
+        stopped = {card.name for card in registry.all().exact()
+                   if not (getattr(card, "pane", None) and panes.exists(card.pane))}
+        admin, _ = _spawn_administrator(registry, cfg)
+        if not admin:
+            raise RuntimeError("no administrator card on this host; a recruit could never launch")
+
+        def admits(harness):
+            probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
+                          roles=("worker", "first"), harness=harness, host=cfg.host_name,
+                          reports_to=admin)
+            try:
+                return _spawn_governor_refusal(a, probe) == ""
+            except Exception:  # noqa: BLE001 — unknown admission is a refusal
+                return False
+
+        def disk_hold():
+            from . import disk as disk_mod
+            return disk_mod.read(policy, a.root).refusal()
+
+        ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
+                   admits=admits, forgejo=forgejo, disk_hold=disk_hold)
+    except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
+        ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
+    return ctx
+
+
+def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
+    """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
+    live re-check (recruit.ready_work_check) decides. True when the event was
+    settled cleanly (admitted or superseded), False when it stays pending."""
+    from . import recruit as recruit_mod
+    label = f"task {ev['item']}@r{ev['revision']}"
+    ctx = _drain_ready_context(a, ctx)
+    if ctx.get("error"):
+        _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
+        return False
+    reason = ev["reason"]
+    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is None and reason == "stale-blocker":
+        from . import feed_check, stale_blocker
+        candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+        try:
+            adapter = feed_check.backend_adapter(a.root, None)
+            verdict = stale_blocker.check(adapter, ev, candidate)
+        except Exception as exc:
+            verdict = "pending", f"blocker read UNKNOWN ({type(exc).__name__})"
+    if verdict is not None:
+        kind, why = verdict
+        if kind == "superseded":
+            if not a.dry_run:
+                pe.settle(a.root, ev, "superseded", time.time(), why)
+            counts["superseded"] += 1
+            print(f"  superseded {label}: {why}; no spawn")
+            return True
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    if hold := ctx["disk_hold"]():
+        _drain_event_pending(a, pe, ev, label, refused, counts, f"held by the disk floor ({hold})")
+        return False
+    row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+    if a.dry_run:
+        counts["admitted"] += 1
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
+        return True
+    ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
+                                                 admits=ctx["admits"], forgejo=ctx["forgejo"])
+    if ticket is None:
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
+    counts["admitted"] += 1
+    print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
+    comment = _spawn_item_comment(a)
+    try:
+        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
+                            f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
+                            "as a task job.")
+    except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+        print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
+              file=sys.stderr)
+    from . import ephemeral as eph
+    eph.kick_drain(a.root)
+    return True
+
+
 # Bounded check-context pages (100 each) for the main-red freshness proof.
 _MAIN_RED_CHECK_PAGES = 5
 
@@ -6941,12 +7144,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
                         if forge == "forgejo")
 
     def pr_heads(repo):
-        api = _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
-        rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
-        if not isinstance(rows, list) or len(rows) >= 100:
-            return None          # unreadable or possibly truncated: UNKNOWN
-        return [((row.get("head") or {}).get("ref") or "") for row in rows
-                if isinstance(row, dict)]
+        return _open_pr_heads(repo, forgejo)
 
     def disk_hold():
         from . import disk as disk_mod
@@ -7077,6 +7275,14 @@ def _spawn_drain(a, policy) -> int:
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if out != OK:
             rc = out
+        if ns is not None and getattr(ns, "_admission_busy", False):
+            # Launching the next ticket back to back hits the same busy
+            # admission lock, and each refusal ends a job. Stop this drain (after the
+            # claimed-ticket handling above); the next job end kicks a fresh one.
+            # No recruit pass either.
+            print(f"  queue: {ticket['id']}: account admission busy; drain stopped",
+                  file=sys.stderr)
+            return rc
 
 
 def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
@@ -7877,8 +8083,10 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
                                     window_restore=window_restore,
                                     reuse_session=reuse_session)
     except fg.AdmissionUnavailable as exc:
-        print('  refused: ' + str(exc), file=sys.stderr)
-        return REFUSED
+        # Without a recorded cause the job
+        # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
+        a._admission_busy = True        # the queue drain stops here (see _spawn_drain)
+        return _launch_refused(a, str(exc))
 
 
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
@@ -18158,6 +18366,41 @@ def _cmd_jobs_new(a) -> int:
     return OK
 
 
+def _cmd_jobs_declare(a) -> int:
+    """st work jobs declare: one Chaski ScheduledJob node, written enabled false.
+    Exit 0 written, read back and digest matched; 1 refused (nothing written);
+    2 outcome unknown (read back before retrying — the write may have committed)."""
+    from . import quipu_scheduled_job as qsj
+    try:
+        decl = qsj.declare(
+            a.name, owner=a.owner, host=a.host, tz=a.tz, workflow=a.workflow,
+            digest=a.digest, every=a.every, start=a.start, deadline=a.deadline,
+            grace=a.grace, focus=a.focus, params=a.param, shadow=a.shadow)
+        graph = qsj.ScheduledJobGraph(a.declare_graph, root=a.root) if not a.dry_run else None
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    print(f"scheduled job {a.name} ({decl.iri}) -> graph {a.declare_graph}, enabled false"
+          f"{', shadow true' if a.shadow else ''}")
+    print(decl.turtle, end="")
+    print(f"job_digest {decl.digest}")
+    if a.dry_run:
+        print("dry run: nothing written")
+        return OK
+    try:
+        served = graph.write(decl)
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except qsj.JobsUnavailable as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    print(f"declared and read back: {decl.iri} job_digest {served}")
+    print(f"pin in Chaski's scheduled-jobs config: pins: {{{a.name}: {served}}}; "
+          "enabling is a separate reviewed change")
+    return OK
+
+
 def _cmd_jobs(a) -> int:
     """st work jobs [list] | check [name] | run <name> | history [name].
 
@@ -18168,6 +18411,10 @@ def _cmd_jobs(a) -> int:
     """
     from . import jobs as jobs_mod
     verb = getattr(a, "jobs_sub", None) or "list"
+    if verb == "declare":
+        # Chaski's ScheduledJob graph is named explicitly; never the [jobs]
+        # graph, whose catalogue reader does not know this node shape.
+        return _cmd_jobs_declare(a)
     if not getattr(a, "graph", None):
         # Job config lives in Quipu (directive crew/scheduled-jobs). Once a
         # deployment names its graph, the read surface goes there with no TOML
@@ -18615,6 +18862,25 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
+def _admission_denied_census(a, cfg, reg, panes):
+    """A busy launch lock must not also block the fleet owner's observations."""
+    if a.dry_run or not runs_fleet_sweeps(cfg):
+        return CANNOT_TELL
+    from .stranded_adapter import mode, sweep
+    try:
+        if mode() == 'off':
+            return CANNOT_TELL
+        with _measure_sweep('stranded-owner-census', enabled=True):
+            sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
+    except Exception as exc:
+        # The timer treats CANNOT_TELL as success. A missed publication must
+        # fail the unit, without leaking tracker errors or gateway addresses.
+        print(f'  admission held, census failed ({type(exc).__name__})', file=sys.stderr)
+        return REFUSED
+    print('  admission held, read-only census published', file=sys.stderr)
+    return CANNOT_TELL
+
+
 @_tend_read_scope
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
@@ -18957,7 +19223,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return CANNOT_TELL
+            return _admission_denied_census(a, cfg, reg, panes)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -18986,7 +19252,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return CANNOT_TELL
+        return _admission_denied_census(a, cfg, reg, panes)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:

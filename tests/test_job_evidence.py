@@ -30,6 +30,7 @@ def test_ending_posts_one_bounded_pointer_and_preserves_full_result(tmp_path):
     assert len(created) == len(comments) == 1
     assert created[0][0] == rec['item']
     assert 'full report ' * 200 in created[0][1]
+    assert 'Publication: ' + json.dumps(rec['publication'], sort_keys=True) in created[0][1]
     assert 'Exit observation: exited' in created[0][1]
     assert comments[0][0] == rec['item']
     assert len(comments[0][1]) <= 600
@@ -108,6 +109,10 @@ def test_finish_links_closed_child_without_adding_open_work(tmp_path, monkeypatc
     child = tracker.get(child_id)
     assert child.description == eph.report_text(saved)
     assert child.status == 'closed' and child.close_reason
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, 'cleanup', lambda *a, **kw: [dict(bytes=1, path='tree')])
+    receipt = eph._reap(tmp_path, saved, 'sweep', git=None, busy=None, now=NOW)
+    assert receipt['item'] == child_id
     assert json.loads(tracker._path(child_id).read_text())['parent'] == parent.id
     assert [p.stem for p in tracker.root.glob('*.json')
             if tracker.get(p.stem).status == 'open'] == [parent.id]
@@ -141,7 +146,8 @@ def test_seeds_creates_closed_in_one_write_and_checks_readback(monkeypatch, stat
     [args] = writes
     assert args[0] == 'create'
     assert {'--parent=work-1', '--description=full result', '--status=closed'} <= set(args)
-    assert any(arg.startswith('--close-reason=') and arg.split('=', 1)[1] for arg in args)
+    assert '--reason=Completed run evidence' in args
+    assert not any(arg.startswith('--close-reason') for arg in args)
 
 
 def test_unsupported_tracker_refused_before_child_creation(monkeypatch):

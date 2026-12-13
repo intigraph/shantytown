@@ -691,9 +691,9 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                              batch_size=field_batch_size, recover_timeouts=recovery_tokens > 3)
         if include_waits:
             field_options["fields"] = {**FIELDS, SEEDS + "ontology/notes": "notes"}
-        if active_only:
-            # Haul backoff needs the native revision in its existing field read,
-            # not an SDK show of every held item on every stop.
+        if active_only or plate_owners is not None or decision:
+            # Haul and crew plates need the native revision in the existing
+            # field read. Do not hydrate individual items to recover it.
             field_options["fields"] = {**field_options.get("fields", FIELDS),
                                        SCHEMA + "version": "revision"}
         grouped = _project_fields(proof, selected, graphs, timeout, **field_options)

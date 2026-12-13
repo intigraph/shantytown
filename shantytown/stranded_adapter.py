@@ -44,10 +44,12 @@ def checkpoint(card):
                 checkpoint='Original item notes/comments and existing workspace retained unchanged')
 
 
-def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False):
+def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, census_only=False):
     selected = mode()
     if selected == 'off':
         return []  # No board, process, stop-store or credential read by default.
+    if census_only:
+        selected = 'observe'
     from .deployment import local_host
     host = local_host(root)
     if not host:
@@ -65,13 +67,15 @@ def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False):
     # them before the separate item projection: an unavailable owner plate
     # must not hide an independently measurable duty population.
     from . import duty_adapter
+    duty_failed = False
     try:
         duty_findings = duty_adapter.sweep(root, cards, panes, inbox, tracker, host,
                                           registry, now=measured, release=selected == 'release',
-                                          dry_run=dry_run)
+                                          dry_run=dry_run, census_only=census_only)
     except Exception:
         # Independent duty coverage must not starve the established item
         # recovery path. Its report remains UNKNOWN, never an empty census.
+        duty_failed = True
         duty_findings = [('duties', 'duty census UNKNOWN')]
     projection = getattr(tracker, 'stranded_rows', None)
     if not callable(projection):
@@ -153,13 +157,21 @@ def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False):
     # tick made natural-clock runs report zero due work despite due findings.
     if dry_run:
         return duty_findings + detector.preview(rows, cards, observe=observe, now=measured)
+    observations = {} if census_only else None
     item_findings = detector.tick(rows, cards, observe=observe, recipient=destination,
         notify=notify, read=read, release=release,
         checkpoint=lambda name, card: checkpoint(card),
         fence=lambda name: lifecycle_lock(root, name), now=measured,
         release_admitted=selected == 'release', operator_release_only=True,
-        priority_tiered=True)
+        priority_tiered=True, census=observations)
     result = duty_findings + item_findings
+    if census_only:
+        from .duty_metrics import publish
+        item_orphan_metrics.record(root, rows, observations, item_findings,
+                                   observe=observe, cards=cards, now=measured)
+        if not publish(root, now=measured) or duty_failed:
+            raise ValueError('census publication incomplete')
+        return result
     # The already deployed held-work reader joins these lifecycle observations
     # to assigned work. No second brief board scan or private checkpoint payload.
     findings = detector.snapshot()

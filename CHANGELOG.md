@@ -4,12 +4,16 @@
 
 ### Features
 
+* Check the live dependency and last activity before queuing a Chaski stale-blocker task.
+
+* `st agent spawn --drain-events` accepts Chaski `ready-work` events (one per ready item revision in a focus epic), re-checks the live ready set and the pool's pick rules, and queues one pool task ticket that carries the event id (aegis-fh6.1.2).
 * The ephemeral pool recruits from ranked ready work by default: `[ephemeral] recruit` now defaults to `true`, and `recruit = false` switches the pool off (aegis-dj67).
 * Recruit the hosted `st:review` AgentType from a pinned WorkflowRun with focus-derived PR binding, persistent per-step idempotency and unsigned causal provenance. Package AgentType projection with an explicit governed adapter and read-back (aegis-za4f.22.3).
 
 ### Bug Fixes
 
 * CI RED owner notices are sent before the PR-event drain spawns any job, so a slow or refused launch no longer delays them (measured 0/12 within 120 s, median 316 s, worst 3387 s); deduplication, supersession and the one retry are unchanged (aegis-fh6.6).
+* Recruitment waits six hours before retrying a failed or blocked task. Busy account admission records the refusal reason and stops the current queue drain.
 * Under disk pressure, skip trees whose last reap freed no space within the sweep interval.
 * Fetch and prune each repository once per reap pass across orphan and ended-tree cleanup.
 * Retry kept orphan trees at most hourly, starting with the least recently tried.

@@ -76,9 +76,14 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
                            'blocker_kind', 'closed_at', 'close_reason')
 
 
+# Work-item fields whose `sd create` flag is not the field name: sd spells the
+# close reason `--reason` and the due time `--due`. An unknown flag is a clap
+# parse error (exit 2), so every create carrying it fails before any write.
+SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
+
+
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
-
     _supports_closed_children = True
 
     def terminal_read(self, item_id):
@@ -116,7 +121,7 @@ class SdTracker(BrTracker):
         transports, cached stdout, changed formats and ambiguous replies remain
         UNKNOWN. It annotates observation only; admission never consults it.
         """
-        text = result.stderr
+        text = getattr(result, "stderr", None)
         if not isinstance(text, str) or len(text) > 8192:
             return None
         values = []
@@ -169,7 +174,7 @@ class SdTracker(BrTracker):
         args = ["create", title, "--json"]
         for key, value in fields.items():
             if value is not None:
-                flag = "due" if key == "due_at" else key.replace("_", "-")
+                flag = SD_CREATE_FLAGS.get(key, key.replace("_", "-"))
                 args.append(f"--{flag}={value}")
         args.extend(f"--new-despite={item}" for item in (overrides or []))
         result = self._bd(*args)
@@ -1281,9 +1286,13 @@ class SdTracker(BrTracker):
                         raise ValueError("listing returned no issue array")
                     if payload.get("has_more") is not False or payload.get("total") != len(candidates):
                         raise ValueError("owner listing did not prove completeness")
+                    source_tx = self._read_tx(result)
                     for row in candidates:
                         if not isinstance(row, dict) or not row.get("id"):
                             raise ValueError("listing returned an invalid issue")
+                        # Only the list transport can date this observation.
+                        if source_tx is not None or "tx" in row:
+                            row = dict(row, tx=source_tx)
                         rows[row["id"]] = row
                 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                     # Once completeness is lost, more prefix/owner reads only amplify

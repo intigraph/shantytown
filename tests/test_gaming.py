@@ -72,8 +72,8 @@ def test_missing_proc_is_unknown_not_clean(tmp_path):
 
 
 @pytest.mark.parametrize('cmd', ['new', 'start', 'cycle'])
-def test_cli_refuses_before_touching_runtime(tmp_path, monkeypatch, capsys, cmd):
-    gaming.manual(tmp_path)
+def test_cli_refuses_before_touching_runtime(tmp_path, monkeypatch, capsys, cmd, full_gaming_hold):
+    full_gaming_hold(tmp_path)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
     assert cli.main(['--root', str(tmp_path), cmd, 'worker']) == 1
     assert 'GOVERNOR HOLD' in capsys.readouterr().err
@@ -81,9 +81,9 @@ def test_cli_refuses_before_touching_runtime(tmp_path, monkeypatch, capsys, cmd)
 
 @pytest.mark.parametrize('cmd', ['new', 'start', 'cycle'])
 def test_refusal_names_the_override_and_echoes_the_command(tmp_path, monkeypatch,
-                                                          capsys, cmd):
+                                                          capsys, cmd, full_gaming_hold):
     """A refusal has to say how to proceed, in a form that can be pasted."""
-    gaming.manual(tmp_path)
+    full_gaming_hold(tmp_path)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
     argv = ['--root', str(tmp_path), cmd, 'worker']
     assert cli.main(argv) == 1
@@ -96,9 +96,9 @@ def test_refusal_names_the_override_and_echoes_the_command(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('cmd', ['new', 'start', 'cycle'])
-def test_despite_hold_passes_the_command_gate(tmp_path, monkeypatch, cmd):
+def test_despite_hold_passes_the_command_gate(tmp_path, monkeypatch, cmd, full_gaming_hold):
     """The override must reach every launch surface, not just the one we tested."""
-    gaming.manual(tmp_path)
+    full_gaming_hold(tmp_path)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
     reached = []
     for name in ('_cmd_new', '_cmd_start', '_cmd_cycle'):
@@ -122,13 +122,13 @@ def test_automatic_hold_does_not_offer_a_clear_that_would_not_work(tmp_path):
     assert gaming.Status('clear').override_lines('st fleet start') == ()
 
 
-def test_override_reaches_the_shared_launcher_and_says_so(tmp_path, capsys):
+def test_override_reaches_the_shared_launcher_and_says_so(tmp_path, capsys, full_gaming_hold):
     """_launch is the seam `new`, `start` and `attach` share.
 
     Internal callers hand it a namespace with no flag on it and MUST stay
     guarded; an operator who passed the flag gets through, loudly.
     """
-    gaming.manual(tmp_path)
+    full_gaming_hold(tmp_path)
     guarded = SimpleNamespace(root=tmp_path)
     assert cli._launch(guarded, None, None, None, window_restore=True) == 1
 
@@ -144,21 +144,21 @@ def test_override_reaches_the_shared_launcher_and_says_so(tmp_path, capsys):
     assert '--despite-hold' in err and 'THROUGH a gaming hold' in err
 
 
-def test_agents_are_never_offered_the_override(tmp_path):
+def test_agents_are_never_offered_the_override(tmp_path, full_gaming_hold):
     """Dispatch and the feed check are how an AGENT asks for work.
 
     The governor exists so an agent cannot decide the game is over, so neither
     surface may advertise a flag that would let it.
     """
     from shantytown.feed_check import governor_admits
-    gaming.manual(tmp_path)
+    full_gaming_hold(tmp_path)
     a = SimpleNamespace(root=tmp_path)
     assert '--despite-hold' not in cli._dispatch_gate(a)(None, 'worker')
     assert '--despite-hold' not in governor_admits(tmp_path)(None)
 
 
-def test_internal_launch_and_dispatch_have_independent_gates(tmp_path):
-    gaming.manual(tmp_path)
+def test_internal_launch_and_dispatch_have_independent_gates(tmp_path, full_gaming_hold):
+    full_gaming_hold(tmp_path)
     a = SimpleNamespace(root=tmp_path)
     assert cli._launch(a, None, None, None, window_restore=True) == 1
     assert 'gaming' in cli._dispatch_gate(a)(None, 'worker')
@@ -216,9 +216,9 @@ def test_manual_only_lift_stays_in_scheduled_log(tmp_path, monkeypatch, capsys):
     assert 'LIFTED' in capsys.readouterr().out
 
 
-def test_rule_zero_yields_to_gaming_without_usage_governor(tmp_path):
+def test_rule_zero_yields_to_gaming_without_usage_governor(tmp_path, full_gaming_hold):
     from shantytown.feed_check import governor_admits
-    gaming.manual(tmp_path)
+    full_gaming_hold(tmp_path)
     assert 'gaming' in governor_admits(tmp_path)(None)
 
 
