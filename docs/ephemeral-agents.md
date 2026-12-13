@@ -2842,5 +2842,8 @@ GET support enabled on the configured gh transport for cross-run reuse.
 
 A budget stop during triage PR or publication preflight records
 `preflight-deferred` to cancel that attempt's intent before launch.
+At the final publication binding read the slot is already reserved. The
+drain cancels that intent only after it verifies and removes its unchanged
+bare reservation under the ledger lock and confirms the slot is absent.
 Earlier attempts and uncertain launches retain duplicate protection.
 A budget stop during merge policy checks leaves refusal history unchanged.

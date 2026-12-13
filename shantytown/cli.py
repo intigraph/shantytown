@@ -5133,6 +5133,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     import subprocess
     from . import ephemeral as eph
     from .protocols import Agent
+    from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    reservation = None
     if recruitment is not None:
         from .recruit_launch import Admission
         if not isinstance(recruitment, Admission):
@@ -5629,7 +5631,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             req = dataclasses.replace(req, head=binding['head'])
 
         def preflight_api(path):
-            from .pr_drain_budget import Exhausted, TriagePreflightDeferred
             try:
                 return _spawn_api({"forge": req.forge}, cfg)(path)
             except Exhausted as error:
@@ -5903,6 +5904,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
                 eph.write(a.root, rec)
+                if drain_budget.get() is not None:
+                    # rec changes during preflight. Keep its exact JSON ledger
+                    # image to distinguish this reservation from a replacement.
+                    reservation = json.loads(json.dumps(rec))
         governor_refusal = _spawn_governor_refusal(a, probe)
         # Only a measured exclusion can be deliberately overridden. Account
         # identity, UNKNOWN accounting and capacity waits keep their gates.
@@ -5952,6 +5957,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
             if adopted_pr is not None:
                 rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        # From checkout onwards, never infer that launch had no effects.
+        reservation = None
         shared = _spawn_checkout(rec)
         if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
             # aegis-za4f D4: a named repo that resolves no checkout used to
@@ -6154,6 +6161,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Delivered is what spawn promises. Unverifiable hooks (every macOS
         # launch) are a note, not a failure: tend enforces the deadline.
         return OK
+    except Exhausted as error:
+        if reservation is None:
+            raise
+        name = reservation["name"]
+        try:
+            with eph.lock(a.root):
+                released = (eph.read(a.root, name) == reservation
+                            and eph.unreserve(a.root, name)
+                            and eph.read(a.root, name) is None)
+        except (OSError, ValueError) as exc:
+            raise Exhausted(f"reservation cleanup unknown for {name}") from exc
+        if not released:
+            raise Exhausted(f"reservation release unproved for {name}") from error
+        if reservation["job"] == "triage":
+            raise TriagePreflightDeferred(str(error)) from error
+        raise
     except eph.Refused as e:
         if getattr(a, "_ticket", None) is not None:
             a._ticket_refused = str(e)
