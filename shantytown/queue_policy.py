@@ -210,6 +210,12 @@ def promotion(quote, requester, urgent, *, expected_requester=None, displaced=()
         'requester': requester, 'urgent': True, 'displaced': list(displaced)}, sort_keys=True)
 
 
+def reorder(previous_rank, rank):
+    """Record both ranks for a move within Now."""
+    return json.dumps({'schema': 'queue-reorder/v1', 'lane': 'now',
+                       'previous_rank': previous_rank, 'rank': rank}, sort_keys=True)
+
+
 def stage(tracker, item, plan):
     """A created ID survives a failed lane CAS; callers print it, never retry."""
     before = tracker.get(item.id)

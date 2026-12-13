@@ -338,7 +338,7 @@ def _command(args, tracker):
     queue_comment = None
     if 'lane' in fields or 'rank' in fields:
         from .sd import SdTracker
-        from .queue_policy import promotion, require_lane_room, validate, setting
+        from .queue_policy import promotion, reorder, require_lane_room, validate, setting
         from .protocols import rank_order
         if not isinstance(tracker, SdTracker):
             raise ValueError('lane/rank transition requires native Seeds CAS; no fallback')
@@ -352,11 +352,17 @@ def _command(args, tracker):
         if (fields.get('lane') == 'now' and item.lane != 'now'
                 or 'rank' in fields and item.lane == 'now' and fields.get('lane', 'now') == 'now'
                 and fields['rank'] != item.rank):
+            # Both cases need a COMPLETE capped read: an incomplete or over-cap
+            # queue refuses here, fail-closed, before any write.
             rows = validate(tracker.queue_rows())
-            queue_comment = promotion(getattr(args, 'quote', None),
-                getattr(args, 'requester', None), getattr(args, 'urgent', False),
-                expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
-                displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
+            if item.lane != 'now':
+                queue_comment = promotion(getattr(args, 'quote', None),
+                    getattr(args, 'requester', None), getattr(args, 'urgent', False),
+                    expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
+                    displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
+            else:
+                # Changing order leaves Now membership unchanged.
+                queue_comment = reorder(item.rank, fields['rank'])
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')
             if item.lane != 'now':
@@ -425,5 +431,7 @@ def _command(args, tracker):
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:
-        result['queue_promotion'] = json.loads(queue_comment)
+        record = json.loads(queue_comment)
+        result['queue_reorder' if record.get('schema') == 'queue-reorder/v1'
+               else 'queue_promotion'] = record
     return result
