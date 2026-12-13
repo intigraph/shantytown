@@ -85,7 +85,7 @@ def merge(root, name, *, api=None):
         raise eph.Refused('publication receipt job differs')
     receipt = doc['publication']
     if isinstance(receipt, dict) and _branch_only(receipt, name):
-        return _merge_branch(root, name, rec, receipt)
+        return _merge_branch(root, name, rec, receipt, api=api)
     if (not isinstance(receipt, dict)
             or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only'}
             or receipt.get('repo') != rec.get('repo') or not rec.get('repo')
@@ -128,21 +128,31 @@ def merge(root, name, *, api=None):
     return 'publication recorded'
 
 
-def _merge_branch(root, name, rec, receipt):
+def _merge_branch(root, name, rec, receipt, *, api=None):
     """Record a branch checkpoint apart from any PR binding (aegis-b3d9).
 
     The job's claim is not evidence: Git reads back the origin branch at the
     receipt head, and that head must be the checkout's HEAD or its ancestor."""
     from . import pr_preflight as preflight
     if (set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'branch_only'}
-            or receipt.get('repo') != rec.get('repo') or not rec.get('repo')
+            or not isinstance(rec.get('repo'), str) or receipt.get('repo') != rec['repo']
             or receipt.get('verified') is not True
-            or not eph._SHA.fullmatch(receipt.get('head') or '')):
+            or not isinstance(receipt.get('head'), str) or not eph._SHA.fullmatch(receipt['head'])):
         raise eph.Refused('branch checkpoint receipt repository or head differs')
     checkpoint = {key: receipt[key] for key in ('repo', 'branch', 'head')}
     if rec.get('branch_checkpoint') == checkpoint:
         return None
     workspace = rec['workspace']
+    # The read-back is only evidence if origin IS the bound repository: an
+    # unrelated remote holding the same branch and head proves nothing.
+    origin = preflight.parse_remote(preflight.git(workspace, 'remote', 'get-url', 'origin'))
+    if origin is None:
+        raise eph.Refused('branch checkpoint origin unproved')
+    api = api or (preflight.github if origin[0] == 'github.com' else preflight.ForgejoAPI(origin[0]))
+    try:
+        preflight.verify_origin(workspace, rec['repo'], api)
+    except preflight.Refused as error:
+        raise eph.Refused(f'branch checkpoint origin differs: {error}'[:300]) from None
     remote = preflight.git(workspace, 'ls-remote', '--heads', 'origin', f"refs/heads/{receipt['branch']}")
     if remote.split() != [receipt['head'], f"refs/heads/{receipt['branch']}"]:
         raise eph.Refused('branch checkpoint remote head read-back differs')

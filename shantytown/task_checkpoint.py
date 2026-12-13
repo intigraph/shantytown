@@ -11,7 +11,7 @@ def _save(root, rec):
         current = eph.read(root, rec['name'])
         if current is None:
             raise eph.Refused('checkpoint job record disappeared')
-        for key in ('end_publication', 'publication', 'pr', 'publication_binding'):
+        for key in ('end_publication', 'publication', 'pr', 'publication_binding', 'branch_checkpoint'):
             if key in rec:
                 current[key] = rec[key]
         eph.write(root, current)
@@ -240,6 +240,10 @@ def push_branch(rec, head, *, api, git=eph._git):
         if prior is not None:
             rec['publication'] = prior
         raise eph.Refused(note or 'branch push unverified; inspect before retrying')
+    # Record the push the moment it is verified, on every path (checkpoint,
+    # done, in-job): if a later PR write fails, the ending and a respawn must
+    # name this head, not an older one (aegis-b3d9 review).
+    rec['branch_checkpoint'] = {'repo': rec['repo'], 'branch': branch, 'head': head}
     return {'repo': rec['repo'], 'branch': pushed['branch'], 'head': head,
             'verified': True, 'pr': None, 'branch_only': True}
 
@@ -339,7 +343,6 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 # Unfinished: the branch is the checkpoint, named in the ending's
                 # item comment; no pull request exists for it (aegis-b3d9).
                 outcome = {'state': 'pushed', 'head': head, 'branch': receipt['branch']}
-                rec['branch_checkpoint'] = {'repo': rec['repo'], 'branch': receipt['branch'], 'head': head}
             if receipt.get('final'):
                 outcome['final'] = True
             if receipt.get('redacted'):

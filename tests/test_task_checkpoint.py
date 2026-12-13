@@ -865,14 +865,25 @@ def test_branch_checkpoint_needs_this_attempts_own_push(source, monkeypatch):
     assert rec['publication'] == prior
 
 
+def _github_origin(ws, repo, monkeypatch, *, claimed=None):
+    """origin is a local bare clone, but origin's URL reads as GitHub's URL for
+    `claimed` (default: the bound repo), so origin identity checks run for real."""
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    real = checkpoint.preflight.git
+    url = f'https://github.com/{claimed or repo}.git'
+    monkeypatch.setattr(checkpoint.preflight, 'git',
+                        lambda tree, *args: url if args == ('remote', 'get-url', 'origin') else real(tree, *args))
+    return remote
+
+
 def test_refused_ending_names_the_focused_push_and_respawn_resumes_it(source, monkeypatch):
     """Focused validation pushed A; the ending's checkpoint is refused. The
     comment and a respawn still name A, newer work stays unpublished, no PR."""
     from shantytown import publication_receipt
     root, ws, rec = source
-    remote = ws.parent / 'origin.git'
-    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
-    git(ws, 'remote', 'add', 'origin', str(remote))
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
     (ws / 'module.py').write_text('focused\n')
     git(ws, 'commit', '-qam', 'fix(module): focused change')
     a = git(ws, 'rev-parse', 'HEAD')
@@ -899,3 +910,83 @@ def test_refused_ending_names_the_focused_push_and_respawn_resumes_it(source, mo
            'branch_checkpoint': None, 'end_publication': None}
     checkpoint.resume(root, new)
     assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': a} and not new.get('pr')
+
+
+def test_branch_receipt_from_an_unrelated_origin_is_refused(source, monkeypatch):
+    """Same branch and head on a remote that is not the bound repository."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch, claimed='other/repo')
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    publication_receipt.submit(root, rec['name'], {
+        'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+        'verified': True, 'branch_only': True}, ws)
+    with pytest.raises(eph.Refused, match='origin differs'):
+        publication_receipt.merge(root, rec['name'], api=lambda *a, **k: pytest.fail('forge'))
+    assert not eph.read(root, rec['name']).get('branch_checkpoint')
+
+
+@pytest.mark.parametrize('head', [7, None, ['a' * 40], 'A' * 40])
+def test_malformed_branch_receipts_are_refused_not_crashed(source, head):
+    import json
+    from shantytown import publication_receipt, task_publication
+    root, ws, rec = source
+    receipt = {'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': head,
+               'verified': True, 'branch_only': True}
+    with pytest.raises(eph.Refused):
+        publication_receipt.submit(root, rec['name'], receipt, ws)
+    # A file written past submit (by the job itself) is still refused, not a TypeError.
+    (ws / '.work').mkdir(exist_ok=True)
+    (ws / publication_receipt.FILE).write_text(json.dumps(
+        {'version': 1, 'job': rec['name'], 'publication': receipt}))
+    with pytest.raises(eph.Refused):
+        publication_receipt.merge(root, rec['name'], api=lambda *a, **k: pytest.fail('forge'))
+    pr_receipt = {**receipt, 'pr': 7, 'branch_only': False}
+    (ws / publication_receipt.FILE).write_text(json.dumps(
+        {'version': 1, 'job': rec['name'], 'publication': pr_receipt}))
+    assert task_publication.pending_receipt(rec, ws) is None
+
+
+def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypatch):
+    """Focused A recorded; DONE pushes B, then PR creation fails. The ending and
+    a respawn name B, the branch's actual head."""
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    current = eph.read(root, rec['name'])
+    current['branch_checkpoint'] = {'repo': rec['repo'], 'branch': f"wt/{rec['name']}", 'head': a}
+    eph.write(root, current)
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    b = git(ws, 'rev-parse', 'HEAD')
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+
+    def refuse(*a, **k):
+        raise checkpoint.preflight.Refused('PR create refused')
+    monkeypatch.setattr(checkpoint.preflight, 'run', refuse)
+    note = checkpoint.preserve(root, current, api=lambda *a, **k: {}, verdict='done',
+                               summary='Finished the module change.')
+    branch_head = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', f"refs/heads/wt/{rec['name']}"],
+                                 capture_output=True, text=True).stdout.strip()
+    # The ending's snapshot may add a commit on B; the branch holds that head.
+    assert subprocess.run(['git', '-C', str(ws), 'merge-base', '--is-ancestor', b, branch_head]).returncode == 0
+    b = branch_head
+    assert note.startswith('end publication: unpublished')
+    assert f"last pushed checkpoint wt/{rec['name']} at {b}" in note and a not in note
+    ended = eph.read(root, rec['name'])
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
+           'branch_checkpoint': None, 'end_publication': None}
+    checkpoint.resume(root, new)
+    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b}
