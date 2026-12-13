@@ -9,6 +9,8 @@ change the rank of an item already in Now. The queue read must be complete
 and within its caps. The update records the previous and new ranks in
 `queue_reorder`. Moving an item into Now still requires an explicit rank,
 `--quote`, `--urgent` and a `--requester` matching `SHANTY_QUEUE_REQUESTER`.
+Those three flags apply only to entering Now: a reorder that passes any of them
+is refused, not silently stripped.
 
 ## Replacing work-item text
 
