@@ -3785,7 +3785,11 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     problems = []
     if rec.get('report_evidence', {}).get('item'):
         from .job_evidence import summary
-        text = summary(rec, rec['report_evidence']['item'])
+        try:
+            text = summary(rec, rec['report_evidence']['item'])
+        except ValueError:
+            # A pointer too large for delivery must not also prevent teardown.
+            text = "Result evidence UNKNOWN. Inspect the job ledger."
     elif rec.get('report_evidence'):
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
@@ -3793,6 +3797,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     detail = (f"({why}) " if why else "") + text
+    if rec.get("report_evidence") and len(detail) > 600:
+        # The routing note is optional. The evidence ID at the end is essential.
+        detail = text
     try:
         persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
                       rose=bool(why), item=rec["item"], item_status=None,

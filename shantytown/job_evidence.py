@@ -16,6 +16,8 @@ def summary(rec, evidence):
     pointer = f" Evidence: {evidence}."
     if len(pointer) > 400:
         raise ValueError('evidence identifier exceeds receipt budget')
+    if repo and pr and len(' '.join(parts) + pointer) > 600:
+        parts[1] = f'PR: #{pr}.'
     return ' '.join(parts)[:600 - len(pointer)] + pointer
 
 
