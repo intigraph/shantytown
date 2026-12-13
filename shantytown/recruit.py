@@ -434,8 +434,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
 
     Returns (ticket, "") or (None, why). The ticket is the pool's own kind
     (requester REQUESTER, so it launches on the administrator's standing
-    authority, exactly like a recruit) with request_id = the event's consumer
-    id, so the event ledger and the job agree on which event made it. The free
+    authority, exactly like a recruit). Chase tasks retain the triggering
+    producer ID separately from the drain's settlement hash. The free
     slot, the item claim and the harness cap are recounted under the same lock
     that enqueues; the governor and the disk floor are re-checked at launch.
     Nothing here overrides a cap, a governor or a priority."""
@@ -443,6 +443,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
     now = time.time() if now is None else now
     repo = repo_of(row)
     pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
+    chase = ev.get("reason") == "stale-blocker"
+    request_id = ev["producer_event_id"] if chase else ev["event_id"]
     admission = {}
     for harness in (HARNESS_PRIMARY, HARNESS_FALLBACK):
         try:
@@ -451,7 +453,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
             admission[harness] = False
     with eph.lock(root):
         live_now, queued_now = eph.live(root), eph.tickets(root)
-        if any(t.get("request_id") == ev["event_id"] for t in [*live_now, *queued_now]):
+        if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
             return None, "already queued or live for this event"
         if ev["item"] in ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}):
             return None, "claimed"
@@ -468,8 +470,13 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
                           forge="forgejo" if repo in forgejo else "github")
         ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
                                 requester=REQUESTER, now=now)
-        ticket["request_id"] = ev["event_id"]
+        ticket["request_id"] = request_id
         ticket["recruit"] = {"requester": "chaski", "source": READY_WORK_SOURCE,
                              "tier": "focus", "revision": ev["revision"]}
+        if chase:
+            from .stale_blocker import SOURCE
+            ticket["source"] = SOURCE
+            ticket["recruit"] = dict(source=SOURCE, requester="chaski", dependent=ev["dependent"],
+                                     revision=ev["revision"])
         eph.enqueue(root, ticket)
     return ticket, ""

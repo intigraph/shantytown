@@ -198,7 +198,7 @@ READY_WORK = "ready-work"
 
 
 def is_ready_work(ev: dict) -> bool:
-    return ev.get("reason") == READY_WORK
+    return ev.get("reason") in (READY_WORK, "stale-blocker")
 
 
 def ready_work_id(item: str, revision: int) -> str:
@@ -230,14 +230,23 @@ def _parse_ready_work(ev: dict) -> dict:
             raise ValueError()
     except ValueError:
         raise ValueError("ready-work observed_at must be a timezone timestamp") from None
-    want = ready_work_id(item, revision)
+    reason = ev["reason"]
+    extra = {}
+    if reason == "stale-blocker":
+        dependent = ev.get("dependent")
+        if not isinstance(dependent, str) or not _ITEM.fullmatch(dependent) or dependent == item or revision < 1:
+            raise ValueError("invalid stale-blocker witness or revision")
+        extra["dependent"] = dependent
+        want = hashlib.sha256(f"chaski.stale-blocker/v1\n{item}|{revision}|task".encode()).hexdigest()
+    else:
+        want = ready_work_id(item, revision)
     if ev.get("event_id") != want:
-        raise ValueError("ready-work event_id is not sha256(chaski.ready-work/v1|item|revision|task)")
+        raise ValueError("invalid task event_id for condition, item and revision")
     # A consumer namespace, as for main-red: the producer id cannot settle a PR event.
-    eid = hashlib.sha256(("st.ready-work/v1\n" + want).encode()).hexdigest()
+    eid = hashlib.sha256((f"st.{reason}/v1\n" + want).encode()).hexdigest()
     return dict(event_id=eid, producer_event_id=want, repo=repo, pr=None, head=None,
-                job="task", item=item, revision=revision, reason=READY_WORK,
-                observed_at=stamp)
+                job="task", item=item, revision=revision, reason=reason,
+                observed_at=stamp, **extra)
 
 
 # The pinned watch producer projects only action, not its activity-key envelope.
@@ -658,6 +667,8 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):
         rec["revision"] = ev["revision"]
+        if ev["reason"] == "stale-blocker":
+            rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):
         rec["failing"] = ev["failing"]
     if detail:
