@@ -626,6 +626,34 @@ class CycleBlockedNotifier:
                     f"run `st repo push {tree}`. ")
         return f"Inspect `st agent cycle {shlex.quote(agent)} --dry-run -r 'inspect refusal'`. "
 
+    def _withdrawn_message(self, agent, request, reason, paths):
+        # Only specialize the known DurableGate refusal for the same item.
+        # A reason-only retry cannot create the missing tracker comment.
+        item = request.get("checkpoint_bead")
+        if (not paths and isinstance(item, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item)
+                and reason.startswith(f"no durable handoff on {item} since this session launched ")):
+            from .handoff_text import CHECKPOINT_TEMPLATE, CYCLE_CMD
+            replace = " --no-in-place" if request.get("no_in_place") else ""
+            return (f"Cycle REFUSED and withdrawn. There is no durable handoff on {item} "
+                    "since launch. Fill in one notes file using this template.\n"
+                    f"{CHECKPOINT_TEMPLATE}\n"
+                    "Submit one NEW request. It posts the file for you.\n"
+                    f"`{CYCLE_CMD} --checkpoint-file <notes> --checkpoint-bead {item} "
+                    f"--quipu-node <existing-node>{replace}`\n"
+                    "Once accepted, end your turn so the idle waiter can run. "
+                    "Do not poll or reissue an accepted request.")
+
+        msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
+        if paths:
+            msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
+                    "Commit + `st repo push` in those trees. ")
+        msg += self.remedy(agent, paths)
+        msg += ("Keep working; after fixing the refusal, submit a NEW request with "
+                "`st agent cycle --self -r '<updated checkpoint>'`. "
+                "The withdrawn request will not be retried.")
+        return msg
+
     def deliver_withdrawn(self, requests) -> list[str]:
         """Retry terminal refusal delivery until the pane accepts it.
 
@@ -647,14 +675,7 @@ class CycleBlockedNotifier:
                     and 0 <= time.time() - sent_at < 1800):
                 # Keep this event: suppressed is not delivered.
                 continue
-            msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
-            if paths:
-                msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
-                        "Commit + `st repo push` in those trees. ")
-            msg += self.remedy(agent, paths)
-            msg += ("Keep working; after fixing the refusal, submit a NEW request with "
-                    "`st agent cycle --self -r '<updated checkpoint>'`. "
-                    "The withdrawn request will not be retried.")
+            msg = self._withdrawn_message(agent, event["request"], reason, paths)
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue
             ledger[agent] = {'signature': sig, 'sent_at': time.time()}
