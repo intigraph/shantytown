@@ -121,6 +121,8 @@ def test_status_only_blocked_waiter_native_tend_once_across_restart(monkeypatch,
     assert candidates[0]['status'] == 'blocked'
     assert candidates[0]['labels'] == [] and candidates[0]['defer_until'] is None
     calls = []
+    # The administrator comes from crew cards (aegis-oo2); this test has none.
+    monkeypatch.setattr(notify, 'backstop_administrator', lambda *a: 'admin-a')
     for _ in range(3):
         alert = notify.DeferralAlerter(tmp_path, None, None, now=now,
                                      push=lambda *a: calls.append(a[-1]) or 'sattler')

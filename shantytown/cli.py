@@ -705,7 +705,8 @@ def _wire(a) -> Dispatcher:
                       governor=dispatch_gate, sender=authenticated_actor() or _me(a),
                       audit=FeedAudit(Path(a.root)), handoff=_handoff_advisor(a),
                       binding=binding_for(a.root, tracker, registry, panes),
-                      dependency_defer=getattr(tracker, "defer_dependency", None))
+                      dependency_defer=getattr(tracker, "defer_dependency", None),
+                      root=Path(a.root))
 
 
 

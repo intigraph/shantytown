@@ -298,6 +298,9 @@ class Config:
     jobs_timed_files: str = "refuse"
     # Activation belongs to the producer's declared config, never ambient env.
     escalation_poller_carrier_enabled: bool = False
+    # [escalation] human_proxy: the agent a gate-backstop ask goes to after the
+    # administrator's delivery (aegis-oo2). None = the deployment never said.
+    escalation_human_proxy: str | None = None
     publication_denylist: dict[str, str] = field(default_factory=dict)
     publication_item_prefix: str = ""
     publication_public_forgejo_repos: tuple[str, ...] = ()
@@ -520,7 +523,7 @@ _TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_bu
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
+             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -670,6 +673,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   jobs_timed_files=_jobs_timed_files(path, _table(path, data, "jobs")),
                   escalation_poller_carrier_enabled=_escalation_poller(
                       path, _table(path, data, "escalation_poller")),
+                  escalation_human_proxy=_escalation(path, _table(path, data, "escalation")),
                   overdue_external_unlocks=external_unlocks,
                   accounts=_accounts(path, _table(path, data, "accounts")),
                   memory=_memory(path, _table(path, data, "memory")),
@@ -713,6 +717,16 @@ def _resolve(data: dict, path: Path) -> Config:
 
 
 INBOX_STORES = ("seed", "message-graph")
+
+
+def _escalation(path: Path, tbl: dict) -> str | None:
+    _refuse_unknown(path, "escalation", tbl, {"human_proxy"})
+    proxy = tbl.get("human_proxy")
+    if proxy is None:
+        return None
+    if type(proxy) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", proxy):
+        raise ConfigError(f"{path}: escalation.human_proxy must be one agent name")
+    return proxy
 
 
 def _escalation_poller(path: Path, tbl: dict) -> bool:
