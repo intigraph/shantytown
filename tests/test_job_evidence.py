@@ -155,3 +155,28 @@ def test_unsupported_tracker_refused_before_child_creation(monkeypatch):
     monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
     with pytest.raises(RuntimeError, match='cannot create closed evidence children'):
         cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'example'}, 'result')
+
+
+@pytest.mark.parametrize('repo_size, oversized', [(105, False), (200, False), (200, True)])
+def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_path, repo_size, oversized):
+    rec = _rec(tmp_path, spawned_by='worker', publication={
+        'repo': 'org/' + 'r' * repo_size, 'pr': 42, 'head': 'a' * 40})
+    child = 'run-' + 'x' * (600 if oversized else 365)
+    events, comments, ended = [], [], []
+    _, problems = eph.finish(
+        tmp_path, rec['name'], 'done', 'complete', 'report',
+        persist_event=lambda **kw: events.append(kw),
+        comment=lambda item, body: comments.append(body),
+        create_evidence=lambda record, body: child,
+        schedule_teardown=ended.append, now=NOW)
+    assert ended == [rec['name']]
+    [event] = events
+    assert event['rose'] and len(event['detail']) <= 600
+    if oversized:
+        assert problems and not comments
+        assert 'UNKNOWN' in event['detail']
+    else:
+        assert not problems
+        assert len(comments) == 1 and event['detail'].endswith(comments[0])
+        assert '#42' in comments[0] and 'a' * 40 in comments[0]
+        assert comments[0].endswith(f'Evidence: {child}.')
