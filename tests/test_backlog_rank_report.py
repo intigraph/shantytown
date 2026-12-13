@@ -73,7 +73,7 @@ def test_actual_sweep_consumes_graph_order_without_mutation_or_global_claim(tmp_
 @pytest.mark.parametrize("fields", [
     {"assignee": "another"}, {"status": "in_progress"}, {"status": "deferred"},
     {"labels": ["blocked:external"]}, {"labels": ["needs-stiwi"]},
-    {"title": "ASK the operator: retained decision"}, {"labels": ["desk"]},
+    {"title": "ASK Stiwi: retained decision"}, {"labels": ["desk"]},
     {"defer_until": "2026-12-01T00:00:00Z"},
     {"labels": ["deploy-operation"]}, {"agent_context": "unreadable"},
     {"agent_context": '{"deploy_admission":{"phase":"PLANNED"}}'},

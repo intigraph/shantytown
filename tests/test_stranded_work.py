@@ -285,7 +285,7 @@ def test_operator_release_fake_positive_control(world):
     assert len(world.writes) == 1 and world.row['assignee'] == ''
 
 
-@pytest.mark.parametrize('ask', [dict(title='ASK the operator: decide'), dict(title='ASK operator: retained'),
+@pytest.mark.parametrize('ask', [dict(title='ASK Stiwi: decide'), dict(title='ASK operator: retained'),
     dict(labels=['desk']), dict(labels=['needs-stiwi']), dict(labels=['decision-needed']),
     dict(labels=['blocked:human']), dict(blocker_kind='blocked:human')])
 def test_operator_release_never_takes_ask_or_desk_class_items(world, ask):
@@ -500,7 +500,7 @@ def test_release_readback_still_refuses_a_changed_governed_field(monkeypatch):
         tracker.release_stranded(row, 'audit', operator_stopped=True)
 
 
-@pytest.mark.parametrize('title', ['DESK: publish v0.17 - needs GO', 'desk - decide', 'ASK the operator: x'])
+@pytest.mark.parametrize('title', ['DESK: publish v0.17 - needs GO', 'desk - decide', 'ASK Stiwi: x'])
 def test_operator_release_never_takes_desk_titled_items(world, title):
     world.row.update(status='open', title=title, labels=[])
     world.observation.update(state='operator-stopped', intentional_stop=True)

@@ -85,7 +85,7 @@ def test_nine_owner_waits_stay_with_live_owner_after_three_passes(tmp_path):
 
 
 @pytest.mark.parametrize("change", [
-    {"title": "ASK the operator: decide"}, {"labels": ["desk"]},
+    {"title": "ASK Stiwi: decide"}, {"labels": ["desk"]},
     {"notes": "CI wait"},
     {"updated_at": None}, {"updated_at": (NOW + timedelta(seconds=1)).isoformat()},
     {"defer_until": (NOW - timedelta(minutes=2)).isoformat()},

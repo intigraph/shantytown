@@ -60,7 +60,7 @@ def test_explicit_user_ruling_blocks_once_and_new_state_rearms(tmp_path, armed, 
 @pytest.mark.parametrize('role,text', [
     ('assistant', RULING), ('tool', RULING), ('user', '> ' + RULING),
     ('user', 'Documentation example:\n' + RULING),
-    ('user', 'the operator might decide to use this.'), ('user', 'the operator said hello.'),
+    ('user', 'Stiwi might decide to use this.'), ('user', 'Stiwi said hello.'),
     ('user', 'Stiwi ruling: Should this be enabled?'),
 ])
 def test_ambiguous_and_quoted_mentions_are_not_rulings(tmp_path, armed, role, text):

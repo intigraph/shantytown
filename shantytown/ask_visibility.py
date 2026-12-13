@@ -31,7 +31,7 @@ def is_ask(item):
     return (str(value.get("issue_type") or value.get("type") or "").strip().lower() == "ask"
             or bool(ASK_LABELS & labels)
             or value.get('blocker_kind') == 'blocked:human'
-            or str(value.get('title', '')).strip().startswith('ASK the operator'))
+            or str(value.get('title', '')).strip().startswith('ASK Stiwi'))
 
 
 def refuse_deferral(item, changes):

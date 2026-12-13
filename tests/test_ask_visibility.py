@@ -12,7 +12,7 @@ from shantytown.protocols import WorkItem
 from shantytown.tmux import NullPanes
 from shantytown import producer_capacity, work_item
 
-CASES = [("Technical control", [label]) for label in sorted(ASK_LABELS)] + [("ASK the operator no colon needed", [])]
+CASES = [("Technical control", [label]) for label in sorted(ASK_LABELS)] + [("ASK Stiwi no colon needed", [])]
 
 
 @pytest.mark.parametrize('title,labels', CASES)
@@ -42,12 +42,12 @@ def test_pending_classification_cannot_be_removed_in_same_deferral(title, labels
 def test_new_human_label_and_ask_title_are_guarded_but_clear_and_technical_defer_work():
     ordinary = WorkItem('lab-1', title='Technical control', labels=['security'])
     refuse_deferral(ordinary, {'status':'deferred'})
-    for fields in [{'blocker_kind':'blocked:human'}, {'labels':['desk']}, {'title':'ASK the operator: pick'}]:
+    for fields in [{'blocker_kind':'blocked:human'}, {'labels':['desk']}, {'title':'ASK Stiwi: pick'}]:
         with pytest.raises(ValueError):
             refuse_deferral(ordinary, {'status':'deferred'} | fields)
-    ask = WorkItem('lab-2', title='ASK the operator: pick')
+    ask = WorkItem('lab-2', title='ASK Stiwi: pick')
     refuse_deferral(ask, {'status':'open', 'defer_until':''})
-    assert not is_ask(WorkItem('lab-3', title='Discuss ASK the operator syntax', labels=['desk-notes']))
+    assert not is_ask(WorkItem('lab-3', title='Discuss ASK Stiwi syntax', labels=['desk-notes']))
 
 
 def test_structured_human_blocker_uses_the_same_ask_and_no_deferral_rule():
@@ -81,7 +81,7 @@ def test_unassigned_sdk_producer_refuses_before_execute(title, labels):
 def test_sdk_normalized_ask_title_refuses_before_execution(prefix, operation):
     tracker = Mock()
     tracker.get.return_value = WorkItem('lab-1', title='Technical control')
-    title = prefix + 'ASK the operator: choose' + ' \t'
+    title = prefix + 'ASK Stiwi: choose' + ' \t'
     arguments = (['create', title] if operation == 'create'
                  else ['update', 'lab-1', '--title', title])
     execute = Mock(return_value=subprocess.CompletedProcess([], 0))
@@ -95,7 +95,7 @@ def test_sdk_normalized_ask_title_refuses_before_execution(prefix, operation):
 def test_normalized_technical_title_still_allows_future_date(operation):
     tracker = Mock()
     tracker.get.return_value = WorkItem('lab-1', title='Technical control')
-    title = ' \tDiscuss ASK the operator syntax '
+    title = ' \tDiscuss ASK Stiwi syntax '
     arguments = (['create', title] if operation == 'create'
                  else ['update', 'lab-1', '--title', title])
     arguments += ['--defer', '2027-01-01']
@@ -105,11 +105,11 @@ def test_normalized_technical_title_still_allows_future_date(operation):
 
 
 def test_normalized_existing_ask_cannot_be_disguised_during_deferral():
-    before = WorkItem('lab-1', title=' \tASK the operator: choose')
+    before = WorkItem('lab-1', title=' \tASK Stiwi: choose')
     with pytest.raises(ValueError, match='Brief.*Later'):
         refuse_deferral(before, {'title': 'Technical disguise', 'defer_until': '2027-01-01'})
 
-@pytest.mark.parametrize('change', [{'labels': ['decision-stiwi']}, {'labels': ['desk']}, {'title': 'ASK the operator: choose'}])
+@pytest.mark.parametrize('change', [{'labels': ['decision-stiwi']}, {'labels': ['desk']}, {'title': 'ASK Stiwi: choose'}])
 def test_existing_deferred_cannot_gain_ask_class_without_reopening(change):
     before = WorkItem('lab-1', title='Technical control', status='deferred')
     with pytest.raises(ValueError, match='bsf8'):
