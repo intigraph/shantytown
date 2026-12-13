@@ -1037,8 +1037,8 @@ def checkout_refusal(checkout: str | None, repo: str | None, *, exists: bool,
 
     `canonical(slug)` maps a forge owner/name to the forge's canonical slug,
     or None when it cannot tell (aegis-za4f.16.1). --repo is canonicalized
-    (scbrown/tambo -> intigraph/tambo) but ~/gt/caboodle's origin still says
-    git@github.com:scbrown/tambo.git, a redirect to the same repo, and the raw
+    (an old owner/tambo -> intigraph/tambo) but ~/gt/caboodle's origin still says
+    the old owner slug, a redirect to the same repo, and the raw
     comparison refused it. Both sides go through the same mapping, and only
     on a raw mismatch, so a matching checkout never costs a forge call."""
     if not checkout:

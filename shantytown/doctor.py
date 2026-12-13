@@ -407,7 +407,8 @@ def _install_steps(spec: ToolSpec, health: Health) -> tuple[str, ...]:
     if spec.name == "beads":
         return ("go install github.com/steveyegge/beads/cmd/bd@latest",)
     if spec.name == "desirepath":
-        return ("go install github.com/scbrown/desire-path/cmd/dp@latest",)
+        from . import operator_policy
+        return (f"go install github.com/{operator_policy.current().desirepath_repo}/cmd/dp@latest",)
     if spec.toolchain == "cargo":
         # Prefer a published release binary; cargo is the fallback when none.
         return (f"cargo install --git https://github.com/{spec.release.split(':',1)[1]}",)

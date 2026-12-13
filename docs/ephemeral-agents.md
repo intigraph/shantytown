@@ -795,7 +795,7 @@ before any retry.
 **Bad checkout refused at admission.** An explicit `--checkout` that does not
 exist, is not a git checkout, or has no remote naming `--repo` (owner/name, any
 host) is refused before a ticket is queued or a worktree is cut. A GitHub remote
-that still uses a repo's pre-move slug (`git@github.com:scbrown/tambo.git` for
+that still uses a repo's pre-move slug (`git@github.com:old-owner/tambo.git` for
 `intigraph/tambo`) is admitted: on a raw mismatch, both `--repo` and each GitHub
 remote are mapped through the forge's canonical name before comparing. A forge
 that cannot answer leaves the mismatch refused, and the refusal says so.
@@ -2592,7 +2592,7 @@ falling back to global limits. Projection is
 operator-invoked with `--agent-types --project-via <command> [args...]`: supply
 the deployment's governed adapter,
 `python3 <skills>/graph-extract/scripts/ingest-episode.py --turtle - --task <id>`
-(stiwi/aegis #807), which accepts Turtle on stdin. Only the AgentType subject's
+(the deployment repository's #807), which accepts Turtle on stdin. Only the AgentType subject's
 triples are sent; its capability profile and verdict shape remain IRI references.
 The local NodeShapes belong in the shapes registry through a `/shapes` proposal,
 not in the data graph. There is no direct-write fallback. The command must

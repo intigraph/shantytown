@@ -23,12 +23,12 @@ print('Private ASK deferral control (file trackers; no production calls)')
 print('case                 before        candidate')
 with tempfile.TemporaryDirectory(prefix='ask-demo-') as directory:
     base = Path(directory)
-    for case in ['needs-stiwi','blocked:human','desk','decision-needed','title-prefix','non-ASK']:
+    for case in ['needs-operator','blocked:human','desk','decision-needed','title-prefix','non-ASK']:
         results = []
         for name, module in [('before',before),('candidate',dispatch)]:
             path = base/name/case
             tracker = FilesTracker(path/'items')
-            title = 'ASK Stiwi: choose' if case == 'title-prefix' else 'Technical control'
+            title = 'ASK operator: choose' if case == 'title-prefix' else 'Technical control'
             tracker.update('lab-1', title=title, status='open',
                            labels=[] if case in ('title-prefix','non-ASK') else [case])
             initial = tracker._path('lab-1').read_bytes()

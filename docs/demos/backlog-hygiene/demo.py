@@ -18,7 +18,7 @@ from shantytown.ranking_check import sweep
 def row(ident, **extra):
     return dict(id=ident, title=ident, status="open", priority=3, labels=[],
                 assignee=None, updated_at="2020-01-01T00:00:00Z") | extra
-rows = [row("stale-work"), row("ASK Stiwi retain decision"),
+rows = [row("stale-work"), row("ASK operator retain decision"),
         row("native-operation", agent_context='{"phase":"planned"}')]
 before = deepcopy(rows)
 reg = SimpleNamespace(all=lambda: Answer.complete_read([], how="isolated fixture"))
@@ -58,7 +58,7 @@ def main():
     assert "stale-work review" not in old["text"]
     review = new["text"].splitlines()[-1]
     assert "1 unowned P3/P4" in review and "stale-work" in review
-    assert "ASK Stiwi" not in review and "native-operation" not in review
+    assert "ASK operator" not in review and "native-operation" not in review
     assert not old["actionable"] and not new["actionable"]
     print("Control: ASK and native operation excluded from review; no administrator page.")
     print("Both input snapshots unchanged; closure still requires an independent current read.")

@@ -1919,7 +1919,7 @@ def push_authority_refusal(dest: Path | str, run: GitRunner = _git,
                     "its mirror protocol. No remote was contacted.")
     # PRE-FLIGHT EVERY REMOTE BEFORE CONTACTING ANY OF THEM (aegis-ke5ri).
     # `upstream` is a normal name for somebody else's repository.  Thinker's
-    # origin is scbrown/thinker while upstream is induktio/thinker; blindly
+    # origin is a personal fork of thinker while upstream is induktio/thinker; blindly
     # preserving the every-remote invariant would attempt to publish to a third
     # party.  A credential refusal is luck, not a guard.
     #

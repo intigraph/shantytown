@@ -22,6 +22,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--denylist', type=Path, help='UTF-8 file, one regex per line')
     parser.add_argument('--allowlist', type=Path, help='UTF-8 file, one fixture path glob per line')
+    parser.add_argument('--strict-source', action='store_true',
+                        help='reject matches in product code and tests regardless of baseline')
     args = parser.parse_args(argv)
     try:
         baseline_text = os.environ.get('ST_NAME_LINT_BASELINE', '') or '0'
@@ -40,6 +42,7 @@ def main(argv=None):
         root = Path(subprocess.check_output(
             ['git', 'rev-parse', '--show-toplevel'], text=True).strip())
         tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root)
+        source_failure = False
         failures = scanned = excluded = 0
         for raw in tracked.split(b'\0'):
             if not raw:
@@ -48,6 +51,7 @@ def main(argv=None):
             if any(fnmatch.fnmatchcase(name, glob) for glob in allowed):
                 excluded += 1
                 continue
+            before = failures
             path = root / name
             # Never follow a tracked symlink into an untracked private file.
             content = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
@@ -59,10 +63,12 @@ def main(argv=None):
                 if any(pattern.search(line) for pattern in patterns):
                     print(f'{name!r}:{number}: matches denylist')
                     failures += 1
+            if failures > before and name.startswith(('shantytown/', 'tests/')):
+                source_failure = True
         print(f'Name lint: {scanned} tracked files scanned, {excluded} allowlisted, {failures} matches')
         print(f'matches {failures}, baseline {baseline}'
               + (f'; lower the baseline to {failures}' if failures < baseline else ''))
-        return 1 if failures > baseline else 0
+        return 1 if failures > baseline or (args.strict_source and source_failure) else 0
     except (OSError, UnicodeError, ValueError, re.error, subprocess.CalledProcessError):
         # Configuration can contain private names; do not echo it on failure.
         print('ERROR: name lint could not read tracked files or valid configuration', file=sys.stderr)
