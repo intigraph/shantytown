@@ -376,3 +376,45 @@ def test_full_now_names_candidates_before_write_but_allows_rerank(tmp_path):
     args.rank = '0'
     assert work_item.command(args, tracker)['result'] == 'verified'
     assert tracker.writes[0][1] == 'active-5'
+
+
+def _reorder_args(tmp_path, rank):
+    return SimpleNamespace(item='test-1', item_action='update', dry_run=False,
+                           rank=rank, root=tmp_path)
+
+
+def test_rank_only_reorder_within_now_needs_no_operator_quote(tmp_path):
+    """Sattler ruling B (aegis-vlgs): aegis-336, in Now at r7 with no rank, set to 3.5."""
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank=None, revision=7)
+    tracker.rows.append(vars(tracker.items['test-1']))
+    result = work_item.command(_reorder_args(tmp_path, '3.5'), tracker)
+    assert result['result'] == 'verified' and 'queue_promotion' not in result
+    fields = tracker.writes[0][2]
+    assert fields['if_revision'] == 7 and fields['rank'] == '3.5' and 'lane' not in fields
+    assert json.loads(fields['transition_comment']) == {
+        'schema': 'queue-reorder/v1', 'lane': 'now', 'previous_rank': None, 'rank': '3.5'}
+    assert result['queue_reorder']['rank'] == '3.5'
+
+
+def test_unquoted_reorder_within_over_cap_now_still_refuses(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank='2', revision=3)
+    tracker.queue_rows = _over_cap
+    with pytest.raises(ValueError, match='cap or candidate budget'):
+        work_item.command(_reorder_args(tmp_path, '1'), tracker)
+    assert not tracker.writes
+
+
+def test_unquoted_reorder_within_now_refuses_an_incomplete_read(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank='2', revision=3)
+    tracker.rows = [{'id': 'test-1', 'lane': 'now'}]      # no status: lifecycle UNKNOWN
+    with pytest.raises(ValueError, match='UNKNOWN'):
+        work_item.command(_reorder_args(tmp_path, '1'), tracker)
+    assert not tracker.writes
+
+
+def test_entry_into_now_with_only_a_rank_still_needs_the_quote(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
+    args = _reorder_args(tmp_path, '1'); args.lane = 'now'
+    with pytest.raises(ValueError, match='--quote'):
+        work_item.command(args, tracker)
+    assert not tracker.writes
