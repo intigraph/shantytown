@@ -54,7 +54,7 @@ IDLE = "❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for age
 IDLE_WITH_SHELL = IDLE + "\n  main · 2 shells · 120k tokens"
 HELD = [{"id": "aegis-u140", "assignee": "beads_aegis/crew/weaver"}]
 HELD_DECISION = [{"id": "aegis-w3bt.3", "assignee": "beads_aegis/crew/weaver",
-                  "labels": ["bucket", "decision-stiwi"]}]
+                  "labels": ["bucket", "decision-operator"]}]
 
 
 def _world(tmp_path, screen=IDLE, held=HELD):
@@ -110,7 +110,7 @@ def test_progress_after_the_nudge_PREVENTS_escalation(tmp_path):
 
 
 def test_a_decision_labeled_anchor_is_NEVER_nudged(tmp_path):
-    """aegis-es1tt care note: a bead waiting on an owner decision (decision-stiwi)
+    """aegis-es1tt care note: a bead waiting on an owner decision (decision-operator)
     is correctly parked — telling its holder to 'close' is wrong. Leave it alone."""
     reg, panes, clock, mk = _world(tmp_path, held=HELD_DECISION)
     mk().sweep(reg.all().exact())

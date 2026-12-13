@@ -2262,7 +2262,7 @@ def test_a_task_dry_run_previews_the_source_worktree_it_would_get(store, monkeyp
 
 
 def test_a_task_job_uses_the_forges_canonical_repo_slug(store, monkeypatch, capsys, tmp_path):
-    """aegis-za4f: eph-task-596fe4 was spawned with --repo scbrown/shantytown, a
+    """aegis-za4f: eph-task-596fe4 was spawned with --repo legacy-owner/shantytown, a
     redirect to intigraph/shantytown. It did all its work, then `st repo pr`
     refused the non-canonical slug. Spawn now records the canonical one."""
     root, _panes, launched = store

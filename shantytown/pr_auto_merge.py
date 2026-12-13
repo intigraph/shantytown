@@ -7,6 +7,7 @@ import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
+from . import operator_policy
 from .pr_drain_budget import Exhausted
 
 class ReviewRequired(eph.Refused):
@@ -97,7 +98,7 @@ def admission_policy(repo, info, *, gh):
 
 def quipu_ci_authority(repo, pr, head, info, gh):
     """Classifier inputs control required CI; approval cannot authorize auto-arm."""
-    if repo.casefold() not in {"intigraph/quipu", "scbrown/quipu"}:
+    if operator_policy.current().canonical_repo(repo).casefold() != "intigraph/quipu":
         return
     count = info.get("changed_files")
     base = (info.get("base") or {}).get("sha")

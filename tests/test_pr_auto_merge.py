@@ -119,10 +119,15 @@ def test_dry_run_never_calls_effect_or_readback():
     assert f.calls == []
 
 
-@pytest.mark.parametrize('repo', ['intigraph/quipu', 'scbrown/quipu'])
+@pytest.mark.parametrize('repo', ['intigraph/quipu', 'legacy-owner/quipu'])
 @pytest.mark.parametrize('path', ['scripts/ci/change-class.py', 'ci/change-classes.yml'])
 @pytest.mark.parametrize('rename', [False, True])
-def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(repo, path, rename):
+def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(repo, path, rename, monkeypatch):
+    # A renamed repository is recognised through the deployment's
+    # [operator] repository_aliases, never a name built into source (aegis-srgm).
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy(
+        repository_aliases=(('legacy-owner/quipu', 'intigraph/quipu'),)))
     f = Forge(); f.info.update(changed_files=1)
     f.info['base']['sha'] = 'b'*40
     files = [{'filename': 'docs/moved.md' if rename else path,

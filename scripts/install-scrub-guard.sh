@@ -709,7 +709,7 @@ fi
 #     --check --root ~/workspace   public armed:  0   unarmed: 13   EXIT 1
 #
 # 16-for-16 was a true number and a green report that was structurally blind to a
-# whole tree. ~/workspace/gastown is a PUBLIC scbrown repo and had no pre-push
+# whole tree. ~/workspace/gastown is a PUBLIC repo and had no pre-push
 # hook at all; a push went to it that day with no scrub guard in the path.
 #
 # A default you must remember to override is the thing that failed here, so the

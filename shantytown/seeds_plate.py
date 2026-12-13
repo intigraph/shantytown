@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .answer import Answer
+from . import operator_policy
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity
 from . import seeds_read_cache, seeds_push_read, query_terms
@@ -1215,6 +1216,9 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
     """Project evaluation fields; fresh full detail still gates every release."""
     how = "Seeds deferred and dated-open candidate fields; shared and ephemeral graphs"
     fields = {**FIELDS, SEEDS + "ontology/notes": "notes"}
+    # The operator's ask provenance field, from [operator] (aegis-srgm); the
+    # config validates it as a lowercase identifier, so it is safe in SPARQL.
+    ask_marker = f"{operator_policy.current().notes}_quote:"
     try:
         graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
         branches = []
@@ -1236,7 +1240,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             # notes twice cost about 3.6 of the 27.8 s budget (aegis-zknv).
             for graph in graphs:
                 for status in ("open", "blocked", "in_progress"):
-                    test = 'CONTAINS(?markerNotes, "steve_quote:")'
+                    test = f'CONTAINS(?markerNotes, "{ask_marker}")'
                     if status != "in_progress":
                         test += ' || CONTAINS(?markerNotes, "resume_when:")'
                     branches.append(
@@ -1345,7 +1349,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     or row["status"] not in statuses
                     or (target_ids is None and row["status"] != "deferred" and row["defer_until"] is None
                         and not (include_asks and any(marker in (row["notes"] or "")
-                                                     for marker in ("steve_quote:", "resume_when:"))))
+                                                     for marker in (ask_marker, "resume_when:"))))
                     or any(row[k] is not None and not isinstance(row[k], str)
                            for k in ("notes", "assignee", "defer_until"))):
                 raise ValueError("incomplete or changed deferral candidate")

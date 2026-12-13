@@ -1,7 +1,12 @@
 """ASK-class items stay visible; only the operator records Brief's Later choice."""
 from collections.abc import Mapping
+from . import operator_policy
 
-ASK_LABELS = frozenset({'needs-stiwi', 'blocked:human', 'desk', 'decision-needed', 'decision-stiwi'})
+
+def ask_labels():
+    """Labels that make an item an ASK, from the deployment's [operator] (aegis-srgm)."""
+    return operator_policy.current().ask_labels
+
 REFUSAL = ('Operator ruling bsf8: ASK-class items must stay visible and cannot be deferred; '
            "use Brief's Later choice, recorded by the operator, not by an agent")
 
@@ -29,9 +34,10 @@ def is_ask(item):
     value = _fields(item)
     labels = label_names(value.get('labels'))
     return (str(value.get("issue_type") or value.get("type") or "").strip().lower() == "ask"
-            or bool(ASK_LABELS & labels)
+            or bool(ask_labels() & labels)
             or value.get('blocker_kind') == 'blocked:human'
-            or str(value.get('title', '')).strip().startswith('ASK Stiwi'))
+            or str(value.get('title', '')).strip().lower().startswith(
+                operator_policy.current().ask_title_prefix))
 
 
 def refuse_deferral(item, changes):

@@ -185,7 +185,7 @@ def test_a_decision_hold_is_reported_once_until_the_bead_changes(tmp_path):
     """aegis-y4so3: a classified human decision is a deliberate hold, not a
     forgotten bead that needs the same full re-triage every day."""
     push = _Push()
-    rows = [_row("held", 17, labels=["decision-stiwi"])]
+    rows = [_row("held", 17, labels=["decision-operator"])]
     assert _alerter(tmp_path, rows, push).sweep() == ["held"]
     assert "DELIBERATE HOLD" in push.msgs[0]
     assert "going stale" not in push.msgs[0]

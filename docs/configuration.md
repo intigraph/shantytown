@@ -240,6 +240,33 @@ store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 
+## The operator (`[operator]`)
+
+Shantytown names no person in its source. Every label, title prefix and
+matcher that refers to the human who runs a deployment is derived from one
+handle, `name` (default `operator`):
+
+```toml
+[operator]
+name = "operator"            # lowercase handle
+notes_prefix = "operator"    # item-note fields; defaults to name
+repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
+```
+
+| Derived from `name` | Default |
+|---|---|
+| ASK labels | `needs-operator`, `decision-operator` (plus `blocked:human`, `desk`, `decision-needed`) |
+| Human-blocked labels | `blocked:needs-operator`, `needs-operator-decision` |
+| ASK title prefix (case-insensitive) | `ASK operator` |
+| Directive label and directive IRI prefix | `operator-directive`, `<ontology>operator-directive-` |
+| Ruling line read by the Stop reminder | `[from operator] operator ruling: ...` |
+| Person recorded by `cy record decision --by` | `person-operator` |
+
+`notes_prefix` names the ask provenance fields the gate backstop reads
+(`<prefix>_quote`, `<prefix>_source`, `<prefix>_ask_at`) and its notices
+(`<PREFIX> ASK NOT STARTED ...`). A deployment that already uses other
+spellings sets them here, never in source. Unknown keys are refused.
+
 ## Gate backstop recipients (`[escalation]`)
 
 The gate backstop sends stalled-gate notices and a Steve ask that has not been

@@ -34,6 +34,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .br import BrTracker, _failure_reason
+from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .protocols import WorkItem
@@ -613,7 +614,7 @@ class SdTracker(BrTracker):
             labels = set(row.get('labels') or [])
             if (row.get('id') != identifier or row.get('title') != 'P0 orphaned duty: ' + ident
                     or row.get('description') != description or 'orphaned-duty' not in labels
-                    or labels & {'needs-stiwi', 'blocked:human', 'desk', 'decision-needed'}
+                    or labels & {operator_policy.current().needs_label, 'blocked:human', 'desk', 'decision-needed'}
                     or row.get('priority') != 0
                     or row.get('status') not in {'open', 'closed'}
                     # An operator may re-route the repair and then close it

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # st-history-capture.sh — copy agent transcripts off VOLATILE storage into a
-# durable per-agent archive (aegis-xfmon3, Stiwi directive 2026-09-01).
+# durable per-agent archive (aegis-xfmon3, operator directive 2026-09-01).
 #
 # WHY THIS IS URGENT RATHER THAN TIDY. The epic said codex rollouts are "lost on
 # daemon restart". Measured 2026-09-02, the truth is worse:

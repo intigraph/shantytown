@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .answer import Answer
+from . import operator_policy
 from .deferral_notes import MARKER_PREFIX, merge_deferral_notes
 from .ask_visibility import is_ask
 from .inbox import is_board_message, is_unworkable
@@ -474,7 +475,7 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
                                        it.id, None, rank=it.rank,
                                        due_at=it.due_at, created_at=it.created_at,
                                        lane=getattr(it, "lane", None),
-                                       directive="stiwi-directive" in it.labels))
+                                       directive=operator_policy.current().directive_label in it.labels))
     return mine[0]
 
 
