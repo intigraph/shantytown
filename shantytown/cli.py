@@ -1,8 +1,8 @@
-"""st — the CLI. Eight verbs, five groups, forty-three grouped commands: fifty-one, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-four grouped commands: fifty-two, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
-    work  → item · repool · defer · hold-feed [--until|--clear|--status] · cost [--sync] · dream [--run] · triage
+    work  → item · recheck · repool · defer · hold-feed [--until|--clear|--status] · cost [--sync] · dream [--run] · triage
             · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush|reclassify] · grant [show|assign|clear|stats|replay]
     agent → new · spawn [--ephemeral|--list|--stop|--retry|--report|--reap|--drain] · stop · harness · account · cycle [--self|--allow-loss] · advise [--related|--decision]
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
@@ -706,6 +706,7 @@ def _wire(a) -> Dispatcher:
                       audit=FeedAudit(Path(a.root)), handoff=_handoff_advisor(a),
                       binding=binding_for(a.root, tracker, registry, panes),
                       dependency_defer=getattr(tracker, "defer_dependency", None),
+                      external_defer=getattr(tracker, "prepare_external_defer", None),
                       root=Path(a.root))
 
 
@@ -1724,7 +1725,7 @@ def _default_root() -> Path:
 from .surface import SURFACE, GROUP_OF  # noqa: E402
 
 _GROUP_HELP = {
-    "work": "the item and the board: item, repool, defer, cost, dream, triage, jobs",
+    "work": "the item and the board: item, recheck, repool, defer, cost, dream, triage, jobs",
     "agent": "one agent: new, spawn, stop, harness, cycle, input, ask, answer, log, history, stats",
     "fleet": "the fleet: start, tend, roles, init, hold, window, dashboard, watch",
     "repo": "a shared project repo: worktree, push, context, pr",
@@ -1991,6 +1992,12 @@ def build_parser() -> argparse.ArgumentParser:
     wi.add_argument("--file", type=Path)
     wi.add_argument("--reason-file", type=Path)
     wi.add_argument("--dry-run", "-n", action="store_true")
+    rc = leaf("recheck", help="resolve a lapsed Seeds blocker or supply a new condition and date")
+    rc.add_argument("item")
+    rc.add_argument("outcome", choices=("still-blocked", "unblocked"))
+    rc.add_argument("--who")
+    rc.add_argument("--reason")
+    rc.add_argument("--recheck-at")
     rp = leaf(
         "repool",
         help="hand an item back to the pool: status -> open AND assignee "
@@ -3301,6 +3308,20 @@ def _run_command(a) -> int:
         return command(a)
     if a.cmd == "go":
         return _cmd_go(a)
+    if a.cmd == "recheck":
+        from .lapsed_blocks import recheck
+        from .sd import SdTracker
+        try:
+            tracker = _tracker(a, default="beads")
+            if not isinstance(tracker, SdTracker):
+                raise ValueError("recheck requires Seeds")
+            recheck(a.root, tracker, a.item, a.outcome, who=a.who,
+                    reason=a.reason, recheck_at=a.recheck_at)
+        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+            print(f"recheck refused or unverified — {exc}", file=sys.stderr)
+            return REFUSED
+        print(f"{a.item} {a.outcome} verified")
+        return OK
     if a.cmd == "repool":
         return _cmd_repool(a)
     if a.cmd == "grant":
@@ -12005,6 +12026,10 @@ def _cmd_anchor(a) -> int:
                 p.decision_view, due_brief.CAP - len(notice.encode())) + notice
     print()
     print(p.render())
+    from .lapsed_blocks import digest
+    reminder, _ = digest(a.root, owner=None if p.me.role == "administrator" else me)
+    if reminder:
+        print("  " + reminder)
     if p.me.role == 'administrator':
         from .duties import summary as duty_summary
         print('  ' + duty_summary(a.root))
@@ -12163,6 +12188,10 @@ def _cmd_defer(a) -> int:
         return CANNOT_TELL
     if "gate_scope_flag:" in r.reason:
         print("  ⚠ gate scope flagged for Sattler on the next natural tend pass.", file=sys.stderr)
+    if r.gate_owner:
+        verb = "already has" if r.noop else "would record" if a.dry_run else "recorded and verified"
+        print(f"  {a.item} {verb} external gate for {r.gate_owner}, condition {r.condition!r}.")
+        return OK
     if r.dependency:
         verb = "would record" if a.dry_run else "recorded and verified"
         print(f"  {verb} dependency {a.item} waits for {r.dependency} to close; "
@@ -19819,7 +19848,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                     selected = _tracker(a, default="beads")
                     if not isinstance(selected,SdTracker):
                         raise ValueError("external unlocks require the selected Seeds producer")
-                    unlock_reader = UnlockReader(selected,Path(a.root))
+                    unlock_reader = UnlockReader(selected, Path(a.root), registry=_registry(a), panes=panes, log=_log)
                 return OverdueAlerter(
                     Path(a.root), _registry(a),
                     read=backend_adapter(Path(a.root), _registry(a)).due_rows,

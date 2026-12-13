@@ -4580,6 +4580,11 @@ def _wake_once(root, name: str, wake):
     return once
 
 
+def launch_requeued(result: dict) -> bool:
+    # The launch attempt failed, but the outstanding ticket still owns the work.
+    return result.get("cause") == "launch requeued" and result.get("verdict") == "failed"
+
+
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
            persist_event, comment, schedule_teardown, now: float,
            card_of=None, is_up=None, wake=None,
@@ -4647,6 +4652,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
+    if launch_requeued(rec["result"]):
+        schedule_teardown(name)
+        return rec, []
     if wake is not None:
         wake = _wake_once(root, name, wake)
     evidence_problems = []

@@ -256,25 +256,41 @@ def test_redefer_twice_keeps_one_new_marker_in_real_scratch_store(tmp_path):
     from shantytown.files import FilesRegistry
     from shantytown.tmux import NullPanes
     from shantytown.deferrals import parse_condition
+    from datetime import datetime, timedelta, timezone
+
     proj, store = _project(tmp_path)
     issue = json.loads(_sd(proj, store, 'create', 'private deferral fixture', '--json'))
+    ident = issue["id"]
     t = _tracker(proj, store)
-    t.update(issue['id'], notes='Preserve original prose\nresume_when: date:2026-10-19T17:00:00Z')
-    d = Dispatcher(FilesRegistry(tmp_path/'crew'), t, NullPanes())
-    for day in ('20', '21'):
-        stamp = f'2026-10-{day}T17:00:00Z'
-        d.defer(issue['id'], 'external', f'resume_when: date:{stamp}\nReal event {day}', until=stamp)
-    row = t.get(issue['id'])
+    today = datetime.now(timezone.utc).date()
+    stamps = [f"{today + timedelta(days=i)}T17:00:00Z" for i in (1, 2, 3)]
+    t.update(ident, notes=f'Preserve original prose\nresume_when: date:{stamps[0]}')
+    d = Dispatcher(FilesRegistry(tmp_path/'crew'), t, NullPanes(),
+                   external_defer=t.prepare_external_defer)
+
+    def defer(stamp):
+        return d.defer(ident, 'external', f'resume_when: date:{stamp}\nReal event {stamp}',
+                       until=stamp, gate_authority="tester")
+
+    for stamp in stamps[1:]:
+        defer(stamp)
+        raw = json.loads(_sd(proj, store, "show", ident, "--json"))[0]
+        assert raw["status"] == "blocked"
+        assert "blocked:external" not in raw.get("labels", [])
+        gate, = [g for g in raw["gates"]["gates"] if g["state"] == "active"]
+        assert gate["who"] == "tester" and gate["recheck_at"] == stamp
+        assert f"Real event {stamp}" in gate["reason"]
+    row = t.get(ident)
     assert row.notes.count('resume_when:') == 1
-    assert parse_condition(row.notes).render() == 'date:2026-10-21T17:00:00Z'
-    assert row.defer_until == '2026-10-21T17:00:00Z'
+    assert parse_condition(row.notes).render() == f'date:{stamps[2]}'
+    assert row.defer_until == stamps[2]
     assert 'Preserve original prose' in row.notes
-    assert 'historical resume condition: date:2026-10-19T17:00:00Z' in row.notes
-    assert 'historical resume condition: date:2026-10-20T17:00:00Z' in row.notes
-    assert 'Real event 20' in row.notes and 'Real event 21' in row.notes
-    before = row.notes
-    d.defer(issue['id'], 'external', 'resume_when: date:2026-10-21T17:00:00Z\nReal event 21', until='2026-10-21T17:00:00Z')
-    assert t.get(issue['id']).notes == before
+    for stamp in stamps[:2]:
+        assert f'historical resume condition: date:{stamp}' in row.notes
+    assert all(f'Real event {stamp}' in row.notes for stamp in stamps[1:])
+    assert defer(stamps[2]).noop
+    assert t.get(ident).notes == row.notes
+    assert json.loads(_sd(proj, store, "show", ident, "--json"))[0]["gates"] == raw["gates"]
 
 
 def test_guarded_label_mapping_in_real_scratch_store(tmp_path):

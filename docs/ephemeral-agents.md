@@ -459,6 +459,11 @@ new review.
 
 ## The spawn queue
 
+When another launch holds the account admission lock, the replacement ticket
+keeps the item claimed until the queue drains again. The ledger records the
+failed launch attempt as `launch requeued`. It creates no run evidence or
+result notification and starts no six-hour recruitment backoff.
+
 Source jobs resolve their checkout before enqueueing and store its absolute path
 in the ticket. A later drain uses that path even if its working directory or
 repository-name resolution changes. If no local checkout can be resolved, the
