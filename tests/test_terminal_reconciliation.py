@@ -232,3 +232,35 @@ def test_source_acceptance_and_residual_gates(tmp_path, change, expected):
         assert tr.acceptance(row, rec, proof) == 'acceptance-incomplete'
         contract['scope'] = 'source-only'
         assert tr.acceptance(row, rec, None) == 'merge-proof-unknown'
+
+
+@pytest.fixture
+def archived_job(tmp_path, monkeypatch):
+    from shantytown import ephemeral_archive as archive
+
+    rec = ended(tmp_path)
+    monkeypatch.setattr(archive, 'result_event_delivered', lambda root, name: True)
+    assert archive.archive_pass(tmp_path, 10 + archive.ARCHIVE_AFTER_S + 1)
+    assert not eph.records(tmp_path)
+    return rec
+
+
+def test_archived_job_receives_late_merge_while_disabled(tmp_path, archived_job):
+    marker = eph.ledger_dir(tmp_path) / 'reconciliation-enabled'
+    marker.unlink()
+    event = {k: archived_job[k] for k in ('item', 'repo', 'pr', 'head')}
+    name = archived_job['name']
+    assert tr.offer_merge(tmp_path, event, merge_info()) == [name]
+    assert tr.offer_merge(tmp_path, event, merge_info()) == []
+    assert not eph.records(tmp_path)
+    out = eph.read(tmp_path, name)['terminal_reconciliation']
+    assert out['merge']['verified']
+    assert out['reason'] == 'merge-observed'
+
+
+def test_recover_archived_outbox_once(tmp_path, archived_job):
+    tracker = Tracker()
+    assert tr.recover(tmp_path, tracker) == [(archived_job['name'], 'confirmed')]
+    assert tr.recover(tmp_path, tracker) == []
+    assert tracker.calls == 1
+    assert not eph.records(tmp_path)

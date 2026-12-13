@@ -189,7 +189,11 @@ def recover(root, tracker, *, limit=20):
     from . import ephemeral as eph
     if not enabled(root):
         return []
-    pending = [r for r in eph.records(root) if r.get('state') == eph.DONE
+    # A late merge can reopen an outbox. Only its presence is stable at
+    # archive time. Older index rows lack the flag and need a full read.
+    candidates = eph.records(root, include_archive=True,
+                             where=lambda row: row.get('has_outbox', True))
+    pending = [r for r in candidates if r.get('state') == eph.DONE
                and (r.get('terminal_reconciliation') or {}).get('state') in ('pending', 'unknown')]
     pending.sort(key=lambda r: ((r['terminal_reconciliation'].get('attempted_at') or 0), r['name']))
     return [(r['name'], consume(root, r['name'], tracker)) for r in pending[:limit]]
@@ -199,8 +203,12 @@ def offer_merge(root, event, info):
     """Persist one verified merge observation per explicit terminal job binding."""
     from . import ephemeral as eph
     offered = []
+
+    def matches_binding(row):
+        return all(row.get(k) == event.get(k) for k in ('item', 'repo', 'pr', 'head'))
+
     with eph.lock(root):
-        for rec in eph.records(root):
+        for rec in eph.records(root, include_archive=True, where=matches_binding):
             out = rec.get('terminal_reconciliation')
             if not out or not rec.get('result'):
                 continue

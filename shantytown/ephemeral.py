@@ -185,7 +185,9 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     p = _path(root, rec["name"])
     if not p.exists():
         # An archived record is updated where it lies: writing it to the hot
-        # directory would leave two copies of one job.
+        # directory would leave two copies of one job. Callers must hold the
+        # ledger lock to exclude a move between this check and os.replace.
+        # Otherwise readers prefer the hot copy until the next eligible move.
         from .ephemeral_archive import archived_path
         p = archived_path(root, rec["name"]) or p
     p.parent.mkdir(parents=True, exist_ok=True)

@@ -20,7 +20,7 @@ name). Re-running a pass is idempotent.
 
 History readers ask for the archive explicitly: ``records(root,
 include_archive=True, where=...)``. ``where`` filters on the index row (the
-keys in INDEX_KEYS), so a lookup by PR, item, ticket or workflow step opens
+keys in INDEX_KEYS plus month and has_outbox), so a lookup by PR, item, ticket or workflow step opens
 only the archived files that can match.
 """
 from __future__ import annotations
@@ -76,7 +76,11 @@ def archived_names(root) -> set[str]:
 
 
 def index_rows(root) -> dict[str, dict]:
-    """Index rows by name, the last row winning. A torn last line is skipped."""
+    """Index rows by name, the last row winning. A torn last line is skipped.
+
+    Even filtered lookups under the ledger lock scan the entire append-only
+    index. ARCHIVE_BATCH bounds new rows per pass, not total scan time.
+    """
     rows: dict[str, dict] = {}
     try:
         lines = index_path(root).read_text().splitlines()
@@ -156,6 +160,7 @@ def move(root, rec: dict) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     row = {k: rec.get(k) for k in INDEX_KEYS}
     row["month"] = month
+    row["has_outbox"] = bool(rec.get("terminal_reconciliation"))
     with index_path(root).open("a") as stream:
         stream.write(json.dumps(row, sort_keys=True) + "\n")
         stream.flush()
