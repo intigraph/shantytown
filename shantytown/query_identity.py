@@ -138,7 +138,7 @@ def background_reads():
         _priority.reset(token)
 
 
-#: The st invocations nobody waits on (aegis-69x, Stiwi 2026-11-19: "these shanty
+#: The st invocations nobody waits on (aegis-69x, the operator 2026-11-19: "these shanty
 #: segments, those arent critical at all"). Each entry is (command, flags): the
 #: invocation is background when it is that command with ANY of those flags set,
 #: or with no flags listed, always. Anything not here stays normal priority: an

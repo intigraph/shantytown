@@ -3,7 +3,7 @@ ESCALATE to its lead when it persists. A PreToolUse hook:
 
     python -m shantytown.untracked --root <dir>
 
-Stiwi's directive (aegis-fv2zc): *if a NON-ADMIN crew member is working WITHOUT a
+the operator's directive (aegis-fv2zc): *if a NON-ADMIN crew member is working WITHOUT a
 bead on its hook, st should TELL them; if it continues, ESCALATE to the admin (or
 their reports_to / lead).*
 

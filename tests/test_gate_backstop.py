@@ -265,12 +265,21 @@ def test_two_administrator_cards_refuse_with_a_named_error(tmp_path):
  with pytest.raises(DeferRefused,match='refusing to pick one'):
   Dispatcher(reg,tr,NullPanes()).defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',sattler_reason='why',gate_authority='admin-a')
  assert tr.get('code').priority==3
-def test_missing_proxy_key_keeps_todays_hop_and_says_so(tmp_path):
- from shantytown.notify import backstop_administrator, backstop_human_proxy, LEGACY_HUMAN_PROXY
+def test_missing_proxy_key_skips_the_second_hop_and_says_so(tmp_path):
+ import shantytown.notify as notify
+ from shantytown.notify import backstop_administrator, backstop_human_proxy
  reg=FilesRegistry(tmp_path/'crew');reg.set(Agent(name='admin-a',role='administrator'));logs=[]
  assert backstop_administrator(tmp_path,reg)=='admin-a'
- assert backstop_human_proxy(tmp_path,logs.append)==LEGACY_HUMAN_PROXY
- assert len(logs)==1 and 'human_proxy is not configured' in logs[0]
+ assert backstop_human_proxy(tmp_path,logs.append) is None   # no built-in recipient name
+ assert len(logs)==1 and 'human_proxy is not configured' in logs[0] and 'skipped' in logs[0]
+ assert not hasattr(notify,'LEGACY_HUMAN_PROXY')
+ # through the sweep: an unset key delivers to the administrator only, every pass
+ r=[{'id':'paper','status':'open','notes':ASK}];calls=[]
+ def deliver(who,msg):calls.append(who);return who
+ for _ in range(3):
+  _Backstop(tmp_path,NOW,deliver,administrator='admin-a',
+            human_proxy=lambda:backstop_human_proxy(tmp_path,logs.append)).run(r,lambda _:None)
+ assert calls==['admin-a']
  (tmp_path/'shantytown.toml').write_text('[escalation]\nhuman_proxy = "proxy-p"\n');logs.clear()
  assert backstop_human_proxy(tmp_path,logs.append)=='proxy-p' and logs==[]
 def test_recipients_resolve_only_when_a_delivery_needs_them(tmp_path):

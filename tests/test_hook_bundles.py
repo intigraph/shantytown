@@ -249,7 +249,7 @@ STACK_NAMES = re.compile(r"bobbin|quipu|yupana|desire.?path|camayoc|tambo|cabood
 
 
 def test_no_tool_names_in_the_bundle_code_path():
-    """Stiwi 2026-09-29: st offers GENERIC hook support; the tools configure
+    """The operator 2026-09-29: st offers GENERIC hook support; the tools configure
     themselves. A tool name in this path would be st taking on WHAT."""
     src = Path(hb.__file__).read_text()
     assert not STACK_NAMES.findall(src), STACK_NAMES.findall(src)

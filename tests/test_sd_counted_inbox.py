@@ -143,7 +143,7 @@ def test_counted_snapshot_movement_stays_unknown(wire):
 
 @pytest.mark.parametrize('reader', ['count', 'view'])
 def test_count_without_native_inbox_is_unknown_never_the_unbounded_list(reader):
-    """Stiwi's Mac (sd 0.30.2, no `sd msg inbox`) fell back to `sd msg list
+    """The operator's Mac (sd 0.30.2, no `sd msg inbox`) fell back to `sd msg list
     --all-windows` on every status refresh; it outgrew quipu's 10 s query
     timeout (HTTP 408 every ~75 s, QuipuRepeatedTimeouts)."""
     listed = []

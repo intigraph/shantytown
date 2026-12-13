@@ -387,7 +387,7 @@ def test_an_automation_job_result_goes_to_the_items_live_assignee(tmp_path):
 @pytest.mark.parametrize("spawner,assignee,cards,up", [
     ("operator", "owner", {"owner": _Card("owner", "lead")}, set()),        # assignee down
     ("operator", None, {}, set()),                                                # unassigned pool item
-    ("operator", "stiwi", {}, set()),                                             # not a crew card
+    ("operator", "operator-a", {}, set()),                                             # not a crew card
     ("operator", "boss", {"boss": _Card("boss", "lead")}, {"boss"}),              # assignee is the admin
     ("operator", "gone", {"gone": _Card("gone", "lead", retired="x")}, {"gone"}), # retired
     ("boss", "owner", {"owner": _Card("owner", "lead")}, {"owner"}),      # admin is waiting
@@ -1045,7 +1045,7 @@ def test_merge_gate_judges_the_latest_run_per_check():
 
 
 def test_review_mode_none_waives_only_the_approval():
-    """aegis-za4f.17 (Stiwi 11-27): a repo configured review_mode = "none"
+    """aegis-za4f.17 (the operator 11-27): a repo configured review_mode = "none"
     merges at green with no review; every other refusal still holds, and any
     mode but "none" still demands the non-author approval."""
     merge = {"name": "eph-merge-aaaaaa", "job": "merge", "state": eph.LIVE}

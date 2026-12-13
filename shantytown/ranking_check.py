@@ -122,7 +122,7 @@ def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None,
     lines.extend(epic_report(rows, focus_epics, now=now,
                              critical_path_label=critical_path_label, ops_lane_label=ops_lane_label))
     lines.append(counts)
-    # Only an unowned P0 interrupts the administrator (Stiwi 2026-11-04: the
+    # Only an unowned P0 interrupts the administrator (the operator 2026-11-04: the
     # per-worker mismatch digest was "way too verbose"). Mismatches stay in the
     # tend log as an advisory; they are not a page.
     return "\n".join(lines), bool(p0)
@@ -153,7 +153,7 @@ def report(root, ready, rows, reg, panes, *, counts_reader=None):
     if focus_error:
         text += "\nfocus epic configuration UNKNOWN"
     # Unknown counts are logged, not paged: an unreadable board metric is not an
-    # unowned P0 (Stiwi 2026-11-04, ranking digest noise).
+    # unowned P0 (the operator 2026-11-04, ranking digest noise).
     return text, hashlib.sha256(text.encode()).hexdigest(), actionable
 
 

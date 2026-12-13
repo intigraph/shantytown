@@ -23,7 +23,7 @@ nearly rebuilt (aegis-j1dzp). So the administrator comes from
 tier.find_administrator and reachability comes from an injected predicate that
 the CLI binds to the router's own. Where they cannot disagree, they cannot drift.
 
-The name is the noun AND the verb (Stiwi, 2026-07-19): an agent's anchor is what
+The name is the noun AND the verb (the operator, 2026-07-19): an agent's anchor is what
 holds it to its work, and `st anchor` is the act of taking hold. It was called
 `prime` until then, which named the HARNESS's act (loading a session) rather than
 the agent's — and it inherited that name from the tool we left.

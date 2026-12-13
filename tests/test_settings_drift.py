@@ -211,14 +211,14 @@ def _declared(monkeypatch, tmp_path, operators):
     monkeypatch.delenv(oc.OPERATOR_KEY, raising=False)
     monkeypatch.setattr(deployment, "read_pointer", lambda: None)
     # The operator's own channel: a protected-UID identity, not an env claim.
-    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: "stiwi")
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda: "operator-a")
     return root
 
 
 def test_inbox_capture_defaults_to_the_declared_operators(tmp_path, monkeypatch):
     from shantytown import operator_capture as oc
     from tests.test_operator_capture import _inbox
-    root = _declared(monkeypatch, tmp_path, ["stiwi"])
+    root = _declared(monkeypatch, tmp_path, ["operator-a"])
     _inbox(monkeypatch, root, operator=None)
     found = oc.records(root)
     assert [(r.text, r.source_kind) for r in found] == [("ship it", oc.SOURCE_KIND)]

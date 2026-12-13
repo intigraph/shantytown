@@ -3,7 +3,7 @@
     <root>/shantytown.toml    (optional; absent means the built-in defaults)
 
 THE FILENAME IS `shantytown.toml`, NOT `shanty.toml`, for the same reason the
-binary is `st` and not `shanty` (cli.py's docstring): `shanty` is Stiwi's tmux
+binary is `st` and not `shanty` (cli.py's docstring): `shanty` is the operator's tmux
 command — a DIFFERENT program on the same operator's PATH and in the same
 workspaces. `shanty.toml` in a repo root is a file that program has every right
 to claim, and a config file two tools each believe they own is a config file that
@@ -421,7 +421,7 @@ class Config:
     # reads as applied).
     model_default: str | None = None
     model_by_role: dict[str, str] = field(default_factory=dict)
-    # WHERE AN AGENT GOES WHEN ITS MODEL IS OUT OF BUDGET (Stiwi 2026-09-21:
+    # WHERE AN AGENT GOES WHEN ITS MODEL IS OUT OF BUDGET (the operator 2026-09-21:
     # "we hit fable limits. we need to support this in st"). A usage limit is
     # not an outage and not an expired login: the account is fine, the agent is
     # fine, and ONE model is unavailable for a while. Nothing in st could say

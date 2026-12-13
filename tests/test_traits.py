@@ -116,27 +116,27 @@ def _catalog_with_advisor():
 
 def test_an_unattached_role_needs_NO_reports_to():
     """The whole of #37 in one assertion: this used to be inexpressible."""
-    reg = _Reg([Agent(name="stiwi", role="worker", reports_to=None)])
-    plan = tier.plan_role_set(reg, "stiwi", "advisor", catalog=_catalog_with_advisor())
+    reg = _Reg([Agent(name="operator-a", role="worker", reports_to=None)])
+    plan = tier.plan_role_set(reg, "operator-a", "advisor", catalog=_catalog_with_advisor())
     assert [(a.name, a.role, a.reports_to) for a in plan.writes] == \
-        [("stiwi", "advisor", None)]
+        [("operator-a", "advisor", None)]
     assert plan.routes == [], "not in the tree -> no stop routing to wire"
 
 
 def test_an_unattached_role_REFUSES_reports():
     """Somebody asked for routing this role cannot carry. Quietly writing the card
     without it is how a tier becomes decorative."""
-    reg = _Reg([Agent(name="stiwi", role="worker"),
+    reg = _Reg([Agent(name="operator-a", role="worker"),
                 Agent(name="bond", role="worker")])
     with pytest.raises(ValueError, match="unattached"):
-        tier.plan_role_set(reg, "stiwi", "advisor", reports=["bond"],
+        tier.plan_role_set(reg, "operator-a", "advisor", reports=["bond"],
                            catalog=_catalog_with_advisor())
 
 
 def test_an_undeclared_role_is_refused_with_the_list():
-    reg = _Reg([Agent(name="stiwi", role="worker")])
+    reg = _Reg([Agent(name="operator-a", role="worker")])
     with pytest.raises(ValueError) as e:
-        tier.plan_role_set(reg, "stiwi", "advisor")     # default catalog
+        tier.plan_role_set(reg, "operator-a", "advisor")     # default catalog
     assert "declared roles" in str(e.value)
 
 
@@ -162,9 +162,9 @@ def test_an_unattached_agent_is_NOT_an_orphan():
     """Otherwise a declared role permanently fails the deployment's own health
     check — the feature ships and the checker says it is wrong."""
     reg = _Reg([Agent(name="admin", role="administrator"),
-                Agent(name="stiwi", role="advisor", reports_to=None)])
+                Agent(name="operator-a", role="advisor", reports_to=None)])
     rep = roles_mod.check(reg, catalog=_catalog_with_advisor())
-    row = next(r for r in rep.rows if r.agent == "stiwi")
+    row = next(r for r in rep.rows if r.agent == "operator-a")
     assert row.verdict == roles_mod.OK
     assert "unattached" in row.note, "and it says WHY it is not an orphan"
 

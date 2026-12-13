@@ -559,7 +559,7 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
 
 # --- the HAUL advance (the sequenced-worker self-feed) -----------------------
 
-# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (Stiwi's call,
+# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (the operator's call,
 # on the design bead). Deliberately NOT derived from triage's 400k
 # CYCLE_THRESHOLD_K — the two lines answer different questions. 400k is the
 # NEW-work dispatch wall: past it, an agent must cycle before TAKING work. A

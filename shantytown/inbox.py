@@ -1,6 +1,6 @@
 """inbox — messages addressed to an agent. A THIRD type, kept OFF the plate.
 
-Stiwi, 2026-07-19: *"an inbox concept we can map to beads or other ticket
+The operator, 2026-07-19: *"an inbox concept we can map to beads or other ticket
 modules."* So the concept is a PROTOCOL with two implementations, selected by the
 same `--backend {files,beads}` switch the tracker already uses. There is no second
 selection mechanism, and there is no hardcoded store.
@@ -129,7 +129,7 @@ def is_decision(labels) -> bool:
     A third kind of thing that must never be auto-fed to a worker with "execute
     and close" — the same class of mistake as putting a message on a plate, one
     level up. aegis-2og7d: the haul advance fed two one-way-door forge-token
-    revokes on Stiwi's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
+    revokes on the operator's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
     harding) each with "read it and execute; close it when done", during the
     live apz9 approval-forging incident. Both agents held; the trap only has to
     win once. Executing revokes a production credential on a human's identity
@@ -764,7 +764,7 @@ class TrackerInbox:
                 note = (f" NOTE: {len(body)} chars but {typed_size} BYTES "
                         f"(non-ASCII) — the cap counts bytes, so trimming to "
                         f"{budget} chars is not enough.")
-            # SHORTENED (aegis-x6yoq). Stiwi: "can we shorten this ticket in file
+            # SHORTENED (aegis-x6yoq). The operator: "can we shorten this ticket in file
             # warning text its hilariously long and fires all the time." It fires on
             # every over-cap durable send, and the sender already knows what an inbox
             # is — what they need is the number and the way out, not the design

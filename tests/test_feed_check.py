@@ -32,7 +32,7 @@ def test_a_bead_assigned_to_a_dark_agent_is_NOT_dispatchable():
 
 
 def test_a_bead_assigned_to_a_free_worker_is_the_workers_own_queue_now():
-    """INVERTED by the haul reinterpretation (aegis-wjgt, Stiwi's call): an
+    """INVERTED by the haul reinterpretation (aegis-wjgt, the operator's call): an
     assigned bead is its worker's own queue, never coordinator-dispatch
     material. The old reading made the coordinator the delivery mechanism for
     work the worker already owned — N pings + N manual go's, measured."""

@@ -184,7 +184,7 @@ def test_someone_elses_beads_are_not_my_haul(monkeypatch, capsys):
 
 
 def test_past_the_600k_line_the_advance_instructs_handoff_not_food(monkeypatch, capsys):
-    """Stiwi's line: 60% of the 1M window. Between beads the context is
+    """The operator's line: 60% of the 1M window. Between beads the context is
     disposable by construction — so past the line the block instructs
     checkpoint + /clear and feeds NOTHING; the haul resumes on fresh context."""
     claims = []

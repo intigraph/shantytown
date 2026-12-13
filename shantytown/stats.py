@@ -1044,7 +1044,7 @@ def _hook_census(agents, event: str, needle: str):
 
 def precompact_wiring(agents) -> tuple[str, str]:
     """(verdict, why) — do the agents' LIVE consent files register the
-    handoff-before-compaction hook? (aegis-902vnu, Stiwi 2026-09-03.)
+    handoff-before-compaction hook? (aegis-902vnu, the operator 2026-09-03.)
 
     SAME NON-RETROACTIVITY as capture_wiring, and here it bites harder. The
     population this hook must reach is precisely the LONG-LIVED sessions — the

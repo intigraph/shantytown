@@ -1,6 +1,6 @@
 """The governor's FLEET-SIZE CAP (aegis-tzpo1).
 
-Stiwi, 2026-08-04: *"have the governor add a cap, we clearly need a mechanism."*
+The operator, 2026-08-04: *"have the governor add a cap, we clearly need a mechanism."*
 
 WHAT WENT WRONG, MEASURED. Immediately after a weekly budget rollover the
 coordinator relaunched the full 16-agent roster, because nothing forbade it and

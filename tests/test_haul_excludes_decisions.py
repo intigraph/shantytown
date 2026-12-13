@@ -5,7 +5,7 @@ coordinator dispatch all decide "may a worker be handed this?", and a bead
 whose completion is defined by a HUMAN decision must never be auto-fed with
 "execute and close" — exactly the shape of the message-on-a-plate bug, one
 level up, and here with teeth: the haul fed two one-way-door forge-token
-revokes on Stiwi's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
+revokes on the operator's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
 harding) each "read it and execute; close it when done", during the live apz9
 approval-forging incident. Both agents held; the trap only has to win once.
 

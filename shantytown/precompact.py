@@ -1,6 +1,6 @@
 """PreCompact hook — the checkpoint that lands at the TRUE compaction boundary.
 
-Stiwi, 2026-09-03 17:36 EDT, verbatim to sattler:
+The operator, 2026-09-03 17:36 EDT, verbatim to sattler:
 
     "handoff soon , you should be handing off before compaction same with all
      st agents"

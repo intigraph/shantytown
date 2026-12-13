@@ -505,7 +505,7 @@ def _stale_hook(root=None) -> dict:
 
 
 def _precompact_hook(root=None) -> dict:
-    """The PreCompact checkpoint (aegis-902vnu, Stiwi 2026-09-03).
+    """The PreCompact checkpoint (aegis-902vnu, the operator 2026-09-03).
 
     MATCHER-FREE. PreCompact matches on its TRIGGER ("auto"|"manual"), not on a
     tool name, and both triggers want this hook: a `/compact` typed by hand
@@ -575,7 +575,7 @@ def incident_recall_hooks(harness: str = "claude") -> list[dict]:
 
 
 def _resume_brief_cmd(root=None) -> dict:
-    """The SessionStart RESUME BRIEF (Stiwi 2026-09-21). See resume_brief.py.
+    """The SessionStart RESUME BRIEF (the operator 2026-09-21). See resume_brief.py.
 
     FIRST in the SessionStart group, ahead of the query-first directive and the
     work-item briefing, and the order is the message: a session that was just
@@ -707,7 +707,7 @@ def _yupana_trace_cmd() -> dict:
             "timeout": 5}
 
 
-# --- yupana policy guard (first-class, Stiwi 2026-07-19) ------------------------
+# --- yupana policy guard (first-class, the operator 2026-07-19) ------------------------
 # Every shantytown-launched agent runs its edits past yupana's guard: the agent's
 # edit tool call IS the change event (yupana FR-30), so yupana answers with a
 # blast-radius advisory and MAY deny. Wired here, once, rather than per-agent —
@@ -2149,7 +2149,7 @@ class ClaudeRuntime:
                    for m in self.AUTH_MARKERS)
 
     def limit_reached(self, screen: str) -> bool:
-        """Is this pane's MODEL out of usage budget? (Stiwi 2026-09-21)
+        """Is this pane's MODEL out of usage budget? (the operator 2026-09-21)
 
         TAIL-ONLY, exactly like auth_dead above and for the identical measured
         reason: an agent DISCUSSING a usage limit — reading this source, grepping
