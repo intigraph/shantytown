@@ -3862,6 +3862,9 @@ def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeyp
 def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     from shantytown import job_evidence
     root, panes, launched = store
+    # Draining an explicit P1 retry must not subject it to the P0 feeder cap.
+    with (root / "shantytown.toml").open("a") as config_file:
+        config_file.write("[ephemeral.pool]\nrecruit_max_priority = 0\n")
     monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
     monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
     calls = []
@@ -3882,6 +3885,7 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
             assert _st(root, '--drain') == cli.OK
         ticket, = eph.tickets(root)
         assert ticket['id'] == original['id']
+        assert ticket['priority'] == 1
         assert ticket['attempts'] == attempt
         assert ticket['last_reason'] == f'busy {attempt}'
         assert eph.records(root) == [] and calls == []

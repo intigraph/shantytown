@@ -1237,6 +1237,25 @@ def test_ready_context_reads_a_pr_list_for_every_named_repo(store, monkeypatch):
     assert ctx["state"].pr_heads == {"o/a": [], "o/b": []}
 
 
+def test_ready_work_drain_respects_recruit_ceiling(store, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import feed_check, recruit
+
+    root, _, _ = store
+    with (root / "shantytown.toml").open("a") as config_file:
+        config_file.write("[ephemeral.pool]\nrecruit_max_priority = 0\n")
+    rows = [_row(item="work-0", priority=0), _row(item="work-1", priority=1)]
+    answer = SimpleNamespace(exact=lambda: rows)
+    monkeypatch.setattr(feed_check, "backend_adapter",
+                        lambda r, _t: SimpleNamespace(recruitment_ready=lambda: answer))
+    monkeypatch.setattr(cli, "_open_pr_heads", lambda repo, forgejo: [])
+    ctx = cli._drain_ready_context(SimpleNamespace(root=root), {"_items": {"work-0", "work-1"}})
+    assert "error" not in ctx, ctx.get("error")
+    for row, expected in zip(rows, [None, ("pending", "priority")]):
+        event = pe.parse(json.dumps(_ready(item=row["id"])))
+        assert recruit.ready_work_check(event, ctx["rows"], ctx["state"], ctx["stopped"]) == expected
+
+
 def test_ready_work_requires_the_repo_key():
     ev = _ready()
     del ev["repo"]
