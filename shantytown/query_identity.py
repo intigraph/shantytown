@@ -74,6 +74,28 @@ def process_agent(env=None):
     return None if in_session else PRODUCER
 
 
+def _default_source():
+    """The declared source, or a finite label for the undeclared entry point.
+
+    Reads from `python -m shantytown.<module>` hooks and helper scripts
+    all arrived as the producer default "shantytown", so the per-stop owner
+    reads could not be attributed. Name the entry module instead, bounded to
+    the admitted st-[a-z][a-z_-]{0,30} shape; anything else keeps the default.
+    """
+    source = _source.get()
+    if source != PRODUCER:
+        return source
+    import sys
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    name = getattr(spec, "name", None) or ""
+    label = None
+    if name.startswith("shantytown."):
+        label = "mod-" + name.rsplit(".", 1)[-1]
+    elif os.path.basename(sys.argv[0] if sys.argv else "") == "st-context":
+        label = "context"
+    return "st-" + label if label and _LABEL.fullmatch(label) else source
+
+
 def read_context():
     """Resolve known declarations without guessing identity from an owner/actor."""
     env = os.environ
@@ -91,7 +113,7 @@ def read_context():
     return {k: v for k, v in {
         "QUIPU_AGENT": caller, "QUIPU_SESSION": session, "QUIPU_TASK": task,
         "QUIPU_HOST": _host(),
-        "QUIPU_SOURCE": _command.get() or _key(env.get("QUIPU_SOURCE")) or _source.get(),
+        "QUIPU_SOURCE": _command.get() or _key(env.get("QUIPU_SOURCE")) or _default_source(),
         "QUIPU_OPERATION": _key(env.get("QUIPU_OPERATION")) or _operation.get(),
         # aegis-jve/69x: scheduling class only; can only LOWER priority.
         "QUIPU_PRIORITY": read_priority(),
