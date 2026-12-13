@@ -2171,6 +2171,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
                     help="with --recruit: the ready-work event that triggered it, recorded "
                          "as the trigger")
+    sp.add_argument("--github-rest-budget", nargs=2, type=int, metavar=("LIMIT", "RESERVE"),
+                    help="bound GitHub REST reads during --drain-events and retain core headroom")
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
@@ -4117,6 +4119,14 @@ def _spawn_inside(a, *, principal=None) -> str | None:
 
 
 def _gh_json(*args):
+    from .pr_drain_budget import active
+    budget = active.get()
+    if budget is not None and args[0] != "graphql":
+        budget.debit(lambda: _gh_request("rate_limit"))
+    return _gh_request(*args)
+
+
+def _gh_request(*args):
     import subprocess
     r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -5146,6 +5156,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     import subprocess
     from . import ephemeral as eph
     from .protocols import Agent
+    from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    reservation = None
     if recruitment is not None:
         from .recruit_launch import Admission
         if not isinstance(recruitment, Admission):
@@ -5640,9 +5652,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
+
+        def preflight_api(path):
+            try:
+                return _spawn_api({"forge": req.forge}, cfg)(path)
+            except Exhausted as error:
+                if req.job == "triage":
+                    raise TriagePreflightDeferred(str(error)) from error
+                raise
+
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _spawn_api({"forge": req.forge}, cfg)(f"repos/{req.repo}/pulls/{req.pr}")
+            info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
             if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
@@ -5657,7 +5678,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   + ", ".join(credential_unknown), file=sys.stderr)
         if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=lambda path: _spawn_api({"forge": req.forge}, cfg)(path), root=a.root)
+                req, api=preflight_api, root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
@@ -5906,6 +5927,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
                 eph.write(a.root, rec)
+                if drain_budget.get() is not None:
+                    # rec changes during preflight. Keep its exact JSON ledger
+                    # image to distinguish this reservation from a replacement.
+                    reservation = json.loads(json.dumps(rec))
         governor_refusal = _spawn_governor_refusal(a, probe)
         # Only a measured exclusion can be deliberately overridden. Account
         # identity, UNKNOWN accounting and capacity waits keep their gates.
@@ -5955,6 +5980,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
             if adopted_pr is not None:
                 rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        # From checkout onwards, never infer that launch had no effects.
+        reservation = None
         shared = _spawn_checkout(rec)
         if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
             # aegis-za4f D4: a named repo that resolves no checkout used to
@@ -6157,6 +6184,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Delivered is what spawn promises. Unverifiable hooks (every macOS
         # launch) are a note, not a failure: tend enforces the deadline.
         return OK
+    except Exhausted as error:
+        if reservation is None:
+            raise
+        name = reservation["name"]
+        try:
+            with eph.lock(a.root):
+                released = (eph.read(a.root, name) == reservation
+                            and eph.unreserve(a.root, name)
+                            and eph.read(a.root, name) is None)
+        except (OSError, ValueError) as exc:
+            raise Exhausted(f"reservation cleanup unknown for {name}") from exc
+        if not released:
+            raise Exhausted(f"reservation release unproved for {name}") from error
+        if reservation["job"] == "triage":
+            raise TriagePreflightDeferred(str(error)) from error
+        raise
     except eph.Refused as e:
         if getattr(a, "_ticket", None) is not None:
             a._ticket_refused = str(e)
@@ -6434,6 +6477,24 @@ def _spawn_pool(a, cfg, actor) -> int:
 
 
 def _spawn_drain_events(a) -> int:
+    from .pr_drain_budget import Budget, Discovery, Exhausted, active
+    limits = getattr(a, "github_rest_budget", None)
+    if limits is None:
+        return _drain_events(a)
+    if min(limits) < 0:
+        print("negative GitHub REST budget or reserve", file=sys.stderr)
+        return CANNOT_TELL
+    token = active.set(Budget(*limits))
+    try:
+        return _drain_events(a, Discovery(_gh_json))
+    except Exhausted as error:
+        print(f"  drain deferred: {error}; unprocessed events stay pending", file=sys.stderr)
+        return CANNOT_TELL
+    finally:
+        active.reset(token)
+
+
+def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
     event_id becomes the ordinary `--ephemeral` spawn, as whoever runs this.
@@ -6448,6 +6509,7 @@ def _spawn_drain_events(a) -> int:
     Capped (settled): a new head's review or a fix for a PR that already has
     pr_events.MAX_REVIEW_ROUNDS reviewed heads; raised once per PR."""
     from . import ephemeral as eph
+    from .pr_drain_budget import Exhausted, TriagePreflightDeferred
     from . import pr_events as pe
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain PR events")
@@ -6474,7 +6536,8 @@ def _spawn_drain_events(a) -> int:
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
-        repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
+        repairs, discovery_problems = pr_triage.discover(
+            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
@@ -6544,7 +6607,10 @@ def _spawn_drain_events(a) -> int:
                     continue
                 try:
                     from .pr_auto_merge import dropped_arm
-                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"], gh=_gh_json):
+                    if discovery and not discovery.candidate(ev["repo"], ev["pr"]):
+                        continue
+                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"],
+                                       gh=discovery.read if discovery else _gh_json):
                         continue
                 except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
                     print(f"  auto-merge reconciliation UNKNOWN: {error}", file=sys.stderr)
@@ -6635,6 +6701,8 @@ def _spawn_drain_events(a) -> int:
                     seen.add(eid)
                     label = f"review {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
                     print(f"  {label} required: {error}")
+                except Exhausted:
+                    raise
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -6648,6 +6716,8 @@ def _spawn_drain_events(a) -> int:
                     if _state != "unarmed":
                         raise eph.Refused("review head disarm is unproved: " + _state)
                     print("  " + receipt)
+                except Exhausted:
+                    raise
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -6757,6 +6827,14 @@ def _spawn_drain_events(a) -> int:
                 if thread:
                     ns._thread_action = pe.thread_wire(ev)
                 out = _cmd_spawn(ns)
+            except TriagePreflightDeferred:
+                # These preflight reads precede any launch or enqueue. Keep the
+                # intent for crashes or an indeterminate launch downstream.
+                if eid not in tried or eid in retryable:
+                    pe.settle(a.root, ev, "preflight-deferred", time.time())
+                raise
+            except Exhausted:
+                raise
             except (Exception, SystemExit) as error:  # noqa: BLE001
                 # One event's crash must not end the drain, the lesson of
                 # aegis-za4f.16 for queued tickets.
