@@ -63,7 +63,8 @@ def test_expired_projection_never_starts_another_watermark_call():
     assert not calls
 
 
-def test_recovery_tokens_cannot_be_reused_for_an_extra_entity_repair(monkeypatch):
+def test_spent_recovery_tokens_do_not_starve_entity_repairs(monkeypatch):
+    """aegis-a5pr: timeouts spend restart tokens; repairs have their own allowance."""
     calls=[]
     def send(request,timeout):
         calls.append(timeout)
@@ -73,9 +74,27 @@ def test_recovery_tokens_cannot_be_reused_for_an_extra_entity_repair(monkeypatch
     budget=dict(remaining=2,deadline=time.monotonic()+90)
     with cache.projection_reads(budget):
         assert cache._watermark('https://example.test',30,send)==('store',10)
-        with pytest.raises(ValueError,match='retry budget'):
-            cache.repair_entities(cache.EntityChanges({'urn:test'},('store',10)))
-    assert len(calls)==2
+        assert budget['remaining']==0
+        cache.repair_entities(cache.EntityChanges({'urn:test'},('store',10)))
+    assert len(calls)==2 and budget['repairs']==cache.REPAIR_ALLOWANCE-1
+
+
+def test_entity_repairs_are_bounded_and_end_as_a_consistency_move():
+    budget=dict(remaining=1,deadline=time.monotonic()+90)
+    change=cache.EntityChanges({'urn:test'},('store',10))
+    with cache.projection_reads(budget):
+        for _ in range(cache.REPAIR_ALLOWANCE):
+            cache.repair_entities(change)
+        with pytest.raises(cache.RepairBudgetExhausted) as raised:
+            cache.repair_entities(change)
+    assert isinstance(raised.value,cache.WatermarkMoved)
+    assert budget['remaining']==1  # repairs never spend restart tokens
+
+
+def test_entity_repairs_still_respect_the_projection_deadline():
+    budget=dict(remaining=2,deadline=time.monotonic()-1)
+    with cache.projection_reads(budget),pytest.raises(ValueError,match='time budget'):
+        cache.repair_entities(cache.EntityChanges({'urn:test'},('store',10)))
 
 
 def test_unreadable_url_error_is_not_a_timeout_retry(monkeypatch):

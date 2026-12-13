@@ -505,7 +505,10 @@ def _retry_owner_projection(function):
                 error = str(changed)
                 timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
                 moved = not timed_out
-                if budget.get("hook") and timed_out:
+                if budget.get("hook") and (timed_out or isinstance(
+                        changed, seeds_read_cache.RepairBudgetExhausted)):
+                    # A store still changing after the repair allowance will
+                    # change under a restart too; the hook reports this read.
                     budget["remaining"] = 0
                 if isinstance(changed, CandidateReadTimeout):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}

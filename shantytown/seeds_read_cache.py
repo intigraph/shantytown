@@ -435,13 +435,25 @@ def projection_pause(budget):
     return True
 
 
+# Entity repairs per projection, separate from its restart/timeout tokens
+# (aegis-a5pr). A repair re-reads only the entities another writer changed
+# while this projection was fencing: one scoped query plus a subset field read
+# against a store that is answering. It is not the full restart the Stop hook
+# forbids (n0wc), and it does not retry a read the store timed out. Sharing the
+# hook's 2 restart tokens left a Stop read exactly ONE repair, and a second
+# concurrent write during a ~1 s roster read marked every plate UNKNOWN.
+# Repairs stay bounded by this count and by the projection's time deadline.
+REPAIR_ALLOWANCE = 4
+
+
 def repair_entities(change):
     scope = _PROJECTION.get()
     budget = scope["budget"]
-    if budget["remaining"] <= 0:
-        raise ValueError("owner projection retry budget reached")
+    left = budget.setdefault("repairs", REPAIR_ALLOWANCE)
+    if left <= 0:
+        raise RepairBudgetExhausted("owner projection repair budget reached")
     projection_timeout(1)
-    budget["remaining"] -= 1
+    budget["repairs"] = left - 1
     # Unchanged entities have been certified through this target. A repair
     # must read fresh fields, never an older shared cache entry. Re-fencing
     # all selected entities catches a second write during the repair itself.
@@ -467,6 +479,11 @@ def direct_reads():
 
 class WatermarkMoved(ValueError):
     """A changed observation; owner membership changes require full restart."""
+
+
+class RepairBudgetExhausted(WatermarkMoved):
+    """The store kept changing under the projection; a consistency outcome,
+    never a store refusal shared with other readers."""
 
 
 class ProjectionInvalidated(WatermarkMoved):
