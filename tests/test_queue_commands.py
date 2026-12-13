@@ -22,8 +22,9 @@ class Native(SdTracker):
         self.writes = []
         self.fail = None
 
-    def queue_rows(self):
-        return self.rows.copy()
+    def queue_rows(self, lanes=('now', 'next')):
+        self.lane_reads = getattr(self, 'lane_reads', []) + [tuple(lanes)]
+        return [row for row in self.rows if row.get('lane') in lanes]
 
     def queue_owner_rows(self, owner):
         return self.rows.copy()
@@ -131,7 +132,7 @@ def test_now_promotion_atomic_quote_and_cap_refusal_preserved(tmp_path):
     assert json.loads(fields['transition_comment'])['quote'] == 'Please do it now.'
 
 
-def _over_cap(*_):
+def _over_cap(*_, **__):
     raise ValueError('live lane cap or candidate budget exceeded')
 
 
@@ -418,3 +419,27 @@ def test_entry_into_now_with_only_a_rank_still_needs_the_quote(tmp_path):
     with pytest.raises(ValueError, match='--quote'):
         work_item.command(args, tracker)
     assert not tracker.writes
+
+
+def _next_over_cap(tracker):
+    tracker.rows += [{'id': f'next-{n}', 'lane': 'next', 'status': 'open'} for n in range(41)]
+
+
+def test_reorder_within_now_reads_now_alone_so_an_over_cap_next_cannot_block_it(tmp_path):
+    """Ruling B live: Next at 41 > 40 refused every reorder before (aegis-336)."""
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank=None, revision=7)
+    tracker.rows.append(vars(tracker.items['test-1']))
+    _next_over_cap(tracker)
+    result = work_item.command(_reorder_args(tmp_path, '3.5'), tracker)
+    assert result['result'] == 'verified' and tracker.lane_reads == [('now',)]
+    assert tracker.writes[0][2]['rank'] == '3.5'
+
+
+def test_entering_now_still_reads_both_lanes_and_refuses_an_over_cap_next(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
+    _next_over_cap(tracker)
+    args = _reorder_args(tmp_path, '1'); args.lane = 'now'
+    args.quote = 'Do this now'; args.requester = 'operator'; args.urgent = True
+    with pytest.raises(ValueError, match='cap'):
+        work_item.command(args, tracker)
+    assert tracker.lane_reads == [('now', 'next')] and not tracker.writes
