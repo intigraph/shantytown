@@ -583,3 +583,35 @@ def test_invalid_review_reserve(tmp_path, value):
     (tmp_path / "shantytown.toml").write_text(f"[ephemeral.pool]\nreserve = {value}\n")
     with pytest.raises(config.ConfigError, match="ephemeral.pool.reserve"):
         config.load(tmp_path)
+
+
+def test_pool_metrics_separate_live_jobs_from_queued_and_unknown(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 5\n[ephemeral.pool]\nreserve = 1\n")
+    eph.set_pool(tmp_path, actor=None, now=NOW, size=4)
+    eph.write(tmp_path, {"name": "eph-task-abcdef", "state": eph.LIVE, "item": "running"})
+    assert "ready_candidates" not in recruit.metrics(tmp_path)
+    fill(tmp_path, [row("held", labels=["hold"]), row("a")])
+    body = recruit.metrics(tmp_path)
+    assert "st_eph_pool_live 1\n" in body
+    assert "st_eph_pool_target 3\n" in body
+    assert "st_eph_pool_ready_candidates 1\n" in body
+    assert 'st_eph_pool_skipped{reason="held"} 1' in body
+    fill(tmp_path, [], pol=policy(max_agents=4))
+    assert "st_eph_pool_ready_candidates 0\n" in recruit.metrics(tmp_path)
+    fill(tmp_path, ValueError(), pol=policy(max_agents=4))
+    body = recruit.metrics(tmp_path)
+    assert "ready_candidates" not in body
+    assert 'st_eph_pool_recruit_total{outcome="queued"} 1' in body
+    assert 'st_eph_pool_recruit_total{outcome="unknown"} 1' in body
+
+
+def test_corrupt_observation_does_not_block_recruitment_or_live_metrics(tmp_path):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
+    eph.ledger_dir(tmp_path).mkdir()
+    (eph.ledger_dir(tmp_path) / "recruit.json").write_text("{")
+    out, _ = fill(tmp_path, [row("a")])
+    assert len(out.queued) == 1
+    body = recruit.metrics(tmp_path)
+    assert "st_eph_pool_live 0" in body
+    assert "UNKNOWN" in body and "ready_candidates" not in body

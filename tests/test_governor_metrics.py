@@ -405,6 +405,7 @@ def test_the_producer_group_reports_what_happened_to_the_other_one():
 
 
 def test_publish_pushes_both_groups_and_bumps_the_counter(tmp_path, monkeypatch):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 4\n")
     monkeypatch.setenv(gm.PUSHGATEWAY_ENV, "http://gw.invalid/")
     sent = []
     monkeypatch.setattr(gm, "_push",
@@ -418,6 +419,7 @@ def test_publish_pushes_both_groups_and_bumps_the_counter(tmp_path, monkeypatch)
     assert rc == gm.OK
     jobs = [job for job, _i, _b in sent]
     assert jobs == [gm.JOB, gm.PRODUCER_JOB]
+    assert "st_eph_pool_target 4" in sent[0][2]
     assert all(inst == "host-a" for _j, inst, _b in sent)
     assert 'st_agents{harness="claude",state="up"} 2' in sent[0][2]
     assert "st_governor_publish_status 0" in sent[1][2]

@@ -623,6 +623,25 @@ agent, and as a stop event every launch read "spawn-queue stopped ...
 re-dispatch spawn-queue". If account admission is busy, the job records the
 refusal reason and the drain stops. Remaining tickets wait for the next drain.
 
+**Pool metrics.** The governor exporter samples `st_eph_pool_live` from the
+ledger and `st_eph_pool_target` from the current size and reserve.
+`st_eph_pool_enabled` is zero when paused, draining or recruitment is disabled.
+The last ranked fill supplies `st_eph_pool_ready_candidates` before the pick
+limit and admission, `st_eph_pool_ready_timestamp_seconds` and
+`st_eph_pool_skipped{reason}`. A skipped or failed ready read omits these
+samples. The exporter never queries the tracker. Check observation age before
+interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
+attempts by outcome (full, held, unknown, queued, refused or empty).
+
+For a 30-minute shortfall alert, use a Prometheus rule with `for: 30m` and
+the expression below. Missing observations cannot prove a healthy interval.
+
+```promql
+(st_eph_pool_live < st_eph_pool_target - 2)
+and (st_eph_pool_enabled == 1)
+and (st_eph_pool_ready_candidates > 0)
+```
+
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads
 the live jobs and the queue once more under the enqueue lock. On 12-12 the pick

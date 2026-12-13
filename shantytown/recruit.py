@@ -15,6 +15,7 @@ brakes; there is no override.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -190,6 +191,62 @@ class Fill:
                 + (f"; skipped {skips}" if skips else ""))
 
 
+def _observations(root):
+    try:
+        return json.loads((eph.ledger_dir(root) / "recruit.json").read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def _observe(root, result, now, outcome, log, candidates=None):
+    """Keep counters across drains. Never strand an enqueued ticket on an exporter error."""
+    from .files import write_json_atomic
+    try:
+        with eph.lock(root):
+            state = _observations(root)
+            totals = state.setdefault("totals", {})
+            totals[outcome] = totals.get(outcome, 0) + 1
+            # A slow tracker read can finish after a newer fill.
+            if now >= state.get("at", 0):
+                state.update(at=now, candidates=candidates, skipped=result.skipped)
+            write_json_atomic(eph.ledger_dir(root) / "recruit.json", state)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        log(f"recruit: metrics UNKNOWN ({type(error).__name__})")
+    return result
+
+
+def metrics(root):
+    """Sample current occupancy separately from the last event-driven ready read."""
+    from .config import load
+    try:
+        pool = eph.pool_state(root)
+        policy = eph.pooled(load(root).ephemeral, pool)
+        if policy.max_agents <= 0:
+            return ""
+        enabled = policy.recruit and not (pool["paused"] or pool["draining"])
+        lines = [f"st_eph_pool_live {len(eph.live(root))}",
+                 f"st_eph_pool_target {target(policy)}",
+                 f"st_eph_pool_enabled {int(enabled)}"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "# ephemeral pool UNKNOWN\n"
+    try:
+        state = _observations(root)
+        observations = ["# TYPE st_eph_pool_recruit_total counter"]
+        for outcome, count in state.get("totals", {}).items():
+            if outcome in ("full", "held", "unknown", "queued", "refused", "empty"):
+                observations.append(f'st_eph_pool_recruit_total{{outcome="{outcome}"}} {int(count)}')
+        if state.get("candidates") is not None:
+            observations.append(f'st_eph_pool_ready_candidates {int(state["candidates"])}')
+            observations.append(f'st_eph_pool_ready_timestamp_seconds {float(state["at"])}')
+            for reason, count in state["skipped"].items():
+                if re.fullmatch("[a-z-]+", reason):
+                    observations.append(f'st_eph_pool_skipped{{reason="{reason}"}} {int(count)}')
+        lines.extend(observations)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        lines.append("# ephemeral recruitment UNKNOWN")
+    return "\n".join(lines) + "\n"
+
+
 def target(policy) -> int:
     """Keep room for review launches even when ranked work is plentiful."""
     return max(0, policy.max_agents - policy.recruit_reserve)
@@ -323,20 +380,21 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     result.free = free_slots(root, policy)
     if result.free <= 0:
         result.reason = "pool full; nothing read"
-        return result
+        return _observe(root, result, now, "full", log)
     if hold := disk_hold():
         result.reason = f"held by the disk floor ({hold}); nothing read"
-        return result
+        return _observe(root, result, now, "held", log)
     try:
         rows = read_ready()
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
-        return result
+        return _observe(root, result, now, "unknown", log)
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority)
-    picks = rank(rows, state)[:PICK_LIMIT]
+    ranked = rank(rows, state)
+    picks = ranked[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
     # while those external reads run. The drain rechecks admission at launch.
@@ -393,7 +451,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
                                     "the queue drain launches it as a task job.")
         except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
             log(f"recruit: {ticket['item']}: item comment NOT written ({type(error).__name__})")
-    return result
+    outcome = "queued" if result.queued else "refused" if refused else "empty"
+    return _observe(root, result, now, outcome, log, len(ranked))
 
 
 # --- Chaski ready-work events (aegis-fh6.1.2) -------------------------------------

@@ -762,6 +762,8 @@ def publish(root, lanes, *, agents=None, now=None, url=None, instance=None,
         body += refill_metrics(root, now)
         from .event_cleanup import metrics as cleanup_metrics
         body += cleanup_metrics(root)
+        from .recruit import metrics as pool_metrics
+        body += pool_metrics(root)
         if not body.strip():
             status = NOTHING_TO_SAY
     except Exception as exc:                     # noqa: BLE001 — see docstring
