@@ -5178,7 +5178,16 @@ def _spawn_release_assignee(a, rec):
     return None
 
 
-def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
+def _spawn_kill_session(panes, session):
+    try:
+        from . import codex_daemon
+        codex_daemon.stop_owned(session.removeprefix("st-"))
+    except Exception:  # noqa: BLE001 — a missing daemon is the goal state
+        pass
+    panes.kill_session(session)
+
+
+def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
@@ -5190,12 +5199,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
     def kill(session):
         if verdict in ("failed", "blocked"):
             _spawn_keep_pane(a, panes, session, name)
-        try:
-            from . import codex_daemon
-            codex_daemon.stop_owned(name)
-        except Exception:  # noqa: BLE001 — a missing daemon is the goal state
-            pass
-        panes.kill_session(session)
+        _spawn_kill_session(panes, session)
 
     def schedule(n):
         if detached:
@@ -5211,6 +5215,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         released = _spawn_release_assignee(a, current)
         return current, [p for p in (lane, released) if p]
+    if rec["state"] == eph.LAUNCHING and not rec.get("shuttle_run"):
+        eph.run_begin(a.root, name)
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
         from . import job_exit
         diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
@@ -5225,7 +5231,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
                                comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
-                               card_of=card_of, is_up=is_up, wake=wake if wake_result else None,
+                               card_of=card_of, is_up=is_up, wake=wake,
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
@@ -6222,9 +6228,6 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             files.root.mkdir(parents=True, exist_ok=True)
             (files.root / f"{rec['name']}.json").write_text(
                 json.dumps(eph.card_for(rec, unattended=unattended), indent=2))
-        # One Shuttle run per job, started once the ledger exists so every path
-        # from here (including a refused launch) ends it (aegis-za4f.19.1).
-        eph.run_begin(a.root, rec["name"])
         card = files.get(rec["name"])
         if not rec.get("uid_binding"):
             try:
@@ -6307,6 +6310,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(f"  refused: {rec['name']} came up but its job was not delivered; "
                   "ended and reported", file=sys.stderr)
             return CANNOT_TELL
+        # A retry owns only a ticket. Starting a workflow before admission
+        # would require signing a failed run for every busy lock.
+        eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
         if ticket is not None:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
@@ -6356,11 +6362,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
     from . import ephemeral as eph
-    _spawn_end(a, rec["name"], "failed", why, "launch requeued",
-               detached=False, drain=False, wake_result=False)
-    if ((eph.read(a.root, rec["name"]) or {}).get("state") != eph.DONE
-            or _panes(a).exists("st-" + rec["name"])):
-        raise eph.Refused("failed launch teardown is unproved; no replacement queued")
+    panes = _panes(a)
+    name = rec["name"]
     priority = a.priority
     if priority is None:
         try:
@@ -6372,7 +6375,9 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
                                  requester=actor, now=time.time())
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
-                            if k not in ("id", "state", "claimed_by", "claimed_at")})
+                            if k not in ("state", "claimed_by", "claimed_at")})
+    replacement["attempts"] = replacement.get("attempts", 0) + 1
+    replacement["last_reason"] = why
     for attr, key in (("_validated_main_red", "main_red_event"),
                       ("_validated_thread", "external_thread")):
         if getattr(a, attr, None) is not None:
@@ -6383,11 +6388,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["no_pr"] = True
     if unverified:
         replacement["submission_retry"] = True
-    with eph.lock(a.root):
-        eph.enqueue(a.root, replacement)
+    eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
+                 requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
-    position = next(n for n, t in enumerate(eph.tickets(a.root), 1) if t["id"] == replacement["id"])
-    print(f"  queued #{position} {replacement['id']}: {req.job} on {req.item} ({why})")
+    print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
     eph.account_slot_released(a.root)
     return OK
 
@@ -7127,7 +7131,8 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         named = set(ctx.get("_items", ()))
         state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
                                      pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
-                                     forgejo=forgejo, forge_token=token)
+                                     forgejo=forgejo, forge_token=token,
+                                     max_priority=policy.recruit_max_priority)
         registry = FilesRegistry(Path(a.root) / "crew")
         panes = _panes(a)
         stopped = {card.name for card in registry.all().exact()
