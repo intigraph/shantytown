@@ -56,7 +56,8 @@ def request(native, listener, *, envelope=None, raw=False):
     worker = threading.Thread(target=send)
     worker.start()
     try:
-        result = receiver.launch_once(listener, args=native.args, timeout=1, **native.kwargs)
+        # The product's default budget: it covers the launch, not just the I/O.
+        result = receiver.launch_once(listener, args=native.args, timeout=5, **native.kwargs)
     finally:
         worker.join(2)
         assert not worker.is_alive()

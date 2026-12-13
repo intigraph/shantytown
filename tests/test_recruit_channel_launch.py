@@ -15,7 +15,14 @@ from shantytown.actor_identity import IdentityError
 from test_recruit_launch import native, ctx, private_store  # noqa: F401
 
 
-def exchange(native, monkeypatch, *, envelope=None, timeout=1):
+# Success paths use the product's default budget. The budget covers the read,
+# the launch (a real store write and spawn) and the reply, so a tighter test
+# budget turned a loaded runner into DeliveryUnknown. Expiry tests pass their own
+# short budget together with an injected delay, so they stay deterministic.
+HAPPY_BUDGET = 5
+
+
+def exchange(native, monkeypatch, *, envelope=None, timeout=HAPPY_BUDGET):
     monkeypatch.setattr(channel, '_peer_uid', lambda _: native.pin.uid)
     sender, receiver = socket.socketpair()
     observed = []
