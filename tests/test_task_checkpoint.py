@@ -800,3 +800,47 @@ def test_a_foreign_or_missing_receipt_is_never_adopted(source, monkeypatch, faul
                          'verified': True, 'pr': None, 'branch_only': True})
     assert checkpoint.publish(rec, head, api=lambda *a, **k: {}, verdict=None)['pr'] is None
     assert pushed == [head]
+
+
+def test_branch_checkpoint_pushes_only_the_scanned_commit(source, monkeypatch):
+    """aegis-b3d9 review: a commit made during the scan never reaches the branch."""
+    from shantytown import publication_text
+    _, ws, rec = source
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    git(ws, 'fetch', '-q', 'origin')
+    (ws / 'module.py').write_text('scanned\n')
+    git(ws, 'commit', '-qam', 'fix(module): scanned change')
+    scanned = git(ws, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(checkpoint.preflight, 'verify_origin', lambda *a: None)
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+
+    def scan_then_advance(read, base, head, **kwargs):
+        assert head == scanned
+        (ws / 'module.py').write_text('unscanned\n')
+        git(ws, 'commit', '-qam', 'fix(module): made after the scan')
+    monkeypatch.setattr(publication_text, 'commits', scan_then_advance)
+    newer = None
+    try:
+        receipt = checkpoint.push_branch(rec, scanned, api=None)
+    finally:
+        newer = git(ws, 'rev-parse', 'HEAD')
+    assert newer != scanned
+    assert receipt['head'] == scanned
+    pushed = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', f"refs/heads/wt/{rec['name']}"],
+                            capture_output=True, text=True).stdout.strip()
+    assert pushed == scanned
+    contains = subprocess.run(['git', '--git-dir', str(remote), 'cat-file', '-e', newer],
+                              capture_output=True)
+    assert contains.returncode != 0
+
+
+def test_stranded_push_refuses_an_expected_commit_it_cannot_resolve(source):
+    _, ws, rec = source
+    (ws / 'module.py').write_text('work\n')
+    git(ws, 'commit', '-qam', 'fix(module): work')
+    note = eph.push_stranded_work(rec, base='main', expected='f' * 40)
+    assert 'NOT pushed' in note and not rec.get('publication')

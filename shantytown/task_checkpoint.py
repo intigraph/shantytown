@@ -226,7 +226,9 @@ def push_branch(rec, head, *, api, git=eph._git):
                                  item_exists=publication_text.item_checker(), public=public)
     except (preflight.Refused, publication_text.Refused) as error:
         raise eph.Refused(str(error)) from None
-    note = eph.push_stranded_work(rec, git=git)
+    # Push exactly the scanned commit, never HEAD (aegis-b3d9 review): a commit
+    # made after the scan must not reach the public branch.
+    note = eph.push_stranded_work(rec, git=git, expected=head)
     pushed = rec.get('publication') or {}
     if pushed.get('verified') is not True or pushed.get('head') != head:
         raise eph.Refused(note or 'branch push unverified; inspect before retrying')

@@ -4039,13 +4039,18 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     return ahead.returncode != 0 or ahead.stdout.strip() not in ("0", "")
 
 
-def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None) -> str:
+def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None,
+                       expected: str | None = None) -> str:
     """Source jobs ending blocked/failed recover committed work before reporting.
 
     PR triage uses its existing publication lease. A task pushes its own branch so
     work is never local-only (aegis-za4f.15: two jobs ended BLOCKED with their
     commits unpushed behind a failed `st repo pr`). Returns a one-line note for
-    the report, or "" when there is nothing to push. Never force, never main."""
+    the report, or "" when there is nothing to push. Never force, never main.
+
+    ``expected`` is a commit the caller already scanned (aegis-b3d9). When given,
+    exactly that commit is pushed and HEAD is never re-read, so a commit made
+    after the caller's scan cannot reach the public branch."""
     if rec.get("job") == "triage":
         return _publish_stranded_triage(rec, git=git, gh=gh)
     ws, name = rec.get("workspace"), rec.get("name")
@@ -4057,13 +4062,18 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
         current = git("-C", ws, "symbolic-ref", "--quiet", "--short", "HEAD")
         if current.returncode or current.stdout.strip() != branch:
             return f"branch NOT pushed: worktree is not on {branch}"
-        ahead = git("-C", ws, "rev-list", "--count", f"{base}..HEAD")
+        if expected is not None and not _SHA.fullmatch(expected):
+            return f"branch {branch} NOT pushed: expected commit unverified"
+        tip = expected or "HEAD"
+        ahead = git("-C", ws, "rev-list", "--count", f"{base}..{tip}")
         if ahead.returncode == 0 and ahead.stdout.strip() == "0":
             return ""
-        head = git("-C", ws, "rev-parse", "HEAD")
+        head = git("-C", ws, "rev-parse", "--verify", f"{tip}^{{commit}}")
         if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
             return f"branch {branch} NOT pushed: local HEAD unverified"
         sha = head.stdout.strip()
+        if expected is not None and sha != expected:
+            return f"branch {branch} NOT pushed: expected commit unverified"
         def run(checkout, *args):
             result = git("-C", str(checkout), *args)
             return result.returncode, result.stdout
