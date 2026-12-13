@@ -119,6 +119,22 @@ def test_dry_run_never_calls_effect_or_readback():
     assert f.calls == []
 
 
+def test_malformed_operator_policy_never_arms(tmp_path, monkeypatch, _neutral_operator_policy):
+    from shantytown import cli, config, operator_policy
+    monkeypatch.setattr(operator_policy, "current", _neutral_operator_policy)
+    monkeypatch.setattr(cli, "_default_root", lambda: tmp_path)
+    assert Forge().arm(review_mode="none")[0] == "auto-merge"
+    path = config.config_path(tmp_path)
+    path.write_text('[operator]\nquipu_repo = "o/n"\n')
+    assert operator_policy.current().quipu_repo == "o/n"
+    path.write_text('[operator]\nquipu_repo = "o/n"\ninvalid')
+    assert operator_policy.current() == config.OperatorPolicy()
+    f = Forge()
+    with pytest.raises(eph.Refused, match="classifier policy"):
+        f.arm(review_mode="none")
+    assert f.calls == []
+
+
 @pytest.mark.parametrize('repo', ['intigraph/quipu', 'legacy-owner/quipu'])
 @pytest.mark.parametrize('path', ['scripts/ci/change-class.py', 'ci/change-classes.yml'])
 @pytest.mark.parametrize('rename', [False, True])
@@ -126,7 +142,7 @@ def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(r
     # A renamed repository is recognised through the deployment's
     # [operator] repository_aliases, never a name built into source.
     from shantytown import config, operator_policy
-    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy(
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None, *, strict=False: config.OperatorPolicy(
         repository_aliases=(('legacy-owner/quipu', 'intigraph/quipu'),)))
     f = Forge(); f.info.update(changed_files=1)
     f.info['base']['sha'] = 'b'*40

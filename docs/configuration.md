@@ -290,6 +290,11 @@ notification; the tap reconciles on its own schedule).
 (`<PREFIX> ASK NOT STARTED ...`). A deployment that already uses other
 spellings sets them here, never in source. Unknown keys are refused.
 
+The unblocked-event consumer checks ASK labels case-insensitively before
+reopening an item. If configuration fails to load, the consumer retries on
+the next pass and auto-merge refuses to arm because it cannot verify the
+protected repository or its aliases. An absent file uses the defaults.
+
 ## Gate backstop recipients (`[escalation]`)
 
 The gate backstop sends stalled-gate notices and an operator ask that has not been

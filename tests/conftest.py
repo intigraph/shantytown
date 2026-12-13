@@ -517,4 +517,6 @@ def _neutral_operator_policy(monkeypatch):
     """Tests see the neutral [operator] defaults, never this host's deployment
     config. A test that needs another policy sets its own."""
     from shantytown import config, operator_policy
-    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy())
+    real_current = operator_policy.current
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None, *, strict=False: config.OperatorPolicy())
+    return real_current

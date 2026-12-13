@@ -54,22 +54,20 @@ def test_configured_operator_drives_matchers(monkeypatch):
     assert gate_backstop.operator_ask(notes.replace("av_", "operator_")) is None
 
 
-def test_accessor_reads_the_deployment_file(tmp_path, monkeypatch):
-    import importlib
+def test_accessor_reads_the_deployment_file(tmp_path, _neutral_operator_policy):
     import os
-    from shantytown import operator_policy
-    real = importlib.reload(operator_policy)   # undo the conftest pin for this test
+    current = _neutral_operator_policy
     path = config.config_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('[operator]\nname = "avery"\n')
-    assert real.current(tmp_path).name == "avery"
+    assert current(tmp_path).name == "avery"
     replacement = tmp_path / "replacement"
     replacement.write_text('[operator]\nname = "blair"\n')
     stamp = path.stat().st_mtime_ns
     os.utime(replacement, ns=(stamp, stamp))
     replacement.replace(path)
-    assert real.current(tmp_path).name == "blair"
-    assert real.current(tmp_path / "absent").name == "operator"
+    assert current(tmp_path).name == "blair"
+    assert current(tmp_path / "absent").name == "operator"
 
 
 def test_independent_operator_settings(tmp_path, monkeypatch):
@@ -81,7 +79,7 @@ decision_label = "pending-choice"
 quipu_repo = "example/graph"
 desirepath_repo = "example/signal"
 ''').operator
-    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    monkeypatch.setattr(operator_policy, "current", lambda *, strict=False: policy)
     assert ask_visibility.is_ask({"title": "ASK Duty Manager: review"})
     assert ask_visibility.is_ask({"labels": ["pending-choice"]})
     assert ask_visibility.is_ask({"labels": ["needs-review"]})

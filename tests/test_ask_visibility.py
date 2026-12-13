@@ -119,7 +119,7 @@ def test_existing_deferred_cannot_gain_ask_class_without_reopening(change):
     refuse_deferral(before, {'labels': ['technical']})
 
 
-def test_decision_stiwi_is_ask_and_producer_label_update_refuses_before_write():
+def test_decision_operator_is_ask_and_producer_label_update_refuses_before_write():
     assert is_ask({'labels': ['decision-operator']})
     tracker = Mock()
     tracker.get.return_value = WorkItem('lab-1', title='Technical control', status='deferred')

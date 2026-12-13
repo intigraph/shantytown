@@ -21,7 +21,7 @@ G = 'https://example.test/graph'
 GRAPHS = (G, G + '#seeds-ephemeral')
 PROOF = StoreProof('--quipu', None, 'https://example.test', 'test', G)
 NOTES = (None, '', 'repo: x', 'operator_quote: why', 'resume_when: closed:x',
-         'operator_quote: a\nresume_when: closed:y', 'Steve_Quote: not a marker')
+         'operator_quote: a\nresume_when: closed:y', 'Operator_Quote: not a marker')
 STATUSES = ('open', 'blocked', 'in_progress', 'deferred', 'closed')
 
 

@@ -67,6 +67,31 @@ def test_a_stale_blocked_status_is_CORRECTED_and_the_firing_cited(tmp_path):
     assert "blocked -> open" in w.msgs[0]
 
 
+def test_configured_human_hold_survives_last_dependency_closing(tmp_path, monkeypatch,
+                                                                _neutral_operator_policy):
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, "current", _neutral_operator_policy)
+    path = config.config_path(tmp_path)
+    path.write_text('[operator]\ndecision_label = "signoff"\nneeds_label = "approval"\n')
+    w = _World({"human": _bead("blocked", _dep("x", "closed"), labels=["SIGNOFF"]),
+                "technical": _bead("blocked", _dep("x", "closed"), labels=["blocked:bead"])},
+               [_firing(1, "human"), _firing(2, "technical")])
+    assert w.consumer(tmp_path).sweep() == [("human", "held"), ("technical", "corrected")]
+    assert w.reopened == ["technical"]
+
+
+def test_unreadable_policy_retries_before_reopening(tmp_path, monkeypatch, _neutral_operator_policy):
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, "current", _neutral_operator_policy)
+    path = config.config_path(tmp_path)
+    path.write_text("[operator")
+    w = _World({"b": _bead("blocked", _dep("x", "closed"))}, [_firing(1, "b")])
+    assert w.consumer(tmp_path).sweep() == []
+    assert w.reopened == []
+    path.write_text("[operator]\n")
+    assert w.consumer(tmp_path).sweep() == [("b", "corrected")]
+
+
 def test_a_deferral_or_external_label_is_HELD_never_lifted(tmp_path):
     """The DeferralAlerter rule survives: nothing here un-defers."""
     w = _World({"d": _bead("deferred", defer_until="2026-10-03T14:00:00Z"),

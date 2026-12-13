@@ -125,10 +125,16 @@ Declare `repo: NAME` and/or `epic: ID` on separate notes lines. Different or unk
 For an original operator ask, retain these notes using the normal exact item notes update:
 
 ```text
-steve_quote: Exact requested work
-steve_source: Original request reference
-steve_ask_at: 2026-10-05T12:00:00Z
+operator_quote: Exact requested work
+operator_source: Original request reference
+operator_ask_at: 2026-10-05T12:00:00Z
 ```
+
+These fields use the default `operator` prefix. Set `notes_prefix` in the
+`[operator]` table of `shantytown.toml` to change all three together. For
+example, `notes_prefix = "duty"` selects `duty_quote`, `duty_source` and
+`duty_ask_at`. When omitted, the prefix follows `name` with hyphens changed
+to underscores.
 
 Use the original full UTC timestamp, never the item's creation/modification date. Optional `work_started_at: ...Z` records actual work start; an `in_progress` item also counts as started. After 72 hours without work the existing tend pass delivers one event to Sattler, then Hammond on the next still-unstarted pass. Failed deliveries stay pending. A quote without complete time/source gets one provenance-UNKNOWN notice to Sattler, without an age claim. Historical unannotated prose is not a registered ask; preserve and annotate its original provenance to track it.
 
