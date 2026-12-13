@@ -336,7 +336,7 @@ def _command(args, tracker):
     queue_comment = None
     if 'lane' in fields or 'rank' in fields:
         from .sd import SdTracker
-        from .queue_policy import promotion, validate, setting
+        from .queue_policy import promotion, require_lane_room, validate, setting
         from .protocols import rank_order
         if not isinstance(tracker, SdTracker):
             raise ValueError('lane/rank transition requires native Seeds CAS; no fallback')
@@ -353,6 +353,8 @@ def _command(args, tracker):
                 displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')
+            if item.lane != 'now':
+                require_lane_room(rows, 'now')
         expected_revision = item.revision if expected_revision is None else expected_revision
     if owner and ("assignee" in fields or "status" in fields):
         current = exact(tracker, item.id)
