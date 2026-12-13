@@ -401,3 +401,28 @@ def test_unresolvable_harness_keeps_the_hint(tmp_path, monkeypatch):
         raise harness.UnknownHarness("unresolvable")
     monkeypatch.setattr(harness, "name_for", broken)
     assert ch.policy(tmp_path, card)[0].window == 1000
+
+
+@pytest.mark.parametrize("harness,expected", [("codex", 258400), ("claude", 1000000)])
+def test_ephemeral_card_reads_its_harness_window_without_an_agent_table(
+        tmp_path, harness, expected):
+    # An ephemeral job is named at launch, so no deployment can list it in
+    # context_by_agent ahead of time. Before the harness table, a Codex job
+    # read against the Claude-sized fleet window until the next config apply.
+    from shantytown import ephemeral
+    from shantytown.files import FilesRegistry
+    (tmp_path / "shantytown.toml").write_text(
+        '[session_budget]\ncontext_window = 1000000\n'
+        '[session_budget.context_by_harness.codex]\ncontext_window = 258400\n')
+    rec = {"name": "eph-task-x-1", "administrator": "lead", "harness": harness,
+           "workspace": str(tmp_path)}
+    cards = tmp_path / "agents"
+    cards.mkdir()
+    (cards / "eph-task-x-1.json").write_text(
+        json.dumps(ephemeral.card_for(rec, unattended=True)))
+    card = FilesRegistry(cards).get("eph-task-x-1")
+    assert ch.policy(tmp_path, card)[0].window == expected
+    # The same card without the harness table falls back to the fleet window:
+    # the harness declaration, not the card, is what moves Codex to 258400.
+    (tmp_path / "shantytown.toml").write_text('[session_budget]\ncontext_window = 1000000\n')
+    assert ch.policy(tmp_path, card)[0].window == 1000000
