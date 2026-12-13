@@ -944,3 +944,38 @@ def test_the_pass_fetch_prunes_a_branch_deleted_upstream(repo, tmp_path):
     assert git('-C', tree, 'branch', '-r', '--contains', 'HEAD')  # stale copy
     with c.one_fetch_per_repository():
         assert c.tree_refusal(tree) == 'HEAD not backed by a fetched remote'
+
+
+@pytest.mark.parametrize('work, refused', [
+    (None, False),
+    ('untracked', True),
+    ('dirty', True),
+    ('untracked-beside-ignored', True),
+])
+def test_tree_status_refuses_work_without_listing_ignored_files(repo, work, refused):
+    """Listing every ignored file (`--ignored`) cost ~2s per ended tree with a
+    .venv, twice per removal, and never changed the answer: only tracked
+    changes and untracked files refuse. The check must still say no to those."""
+    root, primary, tree = repo
+    (tree / 'build').mkdir()
+    for i in range(50):
+        (tree / 'build' / f'out-{i}').write_text('ignored\n')
+    if work == 'untracked':
+        (tree / 'new-work').write_text('valuable\n')
+    elif work == 'dirty':
+        (tree / 'source').write_text('valuable\n')
+    elif work == 'untracked-beside-ignored':
+        (tree / 'build' / 'nested').mkdir()
+        (tree / 'notes').mkdir()
+        (tree / 'notes' / 'keep').write_text('valuable\n')
+    statuses = []
+
+    def run(*args):
+        if 'status' in args:
+            statuses.append(args)
+        return c.git(*args)
+    reason = c.tree_refusal(tree, run)
+    assert (reason == 'dirty or untracked work, or unreadable status') is refused
+    if not refused:
+        assert reason == ''
+    assert statuses and all('--ignored' not in a for a in statuses)
