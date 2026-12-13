@@ -4475,19 +4475,23 @@ def _spawn_item_context(a, item) -> str:
 def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
-    from .task_publication import linked_pr
+    from . import ephemeral as eph
+    from .task_publication import linked_pr, pr_exclusion, pr_links
     from .work_item import _comments, _comment_body
     snapshot = getattr(a, "_spawn_item_snapshot", None)
     if req.job != "task" or not req.repo or req.pr is not None or snapshot is None:
         return req, None
-    texts = [brief, str(getattr(snapshot, "description", "") or ""),
-             str(getattr(snapshot, "notes", "") or "")]
+    description = str(getattr(snapshot, "description", "") or "")
+    notes = str(getattr(snapshot, "notes", "") or "")
+    labelled = [("the brief", brief), ("the description", description), ("the notes", notes)]
+    texts = [brief, description, notes]
     try:
         rows = _comments(_tracker(a), req.item)
         bodies = [_comment_body(row) for row in rows]
         if any(body is None for body in bodies):
             raise ValueError("malformed comment")
         texts.extend(bodies)
+        labelled.extend((f"comment {i}", body) for i, body in enumerate(bodies, 1))
     except Exception:
         # An advisory store failure does not stop ordinary source work. Do not
         # promote a partial snapshot to an implicit publication capability.
@@ -4502,8 +4506,22 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host)
     if number is None:
         return req, None
+    sources = [label for label, text in labelled if number in pr_links(req.repo, text, host)]
+    # What the job is told to do NOW: the description, the notes and the newest
+    # comment (a relaunch brief). An old job-result comment linking the PR is
+    # exactly what bound two watch jobs to a PR they were told to leave alone.
+    current = [("the description", description), ("the notes", notes)]
+    if len(labelled) > 3:
+        current.append(labelled[-1])
+    for where, text in current:
+        phrase = pr_exclusion(text)
+        if phrase:
+            raise eph.Refused(
+                f"{where} excludes PR work ({phrase!r}) but the item links open PR "
+                f"{req.repo}#{number} ({', '.join(sources)}); nothing was launched. Pass --no-pr "
+                f"to work without it, or --pr {number} to bind that PR deliberately")
     return replace(req, pr=number), {"source": "item-description-comments-brief", "pr": number,
-                                    "repo": req.repo}
+                                    "repo": req.repo, "sources": sources}
 
 
 def _spawn_item_work_request(a, item) -> dict | None:
