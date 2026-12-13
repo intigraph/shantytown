@@ -151,7 +151,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in verified comments on the job item, and sends one keyed `ephemeral-result` event with an item and comment pointer. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -297,11 +297,14 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
 
 The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
 
-Each ending posts the full report, exit observation and publication receipts
-as a verified comment on the job item.
-Bodies over 16,000 UTF-8 bytes split into numbered comments within that limit.
-The stop event carries a bounded pointer naming the item and comment positions.
-No child item is created; existing evidence children remain retained data.
+Each ending creates one child of the job item, already closed so it never
+enters the ready queue. Its description holds the full report, exit observation
+and publication receipts. After verifying the closed status and full description,
+the controller posts one parent comment of at most 600 characters with the verdict,
+available PR and SHA, and child ID. The stop event points to the same child.
+The files and Seeds trackers support this operation. Seeds requires atomic
+`sd create --status closed --close-reason ...`. Unsupported trackers leave
+delivery UNKNOWN without creating open work.
 The ledger records the write before sending it; repeated endings reuse its
 receipt, and uncertain writes remain UNKNOWN without automatic resend.
 Teardown still runs;
@@ -862,8 +865,11 @@ tree gets the same sync-then-delete rule as any other ended tree.
 retention has passed. It retries each tree at most once an hour and handles at
 most eight trees per pass, least recently tried first, so trees that stay held
 go to the back instead of taking every pass. When free space is below the floor
-plus 20G, the tend pass also reaps every ended job's storage through the same
+plus 20G, the tend pass also reaps ended jobs' storage through the same
 cleanup: trees on the pressured filesystem first, then least recently tried.
+Under pressure it skips a tree whose last reap, within the hour, freed 0 bytes
+and keeps trees with no receipt or a positive recovery eligible. Hourly and
+pressure cleanup share a limit of 16 attempts and 60 seconds per pass.
 Below the floor, a spawn and each drain claim do the same; above it they skip
 the reap entirely. Build output goes,
 synced trees are removed, trees holding unsynced work stay, and a tree inside
@@ -2407,6 +2413,14 @@ so failed provisioning also leaves a cleanup receipt. Reap additionally scans
 configured worktree storage and the workspace roots for ephemeral job trees,
 including completed jobs with no checkout or teardown entries. `--reap --dry-run`
 reports these as orphan worktrees without removing them or changing the ledger.
+A dry run checks the full inventory. A regular pass retries kept trees at most
+once an hour, starting with untried trees and then the least recently tried.
+It starts at most 32 checks and starts none after 30 seconds under the ledger
+lock. The rest wait for a later pass, and the reap prints
+`job worktrees: N kept tree(s) deferred to a later pass`. Attempt times are
+kept in `cleanup/worktree-sweep.json` under the st root. They are written once per
+pass, never by a dry run, and an unreadable file makes all trees eligible.
+Live or bound jobs are never deferred.
 
 Removal requires a completed ledger record, absent pane and crew card, the
 expected job branch and registered Git source, no source changes,

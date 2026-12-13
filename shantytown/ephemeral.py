@@ -417,6 +417,9 @@ class Request:
     request_id: str | None = None    # merge: chaski's work request id, for lane release
     forge: str = "github"
     track: str | None = None         # work track for share routing (aegis-fye); None = roadmap
+    # Attribution of a Chaski-started job, {"requester": "chaski", "source":
+    # "chaski:<condition>"}; None for a hand spawn. It grants nothing.
+    recruit: dict | None = None
 
 
 def validate(req: Request) -> None:
@@ -439,6 +442,13 @@ def validate(req: Request) -> None:
                       "or route it through an item carrying chaski's work request")
     if req.request_id is not None and not re.fullmatch(r"[0-9a-f]{64}", req.request_id):
         raise Refused("request_id must be chaski's 64-hex work request id")
+    if req.recruit is not None and not (
+            isinstance(req.recruit, dict) and set(req.recruit) == {"requester", "source"}
+            and req.recruit["requester"] == "chaski"
+            and isinstance(req.recruit["source"], str)
+            and re.fullmatch(r"chaski:[a-z][a-z-]{0,40}", req.recruit["source"])
+            and req.request_id is not None):
+        raise Refused("recruit must be chaski attribution with the triggering event's request_id")
     if req.track is not None and req.track not in TRACKS:
         raise Refused(f"unknown track {req.track!r}; one of {', '.join(TRACKS)}")
 
@@ -687,6 +697,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if req.recruit is not None:
+        record["recruit"] = dict(req.recruit)
 
     if req.job == "triage":
         previous = [j for j in records(root) if j.get("job") == "triage"
@@ -4445,10 +4457,25 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
             break
         if rec["name"] in swept or not _ended_trees(rec):
             continue
+        if _fruitless_recently(rec, now):
+            continue
         out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
         if pressured() is None:
             break
     return out
+
+
+def _fruitless_recently(rec: dict, now: float) -> bool:
+    """Its last reap freed nothing, within SWEEP_INTERVAL_S: skip it under pressure.
+
+    Retrying held trees on every pass can exhaust the pressure batch before
+    reaching a tree that could free space. Missing receipts remain eligible."""
+    reaps = rec.get("reaps") or []
+    last = reaps[-1] if reaps and isinstance(reaps[-1], dict) else None
+    if last is None or last.get("bytes") != 0:
+        return False
+    at = last.get("at")
+    return isinstance(at, (int, float)) and 0 <= now - at < SWEEP_INTERVAL_S
 
 
 def _device(path) -> int | None:

@@ -4,7 +4,10 @@ A successful crew cycle and an ephemeral completion invoke cleanup for that
 agent's declared worktrees. There is no cleanup timer. Primary crew checkouts
 are retained. A linked worktree is removed through Git only after a successful
 fetch, remote reachability of HEAD, an empty stash and status containing only
-ignored paths. Locked, dirty, unpushed, untracked or in-use work is retained.
+ignored paths. The fetch is `git fetch --prune --all`. Inside a `st fleet tend`
+or `st agent spawn --reap` pass it runs once per repository (the worktrees'
+common Git directory) and every tree of that repository reuses the result, a
+failure included; outside a pass every cleanup fetches for itself. Locked, dirty, unpushed, untracked or in-use work is retained.
 Git state is checked again immediately before removal. Branch refs are retained.
 
 Wholly ignored `target`, `node_modules`, `.venv`, `__pycache__`, `dist` and `build`

@@ -1050,3 +1050,62 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
     assert len(calls) == want
     if want:
         assert calls == [True, False]     # the notice pass runs before any spawn (aegis-fh6.6)
+
+
+# --- fh6 attribution: requester chaski, source chaski:<condition>, request_id --
+
+CHASKI_CI_RED = {"requester": "chaski", "source": "chaski:pr-ci-red"}
+
+
+def test_a_ci_red_job_records_chaski_attribution_and_its_event(store, tmp_path):
+    root, _panes, launched = store
+    ev = _ev(reason="ci-red")
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.OK
+    (rec,) = eph.records(root)
+    assert rec["recruit"] == CHASKI_CI_RED and rec["request_id"] == ev["event_id"]
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("job,reason", [("task", "changes-requested")])
+def test_other_pr_jobs_and_hand_spawns_carry_no_source(store, tmp_path, job, reason):
+    root, _panes, _launched = store
+    events = _write(tmp_path / "ev.jsonl", _ev(job=job, reason=reason))
+    assert _st(root, "--drain-events", str(events)) == cli.OK
+    (rec,) = eph.records(root)
+    assert "recruit" not in rec and rec["request_id"] is None
+    assert pe.recruit_source(_ev(reason="ci-red")) == "chaski:pr-ci-red"
+    assert pe.recruit_source(_ev(reason="ci-red", forge="forgejo")) == "chaski:pr-ci-red"
+
+
+def test_a_queued_ci_red_ticket_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch):
+    root, _panes, launched = store                       # max_agents = 1
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: "open")  # file tracker has none
+    first, second = _ev(item="it-1", pr=7, reason="ci-red"), _ev(item="it-2", pr=8, reason="ci-red")
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", first, second))) == cli.OK
+    (ticket,) = eph.tickets(root)
+    assert ticket["recruit"] == CHASKI_CI_RED and ticket["request_id"] == second["event_id"]
+    assert ticket["requester"] != "chaski"               # the launch requester is unchanged
+    (rec,) = eph.records(root)
+    rec["state"] = eph.DONE
+    eph.write(root, rec)
+    assert _st(root, "--drain") == cli.OK
+    (active,) = eph.live(root)
+    assert active["recruit"] == CHASKI_CI_RED and active["request_id"] == second["event_id"]
+    active["state"] = eph.DONE
+    eph.write(root, active)
+    assert _st(root, "--retry", active["name"]) == cli.OK
+    (again,) = eph.live(root)
+    assert again["recruit"] == CHASKI_CI_RED and again["request_id"] == second["event_id"]
+
+
+@pytest.mark.parametrize("recruit,request_id", [
+    ({"requester": "chaski", "source": "chaski:pr-ci-red"}, None),
+    ({"requester": "pool", "source": "chaski:pr-ci-red"}, "a" * 64),
+    ({"requester": "chaski", "source": "pr-ci-red"}, "a" * 64),
+    ({"requester": "chaski", "source": "chaski:pr-ci-red", "x": 1}, "a" * 64),
+])
+def test_malformed_attribution_is_refused(recruit, request_id):
+    with pytest.raises(eph.Refused, match="recruit"):
+        eph.validate(eph.Request(job="task", item="it-1", repo="o/n", recruit=recruit,
+                                 request_id=request_id))

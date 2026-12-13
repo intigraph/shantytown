@@ -868,3 +868,79 @@ def test_a_long_hold_is_recorded_and_a_short_one_is_not(tmp_path, monkeypatch):
         time.sleep(0.1)
     row = json.loads((tmp_path / 'holds.jsonl').read_text())
     assert row['pid'] == os.getpid() and row['seconds'] >= 0.1 and row['command']
+
+
+def _counting(calls):
+    def run(*args):
+        if 'fetch' in args:
+            calls.append(Path(args[1]))
+        return c.git(*args)
+    return run
+
+
+def test_one_fetch_per_repository_inside_a_reap_pass(repo):
+    """~900 job trees over a handful of repositories each fetched,
+    and twice per tend pass. Inside the pass scope a repository fetches once,
+    whichever walk asks first; outside it every call still fetches."""
+    root, primary, tree = repo
+    other = tree.with_name('worker-2')
+    git('-C', primary, 'worktree', 'add', '-b', 'worker-2', other)
+    calls = []
+    run = _counting(calls)
+    with c.one_fetch_per_repository():
+        assert c.fetch_repository(tree, run).returncode == 0
+        assert c.fetch_repository(other, run).returncode == 0
+        assert c.tree_refusal(other, run) == ''   # the cleanup walk reuses it
+        assert c.tree_refusal(tree, run) == ''
+    assert calls == [tree]
+    calls.clear()
+    c.fetch_repository(tree, run)
+    c.fetch_repository(other, run)
+    assert calls == [tree, other]
+
+
+def test_a_second_repository_still_fetches_inside_the_scope(repo, tmp_path):
+    root, primary, tree = repo
+    remote2 = tmp_path / 'remote2.git'
+    git('init', '--bare', remote2)
+    second = tmp_path / 'second'
+    git('clone', remote2, second)
+    calls = []
+    run = _counting(calls)
+    with c.one_fetch_per_repository():
+        c.fetch_repository(tree, run)
+        c.fetch_repository(second, run)
+        c.fetch_repository(tree, run)
+    assert calls == [tree, second]
+
+
+def test_a_failed_fetch_refuses_every_tree_of_that_repository_in_the_pass(repo):
+    from types import SimpleNamespace
+    root, primary, tree = repo
+    other = tree.with_name('worker-2')
+    git('-C', primary, 'worktree', 'add', '-b', 'worker-2', other)
+    calls = []
+
+    def offline(*args):
+        if 'fetch' in args:
+            calls.append(args)
+            return SimpleNamespace(returncode=1, stdout='', stderr='offline')
+        return c.git(*args)
+    with c.one_fetch_per_repository():
+        assert c.tree_refusal(tree, offline) == 'remote refresh failed'
+        assert c.tree_refusal(other, offline) == 'remote refresh failed'
+    assert len(calls) == 1
+
+
+def test_the_pass_fetch_prunes_a_branch_deleted_upstream(repo, tmp_path):
+    """A deleted upstream branch must not keep backing a tree's commits."""
+    root, primary, tree = repo
+    (tree / 'source').write_text('pushed then deleted\n')
+    git('-C', tree, 'commit', '-am', 'work')
+    git('-C', tree, 'push', 'origin', 'worker')
+    elsewhere = tmp_path / 'elsewhere'
+    git('clone', primary / '..' / 'remote.git', elsewhere)
+    git('-C', elsewhere, 'push', 'origin', '--delete', 'worker')
+    assert git('-C', tree, 'branch', '-r', '--contains', 'HEAD')  # stale copy
+    with c.one_fetch_per_repository():
+        assert c.tree_refusal(tree) == 'HEAD not backed by a fetched remote'
