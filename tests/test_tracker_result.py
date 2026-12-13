@@ -132,22 +132,20 @@ class ClearAssigneeTracker(SdTracker):
         self.writes = 0
         self.reads = 0
 
-    def get(self, item):
-        self.reads += 1
-        assert item == self.item.id
-        if self.writes and self.failure == "readback":
-            raise TimeoutError("readback unavailable")
-        if self.writes and self.failure == "stale-status":
-            from dataclasses import replace
-            return replace(self.item, status="in_progress")
-        if self.writes and self.failure == "missing-assignee":
-            from types import SimpleNamespace
-            return SimpleNamespace(id=item, status="open")
-        return self.item
-
     def _bd_for(self, item, *command):
-        from dataclasses import replace
+        from dataclasses import asdict, replace
         assert item == self.item.id
+        if command == ("show", item, "--json"):
+            self.reads += 1
+            row = asdict(self.item)
+            if self.writes:
+                if self.failure == "readback":
+                    raise TimeoutError("readback unavailable")
+                if self.failure == "stale-status":
+                    row["status"] = "in_progress"
+                if self.failure == "missing-assignee":
+                    del row["assignee"]
+            return subprocess.CompletedProcess(command, 0, json.dumps(row), "")
         assert command == ("update", item, "--status=open", "--if-revision=50", "--assignee=", "--json")
         self.writes += 1
         self.item = replace(self.item, status="open", assignee=self.observed, revision=51)

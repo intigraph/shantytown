@@ -251,7 +251,9 @@ def _command(args, tracker):
             item = read_item(tracker, args.item)
         else:
             item = exact(tracker, args.item)
-        return asdict(item)
+        result = asdict(item)
+        result.pop("assignee_missing", None)
+        return result
     # Mutation preconditions and read-backs retain the full SDK read.
     item = exact(tracker, args.item)
     if args.item_action == "comment":
@@ -409,7 +411,8 @@ def _command(args, tracker):
             actual = getattr(after, key, object())
             # Native readers represent an explicitly cleared owner as null.
             # Missing evidence and other falsey values must still fail readback.
-            if key == "assignee" and value == "" and actual is None:
+            if (key == "assignee" and value == "" and actual is None
+                    and not getattr(after, "assignee_missing", False)):
                 continue
             if actual != value:
                 raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")

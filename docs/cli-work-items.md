@@ -66,7 +66,8 @@ new transaction. Dry runs have NOT_APPLICABLE mutation outcome. The operation
 ID correlates diagnostics and does not replace native idempotence or CAS.
 
 For `update --assignee ''`, an exact readback of either an empty string or null
-verifies the cleared owner. Other fields retain exact comparison. A nonempty
+verifies the cleared owner. An omitted native assignee field leaves the outcome
+UNKNOWN. Other fields retain exact comparison. A nonempty
 owner, failed submission or unreadable readback remains unproven; the command
 never resubmits automatically.
 
