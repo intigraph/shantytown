@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from shantytown import cli, config, fleet_governor as fg, gaming, tend
+from shantytown import cli, config, fleet_governor as fg, tend
 from shantytown.protocols import Agent
 from shantytown.files import FilesRegistry
 from shantytown.tmux import NullPanes

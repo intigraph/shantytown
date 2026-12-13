@@ -432,8 +432,11 @@ def test_unknown_builds_only_detector_fails_open_with_diagnostics(tmp_path, monk
 
 @pytest.mark.parametrize('effect', [None, '', BUILDS_ONLY])
 def test_gaming_defers_builds_but_admits_work(tmp_path, monkeypatch, capsys, effect):
-    from shantytown.feed_check import governor_admits
     from types import SimpleNamespace
+    from shantytown.feed_check import governor_admits
+    from shantytown.protocols import Agent
+    from shantytown.tmux import NullPanes
+
     if effect is not None:
         configure(tmp_path, BUILDS_ONLY + STEAM + effect)
     (tmp_path / 'gaming').mkdir()
@@ -453,7 +456,12 @@ def test_gaming_defers_builds_but_admits_work(tmp_path, monkeypatch, capsys, eff
     assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
     output = capsys.readouterr().out
     assert 'HEAVY BUILDS HELD — gaming' in output and 'GOVERNOR HOLD' not in output
-    assert cli._dispatch_gate(SimpleNamespace(root=tmp_path)) is None
+    args = SimpleNamespace(root=tmp_path)
+    assert cli._dispatch_gate(args) is None
+    worker = Agent(name='eph-task-abcdef', role='worker', pane='p-worker', harness='claude')
+    runtime = SimpleNamespace(compose=lambda card: 'fixture command')
+    assert cli._launch(args, worker, NullPanes(), runtime, dry_run=True) == cli.OK
+    assert 'would launch in p-worker' in capsys.readouterr().out
     monkeypatch.setattr(cli, '_cmd_new', lambda a: 0)
     assert cli.main(['--root', str(tmp_path), 'new', 'worker']) == 0
     gate = governor_admits(tmp_path)
