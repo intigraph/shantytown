@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 from urllib.parse import urlsplit
 
 from . import ephemeral as eph
@@ -37,7 +38,8 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
     if status.get('sha') != head or status.get('state') != 'success' or not status.get('statuses'):
         raise eph.Refused('forge combined status is not complete green')
     helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
-    argv = [str(helper), 'merge', '--forge', 'forgejo', '--repo', repo,
+    # Read-only deployment copies do not carry an executable bit.
+    argv = [sys.executable, str(helper), 'merge', '--forge', 'forgejo', '--repo', repo,
             '--pr', str(pr), '--expected-head', head]
     if dry_run:
         # The drain admits only dry-run among preview states; any other name

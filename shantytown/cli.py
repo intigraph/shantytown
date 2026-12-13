@@ -2515,7 +2515,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("-n", "--dry-run", action="store_true", help="read inputs only, no Jev or writes")
 
     jb = leaf("jobs", help="declared jobs, from Quipu ([jobs] graph) — job files are "
-                           "deprecated: new | list | check [name] | run <name> | history [name]")
+                           "deprecated: new | declare | list | check [name] | run <name> | history [name]")
     jb.add_argument("--graph", help="read declarations from this explicit Quipu graph "
                     "(default: [jobs] graph in shantytown.toml); list/check only until "
                     "the signed execution lane is enabled")
@@ -2544,6 +2544,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="declare it disabled (visible, never fired)")
     jb_new.add_argument("-n", "--dry-run", action="store_true",
                         help="print the declaration only; write nothing")
+    jb_decl = jb_sub.add_parser(
+        "declare", help="write ONE Chaski quipu:ScheduledJob node (enabled false), "
+                        "read it back and print the job_digest to pin")
+    jb_decl.add_argument("name")
+    jb_decl.add_argument("--graph", dest="declare_graph", required=True, metavar="IRI",
+                         help="the named graph Chaski's scheduled-jobs config reads")
+    jb_decl.add_argument("--owner", required=True)
+    decl_when = jb_decl.add_mutually_exclusive_group(required=True)
+    decl_when.add_argument("--every", metavar="ISO_DURATION",
+                           help="repeat period, e.g. P7D or PT6H (no months; >= 60s)")
+    decl_when.add_argument("--deadline", metavar="TIMESTAMP",
+                           help="fire once at this ISO 8601 time")
+    jb_decl.add_argument("--start", metavar="TIMESTAMP",
+                         help="first due time --every repeats from (required with --every)")
+    jb_decl.add_argument("--tz", required=True, help="IANA timezone (required)")
+    jb_decl.add_argument("--workflow", required=True, metavar="NAME@VERSION")
+    jb_decl.add_argument("--digest", required=True, help="the workflow's SHA-256")
+    jb_decl.add_argument("--host", required=True, help="host scope Chaski must match")
+    jb_decl.add_argument("--grace", type=int, metavar="SECONDS",
+                         help="lateness allowed before a due time is stale (Chaski default 900)")
+    jb_decl.add_argument("--focus", metavar="IRI")
+    jb_decl.add_argument("--param", action="append", default=[], metavar="NAME=IRI")
+    jb_decl.add_argument("--shadow", action="store_true",
+                         help="declare shadow true: Chaski records would-start firings only")
+    jb_decl.add_argument("-n", "--dry-run", action="store_true",
+                         help="print the node and digest; write nothing")
     jb_sub.add_parser("list", help="every job: trigger, next due, last result")
     jb_check = jb_sub.add_parser(
         "check", help="would it fire NOW, and why — reads events, writes nothing")
@@ -5487,16 +5513,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .stale_blocker import SOURCE as chase_source
         from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
         if (ticket is not None and ticket.get("requester") == pool_requester
-                and (ticket.get("recruit") or {}).get("source") == READY_WORK_SOURCE
+                and (ticket.get("recruit") or {}).get("source") in (READY_WORK_SOURCE, chase_source)
                 and ticket.get("request_id") and req.request_id is None):
-            # A chaski ready-work recruit (aegis-fh6.1.2): the job keeps the
-            # event's consumer id so the event ledger can find what it made, and
-            # carries the fh6 attribution (dearing ruling) through ian's recruit field.
+            # Keep the ticket's condition and request id through launch. A
+            # blocker chase uses the producer id, ready work the consumer id.
             import dataclasses
             req = dataclasses.replace(req, request_id=ticket["request_id"],
-                                      recruit={"requester": "chaski", "source": READY_WORK_SOURCE})
+                                      recruit={"requester": "chaski", "source": ticket["recruit"]["source"]})
         pr_recruit = (getattr(a, "_event_recruit", None)
                       or ({"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
                           if isinstance((ticket or {}).get("recruit"), dict)
@@ -5769,6 +5795,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+                if (ticket.get("requester") == pool_requester
+                        and (ticket.get("recruit") or {}).get("source") == chase_source):
+                    rec["recruit"] = ticket["recruit"]
+                    rec["source"] = chase_source
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:
@@ -6121,6 +6151,11 @@ def _spawn_job_prompt(rec):
 def _spawn_main_red_prompt(rec):
     from . import ephemeral as eph
     text = eph.prompt(rec)
+    from .stale_blocker import SOURCE
+    if (rec.get("recruit") or {}).get("source") == SOURCE:
+        text += ("\n\nThis item is blocking other work. Check the current dependency and work "
+                 "the blocker within scope. If it cannot move, report the exact impediment "
+                 "and required next action on the blocker.")
     event = rec.get("main_red_event")
     if event:
         text += ("\n\nMAIN-RED TRIAGE: investigate the failed default-branch head "
@@ -6763,7 +6798,16 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     if ctx.get("error"):
         _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
         return False
+    reason = ev["reason"]
     verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is None and reason == "stale-blocker":
+        from . import feed_check, stale_blocker
+        candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+        try:
+            adapter = feed_check.backend_adapter(a.root, None)
+            verdict = stale_blocker.check(adapter, ev, candidate)
+        except Exception as exc:
+            verdict = "pending", f"blocker read UNKNOWN ({type(exc).__name__})"
     if verdict is not None:
         kind, why = verdict
         if kind == "superseded":
@@ -6780,19 +6824,19 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
     row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
     if a.dry_run:
         counts["admitted"] += 1
-        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  (ready-work)")
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
     ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
                                                  admits=ctx["admits"], forgejo=ctx["forgejo"])
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
-    pe.settle(a.root, ev, "admitted", time.time(), f"ready-work queued {ticket['id']} ({ticket['harness']})")
+    pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
     counts["admitted"] += 1
     print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
     comment = _spawn_item_comment(a)
     try:
-        comment(ev["item"], f"[pool] chaski ready-work event at revision {ev['revision']} queued "
+        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
                             f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
                             "as a task job.")
     except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
@@ -18289,6 +18333,41 @@ def _cmd_jobs_new(a) -> int:
     return OK
 
 
+def _cmd_jobs_declare(a) -> int:
+    """st work jobs declare: one Chaski ScheduledJob node, written enabled false.
+    Exit 0 written, read back and digest matched; 1 refused (nothing written);
+    2 outcome unknown (read back before retrying — the write may have committed)."""
+    from . import quipu_scheduled_job as qsj
+    try:
+        decl = qsj.declare(
+            a.name, owner=a.owner, host=a.host, tz=a.tz, workflow=a.workflow,
+            digest=a.digest, every=a.every, start=a.start, deadline=a.deadline,
+            grace=a.grace, focus=a.focus, params=a.param, shadow=a.shadow)
+        graph = qsj.ScheduledJobGraph(a.declare_graph, root=a.root) if not a.dry_run else None
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    print(f"scheduled job {a.name} ({decl.iri}) -> graph {a.declare_graph}, enabled false"
+          f"{', shadow true' if a.shadow else ''}")
+    print(decl.turtle, end="")
+    print(f"job_digest {decl.digest}")
+    if a.dry_run:
+        print("dry run: nothing written")
+        return OK
+    try:
+        served = graph.write(decl)
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except qsj.JobsUnavailable as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    print(f"declared and read back: {decl.iri} job_digest {served}")
+    print(f"pin in Chaski's scheduled-jobs config: pins: {{{a.name}: {served}}}; "
+          "enabling is a separate reviewed change")
+    return OK
+
+
 def _cmd_jobs(a) -> int:
     """st work jobs [list] | check [name] | run <name> | history [name].
 
@@ -18299,6 +18378,10 @@ def _cmd_jobs(a) -> int:
     """
     from . import jobs as jobs_mod
     verb = getattr(a, "jobs_sub", None) or "list"
+    if verb == "declare":
+        # Chaski's ScheduledJob graph is named explicitly; never the [jobs]
+        # graph, whose catalogue reader does not know this node shape.
+        return _cmd_jobs_declare(a)
     if not getattr(a, "graph", None):
         # Job config lives in Quipu (directive crew/scheduled-jobs). Once a
         # deployment names its graph, the read surface goes there with no TOML
@@ -18746,6 +18829,25 @@ from .tend_read_reuse import scoped_pass as _tend_read_scope
 from .sweep_rotation import measure as _measure_sweep
 
 
+def _admission_denied_census(a, cfg, reg, panes):
+    """A busy launch lock must not also block the fleet owner's observations."""
+    if a.dry_run or not runs_fleet_sweeps(cfg):
+        return CANNOT_TELL
+    from .stranded_adapter import mode, sweep
+    try:
+        if mode() == 'off':
+            return CANNOT_TELL
+        with _measure_sweep('stranded-owner-census', enabled=True):
+            sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
+    except Exception as exc:
+        # The timer treats CANNOT_TELL as success. A missed publication must
+        # fail the unit, without leaking tracker errors or gateway addresses.
+        print(f'  admission held, census failed ({type(exc).__name__})', file=sys.stderr)
+        return REFUSED
+    print('  admission held, read-only census published', file=sys.stderr)
+    return CANNOT_TELL
+
+
 @_tend_read_scope
 def _tend_once(a, quiet: bool = False) -> int:
     from . import account_state
@@ -19088,7 +19190,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return CANNOT_TELL
+            return _admission_denied_census(a, cfg, reg, panes)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -19117,7 +19219,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return CANNOT_TELL
+        return _admission_denied_census(a, cfg, reg, panes)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:

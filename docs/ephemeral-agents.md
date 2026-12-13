@@ -2374,6 +2374,23 @@ the administrator's standing authority exactly like a recruit) with
 comments on the item and kicks the queue drain. A failed ready read keeps every
 ready-work event pending: UNKNOWN never recruits.
 
+The same intake handles a `stale-blocker` task. The producer hashes
+`chaski.stale-blocker/v1\n<item>|<revision>|task` with SHA-256. The item
+is the blocker. The separate `dependent` ID identifies an open blocking
+edge to verify. Two dependents share one event for the same blocker revision.
+
+The drain checks the ready set, ownership and pool rules, then reads both
+items and the full blocker comment history. An open task, bug, feature or
+chore must have gone more than 24 hours without an update or comment.
+An external gate, a decision or a missing edge prevents admission.
+Incomplete reads leave the event pending. The ticket retains the pool
+launch identity and records `recruit.requester=chaski` with source
+`chaski:stale-blocker`. Both the ticket and the job carry this source and
+the producer's event ID as `request_id`. The drain ledger keeps the same
+`request_id` alongside its separate internal event hash for replay.
+Hand-spawned tasks carry no Chaski source. The job works the blocker or
+reports the specific impediment on that item.
+
 ### Red default-branch events
 
 The event drain also accepts Chaski `main-red` actions: `pr` is explicitly null,

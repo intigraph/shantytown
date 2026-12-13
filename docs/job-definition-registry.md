@@ -7,7 +7,10 @@ A failed Quipu read never falls back to that compatibility module.
 
 In Quipu mode, `job_definitions.resolve` reads the code-change lifecycle and
 per-ephemeral task/review variants through `shuttle definition`. Identity and
-canonical SHA-256 are checked before a signer is called. A job ledger records
+canonical SHA-256 are checked before a signer is called. The registered signer passes both
+`--version` and `--digest` to `shuttle start`. Shuttle checks the published
+content again and stores the pin in its start event. A refusal ends the start
+attempt even if a local workflow has the same name. A job ledger records
 the digest/version and re-resolves the same pin before each step. Missing,
 ambiguous, changed, oversized, timed-out or unavailable definitions refuse and
 leave an explicit error. Output and execution time of the resolver are bounded.

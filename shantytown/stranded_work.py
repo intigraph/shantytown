@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from .ask_visibility import is_ask
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
@@ -125,7 +125,7 @@ class StrandedWork:
              checkpoint, fence, now=None, release_admitted=False, t1=T1, t2=T2,
              budget=5, max_intents=4, clock=time.monotonic, operator_release_only=False,
              operator_budget=60, max_operator_releases=40, max_operator_notices=10,
-             priority_tiered=False):
+             priority_tiered=False, census=None):
         """One complete, bounded snapshot; no retries or ownership guesses.
 
         read/release are revision-aware adapter seams, NOT generic update.
@@ -158,8 +158,13 @@ class StrandedWork:
                   if eligible(r, operator_stopped=operator_release_only)}
         observations = {}
         result = []
-        with self.locked() as data:
-            result.extend(self._reconcile(data, read, now))
+        # A denied launch gets an in-memory observation only. Never reconcile
+        # intents or advance the attention ledger on that path.
+        if census is not None:
+            census.update(self.snapshot())
+        with (self.locked() if census is None else nullcontext(census)) as data:
+            if census is None:
+                result.extend(self._reconcile(data, read, now))
             def save():
                 write_json_atomic(self.root / 'attention.json', data)
             for identity, previous in data.items():
@@ -220,7 +225,7 @@ class StrandedWork:
                         and previous.get('generation') == generation
                         and previous.get('active') and previous.get('evidence') != 'UNKNOWN')
                 if not same:
-                    if previous:
+                    if previous and census is None:
                         archive = hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()
                         write_json_atomic(self.root / (archive + '.json'), previous)
                     # First confirmed absence starts the clock. Item age and
@@ -237,7 +242,7 @@ class StrandedWork:
                 previous['release_due'] = release_due and (operator_stopped or row['status'] == 'open')
                 if operator_release_only and not operator_stopped:
                     previous['release_due'] = False
-                if not previous['attention']:
+                if census is not None or not previous['attention']:
                     continue
                 if operator_stopped:
                     # The stop generation already binds the stop record's identity.
