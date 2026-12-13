@@ -15,6 +15,7 @@ must be able to answer "why did my coordinator not stop?" from it alone.
   1a explicit admin routine-wake budget (opt-in) -> ALLOW: batch ordinary wakes
   2  RULE ZERO: free feedable AND dispatchable      -> BLOCK: dispatch
   2a P0 PLATE: ready P0 nobody works AND capacity    -> BLOCK once per state
+  2b DIRECTIVE NOT FOLLOWED (tend's evaluation)       -> BLOCK once per evidence
   3  hibernate declines                             -> ALLOW, loudly
   4  a DELIVERABLE pending event                    -> BLOCK: deliver
   5  idle because a GOVERNOR TIER holds the queue   -> ALLOW, loudly
@@ -49,6 +50,16 @@ member or a free ephemeral slot for unassigned work, a free self slot
 its own. It yields to stood-down and over-capacity exactly as rank 2 does, and
 it blocks ONCE per unchanged (plate, capacity) state: a second stop over the
 same state ALLOWS, loudly, so a deliberate "not now" cannot become a loop.
+
+RANK 2b IS THE OPERATOR'S STANDING INSTRUCTIONS, CHECKED. Directives were
+recorded and nothing checked them: "full speed ahead" was in force while one
+ephemeral job ran against 303 ready items and 23 free slots, and nobody was
+prompted until the operator noticed. The tend pass evaluates every directive's
+compliance predicate (`directive_compliance`) and records the result; this rank
+only READS that record, because a Stop hook fires every turn and must not
+re-measure the fleet. A FAIL or an UNKNOWN blocks once per changed evidence,
+exactly like rank 2a; unchanged evidence is named on the final allow. It yields
+to stood-down and over-capacity: a declared quiet outranks "full speed".
 
 RANK 3 ABOVE RANK 4 IS THE FEATURE, not a gap. A hibernating administrator sleeps
 through ORDINARY worker reports: with nothing dispatchable, a "kelly stopped" is
@@ -91,6 +102,8 @@ BY_URGENT = "urgent"
 BY_RULE_ZERO = "rule-zero"
 BY_P0_PLATE = "p0-plate"
 BY_P0_UNCHANGED = "p0-plate-unchanged"
+BY_DIRECTIVE = "directive-not-followed"
+BY_DIRECTIVE_UNCHANGED = "directive-unchanged"
 BY_HIBERNATE = "hibernating"
 BY_EVENTS = "events"
 BY_THROTTLED = "governor-throttled"
@@ -189,6 +202,10 @@ class Inputs:
     p0_held: int = 0
     throttled_ids: set[str] = field(default_factory=set)
     p0_held_ids: set[str] = field(default_factory=set)
+    # RANK 2b: the last tend evaluation of every directive, and the state this
+    # rank last blocked on (from its ledger).
+    directives: list = field(default_factory=list)
+    directive_last: str | None = None
     admin_wake_mode: str = "off"
     admin_usage_pct: float | None = None
     admin_wake_elapsed: float | None = None
@@ -215,6 +232,14 @@ class Inputs:
         if self.role != "administrator":
             return []
         return [i for i in self.p0_plate if self.capacity.can_start(i)]
+
+    @property
+    def directive_bad(self) -> list:
+        """Directives not followed, or whose compliance is UNKNOWN."""
+        if self.role != "administrator":
+            return []
+        from .directive_compliance import FAIL, UNKNOWN
+        return [r for r in self.directives if r.status in (FAIL, UNKNOWN)]
 
     @property
     def urgent(self) -> list:
@@ -311,6 +336,14 @@ def decide(inp: Inputs) -> Verdict:
                        f"say why. Blocks once per unchanged plate.{note}",
                        BY_P0_PLATE)
 
+    bad = inp.directive_bad
+    if bad and not (stood_down or over_capacity) and not _directive_unchanged(inp):
+        lines = "\n".join(r.line() for r in bad)
+        return Verdict(True,
+                       f"{lines}\nAct on each, or record on the directive why "
+                       f"not. Blocks once per changed evidence; `st fleet tend "
+                       f"--directives` shows every directive.", BY_DIRECTIVE)
+
     # NOTHING PENDING IS NOT A HIBERNATION. It is the ordinary idle stop (rank 5),
     # which allows anyway. Claiming rank 3 here would report holding a backlog back
     # when there was no backlog, and an operator reading that goes looking for
@@ -360,6 +393,11 @@ def decide(inp: Inputs) -> Verdict:
                      f"blocking twice for the same state; a change to the "
                      f"plate or capacity re-arms it.")
 
+    if bad:
+        keys = ", ".join(r.key for r in bad)
+        unchanged = (f"{unchanged} Directive(s) still not followed, evidence "
+                     f"unchanged since the last block: {keys}.").strip()
+
     # RANK 5. Nothing to dispatch — and the governor is WHY. Said out loud, on an
     # ALLOW, because silence here is what trains a coordinator to go hunting for
     # a way to make work dispatchable. Deliberately AFTER the event ranks: a
@@ -376,8 +414,33 @@ def decide(inp: Inputs) -> Verdict:
                        f"{inp.throttled_why} {unchanged}".strip(),
                        BY_THROTTLED)
     if unchanged:
-        return Verdict(False, unchanged, BY_P0_UNCHANGED)
+        return Verdict(False, unchanged,
+                       BY_P0_UNCHANGED if startable else BY_DIRECTIVE_UNCHANGED)
     return Verdict(False, "", BY_NOTHING)
+
+
+def _directive_unchanged(inp: Inputs) -> bool:
+    from .directive_compliance import state
+    return (inp.directive_last is not None
+            and state(inp.directives) == inp.directive_last)
+
+
+def directive_ledger_update(inp: Inputs, verdict: Verdict) -> str | None:
+    """What the rank-2b ledger should hold after this verdict, or None to leave
+    it alone. Same rules as `p0_ledger_update`: a rank above 2b that decided
+    first leaves it untouched; unchanged evidence is kept; nothing wrong clears
+    it, so a violation that clears and returns blocks again."""
+    from .directive_compliance import state
+    if inp.role != "administrator":
+        return None
+    if verdict.by == BY_DIRECTIVE:
+        return state(inp.directives)
+    if verdict.by in (BY_URGENT, BY_ADMIN_BUDGET, BY_RULE_ZERO, BY_STOOD_DOWN,
+                      BY_ERROR, BY_P0_PLATE):
+        return None
+    if inp.directive_bad:
+        return inp.directive_last if _directive_unchanged(inp) else None
+    return ""
 
 
 def _top(items) -> tuple[str, str]:
@@ -479,7 +542,7 @@ def _batch_is_stale(inp: Inputs) -> bool:
 
 def gather(root, me: str, *, reg=None, panes=None, runtime=None,
            events=None, wake_log=None, now=None, p0_reader=None,
-           p0_ledger=None) -> Inputs:
+           p0_ledger=None, directive_ledger=None) -> Inputs:
     """One sweep. Every dependency injectable so a test drives the ranks without
     tmux or bd."""
     import time
@@ -570,6 +633,14 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         print(f"stop_policy: P0-plate read FAILED ({exc!r}) — rank 2a is OFF "
               "this stop", file=sys.stderr)
         inp.p0_plate, inp.capacity, inp.p0_held = [], Capacity(), 0
+    try:
+        from . import directive_compliance as dc
+        inp.directives, _age = dc.latest(root, now=now)
+        inp.directive_last = (directive_ledger or dc.Ledger(root)).last(me)
+    except Exception as exc:      # noqa: BLE001 — fail open: no record, no block
+        print(f"stop_policy: directive compliance read FAILED ({exc!r}) — rank "
+              "2b is OFF this stop", file=sys.stderr)
+        inp.directives = []
     if err:
         print(f"stop_policy: {err} — running with hibernate OFF", file=sys.stderr)
     policy = cfg.admin_wake_budget
@@ -832,6 +903,14 @@ def run(root, me: str, **kw) -> int:
                 (kw.get("p0_ledger") or P0Ledger(root)).record(me, state)
             except Exception as exc:  # noqa: BLE001 — never fails a stop
                 print(f"stop_policy: P0 ledger write FAILED ({exc!r})",
+                      file=sys.stderr)
+        dstate = directive_ledger_update(inp, verdict)
+        if dstate is not None and dstate != inp.directive_last:
+            try:
+                from .directive_compliance import Ledger
+                (kw.get("directive_ledger") or Ledger(root)).record(me, dstate)
+            except Exception as exc:  # noqa: BLE001 — never fails a stop
+                print(f"stop_policy: directive ledger write FAILED ({exc!r})",
                       file=sys.stderr)
         if inp.admin_wake_mode != "off":
             from .admin_wake_budget import record

@@ -2623,6 +2623,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="remove the timer (only if st fleet tend wrote it)")
     td.add_argument("--status", action="store_true",
                     help="is it installed, and when did a pass last run?")
+    td.add_argument("--directives", action="store_true",
+                    help="every operator directive with PASS / FAIL / UNKNOWN / "
+                         "UNCHECKED and its evidence, from the last tend pass")
     td.add_argument("--retire", metavar="AGENT",
                     help="mark an agent DELIBERATELY stopped — tend will never "
                          "respawn it (durable: it lives on the card)")
@@ -13848,6 +13851,87 @@ def _utilization(harness, *, readings, policy, verdict, live, now, advisory,
     return seen
 
 
+def _directive_facts(a, reg, panes, runtime, lanes, directives):
+    """Measure what the directive checks read, ONCE, reusing the governor lanes
+    this tend pass already evaluated. Each input that cannot be read stays None,
+    which the check reports UNKNOWN — never a compliant-looking zero."""
+    from . import directive_compliance as dc
+    facts = dc.Facts()
+    names = set()
+    for d in directives:
+        try:
+            names.add(dc.parse_check(d.check)[0] if d.check else "")
+        except ValueError:
+            pass
+    if "utilization" in names:
+        facts.lanes = []
+        for lane in lanes:
+            seen = lane.get("utilization")
+            verdict = lane["verdict"]
+            rated = [w for w in (seen.windows if seen is not None else ())
+                     if w.under is not None]
+            facts.lanes.append(dc.Lane(
+                harness=lane["lane"], live=int(lane.get("live") or 0),
+                cap=verdict.max_agents,
+                under_pace=(all(w.under for w in rated) if rated else None),
+                pace="; ".join(w.render() for w in rated),
+                signal_lost=bool(verdict.signal_lost or seen is None)))
+    if names & {"utilization", "backlog-ranked", "idle-with-ready"}:
+        try:
+            from . import feed_check
+            rows = feed_check.TrackerAdapter(a.root, reg).ready().exact()
+            facts.ready_rows = [r for r in rows
+                                if not is_board_message(r.get("title", ""))]
+            facts.ready = len(facts.ready_rows)
+        except Exception:
+            facts.ready_rows, facts.ready = None, None
+    if "idle-with-ready" in names:
+        try:
+            from . import feed_check
+            idle = feed_check.free_feedable_workers(reg, panes, runtime, root=a.root)
+            facts.idle_minutes = dc.idle_minutes(a.root, idle,
+                                                 persist=not a.dry_run)
+        except Exception:
+            facts.idle_minutes = None
+    if "hold-scope" in names:
+        try:
+            facts.launch_holds = tuple(quiet_time_mod.read(Path(a.root)).reasons)
+        except Exception:
+            facts.launch_holds = None
+    return facts
+
+
+def _directive_compliance(a, reg, panes, runtime, cfg, lanes):
+    """Evaluate every directive's compliance predicate and record the result
+    for the administrator's Stop policy (rank 2b). Prints every non-PASS line:
+    a violation that is only visible to the Stop hook is invisible in the
+    journal an operator reads afterwards."""
+    from . import directive_compliance as dc
+    directives, problem = dc.load(a.root, cfg.directives)
+    results = dc.evaluate(directives,
+                          _directive_facts(a, reg, panes, runtime, lanes, directives),
+                          root=a.root)
+    if problem is not None:
+        results.append(problem)
+    for r in results:
+        if r.status != dc.PASS:
+            print(f"  {r.line()}", file=sys.stderr)
+    if not a.dry_run and (results or directives):
+        dc.record(a.root, results)
+    return []
+
+
+def _tend_directives(a) -> int:
+    """`st fleet tend --directives`: every directive with PASS / FAIL / UNKNOWN /
+    UNCHECKED and its evidence, from the last tend evaluation. Exit 2 when any
+    directive is not followed or UNKNOWN, so the view can be alerted on."""
+    from . import directive_compliance as dc
+    results, age = dc.latest(a.root)
+    print(dc.render(results, age))
+    return CANNOT_TELL if any(r.status in (dc.FAIL, dc.UNKNOWN)
+                              for r in results) else OK
+
+
 #: Seconds a successful `st crew --count` answer is reused (aegis-t14). Its
 #: only consumer is a status bar, and each fresh answer is a CREW-WIDE plate
 #: read: one call measured 15 Quipu requests including four owner-rows pages,
@@ -18657,6 +18741,8 @@ def _cmd_tend(a) -> int:
         return OK if changed or "not installed" in msg else REFUSED
     if a.status:
         return _tend_status(a)
+    if getattr(a, "directives", False):
+        return _tend_directives(a)
 
     # THE SOCKET GUARD, and it prevents a fleet-destroying interaction between two
     # of this repo's own features. `tend --install` runs from a systemd --user
@@ -19241,6 +19327,14 @@ def _tend_once(a, quiet: bool = False) -> int:
             _owned_work_publish(a)
             return []
         _fleet_sweep('stranded-owner-work', _stranded_owner_work, must_run=True)
+        # Every tend cycle, like the census above: a directive check that the
+        # sweep budget can shed is a check that goes quiet exactly when the
+        # fleet is busiest. It reads the board once and the lanes already
+        # evaluated on this pass.
+        _fleet_sweep('directive-compliance',
+                     lambda: _directive_compliance(a, reg, panes, runtime, cfg,
+                                                   gov_metric_lanes),
+                     must_run=True)
         sweep_deadline = time.monotonic() + _TEND_SWEEP_BUDGET_S
 
         # crs7: reserve the first best-effort slot for the shared notifier.
