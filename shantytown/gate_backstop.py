@@ -259,8 +259,10 @@ class Backstop:
                 if not cooling:
                     if stage == 0:
                         queue(self.administrator, message, entry, 'stage', 1, row['id'])
-                    elif stage == 1 and self.human_proxy:
-                        queue(self.human_proxy, message + '; prior Sattler delivery verified',
+                    # The administrator is resolved before the second hop too, so
+                    # a removed or duplicated holder refuses it (aegis-oo2).
+                    elif stage == 1 and self.administrator and self.human_proxy:
+                        queue(self.human_proxy, message + '; prior administrator delivery verified',
                               entry, 'stage', 2, row['id'])
                 active[key] = entry
             elif field(notes,'steve_quote') and not ask:

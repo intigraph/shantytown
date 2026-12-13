@@ -1959,10 +1959,13 @@ def backstop_administrator(root, reg):
 
 
 def backstop_human_proxy(root, log):
-    """The configured second hop. A missing [escalation] human_proxy keeps
-    today's hop and says so each time it is used."""
-    from .config import load_or_default
-    cfg, _err = load_or_default(root)
+    """The configured second hop. A config that does not load raises, so the
+    guarded sweep delivers nothing and keeps its ledger; only a config that
+    loads without the key keeps today's hop, and says so each time."""
+    from .config import ConfigError, load_or_default
+    cfg, err = load_or_default(root)
+    if err:
+        raise ConfigError(f"gate-backstop human_proxy UNKNOWN: {err}")
     proxy = cfg.escalation_human_proxy
     if proxy is None:
         log(f"gate-backstop: [escalation] human_proxy is not configured; "

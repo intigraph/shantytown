@@ -277,3 +277,33 @@ def test_recipients_resolve_only_when_a_delivery_needs_them(tmp_path):
  def boom():raise AssertionError('resolved')
  r=rows();r[1]['updated_at']=NOW.isoformat();r[1]['status']='open';r[1]['notes']='repo: paper'
  assert _Backstop(tmp_path,NOW,lambda *a:pytest.fail('fresh'),administrator=boom,human_proxy=boom).run(r,lambda _:None)==[]
+
+def _stage_one(tmp_path):
+ r=[{'id':'paper','status':'open','notes':ASK}];calls=[]
+ _Backstop(tmp_path,NOW,lambda who,msg:calls.append(who) or who,administrator='admin-a',human_proxy='proxy-p').run(r,lambda _:None)
+ assert calls==['admin-a']
+ return r,(tmp_path/'notify'/'gate-backstop.json').read_text()
+def test_removed_administrator_refuses_the_second_hop(tmp_path):
+ r,ledger=_stage_one(tmp_path)
+ with pytest.raises(LookupError):
+  _Backstop(tmp_path,NOW,lambda *a:pytest.fail('proxy delivered'),administrator=lambda:None,human_proxy='proxy-p').run(r,lambda _:None)
+ assert (tmp_path/'notify'/'gate-backstop.json').read_text()==ledger
+def test_second_administrator_refuses_the_second_hop(tmp_path):
+ from shantytown.tier import sole_role_holder, AmbiguousRole
+ r,ledger=_stage_one(tmp_path)
+ reg=FilesRegistry(tmp_path/'crew');reg.set(Agent(name='admin-a',role='administrator'));reg.set(Agent(name='admin-b',role='administrator'))
+ with pytest.raises(AmbiguousRole):
+  _Backstop(tmp_path,NOW,lambda *a:pytest.fail('proxy delivered'),administrator=lambda:sole_role_holder(reg,'administrator'),human_proxy='proxy-p').run(r,lambda _:None)
+ assert (tmp_path/'notify'/'gate-backstop.json').read_text()==ledger
+def test_invalid_proxy_config_delivers_nothing_and_keeps_the_ledger(tmp_path):
+ from shantytown.notify import backstop_human_proxy
+ r,ledger=_stage_one(tmp_path)
+ (tmp_path/'shantytown.toml').write_text('[escalation]\nhuman_proxy = 42\n')
+ with pytest.raises(ValueError,match='human_proxy UNKNOWN'):
+  _Backstop(tmp_path,NOW,lambda *a:pytest.fail('legacy delivered'),administrator='admin-a',
+            human_proxy=lambda:backstop_human_proxy(tmp_path,lambda _:None)).run(r,lambda _:None)
+ assert (tmp_path/'notify'/'gate-backstop.json').read_text()==ledger
+def test_second_hop_message_is_role_neutral(tmp_path):
+ r,_=_stage_one(tmp_path);sent=[]
+ _Backstop(tmp_path,NOW,lambda who,msg:sent.append(msg) or who,administrator='admin-a',human_proxy='proxy-p').run(r,lambda _:None)
+ assert 'prior administrator delivery verified' in sent[0]

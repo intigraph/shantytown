@@ -240,6 +240,32 @@ store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 
+## Gate backstop recipients (`[escalation]`)
+
+The gate backstop sends stalled-gate notices and a Steve ask that has not been
+started to the administrator. The administrator is the one crew card whose role
+is `administrator`. On a host whose `[host] name` is set, only that host's cards
+and cards with no host count. If two cards hold the role, the backstop refuses:
+it delivers nothing, logs the error naming both, and keeps its ledger.
+`st work defer` refuses its administrator-reason path the same way.
+
+An ask still not started after the administrator's notice goes to a second
+recipient, `[escalation] human_proxy`:
+
+```toml
+[escalation]
+human_proxy = "agent-name"   # one agent name
+```
+
+- Key absent from a config that loads: the previous hop is kept, and every use
+  logs `[escalation] human_proxy is not configured; using the legacy default`.
+- Config that does not load (for example `human_proxy = 42`): the second hop is
+  refused, nothing is delivered and the ledger does not advance.
+
+**Upgrade order:** install the st release that knows this key first, then add the
+key. An older st refuses unknown top-level keys, so adding the key earlier
+breaks its config load.
+
 ## Scheduled jobs (`[jobs]`)
 
 Job config lives in Quipu (see [scheduled jobs](jobs.md)). The `[jobs]`
