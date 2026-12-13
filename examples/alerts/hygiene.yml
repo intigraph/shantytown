@@ -1,0 +1,11 @@
+groups:
+  - name: repository-hygiene
+    rules:
+      - alert: RepositoryWorkOutstanding
+        expr: sum by (host) (aegis_unpushed_paths) > 0
+        for: 24h
+        labels:
+          team: operations
+        annotations:
+          summary: 'Check repository hygiene on {{ $labels.host }}'
+          description: 'Run st hygiene --roots locally to inspect outstanding paths or incomplete observations.'

@@ -352,3 +352,14 @@ output are not printed because they may contain credentials.
 This command provides the read-only sweep. Session Stop enforcement, scheduled
 host metrics and repository creation require separate integration; invoking the
 command alone does not enforce those policies.
+
+Run `st hygiene --roots --metrics /path/to/collector/hygiene.prom` hourly
+under the workspace owner on each host. Use a systemd timer on Linux or a
+launchd job with StartInterval 3600 on macOS. Treat exit 2 as a successful
+measurement. The atomic node_exporter textfile contains
+`aegis_unpushed_paths{host,kind}`, counting distinct paths per kind, including
+zeros and a separate `unknown` count. Check that count before interpreting
+zeros. A failed write exits 3 and can leave the previous sample in place.
+Monitor textfile freshness separately. Load `examples/alerts/hygiene.yml` in
+Prometheus and route its operations team label to the operations lead for
+findings persisting 24 hours.

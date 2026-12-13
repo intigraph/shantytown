@@ -197,6 +197,15 @@ def command(args, registry=None) -> int:
     except (ConfigError, OSError, LookupError, ValueError, CouldNotLook, PartialAnswer) as error:
         result = {'exit_code': 3, 'repositories': 0,
                   'findings': [{'path': str(args.root), 'kind': 'unknown', 'detail': str(error)}]}
+    if getattr(args, 'metrics', None):
+        import socket
+        import sys
+        from .peer_watch import write_metrics
+        try:
+            write_metrics(args.metrics, metrics(result, socket.gethostname()))
+        except OSError as error:
+            print(f"hygiene: UNKNOWN writing metrics: {error}", file=sys.stderr)
+            result['exit_code'] = 3
     if args.json:
         print(json.dumps(result, ensure_ascii=True))
     else:
@@ -209,3 +218,14 @@ def command(args, registry=None) -> int:
             print(f"{row['kind']}: {json.dumps(row['path'], ensure_ascii=True)}{details}")
         print(f"hygiene: {len(result['findings'])} findings; {result['repositories']} repositories")
     return result['exit_code']
+
+
+def metrics(result: dict, host: str) -> str:
+    kinds = ('no_git', 'no_remote', 'no_forgejo_remote', 'modified',
+             'untracked', 'unpushed', 'unknown')
+    paths = {kind: set() for kind in kinds}
+    for row in result['findings']:
+        paths[row['kind']].add(row['path'])
+    return '# TYPE aegis_unpushed_paths gauge\n' + ''.join(
+        f'aegis_unpushed_paths{{host={json.dumps(host)},kind="{kind}"}} {len(paths[kind])}\n'
+        for kind in kinds)

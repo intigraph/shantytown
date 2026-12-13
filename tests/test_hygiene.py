@@ -168,3 +168,18 @@ def test_parser_alias():
     from shantytown.cli import _parse_args
     assert _parse_args(['hygiene', '/tmp']).cmd == 'hygiene'
     assert _parse_args(['ops', 'hygiene', '--roots']).cmd == 'hygiene'
+
+
+def test_metrics_replace_findings_and_report_unknown(repo, tmp_path):
+    output = tmp_path / 'collector' / 'hygiene.prom'
+    args = SimpleNamespace(root=tmp_path, paths=[repo], metrics=output, json=False)
+    assert hygiene.command(args) == 2
+    assert 'kind="no_remote"} 1' in output.read_text()
+    remote(repo)
+    assert hygiene.command(args) == 3
+    assert 'kind="unknown"} 1' in output.read_text()
+    (tmp_path / 'shantytown.toml').write_text('[hygiene]\nforgejo_hosts=["forge.example"]')
+    assert hygiene.command(args) == 0
+    assert output.read_text().count('} 0\n') == 7
+    args.metrics = output.parent
+    assert hygiene.command(args) == 3

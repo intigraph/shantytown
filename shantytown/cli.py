@@ -1858,6 +1858,7 @@ def build_parser() -> argparse.ArgumentParser:
     hy = leaf("hygiene", help="find work missing from repository remotes")
     hy.add_argument("paths", nargs="*", type=Path)
     hy.add_argument("--roots", action="store_true", help="scan configured roots and agent workspaces")
+    hy.add_argument("--metrics", type=Path, help="atomic node_exporter textfile")
     hy.add_argument("--json", action="store_true")
     hy.add_argument("--storage", nargs=argparse.REMAINDER, metavar="scan|register ...",
                     help="fleet storage lifecycle: `scan` (dry-run report by owner) or "
