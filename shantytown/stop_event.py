@@ -1348,10 +1348,21 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             return ""
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
+    # A short roster is still worth prioritizing, but it must SAY it is short: the
+    # workflow below has no other way to show that crew members are missing from it.
     try:
-        agents = [a for a in reg.all().exact() if a.name != me]   # never prioritize itself
-    except (OSError, PartialAnswer):
+        roster = reg.all()
+        try:
+            cards = roster.exact()
+        except PartialAnswer:
+            cards = roster.at_least()
+            print(f"  note: crew roster is PARTIAL ({roster.note() or 'capped read'}); "
+                  "this workflow covers only the cards that were read", file=sys.stderr)
+        agents = [a for a in cards if a.name != me]   # never prioritize itself
+    except OSError as exc:
         agents = []                               # no crew dir -> events-only workflow
+        print(f"  note: crew registry UNREADABLE ({type(exc).__name__}); "
+              "this workflow covers events only", file=sys.stderr)
     candidates = workflow.classify(agents, panes, plate,
                                    stopped=stopped, now=now)
     candidates = workflow.fold_events(
