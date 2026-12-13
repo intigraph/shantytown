@@ -2875,12 +2875,22 @@ def prompt(rec: dict) -> str:
     if rec['job'] == 'task' and rec.get('task_publish_first', True):
         metadata += ("\nPUBLISH FIRST: commit your first focused change, then run focused checks with "
                      "`" + validation_command() + " --focused -- <focused test command>`. "
-                     "A passing check publishes a draft immediately through --publish; continue broad "
-                     "validation on later commits without --focused and reuse that draft; never create a second PR. Continue broad "
-                     "validation afterward as CI. A draft checkpoint preserves unfinished work and "
-                     "does not claim broad validation passed. Keep the PR draft until validation is complete. "
-                     "On every ending the controller attempts a source WIP commit and draft publication; "
-                     "refused or uncertain writes remain unpublished in the ledger.")
+                     "A passing check pushes your job branch immediately through --publish; it opens no PR. "
+                     "Continue broad validation on later commits without --focused; each --publish pushes "
+                     "the same branch. The PR opens only when you report done, titled from your own "
+                     "conventional commit and described by your summary; never open a PR yourself. "
+                     "On every ending the controller commits unfinished source and pushes the branch; "
+                     "the result comment on the item names the branch and head, and the next job for the "
+                     "item resumes from it. Refused or uncertain writes remain unpublished in the ledger.")
+    if rec.get("resume_branch"):
+        saved = rec["resume_branch"]
+        metadata += (f"\nResume unfinished work: job {rec.get('resumed_from', 'a previous job')} pushed "
+                     f"branch {saved['branch']} at {saved['head']}. Fetch it "
+                     f"(`git fetch origin {saved['branch']}`), verify that head, merge it into your "
+                     "branch, rerun focused checks and continue from there instead of redoing it.")
+        if saved.get("pr") == "unknown":
+            metadata += (" A PR for that branch may already exist (its create reply was lost); "
+                         "st refuses a second one until the forge shows none.")
     if rec.get("resume_repair"):
         saved = rec["resume_repair"]
         metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
@@ -4143,13 +4153,18 @@ def worktree_holds_work(dest: Path, base: str = "origin/main", git=_git) -> bool
     return ahead.returncode != 0 or ahead.stdout.strip() not in ("0", "")
 
 
-def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None) -> str:
+def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=None,
+                       expected: str | None = None) -> str:
     """Source jobs ending blocked/failed recover committed work before reporting.
 
     PR triage uses its existing publication lease. A task pushes its own branch so
     work is never local-only (aegis-za4f.15: two jobs ended BLOCKED with their
     commits unpushed behind a failed `st repo pr`). Returns a one-line note for
-    the report, or "" when there is nothing to push. Never force, never main."""
+    the report, or "" when there is nothing to push. Never force, never main.
+
+    ``expected`` is a commit the caller already scanned (aegis-b3d9). When given,
+    exactly that commit is pushed and HEAD is never re-read, so a commit made
+    after the caller's scan cannot reach the public branch."""
     if rec.get("job") == "triage":
         return _publish_stranded_triage(rec, git=git, gh=gh)
     ws, name = rec.get("workspace"), rec.get("name")
@@ -4161,13 +4176,18 @@ def push_stranded_work(rec: dict, base: str = "origin/main", git=_git, *, gh=Non
         current = git("-C", ws, "symbolic-ref", "--quiet", "--short", "HEAD")
         if current.returncode or current.stdout.strip() != branch:
             return f"branch NOT pushed: worktree is not on {branch}"
-        ahead = git("-C", ws, "rev-list", "--count", f"{base}..HEAD")
+        if expected is not None and not _SHA.fullmatch(expected):
+            return f"branch {branch} NOT pushed: expected commit unverified"
+        tip = expected or "HEAD"
+        ahead = git("-C", ws, "rev-list", "--count", f"{base}..{tip}")
         if ahead.returncode == 0 and ahead.stdout.strip() == "0":
             return ""
-        head = git("-C", ws, "rev-parse", "HEAD")
+        head = git("-C", ws, "rev-parse", "--verify", f"{tip}^{{commit}}")
         if head.returncode or not _SHA.fullmatch(head.stdout.strip()):
             return f"branch {branch} NOT pushed: local HEAD unverified"
         sha = head.stdout.strip()
+        if expected is not None and sha != expected:
+            return f"branch {branch} NOT pushed: expected commit unverified"
         def run(checkout, *args):
             result = git("-C", str(checkout), *args)
             return result.returncode, result.stdout
@@ -4252,6 +4272,19 @@ def record_publication(root, name, receipt, workspace):
             raise Refused("publication receipt is not bound to a live source-job checkout")
         rec["publication"] = receipt
         rec.pop("publication_refusal", None)
+        write(root, rec)
+
+
+def record_branch_checkpoint(root, name, checkpoint, workspace):
+    """A verified pushed job branch, kept apart from PR bindings (aegis-b3d9)."""
+    with lock(root):
+        rec = read(root, name)
+        if (not rec or not source_job(rec) or rec.get("state") not in (LIVE, LAUNCHING)
+                or rec.get("workspace") != str(workspace)
+                or checkpoint.get("branch") != f"wt/{name}"
+                or not _SHA.fullmatch(checkpoint.get("head") or "")):
+            raise Refused("branch checkpoint is not bound to a live source-job checkout")
+        rec["branch_checkpoint"] = dict(checkpoint)
         write(root, rec)
 
 

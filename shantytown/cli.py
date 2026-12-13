@@ -5469,6 +5469,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 result = task_publication.publish(rec, a.head, gh=_publication_api(rec))
             title = getattr(a, "pr_title", None)
             body_file = getattr(a, "pr_body_file", None)
+            if not result.get("pr"):
+                # aegis-b3d9: unfinished work is a pushed branch, not a PR. The
+                # PR opens when the job ends DONE, titled from its own commit.
+                if title is not None or body_file is not None:
+                    result["metadata_deferred"] = "no PR yet; it opens when this job reports done"
+                # Leave a job-bound branch receipt for the supervisor, so the
+                # ending comment and a respawn name this pushed head even if the
+                # ending's own checkpoint is later refused.
+                from .publication_receipt import submit
+                receipt = {k: result[k] for k in ("repo", "pr", "branch", "head", "verified", "branch_only")}
+                result["publication_record"] = submit(a.root, me, receipt, rec["workspace"])
+                print(json.dumps(result))
+                return OK
             if title is not None or body_file is not None:
                 from .task_checkpoint import update_metadata
                 body = None

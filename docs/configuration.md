@@ -568,10 +568,11 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
-`[ephemeral] task_publish_first` defaults to `true`. Task jobs publish a draft
-after their first committed focused validation passes, preserve unfinished source
-at every ending, and resume the most recent published PR for the same item and
-repository. Set it to `false` to disable these automatic checkpoints and resume
+`[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
+branch after their first committed focused validation passes, preserve unfinished
+source as that pushed branch at every ending, and resume the most recent pushed
+branch or published PR for the same item and repository. Unfinished work never
+opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
 `[ephemeral] recruit` defaults to `true`: the pool fills its own
