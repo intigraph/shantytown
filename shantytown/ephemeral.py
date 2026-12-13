@@ -4399,7 +4399,10 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
             current["last_reap_at"] = now
             current.setdefault("reaps", []).append(receipt)
             write(root, current)
-    return dict(receipt, name=rec["name"], item=rec.get("item"),
+    # Older receipts can name comment ranges, which are not tracker IDs.
+    evidence = (current or rec).get("report_evidence") or {}
+    target = evidence.get("item") if evidence.get("kind") == "child" else rec.get("item")
+    return dict(receipt, name=rec["name"], item=target,
                 line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
 
 
