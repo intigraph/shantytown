@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from .br import BrTracker, _failure_reason
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
-from .protocols import WorkItem
+from .protocols import ExternalGateConflict, WorkItem
 from .inbox import MESSAGE_PREFIXES, is_message, is_board_message, is_unworkable
 
 #: Backends served by a br-compatible CLI. A site that asks "is this a tracker
@@ -158,6 +158,60 @@ class SdTracker(BrTracker):
         return values[0] if len(values) == 1 and values[0] <= 18446744073709551615 else None
 
     _tool = "sd"
+
+    def prepare_external_defer(self, item_id):
+        """Bind a writer to the exact gate observed before notes are staged."""
+        from functools import partial
+        previous = self._external_gate(item_id)
+        return previous, partial(self._defer_external, item_id, previous)
+
+    def _external_gate(self, item_id):
+        """Only a single gate created by this deferral path may be replaced."""
+        result = self._bd_for(item_id, "show", item_id, "--comments-limit", "0", "--json")
+        if result.returncode:
+            raise RuntimeError("could not read external gate")
+        row, = json.loads(result.stdout)
+        ledger = row["gates"]
+        if row["id"] != item_id or ledger["status"] != "exact" or not isinstance(ledger["gates"], list):
+            raise RuntimeError("external gate read incomplete")
+        active = []
+        for gate in ledger["gates"]:
+            # Even an exact ledger can report "unknown" without a live clock.
+            state = gate.get("state") if isinstance(gate, dict) else None
+            if state == "active":
+                active.append(gate)
+            elif state != "lapsed":
+                raise RuntimeError("external gate state indeterminate")
+        if not active:
+            return None
+        if len(active) != 1 or not active[0]["reason"].startswith("st work defer external: "):
+            raise ExternalGateConflict("cannot replace unrelated or multiple active gates")
+        return active[0]
+
+    def _defer_external(self, item_id, previous, who, reason, deadline, matches):
+        """sd ungate clears all gates. Recheck ownership after staging notes."""
+        def change(verb, *args):
+            try:
+                result = self._bd_for(item_id, "blockers", verb, item_id, *args, "--json")
+            finally:
+                observed = self._external_gate(item_id)
+            if result.returncode:
+                from .br import redact_cause
+                cause = redact_cause(result.stderr.strip() or result.stdout.strip())
+                raise RuntimeError(f"sd blockers {verb} failed (exit {result.returncode}): {cause}")
+            return observed
+
+        current = self._external_gate(item_id)
+        if current != previous:
+            raise RuntimeError("external gate changed during deferral")
+        if matches(current):
+            return current
+        if previous and change("ungate") is not None:
+            raise RuntimeError("previous gate still active")
+        args = [f"--who={who}", f"--reason={reason}"]
+        if deadline:
+            args.append(f"--recheck-at={deadline}")
+        return change("gate", *args)
 
     def defer_dependency(self, item_id, blocker, reason):
         """Verify the native edge before releasing the active item to its gate."""
