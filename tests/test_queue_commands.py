@@ -310,3 +310,34 @@ def test_queue_authority_config_is_strict_and_beats_environment(tmp_path, monkey
     path.write_text('[env\n')
     with pytest.raises(ValueError, match='UNKNOWN'):
         queue_policy.setting(tmp_path, 'SHANTY_QUEUE_POLICY')
+
+
+@pytest.mark.parametrize('rank', ['0', None])
+def test_intake_inconsistent_projection_keeps_id_without_position(monkeypatch, tmp_path, capsys, rank):
+    class Stale(Native):
+        def queue_rows(self):
+            return [dict(row, rank=rank) for row in self.rows]
+
+    tracker = Stale()
+    assert task(monkeypatch, tmp_path, tracker) == cli.CANNOT_TELL
+    result = capsys.readouterr()
+    assert 'test-new CREATED' in result.err and 'do not repeat create' in result.err
+    assert 'Next position' not in result.out
+    assert [call[0] for call in tracker.writes] == ['create', 'update']
+
+
+def test_full_now_names_candidates_before_write_but_allows_rerank(tmp_path):
+    tracker = Native()
+    for n in range(5, 0, -1):
+        item = WorkItem(f'active-{n}', status='open', lane='now', rank=str(n), revision=1)
+        tracker.items[item.id] = item
+        tracker.rows.append(vars(item))
+    tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
+    args = promotion_args(tmp_path)
+    with pytest.raises(ValueError, match='Now is full.*active-1, active-2, active-3, active-4, active-5'):
+        work_item.command(args, tracker)
+    assert not tracker.writes
+    args.item = 'active-5'
+    args.rank = '0'
+    assert work_item.command(args, tracker)['result'] == 'verified'
+    assert tracker.writes[0][1] == 'active-5'
