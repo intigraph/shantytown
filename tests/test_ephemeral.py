@@ -4498,6 +4498,13 @@ def test_base_ci_refusal_pure_cases():
     assert why.startswith("o/n main is red at cccccccccccc: unit, lint.")
     assert why.endswith("--despite-red-base REASON")
     assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), "docs only") is None
+    # A job bound to the main-red event for this exact red sha launches;
+    # any other (branch, head) still refuses.
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), None, fixing=("main", BASE)) is None
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), None,
+                               fixing=("main", "d" * 40)).startswith("o/n main is red")
+    assert eph.base_ci_refusal("o/n", "main", BASE, ("unit",), None,
+                               fixing=("stable", BASE)).startswith("o/n main is red")
 
 
 def test_a_task_spawn_on_a_red_base_refuses_until_overridden(store, monkeypatch, capsys):
@@ -4897,3 +4904,82 @@ def test_spawn_above_the_floor_skips_the_reap_and_never_holds_the_cleanup_lock(t
         lines = cli._spawn_floor_reap(a, policy)
     assert calls and not (old / "target").exists(), lines
     assert probe.longest < 1.0, probe.longest
+
+
+def test_pressure_skips_held_trees_whose_last_reap_freed_nothing_within_the_interval(tmp_path, monkeypatch):
+    """900 held trees under pressure. The first pass tries
+    each (all free 0 bytes); a second pass inside SWEEP_INTERVAL_S touches none
+    of them; a tree whose last attempt is past the interval is retried."""
+    from types import SimpleNamespace
+    from shantytown import disk as disk_mod, event_cleanup
+    state = tmp_path / "st"
+    now = time.time()
+    # Isolate retry suppression from the production batch limit.
+    monkeypatch.setattr(eph, "PRESSURE_BATCH", 900)
+    base = _rec(state, name="eph-task-000000", state=eph.DONE)
+    names = []
+    for i in range(900):
+        name = f"eph-task-{i:06x}"
+        tree = tmp_path / "trees" / name
+        tree.mkdir(parents=True)
+        eph.write(state, dict(base, name=name, state=eph.DONE, workspace=str(tree),
+                              worktree_of=str(tmp_path / "primary"), torn_down_at=now - 30 * 86400 + i,
+                              last_reap_at=now - 10))     # not due for the hourly sweep
+        names.append(name)
+    touched = []
+
+    def held(root, owner, trees, **kw):
+        touched.append(owner)
+        return []                                    # kept: nothing freed
+    monkeypatch.setattr(event_cleanup, "cleanup", held)
+    usage = lambda _p: SimpleNamespace(free=10 * disk_mod.GB, total=500 * disk_mod.GB)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+
+    first = eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now)
+    assert sorted(touched) == names
+    assert all(r["bytes"] == 0 and r["trigger"] == "pressure" for r in first)
+    touched.clear()
+    assert eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now + 60) == []
+    assert touched == []
+    # One tree's last fruitless attempt is now past the interval: only it retries.
+    stale = eph.read(state, names[17])
+    stale["reaps"][-1]["at"] = now - eph.SWEEP_INTERVAL_S - 1
+    stale["last_reap_at"] = now - eph.SWEEP_INTERVAL_S - 1
+    eph.write(state, stale)
+    eph.reap_ended(state, policy, usage=usage, busy=lambda p: False, now=now + 60)
+    assert touched == [names[17]]
+
+
+def test_pressure_never_skips_a_tree_whose_last_reap_freed_space_or_has_no_receipt():
+    now = 10_000.0
+    assert not eph._fruitless_recently({}, now)
+    assert not eph._fruitless_recently({"reaps": [dict(at=now - 5, bytes=4096)]}, now)
+    assert not eph._fruitless_recently({"reaps": [dict(at=now - eph.SWEEP_INTERVAL_S, bytes=0)]}, now)
+    assert not eph._fruitless_recently({"reaps": [dict(bytes=0)]}, now)
+    assert eph._fruitless_recently({"reaps": [dict(at=now - 5, bytes=4096), dict(at=now - 5, bytes=0)]}, now)
+
+
+def test_pressure_batch_counts_hourly_receipts_and_rotates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import disk
+    now = time.time()
+    jobs = [dict(name=f'eph-task-{i:06d}', state=eph.DONE, worktree_of='repo',
+                 workspace=str(tmp_path), torn_down_at=now - 864000,
+                 last_reap_at=0 if i == 0 else now - 5) for i in range(4)]
+    monkeypatch.setattr(eph, 'records', lambda root: jobs)
+    monkeypatch.setattr(eph, 'PRESSURE_BATCH', 2)
+    def reap(root, rec, trigger, **kwargs):
+        rec['last_reap_at'] = kwargs['now']
+        return {'name': rec['name'], 'trigger': trigger}
+    monkeypatch.setattr(eph, '_reap', reap)
+    policy = _policy(max_agents=10, disk_floor_gb=50, disk_path=str(tmp_path))
+    usage = lambda path: SimpleNamespace(free=disk.GB, total=500 * disk.GB)
+    first = eph.reap_ended(tmp_path, policy, usage=usage, now=now)
+    second = eph.reap_ended(tmp_path, policy, usage=usage, now=now + 1)
+    assert [r['trigger'] for r in first] == ['sweep', 'pressure']
+    assert [r['name'] for r in first + second] == [r['name'] for r in jobs]
+
+    # A recent zero-byte receipt must leave both slots for eligible jobs.
+    jobs[0]['reaps'] = [dict(at=now, bytes=0)]
+    third = eph.reap_ended(tmp_path, policy, usage=usage, now=now + 2)
+    assert [r['name'] for r in third] == [r['name'] for r in jobs[1:3]]

@@ -247,6 +247,24 @@ def test_detached_tree_owns_the_stash_taken_on_its_head(project):
     assert own_stash(tree) == ''  # the stash names a HEAD this tree has left
 
 
+def test_orphan_budget_rotates_without_trusting_stored_paths(tmp_path, monkeypatch):
+    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
+    monkeypatch.setattr(ew, 'ORPHAN_BATCH', 1)
+    seen = []
+    for tree in trees:
+        tree.mkdir()
+    for step in range(4):
+        result = ew.reap_worktrees(tmp_path, now=step * eph.SWEEP_INTERVAL_S,
+                                   pane_alive=lambda name: seen.append(name) or True)
+        assert 'deferred' in result[-1]
+    assert seen == ['st-' + p.name for p in trees + trees[:1]]
+    seen.clear()
+    ew.reap_worktrees(tmp_path, dry_run=True, now=3 * eph.SWEEP_INTERVAL_S,
+                      pane_alive=lambda name: seen.append(name) or True)
+    assert sorted(seen) == ['st-' + p.name for p in trees]
+
+
 def _ignored_kit(root, primary, tree, tmp_path, *, record=True):
     """st's kit as a repository that gitignores it sees it (2026-12-12: ~860
     orphan trees kept on exactly these paths)."""
@@ -361,7 +379,8 @@ def test_a_live_reaping_mark_or_a_state_change_keeps_the_tree(project, monkeypat
         eph.write(root, {'name': tree.name, 'state': eph.LIVE})
         return real(*args, **kwargs)
     monkeypatch.setattr(ew, 'inspect_tree', respawned)
-    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    # interval_s=0: the first pass recorded an attempt; retry now, not next interval.
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
     assert result[0].endswith('kept (job state changed)') and tree.exists()
     assert 'worktree_reaping' not in eph.read(root, tree.name)
 
@@ -373,3 +392,141 @@ def test_a_dead_reapers_mark_does_not_hold_the_tree(project):
     result = ew.reap_worktrees(root, pane_alive=lambda _: False)
     assert result[0].endswith(': removed') and not tree.exists()
     assert 'worktree_reaping' not in eph.read(root, tree.name)
+
+
+def _kept_tree(tmp_path, primary, name):
+    tree = tmp_path / 'project-wt' / name
+    git(primary, 'worktree', 'add', '-qb', 'wt/' + name, str(tree))
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    return tree
+
+
+def test_a_kept_tree_is_retried_once_per_interval_least_recent_first(project, monkeypatch, tmp_path):
+    """~1000 ended trees, every one re-proved on every 15-minute
+    tend pass, was 300 s of a 324 s pass. A kept tree waits out the interval;
+    the deferral is counted and never removes anything."""
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    second = _kept_tree(tmp_path, primary, 'eph-task-bcdef0')
+    monkeypatch.setattr(ew, 'inventory', lambda: iter([tree, second]))
+    guarded = []
+    real_guard = __import__('shantytown.workspace_preservation', fromlist=['guard']).guard
+
+    def counting_guard(root_, owner, t, **kw):
+        guarded.append(t.name)
+        return real_guard(root_, owner, t, **kw)
+    monkeypatch.setattr('shantytown.workspace_preservation.guard', counting_guard)
+    first = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0)
+    assert sorted(guarded) == sorted([tree.name, second.name])
+    assert all('kept' in line for line in first)
+    guarded.clear()
+    soon = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0 + 60)
+    assert guarded == []
+    assert soon[-1].startswith('job worktrees: 2 kept tree(s) deferred')
+    assert tree.exists() and second.exists()
+    later = ew.reap_worktrees(root, pane_alive=lambda _: False,
+                              now=1000.0 + eph.SWEEP_INTERVAL_S)
+    assert sorted(guarded) == sorted([tree.name, second.name])
+    assert not any('deferred' in line for line in later)
+
+
+def test_the_pass_budget_stops_new_trees_and_rotates_the_rest_first(project, monkeypatch, tmp_path):
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    second = _kept_tree(tmp_path, primary, 'eph-task-bcdef0')
+    monkeypatch.setattr(ew, 'inventory', lambda: iter([tree, second]))
+    ticks = iter([0.0, 0.0, 99.0, 99.0, 99.0])     # the budget is spent after one tree
+    out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0,
+                            clock=lambda: next(ticks), budget_s=10)
+    assert out[-1].startswith('job worktrees: 1 kept tree(s) deferred')
+    state = json.loads((root / 'cleanup' / ew.SWEEP_STATE).read_text())
+    assert list(state) == [str(tree)]
+    # Next pass: the never-tried tree goes first, even within the same budget.
+    ticks = iter([0.0, 0.0, 99.0, 99.0, 99.0])
+    ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0 + eph.SWEEP_INTERVAL_S,
+                      clock=lambda: next(ticks), budget_s=10)
+    state = json.loads((root / 'cleanup' / ew.SWEEP_STATE).read_text())
+    assert state[str(second)] == 1000.0 + eph.SWEEP_INTERVAL_S
+    assert state[str(tree)] == 1000.0
+
+
+def test_a_dry_run_records_no_attempt_and_live_jobs_are_never_deferred(project, monkeypatch):
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0, dry_run=True)
+    assert not (root / 'cleanup' / ew.SWEEP_STATE).exists()
+    eph.write(root, dict(name=tree.name, state=eph.LIVE))
+    for now in (1000.0, 1001.0):
+        out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=now)
+        assert out == [f'{tree.name}: orphan worktree {tree}: kept (live or bound job)']
+
+
+def test_unreadable_sweep_state_retries_every_tree(project):
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    (root / 'cleanup').mkdir(exist_ok=True)
+    (root / 'cleanup' / ew.SWEEP_STATE).write_text('{not json')
+    out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0)
+    assert 'deferred' not in out[-1] and 'kept' in out[0]
+
+
+def test_the_budget_starts_after_the_ledger_lock_is_acquired(project, monkeypatch):
+    """Measured: a pass that waited 124 s on another holder's ledger lock
+    deferred every tree, because its budget had run out before it began."""
+    root, primary, tree = project
+    (tree / 'source.txt').write_text('uncommitted work keeps this tree\n')
+    now = [0.0]
+    real_lock = eph.lock
+    from contextlib import contextmanager
+
+    @contextmanager
+    def slow_lock(r):
+        now[0] += 500.0                      # another holder, for 500 s
+        with real_lock(r):
+            yield
+    monkeypatch.setattr(eph, 'lock', slow_lock)
+    out = ew.reap_worktrees(root, pane_alive=lambda _: False, now=1000.0,
+                            clock=lambda: now[0], budget_s=60)
+    assert not any('deferred' in line for line in out)
+    assert 'kept' in out[0]
+
+
+@pytest.mark.parametrize('case, reaped', [('pytest-cache', True), ('mdbook', True),
+                                          ('book-without-toml', False), ('book-toml-symlink', False)])
+def test_pytest_cache_and_mdbook_output_are_build_debris_only_by_proof(project, case, reaped):
+    root, primary, tree = project
+    with (primary / '.git' / 'info' / 'exclude').open('a') as exclude:
+        exclude.write('.pytest_cache/\n/docs/book/book/\n')
+    if case == 'pytest-cache':
+        (tree / '.pytest_cache' / 'v' / 'cache').mkdir(parents=True)
+        (tree / '.pytest_cache' / 'v' / 'cache' / 'nodeids').write_text('[]')
+    else:
+        (tree / 'docs' / 'book' / 'book').mkdir(parents=True)
+        (tree / 'docs' / 'book' / 'book' / 'index.html').write_text('<html></html>')
+        if case == 'mdbook':
+            (tree / 'docs' / 'book' / 'book.toml').write_text('[book]\n')
+        if case == 'book-toml-symlink':
+            (tree / 'docs' / 'book.toml').write_text('[book]\n')
+            (tree / 'docs' / 'book' / 'book.toml').symlink_to('../book.toml')
+        # Tracked book sources, so git names the ignored `book/` dir itself
+        # rather than collapsing an all-ignored `docs/` into one entry.
+        (tree / 'docs' / 'book' / 'src').mkdir()
+        (tree / 'docs' / 'book' / 'src' / 'SUMMARY.md').write_text('# Summary\n')
+        git(tree, 'add', 'docs')
+        git(tree, 'commit', '-qm', 'book sources')
+        git(tree, 'push', '-q', 'origin', 'HEAD:refs/heads/topic')
+    assert git(tree, 'status', '--porcelain') == ''
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    if reaped:
+        assert result[0].endswith(': removed') and not tree.exists()
+    else:
+        assert result[0].endswith('kept (ignored output is not known build debris)') and tree.exists()
+
+
+def test_derived_names_a_book_dir_only_beside_book_toml(tmp_path):
+    (tmp_path / 'book').mkdir()
+    assert not event_cleanup.derived(tmp_path / 'book')
+    (tmp_path / 'book.toml').write_text('[book]\n')
+    assert event_cleanup.derived(tmp_path / 'book')
+    assert event_cleanup.derived(tmp_path / '.pytest_cache')
+    assert not event_cleanup.derived(tmp_path / 'books')

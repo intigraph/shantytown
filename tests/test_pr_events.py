@@ -40,7 +40,7 @@ def offline_source_checkout(monkeypatch):
 def _publication_binding(monkeypatch):
     # These tests exercise drain admission/replay with an offline forge. Real
     # launch-time metadata validation lives in test_task_publication.
-    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec:
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg:
                         dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=rec.get('head') or HEAD))
 
 
@@ -181,7 +181,9 @@ def test_no_item_stays_pending_and_says_why(store, tmp_path, capsys):
 
 @pytest.mark.parametrize("item,record_item,branch,want", [
     (None, "it-1", "wt/eph-task-123abc", "it-1"),
-    ("it-1", "it-2", "wt/eph-task-123abc", "it-1"),
+    # The job ledger is asked first; the PR's own marker is the fallback.
+    ("it-1", "it-2", "wt/eph-task-123abc", "it-2"),
+    ("it-1", None, "wt/eph-task-123abc", "it-1"),
     (None, None, "wt/eph-task-123abc", None),
     (None, "", "wt/eph-task-123abc", None),
     (None, "it-1", "feature/eph-task-123abc", None),
@@ -199,6 +201,34 @@ def test_private_job_item_fallback(store, tmp_path, monkeypatch, item, record_it
     jobs = [r for r in eph.records(root) if r.get("state") != eph.DONE]
     assert [r["item"] for r in jobs] == ([want] if want else [])
     assert len(launched) == bool(want)
+
+
+def test_a_job_that_worked_the_pr_names_its_item_without_a_wt_branch(store, tmp_path, monkeypatch):
+    root, _panes, launched = store
+    eph.write(root, dict(name="eph-task-0c2dda", item="it-9", repo="o/n", pr=7,
+                         state=eph.DONE, spawned_at=1.0))
+    info = dict(state="open", body="no marker", head=dict(ref="crew/fix", sha=HEAD))
+    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    events = _write(tmp_path / "ev.jsonl", _ev(item=None, reason="ci-red"))
+    assert _st(root, "--drain-events", str(events)) == cli.OK
+    assert [r["item"] for r in eph.records(root) if r.get("state") != eph.DONE] == ["it-9"]
+    assert len(launched) == 1
+
+
+def test_ledger_item_newest_job_on_the_pr_wins_and_never_another_pr():
+    ev = _ev(item=None, repo="o/n", pr=12)
+    url = {"summary": "published https://github.com/o/n/pull/12."}
+    recs = [dict(name="a", item="old", repo="o/n", pr=12, spawned_at=1.0),
+            dict(name="b", item="opened", result=url, spawned_at=2.0),
+            dict(name="c", item="other-pr", repo="o/n", pr=123, spawned_at=9.0),
+            dict(name="d", item="other-pr", result={"summary": "github.com/o/n/pull/123"}, spawned_at=9.0),
+            dict(name="e", item="other-repo", repo="o/m", pr=12, spawned_at=9.0),
+            dict(name="f", item="forgejo", repo="o/n", pr=12, forge="forgejo", spawned_at=9.0),
+            dict(name="g", item="--bad item", repo="o/n", pr=12, spawned_at=9.0)]
+    assert pe.ledger_item(ev, recs) == "opened"
+    assert pe.ledger_item(ev, recs[:1]) == "old"
+    assert pe.ledger_item(ev, recs[2:]) is None
+    assert pe.ledger_item(dict(ev, forge="forgejo"), recs) == "forgejo"
 
 
 def test_a_bad_line_is_reported_and_the_good_one_still_spawns(store, tmp_path, capsys):
@@ -616,6 +646,27 @@ def test_main_red_drain_replay_latency_and_prompt(store,tmp_path,monkeypatch,cap
     assert 'event_to_spawn_s=' in capsys.readouterr().out
 
 
+def test_main_red_job_launches_on_its_own_red_base_only(store,tmp_path,monkeypatch,capsys):
+    """The red-base guard refused every main-red fix job (live:
+    desire-path 54994205 refused 5x, 0 jobs). The red sha a main-red event names
+    is that job's subject; a different red head still refuses."""
+    root,panes,launched=store
+    monkeypatch.setattr(cli,"_drain_main_red_stale",lambda ev:"")
+    from shantytown import pr_triage
+    monkeypatch.setattr(pr_triage,"discover",lambda events,**kw: ([],[]))
+    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, cfg=None: ("main",NEWER,("Tests",)))
+    path=_write(tmp_path/'main.jsonl',_main_red())
+    capsys.readouterr()
+    assert _st(root,"--drain-events",str(path))==cli.CANNOT_TELL
+    assert launched==[] and "main is red at bbbbbbbbbbbb" in capsys.readouterr().err
+    monkeypatch.setattr(cli,"_spawn_base_ci",lambda req, cfg=None: ("main",HEAD,("Tests",)))
+    assert _st(root,"--drain-events",str(path))==cli.OK
+    assert len(launched)==1
+    (job,)=eph.records(root)
+    assert job['red_base_subject']=={"branch":"main","head":HEAD,"failing":["Tests"]}
+    assert "despite_red_base" not in job
+
+
 @pytest.mark.parametrize("stale",["default head recovered green","default branch/head superseded",None])
 def test_main_red_fresh_proof_refuses_unknown_and_skips_stale(store,tmp_path,monkeypatch,stale):
     root,panes,launched=store
@@ -661,6 +712,37 @@ def test_main_red_native_forge_proof_latest_context_and_unknown(monkeypatch):
         monkeypatch.setattr(cli,'_gh_json',lambda *args:data)
         with pytest.raises((ValueError,KeyError,TypeError)):
             cli._drain_main_red_stale(ev)
+
+
+def test_main_red_proof_reads_every_check_page_within_a_bound(monkeypatch):
+    """A head with more than 100 contexts (quipu main) was always UNKNOWN."""
+    ev=pe.parse(json.dumps(_main_red()))
+    def paged(*pages):
+        calls=[]
+        def gh(*args):
+            calls.append(args[-1])
+            data=pages[min(len(calls),len(pages))-1]
+            more=len(calls)<len(pages)
+            ctx=data['data']['repository']['defaultBranchRef']['target']['statusCheckRollup']['contexts']
+            ctx['pageInfo']=dict(hasNextPage=more,endCursor=f'c{len(calls)}' if more else None)
+            return data
+        monkeypatch.setattr(cli,'_gh_json',gh)
+        return calls
+    newer=dict(__typename='CheckRun',name='Tests',status='COMPLETED',conclusion='SUCCESS',
+               startedAt='2026-11-30T04:02:00Z',completedAt='2026-11-30T04:03:00Z')
+    other=dict(__typename='CheckRun',name='Lint',status='COMPLETED',conclusion='SUCCESS',
+               startedAt='2026-11-30T04:00:00Z',completedAt='2026-11-30T04:01:00Z')
+    calls=paged(_main_forge(),_main_forge(extra=other))
+    assert cli._drain_main_red_stale(ev)=='' and len(calls)==2 and 'after:"c1"' in calls[1]
+    paged(_main_forge(),_main_forge(extra=newer))           # the rerun sits on page 2
+    assert 'green' in cli._drain_main_red_stale(ev)
+    paged(_main_forge(),_main_forge(head=NEWER))             # head moved between pages
+    assert 'superseded' in cli._drain_main_red_stale(ev)
+    pages=[_main_forge() for _ in range(cli._MAIN_RED_CHECK_PAGES+1)]
+    calls=paged(*pages)
+    with pytest.raises(ValueError,match='truncated'):
+        cli._drain_main_red_stale(ev)
+    assert len(calls)==cli._MAIN_RED_CHECK_PAGES
 
 
 def test_main_red_queue_metadata_and_revalidation(store,tmp_path,monkeypatch):
@@ -966,3 +1048,62 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
     events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
     _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
     assert len(calls) == want
+
+
+# --- fh6 attribution: requester chaski, source chaski:<condition>, request_id --
+
+CHASKI_CI_RED = {"requester": "chaski", "source": "chaski:pr-ci-red"}
+
+
+def test_a_ci_red_job_records_chaski_attribution_and_its_event(store, tmp_path):
+    root, _panes, launched = store
+    ev = _ev(reason="ci-red")
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.OK
+    (rec,) = eph.records(root)
+    assert rec["recruit"] == CHASKI_CI_RED and rec["request_id"] == ev["event_id"]
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("job,reason", [("task", "changes-requested")])
+def test_other_pr_jobs_and_hand_spawns_carry_no_source(store, tmp_path, job, reason):
+    root, _panes, _launched = store
+    events = _write(tmp_path / "ev.jsonl", _ev(job=job, reason=reason))
+    assert _st(root, "--drain-events", str(events)) == cli.OK
+    (rec,) = eph.records(root)
+    assert "recruit" not in rec and rec["request_id"] is None
+    assert pe.recruit_source(_ev(reason="ci-red")) == "chaski:pr-ci-red"
+    assert pe.recruit_source(_ev(reason="ci-red", forge="forgejo")) == "chaski:pr-ci-red"
+
+
+def test_a_queued_ci_red_ticket_keeps_attribution_through_launch_and_retry(store, tmp_path, monkeypatch):
+    root, _panes, launched = store                       # max_agents = 1
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: "open")  # file tracker has none
+    first, second = _ev(item="it-1", pr=7, reason="ci-red"), _ev(item="it-2", pr=8, reason="ci-red")
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", first, second))) == cli.OK
+    (ticket,) = eph.tickets(root)
+    assert ticket["recruit"] == CHASKI_CI_RED and ticket["request_id"] == second["event_id"]
+    assert ticket["requester"] != "chaski"               # the launch requester is unchanged
+    (rec,) = eph.records(root)
+    rec["state"] = eph.DONE
+    eph.write(root, rec)
+    assert _st(root, "--drain") == cli.OK
+    (active,) = eph.live(root)
+    assert active["recruit"] == CHASKI_CI_RED and active["request_id"] == second["event_id"]
+    active["state"] = eph.DONE
+    eph.write(root, active)
+    assert _st(root, "--retry", active["name"]) == cli.OK
+    (again,) = eph.live(root)
+    assert again["recruit"] == CHASKI_CI_RED and again["request_id"] == second["event_id"]
+
+
+@pytest.mark.parametrize("recruit,request_id", [
+    ({"requester": "chaski", "source": "chaski:pr-ci-red"}, None),
+    ({"requester": "pool", "source": "chaski:pr-ci-red"}, "a" * 64),
+    ({"requester": "chaski", "source": "pr-ci-red"}, "a" * 64),
+    ({"requester": "chaski", "source": "chaski:pr-ci-red", "x": 1}, "a" * 64),
+])
+def test_malformed_attribution_is_refused(recruit, request_id):
+    with pytest.raises(eph.Refused, match="recruit"):
+        eph.validate(eph.Request(job="task", item="it-1", repo="o/n", recruit=recruit,
+                                 request_id=request_id))

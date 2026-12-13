@@ -16,7 +16,17 @@ import sys
 import tempfile
 import time
 
-DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build'}
+DERIVED = {'target', 'node_modules', '.venv', '__pycache__', 'dist', 'build', '.pytest_cache'}
+
+
+def derived(path):
+    """Build output or cache by name; an mdbook `book` dir only beside its
+    `book.toml` (a bare `book` name is too broad: dearing, aegis-wye3)."""
+    path = Path(path)
+    if path.name in DERIVED:
+        return True
+    toml = path.parent / 'book.toml'
+    return path.name == 'book' and toml.is_file() and not toml.is_symlink()
 # Triggers that mark a job's end: its tree is never resumed in place, so build
 # output is reaped whatever the verdict. `pressure` replays it below the disk
 # floor; `sweep` replays it once a retained tree's diagnosis window closes.
@@ -250,7 +260,7 @@ def ignored_directories(tree, run=git):
         raise ValueError('ignored inventory unreadable')
     for rel in result.stdout.split('\0'):
         p = tree / rel.rstrip('/')
-        if not rel or p.name not in DERIVED or not real_directory(p) or not inside(p, tree) or p == tree:
+        if not rel or not derived(p) or not real_directory(p) or not inside(p, tree) or p == tree:
             continue
         tracked = run('-C', tree, 'ls-files', '-z', '--', str(p.relative_to(tree)))
         if tracked.returncode or tracked.stdout:
@@ -273,6 +283,41 @@ def held_rebuildable(path):
     return (tag.is_file() and not tag.is_symlink()) or (path.parent / 'Cargo.toml').is_file()
 
 
+# Linked worktrees share remote refs. Cache failures too so an unavailable
+# remote refuses cleanup for every linked tree without repeated fetches.
+_fetched: dict | None = None
+
+
+@contextmanager
+def one_fetch_per_repository():
+    global _fetched
+    outer = _fetched
+    if outer is None:
+        _fetched = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _fetched = None
+
+
+def fetch_repository(tree, run=git):
+    """`git fetch --prune --all` for the repository `tree` belongs to.
+
+    --prune on every remote: a branch deleted upstream must not keep looking
+    like a remote copy of the tree's commits."""
+    memo = _fetched
+    if memo is None:
+        return run('-C', tree, 'fetch', '--prune', '--all')
+    common = run('-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    key = common.stdout.strip() if not common.returncode else ''
+    if not key:
+        return run('-C', tree, 'fetch', '--prune', '--all')
+    if key not in memo:
+        memo[key] = run('-C', tree, 'fetch', '--prune', '--all')
+    return memo[key]
+
+
 def tree_refusal(tree, run=git, *, fetch=True):
     listing = run('-C', tree, 'worktree', 'list', '--porcelain')
     if listing.returncode:
@@ -293,7 +338,7 @@ def tree_refusal(tree, run=git, *, fetch=True):
     if peers.returncode or not peers.stdout.strip():
         return 'no configured remote'
     if fetch:
-        fetched = run('-C', tree, 'fetch', '--all')
+        fetched = fetch_repository(tree, run)
         if fetched.returncode:
             return 'remote refresh failed'
     remote = run('-C', tree, 'branch', '-r', '--contains', 'HEAD')

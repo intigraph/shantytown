@@ -320,7 +320,8 @@ def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
             f"with: --despite-blocker REASON")
 
 
-def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None) -> str | None:
+def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None,
+                    *, fixing: tuple[str, str] | None = None) -> str | None:
     """Why a fresh task job must not launch on a red base, or None.
 
     `failing` is the list of failed check names on the base head, or None when
@@ -328,6 +329,13 @@ def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | N
     base inherits that red, cannot show its own change green, and reports
     blocked (aegis-n27d.8.2). --despite-red-base REASON is the override."""
     if not failing or (despite or "").strip():
+        return None
+    # `fixing` is the (branch, head) of the validated main-red event the job is
+    # bound to. That job exists to turn exactly this red base green, so the red
+    # base is its subject, not an inherited defect: it launches. Only the exact
+    # red sha is exempt; a newer red head on the branch still refuses, and its
+    # own main-red event recruits its own job.
+    if fixing is not None and tuple(fixing) == (branch, head):
         return None
     names = list(failing)
     shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
@@ -409,6 +417,9 @@ class Request:
     request_id: str | None = None    # merge: chaski's work request id, for lane release
     forge: str = "github"
     track: str | None = None         # work track for share routing (aegis-fye); None = roadmap
+    # Attribution of a Chaski-started job, {"requester": "chaski", "source":
+    # "chaski:<condition>"}; None for a hand spawn. It grants nothing.
+    recruit: dict | None = None
 
 
 def validate(req: Request) -> None:
@@ -431,6 +442,13 @@ def validate(req: Request) -> None:
                       "or route it through an item carrying chaski's work request")
     if req.request_id is not None and not re.fullmatch(r"[0-9a-f]{64}", req.request_id):
         raise Refused("request_id must be chaski's 64-hex work request id")
+    if req.recruit is not None and not (
+            isinstance(req.recruit, dict) and set(req.recruit) == {"requester", "source"}
+            and req.recruit["requester"] == "chaski"
+            and isinstance(req.recruit["source"], str)
+            and re.fullmatch(r"chaski:[a-z][a-z-]{0,40}", req.recruit["source"])
+            and req.request_id is not None):
+        raise Refused("recruit must be chaski attribution with the triggering event's request_id")
     if req.track is not None and req.track not in TRACKS:
         raise Refused(f"unknown track {req.track!r}; one of {', '.join(TRACKS)}")
 
@@ -679,6 +697,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if req.recruit is not None:
+        record["recruit"] = dict(req.recruit)
 
     if req.job == "triage":
         previous = [j for j in records(root) if j.get("job") == "triage"
@@ -4032,8 +4052,10 @@ SWEEP_BATCH = 8
 # not below it: 2026-12-12 43G free over a 35G floor read "ok" while ended trees
 # held 270G and spawns waited (aegis-wye3).
 PRESSURE_HEADROOM_GB = 20
-# A pressure pass never runs longer than this: it rides the tend sweep.
-PRESSURE_BUDGET_S = 600
+# Share admission across hourly and pressure cleanup. A single cleanup
+# finishes with its receipt even if it crosses the deadline.
+PRESSURE_BUDGET_S = 60
+PRESSURE_BATCH = 16
 
 
 def retain_until(rec: dict) -> float | None:
@@ -4396,6 +4418,7 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     Returns one receipt per reaped job."""
     from . import disk
     now = time.time() if now is None else now
+    deadline = time.monotonic() + PRESSURE_BUDGET_S
     ended = sorted((r for r in records(root)
                     if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
                    key=lambda r: r.get("torn_down_at") or 0)
@@ -4407,6 +4430,8 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
                   and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S),
                  key=lambda r: (r.get("last_reap_at") or 0, r.get("torn_down_at") or 0))
     for rec in due[:SWEEP_BATCH]:
+        if time.monotonic() >= deadline:
+            return out
         out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
 
     def pressured():
@@ -4427,16 +4452,30 @@ def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> li
     def order(rec):
         here = dev is not None and any(_device(p) == dev for p in _ended_trees(rec))
         return (not here, rec.get("last_reap_at") or 0, rec.get("torn_down_at") or 0)
-    deadline = time.monotonic() + PRESSURE_BUDGET_S
     for rec in sorted(ended, key=order):
-        if time.monotonic() >= deadline:
+        if len(out) >= PRESSURE_BATCH or time.monotonic() >= deadline:
             break
         if rec["name"] in swept or not _ended_trees(rec):
+            continue
+        if _fruitless_recently(rec, now):
             continue
         out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
         if pressured() is None:
             break
     return out
+
+
+def _fruitless_recently(rec: dict, now: float) -> bool:
+    """Its last reap freed nothing, within SWEEP_INTERVAL_S: skip it under pressure.
+
+    Retrying held trees on every pass can exhaust the pressure batch before
+    reaching a tree that could free space. Missing receipts remain eligible."""
+    reaps = rec.get("reaps") or []
+    last = reaps[-1] if reaps and isinstance(reaps[-1], dict) else None
+    if last is None or last.get("bytes") != 0:
+        return False
+    at = last.get("at")
+    return isinstance(at, (int, float)) and 0 <= now - at < SWEEP_INTERVAL_S
 
 
 def _device(path) -> int | None:
@@ -4483,7 +4522,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
     from .ephemeral_worktrees import reap_worktrees
-    out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
+    from .sweep_rotation import measure
+    with measure("orphan-trees", enabled=not dry_run):
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
     # Repair configurations left by older teardown versions. Keep the same
     # ledger lock as teardown/provisioning; never sweep arbitrary settings.
     with lock(root):
