@@ -4938,14 +4938,24 @@ def _spawn_result_evidence(a):
     from .work_item import exact
 
     def create(rec, body):
+        from .job_evidence import EVIDENCE_WRITE_TIMEOUT_S
         tracker = _tracker(a)
         # Some adapters silently ignore status on create, leaving work in triage.
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
-        child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                               parent=rec['item'], description=body, status='closed',
-                               close_reason='Completed run evidence')
+        # The generic read bound is too short for a loaded create; widen it
+        # for this one write only.
+        bound = getattr(tracker, 'timeout', None)
+        if isinstance(bound, (int, float)):
+            tracker.timeout = max(bound, EVIDENCE_WRITE_TIMEOUT_S)
+        try:
+            child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                                   parent=rec['item'], description=body, status='closed',
+                                   close_reason='Completed run evidence')
+        finally:
+            if isinstance(bound, (int, float)):
+                tracker.timeout = bound
         observed = exact(tracker, child.id)
         if (child.id == rec['item'] or observed.status != 'closed'
                 or observed.description != body):

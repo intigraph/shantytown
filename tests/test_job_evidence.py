@@ -180,3 +180,47 @@ def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_
         assert len(comments) == 1 and event['detail'].endswith(comments[0])
         assert '#42' in comments[0] and 'a' * 40 in comments[0]
         assert comments[0].endswith(f'Evidence: {child}.')
+
+
+def test_evidence_write_outlives_the_generic_read_bound(monkeypatch):
+    """Two review publications failed when one loaded sd create outran the
+    tracker's generic 30 s bound; the evidence write runs under its own."""
+    from shantytown.job_evidence import EVIDENCE_WRITE_TIMEOUT_S
+    from shantytown.sd import SdTracker
+    tracker = SdTracker(timeout=30)
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    bounds = []
+
+    def submit(*args):
+        bounds.append(tracker.timeout)
+        return SimpleNamespace(returncode=0, stdout='{"id":"work-1.1"}')
+
+    monkeypatch.setattr(tracker, '_bd', submit)
+    monkeypatch.setattr(tracker, 'get', lambda key: (bounds.append(tracker.timeout), SimpleNamespace(
+        id=key, status='closed', description='full result'))[1])
+    assert cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'x'}, 'full result') == 'work-1.1'
+    # read, create, read: only the write is widened, and it stays under the
+    # 120 s harness tool-call limit the whole report command runs inside.
+    assert bounds == [30, EVIDENCE_WRITE_TIMEOUT_S, 30]
+    assert 34 < EVIDENCE_WRITE_TIMEOUT_S <= 60
+
+
+def test_timed_out_evidence_write_names_its_cause_without_the_command(tmp_path):
+    import subprocess
+    rec = _rec(tmp_path)
+    calls = []
+
+    def create(record, body):
+        calls.append(body)
+        raise subprocess.TimeoutExpired(['sd', 'create', '--description=' + body], 60)
+
+    for _ in range(2):
+        saved, problems = eph.finish(
+            tmp_path, rec['name'], 'done', 'secret-ish full body', 'report',
+            persist_event=lambda **kw: None, comment=lambda *a: pytest.fail('no comment'),
+            create_evidence=create, schedule_teardown=lambda name: None, now=NOW)
+        assert any('report evidence UNKNOWN (TimeoutExpired after 60 s)' in p for p in problems)
+    assert len(calls) == 1
+    receipt = eph.read(tmp_path, rec['name'])['report_evidence']
+    assert receipt == {'kind': 'child', 'state': 'unknown', 'error': 'TimeoutExpired after 60 s'}
+    assert 'secret-ish' not in json.dumps(receipt) and not any('secret-ish' in p for p in problems)
