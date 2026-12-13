@@ -2138,6 +2138,21 @@ a previous job's published PR is not resumed, and the ledger records `no_pr`.
 A queued ticket keeps the flag when the drain launches it. `--no-pr` with `--pr`,
 or on a job other than `task`, is refused before launch.
 
+If adoption would bind a PR, the launcher checks the item's description,
+notes and newest comment for phrases that exclude PR work. It skips the title.
+A match in the description or notes blocks implicit adoption on every launch
+until you remove the phrase, even if it appears in an example. A match in a
+comment lasts only until the next comment, including an automated job result.
+Older comments can still supply PR links. For a main-only watch, pass `--no-pr`
+on each launch so later comments cannot change the target.
+
+On a match, nothing launches. The refusal names the phrase, the PR and the
+texts that link it. Pass `--no-pr` to work without a PR or `--pr N` to bind
+one deliberately. The launcher recognizes `main-only`, `exact-main`,
+`--no-pr`, `no PR binding`, `PR binding excluded`, `exclude the PR`, and
+`do not bind/touch/work/push to the PR`. A bare "no PR yet" does not refuse. The
+ledger's `pr_adoption.sources` lists every text that linked the adopted PR.
+
 At launch, an attended task job with an existing PR records its internal,
 same-repository head branch and SHA as its publication binding. The forge API
 must identify both head and base repositories as the requested repository;
