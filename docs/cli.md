@@ -128,7 +128,7 @@ st fleet                      the whole crew
                               SURVIVAL band — which agents a usage throttle spares.
   init                        scaffold a NEW deployment (wizard): store, cards, hooks, config
   hold gaming [--clear|--status]
-                              hold local launches during a gaming session
+                              defer heavy builds during gaming by default
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -146,7 +146,7 @@ st ops                        the installation
   subscribe                   watch quipu entity events; route governed workflows to the admin
   hooks <register|list|check> keep tools' registered hook bundles rendered, and check they are
   help <topic>                rationale pages: handoff/cycle, haul, inbox
-st <launch cmd> --despite-hold  launch THROUGH a gaming hold, for that one command
+st <launch cmd> --despite-hold  launch THROUGH a full gaming hold, for that one command
 ```
 
 PR event draining discovers CI triage from `filter=latest` check runs for the

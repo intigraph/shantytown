@@ -521,7 +521,7 @@ def test_next_item_rearms_even_when_busy_turn_falls_between_sweeps(tmp_path, mon
     assert len(panes.sent) == 3
 
 
-def test_tend_haul_honours_stop_stamp_and_gaming_hold(tmp_path, monkeypatch):
+def test_tend_haul_honours_stop_stamp_and_gaming_hold(tmp_path, monkeypatch, full_gaming_hold):
     from shantytown.stopped import FilesStops
     for kind in ("stopped", "gaming"):
         root = tmp_path / kind
@@ -530,8 +530,7 @@ def test_tend_haul_honours_stop_stamp_and_gaming_hold(tmp_path, monkeypatch):
         if kind == "stopped":
             FilesStops(root / "stopped").record("billy", 1, reason="deliberate pause")
         else:
-            (root / "gaming").mkdir(parents=True)
-            (root / "gaming" / "manual").touch()
+            full_gaming_hold(root)
         assert alerter.sweep([]) == []
         assert not claims and not panes.sent
         if kind == "stopped":

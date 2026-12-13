@@ -450,7 +450,7 @@ the stop without claiming new work; it does not retry through a global issue
 listing. Proven legacy boards retain the existing CLI path. The global ready-work
 priority advisory is unchanged.
 
-Both haul triggers honour a current deliberate-stop stamp and a gaming hold before
+Both haul triggers honour a current deliberate-stop stamp and a full gaming hold before
 claiming or resuming work. A held pass spends neither delivery dedup nor the resume
 backoff. Release the hold through the existing lifecycle or gaming controls.
 

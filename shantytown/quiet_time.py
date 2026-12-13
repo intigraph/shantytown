@@ -76,14 +76,10 @@ class Status:
 
     @property
     def throttled(self):
-        """Crew CPU slowdown applies. A superset of held: gaming's `shader` state
-        (a Steam precompile with no game) throttles without holding dispatch
-        (aegis-da2tfj). A builds-only detector (media) never throttles: the
-        operator's media rule is "still do work, just refrain from heavy builds", and
-        throttling every crew pane under it slowed the fleet while the render said
-        only builds were held (aegis-nh4 review)."""
-        return any(getattr(s, 'throttled', s.held) for n, s in self.entries
-                   if self.effect(n) == FULL)
+        """Full holds slow crew panes. Steam shader compilation also needs
+        CPU headroom even when the gaming policy only defers builds."""
+        return self.held or any(name == 'gaming' and value.state == 'shader'
+                                for name, value in self.entries)
 
     @property
     def build_refusal(self):
@@ -108,7 +104,7 @@ class Status:
         # reported as throttled instead. Surfacing it as its own aggregate state would
         # send the coordinator a SHADER message and then a false "HOLD LIFTED" for
         # every background Steam precompile.
-        return ('clear' if any(s.state in {'clear', 'shader'} for _, s in self.entries) else
+        return ('clear' if self.build_reasons or any(s.state in {'clear', 'shader'} for _, s in self.entries) else
                 'unknown' if any(s.state == 'unknown' for _, s in self.entries) else 'off')
 
     @property
@@ -263,9 +259,8 @@ def _collect(root, *, probing=False, proc=Path('/proc'), now=None):
             detecting = enabled(root, spec)
         entries.append((spec.name, value))
         probe_enabled.append((spec.name, detecting))
-    return (entries[0][1] if len(entries) == 1 else
-            Status(tuple(entries), tuple((spec.name, spec.effect) for spec in policy.detectors),
-                   tuple(probe_enabled)))
+    return Status(tuple(entries), tuple((spec.name, spec.effect) for spec in policy.detectors),
+                  tuple(probe_enabled))
 
 
 def read(root, *, now=None):

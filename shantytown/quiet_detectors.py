@@ -11,6 +11,8 @@ from pathlib import Path
 
 from . import gaming_activity
 
+FULL, NO_HEAVY_BUILDS = 'full', 'no-heavy-builds'
+
 
 @dataclass(frozen=True)
 class Detector:
@@ -26,16 +28,16 @@ class Detector:
     # respawns. "no-heavy-builds" leaves all of those running and refuses only heavy
     # local builds: 20 minutes of Plex under a full hold refused ~15 drain jobs and
     # stalled every PR lane, yet playback only needs cargo kept off the CPU.
-    effect: str = 'full'
+    effect: str = FULL
 
 
 @dataclass(frozen=True)
 class Policy:
-    detectors: tuple[Detector, ...] = (Detector('gaming', 'steam', None, grace=300, lift_rule='absent'),)
+    detectors: tuple[Detector, ...] = (Detector('gaming', 'steam', None, grace=300,
+                                                lift_rule='absent', effect=NO_HEAVY_BUILDS),)
 
 
 COMMON = {'name', 'kind', 'enabled', 'enter_delay', 'grace', 'lift_delay', 'lift_rule', 'effect'}
-FULL, NO_HEAVY_BUILDS = 'full', 'no-heavy-builds'
 EFFECTS = (FULL, NO_HEAVY_BUILDS)
 OPTIONS = {
     'steam': {'game_executable', 'game_arguments', 'shader_executable', 'shader_grace',
@@ -80,12 +82,9 @@ def parse(raw: dict) -> Policy:
             raise ValueError(f'quiet_time.{name}.lift_rule must be absent or inactive')
         if kind == 'steam' and (lift != 'absent' or times['enter_delay']):
             raise ValueError('Steam presence is authoritative: absent lift_rule and zero enter_delay required')
-        effect = row.get('effect', FULL)
+        effect = row.get('effect', found['gaming'].effect if kind == 'steam' else FULL)
         if not isinstance(effect, str) or effect not in EFFECTS:
             raise ValueError(f'quiet_time.{name}.effect must be one of {", ".join(EFFECTS)}')
-        if kind == 'steam' and effect != FULL:
-            # The operator's gaming rule is to shed agents, not merely builds.
-            raise ValueError('quiet_time.gaming.effect must be full')
         options = {k: v for k, v in row.items() if k in OPTIONS[kind]}
         if kind in {'process', 'steam'}:
             patterns = (options.get('arguments', []) if kind == 'process' else
