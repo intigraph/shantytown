@@ -1645,7 +1645,9 @@ class SdTracker(BrTracker):
                             and result is not None and result.returncode == 0):
                         seeds_read_cache.invalidate_stale(message_only=True)
                     else:
-                        seeds_read_cache.invalidate_stale()
+                        # A comment cannot change whose hook an item is on.
+                        seeds_read_cache.invalidate_stale(
+                            hook_change=translated[:1] != ["comments"])
 
         if publish is not None:
             from .seeds_read_flight import coalesce, SharedReadFailed

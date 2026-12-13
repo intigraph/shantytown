@@ -132,7 +132,23 @@ def _generation(directory: Path, name=_GENERATION) -> int:
     return value
 
 
-def invalidate_stale(*, message_only=False) -> None:
+def _agent_generation_name(agent: str) -> str:
+    return "agent-generation-" + hashlib.sha256(agent.encode()).hexdigest()[:16]
+
+
+def agent_generation(agent: str) -> int | None:
+    """This agent's own board-write generation, or None when it cannot be read.
+
+    The host-wide generation changes for other agents' writes too. Track
+    this agent's potentially hook-changing writes separately so unrelated
+    activity does not force another plate read."""
+    try:
+        return _generation(_directory(), _agent_generation_name(agent))
+    except (*_CACHE_ERRORS, ValueError):
+        return None
+
+
+def invalidate_stale(*, message_only=False, hook_change=True) -> None:
     """Invalidate stale reads; message-only writes preserve board owner displays.
 
     Bumps the affected bounded-staleness generations and drops shared watermark
@@ -165,6 +181,9 @@ def invalidate_stale(*, message_only=False) -> None:
         # successful window mutation may preserve a bounded owner display;
         # every ordinary/uncertain write still invalidates both generations.
         names = (_GENERATION,) if message_only else (_GENERATION, _OWNER_GENERATION)
+        agent = os.environ.get("SHANTY_AGENT")
+        if agent and not message_only and hook_change:
+            names += (_agent_generation_name(agent),)
         for name in names:
             fd, temporary = tempfile.mkstemp(prefix="incoming-", dir=directory)
             try:
