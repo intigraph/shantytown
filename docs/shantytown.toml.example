@@ -618,5 +618,12 @@ agents = []
 #                   union the legacy seeds with the windows. Needs an sd with
 #                   `sd msg` and a server that admits schema:Message.
 # Rollback: set it back to "seed"; window messages stay readable (`sd msg list`).
+#
+# operators: the human operator names. No agent may sign `[from <name>]` as one.
+# Each name also spells the operator labels: `needs-<name>`, `decision-<name>`,
+# `needs-<name>-decision`, `blocked:needs-<name>`, `<name>-directive`, an
+# `ASK <name>` title and the `<Name> ruling:` marker. The neutral `operator`
+# spelling of each always works, so st itself names nobody.
 # [inbox]
 # store = "message-graph"
+# operators = ["ada"]

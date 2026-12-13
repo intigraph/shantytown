@@ -470,11 +470,13 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
     # Passing an empty set would mark every item blocked; passing all ids would
     # claim everything is ready. Both would be fabrications, and both would make
     # this backend disagree with the others for a reason no reader could find.
+    from .operator_labels import directive_labels
+    directives = directive_labels()
     mine.sort(key=lambda it: plate_key(it.status, getattr(it, "priority", None),
                                        it.id, None, rank=it.rank,
                                        due_at=it.due_at, created_at=it.created_at,
                                        lane=getattr(it, "lane", None),
-                                       directive="stiwi-directive" in it.labels))
+                                       directive=bool(directives & set(it.labels))))
     return mine[0]
 
 

@@ -652,8 +652,8 @@ def _verified_sender(a, panes) -> tuple[str | None, bool]:
     if authenticated and getattr(a, "me", None) not in (None, authenticated):
         return None, False
     # aegis-vpy, 2026-11-27: an ephemeral job testing `st inbox` against a
-    # scratch root, with SHANTY_AGENT=stiwi in its environment, delivered a
-    # DURABLE "[from stiwi]" message to a lead, who acted on it as operator
+    # scratch root, with SHANTY_AGENT=<operator> in its environment, delivered a
+    # DURABLE "[from <operator>]" message to a lead, who acted on it as operator
     # direction. Three independent closures, each sufficient for its own leg:
     if (refusal := _scratch_root_refusal(a)):
         print(f"  refused: {refusal}", file=sys.stderr)

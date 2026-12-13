@@ -8,7 +8,7 @@ import pytest
 
 from shantytown import ruling_memory as rm, stop_policy as sp, stop_event
 
-RULING = 'Stiwi ruling: Keep the change disabled by default.\nAbout: repo-example\nTopic: stop-advice'
+RULING = 'Operator ruling: Keep the change disabled by default.\nAbout: repo-example\nTopic: stop-advice'
 
 
 def transcript(tmp_path, messages, codex=False, session='session-1'):
@@ -60,15 +60,15 @@ def test_explicit_user_ruling_blocks_once_and_new_state_rearms(tmp_path, armed, 
 @pytest.mark.parametrize('role,text', [
     ('assistant', RULING), ('tool', RULING), ('user', '> ' + RULING),
     ('user', 'Documentation example:\n' + RULING),
-    ('user', 'Stiwi might decide to use this.'), ('user', 'Stiwi said hello.'),
-    ('user', 'Stiwi ruling: Should this be enabled?'),
+    ('user', 'Operator might decide to use this.'), ('user', 'Operator said hello.'),
+    ('user', 'Operator ruling: Should this be enabled?'),
 ])
 def test_ambiguous_and_quoted_mentions_are_not_rulings(tmp_path, armed, role, text):
     assert rm.check(tmp_path, 'worker', transcript(tmp_path, [(role, text)])) is None
 
 
 def test_missing_scope_is_explicit_not_invented_and_shell_quoted(tmp_path, armed):
-    text = "Stiwi decided: Keep literal $(touch nope) and 'quoted' choices."
+    text = "Operator decided: Keep literal $(touch nope) and 'quoted' choices."
     reason = rm.check(tmp_path, 'worker', transcript(tmp_path, [('user', text)]))
     assert '${RULING_ABOUT:?' in reason and '${RULING_TOPIC:?' in reason
     command = next(line for line in reason.splitlines() if line.startswith('cy '))

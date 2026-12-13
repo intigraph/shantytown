@@ -130,14 +130,16 @@ def _fact_band(row, item, rows, proposals, by_id, now):
     labels = set(row['labels'])
     count = _open_blocker_count(row, by_id)
     item['open_blocker_count'] = count
+    from .operator_labels import blocked_needs_labels, needs_labels
+    operator_gates = {'blocked:human'} | blocked_needs_labels()
     stale = sorted(label for label in labels
-                   if label.startswith('blocked:') and label not in {'blocked:human', 'blocked:needs-stiwi'}) if count == 0 else []
+                   if label.startswith('blocked:') and label not in operator_gates) if count == 0 else []
     item['stale_gate'] = bool(stale)
     item['stale_gate_labels'] = stale
     if stale:
         item['citations'].append(dict(rule='stale-gate',
             fact='labels ' + ', '.join(stale) + '; measured zero open blockers; no hold released'))
-    human = labels.intersection({'blocked:human', 'blocked:needs-stiwi', 'desk', 'needs-stiwi'})
+    human = labels.intersection(operator_gates | {'desk'} | needs_labels())
     due = timestamp(row.get('due_at'))
     if human:
         band, basis = 'blocked', 'explicit human/desk gate'

@@ -37,7 +37,9 @@ def _decision_title(row):
 
 def eligible(row, *, operator_stopped=False):
     """Malformed parking metadata refuses release rather than ending a hold."""
+    from .operator_labels import needs_labels
     labels = row.get('labels') or []
+    needs = needs_labels()
     # Deploy records are phase-CAS reservations, not crew capacity. Even a
     # drained-but-open record must retain its owner for the deploy census.
     if not isinstance(labels, list) or is_deploy_operation(row) or is_ops_record(row) or is_ask(row):
@@ -55,7 +57,7 @@ def eligible(row, *, operator_stopped=False):
             and not _decision_title(row)
             and not row.get('defer_until') and not row.get('blocker_kind')
             and not any(str(label).startswith(('blocked:', 'deferred', 'parked'))
-                        or label in {'inbox', 'needs-stiwi', 'desk', 'decision-needed'}
+                        or label in {'inbox', 'desk', 'decision-needed'} | needs
                         for label in labels)
             and type(row.get('priority')) is int and row['priority'] in range(5))
 

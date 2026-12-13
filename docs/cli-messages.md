@@ -415,7 +415,7 @@ not false. The separate semantic report schema cannot authorize a live rank arm.
 
 Deterministic bands use proven open blockers, not a stored blocked/deferred
 status or a `blocked:*` claim. Positive open blockers, explicit
-`blocked:human`/`desk`/`needs-stiwi`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
+`blocked:human`/`desk`/`needs-operator`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
 with positive blockers it stays blocked.
 With proven zero blockers, other blocked labels produce a visible stale-gate
 flag. An open or deferred P0 behind a proven stale gate is immediate.

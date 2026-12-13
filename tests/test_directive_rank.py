@@ -10,20 +10,20 @@ def test_direct_and_dotted_and_explicit_parent_links():
 
 
 def test_label_inheritance_cycles_and_stale_flags():
-    rows = [{'id': 'a', 'labels': ['stiwi-directive'], 'parent': 'b'},
+    rows = [{'id': 'a', 'labels': ['operator-directive'], 'parent': 'b'},
             {'id': 'b', 'parent': 'a'}, {'id': 'c', 'directive_links': ['stale']}]
     result = annotate(rows, {})
-    assert result[1]['directive_links'] == ['label:stiwi-directive via a']
+    assert result[1]['directive_links'] == ['label:operator-directive via a']
     assert result[2]['directive_links'] == []
 
 
 def test_unknown_is_not_no_and_label_positive_survives_outage():
-    rows = [{'id': 'a'}, {'id': 'b', 'labels': ['stiwi-directive']}]
+    rows = [{'id': 'a'}, {'id': 'b', 'labels': ['operator-directive']}]
     def broken(root):
         raise TimeoutError()
     result = load(None, rows, reader=broken)
     assert result[0]['directive_links'] is None and 'UNKNOWN' in details(result[0])
-    assert result[1]['directive_links'] == ['label:stiwi-directive']
+    assert result[1]['directive_links'] == ['label:operator-directive']
 
 
 def test_suggestions_keep_priority_and_require_explicit_link():
@@ -48,7 +48,7 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
     monkeypatch.setattr(quipu, 'resolve_onto', lambda **kw: onto)
     monkeypatch.setattr(quipu, 'resolve_server', lambda **kw: 'https://example.invalid')
     rows = [{'directive': onto+'om-real', 'target': onto+'a'},
-            {'directive': onto+'stiwi-directive-real', 'target': 'https://seeds.local/item/b'},
+            {'directive': onto+'operator-directive-real', 'target': 'https://seeds.local/item/b'},
             {'directive': onto+'admin-ruling', 'target': onto+'c'},
             {'directive': 'https://foreign.invalid/om-fake', 'target': onto+'c'}]
     calls = []
@@ -56,7 +56,7 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
         calls.append((url, json.loads(body), budgets))
         return json.dumps({'rows': rows, 'count': len(rows), 'truncated': False})
     monkeypatch.setattr(_deadline_http, 'post', post)
-    assert read_links(None) == {'a': {'om-real'}, 'b': {'stiwi-directive-real'}}
+    assert read_links(None) == {'a': {'om-real'}, 'b': {'operator-directive-real'}}
     assert len(calls) == 1 and calls[0][2]['timeout'] == 2
     assert '(STR(?t) AS ?target)' in calls[0][1]['query']
 
@@ -105,13 +105,13 @@ def test_no_signal_preserves_relative_order_and_input_rows_are_unchanged():
 
 def test_later_suggestion_names_an_exact_rank_before_existing_later_work():
     result = load(None, [{'id': 'old', 'lane': 'later', 'rank': '-2.5'},
-                         {'id': 'directive', 'priority': 1, 'labels': ['stiwi-directive']}], reader=lambda root: {})
+                         {'id': 'directive', 'priority': 1, 'labels': ['operator-directive']}], reader=lambda root: {})
     assert '--lane later --rank -3.5' in action(result[1])
 
 
 def test_flat_parent_index_carries_label_ancestry_outside_candidate_rows():
     from shantytown.directive_rank import Links
     links = Links()
-    links['epic'] = {'label:stiwi-directive'}
+    links['epic'] = {'label:operator-directive'}
     links.parents['child'] = {'epic'}
-    assert annotate([{'id': 'child'}], links)[0]['directive_links'] == ['label:stiwi-directive via epic']
+    assert annotate([{'id': 'child'}], links)[0]['directive_links'] == ['label:operator-directive via epic']

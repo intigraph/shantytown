@@ -21,23 +21,34 @@ class Links(dict):
         self.parents = {}
 
 
-def link_query(onto, graph=None):
+def _labels(labels=None):
+    """`<operator>-directive` spellings, sorted so a query is reproducible."""
+    if labels is None:
+        from .operator_labels import directive_labels
+        labels = directive_labels()
+    return sorted(labels)
+
+
+def link_query(onto, graph=None, labels=None):
     from .seeds_plate import _iri
+    labels = _labels(labels)
     branches = []
     for kind in (onto + "Directive", QUECHUA + "Directive", "https://scbrown.github.io/quechua/ns#Directive"):
         for relation in (onto + "trackedBy", QUECHUA + "trackedBy", QUECHUA + "aboutWorkItem"):
             branches.append(f"{{ ?d a {_iri(kind)} ; {_iri(relation)} ?t . }}")
-    direct = ("{ { " + " UNION ".join(branches) + " } "
-              + f"FILTER(STRSTARTS(STR(?d), {json.dumps(onto + 'stiwi-directive-')}) || "
-              + f"STRSTARTS(STR(?d), {json.dumps(onto + 'om-')})) }}")
+    prefixes = [onto + label + '-' for label in labels] + [onto + 'om-']
+    direct = ("{ { " + " UNION ".join(branches) + " } FILTER("
+              + " || ".join(f"STRSTARTS(STR(?d), {json.dumps(p)})" for p in prefixes) + ") }")
+    keywords = " ".join(json.dumps(label) for label in labels)
     branches = [direct]
     if graph is not None:
         ephemeral = graph + '#seeds-ephemeral'
         for current in (graph, ephemeral):
             shadow = (f"FILTER NOT EXISTS {{ GRAPH {_iri(ephemeral)} {{ ?t a <https://schema.org/Action> }} }} "
                       if current == graph else '')
-            branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> "stiwi-directive" }} '
-                            + shadow + 'BIND("label:stiwi-directive" AS ?d) }')
+            branches.append(f'{{ VALUES ?keyword {{ {keywords} }} '
+                            f'GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> ?keyword }} '
+                            + shadow + 'BIND(CONCAT("label:", ?keyword) AS ?d) }')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?child <https://schema.org/isPartOf> ?t }} '
                             + shadow.replace('?t ', '?child ')
                             + 'BIND(CONCAT("parent:", STR(?child)) AS ?d) }')
@@ -50,9 +61,11 @@ def read_links(root, *, proof=None):
     from .quipu import resolve_onto, resolve_server
     from .query_identity import declared_query_identity, read_headers
     onto = resolve_onto(root=root)
+    from .operator_labels import directive_labels
+    labels = _labels(directive_labels(root))
     with declared_query_identity("st-directive-links", operation="directive-links"):
         raw = post((proof.quipu_url if proof else resolve_server(root=root)) + "/query",
-                   json.dumps({"query": link_query(onto, proof.graph if proof else None)}),
+                   json.dumps({"query": link_query(onto, proof.graph if proof else None, labels)}),
                    {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers()},
                    timeout=2, max_bytes=MAX_BYTES)
     result = json.loads(raw)
@@ -73,9 +86,10 @@ def read_links(root, *, proof=None):
             if not child or not ID.fullmatch(child):
                 raise ValueError('directive parent identity UNKNOWN')
             key = None
-        elif directive == 'label:stiwi-directive':
+        elif directive.startswith('label:') and directive.removeprefix('label:') in labels:
             key = directive
-        elif directive.startswith(onto) and directive[len(onto):].startswith(('stiwi-directive-', 'om-')):
+        elif directive.startswith(onto) and directive[len(onto):].startswith(
+                (*(label + '-' for label in labels), 'om-')):
             key = directive[len(onto):]
         else:
             continue
@@ -99,6 +113,7 @@ def annotate(rows, links):
     links. Labels remain independent positive evidence even during an outage.
     """
     by_id = {r['id']: r for r in rows}
+    directive_labels = _labels()
     result = []
     for row in rows:
         ident = row['id']
@@ -120,8 +135,8 @@ def annotate(rows, links):
             labels = parent_row.get('labels') or []
             if isinstance(labels, str):
                 labels = labels.split(',')
-            if 'stiwi-directive' in labels:
-                found.add('label:stiwi-directive' + (f' via {current}' if current != ident else ''))
+            found.update(f'label:{label}' + (f' via {current}' if current != ident else '')
+                         for label in directive_labels if label in labels)
             # Explicit parent metadata and canonical dotted IDs are both links.
             parent = parent_row.get('parent_id') or parent_row.get('parent')
             if isinstance(parent, str) and ID.fullmatch(parent):

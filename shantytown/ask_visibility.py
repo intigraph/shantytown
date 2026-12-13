@@ -1,7 +1,9 @@
 """ASK-class items stay visible; only the operator records Brief's Later choice."""
 from collections.abc import Mapping
 
-ASK_LABELS = frozenset({'needs-stiwi', 'blocked:human', 'desk', 'decision-needed', 'decision-stiwi'})
+# The operator-named spellings (`needs-<operator>`, `decision-<operator>`) come
+# from configuration; see operator_labels.
+ASK_LABELS = frozenset({'blocked:human', 'desk', 'decision-needed'})
 REFUSAL = ('Operator ruling bsf8: ASK-class items must stay visible and cannot be deferred; '
            "use Brief's Later choice, recorded by the operator, not by an agent")
 
@@ -25,13 +27,20 @@ def label_names(labels):
     return frozenset(names)
 
 
+def ask_labels(root=None):
+    from .operator_labels import decision_labels, needs_labels
+    return ASK_LABELS | needs_labels(root) | {
+        label for label in decision_labels(root) if label.startswith('decision-')}
+
+
 def is_ask(item):
+    from .operator_labels import ask_title_prefixes
     value = _fields(item)
     labels = label_names(value.get('labels'))
     return (str(value.get("issue_type") or value.get("type") or "").strip().lower() == "ask"
-            or bool(ASK_LABELS & labels)
+            or bool(ask_labels() & labels)
             or value.get('blocker_kind') == 'blocked:human'
-            or str(value.get('title', '')).strip().startswith('ASK Stiwi'))
+            or str(value.get('title', '')).strip().lower().startswith(ask_title_prefixes()))
 
 
 def refuse_deferral(item, changes):

@@ -502,15 +502,17 @@ the existing context advice before normal haul/policy work. Repeating Stop
 without changing that set proceeds through the ordinary policy; this reminder
 never requires a successful write to release the next Stop.
 
-Only a user message whose first line is `Stiwi ruling: <choice>` or
-`Stiwi decided: <choice>` qualifies (an optional `[from stiwi]` prefix is
-accepted). Assistant prose, tool output, quoted examples, questions and vague
+Only a user message whose first line is `<Name> ruling: <choice>` or
+`<Name> decided: <choice>` qualifies (an optional `[from <name>]` prefix is
+accepted). `<Name>` is `Operator` or a name listed in `[inbox] operators`,
+matched without regard to case. Assistant prose, tool output, quoted examples, questions and vague
 mentions do not qualify. This is an explicit attribution cue, not authentication
 of the human issuer. Verify the attribution before recording it.
 
-The reminder gives `cy record decision --chose ... --by person-stiwi --about ...
+The reminder gives `cy record decision --chose ... --by person-<name> --about ...
 --topic ...`, shell-quoting literal values. Optional `About: <entity>` and
-`Topic: <registered-topic>` lines supply those arguments. Without them the
+`Topic: <registered-topic>` lines supply those arguments. `<name>` is the first
+configured operator, or `operator` when none is configured. Without them the
 command uses required `RULING_ABOUT` and `RULING_TOPIC` shell variables and names
 what must be selected; it never invents entities or topics. Camayoc validates
 these fields and fills provenance. No command is executed by the hook.

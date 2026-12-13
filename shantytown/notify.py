@@ -1553,7 +1553,7 @@ class StalledAlerter:
     # aegis-es1tt: an anchor waiting on an owner/human DECISION is not a neglected
     # one — it is correctly parked, and telling its holder to "close it" is the
     # wrong action (the weaver/0lq5 care note). These label prefixes mark that
-    # class (decision-stiwi, blocked, blocked-on-human, awaiting-…). Matched on
+    # class (decision-<operator>, blocked, blocked-on-human, awaiting-…). Matched on
     # the labels bd already returns with each in_progress item, so it costs nothing.
     _BLOCKED_LABEL_PREFIXES = ("decision", "blocked", "awaiting", "needs-decision")
 
@@ -1581,7 +1581,7 @@ class StalledAlerter:
         escalated. Each stage fires ONCE per episode.
 
         CARE (aegis-es1tt): an anchor carrying a decision/blocked label (e.g.
-        decision-stiwi) is EXCLUDED — it is waiting on an owner answer already
+        decision-<operator>) is EXCLUDED — it is waiting on an owner answer already
         requested, and 'close it' is the wrong instruction. A worker holding
         ONLY such anchors is left entirely alone.
 

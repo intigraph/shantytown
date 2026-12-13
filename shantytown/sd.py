@@ -608,12 +608,14 @@ class SdTracker(BrTracker):
         key = 'stranded-duty:' + hashlib.sha256(ident.encode()).hexdigest()
         description = key + '\n' + json.dumps(payload, sort_keys=True)
 
+        from .operator_labels import needs_labels
+
         def exact():
             row = self.stranded_read(identifier)
             labels = set(row.get('labels') or [])
             if (row.get('id') != identifier or row.get('title') != 'P0 orphaned duty: ' + ident
                     or row.get('description') != description or 'orphaned-duty' not in labels
-                    or labels & {'needs-stiwi', 'blocked:human', 'desk', 'decision-needed'}
+                    or labels & ({'blocked:human', 'desk', 'decision-needed'} | needs_labels())
                     or row.get('priority') != 0
                     or row.get('status') not in {'open', 'closed'}
                     # An operator may re-route the repair and then close it

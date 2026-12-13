@@ -118,9 +118,9 @@ def is_board_message(title: str, labels=()) -> bool:
 # in live use), so match the FAMILY, not one spelling; a canonicalization is a
 # separate cleanup, and until it lands under-matching would silently reopen the
 # hole this closes.
-_DECISION_LABELS = frozenset({
-    "decision-needed", "decision-stiwi", "decision", "needs-stiwi-decision",
-})
+# The operator-named members (`decision-<operator>`, `needs-<operator>-decision`)
+# are added from configuration by operator_labels at each read.
+_DECISION_LABELS = frozenset({"decision-needed", "decision"})
 
 
 def is_decision(labels) -> bool:
@@ -139,7 +139,9 @@ def is_decision(labels) -> bool:
     (feed_check.hauls) and coordinator dispatch (feed_check.dispatchable) so the
     three cannot disagree about what a worker may be handed — the same single-
     predicate discipline as is_message, for the same drift reason."""
-    return any((lbl or "").strip().lower() in _DECISION_LABELS
+    from .operator_labels import decision_labels
+    known = _DECISION_LABELS | decision_labels()
+    return any((lbl or "").strip().lower() in known
                for lbl in (labels or []))
 
 
@@ -222,8 +224,9 @@ def is_anchor(labels) -> bool:
 # unsafe, it is impossible.
 # Human-only work can be OPEN/ready on a decision desk without blocked:human.
 # Counting it as available work produces false Rule Zero/priority alerts.
+# `needs-<operator>` joins from configuration (operator_labels).
 _HUMAN_BLOCKED_LABELS = frozenset({
-    "blocked:human", "blocked:external", "desk", "needs-stiwi",
+    "blocked:human", "blocked:external", "desk",
 })
 
 # Labels/titles for beads that are RECORDS, not work: a session handoff is a
@@ -270,7 +273,8 @@ def is_unfeedable(title, labels) -> bool:
     if any(t.startswith(p) for p in _RECORD_TITLE_PREFIXES):
         return True
     low = {(lbl or "").strip().lower() for lbl in (labels or [])}
-    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | _RECORD_LABELS))
+    from .operator_labels import needs_labels
+    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | needs_labels() | _RECORD_LABELS))
             or is_ops_label_set(low))
 
 

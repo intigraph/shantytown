@@ -76,7 +76,7 @@ class ClaudePane:
         if self.busy:
             rows += ["✶ Roosting… (2s · thinking)"]
         if self.shell:
-            return "\n".join(rows + ["", "stiwi@mac eph-task-abc123 % "])
+            return "\n".join(rows + ["", "operator@mac eph-task-abc123 % "])
         rows += ["", BORDER]
         if self.composer:
             rows += [f"{FG}❯\xa0\x1b[39m{self.composer[0]}"]
