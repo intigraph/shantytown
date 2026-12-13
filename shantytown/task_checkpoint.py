@@ -381,7 +381,8 @@ def resume(root, rec):
                 and eph._SHA.fullmatch(str(branch.get('head') or ''))):
             return branch
         return None
-    previous = [row for row in eph.records(root)
+    previous = [row for row in eph.records(root, include_archive=True,
+                                         where=lambda r: r.get('item') == rec.get('item'))
                 if row.get('name') != rec['name'] and row.get('item') == rec.get('item')
                 and row.get('repo') == rec.get('repo') and row.get('forge') == rec.get('forge')
                 and row.get('result') and saved(row)]

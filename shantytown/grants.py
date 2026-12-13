@@ -262,7 +262,7 @@ def environment(root, name):
 
 def stats(root, since=None):
     from .ephemeral import records
-    rows = [r for r in records(root) if r.get('grant') and
+    rows = [r for r in records(root, include_archive=True) if r.get('grant') and
             (not since or r['grant']['resolved_at'] >= since)]
     rules, reasons, never, refused_commands = Counter(), Counter(), Counter(), Counter()
     calls, bound, total, logs, empty, unknown = 0, 0, 0, 0, 0, 0

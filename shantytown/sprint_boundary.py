@@ -119,7 +119,8 @@ def ledger_digest(root, lead: str, since: float, until: float) -> str:
     """Ephemeral jobs this lead requested in the sprint, by outcome."""
     try:
         from . import ephemeral
-        records = ephemeral.records(root)
+        records = ephemeral.records(root, include_archive=True, where=lambda row: isinstance(
+            row.get("ended_at"), (int, float)) and since <= row["ended_at"] <= until)
     except Exception as error:
         return f"- jobs: UNKNOWN ({type(error).__name__})"
     outcomes: dict[str, list[str]] = {}

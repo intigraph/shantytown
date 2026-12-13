@@ -1711,6 +1711,22 @@ class StalledAlerter:
                 f"is working is invisible starvation.")
 
 
+def _read_failure_category(exc: BaseException) -> str:
+    """A fixed word for a failed read, safe to log where the message is not."""
+    import subprocess
+
+    from .answer import PartialAnswer
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout"
+    if isinstance(exc, PartialAnswer):
+        return "partial"
+    if isinstance(exc, (ConnectionError, OSError, subprocess.SubprocessError)):
+        return "unreachable"
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return "malformed"
+    return "other"
+
+
 class LeadStallAlerter:
     """A LEAD rendered `stalled` with READY work held raises ONE notice upward.
 
@@ -1787,7 +1803,14 @@ class LeadStallAlerter:
             active = list(self._in_progress())
             ready = list(self._ready())
             waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
-        except Exception:
+        except Exception as exc:
+            # Nothing is raised on a failed read, and nothing is recorded either, so
+            # the next good pass resumes every episode. Say so: a silent [] reads
+            # exactly like "no lead is stalled".
+            # Class and a fixed category only, never the message: an exception's
+            # text can carry a URL with credentials, a token or a private path.
+            self._log(f"lead-stall: work read FAILED ({type(exc).__name__}, {_read_failure_category(exc)}); "
+                      "stall state UNKNOWN this pass, no notice raised")
             return []
         store = self._load()
         now = self._now()

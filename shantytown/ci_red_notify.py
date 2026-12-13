@@ -7,12 +7,17 @@ from urllib.parse import quote
 from . import ephemeral as eph, pr_events as pe
 
 
-def recipient(ev, info, *, registry, jobs, assignee, fallbacks):
+def recipient(ev, info, *, registry, jobs, assignee, fallbacks, read=None):
     def resolve(name):
         if not isinstance(name, str) or not name:
             return None
         if eph.is_ephemeral_name(name):
-            job = next((j for j in jobs if j.get('name') == name), {})
+            # The PR's job may have ended days ago: `read` (by name) also
+            # finds an archived record (aegis-wye3.2).
+            job = next((j for j in jobs if j.get('name') == name), None)
+            if job is None and read is not None:
+                job = read(name)
+            job = job or {}
             name = job.get('reports_to')
         if not isinstance(name, str) or not name or eph.is_ephemeral_name(name):
             return None
@@ -170,6 +175,7 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             if (info.get('head') or {}).get('sha') != ev['head']:
                 raise ValueError('head UNKNOWN')
             owner = recipient(ev, info, registry=registry, jobs=jobs,
+                              read=lambda n: eph.read(root, n),
                               assignee=assignee, fallbacks=fallbacks)
             if not owner:
                 record(ev, 'owner-unknown', detail='owner UNKNOWN')
