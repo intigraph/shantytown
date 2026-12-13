@@ -2334,8 +2334,7 @@ existing admission rules.
 ## Job tool-shell environment (aegis-js1)
 
 A Codex task job's tool shells get owner-only (0700) directories in
-`<worktree>/.work/job-env/`: `XDG_RUNTIME_DIR` uses `run/`,
-`ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` use `ansible-local/` and
+`<worktree>/.work/job-env/`: `ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` use `ansible-local/` and
 `ansible-remote/`, `ANSIBLE_HOME` uses `ansible-home/`, `npm_config_cache` uses
 `npm-cache/`, `UV_CACHE_DIR` uses `uv-cache/`, `CARGO_HOME` uses `cargo/`, and
 `GOCACHE` uses `go-cache/`. Cargo fetches into its private registry using the
@@ -2347,7 +2346,21 @@ The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symli
 foreign owner or unexpected mode refuses launch. It is an explicit writable root
 and teardown removes it even when the worktree is retained. Uncertain cleanup
 preserves the directory and records that result. The worktree scratch is excluded
-from the clean-tree check. These settings reach tool shells through
+from the clean-tree check.
+
+`XDG_RUNTIME_DIR` is `/tmp/stj-<16 hex digits>/run` (0700). Its `bus` and
+`systemd` entries are symlinks to the same names in `/run/user/<uid>`, so
+`systemctl --user` and `systemd-run --user` can find the user manager. systemd
+259 reaches the user manager only through `$XDG_RUNTIME_DIR/systemd/private`; a
+runtime dir under the worktree pushed that socket path past the 108-byte limit
+and `systemd-run --user --scope` failed with E2BIG before it connected. Anything
+else a tool writes under `XDG_RUNTIME_DIR` stays job-local.
+
+That fixes the path only. Codex's workspace-write sandbox runs tool shells in
+their own PID namespace, where the manager's peer PID reads as 0 and sd-bus
+refuses the connection ("No data available"). So a memory-capped
+`systemd-run --user --scope` still fails inside a sandboxed Codex tool shell.
+Claude job shells are not namespaced and run it as-is. These settings reach tool shells through
 `shell_environment_policy.set`; Codex's own process and socket are unchanged.
 The launch allowlist accepts only the declared environment keys and path shapes.
 
