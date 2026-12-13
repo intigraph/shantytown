@@ -82,6 +82,8 @@ class Lane:
             share = Decimal(str(row["share"]))
         except (KeyError, InvalidOperation) as error:
             raise LaneRefused(f"lane share is not a decimal: {row.get('share')!r}") from error
+        if not share.is_finite():
+            raise LaneRefused(f"lane share is not finite: {row.get('share')!r}")
         return cls(name=row.get("name"), lead=row.get("lead"),
                    selector=normalize_selector(row.get("selector")),
                    epic=row.get("epic"), band=row.get("band"), share=share,
@@ -103,7 +105,9 @@ def lane_problems(lane: Lane) -> list[str]:
         problems.append(f"band {lane.band!r} not in {BANDS}")
     if lane.executor not in EXECUTORS:
         problems.append(f"executor {lane.executor!r} not in {EXECUTORS}")
-    if not (Decimal(0) <= lane.share <= SHARE_CAP):
+    if not isinstance(lane.share, Decimal) or not lane.share.is_finite():
+        problems.append(f"share {lane.share!r} is not a finite decimal")
+    elif not (Decimal(0) <= lane.share <= SHARE_CAP):
         problems.append(f"share {lane.share} outside [0, 1]")
     if (not isinstance(lane.unattended_hours, int) or isinstance(lane.unattended_hours, bool)
             or lane.unattended_hours < 1):
@@ -131,7 +135,8 @@ def set_problems(lanes: dict[str, Lane] | list[Lane]) -> list[str]:
     for lane in rows:
         seen[lane.selector] = seen.get(lane.selector, 0) + 1
     problems += [f"{s}: selector is held by {n} lanes" for s, n in seen.items() if n > 1]
-    total = sum((lane.share for lane in rows), Decimal(0))
+    total = sum((lane.share for lane in rows
+                 if isinstance(lane.share, Decimal) and lane.share.is_finite()), Decimal(0))
     if total > SHARE_CAP:
         problems.append(f"minimum capacity shares sum to {total}, above {SHARE_CAP}")
     return problems
@@ -169,9 +174,32 @@ FIELDS = {
 }
 #: Every lane triple, one row per value, so a second value for a singleton is
 #: seen rather than silently picked (the crew_lanes OPTIONAL form hides it).
-LANE_TRIPLES = (
-    f"SELECT ?lane ?p ?o WHERE {{ ?lane a <{NS}CrewLane> ; ?p ?o . "
-    f"VALUES ?p {{ {' '.join(f'<{p}>' for p in FIELDS.values())} }} }}")
+_PATTERN = (f"?lane a <{NS}CrewLane> ; ?p ?o . "
+            f"VALUES ?p {{ {' '.join(f'<{p}>' for p in FIELDS.values())} }}")
+LANE_TRIPLES = f"SELECT ?lane ?p ?o WHERE {{ {_PATTERN} }}"
+_IRI = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|\\^`]+')
+
+
+def lane_triples(graph: str | None = None) -> str:
+    """The lane read, scoped to the graph the writer writes (default dataset if none)."""
+    if graph is None:
+        return LANE_TRIPLES
+    if not _IRI.fullmatch(graph):
+        raise LaneRefused(f"graph {graph!r} is not an absolute IRI")
+    return f"SELECT ?lane ?p ?o WHERE {{ GRAPH <{graph}> {{ {_PATTERN} }} }}"
+
+
+def read_rows(registry, graph: str | None = None) -> list[dict]:
+    """One complete lane read, or Unknown. Truncated, failed, refused: never rows."""
+    from .answer import CouldNotLook
+    from .quipu import QuipuQueryRejected
+    try:
+        answer = registry._query_answer(lane_triples(graph))
+    except (CouldNotLook, QuipuQueryRejected, OSError, ValueError) as error:
+        raise Unknown(f"lane read failed: {type(error).__name__}: {error}") from error
+    if not answer.complete:
+        raise Unknown(f"lane read truncated: {answer.note() or 'quipu capped the result'}")
+    return answer.exact()
 
 
 def _value(cell):
@@ -301,28 +329,47 @@ def main(argv=None) -> int:
     w.add_argument("--graph")
     w.add_argument("--dry-run", action="store_true")
     w.add_argument("--root", type=Path, default=Path(os.environ.get("SHANTY_ROOT", ".shanty")))
-    sub.add_parser("check", help="read every lane and apply the consumer re-check")
+    c = sub.add_parser("check", help="read every lane and apply the consumer re-check")
+    c.add_argument("--graph")
     args = parser.parse_args(argv)
     from .quipu import QuipuRegistry
-    registry = QuipuRegistry(client_label="crew-lanes", timeout=30)
+    try:
+        registry = QuipuRegistry(client_label="crew-lanes", timeout=30)
+    except Exception as error:
+        print(f"crew lanes UNKNOWN: registry unavailable: {type(error).__name__}: {error}")
+        return 3
     if args.verb == "check":
         try:
-            lanes = read_lanes(registry._query(LANE_TRIPLES))
-        except Unknown as error:
+            lanes = read_lanes(read_rows(registry, args.graph))
+        except (Unknown, LaneRefused) as error:
             print(f"crew lanes UNKNOWN: {error}")
             return 3
         for lane in sorted(lanes, key=lambda item: item.selector):
             print(f"{lane.selector} {lane.name} lead={lane.lead} share={lane.share} band={lane.band}")
         return 0
-    proposed = [Lane.from_dict(row) for row in json.loads(args.spec.read_text())]
+    try:
+        rows = json.loads(args.spec.read_text())
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise LaneRefused("spec must be a JSON list of lane objects")
+        proposed = [Lane.from_dict(row) for row in rows]
+        lane_triples(args.graph)
+    except (OSError, ValueError, LaneRefused) as error:
+        print(f"refused: {error}")
+        return 2
     project = ((lambda turtle: print(turtle)) if args.dry_run
                else _adapter_project(args.task, args.graph))
     try:
-        written = write(proposed, read_existing=lambda: registry._query(LANE_TRIPLES),
+        written = write(proposed, read_existing=lambda: read_rows(registry, args.graph),
                         project=project, lock_path=args.root / "crew-lanes" / "writer.lock")
     except LaneRefused as error:
         print(f"refused: {error}")
         return 2
+    except Unknown as error:
+        print(f"refused, existing lanes UNKNOWN: {error}")
+        return 3
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(f"write UNKNOWN: {error}")
+        return 3
     verb = "would write" if args.dry_run else "written"
     print(f"{verb}: " + (", ".join(written) if written else "nothing new"))
     return 0

@@ -62,7 +62,11 @@ three parts together, none of them sufficient alone.
 4. **Consumer re-check.** Readers use `crew_lanes.read_lanes` (or
    `python -m shantytown.crew_lanes check`). A failed, truncated or empty read,
    a missing or repeated singleton, an IRI that does not match its selector, a
-   shared selector or floors above 1.0 is UNKNOWN, never an allocation.
+   shared selector or floors above 1.0 is UNKNOWN, never an allocation. A
+   non-finite share is refused. Both verbs read through the registry's
+   truncation-aware answer, and `--graph G` reads the same graph it writes, so a
+   capped or out-of-graph read can never admit a lane over the cap. Read failures
+   exit 3 (UNKNOWN); refusals exit 2.
 
 The initial lane spec is `knowledge/crew-lanes-initial.json`.
 

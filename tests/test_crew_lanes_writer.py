@@ -104,3 +104,94 @@ def test_an_unreadable_existing_set_refuses_before_any_write():
         cl.write(spec(), read_existing=broken, project=projected.append,
                  lock_path=Path("/tmp/lanes-broken.lock"))
     assert projected == []
+
+
+# --- review fixes (eph-review-ptera-3) -------------------------------------------
+
+from shantytown.quipu import QuipuRegistry, QuipuUnreachable, QuipuQueryRejected, QuipuNotQuipu
+
+
+class FakeRegistry(QuipuRegistry):
+    """The real _query_answer over a scripted _query: truncation is quipu's flag."""
+    rows: list = []
+    truncated = False
+    error = None
+    seen: list = []
+
+    def __init__(self, *a, **k):
+        self.server, self.onto, self.timeout = "http://quipu.test", cl.NS, 1
+
+    def _query(self, sparql):
+        FakeRegistry.seen.append(sparql)
+        if FakeRegistry.error:
+            raise FakeRegistry.error
+        self._last_query_truncated = FakeRegistry.truncated
+        return FakeRegistry.rows
+
+
+@pytest.fixture
+def cli(monkeypatch, tmp_path):
+    from shantytown import quipu
+    monkeypatch.setattr(quipu, "QuipuRegistry", FakeRegistry)
+    FakeRegistry.rows, FakeRegistry.truncated, FakeRegistry.error, FakeRegistry.seen = [], False, None, []
+    projected = []
+    monkeypatch.setattr(cl, "_adapter_project", lambda task, graph: projected.append)
+    spec = tmp_path / "lab.json"
+    spec.write_text(json.dumps([{"name": "lab", "lead": "arnold", "selector": "lane:lab", "epic": "aegis-if9v",
+                                 "band": "normal", "share": "0.5", "source": spec_source()}]))
+    return spec, projected, tmp_path
+
+
+def spec_source():
+    return spec()[0].source
+
+
+def test_a_truncated_existing_lane_read_refuses_the_write(cli, capsys):
+    # Quipu returned only ops+product (0.50) of the real 0.75 and said truncated:
+    # a 0.5 lane would pass on the partial set and break the cap on the real one.
+    spec_file, projected, root = cli
+    FakeRegistry.rows, FakeRegistry.truncated = triples(spec()[:2]), True
+    code = cl.main(["write", str(spec_file), "--task", "aegis-if9v.1", "--root", str(root)])
+    assert code == 3 and projected == []
+    assert "UNKNOWN" in capsys.readouterr().out
+    assert cl.main(["check"]) == 3                     # the consumer verb too
+
+
+@pytest.mark.parametrize("error", [QuipuUnreachable("down"), QuipuNotQuipu("stranger"),
+                                   QuipuQueryRejected("400"), OSError("reset")])
+def test_read_failures_are_unknown_not_tracebacks(cli, capsys, error):
+    spec_file, projected, root = cli
+    FakeRegistry.error = error
+    assert cl.main(["check"]) == 3
+    assert cl.main(["write", str(spec_file), "--task", "t", "--root", str(root)]) == 3
+    assert projected == [] and capsys.readouterr().out.count("UNKNOWN") == 2
+
+
+def test_write_reads_the_graph_it_writes(cli):
+    spec_file, projected, root = cli
+    graph = "https://example.test/lanes"
+    FakeRegistry.rows = triples(spec())                # that graph already holds 0.75
+    assert cl.main(["write", str(spec_file), "--task", "t", "--graph", graph, "--root", str(root)]) == 2
+    assert FakeRegistry.seen and all(f"GRAPH <{graph}>" in q for q in FakeRegistry.seen)
+    assert projected == []
+    with pytest.raises(cl.LaneRefused):
+        cl.lane_triples("not an iri> } DROP")
+    assert cl.main(["write", str(spec_file), "--task", "t", "--graph", "bad graph", "--root", str(root)]) == 2
+
+
+def test_a_complete_read_admits_a_lane_within_the_cap(cli):
+    spec_file, projected, root = cli
+    spec_file.write_text(spec_file.read_text().replace('"0.5"', '"0.25"'))
+    FakeRegistry.rows = triples(spec())
+    assert cl.main(["write", str(spec_file), "--task", "t", "--root", str(root)]) == 0
+    assert len(projected) == 1 and "crew-lane-lab" in projected[0]
+
+
+@pytest.mark.parametrize("share", ["NaN", "sNaN", "Infinity", "-Infinity"])
+def test_non_finite_shares_are_refused(share):
+    with pytest.raises(cl.LaneRefused, match="not finite"):
+        cl.Lane.from_dict({**json.loads((ROOT / "docs/knowledge/crew-lanes-initial.json").read_text())[0],
+                           "share": share})
+    hand = cl.to_turtle(spec()).replace('"0.10"^^', f'"{share}"^^')
+    with pytest.raises(cl.Unknown):
+        cl.read_lanes(triples(hand))
