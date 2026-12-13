@@ -1430,6 +1430,17 @@ def test_chase_no_fire(store, tmp_path, monkeypatch, kwargs, rc):
     assert eph.tickets(root) == [] and launched == []
 
 
+@pytest.mark.parametrize("field", ["dependency_count", "comments_total"])
+def test_chase_boolean_count_keeps_event_pending(store, tmp_path, monkeypatch, field):
+    root, panes, launched = store
+    row = _row(item="it-1")
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, {**row, field: False})
+    path = _write(tmp_path / "chase.jsonl", _chase())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert eph.tickets(root) == [] and launched == []
+
+
 def test_hand_spawn_has_no_chase_attribution(store, monkeypatch):
     root, panes, launched = store
     monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")

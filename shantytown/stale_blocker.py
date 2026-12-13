@@ -15,7 +15,9 @@ def _stamp(value):
 
 def _detail(adapter, item):
     row = adapter.show(item).exact()
+    # JSON booleans compare equal to counts of zero or one in Python.
     if (row["id"] != item or row.get("unreadable_deps") or not isinstance(row["dependencies"], list)
+            or type(row["dependency_count"]) is not int
             or len(row["dependencies"]) != row["dependency_count"]):
         raise ValueError("incomplete dependency read")
     return row
@@ -47,7 +49,7 @@ def check(adapter, event, ready, now=None):
             if row[field][key] != []:
                 return "superseded", "external or decision gate"
         comments = adapter.ruling_comments(item)
-        if len(comments) != row["comments_total"]:
+        if type(row["comments_total"]) is not int or len(comments) != row["comments_total"]:
             return "pending", "comment inventory changed during read"
         last = max([_stamp(row["updated_at"])] + [_stamp(c["created_at"]) for c in comments])
         if now - last <= timedelta(hours=24):
