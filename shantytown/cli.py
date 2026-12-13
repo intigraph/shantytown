@@ -4390,9 +4390,9 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
 
 
 def _spawn_base_ci(req, *, cfg=None):
-    """(branch, head, failing check names) for the repo's default branch, or None.
+    """(branch, head, failing REQUIRED check names) for the default branch, or None.
 
-    One bounded forge read. Any failure is UNKNOWN and the spawn proceeds as
+    Bounded forge reads; the protection read happens only when something fails. Any failure is UNKNOWN and the spawn proceeds as
     before, with a note; it never blocks on a forge outage."""
     from . import ci_red_notify
     from .ephemeral import _SHA
@@ -4409,6 +4409,13 @@ def _spawn_base_ci(req, *, cfg=None):
         if not _SHA.fullmatch(head or ""):
             raise ValueError("base head unproved")
         failing = ci_red_notify.checks({"repo": req.repo, "head": head, "forge": req.forge}, api)
+        if failing:
+            # Only a check the forge requires to merge makes the base red
+            # (aegis-xkx): a failed non-required check, such as quipu's
+            # merge_group Hold gate on an already merged group, cannot be made
+            # green and must not refuse every task spawn on the repo.
+            required = ci_red_notify.required_contexts(req.repo, branch, req.forge, api)
+            failing = ci_red_notify.required_failing(failing, required, req.forge)
         return branch, head, tuple(failing)
     except Exception as error:  # noqa: BLE001 — UNKNOWN base CI never blocks a spawn
         print(f"  note: base CI UNKNOWN for {req.repo} ({type(error).__name__}); not checked",
