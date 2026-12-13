@@ -163,7 +163,7 @@ def test_the_tracker_mapping_is_an_ordinary_item_a_human_can_see(tmp_path: Path)
     raw = json.loads((tmp_path / "items" / f"{msg.id}.json").read_text())
     assert raw["title"] == "inbox: read st-1"
     assert raw["assignee"] == "ellie"
-    assert raw["labels"] == "inbox"
+    assert raw["labels"] == ["inbox"]
     assert "sattler" in raw["description"]
 
 

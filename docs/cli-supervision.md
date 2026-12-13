@@ -228,7 +228,10 @@ Scope ownership follows the pane's process tree and reparented runtimes whose
 launch environment matches both the agent and deployment. A descendant's
 protected environment does not prevent ownership proof through that ancestry.
 A protected process with no matching ancestor remains unproven; the governor
-refuses to change that scope's limits.
+refuses to change that scope's limits. The check re-walks the scope until two
+walks agree, so a hook worker reparented while the check runs is attributed by
+its own environment rather than refused. A refusal names one unproven process
+(pid, command name, parent pid).
 
 ## Configurable quiet-time detectors
 
@@ -518,7 +521,9 @@ Non-owner hosts retain local supervision but do not run this shared-board sweep.
 
 ### Ranking action lists
 
-The owner tend sweep repeats open, unlaned work every pass: a total count
+The owner tend sweep sends both new-seed batches and unranked reminders
+to the role selected by `[triage] recipient_role` (default `administrator`).
+It repeats open, unlaned work every pass: a total count
 and the oldest ten items, even if those items were previously announced.
 New-seed notices show current priority, board lane, team lane, directive
 link evidence and a suggested `st work item update` command. Directive P0
