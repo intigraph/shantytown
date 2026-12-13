@@ -4653,7 +4653,7 @@ def disk_build_caches() -> tuple[str, ...]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
@@ -4663,7 +4663,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):
-        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run, budget_s=orphan_budget_s)
     # Repair configurations left by older teardown versions. Keep the same
     # ledger lock as teardown/provisioning; never sweep arbitrary settings.
     with lock(root):
