@@ -76,10 +76,14 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
                            'blocker_kind', 'closed_at', 'close_reason')
 
 
+# Work-item fields whose `sd create` flag is not the field name: sd spells the
+# close reason `--reason` and the due time `--due`. An unknown flag is a clap
+# parse error (exit 2), so every create carrying it fails before any write.
+SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
+
+
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
-
-    _supports_closed_children = True
 
     def terminal_read(self, item_id):
         return self.stranded_read(item_id)
@@ -169,7 +173,7 @@ class SdTracker(BrTracker):
         args = ["create", title, "--json"]
         for key, value in fields.items():
             if value is not None:
-                flag = "due" if key == "due_at" else key.replace("_", "-")
+                flag = SD_CREATE_FLAGS.get(key, key.replace("_", "-"))
                 args.append(f"--{flag}={value}")
         args.extend(f"--new-despite={item}" for item in (overrides or []))
         result = self._bd(*args)

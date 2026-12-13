@@ -304,7 +304,6 @@ class FilesTracker:
     """A work item is a json file. That's the whole tracker."""
 
     _structured_defer = True
-    _supports_closed_children = True
 
     def __init__(self, root: Path):
         # NO mkdir here. Constructing a tracker must not touch the disk.
