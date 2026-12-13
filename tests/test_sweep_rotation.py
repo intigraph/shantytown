@@ -126,8 +126,6 @@ def test_saved_census_cursor_is_consumed_when_it_becomes_mandatory(tmp_path):
     assert rotation.admission("next", within_budget=True) is None
 
 
-# aegis-852g: new-seeds sat 25th in the best-effort order and missed 31 of 58
-# rotations in 24h on vati while costing a median 7s.
 _ORDER = ["overdue-sweep", "new-seeds"] + [f"s{i}" for i in range(24)]
 
 

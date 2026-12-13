@@ -19508,11 +19508,8 @@ def _tend_once(a, quiet: bool = False) -> int:
             overdue_sent = _fleet_sweep("overdue-sweep",run_due_reminders)
             if overdue_sent:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
-        # NEW SEEDS (Stiwi 2026-11-27): every new non-pointer seed reaches the
-        # triage recipient in ONE batched notice with its likely duplicates, so it is
-        # ranked, linked, modified or rejected instead of piling up unranked.
-        # RESERVED right after the shared notifier (aegis-852g): the rotation never
-        # skips it, but it still waits for the time budget like overdue-sweep.
+        # Batch new seeds with likely duplicates for triage before slower
+        # best-effort sweeps can exhaust the remaining budget.
         from . import seed_notify as seed_notify_mod
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
