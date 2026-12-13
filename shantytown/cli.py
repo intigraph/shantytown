@@ -14714,7 +14714,7 @@ def _cmd_project(a) -> int:
         # ROOTED. `hier_mod.resolve`'s default factory built QuipuRegistry() with
         # no root, so `[env]` in shantytown.toml was never read on this path and a
         # plain-shell sync fell back to the example namespace + localhost:3030 —
-        # measured on the MacBook as an "empty fleet" from a reachable graph
+        # measured on the second host as an "empty fleet" from a reachable graph
         # (aegis-5du1bz / aegis-aphj31). The lambda keeps the seam patchable at
         # `cli.QuipuRegistry` for the tests, which construct it with no args.
         source, src_info = hier_mod.resolve(
@@ -14745,7 +14745,7 @@ def _cmd_project(a) -> int:
         return CANNOT_TELL
 
     # HOST SCOPING (aegis-5du1bz). A fleet is now two hosts sharing one graph, and
-    # "the graph's crew" is no longer "this host's crew". Measured on the MacBook
+    # "the graph's crew" is no longer "this host's crew". Measured on the second host
     # before this existed: a dry-run there would have minted 13 cards for the worker host's
     # entire crew, demoted the Mac's administrator to worker and orphaned it.
     #
@@ -14920,7 +14920,7 @@ def _cmd_project(a) -> int:
     # NEVER DEMOTE THE ADMINISTRATOR FROM A SYNC (aegis-5du1bz). Not --force,
     # not --allow-breakage: a sync is a projection, and a projection that turns
     # the root of the tree into a worker has not projected anything, it has
-    # decapitated the host. The MacBook dry-run would have done exactly this
+    # decapitated the host. The second host dry-run would have done exactly this
     # to hammond, silently, on the strength of an undeclared role. Changing who
     # the administrator is happens through `st fleet roles set`, on purpose, once.
     decap = [(n, b, af) for n, b, af, _l, _new in changes
@@ -16115,7 +16115,7 @@ def _spawn_self_cycle_server(a, agent: str) -> str:
     """Start the detached waiter that performs THIS agent's request (aegis-oj2z7m).
 
     The request used to wait for a fleet-wide `st fleet tend`, and on a host
-    where none runs (the MacBook) it never came. The waiter is scoped to one
+    where none runs (the second host) it never came. The waiter is scoped to one
     agent, runs in its own session so a respawn of the agent's pane cannot kill
     it, and gives up after SELF_SERVE_TIMEOUT_S, leaving the request for tend.
     Returns the log path, or "" when disabled or the spawn failed."""
