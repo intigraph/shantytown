@@ -57,6 +57,7 @@ for the restrictions.
 
 | table | what it controls | explained in |
 |---|---|---|
+| `[triage]` | Set `recipient_role = "planner"` to send new-seed batches and unranked reminders to the first matching registry card. Use a built-in role or declare a custom role under `[roles.planner]`; a card in that tree position wins, otherwise the first card that stacks the role in its `roles` set (so a lead can take it without losing its lead position). Remove the key to restore `administrator`. Missing or unreachable recipients leave delivery pending without forwarding to the administrator. | [Ranking action lists](cli-supervision.md#ranking-action-lists) |
 | `[fleet]`, `[modes.<name>]`, `[admin_wake_budget]` | stand-down, load limits, named crew sets, administrator wake limits | the [example file](shantytown.toml.example) |
 | `[governor]` and its tiers, `[session_budget]` | holds on provider usage, per-session ceilings | the example file |
 | `[harness]`, `[model]` | which agent program and model a card runs | the example file, [Harnesses](harnesses.md) |

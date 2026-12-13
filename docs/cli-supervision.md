@@ -518,7 +518,9 @@ Non-owner hosts retain local supervision but do not run this shared-board sweep.
 
 ### Ranking action lists
 
-The owner tend sweep repeats open, unlaned work every pass: a total count
+The owner tend sweep sends both new-seed batches and unranked reminders
+to the role selected by `[triage] recipient_role` (default `administrator`).
+It repeats open, unlaned work every pass: a total count
 and the oldest ten items, even if those items were previously announced.
 New-seed notices show current priority, board lane, team lane, directive
 link evidence and a suggested `st work item update` command. Directive P0
