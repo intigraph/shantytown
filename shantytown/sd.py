@@ -1286,9 +1286,9 @@ class SdTracker(BrTracker):
         ready = self._candidate_ready(candidates)
         return [r for r in candidates if r["id"] in ready], rows
 
-    def queue_rows(self):
+    def queue_rows(self, lanes=('now', 'next')):
         from .seeds_plate import queue_rows
-        return queue_rows(self.prove_store(), timeout=self.timeout).exact()
+        return queue_rows(self.prove_store(), timeout=self.timeout, lanes=lanes).exact()
 
     def queue_owner_rows(self, owner):
         from .seeds_plate import owner_rows

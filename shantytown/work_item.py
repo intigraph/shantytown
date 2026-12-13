@@ -353,13 +353,16 @@ def _command(args, tracker):
                 or 'rank' in fields and item.lane == 'now' and fields.get('lane', 'now') == 'now'
                 and fields['rank'] != item.rank):
             # Both cases need a COMPLETE capped read: an incomplete or over-cap
-            # queue refuses here, fail-closed, before any write.
+            # read refuses here, fail-closed, before any write. Entering Now reads
+            # both lanes. A reorder within Now reads Now alone: it cannot change
+            # either lane's occupancy, so an over-cap Next must not block it.
             if item.lane == 'now' and (getattr(args, 'quote', None) or getattr(args, 'requester', None)
                                        or getattr(args, 'urgent', False)):
                 # A reorder needs no operator quote; refuse it rather than ignore it.
                 raise ValueError('--quote, --requester and --urgent apply only to entering Now; '
                                  'a reorder within Now takes --rank alone')
-            rows = validate(tracker.queue_rows())
+            entering = item.lane != 'now'
+            rows = validate(tracker.queue_rows() if entering else tracker.queue_rows(lanes=('now',)))
             if item.lane != 'now':
                 queue_comment = promotion(getattr(args, 'quote', None),
                     getattr(args, 'requester', None), getattr(args, 'urgent', False),
