@@ -4920,7 +4920,10 @@ def _forge_full_name(slug: str) -> str | None:
     return name if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) else None
 
 
-def _spawn_item_comment(a):
+def _spawn_item_comment(a, actor=None):
+    """The item-comment leg. `actor` names the ephemeral job a result comment
+    is written for: st's controller may record it (a refused launch), but job
+    writes carry the job identity."""
     from .work_item import _comments, exact, comment_verified
 
     def comment(item_id, body):
@@ -4928,10 +4931,29 @@ def _spawn_item_comment(a):
         # only the comment leg, never the event or the teardown (notify()).
         tracker = _tracker(a)
         exact(tracker, item_id)
-        receipt = _comments(tracker, item_id, body)
+        with _declared_actor(tracker, actor):
+            receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
     return comment
+
+
+@contextlib.contextmanager
+def _declared_actor(tracker, actor):
+    """Name `actor` (an ephemeral job) on this tracker's writes for the block.
+
+    Job writes carry the job identity even when the st controller makes them
+    for the job, e.g. after a refused launch. The process principal is still
+    recorded by the store; it is the audit trail for who actually wrote."""
+    if not actor:
+        yield
+        return
+    previous = getattr(tracker, "declared_actor", None)
+    tracker.declared_actor = actor
+    try:
+        yield
+    finally:
+        tracker.declared_actor = previous
 
 
 def _spawn_result_evidence(a):
@@ -4943,9 +4965,10 @@ def _spawn_result_evidence(a):
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
-        child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                               parent=rec['item'], description=body, status='closed',
-                               close_reason='Completed run evidence')
+        with _declared_actor(tracker, rec['name']):
+            child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                                   parent=rec['item'], description=body, status='closed',
+                                   close_reason='Completed run evidence')
         observed = exact(tracker, child.id)
         if (child.id == rec['item'] or observed.status != 'closed'
                 or observed.description != body):
@@ -5095,7 +5118,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
     card_of, is_up, wake = _spawn_result_route(a, panes)
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                persist_event=events.persist,
-                               comment=_spawn_item_comment(a),
+                               comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
                                card_of=card_of, is_up=is_up, wake=wake if wake_result else None,

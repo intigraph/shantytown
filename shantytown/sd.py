@@ -1568,7 +1568,12 @@ class SdTracker(BrTracker):
         from .actor_identity import authenticated_actor
         actor = authenticated_actor() or os.environ.get("SHANTY_AGENT", "").strip()
         explicit_actor = any(arg == "--actor" or arg.startswith("--actor=") for arg in args)
-        identity = ["--actor", actor] if actor and not explicit_actor else []
+        # A write the st controller makes FOR an ephemeral job (its result
+        # evidence after a refused launch) carries the job's name as the actor;
+        # the signing profile, and so the recorded principal, stay this process.
+        declared = getattr(self, "declared_actor", None)
+        named = declared or actor
+        identity = ["--actor", named] if named and not explicit_actor else []
         translated = list(self._translate(args))
         from .tracker_result import active
         if active() and "--json" not in translated:
@@ -1621,7 +1626,7 @@ class SdTracker(BrTracker):
             result = None
             try:
                 if mutation(self._translate(args)) and not pinned_config:
-                    asserted = actor
+                    asserted = named
                     for i, arg in enumerate(args):
                         if arg.startswith('--actor='):
                             asserted = arg.partition('=')[2]
