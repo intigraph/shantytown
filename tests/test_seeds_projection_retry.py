@@ -138,3 +138,12 @@ def test_pooled_timeout_rechecks_deadline_before_last_attempt(monkeypatch):
         cache._watermark("https://example.test", 30, send)
     assert calls == pytest.approx([4, .9])
     assert budget["remaining"] == 0
+
+
+def test_exhausted_repairs_are_a_consistency_move_not_a_store_refusal():
+    """aegis-a5pr: a plain ValueError here was shared to other hook readers as a refusal."""
+    budget=dict(remaining=0,deadline=time.monotonic()+90)
+    with cache.projection_reads(budget),pytest.raises(cache.RepairBudgetExhausted) as raised:
+        cache.repair_entities(cache.EntityChanges({'urn:test'},('store',10)))
+    assert isinstance(raised.value,cache.WatermarkMoved)
+    assert 'retry budget' in str(raised.value)

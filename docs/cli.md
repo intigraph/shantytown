@@ -72,7 +72,7 @@ st agent                      one agent
   spawn --pool <status|size N|config|pause|drain|resume>
                               see and manage the ephemeral pool: runtime size, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
-  spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N]
+  spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead:
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the

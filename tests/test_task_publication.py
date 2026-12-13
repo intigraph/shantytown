@@ -818,3 +818,69 @@ def test_a_receipt_never_admits_someone_elses_head(repair, fault):
         pub.publish(rec, final, gh=lambda _: info, git=run)
     assert len([c for c in calls if c[2] == 'push']) == pushes
     assert git('--git-dir', remote, 'rev-parse', 'refs/heads/feature/fix').stdout.strip() == head
+
+
+def _linked_item(monkeypatch, info, reads):
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    link = 'Watch main only. Earlier work: https://github.com/o/n/pull/7'
+    def context(a, item):
+        a._spawn_item_snapshot = SimpleNamespace(description=link, notes='')
+        return ''
+    monkeypatch.setattr(cli, '_spawn_item_context', context)
+    monkeypatch.setattr(work_item, '_comments', lambda *a: [])
+    def gh(path):
+        reads.append(path)
+        return {'full_name': 'o/n'} if path == 'repos/o/n' else info
+    monkeypatch.setattr(cli, '_gh_json', gh)
+
+
+def test_an_adopted_item_pr_is_announced_at_launch(store, repair, monkeypatch, capsys):
+    """aegis-prt: the launcher passed no --pr and was never told the job would
+    work the item's linked PR; the launch line and the spawned line now say so."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _, _, info, *_ = repair
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], info['head']['sha']).returncode == 0
+    _linked_item(monkeypatch, info, [])
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1') == cli.OK
+    out = capsys.readouterr().out
+    assert 'bound to PR o/n#7: linked from it-1 (no --pr given); pass --no-pr' in out
+    assert 'for PR o/n#7' in out
+    rec, = eph.records(root)
+    assert rec['pr'] == 7 and len(launched) == 1
+
+
+def test_no_pr_keeps_a_task_job_off_the_items_linked_pr(store, repair, monkeypatch, capsys):
+    """The #1818 case: a main-only watch job on an item that links a PR."""
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    reads = []
+    _linked_item(monkeypatch, repair[2], reads)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1',
+               '--no-pr') == cli.OK
+    out = capsys.readouterr().out
+    assert 'no PR binding (--no-pr)' in out and 'for PR' not in out
+    rec, = eph.records(root)
+    assert rec.get('pr') is None and 'pr_adoption' not in rec and 'publication_binding' not in rec
+    assert rec['no_pr'] is True
+    assert not [p for p in reads if '/pulls/' in p]          # the linked PR is not even read
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('extra,why', [
+    (['--pr', '7'], 'conflicts with --pr'),
+    (['--job', 'review', '--pr', '7'], 'only to --job task'),
+])
+def test_no_pr_refuses_a_conflicting_launch(store, repair, monkeypatch, capsys, extra, why):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    _linked_item(monkeypatch, repair[2], [])
+    job = [] if '--job' in extra else ['--job', 'task']
+    assert _st(root, '--ephemeral', *job, '--repo', 'o/n', '--item', 'it-1',
+               '--no-pr', *extra) == cli.REFUSED
+    assert why in capsys.readouterr().err
+    assert launched == [] and eph.records(root) == []

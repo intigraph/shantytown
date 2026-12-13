@@ -2130,6 +2130,14 @@ is not this job's PR: it is skipped and the task starts a fresh branch. An
 unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
+Adoption is never silent: the launch prints `bound to PR R#N: linked from <item>
+(no --pr given); pass --no-pr to work without it`, and the `spawned` line names
+the PR. For work that must not touch the linked PR, such as a watch of `main`,
+pass `--no-pr`. The job then has no PR binding at all: the linked PR is not read,
+a previous job's published PR is not resumed, and the ledger records `no_pr`.
+A queued ticket keeps the flag when the drain launches it. `--no-pr` with `--pr`,
+or on a job other than `task`, is refused before launch.
+
 At launch, an attended task job with an existing PR records its internal,
 same-repository head branch and SHA as its publication binding. The forge API
 must identify both head and base repositories as the requested repository;

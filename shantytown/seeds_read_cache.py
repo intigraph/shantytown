@@ -460,7 +460,9 @@ def repair_entities(change):
     scope = _PROJECTION.get()
     budget = scope["budget"]
     if budget["remaining"] <= 0:
-        raise ValueError("owner projection retry budget reached")
+        # A consistency outcome: the store kept changing under this read. Never
+        # a store refusal shared with other readers (aegis-a5pr).
+        raise RepairBudgetExhausted("owner projection retry budget reached")
     projection_timeout(1)
     budget["remaining"] -= 1
     # Unchanged entities have been certified through this target. A repair
@@ -488,6 +490,11 @@ def direct_reads():
 
 class WatermarkMoved(ValueError):
     """A changed observation; owner membership changes require full restart."""
+
+
+class RepairBudgetExhausted(WatermarkMoved):
+    """Entity repairs used the projection's recovery tokens while the store kept
+    changing: report the read as moved, never as a store refusal."""
 
 
 class ProjectionInvalidated(WatermarkMoved):
