@@ -3571,8 +3571,15 @@ def run_end(root, name: str, verdict: str, signer_for=None) -> dict | None:
             rec = read(root, name)
             if rec is None or not (rec.get("shuttle_run") or {}).get("state"):
                 return None
+            def save(entry):
+                _store_run(root, name, entry)
+
+            def observe(entry):
+                from .job_run_record import observe as record_finished
+                record_finished(rec, entry, save)
+
             entry = job_runs.end(rec, verdict, (signer_for or job_runs.signer_for)(rec),
-                                 on_step=lambda e: _store_run(root, name, e))
+                                 on_step=save, on_terminal=observe)
             _store_run(root, name, entry)
             return entry
     return _run_guarded(root, name, "end", go)
