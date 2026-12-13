@@ -616,13 +616,12 @@ def test_the_ceiling_does_not_spend_the_resume_BACKOFF(tmp_path, monkeypatch,
 @pytest.mark.parametrize("kind", ["stopped", "gaming"])
 @pytest.mark.parametrize("active", [False, True])
 def test_stop_hook_honours_deliberate_hold_before_claim_or_resume(
-        tmp_path, monkeypatch, capsys, kind, active):
+        tmp_path, monkeypatch, capsys, kind, active, full_gaming_hold):
     from shantytown.stopped import FilesStops
     if kind == "stopped":
         FilesStops(tmp_path / "stopped").record("billy", 1, reason="deliberate pause")
     else:
-        (tmp_path / "gaming").mkdir()
-        (tmp_path / "gaming" / "manual").touch()
+        full_gaming_hold(tmp_path)
     claims = []
     card = Agent(name="billy", role="worker", pane="p-b", harness="codex")
     kwargs = dict(reg=_Reg([card]), claims=claims,

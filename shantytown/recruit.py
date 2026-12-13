@@ -97,8 +97,10 @@ def skip_reason(row, state: State) -> str | None:
         return "parked"
     if any("decision" in v for v in labels):
         return "decision-needed"
-    if (row.get("assignee") or "").strip():
-        # A crew plate is that member's own queue; the pool never takes it.
+    assignee = row.get("assignee")
+    if (assignee is not None and not isinstance(assignee, str)) or (assignee or "").strip():
+        # A crew plate is that member's own queue; the pool never takes it. An
+        # unreadable owner (not null or a string) is treated as owned.
         return "assigned"
     item = row.get("id")
     if item in state.claimed:
@@ -225,8 +227,14 @@ def _finished_tasks(recs):
             yield rec, result.get("verdict"), ended
 
 
+# A task that ended blocked or failed (a refused launch ends failed) is not
+# recruited again for this long. Its record keeps the cause.
+BACKOFF_S = 6 * 3600
+BACKOFF_VERDICTS = frozenset({"blocked", "failed"})
+
+
 def cooling(root, now, recs=None, drops=None) -> set:
-    """Items whose recruit was dropped, or whose task reported blocked, lately.
+    """Items with a recently dropped pool ticket or a blocked or failed task.
 
     Without this a refused launch is recruited again by the very drain pass
     that dropped it, and a blocked item is re-attempted on every slot.
@@ -237,9 +245,8 @@ def cooling(root, now, recs=None, drops=None) -> set:
     recs = eph.records(root) if recs is None else recs
     drops = eph.dropped(root, now) if drops is None else drops
     out = {t.get("item") for t in drops if t.get("requester") == REQUESTER}
-    window = eph.AFTER_REPORT_WINDOW_S
     for rec, verdict, ended in _finished_tasks(recs):
-        if verdict == "blocked" and 0 <= now - ended <= window:
+        if verdict in BACKOFF_VERDICTS and 0 <= now - ended <= BACKOFF_S:
             out.add(rec["item"])
     return out - {None}
 
@@ -254,6 +261,29 @@ def done_reported(recs) -> set:
         if rec["item"] not in newest or ended > newest[rec["item"]][0]:
             newest[rec["item"]] = (ended, verdict)
     return {item for item, (_ended, verdict) in newest.items() if verdict in DONE_VERDICTS}
+
+
+def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
+             repo_full=frozenset(), now=None) -> State:
+    """The live State the pick needs, read once and OUTSIDE the ledger lock
+    (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
+    rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown)."""
+    now = time.time() if now is None else now
+    recs, queued, drops = eph.records(root), eph.tickets(root), eph.dropped(root, now)
+    held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
+    repos = {repo_of(r) for r in rows} - {None}
+    heads = {}
+    for repo in sorted(repos):
+        if repo in forgejo and not forge_token:
+            continue
+        try:
+            got = pr_heads(repo)
+            heads[repo] = None if got is None else [str(h) for h in got]
+        except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
+            heads[repo] = None
+    return State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+                 repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
+                 forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
@@ -287,23 +317,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return result
-    # One read of the ledger and the queue, OUTSIDE the lock: only the final
-    # recount below runs under it (aegis-dj67).
-    recs, queued, drops = eph.records(root), eph.tickets(root), eph.dropped(root, now)
-    held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
-    repos = {repo_of(r) for r in rows} - {None}
-    heads = {}
-    for repo in sorted(repos):
-        if repo in forgejo and not forge_token:
-            continue
-        try:
-            got = pr_heads(repo)
-            heads[repo] = None if got is None else [str(h) for h in got]
-        except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
-            heads[repo] = None
-    state = State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
-                  repo_full=frozenset(repo_full), forgejo=frozenset(forgejo),
-                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
+    state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
+                     forge_token=forge_token, repo_full=repo_full, now=now)
     picks = rank(rows, state)[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
@@ -362,3 +377,99 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
         except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
             log(f"recruit: {ticket['item']}: item comment NOT written ({type(error).__name__})")
     return result
+
+
+# --- Chaski ready-work events (aegis-fh6.1.2) -------------------------------------
+#
+# Chaski's ready_work adapter emits one event per ready item revision in a focus
+# epic. The event is a hint; this re-check against LIVE state decides, the way
+# unblocked_events re-checks br before acting. Two outcomes besides "spawn":
+#   superseded  the event can never apply again (the item moved to a new
+#               revision, left the ready set, closed, was finished, or carries a
+#               hold); a later revision is a new event and re-arms it.
+#   pending     it may apply later (a job holds it, it is cooling, an open PR or
+#               a full repository, a live crew member owns it); the drain offers
+#               it again until pr_events.PENDING_TTL_S expires it.
+
+#: skip_reason() answers that a new item revision is needed to clear.
+_SUPERSEDING = frozenset({"closed", "done-reported", "held", "blocked", "parked",
+                          "decision-needed", "repo-unknown"})
+
+
+def ready_work_check(ev: dict, rows, state: State, stopped_crew) -> tuple[str, str] | None:
+    """("superseded"|"pending", why) for a ready-work event, or None to recruit.
+
+    `rows` is this drain's ready snapshot and `stopped_crew` the local crew
+    names whose card has no live pane. An assignee is passed over only when
+    they are in it; anyone else (live, on a peer host, unknown) owns the item."""
+    row = next((r for r in rows if r.get("id") == ev["item"]), None)
+    if row is None:
+        return "superseded", "item is not in the ready set now"
+    revision = row.get("revision")
+    if isinstance(revision, bool) or not isinstance(revision, int):
+        return "pending", "item revision UNKNOWN in the ready read"
+    if revision != ev["revision"]:
+        return "superseded", f"item moved to revision {revision}"
+    assignee = row.get("assignee")
+    if assignee is not None and not isinstance(assignee, str):
+        # Ownership the read cannot state is not "unassigned": it stays pending.
+        return "pending", "assignee UNKNOWN in the ready read"
+    assignee = (assignee or "").strip()
+    if assignee:
+        if assignee not in stopped_crew:
+            return "pending", f"assigned to {assignee}, not a stopped local crew member"
+        row = {**row, "assignee": None}
+    why = skip_reason(row, state)
+    if why is None:
+        return None
+    return ("superseded" if why in _SUPERSEDING else "pending"), why
+
+
+READY_WORK_SOURCE = "chaski:ready-work"
+
+
+def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset(),
+                       now=None) -> tuple[dict | None, str]:
+    """Queue ONE task ticket for a ready-work event that passed ready_work_check.
+
+    Returns (ticket, "") or (None, why). The ticket is the pool's own kind
+    (requester REQUESTER, so it launches on the administrator's standing
+    authority, exactly like a recruit) with request_id = the event's consumer
+    id, so the event ledger and the job agree on which event made it. The free
+    slot, the item claim and the harness cap are recounted under the same lock
+    that enqueues; the governor and the disk floor are re-checked at launch.
+    Nothing here overrides a cap, a governor or a priority."""
+    from .priority_advisory import priority
+    now = time.time() if now is None else now
+    repo = repo_of(row)
+    pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
+    admission = {}
+    for harness in (HARNESS_PRIMARY, HARNESS_FALLBACK):
+        try:
+            admission[harness] = bool(admits(harness))
+        except Exception:  # noqa: BLE001 — unknown admission is a refusal
+            admission[harness] = False
+    with eph.lock(root):
+        live_now, queued_now = eph.live(root), eph.tickets(root)
+        if any(t.get("request_id") == ev["event_id"] for t in [*live_now, *queued_now]):
+            return None, "already queued or live for this event"
+        if ev["item"] in ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}):
+            return None, "claimed"
+        if free_slots(root, policy, live_now, queued_now) <= 0:
+            return None, "pool full"
+        used = {h: sum(1 for r in [*live_now, *queued_now] if r.get("harness") == h)
+                for h in (HARNESS_PRIMARY, HARNESS_FALLBACK)}
+        refused: set = set()
+        harness = harness_for(pick, lambda h: (eph.harness_cap(policy, h) - used[h] > 0
+                                               and admission.get(h, False)), refused)
+        if harness is None:
+            return None, "governor or harness cap refused " + (", ".join(sorted(refused)) or "every harness")
+        req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
+                          forge="forgejo" if repo in forgejo else "github")
+        ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
+                                requester=REQUESTER, now=now)
+        ticket["request_id"] = ev["event_id"]
+        ticket["recruit"] = {"requester": "chaski", "source": READY_WORK_SOURCE,
+                             "tier": "focus", "revision": ev["revision"]}
+        eph.enqueue(root, ticket)
+    return ticket, ""

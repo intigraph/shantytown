@@ -496,3 +496,17 @@ def _no_host_job_worktree_inventory(monkeypatch):
     scanner = ephemeral_worktrees.inventory
     monkeypatch.setattr(ephemeral_worktrees, 'inventory', lambda: iter(()))
     return scanner
+
+
+@pytest.fixture
+def full_gaming_hold():
+    """Exercise the opt-in launch refusal without changing other detector defaults."""
+    from shantytown import gaming
+
+    def hold(root):
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / 'shantytown.toml').open('a') as stream:
+            stream.write('\n[[quiet_time.detector]]\nname="gaming"\nkind="steam"\neffect="full"\n')
+        gaming.manual(root)
+
+    return hold

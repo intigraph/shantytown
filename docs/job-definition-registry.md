@@ -19,9 +19,32 @@ published source definitions and proposed admission shapes are in Shuttle's
 phase-one source change. Publication, exact-shape acceptance, graph enrollment
 and a scoped writer grant precede any production cutover.
 
-The code-change definition is available through the same resolver; this change
-does not run its policy query or drive it. Broker start/client integration is
-separate. Existing `RegisteredKeySigner` is unchanged; this phase does not add
+The code-change definition is available through the same resolver. In the
+default `local` mode `job_run_compat.CODE_CHANGE` holds the same content.
+
+## One code-change run per PR
+
+`shantytown/code_change.py` keeps one Shuttle run of `st-code-change-v1` per
+(repository, PR). The run name comes from the PR, so a second job on the same PR
+joins the existing run instead of starting another one. Each job signs only the
+steps it observed:
+
+| Step | Who signs it | When |
+| --- | --- | --- |
+| `open-pr` | the task job | the supervisor verifies its publication receipt against the forge |
+| `ci-passed` | the first job that sees complete green CI at its exact head | the review report or the merge gate |
+| `classify-risk`, `require-review` or `no-review` | the review job | from Quipu's `repo_review_mode`: no fact means non-author, an unreadable query refuses |
+| `review` then `approve`, `modify` or `reject` | the review job | `approve` only when its enqueue action actually queued or armed the PR |
+| `enqueue`, `merge` | the merge job (or a review job that read the PR back as merged) | after the merge outcome is read back |
+
+`deploy` and `verify` are left for the deployment driver, so the run stays open
+at `merged`. A step the definition does not allow from the current state is
+refused before any signer is asked. The refusal is recorded on the per-PR ledger
+(`ephemeral/code-change/<run>.json`) and on the job's `code_change` entry. The
+job's own run records the code-change run under `wasInformedBy`. Recording never
+blocks a job. With `SHANTY_JOB_RUNS=none` nothing is recorded.
+
+Broker start/client integration is separate. Existing `RegisteredKeySigner` is unchanged; this phase does not add
 a key path, inject a key, register a verifier, or change signature messages.
 The st ledger pin is record data; it is not cryptographically bound by v1 and
 the existing compatibility signer does not turn it into a broker attestation.

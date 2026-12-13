@@ -167,11 +167,11 @@ pass duration or the duration of runtime startup and notification sweeps.
 
 ## Gaming hold
 
-`st fleet hold gaming` sets a persistent local manual hold; `st fleet hold gaming --clear`
-clears that override without overriding a detected game. The hold refuses new
-launches, replacement cycles, dispatch and tend respawns. Existing sessions stay
-running; the coordinator gets a deduplicated recommendation to keep leads only
-and defer heavy local work. Clearing the hold resumes normal budget policy.
+`st fleet hold gaming --set` sets a persistent manual hold. By default, manual
+and detected gaming holds defer heavy local builds while launches, dispatch
+and respawns continue. Set `effect = "full"` on the Steam detector to pause
+those operations too. `st fleet hold gaming --clear` removes the manual hold
+without overriding a detected game.
 
 Automatic detection is opt-in: `st fleet hold gaming --enable-detection`, then schedule
 `st fleet hold gaming --probe` every minute using the deployment's normal scheduler.
@@ -195,7 +195,7 @@ long as it runs, and one appearing after the ceiling expires re-arms the hold. A
 than three minutes is UNKNOWN and does not enforce an automatic hold; a manual
 hold remains effective. `--disable-detection` does not clear a manual override.
 
-Every launch surface — `st agent new`, `st fleet start`, `st attach`, `st agent cycle` and the
+For full holds, every launch surface — `st agent new`, `st fleet start`, `st attach`, `st agent cycle` and the
 `st agent harness --now` relaunch — takes `--despite-hold`, which overrides the hold
 for that one command and says so on stderr. The hold stays in force for
 everything else. Refusals print the flag with the operator's own command line
@@ -259,8 +259,8 @@ separately from routine budget advice. Failed pane deliveries remain pending.
 An unknown detector or failed slowdown verification warns the administrator;
 a continuous hold lasting 30 minutes warns once and never clears automatically.
 Before honouring a hold copied from notes, run `st fleet hold all --status`.
-Each detector declares its hold `effect`. `full` (the default, and the only effect
-gaming accepts) holds launches, dispatch and respawns. `no-heavy-builds` holds none of
+Each detector declares its hold `effect`. Steam defaults to `no-heavy-builds`.
+Other detectors default to `full`, which holds launches, dispatch and respawns. `no-heavy-builds` holds none of
 them: agents keep launching and working, and only heavy local builds (cargo
 build/test/clippy and the other heavy-work wrappers) are refused. A media session
 needs only the CPU kept free; under a full hold, 20 minutes of playback refused ~15
@@ -272,9 +272,9 @@ observation. UNKNOWN alone does not hold builds; full-effect gaming is unchanged
 gauge `aegis_quiet_time_build_hold_active` carries that same decision for an external
 build policy (Yupana). It is its own metric, not an `effect` label on
 `aegis_quiet_time_hold_active`, so existing rules on the launch-hold series do not
-start matching film playback. A builds-only hold does not CPU-throttle crew panes
-(`aegis_quiet_time_throttled` stays 0): the rule is "still do work, just refrain from
-heavy builds", and the heavy builds are refused outright instead. A builds-only hold
+start matching film playback. A builds-only hold leaves crew CPU limits unchanged.
+Steam shader compilation without a game still throttles crew CPU and defers
+heavy builds under either effect. A builds-only hold
 and its lift are announced to crew panes like any other hold. Failed observations
 still render `UNKNOWN detectors: media` and export `probe_ok=0`. Each detector
 keeps its last good state and observation time in `state.json`, plus the last 16
@@ -289,6 +289,7 @@ not override another active reason or the budget governor.
 [[quiet_time.detector]]
 name = "gaming"
 kind = "steam"
+effect = "no-heavy-builds"
 enabled = true
 # Steam defaults; presence stays authoritative regardless of weak activity.
 game_executable = "reaper"
@@ -448,7 +449,7 @@ a slow SSH connection to a busy owner is never mistaken for an unreachable one.
 When the owner is unreachable, or none is configured, the launching host takes
 its own lock and admits against fresh censuses of reachable peers plus the last
 census of each unreachable one. Real policy still refuses: FULL STOP, a frozen
-account, the account cap, and a gaming hold (unless `--despite-hold`). Every
+account, the account cap, and a full gaming hold (unless `--despite-hold`). Every
 launch admitted without a fresh census of every host prints one line, for example
 `admission: rig-a unreachable; admitted locally against rig-a's last census (age
 14h, 3 live)`. While the owner is unreachable, `st fleet tend` on the launching

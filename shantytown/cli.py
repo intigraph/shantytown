@@ -4564,6 +4564,43 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     return state, receipt
 
 
+def _spawn_code_change_review(a, job, verdict, head, landing, reason, *, reader=None,
+                              gh=None, signer=None):
+    """Sign the review job's steps on the PR's code-change run. Never raises.
+
+    The classification reads the repo's review mode itself so an unreadable
+    policy stays UNKNOWN here (and refuses the classification) rather than
+    collapsing into "non-author" the way the merge gate's fail-closed read does.
+    """
+    from . import code_change, job_runs
+    from . import ephemeral as eph
+    try:
+        signer = signer or job_runs.signer_for(job)
+        if signer is None:
+            return None                 # runs off: no reads, no record
+        from .crew_rules import named_rows
+        from .query_identity import declared_read_operation
+        try:
+            with declared_read_operation("review-policy"):
+                rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
+                                              {"repo": job["repo"]}, limit=8, timeout=5)
+            mode = eph.review_mode_from_rows(rows)
+        except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a mode
+            mode = None
+        ci_seen = job.get("forge") == "forgejo" and landing == "merged"
+        if not ci_seen and job.get("forge") != "forgejo" and head and head == job.get("head"):
+            try:
+                checks = (gh or _gh_json)(f"repos/{job['repo']}/commits/{head}/check-runs"
+                                          "?per_page=100").get("check_runs")
+                ci_seen = code_change.ci_green(checks)
+            except Exception:  # noqa: BLE001 - unread CI is simply not observed green
+                ci_seen = False
+        return code_change.reviewed(a.root, job, mode, verdict, outcome=landing,
+                                    ci_seen=ci_seen, reason=reason, signer=signer)
+    except Exception:  # noqa: BLE001 - recording never costs the job its report
+        return None
+
+
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
                  sleep=None) -> int:
     from . import ephemeral as eph, queue_jump
@@ -4634,6 +4671,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     # state and never re-run the merge (aegis-1jtb).
     verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, attempts=1)
     if verdict in ("merged", "enqueued"):
+        from . import code_change
+        code_change.landed(a.root, rec, verdict, ci_seen=True)
         print(f"  {line}; already {verdict} before this job merged; "
               f"now report --verdict {verdict}")
         return OK
@@ -4664,6 +4703,9 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, strict_head=jumped)
     if verdict == "blocked":
         raise eph.Refused(line + "; report --verdict blocked with this state")
+    # The gate above proved complete green checks at this exact head.
+    from . import code_change
+    code_change.landed(a.root, rec, verdict, ci_seen=True)
     if note:
         line += '; ' + note
     print(f"  {line}; now report --verdict {verdict}")
@@ -4841,30 +4883,27 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
+        if type(receipt) is int:
+            return receipt
+        from .work_item import _comment_body
+        rows = _comments(tracker, item_id)
+        return next(index for index, row in enumerate(rows, 1)
+                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .work_item import exact
+    from .job_evidence import comment_parts
 
     def create(rec, body):
         from . import investigate_alert
         if investigate_alert.alert_ticket(rec):
             investigate_alert.check_job(a.root, rec)
             body = f"Investigate alert episode {rec['request_id']}\n" + body
-        tracker = _tracker(a)
-        # Some adapters silently ignore status on create, leaving work in triage.
-        if not getattr(tracker, '_supports_closed_children', False):
-            raise RuntimeError('tracker cannot create closed evidence children')
-        exact(tracker, rec['item'])
-        child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                               parent=rec['item'], description=body, status='closed',
-                               close_reason='Completed run evidence')
-        observed = exact(tracker, child.id)
-        if (child.id == rec['item'] or observed.status != 'closed'
-                or observed.description != body):
-            raise RuntimeError('report evidence readback unproven')
-        return child.id
+        comment = _spawn_item_comment(a)
+        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
+        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
+        return f"{rec['item']} comments {span}"
     return create
 
 
@@ -5224,6 +5263,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
+            landing = None
             if job.get("job") == "review" and a.verdict == "approve":
                 try:
                     if job.get("forge") == "forgejo":
@@ -5232,11 +5272,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     else:
                         _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
                                                              review_job=job)
+                    landing = _state
                     summary += "\n\n" + receipt
                     problem = ""  # Signature diagnostics above are advisory after admission.
                 except Exception as error:  # reporting and teardown remain mandatory
                     problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
                     summary += "\n\n" + problem
+            if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
+                _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
                                        detached=True)
             if problem:
@@ -5463,6 +5506,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
+        if (ticket is not None and ticket.get("requester") == pool_requester
+                and (ticket.get("recruit") or {}).get("source") == READY_WORK_SOURCE
+                and ticket.get("request_id") and req.request_id is None):
+            # A chaski ready-work recruit (aegis-fh6.1.2): the job keeps the
+            # event's consumer id so the event ledger can find what it made, and
+            # carries the fh6 attribution (dearing ruling) through ian's recruit field.
+            import dataclasses
+            req = dataclasses.replace(req, request_id=ticket["request_id"],
+                                      recruit={"requester": "chaski", "source": READY_WORK_SOURCE})
         pr_recruit = (getattr(a, "_event_recruit", None)
                       or ({"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
                           if isinstance((ticket or {}).get("recruit"), dict)
@@ -6329,12 +6382,14 @@ def _spawn_drain_events(a) -> int:
             if not events:
                 return rc
         from . import pr_triage
-        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e) and e.get("forge", "github") == "github"]
+        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
+                   and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
-        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
+        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
+                                           and not pe.is_ready_work(e)] + repairs)
         jobs = eph.records(a.root)
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
@@ -6373,7 +6428,7 @@ def _spawn_drain_events(a) -> int:
         # Repair before review or auto-merge; never launch both on the same PR.
         # Recorded red observations can outlive a rerun. Only fresh discovery
         # may recruit CI triage; the stream still supplies repository coverage.
-        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
+        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = settled
@@ -6381,6 +6436,9 @@ def _spawn_drain_events(a) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        # Every ready-work item in this file, so the one State built for the
+        # drain reads a PR list for each repository they name.
+        ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
         seen = set()
         for ev in events:
             eid = ev["event_id"]
@@ -6406,6 +6464,10 @@ def _spawn_drain_events(a) -> int:
             # and crashes. Reoffering the same red head caused triage storms.
             if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
+                continue
+            if pe.is_ready_work(ev):
+                if not _drain_ready_work(a, pe, ev, refused, counts, ready_ctx):
+                    rc = CANNOT_TELL
                 continue
             main_red = pe.is_main_red(ev)
             thread = pe.is_thread(ev)
@@ -6657,6 +6719,134 @@ def _spawn_drain_events(a) -> int:
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
           f"mint-capped {counts['mint-capped']}")
     return rc
+
+
+def _open_pr_heads(repo, forgejo, api=None):
+    """The open PR head branch names for `repo`, or None when UNKNOWN.
+
+    Any unreadable, possibly truncated or malformed answer is UNKNOWN: a row
+    that is not an object, or a head without a non-empty string ref, could hide
+    the open PR that should keep an item from being recruited."""
+    api = api or _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+    rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
+    if not isinstance(rows, list) or len(rows) >= 100:
+        return None
+    heads = []
+    for row in rows:
+        ref = (row.get("head") if isinstance(row, dict) else None)
+        ref = ref.get("ref") if isinstance(ref, dict) else None
+        if not isinstance(ref, str) or not ref:
+            return None
+        heads.append(ref)
+    return heads
+
+
+def _drain_ready_context(a, ctx: dict) -> dict:
+    """One ready read, one live State and one crew census per drain, read
+    lazily on the first ready-work event and shared by the rest. A failed read
+    is kept as ctx["error"]: every ready-work event in this drain stays
+    pending, since UNKNOWN never recruits."""
+    if "rows" in ctx or "error" in ctx:
+        return ctx
+    from . import feed_check, recruit as recruit_mod
+    from .protocols import Agent
+    try:
+        cfg, error = config.load_or_default(Path(a.root))
+        if error:
+            raise RuntimeError("configuration unproved")
+        policy = cfg.ephemeral
+        rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("malformed ready answer")
+        forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
+                            if forge == "forgejo")
+        token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                     or getattr(policy, "forge_token_ref", None))
+
+        def pr_heads(repo):
+            return _open_pr_heads(repo, forgejo)
+
+        # Only the rows an event names need a PR list; the State is per drain.
+        named = set(ctx.get("_items", ()))
+        state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
+                                     pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
+                                     forgejo=forgejo, forge_token=token)
+        registry = FilesRegistry(Path(a.root) / "crew")
+        panes = _panes(a)
+        stopped = {card.name for card in registry.all().exact()
+                   if not (getattr(card, "pane", None) and panes.exists(card.pane))}
+        admin, _ = _spawn_administrator(registry, cfg)
+        if not admin:
+            raise RuntimeError("no administrator card on this host; a recruit could never launch")
+
+        def admits(harness):
+            probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
+                          roles=("worker", "first"), harness=harness, host=cfg.host_name,
+                          reports_to=admin)
+            try:
+                return _spawn_governor_refusal(a, probe) == ""
+            except Exception:  # noqa: BLE001 — unknown admission is a refusal
+                return False
+
+        def disk_hold():
+            from . import disk as disk_mod
+            return disk_mod.read(policy, a.root).refusal()
+
+        ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
+                   admits=admits, forgejo=forgejo, disk_hold=disk_hold)
+    except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
+        ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
+    return ctx
+
+
+def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
+    """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
+    live re-check (recruit.ready_work_check) decides. True when the event was
+    settled cleanly (admitted or superseded), False when it stays pending."""
+    from . import recruit as recruit_mod
+    label = f"task {ev['item']}@r{ev['revision']}"
+    ctx = _drain_ready_context(a, ctx)
+    if ctx.get("error"):
+        _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
+        return False
+    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is not None:
+        kind, why = verdict
+        if kind == "superseded":
+            if not a.dry_run:
+                pe.settle(a.root, ev, "superseded", time.time(), why)
+            counts["superseded"] += 1
+            print(f"  superseded {label}: {why}; no spawn")
+            return True
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    if hold := ctx["disk_hold"]():
+        _drain_event_pending(a, pe, ev, label, refused, counts, f"held by the disk floor ({hold})")
+        return False
+    row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+    if a.dry_run:
+        counts["admitted"] += 1
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  (ready-work)")
+        return True
+    ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
+                                                 admits=ctx["admits"], forgejo=ctx["forgejo"])
+    if ticket is None:
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    pe.settle(a.root, ev, "admitted", time.time(), f"ready-work queued {ticket['id']} ({ticket['harness']})")
+    counts["admitted"] += 1
+    print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
+    comment = _spawn_item_comment(a)
+    try:
+        comment(ev["item"], f"[pool] chaski ready-work event at revision {ev['revision']} queued "
+                            f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
+                            "as a task job.")
+    except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+        print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
+              file=sys.stderr)
+    from . import ephemeral as eph
+    eph.kick_drain(a.root)
+    return True
 
 
 # Bounded check-context pages (100 each) for the main-red freshness proof.
@@ -6923,12 +7113,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
                         if forge == "forgejo")
 
     def pr_heads(repo):
-        api = _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
-        rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
-        if not isinstance(rows, list) or len(rows) >= 100:
-            return None          # unreadable or possibly truncated: UNKNOWN
-        return [((row.get("head") or {}).get("ref") or "") for row in rows
-                if isinstance(row, dict)]
+        return _open_pr_heads(repo, forgejo)
 
     def disk_hold():
         from . import disk as disk_mod
@@ -7059,6 +7244,14 @@ def _spawn_drain(a, policy) -> int:
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if out != OK:
             rc = out
+        if ns is not None and getattr(ns, "_admission_busy", False):
+            # Launching the next ticket back to back hits the same busy
+            # admission lock, and each refusal ends a job. Stop this drain (after the
+            # claimed-ticket handling above); the next job end kicks a fresh one.
+            # No recruit pass either.
+            print(f"  queue: {ticket['id']}: account admission busy; drain stopped",
+                  file=sys.stderr)
+            return rc
 
 
 def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
@@ -7859,8 +8052,10 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
                                     window_restore=window_restore,
                                     reuse_session=reuse_session)
     except fg.AdmissionUnavailable as exc:
-        print('  refused: ' + str(exc), file=sys.stderr)
-        return REFUSED
+        # Without a recorded cause the job
+        # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
+        a._admission_busy = True        # the queue drain stops here (see _spawn_drain)
+        return _launch_refused(a, str(exc))
 
 
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
