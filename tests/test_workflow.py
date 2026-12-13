@@ -106,6 +106,8 @@ def test_failed_plate_roster_is_unknown_not_nine_empty_plates():
     assert "assign work" not in rendered
     assert "empty plate" not in rendered
     assert "PLATE UNKNOWN" in rendered
+    # The reason travels with the agent, so the drain can tell which read failed.
+    assert "worker0 (plate-unknown: owner listing unreadable)" in rendered
     assert all(c.state == wf.AgentState.PLATE_UNKNOWN for c in candidates)
     assert all(a.name in rendered for a in agents)
 

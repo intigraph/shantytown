@@ -583,28 +583,30 @@ def _watermark(server: str, timeout: int, opener) -> tuple[str, int]:
 
 
 def _watermark_live(server: str, timeout: int, opener) -> tuple[str, int]:
+    scope = _PROJECTION.get()
+    budget = scope.get("budget") if scope is not None else None
     while True:
+        available = projection_timeout(timeout)
+        # A busy server can still finish the original read while a retry
+        # queues behind it. Pool two timeout slots only when a final attempt
+        # would remain. A normal fast success must leave repair tokens intact.
+        pooled = budget is not None and budget["remaining"] >= 2 and available >= 4
         try:
-            return _watermark_once(server, projection_timeout(timeout), opener)
+            return _watermark_once(server, available, opener, cap=4 if pooled else 2)
         except (TimeoutError, URLError) as error:
             timed_out = isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError)
-            scope = _PROJECTION.get()
-            budget = scope.get("budget") if scope is not None else None
             if not timed_out or budget is None or budget["remaining"] <= 0:
                 raise
-            # The request cap remains min(timeout, 2). Recovery consumes the
-            # same tokens as a full restart or entity repair; no inner retry
-            # loop can multiply the projection's admission/time budget.
-            budget["remaining"] -= 1
+            budget["remaining"] -= 2 if pooled else 1
             if not projection_pause(budget):
                 raise
 
 
-def _watermark_once(server: str, timeout: int, opener) -> tuple[str, int]:
+def _watermark_once(server: str, timeout: float, opener, *, cap=2) -> tuple[str, int]:
     headers = {"X-Quipu-Client": "seeds", **read_headers()}
     headers["X-Quipu-Operation"] = "cache-watermark"
     request = Request(server.rstrip("/") + "/watermark", headers=headers)
-    with open_read(server, request, timeout=min(timeout, 2), opener=opener) as response:
+    with open_read(server, request, timeout=min(timeout, cap), opener=opener) as response:
         if response.status != 200:
             raise ValueError("watermark unavailable")
         body = response.read(4097)
