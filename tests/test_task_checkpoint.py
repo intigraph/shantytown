@@ -990,3 +990,35 @@ def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypa
            'branch_checkpoint': None, 'end_publication': None}
     checkpoint.resume(root, new)
     assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b}
+
+
+@pytest.mark.parametrize('bound,url', [
+    ('github', 'https://forge.example/owner/repo.git'),
+    ('forgejo', 'https://github.com/owner/repo.git'),
+])
+def test_branch_receipt_on_another_forge_is_refused_with_the_default_api(source, monkeypatch, bound, url):
+    """Same repo path, branch and head on a different forge: the job's binding,
+    not origin, chooses the forge, so nothing is recorded."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    monkeypatch.delenv('SHANTY_FORGE_HOST_ALIASES', raising=False)
+    current = eph.read(root, rec['name'])
+    current['forge'] = bound
+    eph.write(root, current)
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    real = checkpoint.preflight.git
+    monkeypatch.setattr(checkpoint.preflight, 'git',
+                        lambda tree, *args: url if args == ('remote', 'get-url', 'origin') else real(tree, *args))
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    publication_receipt.submit(root, rec['name'], {
+        'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+        'verified': True, 'branch_only': True}, ws)
+    with pytest.raises(eph.Refused, match='origin'):
+        publication_receipt.merge(root, rec['name'])
+    assert not eph.read(root, rec['name']).get('branch_checkpoint')

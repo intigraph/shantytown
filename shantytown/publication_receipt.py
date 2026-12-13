@@ -13,6 +13,12 @@ from . import ephemeral as eph
 FILE = '.work/publication-receipt.json'
 
 
+def _bound_api(rec):
+    from . import forge_lifecycle
+    from .pr_preflight import github
+    return forge_lifecycle.api(rec, github)
+
+
 def _bound(rec, name, workspace):
     if (not rec or rec.get('name') != name or not eph.source_job(rec)
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
@@ -108,7 +114,9 @@ def merge(root, name, *, api=None):
     origin = preflight.parse_remote(preflight.git(workspace, 'remote', 'get-url', 'origin'))
     if origin is None:
         raise eph.Refused('publication origin unproved')
-    api = api or (preflight.github if origin[0] == 'github.com' else preflight.ForgejoAPI(origin[0]))
+    # The forge comes from the job's trusted binding, never from origin: an
+    # origin may not choose the API that then vouches for it (aegis-b3d9).
+    api = api or _bound_api(rec)
     preflight.verify_origin(workspace, rec['repo'], api)
     info = api(f"repos/{rec['repo']}/pulls/{receipt['pr']}")
     if not isinstance(info, dict) or not isinstance(info.get('head'), dict):
@@ -148,7 +156,9 @@ def _merge_branch(root, name, rec, receipt, *, api=None):
     origin = preflight.parse_remote(preflight.git(workspace, 'remote', 'get-url', 'origin'))
     if origin is None:
         raise eph.Refused('branch checkpoint origin unproved')
-    api = api or (preflight.github if origin[0] == 'github.com' else preflight.ForgejoAPI(origin[0]))
+    # The forge comes from the job's trusted binding, never from origin: an
+    # origin may not choose the API that then vouches for it (aegis-b3d9).
+    api = api or _bound_api(rec)
     try:
         preflight.verify_origin(workspace, rec['repo'], api)
     except preflight.Refused as error:
