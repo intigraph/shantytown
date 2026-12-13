@@ -131,6 +131,41 @@ def test_now_promotion_atomic_quote_and_cap_refusal_preserved(tmp_path):
     assert json.loads(fields['transition_comment'])['quote'] == 'Please do it now.'
 
 
+def _over_cap(*_):
+    raise ValueError('live lane cap or candidate budget exceeded')
+
+
+@pytest.mark.parametrize('lane', ['later', 'next'])
+def test_leaving_over_cap_now_with_a_rank_needs_no_queue_read(tmp_path, lane):
+    """aegis-4uog: Now at 10 (cap 5) refuses the queue read; demotion must still land."""
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank=None, revision=10)
+    tracker.queue_rows = _over_cap
+    args = SimpleNamespace(item='test-1', item_action='update', dry_run=False,
+                           lane=lane, rank='-49', root=tmp_path)
+    assert work_item.command(args, tracker)['result'] == 'verified'
+    fields = tracker.writes[0][2]
+    assert fields['if_revision'] == 10 and fields['lane'] == lane and fields['rank'] == '-49'
+
+
+def test_reorder_within_over_cap_now_still_refuses(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank='2', revision=3)
+    tracker.queue_rows = _over_cap
+    args = SimpleNamespace(item='test-1', item_action='update', dry_run=False,
+                           rank='1', quote='Please do it now.', requester='operator',
+                           urgent=True, root=tmp_path)
+    with pytest.raises(ValueError, match='cap or candidate budget'):
+        work_item.command(args, tracker)
+    assert not tracker.writes
+
+
+def test_promotion_into_over_cap_now_still_refuses(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
+    tracker.queue_rows = _over_cap
+    with pytest.raises(ValueError, match='cap or candidate budget'):
+        work_item.command(promotion_args(tmp_path), tracker)
+    assert not tracker.writes
+
+
 def test_unquoted_promotion_has_no_write(tmp_path):
     tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
     args = promotion_args(tmp_path); args.quote = ''
