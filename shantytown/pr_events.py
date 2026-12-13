@@ -488,6 +488,22 @@ def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
     return {head for head, count in counts.items() if count >= 4}
 
 
+def _spawn_intents(root) -> list[dict]:
+    """Exclude only the intent of a proven pre-launch quota deferral.
+
+    The drain serializes attempts. Preserve earlier launches of the same
+    event so that a deferred retry cannot alter their job matching windows.
+    """
+    by_event = {}
+    for row in _ledger(root):
+        eid = row["event_id"]
+        if row.get("outcome") == "spawning":
+            by_event.setdefault(eid, []).append(row)
+        elif row.get("outcome") == "preflight-deferred" and by_event.get(eid):
+            by_event[eid].pop()
+    return [row for attempts in by_event.values() for row in attempts]
+
+
 def blocked_triages(root, jobs: list[dict]) -> set[str]:
     """Re-offer only an unsuccessful, fully torn-down admission.
 
@@ -495,7 +511,7 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
     different failing-check set at the same head. Admission can finish before
     the job record is written, so only the next spawn closes the window.
     """
-    intents = [r for r in _ledger(root) if r.get("outcome") == "spawning"]
+    intents = _spawn_intents(root)
     retry = set()
     for eid, event in settled(root).items():
         if event.get("job") != "triage" or event.get("outcome") != "admitted":
@@ -596,10 +612,9 @@ def attempted(root) -> dict[str, float]:
     """event_id -> when its spawn was first started: the intent line written
     just before it. in_flight() needs the time, not just the fact."""
     out: dict[str, float] = {}
-    for r in _ledger(root):
-        if r.get("outcome") == "spawning":
-            at = r.get("at")
-            out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
+    for r in _spawn_intents(root):
+        at = r.get("at")
+        out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
     return out
 
 

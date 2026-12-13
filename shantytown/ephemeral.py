@@ -4456,12 +4456,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         wake = _wake_once(root, name, wake)
     evidence_problems = []
     if create_evidence is not None:
-        from .job_evidence import deliver
+        from .job_evidence import deliver, failure_class
         try:
             rec = deliver(root, name, create=create_evidence, comment=comment)
         except Exception as error:
             rec = read(root, name)
-            evidence_problems.append(f"report evidence UNKNOWN ({type(error).__name__}); inspect before retrying")
+            # A repeat ending must still name the first write's recorded cause.
+            cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
+            evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
     problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
@@ -4662,7 +4664,7 @@ def _settings_candidates(root) -> list[dict]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
@@ -4672,7 +4674,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):
-        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run, budget_s=orphan_budget_s)
     # Repair configurations left by older teardown versions; never sweep
     # arbitrary settings. Selecting is a read-only dry run over every DONE
     # record (4,096 on 2026-12-13, ~2 s) and runs OUTSIDE the ledger lock, which

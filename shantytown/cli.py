@@ -2171,6 +2171,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
                     help="with --recruit: the ready-work event that triggered it, recorded "
                          "as the trigger")
+    sp.add_argument("--github-rest-budget", nargs=2, type=int, metavar=("LIMIT", "RESERVE"),
+                    help="bound GitHub REST reads during --drain-events and retain core headroom")
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
@@ -4117,6 +4119,14 @@ def _spawn_inside(a, *, principal=None) -> str | None:
 
 
 def _gh_json(*args):
+    from .pr_drain_budget import active
+    budget = active.get()
+    if budget is not None and args[0] != "graphql":
+        budget.debit(lambda: _gh_request("rate_limit"))
+    return _gh_request(*args)
+
+
+def _gh_request(*args):
     import subprocess
     r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -4960,15 +4970,25 @@ def _spawn_result_evidence(a):
     from .work_item import exact
 
     def create(rec, body):
+        from .job_evidence import EVIDENCE_WRITE_TIMEOUT_S
         tracker = _tracker(a)
         # Some adapters silently ignore status on create, leaving work in triage.
         if not getattr(tracker, '_supports_closed_children', False):
             raise RuntimeError('tracker cannot create closed evidence children')
         exact(tracker, rec['item'])
-        with _declared_actor(tracker, rec['name']):
-            child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                                   parent=rec['item'], description=body, status='closed',
-                                   close_reason='Completed run evidence')
+        # The generic read bound is too short for a loaded create; widen it
+        # for this one write only.
+        bound = getattr(tracker, 'timeout', None)
+        if isinstance(bound, (int, float)):
+            tracker.timeout = max(bound, EVIDENCE_WRITE_TIMEOUT_S)
+        try:
+            with _declared_actor(tracker, rec['name']):
+                child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                                       parent=rec['item'], description=body, status='closed',
+                                       close_reason='Completed run evidence')
+        finally:
+            if isinstance(bound, (int, float)):
+                tracker.timeout = bound
         observed = exact(tracker, child.id)
         if (child.id == rec['item'] or observed.status != 'closed'
                 or observed.description != body):
@@ -5146,6 +5166,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     import subprocess
     from . import ephemeral as eph
     from .protocols import Agent
+    from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
+    reservation = None
     if recruitment is not None:
         from .recruit_launch import Admission
         if not isinstance(recruitment, Admission):
@@ -5640,9 +5662,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
+
+        def preflight_api(path):
+            try:
+                return _spawn_api({"forge": req.forge}, cfg)(path)
+            except Exhausted as error:
+                if req.job == "triage":
+                    raise TriagePreflightDeferred(str(error)) from error
+                raise
+
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _spawn_api({"forge": req.forge}, cfg)(f"repos/{req.repo}/pulls/{req.pr}")
+            info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
             if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
@@ -5657,7 +5688,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   + ", ".join(credential_unknown), file=sys.stderr)
         if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=lambda path: _spawn_api({"forge": req.forge}, cfg)(path), root=a.root)
+                req, api=preflight_api, root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
@@ -5906,6 +5937,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
                 eph.write(a.root, rec)
+                if drain_budget.get() is not None:
+                    # rec changes during preflight. Keep its exact JSON ledger
+                    # image to distinguish this reservation from a replacement.
+                    reservation = json.loads(json.dumps(rec))
         governor_refusal = _spawn_governor_refusal(a, probe)
         # Only a measured exclusion can be deliberately overridden. Account
         # identity, UNKNOWN accounting and capacity waits keep their gates.
@@ -5955,6 +5990,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
             if adopted_pr is not None:
                 rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        # From checkout onwards, never infer that launch had no effects.
+        reservation = None
         shared = _spawn_checkout(rec)
         if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
             # aegis-za4f D4: a named repo that resolves no checkout used to
@@ -6130,6 +6167,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
+        if rc == REFUSED and getattr(a, "_admission_busy", False):
+            # Another launch held the account admission lock. Nothing ran and
+            # nothing is wrong with the item: queue it again like a capacity
+            # wait. Ending it "failed" posted run evidence for a job that never
+            # started and held the item out of recruitment for the 6h backoff.
+            why = getattr(a, "_startup_failure", "") or "account admission busy"
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         why, unverified=False)
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).
@@ -6157,6 +6202,22 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Delivered is what spawn promises. Unverifiable hooks (every macOS
         # launch) are a note, not a failure: tend enforces the deadline.
         return OK
+    except Exhausted as error:
+        if reservation is None:
+            raise
+        name = reservation["name"]
+        try:
+            with eph.lock(a.root):
+                released = (eph.read(a.root, name) == reservation
+                            and eph.unreserve(a.root, name)
+                            and eph.read(a.root, name) is None)
+        except (OSError, ValueError) as exc:
+            raise Exhausted(f"reservation cleanup unknown for {name}") from exc
+        if not released:
+            raise Exhausted(f"reservation release unproved for {name}") from error
+        if reservation["job"] == "triage":
+            raise TriagePreflightDeferred(str(error)) from error
+        raise
     except eph.Refused as e:
         if getattr(a, "_ticket", None) is not None:
             a._ticket_refused = str(e)
@@ -6434,6 +6495,24 @@ def _spawn_pool(a, cfg, actor) -> int:
 
 
 def _spawn_drain_events(a) -> int:
+    from .pr_drain_budget import Budget, Discovery, Exhausted, active
+    limits = getattr(a, "github_rest_budget", None)
+    if limits is None:
+        return _drain_events(a)
+    if min(limits) < 0:
+        print("negative GitHub REST budget or reserve", file=sys.stderr)
+        return CANNOT_TELL
+    token = active.set(Budget(*limits))
+    try:
+        return _drain_events(a, Discovery(_gh_json))
+    except Exhausted as error:
+        print(f"  drain deferred: {error}; unprocessed events stay pending", file=sys.stderr)
+        return CANNOT_TELL
+    finally:
+        active.reset(token)
+
+
+def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
     event_id becomes the ordinary `--ephemeral` spawn, as whoever runs this.
@@ -6448,6 +6527,7 @@ def _spawn_drain_events(a) -> int:
     Capped (settled): a new head's review or a fix for a PR that already has
     pr_events.MAX_REVIEW_ROUNDS reviewed heads; raised once per PR."""
     from . import ephemeral as eph
+    from .pr_drain_budget import Exhausted, TriagePreflightDeferred
     from . import pr_events as pe
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain PR events")
@@ -6474,7 +6554,8 @@ def _spawn_drain_events(a) -> int:
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
-        repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
+        repairs, discovery_problems = pr_triage.discover(
+            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
@@ -6544,7 +6625,10 @@ def _spawn_drain_events(a) -> int:
                     continue
                 try:
                     from .pr_auto_merge import dropped_arm
-                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"], gh=_gh_json):
+                    if discovery and not discovery.candidate(ev["repo"], ev["pr"]):
+                        continue
+                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"],
+                                       gh=discovery.read if discovery else _gh_json):
                         continue
                 except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
                     print(f"  auto-merge reconciliation UNKNOWN: {error}", file=sys.stderr)
@@ -6635,6 +6719,8 @@ def _spawn_drain_events(a) -> int:
                     seen.add(eid)
                     label = f"review {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
                     print(f"  {label} required: {error}")
+                except Exhausted:
+                    raise
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -6648,6 +6734,8 @@ def _spawn_drain_events(a) -> int:
                     if _state != "unarmed":
                         raise eph.Refused("review head disarm is unproved: " + _state)
                     print("  " + receipt)
+                except Exhausted:
+                    raise
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -6757,6 +6845,14 @@ def _spawn_drain_events(a) -> int:
                 if thread:
                     ns._thread_action = pe.thread_wire(ev)
                 out = _cmd_spawn(ns)
+            except TriagePreflightDeferred:
+                # These preflight reads precede any launch or enqueue. Keep the
+                # intent for crashes or an indeterminate launch downstream.
+                if eid not in tried or eid in retryable:
+                    pe.settle(a.root, ev, "preflight-deferred", time.time())
+                raise
+            except Exhausted:
+                raise
             except (Exception, SystemExit) as error:  # noqa: BLE001
                 # One event's crash must not end the drain, the lesson of
                 # aegis-za4f.16 for queued tickets.
@@ -7376,7 +7472,7 @@ def _spawn_drain(a, policy) -> int:
             return rc
 
 
-def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
+def _spawn_reap(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     """End dead or expired ephemeral jobs. Code-side: st fleet tend calls this
     every pass, so no agent ever polls for it (DIRECTIVE 10/9).
 
@@ -7384,10 +7480,10 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     ended-tree sweep, never once per job tree."""
     from .event_cleanup import one_fetch_per_repository
     with one_fetch_per_repository():
-        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet)
+        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet, orphan_budget_s=orphan_budget_s)
 
 
-def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
+def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> int:
     from . import ephemeral as eph
     from . import job_launch
     from .actor_identity import IdentityError
@@ -7396,7 +7492,10 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
     problems = []
 
     if not dry_run:
-        for rec in eph.live(a.root):
+        jobs = eph.live(a.root)
+        if orphan_budget_s is not None:
+            print(f"  tend reap live_jobs={len(jobs)}", file=sys.stderr)
+        for rec in jobs:
             if 'uid_binding' not in rec or rec['state'] == eph.ENDING:
                 continue
             try:
@@ -7450,7 +7549,8 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
 
     from .submission_trace_retention import pane_snapshot
     lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
-                     dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes))
+                     dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes),
+                     orphan_budget_s=orphan_budget_s)
     if not dry_run:
         from .terminal_reconciliation import enabled, recover
         try:
@@ -19002,7 +19102,10 @@ def _tend_once(a, quiet: bool = False) -> int:
     # deadline for as long as some unrelated hold lasts (aegis-c01c.2).
     try:
         with _measure_sweep('ephemeral-reap', enabled=not getattr(a, "dry_run", False)):
-            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
+            # Leave room for terminal cleanup and pressure reclamation before
+            # admission. Rotate orphans between trees, never mid-proof.
+            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True,
+                        orphan_budget_s=6)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:

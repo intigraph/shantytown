@@ -911,6 +911,31 @@ def test_tend_never_respawns_an_ephemeral_card_it_reaps_it(tmp_path, monkeypatch
     assert [e.frm for e in FilesEvents(root / "events").pending("boss")] == [name]
 
 
+def test_tend_rotates_slow_orphans_before_admission(tmp_path, monkeypatch):
+    from tests.test_tend import _Args
+    from shantytown import ephemeral_worktrees as ew
+
+    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
+    for tree in trees:
+        tree.mkdir()
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
+    monkeypatch.setattr(cli, "_window_launch_gate", lambda a: cli.REFUSED)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes(live=set()))
+    walk = ew.reap_worktrees
+    seen = []
+
+    def slow_walk(root, **kwargs):
+        kwargs['pane_alive'] = lambda name: seen.append(name) or None
+        return walk(root, **kwargs, clock=lambda: 7 * len(seen))
+
+    monkeypatch.setattr(ew, 'reap_worktrees', slow_walk)
+    for tree in trees:
+        assert cli._tend_once(_Args(tmp_path, backend="files")) == cli.REFUSED
+        assert seen[-1] == 'st-' + tree.name
+        assert tree.exists()
+    assert len(seen) == len(trees)
+
+
 def test_tend_reaps_even_when_it_returns_early(tmp_path, monkeypatch):
     from tests.test_tend import _Args
     rec = _rec(tmp_path, state=eph.LIVE, deadline=1.0)        # long past, by the real clock
@@ -3805,6 +3830,32 @@ def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypa
                '--item', 'it-1') == cli.OK
     assert len(eph.tickets(root)) == 1 and not eph.live(root)
     assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+
+
+def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeypatch):
+    from shantytown import recruit
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                           during=lambda a: setattr(a, '_admission_busy', True))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket['item'] == 'it-1' and not eph.live(root)
+    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+    # The queued ticket keeps the item claimed, so the failed-task backoff
+    # never strands it.
+    recs = eph.records(root)
+    assert 'it-1' in recruit.claimed(root, recs, eph.tickets(root))
+
+
+def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False)
+    _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1')
+    assert eph.tickets(root) == []
+    assert eph.records(root)[0]['result']['cause'] == 'launch refused'
 
 
 def test_submission_retry_leads_its_priority_but_never_p0(tmp_path):

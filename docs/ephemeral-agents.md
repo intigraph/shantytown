@@ -2828,3 +2828,27 @@ when an item is available, or `eph-<kind>` for records without an item,
 plus `QUIPU_AGENT` as the job principal. The Seeds client reads `QUIPU_TASK`
 and `QUIPU_AGENT` for `X-Quipu-Task` and `X-Quipu-Agent`, and supplies its own
 `X-Quipu-Client: seeds/<command>` category. These labels grant no authority.
+
+### Limiting a GitHub event drain
+
+For a shared GitHub quota, append `--github-rest-budget 200 1000` to
+`st agent spawn --drain-events EVENTS`. The first number is the remaining
+REST API allowance for this run. The second is a floor for other clients.
+Each direct GitHub REST API request through the drain reads the current
+core balance first. A failed probe, the floor or an exhausted allowance
+leaves outstanding work for a later drain (exit 2). The quota endpoint
+itself and GraphQL are outside this core allowance. Concurrent callers
+can still spend shared quota between the check and dispatch.
+
+Budgeted drains use the existing open PR listing to skip historical arms
+and share discovery details for the same PR. Incomplete coverage cannot
+settle an event. Fresh checks before acting still run. Keep conditional
+GET support enabled on the configured gh transport for cross-run reuse.
+
+A budget stop during triage PR or publication preflight records
+`preflight-deferred` to cancel that attempt's intent before launch.
+At the final publication binding read the slot is already reserved. The
+drain cancels that intent only after it verifies and removes its unchanged
+bare reservation under the ledger lock and confirms the slot is absent.
+Earlier attempts and uncertain launches retain duplicate protection.
+A budget stop during merge policy checks leaves refusal history unchanged.

@@ -152,8 +152,7 @@ def test_reorder_within_over_cap_now_still_refuses(tmp_path):
     tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank='2', revision=3)
     tracker.queue_rows = _over_cap
     args = SimpleNamespace(item='test-1', item_action='update', dry_run=False,
-                           rank='1', quote='Please do it now.', requester='operator',
-                           urgent=True, root=tmp_path)
+                           rank='1', root=tmp_path)
     with pytest.raises(ValueError, match='cap or candidate budget'):
         work_item.command(args, tracker)
     assert not tracker.writes
@@ -373,8 +372,7 @@ def test_full_now_names_candidates_before_write_but_allows_rerank(tmp_path):
     with pytest.raises(ValueError, match='Now is full.*active-1, active-2, active-3, active-4, active-5'):
         work_item.command(args, tracker)
     assert not tracker.writes
-    args.item = 'active-5'
-    args.rank = '0'
+    args = _reorder_args(tmp_path, '0'); args.item = 'active-5'
     assert work_item.command(args, tracker)['result'] == 'verified'
     assert tracker.writes[0][1] == 'active-5'
 
@@ -443,3 +441,15 @@ def test_entering_now_still_reads_both_lanes_and_refuses_an_over_cap_next(tmp_pa
     with pytest.raises(ValueError, match='cap'):
         work_item.command(args, tracker)
     assert tracker.lane_reads == [('now', 'next')] and not tracker.writes
+
+
+@pytest.mark.parametrize('flag', [{'quote': 'Please do it now.'}, {'requester': 'operator'}, {'urgent': True}])
+def test_reorder_within_now_refuses_promotion_flags_instead_of_ignoring_them(tmp_path, flag):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank='2', revision=3)
+    tracker.rows.append(vars(tracker.items['test-1']))
+    args = _reorder_args(tmp_path, '1')
+    for key, value in flag.items():
+        setattr(args, key, value)
+    with pytest.raises(ValueError, match='apply only to entering Now'):
+        work_item.command(args, tracker)
+    assert not tracker.writes

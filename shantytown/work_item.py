@@ -356,6 +356,11 @@ def _command(args, tracker):
             # read refuses here, fail-closed, before any write. Entering Now reads
             # both lanes. A reorder within Now reads Now alone: it cannot change
             # either lane's occupancy, so an over-cap Next must not block it.
+            if item.lane == 'now' and (getattr(args, 'quote', None) or getattr(args, 'requester', None)
+                                       or getattr(args, 'urgent', False)):
+                # A reorder needs no operator quote; refuse it rather than ignore it.
+                raise ValueError('--quote, --requester and --urgent apply only to entering Now; '
+                                 'a reorder within Now takes --rank alone')
             entering = item.lane != 'now'
             rows = validate(tracker.queue_rows() if entering else tracker.queue_rows(lanes=('now',)))
             if item.lane != 'now':
@@ -396,7 +401,7 @@ def _command(args, tracker):
                 fields["assignee"], reason=override_reason, actor=os.environ.get("SHANTY_AGENT"),
                 audit=FeedAudit(Path(root)) if root else None, dry_run=args.dry_run)
             if record and queue_comment is not None:
-                raise ValueError("a queue override and a Now promotion are separate "
+                raise ValueError("a queue override and a Now promotion or reorder are separate "
                                  "commands; run them one at a time")
             queue_comment = record or queue_comment
         elif override_reason is not None:
