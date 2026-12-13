@@ -2171,6 +2171,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
                     help="with --recruit: the ready-work event that triggered it, recorded "
                          "as the trigger")
+    sp.add_argument("--github-rest-budget", nargs=2, type=int, metavar=("LIMIT", "RESERVE"),
+                    help="bound GitHub REST reads during --drain-events and retain core headroom")
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
@@ -4117,6 +4119,14 @@ def _spawn_inside(a, *, principal=None) -> str | None:
 
 
 def _gh_json(*args):
+    from .pr_drain_budget import active
+    budget = active.get()
+    if budget is not None and args[0] != "graphql":
+        budget.debit(lambda: _gh_request("rate_limit"))
+    return _gh_request(*args)
+
+
+def _gh_request(*args):
     import subprocess
     r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -6411,6 +6421,24 @@ def _spawn_pool(a, cfg, actor) -> int:
 
 
 def _spawn_drain_events(a) -> int:
+    from .pr_drain_budget import Budget, Discovery, Exhausted, active
+    limits = getattr(a, "github_rest_budget", None)
+    if limits is None:
+        return _drain_events(a)
+    if min(limits) < 0:
+        print("negative GitHub REST budget or reserve", file=sys.stderr)
+        return CANNOT_TELL
+    token = active.set(Budget(*limits))
+    try:
+        return _drain_events(a, Discovery(_gh_json))
+    except Exhausted as error:
+        print(f"  drain deferred: {error}; unprocessed events stay pending", file=sys.stderr)
+        return CANNOT_TELL
+    finally:
+        active.reset(token)
+
+
+def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
     event_id becomes the ordinary `--ephemeral` spawn, as whoever runs this.
@@ -6425,6 +6453,7 @@ def _spawn_drain_events(a) -> int:
     Capped (settled): a new head's review or a fix for a PR that already has
     pr_events.MAX_REVIEW_ROUNDS reviewed heads; raised once per PR."""
     from . import ephemeral as eph
+    from .pr_drain_budget import Exhausted
     from . import pr_events as pe
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain PR events")
@@ -6451,7 +6480,8 @@ def _spawn_drain_events(a) -> int:
         from . import pr_triage
         pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
                    and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
-        repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
+        repairs, discovery_problems = pr_triage.discover(
+            pr_only, gh=discovery.read if discovery else _gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
@@ -6521,7 +6551,10 @@ def _spawn_drain_events(a) -> int:
                     continue
                 try:
                     from .pr_auto_merge import dropped_arm
-                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"], gh=_gh_json):
+                    if discovery and not discovery.candidate(ev["repo"], ev["pr"]):
+                        continue
+                    if not dropped_arm(ev["repo"], ev["pr"], ev["head"],
+                                       gh=discovery.read if discovery else _gh_json):
                         continue
                 except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
                     print(f"  auto-merge reconciliation UNKNOWN: {error}", file=sys.stderr)
@@ -6612,6 +6645,8 @@ def _spawn_drain_events(a) -> int:
                     seen.add(eid)
                     label = f"review {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
                     print(f"  {label} required: {error}")
+                except Exhausted:
+                    raise
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
@@ -6625,6 +6660,8 @@ def _spawn_drain_events(a) -> int:
                     if _state != "unarmed":
                         raise eph.Refused("review head disarm is unproved: " + _state)
                     print("  " + receipt)
+                except Exhausted:
+                    raise
                 except Exception as error:
                     rc = CANNOT_TELL
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
