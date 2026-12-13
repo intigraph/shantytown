@@ -155,6 +155,7 @@ class Ephemeral:
     forge_token_ref: str | None = None
     forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    foreground_signal: str | None = field(default=None, kw_only=True)
     names: tuple = ()
     # An explicitly configured class-default value must still beat a pack default.
     declared_bounds: tuple = field(default=(), kw_only=True)
@@ -1453,7 +1454,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"foreground_signal", "mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1507,6 +1508,13 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if "foreground_signal" in tbl:
+        signal = tbl["foreground_signal"]
+        if not isinstance(signal, str) or not Path(signal).is_absolute():
+            raise ConfigError(f"{path}: ephemeral.foreground_signal needs an absolute path")
+        if values["max_agents"] > 1:
+            raise ConfigError(f"{path}: foreground offload requires max_agents = 1 or 0")
+        values["foreground_signal"] = signal
     names = tbl.get("names", [])
     if (not isinstance(names, list)
             or any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9]{1,15}", n)

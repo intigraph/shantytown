@@ -484,6 +484,13 @@ that same base. The default is `http://shantytown.example/ontology/` on these pa
 `[env] SHANTY_DARK_AGENTS` supplies excluded agent names separated by spaces or
 commas; the default excludes nobody. Declare deployment exclusions explicitly.
 
+### Foreground protection on an offload peer
+
+Set `[ephemeral] foreground_signal` to an absolute local heartbeat path only
+on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
+`max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
+raise this limit. Other peers retain normal pool sizing and launch behavior.
+
 ### Agent names
 
 `[ephemeral] names` is an optional ordered list of unique names matching

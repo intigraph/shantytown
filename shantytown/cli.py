@@ -5866,6 +5866,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             a._spawn_candidate_record = rec
+            a._spawn_foreground_signal = policy.foreground_signal
             # aegis-wye3.2: reserve under the lock, then release it. The LAUNCHING
             # record counts toward the cap and the duplicate checks of every other
             # spawn (live(), task/merge/review holders), so admission stays
@@ -6352,6 +6353,8 @@ def _spawn_pool(a, cfg, actor) -> int:
         if cfg.ephemeral.max_agents <= 0:
             raise eph.Refused("ephemeral spawning is off ([ephemeral] max_agents = 0); "
                               "a runtime pool size cannot switch it on")
+        if cfg.ephemeral.foreground_signal and size is not None and size > 1:
+            raise eph.Refused("foreground offload is limited to one job")
         change = {"size": size}
         verb = f"size {size}" if size is not None else f"size back to config ({cfg.ephemeral.max_agents})"
     elif action == "pause" and not rest:
@@ -8333,6 +8336,17 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             f"MCP containment preparation failed: {detail}", _LAUNCH_REFUSAL_LEDGER_MAX)
         print(f"  could not tell: pane created but {a._startup_failure}", file=sys.stderr)
         return CANNOT_TELL
+    from . import ephemeral as eph
+    if eph.is_ephemeral_name(card.name):
+        from . import offload
+        try:
+            signal_path = config.load(a.root).ephemeral.foreground_signal
+            if signal_path != getattr(a, "_spawn_foreground_signal", signal_path):
+                return _launch_refused(a, "foreground policy changed during admission")
+            if signal_path:
+                offload.prepare(Path(signal_path), panes, session)
+        except (OSError, ValueError, config.ConfigError, subprocess.SubprocessError) as exc:
+            return _launch_refused(a, f"offload preparation failed: {exc}")
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     runtime.start(card, session)
