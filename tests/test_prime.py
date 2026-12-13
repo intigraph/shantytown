@@ -114,9 +114,23 @@ def test_section_is_static_prefix_matched_and_usage_errors_are_two(tmp_path):
         assert result.returncode == 2
 
 
-def test_unreachable_registry_is_named_without_falling_back(tmp_path, monkeypatch):
+def worker_response(monkeypatch, store, registry=None, backend=None):
     import io
     from types import SimpleNamespace
+
+    # Process startup can exhaust the probe deadline before the worker
+    # classifies the error. The slow-child test covers that deadline.
+    payload = {"root": str(store), "registry": registry, "backend": backend,
+               "repo": None, "me": "worker"}
+    output = io.BytesIO()
+    monkeypatch.setattr(prime.sys, "stdin", SimpleNamespace(
+        buffer=io.BytesIO(json.dumps(payload).encode())))
+    monkeypatch.setattr(prime.sys, "stdout", SimpleNamespace(buffer=output))
+    assert prime._worker() == 0
+    return json.loads(output.getvalue())
+
+
+def test_unreachable_registry_is_named_without_falling_back(tmp_path, monkeypatch):
     from shantytown.quipu import QuipuRegistry, QuipuUnreachable
 
     store = world(tmp_path)
@@ -126,20 +140,10 @@ def test_unreachable_registry_is_named_without_falling_back(tmp_path, monkeypatc
         calls.append(self)
         raise QuipuUnreachable("fixture registry unavailable")
 
-    # A real connection refusal raced the probe deadline on loaded runners.
-    # Exercise the worker's error protocol directly; deadline handling has its
-    # own slow-child control below and must not decide this failure's status.
     monkeypatch.setattr("shantytown.actor_identity.authenticated_actor", lambda: None)
     monkeypatch.setenv("SHANTY_ONTO_NS", "https://example.test/crew/")
     monkeypatch.setattr(QuipuRegistry, "all", unreachable)
-    payload = {"root": str(store), "registry": "quipu", "backend": "files",
-               "repo": None, "me": "worker"}
-    output = io.BytesIO()
-    monkeypatch.setattr(prime.sys, "stdin", SimpleNamespace(
-        buffer=io.BytesIO(json.dumps(payload).encode())))
-    monkeypatch.setattr(prime.sys, "stdout", SimpleNamespace(buffer=output))
-    assert prime._worker() == 0
-    live = json.loads(output.getvalue())
+    live = worker_response(monkeypatch, store, "quipu", "files")
     assert len(calls) == 1, live
     assert live["status"] == "unreachable", live
     assert live["reason"] == "QuipuUnreachable"
@@ -147,12 +151,13 @@ def test_unreachable_registry_is_named_without_falling_back(tmp_path, monkeypatc
     assert live["summary"]["crew"] is None
 
 
-def test_live_config_error_is_not_clean_empty_state(tmp_path):
+def test_live_config_error_is_not_clean_empty_state(tmp_path, monkeypatch):
     store = world(tmp_path)
     (store / "shantytown.toml").write_text("not = [valid")
-    v = value(run(tmp_path, ["--root", str(store), "prime", "--json"]))
-    assert v["live"]["status"] == "unreadable"
-    assert v["live"]["summary"]["crew"] is None
+    live = worker_response(monkeypatch, store)
+    assert live["status"] == "unreadable", live
+    assert live["reason"] == "ValueError"
+    assert live["summary"]["crew"] is None
 
 
 def test_static_does_not_probe_git_config_identity_or_anchor(monkeypatch, capsys):
