@@ -124,3 +124,70 @@ def test_saved_census_cursor_is_consumed_when_it_becomes_mandatory(tmp_path):
     assert rotation.admission("stranded-owner-work", within_budget=False,
                               must_run=True) is None
     assert rotation.admission("next", within_budget=True) is None
+
+
+# aegis-852g: new-seeds sat 25th in the best-effort order and missed 31 of 58
+# rotations in 24h on vati while costing a median 7s.
+_ORDER = ["overdue-sweep", "new-seeds"] + [f"s{i}" for i in range(24)]
+
+
+def _pass(tmp_path, cost):
+    rotation = SweepRotation(tmp_path)
+    elapsed, ran = 0, []
+    for label in _ORDER:
+        if rotation.admission(label, within_budget=elapsed <= 120) is None:
+            ran.append(label)
+            elapsed += cost(label)
+    rotation.finish()
+    return ran
+
+
+def test_new_seeds_runs_every_pass_under_sustained_pressure(tmp_path):
+    # Each ordinary sweep costs 30s, so only four fit per pass and the rotation
+    # cursor walks the tail. The reserved notice must still run every pass.
+    ran = [_pass(tmp_path, lambda label: 7 if label == "new-seeds" else 30)
+           for _ in range(12)]
+    assert all("new-seeds" in r for r in ran)
+    assert all(r[:2] == ["overdue-sweep", "new-seeds"] for r in ran)
+
+
+def test_new_seeds_preserves_the_other_sweeps_cursor(tmp_path):
+    path = tmp_path / "notify" / "tend-sweep-rotation.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"version": 1, "next": "late"}))
+    rotation = SweepRotation(tmp_path)
+    assert rotation.admission("new-seeds", within_budget=True) is None
+    assert rotation.admission("early", within_budget=True) == "rotation"
+    assert rotation.admission("late", within_budget=True) is None
+    assert rotation.admission("tail", within_budget=False) == "budget"
+    rotation.finish()
+    assert json.loads(path.read_text())["next"] == "tail"
+
+
+def test_new_seeds_does_not_bypass_the_time_budget(tmp_path):
+    rotation = SweepRotation(tmp_path)
+    assert rotation.admission("new-seeds", within_budget=False) == "budget"
+    assert rotation.started == []
+    rotation.finish()
+    # A budget-deferred notice becomes the cursor and runs first next pass.
+    assert SweepRotation(tmp_path).admission("new-seeds", within_budget=True) is None
+
+
+def test_other_sweeps_still_make_progress_with_new_seeds_reserved(tmp_path):
+    seen = set()
+    for _ in range(12):
+        seen.update(_pass(tmp_path, lambda label: 7 if label == "new-seeds" else 30))
+    assert seen == set(_ORDER)
+
+
+def test_tend_calls_new_seeds_directly_after_the_shared_notifier():
+    import ast
+    from pathlib import Path
+    tree = ast.parse(Path(__file__).resolve().parents[1].joinpath("shantytown/cli.py").read_text())
+    calls = sorted((node for node in ast.walk(tree)
+                    if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("_sweep", "_fleet_sweep")
+                    and node.args and isinstance(node.args[0], ast.Constant)),
+                   key=lambda node: node.lineno)
+    labels = [node.args[0].value for node in calls]
+    order = [label for label in labels if label in ("overdue-sweep", "new-seeds", "auto-refill")]
+    assert order == ["overdue-sweep", "new-seeds", "auto-refill"]

@@ -14,6 +14,14 @@ from pathlib import Path
 from .files import write_json_atomic
 
 
+# Best-effort sweeps the rotation never skips. They still obey the time budget.
+# overdue-sweep is the shared notifier (crs7). new-seeds is the recruitment notice
+# (aegis-852g): placed 25th it missed 31 of 58 rotations in 24h (and 12 of 22 in
+# six hours) while costing a median 7s, max 13s, so the triage recipient waited
+# 74 min between announcements.
+RESERVED = frozenset({"overdue-sweep", "new-seeds"})
+
+
 class SweepRotation:
     def __init__(self, root: Path, *, dry_run=False, log=lambda message: None):
         self.path = Path(root) / "notify" / "tend-sweep-rotation.json"
@@ -55,11 +63,11 @@ class SweepRotation:
         if self.waiting:
             if label == self.cursor:
                 self.waiting = False
-            elif label != "overdue-sweep":
+            elif label not in RESERVED:
                 self.rotated.append(label)
                 return "rotation"
-            # The shared notifier runs first after supervision (crs7). Keep a
-            # different saved cursor intact for all other best-effort work.
+            # RESERVED sweeps run first after supervision (crs7, aegis-852g). Keep
+            # a different saved cursor intact for all other best-effort work.
         if not within_budget:
             if self.next_cursor is None:
                 self.next_cursor = self._cursor(label)

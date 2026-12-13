@@ -19508,6 +19508,18 @@ def _tend_once(a, quiet: bool = False) -> int:
             overdue_sent = _fleet_sweep("overdue-sweep",run_due_reminders)
             if overdue_sent:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
+        # NEW SEEDS (Stiwi 2026-11-27): every new non-pointer seed reaches the
+        # triage recipient in ONE batched notice with its likely duplicates, so it is
+        # ranked, linked, modified or rejected instead of piling up unranked.
+        # RESERVED right after the shared notifier (aegis-852g): the rotation never
+        # skips it, but it still waits for the time budget like overdue-sweep.
+        from . import seed_notify as seed_notify_mod
+        announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
+            Path(a.root), _registry(a), panes, log=_log,
+            stand_in=bool(owner_down)).sweep)
+        if announced:
+            print(f"  🌱 announced {len(announced)} new seed(s): "
+                  f"{', '.join(announced)}", file=sys.stderr)
         def _priority_report():
             for note in _priority_fleet_notes(a, _registry(a), panes):
                 _log(note)
@@ -19764,16 +19776,6 @@ def _tend_once(a, quiet: bool = False) -> int:
         if unblocked:
             print(f"  ✓ acted on {len(unblocked)} unblocked event(s): "
                   f"{', '.join(f'{b} {v}' for b, v in unblocked)}", file=sys.stderr)
-        # NEW SEEDS (Stiwi 2026-11-27): every new non-pointer seed reaches the
-        # triage recipient in ONE batched notice with its likely duplicates, so it is
-        # ranked, linked, modified or rejected instead of piling up unranked.
-        from . import seed_notify as seed_notify_mod
-        announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
-            Path(a.root), _registry(a), panes, log=_log,
-            stand_in=bool(owner_down)).sweep)
-        if announced:
-            print(f"  🌱 announced {len(announced)} new seed(s): "
-                  f"{', '.join(announced)}", file=sys.stderr)
         misstatused = _fleet_sweep("blocked-misstatus", lambda: notify_mod.BlockedMisstatusAlerter(
             Path(a.root), _registry(a), panes, log=_log,
             seen=consumer.seen_foci).sweep())
