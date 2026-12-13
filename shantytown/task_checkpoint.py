@@ -248,6 +248,25 @@ def push_branch(rec, head, *, api, git=eph._git):
             'verified': True, 'pr': None, 'branch_only': True}
 
 
+_UNVERIFIED_PR = re.compile(r'unverified:#([1-9][0-9]*)')
+
+
+def unverified_pr(number):
+    """The mark for a PR whose create answered ``number`` but whose read-back failed."""
+    return f'unverified:#{int(number)}'
+
+
+def unverified_number(mark):
+    """The PR number in an UNVERIFIED mark, or None."""
+    match = _UNVERIFIED_PR.fullmatch(mark) if isinstance(mark, str) else None
+    return int(match.group(1)) if match else None
+
+
+def pending_pr(mark):
+    """A PR whose existence is not settled: a lost create reply or an unverified number."""
+    return mark == 'unknown' or unverified_number(mark) is not None
+
+
 def reconcile_resumed_pr(rec, api):
     """Refuse a fresh PR while the resumed job's branch may already have one.
 
@@ -267,6 +286,19 @@ def reconcile_resumed_pr(rec, api):
     if found:
         raise eph.Refused(f'resumed branch {branch} already has PR #{found[0]}; '
                           'update that PR instead of opening another')
+    number = unverified_number(saved.get('pr'))
+    if number is None:
+        return
+    # The earlier create answered #N but was never read back. A branch listing
+    # that does not show it is not proof of absence: read #N itself.
+    try:
+        info = api(f"repos/{rec['repo']}/pulls/{number}")
+    except Exception as error:
+        raise eph.Refused(f'resumed branch {branch} PR #{number} UNVERIFIED and unreadable; '
+                          'refusing a second PR') from error
+    if not isinstance(info, dict) or info.get('state') != 'closed':
+        raise eph.Refused(f'resumed branch {branch} already has PR #{number} (UNVERIFIED); '
+                          'reconcile that PR instead of opening another')
 
 
 def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
@@ -323,11 +355,20 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
         if rec.get('branch_checkpoint'):
             rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': 'unknown'}
         raise
-    info = api(f"repos/{rec['repo']}/pulls/{result['number']}")
-    binding = task_publication.pr_binding(rec['repo'], result['number'], info,
-                                          forge=rec.get('forge', 'github'))
-    if binding['head'] != head or binding['branch'] != branch:
-        raise eph.Refused('draft publication read-back UNKNOWN')
+    number = result['number']
+    try:
+        info = api(f"repos/{rec['repo']}/pulls/{number}")
+        binding = task_publication.pr_binding(rec['repo'], number, info,
+                                              forge=rec.get('forge', 'github'))
+        if binding['head'] != head or binding['branch'] != branch:
+            raise eph.Refused('draft publication read-back UNKNOWN')
+    except Exception:
+        # The create answered #N, so a PR exists as far as the forge said; only
+        # its read-back or binding failed. Keep the number as UNVERIFIED for
+        # reconciliation and never fall back to claiming no PR.
+        if rec.get('branch_checkpoint'):
+            rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': unverified_pr(number)}
+        raise
     receipt = {**binding, 'verified': True, 'url': result['created']}
     if redacted:
         receipt['redacted'] = redacted
@@ -388,8 +429,14 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
     if 'checkpoint' in outcome:
-        pr_note = ('PR state UNKNOWN (a create reply may have been lost); reconcile before any new PR'
-                   if saved.get('pr') == 'unknown' else 'no PR until done')
+        number = unverified_number(saved.get('pr'))
+        if number is not None:
+            pr_note = (f'PR #{number} created but its read-back is UNVERIFIED; '
+                       f'reconcile PR #{number} before any new PR')
+        elif saved.get('pr') == 'unknown':
+            pr_note = 'PR state UNKNOWN (a create reply may have been lost); reconcile before any new PR'
+        else:
+            pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
@@ -425,5 +472,5 @@ def resume(root, rec):
             rec['pr'] = pub['pr']
         else:
             rec['resume_branch'] = {'branch': pub['branch'], 'head': pub['head']}
-            if pub.get('pr') == 'unknown':
-                rec['resume_branch']['pr'] = 'unknown'
+            if pending_pr(pub.get('pr')):
+                rec['resume_branch']['pr'] = pub['pr']
