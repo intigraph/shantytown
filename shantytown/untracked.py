@@ -59,6 +59,16 @@ from pathlib import Path
 # a 306KB store dump per keystroke.
 POLL_S = 60.0
 
+# A HOOKED verdict is kept longer (aegis-1q0). Losing the hook is rare, and a
+# warning only matters once the hook is EMPTY; at 60 s the poll alone cost
+# about 1.1 owner-rows queries per lead stop. The agent's OWN board writes
+# through st (close, defer, unassign, a new claim) bump its agent generation,
+# and a changed or unreadable generation re-reads at once, so those are seen on
+# the next tool call. A change someone else makes to this agent's hook (a lead
+# unassigning it) waits up to this long. An EMPTY or UNKNOWN verdict keeps
+# POLL_S, so `st go` and warnings are as prompt as before.
+HOOKED_POLL_S = 600.0
+
 # At most one warning per this window. Without it a worker doing legitimate setup
 # gets the same paragraph 50 times in one turn, and the ONLY thing an agent can
 # learn from that is to skip anything that starts with a warning glyph.
@@ -197,7 +207,8 @@ class Governor:
         strikes. Two different facts lived in one file; only one of them ends
         with the stretch.
         """
-        self._save(me, {"checked_at": led.get("checked_at", now), "hooked": True})
+        keep = {k: led[k] for k in ("generation", "via") if k in led}
+        self._save(me, {"checked_at": led.get("checked_at", now), "hooked": True, **keep})
 
     # --- the check -----------------------------------------------------------
 
@@ -267,9 +278,15 @@ class Governor:
         failed_at = led.get("read_failed_at")
         if failed_at is not None and 0 <= now - float(failed_at) < POLL_S:
             return None
-        fresh = now - float(led.get("checked_at") or 0.0) < POLL_S
-        if fresh and "hooked" in led:
-            return bool(led["hooked"])
+        from .seeds_read_cache import agent_generation
+        generation = agent_generation(me)
+        age = now - float(led.get("checked_at") or 0.0)
+        if "hooked" in led and 0 <= age:
+            if age < POLL_S:
+                return bool(led["hooked"])
+            if (led["hooked"] and led.get("via") == "plate" and age < HOOKED_POLL_S
+                    and generation is not None and led.get("generation") == generation):
+                return True
         try:
             from .ephemeral import ENDING, LAUNCHING, LIVE, is_ephemeral_name, read
             # Delegated jobs keep their item on the spawn receipt; the lead can
@@ -281,12 +298,19 @@ class Governor:
                      and isinstance(rec.get("item"), str)
                      and bool(rec["item"].strip()))
             hooked = bound or self.plate(me) is not None
+            # Only the plate costs a store read; a spawn binding is a local
+            # file and keeps the short poll, so a finished job warns promptly.
+            via = "spawn" if bound else "plate"
         except Exception:
             led["read_failed_at"] = now
             return None
         led.pop("read_failed_at", None)
         led["checked_at"] = now
         led["hooked"] = hooked
+        # Read BEFORE the plate: a write that lands during the read moves the
+        # generation, so the next call re-reads instead of trusting this answer.
+        led["generation"] = generation
+        led["via"] = via
         return led["hooked"]
 
     def _escalate(self, me: str, card, strikes: int, elapsed: float) -> Verdict:
