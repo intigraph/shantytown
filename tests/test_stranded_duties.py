@@ -738,6 +738,19 @@ def test_sdk_resolution_preserves_operator_changes_and_unknown_revision(duty_res
     assert not w.calls
 
 
+@pytest.mark.parametrize("label", ["Needs-Review", "PENDING-CHOICE"])
+def test_sdk_resolution_preserves_configured_operator_labels(duty_resolution_sdk, monkeypatch, label):
+    from shantytown import config, operator_policy
+
+    policy = config.OperatorPolicy(ask_labels_override=("Needs-Review", "Pending-Choice"))
+    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    w = duty_resolution_sdk
+    w.row["labels"].append(label)
+    with pytest.raises(ValueError, match="operator disposition changed"):
+        w.tracker.resolve_duty_issue(w.payload, "fixture-1", target="admin", evidence="live revision1")
+    assert not w.calls
+
+
 def test_sdk_resolution_accepts_operator_rerouted_and_closed_repair(duty_resolution_sdk):
     """aegis-5dh: an operator re-routed the repair item (assignee changed) and the
     item was later closed. That closed record resolves the duty, including on the

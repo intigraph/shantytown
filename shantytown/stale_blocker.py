@@ -35,11 +35,15 @@ def check(adapter, event, ready, now=None):
                 for d in parent["dependencies"]):
             return "superseded", "blocking edge no longer open"
         row = _detail(adapter, item)
+        operator = operator_policy.current()
+        labels = {label.strip().lower() for label in row["labels"]}
+        excluded_prefixes = EXCLUDED | {operator.needs_label}
         if (row["revision"] != event["revision"] or row["status"] != "open"
                 or row["issue_type"] not in {"task", "bug", "feature", "chore"}
                 or row["defer_until"] or row["lane"] == "later"
-                or row["title"].strip().lower().startswith(operator_policy.current().ask_title_prefix)
-                or any(v.strip().lower().split(":")[0] in EXCLUDED | {operator_policy.current().needs_label} for v in row["labels"])
+                or row["title"].strip().lower().startswith(operator.ask_title_prefix)
+                or labels & operator.ask_labels
+                or any(label.partition(":")[0] in excluded_prefixes for label in labels)
                 or any(d["dependency_type"] == "blocks" and d["status"] != "closed" for d in row["dependencies"])):
             return "superseded", "blocker no longer eligible"
         if row["assignee"] != ready["assignee"] or set(row["labels"]) != set(ready["labels"]):
