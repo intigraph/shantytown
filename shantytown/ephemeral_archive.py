@@ -20,7 +20,7 @@ name). Re-running a pass is idempotent.
 
 History readers ask for the archive explicitly: ``records(root,
 include_archive=True, where=...)``. ``where`` filters on the index row (the
-keys in INDEX_KEYS plus month and has_outbox), so a lookup by PR, item, ticket or workflow step opens
+keys in INDEX_KEYS plus month, has_outbox and result_prs), so a lookup by PR, item, ticket or workflow step opens
 only the archived files that can match.
 """
 from __future__ import annotations
@@ -158,6 +158,22 @@ def keep_reason(root, rec: dict, now: float) -> str | None:
     return None
 
 
+def append_index(root, rec: dict, month: str, *, previous_result=None) -> None:
+    row = {k: rec.get(k) for k in INDEX_KEYS}
+    row["month"] = month
+    row["has_outbox"] = bool(rec.get("terminal_reconciliation"))
+    # A publication URL may be the only link to a PR. Store just the
+    # references so unrelated results need not be opened during a drain.
+    # Until the atomic replacement succeeds, the old URL must still match.
+    row["result_prs"] = re.findall(
+        r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)",
+        json.dumps([previous_result, rec.get("result")]))
+    with index_path(root).open("a") as stream:
+        stream.write(json.dumps(row, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def move(root, rec: dict) -> Path:
     """Index, then rename. Caller holds the ledger lock and re-read `rec`."""
     from .ephemeral import _path
@@ -165,13 +181,7 @@ def move(root, rec: dict) -> Path:
     month = time.strftime("%Y-%m", time.gmtime(ended))
     dest_dir = archive_dir(root) / month
     dest_dir.mkdir(parents=True, exist_ok=True)
-    row = {k: rec.get(k) for k in INDEX_KEYS}
-    row["month"] = month
-    row["has_outbox"] = bool(rec.get("terminal_reconciliation"))
-    with index_path(root).open("a") as stream:
-        stream.write(json.dumps(row, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    append_index(root, rec, month)
     dest = dest_dir / f"{rec['name']}.json"
     os.rename(_path(root, rec["name"]), dest)
     return dest

@@ -7158,7 +7158,18 @@ def _drain_event_job_item(root, ev):
     branch. None when the ledger does not know the PR."""
     from . import ephemeral as eph, pr_events as pe
     try:
-        item = pe.ledger_item(ev, eph.records(root, include_archive=True))
+        repo, pr = ev["repo"], str(int(ev["pr"]))
+        url_key = [*repo.split("/"), pr]
+
+        def candidate(row):
+            if row.get("repo") == repo and str(row.get("pr")) == pr:
+                return True
+            # A newer URL-only publication wins even over a direct match.
+            # Older indexes lack URL evidence, so inspect those files too.
+            return ev.get("forge", "github") == "github" and (
+                "result_prs" not in row or url_key in row["result_prs"])
+
+        item = pe.ledger_item(ev, eph.records(root, include_archive=True, where=candidate))
     except (ValueError, OSError, TypeError) as error:
         print(f"  note: job ledger item lookup UNKNOWN ({error})", file=sys.stderr)
         item = None

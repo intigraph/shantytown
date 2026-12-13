@@ -14,7 +14,7 @@ import pytest
 
 from shantytown import ephemeral as eph
 from shantytown import ephemeral_archive as arc
-from shantytown import grants, pr_events, sprint_boundary, workflow_recruitment
+from shantytown import cli, config, grants, pr_events, pr_triage, sprint_boundary, workflow_recruitment
 
 NOW = 1_800_000_000.0
 DAY = 24 * 3600
@@ -128,31 +128,80 @@ def test_name_allocation_never_reuses_an_archived_name(root):
     assert "eph-review-apato" in eph.ledger_names(root)
 
 
-def test_verdict_lookup_by_pr_finds_an_archived_job(root):
-    _job(root, "eph-review-pr", item="aegis-x1", pr=42)
+@pytest.mark.parametrize("url_only", [False, True])
+def test_verdict_lookup_by_pr_finds_an_archived_job(root, monkeypatch, url_only):
+    _job(root, "eph-review-pr", item="work-1", pr=None if url_only else 42,
+         result={"summary": "https://github.com/o/r/pull/42" if url_only else "ok"})
+    _job(root, "eph-review-unrelated", pr=420)
+    if url_only:
+        _job(root, "eph-review-older", pr=42, ended=NOW - 3 * DAY)
     arc.archive_pass(root, NOW)
-    ev = {"repo": "o/r", "pr": 42}
-    assert pr_events.ledger_item(ev, eph.records(root)) is None          # hot only
-    assert pr_events.ledger_item(ev, eph.records(root, include_archive=True)) == "aegis-x1"
+    assert not _hot(root)
+    unrelated = arc.archived_path(root, "eph-review-unrelated")
+    read_text = type(unrelated).read_text
+
+    def checked_read(path, *args, **kwargs):
+        assert path != unrelated
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(unrelated), "read_text", checked_read)
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: pytest.fail("unexpected forge lookup"))
+    assert cli._drain_event_job_item(root, {"repo": "o/r", "pr": 42}) == "work-1"
 
 
-def test_per_head_triage_caps_count_archived_attempts(root):
+def test_late_publication_updates_archived_pr_lookup(root):
+    job = _job(root, "eph-task-publish", job="task", pr=None)
+    arc.archive_pass(root, NOW)
+    assert not _hot(root)
+    with eph.lock(root):
+        eph.write(root, dict(job, result={"summary": "https://github.com/o/r/pull/42"}))
+    assert cli._drain_event_job_item(root, {"repo": "o/r", "pr": 42}) == "it-1"
+
+
+def test_per_head_triage_caps_count_archived_attempts(root, monkeypatch):
     for n in range(4):
         _job(root, f"eph-triage-t{n}", job="triage",
              result={"verdict": "failed", "cause": "timeout", "summary": "x", "at": NOW - 2 * DAY})
-    _job(root, "eph-review-other")
     arc.archive_pass(root, NOW)
-    jobs = eph.records(root, include_archive=True, where=lambda row: row.get("job") == "triage")
-    assert {j["name"] for j in jobs} == {f"eph-triage-t{n}" for n in range(4)}
-    assert pr_events.blocked_triage_caps(jobs) == {("o/r", 7, "h1")}
+    assert not _hot(root)
+    repair = dict(event_id="retry", repo="o/r", pr=7, head="h1", job="triage",
+                  item="it-1", reason="pr-dirty")
+    stream = root / "stream"
+    stream.touch()
+    monkeypatch.setattr(pr_triage, "discover", lambda *a, **kw: ([repair], []))
+    monkeypatch.setattr(cli, "_gh_json", lambda *a, **kw: pytest.fail("unexpected forge lookup"))
+    assert cli._drain_events(SimpleNamespace(root=root, drain_events=stream, dry_run=False)) == cli.OK
+    settled = pr_events.settled(root)["retry"]
+    assert (settled["outcome"], settled["detail"]) == ("capped", "retry cap reached")
+
+
+def test_triage_plan_resumes_archived_repair(root):
+    head = "a" * 40
+    bundle = {"path": "saved.bundle"}
+    _job(root, "eph-triage-old", job="triage", head=head, repair_bundle=bundle)
+    arc.archive_pass(root, NOW)
+    assert not _hot(root)
+    req = eph.Request(job="triage", item="it-1", repo="o/r", pr=7, head=head)
+    planned = eph.plan(req, root=root, policy=config.Ephemeral(max_agents=10),
+                       actor="boss", administrator="boss", host=None, now=NOW,
+                       role_of=lambda name: "administrator")
+    assert planned["resume_repair"] == bundle
 
 
 def test_a_claimed_ticket_whose_job_was_archived_still_reads_as_launched(root):
-    _job(root, "eph-review-tkt", ticket="q-1")
+    ticket = eph.ticket_for(eph.Request(job="review", item="it-1", repo="o/r", pr=7),
+                            harness="claude", priority=1, requester="boss", now=NOW - 2 * DAY)
+    _job(root, "eph-review-tkt", ticket=ticket["id"])
     arc.archive_pass(root, NOW)
-    claimed = {"q-1"}
-    got = eph.records(root, include_archive=True, where=lambda row: row.get("ticket") in claimed)
-    assert [r["ticket"] for r in got] == ["q-1"]
+    assert not _hot(root)
+    with eph.lock(root):
+        eph.enqueue(root, dict(ticket, state=eph.CLAIMED, claimed_at=NOW - 2 * DAY))
+        next_job, lines = eph.claim_next(root, cap=1, item_state=lambda item: "open",
+                                         now=NOW, pid_alive=lambda pid: False)
+    assert next_job is None
+    assert not eph.tickets(root)
+    # Expiry also removes an old ticket, but loses the proof of launch.
+    assert any("already launched" in line for line in lines)
 
 
 def test_grant_stats_include_archived_jobs(root):
