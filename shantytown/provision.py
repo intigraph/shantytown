@@ -41,6 +41,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tomllib
 import tempfile
 from pathlib import Path
@@ -239,10 +240,35 @@ def codex_skills_linked(ws) -> list[str]:
     return _runtime_linked(Path(ws).expanduser(), CODEX_SKILLS_RUNTIME)
 
 
+def _tracked_skill_paths(ws: Path) -> set[str] | None:
+    """Unknown ownership never authorizes replacing source with a projection."""
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(ws), 'ls-files', '-z', '--', '.agents', '.claude'],
+            capture_output=True, text=True, timeout=5,
+            env={**os.environ, 'LC_ALL': 'C'})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return set(result.stdout.split('\0')) - {''}
+    if result.returncode == 128 and result.stderr.startswith('fatal: not a git repository'):
+        return set()  # Non-repository workspaces also receive the kit.
+    return None
+
+
 def _link_skill_runtime(ws: Path, runtime: tuple[str, str]) -> None:
     dst = ws.joinpath(*runtime)
+    tracked = _tracked_skill_paths(ws)
+    if tracked is None:
+        return
     for src in _skill_sources(ws):
         link = dst / src.name
+        relative = link.relative_to(ws).as_posix()
+        # A tracked descendant OR ancestor (including a directory symlink) is
+        # repo source. Replacing it broke Camayoc's generated skill (78y8).
+        if any(path == relative or path.startswith(relative + '/')
+               or relative.startswith(path + '/') for path in tracked):
+            continue
         try:
             if (link.is_symlink() and os.readlink(link) == str(src)
                     and (link / "SKILL.md").is_file()):
