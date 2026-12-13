@@ -56,3 +56,65 @@ def test_no_hex_only_job_name_regex_remains():
     offenders = [p.name for p in root.glob("*.py")
                  if p.name not in allowed and hex_only.search(p.read_text())]
     assert offenders == []
+
+
+# Per-site checks through each REAL entry point (kelly's review on aegis-j91):
+# a site that stops calling the shared rule, or loosens its own check, fails here.
+LIST = "eph-review-raptor-2"
+WRONG_KIND = "eph-task-raptor"
+
+
+def _pin(principal):
+    return {"public_key": "a" * 64, "principal": principal, "repo": "intigraph/widget",
+            "pr": 7, "pr_node": "PR_node7", "head": "b" * 40, "author_agent": "lex"}
+
+
+@pytest.mark.parametrize("principal", ["eph-review-a1b2c3", "eph-review-raptor", LIST])
+def test_gate_verdict_job_pin_accepts_issued_review_names(principal):
+    assert gate_verdict.valid_job_pin("st-job-verifier." + principal, _pin(principal))
+
+
+@pytest.mark.parametrize("principal", [WRONG_KIND, "eph-review-RAPTOR", "eph-merge-a1b2c3"])
+def test_gate_verdict_job_pin_refuses_other_names(principal):
+    assert not gate_verdict.valid_job_pin("st-job-verifier." + principal, _pin(principal))
+
+
+def _report(signer):
+    from shantytown.deployment_values import ontology_base
+    return {"kind": "report", "verdict": "approve", "summary": "ok",
+            "review": {"record": ontology_base() + "gate_approval." + "c" * 32,
+                       "head": "d" * 40, "signer": signer}}
+
+
+@pytest.mark.parametrize("name", ["eph-review-a1b2c3", LIST])
+def test_job_mailbox_report_accepts_issued_review_signer(name):
+    assert job_mailbox.payload(_report("st-job-verifier." + name))
+
+
+@pytest.mark.parametrize("signer", [
+    "st-job-verifier." + WRONG_KIND,
+    "x" * len("st-job-verifier.") + LIST,          # 16 junk chars, then a valid name
+    LIST,                                           # no verifier prefix at all
+    "st-job-verifierX" + LIST,
+])
+def test_job_mailbox_report_refuses_other_signers(signer):
+    from shantytown.actor_identity import IdentityError
+    with pytest.raises(IdentityError, match="review proof"):
+        job_mailbox.payload(_report(signer))
+
+
+@pytest.mark.parametrize("name", ["eph-task-a1b2c3", "eph-task-dilo-3", LIST])
+def test_job_launch_manifest_name_gate_admits_issued_names(name):
+    from shantytown.actor_identity import IdentityError
+    # The name gate is the FIRST check; an admitted name fails later, on the schema.
+    with pytest.raises(IdentityError, match="schema"):
+        job_launch.validate_manifest({}, name)
+
+
+@pytest.mark.parametrize("name", ["eph-other-raptor", "eph-task-RAPTOR", "st-eph-task-x1", None])
+def test_job_launch_manifest_name_gate_refuses_other_names(name):
+    from shantytown.actor_identity import IdentityError
+    with pytest.raises(IdentityError, match="invalid registered job principal"):
+        job_launch.validate_manifest({}, name)
+    with pytest.raises(IdentityError, match="invalid registered job principal"):
+        job_launch.load(name)

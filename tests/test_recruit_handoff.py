@@ -208,3 +208,18 @@ def test_prepare_cli_requires_independent_authority_before_stdin(ctx, monkeypatc
     kw = dict(ctx.kwargs);kw.pop('root');kw['inside'] = 'eph-review-abcdef'
     args = cli.build_parser().parse_args(['agent', 'spawn', '--recruitment-prepare', '--dry-run'])
     assert handoff.cli_prepare(args, **kw) == 1
+
+
+@pytest.mark.parametrize('principal', ['eph-review-raptor', 'eph-review-raptor-2'])
+def test_list_allocated_review_principal_prepares(ctx, principal):
+    """aegis-j91: the selected job may carry a configured list name."""
+    ctx.selected[0]['principal'] = principal
+    receipt = handoff.prepare(ctx.signed(), **ctx.kwargs)
+    assert receipt['name'] == principal
+
+
+@pytest.mark.parametrize('principal', ['eph-task-raptor', 'eph-review-RAPTOR', 'eph-review-'])
+def test_non_review_principal_never_prepares(ctx, principal):
+    ctx.selected[0]['principal'] = principal
+    with pytest.raises(IdentityError, match='identities must differ'):
+        handoff.prepare(ctx.signed(), **ctx.kwargs)

@@ -666,7 +666,7 @@ def test_expanding_inventory_preserves_only_complete_launch_capabilities(capabil
                 jobs.load(value['principal'])
 
 
-def render_fixture(capability, count):
+def render_fixture(capability, count, names=None):
     import hashlib
     from shantytown.job_manifest import render
     original, _, path = capability
@@ -676,7 +676,7 @@ def render_fixture(capability, count):
     bindings = {}
     for index in range(count):
         uid = 60000 + index
-        name = f'eph-task-{uid:06x}'
+        name = names[index] if names else f'eph-task-{uid:06x}'
         home = '/var/lib/shantytown/agents/crew-' + name
         identity = dict(version=1, principal=name, controller_uid=51000,
             uid=uid, gid=uid, username=f'_stjobs_{uid:06x}', home=home,
@@ -950,3 +950,18 @@ def test_rejected_uid_reservation_cannot_overwrite_a_live_job_plate(metadata, mo
     monkeypatch.setattr(jobs, 'execute', lambda *a: pytest.fail('harness executed'))
     assert jobs.main(['launch', spec['principal'], digest]) == 1
     assert not plate_publish.plate_path(spec['root'], spec['principal']).exists()
+
+
+@pytest.mark.parametrize('name', ['eph-task-raptor', 'eph-task-dilo-3'])
+def test_renderer_slot_accepts_list_allocated_names(capability, name):
+    """aegis-j91: a reviewed slot may carry a configured list name."""
+    *_, output, run = render_fixture(capability, 1, names=[name])
+    assert run()['bound'] == 1
+
+
+@pytest.mark.parametrize('name', ['eph-other-raptor', 'eph-task-RAPTOR'])
+def test_renderer_slot_refuses_other_names(capability, name):
+    *_, output, run = render_fixture(capability, 1, names=[name])
+    with pytest.raises(IdentityError, match='invalid renderer slot reservation'):
+        run()
+    assert not output.exists()
