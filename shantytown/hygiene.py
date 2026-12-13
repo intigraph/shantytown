@@ -178,6 +178,11 @@ def sweep(paths, policy: Policy, *, max_entries=100000) -> dict:
 
 def command(args, registry=None) -> int:
     from .config import ConfigError, load
+    if getattr(args, 'storage', None) is not None:
+        # Fleet storage lifecycle (aegis-wye3 D1): no new verb, a hygiene mode.
+        from . import config, fleet_storage
+        cfg, _err = config.load_or_default(Path(args.root))
+        return fleet_storage.main(args.storage, root=str(args.root), policy=cfg.ephemeral)
     from .answer import CouldNotLook, PartialAnswer
     try:
         policy = load(args.root).hygiene

@@ -9,6 +9,14 @@ import pytest
 from shantytown import cli, config, gaming, quiet_detectors as detectors, quiet_time as quiet
 
 
+STEAM = """
+[[quiet_time.detector]]
+name = "gaming"
+kind = "steam"
+"""
+FULL_GAMING = STEAM + 'effect = "full"\n'
+
+
 def configure(root, extra=''):
     (root / 'shantytown.toml').write_text('''
 [[quiet_time.detector]]
@@ -54,7 +62,7 @@ def test_continuous_entry_grace_exit_staleness_and_config_change(tmp_path):
 
 
 def test_one_lift_cannot_cancel_other_hold_or_hide_unknown(tmp_path):
-    configure(tmp_path)
+    configure(tmp_path, FULL_GAMING)
     proc = tmp_path / 'proc'
     process(proc, 1, 'Plex')
     gaming.manual(tmp_path)
@@ -422,8 +430,46 @@ def test_unknown_builds_only_detector_fails_open_with_diagnostics(tmp_path, monk
     assert gate is None or not gate(None)
 
 
+@pytest.mark.parametrize('effect', [None, '', BUILDS_ONLY])
+def test_gaming_defers_builds_but_admits_work(tmp_path, monkeypatch, capsys, effect):
+    from types import SimpleNamespace
+    from shantytown.feed_check import governor_admits
+    from shantytown.protocols import Agent
+    from shantytown.tmux import NullPanes
+
+    if effect is not None:
+        configure(tmp_path, BUILDS_ONLY + STEAM + effect)
+    (tmp_path / 'gaming').mkdir()
+    (tmp_path / 'gaming/enabled').touch()
+    proc = tmp_path / 'proc'
+    monkeypatch.setattr(gaming.gaming_activity, 'gpu_busy', lambda: None)
+    process(proc, 1, 'fossilize_replay')
+    shader = quiet.probe(tmp_path, proc=proc)
+    assert shader.throttled and shader.builds_held and not shader.held
+    assert 'crew CPU throttled' in shader.render()
+    process(proc, 2, 'reaper', 'SteamLaunch', 'AppId=42')
+    status = quiet.probe(tmp_path, proc=proc)
+    assert status.build_reasons == ('gaming',)
+    assert not status.throttled and not status.held and not status.refusal
+    assert 'aegis_quiet_time_hold_active 0' in quiet.metrics(status)
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
+    output = capsys.readouterr().out
+    assert 'HEAVY BUILDS HELD — gaming' in output and 'GOVERNOR HOLD' not in output
+    args = SimpleNamespace(root=tmp_path)
+    assert cli._dispatch_gate(args) is None
+    worker = Agent(name='eph-task-abcdef', role='worker', pane='p-worker', harness='claude')
+    runtime = SimpleNamespace(compose=lambda card: 'fixture command')
+    assert cli._launch(args, worker, NullPanes(), runtime, dry_run=True) == cli.OK
+    assert 'would launch in p-worker' in capsys.readouterr().out
+    monkeypatch.setattr(cli, '_cmd_new', lambda a: 0)
+    assert cli.main(['--root', str(tmp_path), 'new', 'worker']) == 0
+    gate = governor_admits(tmp_path)
+    assert gate is None or not gate(None)
+
+
 def test_gaming_keeps_full_hold_alongside_builds_only_media(tmp_path, monkeypatch, capsys):
-    configure(tmp_path, BUILDS_ONLY)
+    configure(tmp_path, BUILDS_ONLY + FULL_GAMING)
     quiet.manual(tmp_path, 'media')
     gaming.manual(tmp_path)
     status = quiet.read(tmp_path)
@@ -437,8 +483,6 @@ def test_gaming_keeps_full_hold_alongside_builds_only_media(tmp_path, monkeypatc
 @pytest.mark.parametrize('extra, message', [
     ('effect = "quiet"\n', 'effect must be one of'),
     ('effect = 1\n', 'effect must be one of'),
-    ('\n[[quiet_time.detector]]\nname = "gaming"\nkind = "steam"\neffect = "no-heavy-builds"\n',
-     'gaming.effect must be full'),
 ])
 def test_effect_is_validated(tmp_path, extra, message):
     configure(tmp_path, extra)
@@ -446,10 +490,10 @@ def test_effect_is_validated(tmp_path, extra, message):
         config.load(tmp_path)
 
 
-def test_effect_defaults_full_and_does_not_invalidate_observations(tmp_path):
+def test_effect_defaults_by_kind_and_does_not_invalidate_observations(tmp_path):
     configure(tmp_path)
     assert {s.name: s.effect for s in config.load(tmp_path).quiet_time.detectors} == {
-        'gaming': 'full', 'media': 'full'}
+        'gaming': 'no-heavy-builds', 'media': 'full'}
     spec = config.load(tmp_path).quiet_time.detectors[1]
     import dataclasses
     assert quiet.fingerprint(spec) == quiet.fingerprint(dataclasses.replace(spec, effect='no-heavy-builds'))

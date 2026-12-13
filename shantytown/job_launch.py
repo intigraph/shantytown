@@ -517,6 +517,8 @@ def execute(spec):
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
                LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],
                SEEDS_PRIORITY='background')
+    task = f"eph-{spec['request']['job']}-{spec['request']['item']}"
+    env.update(SHANTY_TASK=task, QUIPU_TASK=task, QUIPU_AGENT=spec['principal'])
     from .actor_identity import config_environment
     env.update(config_environment())
     env.update(credentials)

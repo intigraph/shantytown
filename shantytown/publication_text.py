@@ -262,16 +262,25 @@ def test_path(path):
             and "tests" in parts[:-1])
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False):
-    """Return token locations without retaining matched text."""
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False, spans=False):
+    """Return token locations without retaining matched text.
+
+    With spans=True each hit is (field, kind, start, end) so redact() can
+    replace exactly what the guard would refuse."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
     # Every configured denylist class names estate-internal detail, so none of
     # them guards an internal target. A hardcoded allowlist of kinds let the
     # deployed host-name and fleet-path classes refuse internal Forgejo repos.
-    # Built-in credential and digest classes stay enforced on every target.
+    # Built-in credential classes stay enforced on every target. The digest
+    # class guards opaque operational digests from public view only: enforcing
+    # it on a private Forgejo repository refused a finished job's tree, so the
+    # job's work never published. Visibility comes from public_target(), which
+    # reads the forge and treats an unreadable answer as a refusal.
     # The policy is still read on internal targets: unreadable configuration
     # refuses everywhere rather than passing silently.
+    if not public:
+        del patterns["digest"]
     denylist = policy().publication_denylist
     for kind, pattern in (denylist.items() if public else ()):
         # Reusing a class must not weaken the built-in digest check.
@@ -292,7 +301,8 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
             except Exception:
                 raise Refused(f"publication refused: item-id at {field} {line}:{column}: tracker unreadable") from None
             if exists:
-                hits.append((field, "item-id", line, column))
+                hits.append((field, "item-id", match.start(), match.end()) if spans
+                            else (field, "item-id", line, column))
         for kind, pattern in patterns.items():
             # Shared cross-repo sha256 test vectors are public fixtures, not
             # opaque operational digests; refusing them blocked every repo
@@ -335,6 +345,9 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
                                 or _CHECKSUM_VERIFY.fullmatch(checksum_line))
                     if checksum and checksum.span(1) == (match.start() - start, match.end() - start):
                         continue
+                if spans:
+                    hits.append((field, kind, match.start(), match.end()))
+                    continue
                 line = text.count("\n", 0, match.start()) + 1
                 column = match.start() - text.rfind("\n", 0, match.start())
                 hits.append((field, kind, line, column))
@@ -347,6 +360,35 @@ def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, con
     if hits:
         raise Refused("public publication refused: " + "; ".join(
             f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
+
+
+REDACTED = "[redacted]"
+
+
+def redact(fields, *, item_exists=None, public=True):
+    """Replace every guarded token with a marker instead of refusing the text.
+
+    A DONE job's finished PR stayed a WIP placeholder because its summary named
+    a tracker item and the guard refused the whole body; the PR title lint then
+    failed every CI job. Metadata the job itself wrote is cheaper to sanitize
+    than to strand. Returns (fields, [(field, kind), ...]) and proves the result
+    with scan(), so a pattern redaction cannot remove still refuses."""
+    item_exists = item_exists or item_checker()
+    cleaned, removed = [], []
+    for field, text in fields:
+        hits = findings([(field, text)], item_exists=item_exists, public=public, spans=True)
+        merged = []
+        for _, kind, start, end in sorted(hits, key=lambda hit: hit[2]):
+            removed.append((field, kind))
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        for start, end in reversed(merged):
+            text = text[:start] + REDACTED + text[end:]
+        cleaned.append((field, text))
+    scan(cleaned, item_exists=item_exists, public=public)
+    return cleaned, removed
 
 
 _INVENTORY = "docs/compatibility/legacy-name-contracts.json"

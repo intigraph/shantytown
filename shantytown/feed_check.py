@@ -477,7 +477,8 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
         # it must stay on the coordinator's feedable free list rather than read
         # as self-feeding (aegis-2og7d) — the same reasoning as messages above.
         if (is_deploy_operation(b) or not assignee or is_board_message(b.get("title", ""))
-                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))):
+                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))
+                or is_unfeedable(b.get("title", ""), b.get("labels"))):
             continue
         name = assignee.split("/")[-1]
         if not name:
@@ -828,6 +829,17 @@ class TrackerAdapter:
         else:
             value = self._legacy("bd", "ready", "--json", "--limit", "0")
         return Answer.complete_read(value, how=f"{self.kind} ready --limit 0")
+
+    def recruitment_ready(self) -> Answer[list[dict]]:
+        """Complete ready snapshot with the plate reader's directive evidence."""
+        rows = self.ready().exact()
+        annotate = getattr(self.tracker, "directive_rows", None)
+        if callable(annotate):
+            rows = annotate(rows)
+        else:
+            from .directive_rank import annotate
+            rows = annotate(rows, None)
+        return Answer.complete_read(rows, how="directive-annotated ready snapshot")
 
     def active(self) -> Answer[list[dict]]:
         if self.tracker is not None:

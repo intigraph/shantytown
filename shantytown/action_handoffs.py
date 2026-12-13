@@ -113,14 +113,27 @@ class Handoffs:
                             continue
                         # Persist the exact payload before sending: an ambiguous
                         # delivery must retry the same receipt, even as age grows.
+                        scoped = json.dumps([key, recipient, now])
                         pending_notice = receipt.setdefault('pending', {
-                            'body': body, 'key': key + ':' + str(now)})
+                            'body': body, 'key': scoped})
                         write_json_atomic(self.path, data)
-                        deliver(recipient, pending_notice['body'], pending_notice['key'])
+                        try:
+                            deliver(recipient, pending_notice['body'], pending_notice['key'])
+                        except RuntimeError as error:
+                            # Legacy fan-out reused one global key. Only an explicit
+                            # binding conflict proves this envelope did not land.
+                            # Timeouts and other unknown outcomes keep the old key.
+                            if (not pending_notice['key'].startswith(key + ':')
+                                    or str(error) != 'sd msg send failed: CONFLICT: delivery key '
+                                                     'is already bound to a different message'):
+                                raise
+                            pending_notice['key'] = scoped
+                            write_json_atomic(self.path, data)
+                            deliver(recipient, pending_notice['body'], scoped)
                         receipt['at'] = now
                         receipt.pop('pending')
                         write_json_atomic(self.path, data)
-                        rows.append((recipient, body))
+                        rows.append((recipient, pending_notice['body']))
         return rows
 
 

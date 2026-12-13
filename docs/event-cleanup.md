@@ -4,7 +4,10 @@ A successful crew cycle and an ephemeral completion invoke cleanup for that
 agent's declared worktrees. There is no cleanup timer. Primary crew checkouts
 are retained. A linked worktree is removed through Git only after a successful
 fetch, remote reachability of HEAD, an empty stash and status containing only
-ignored paths. Locked, dirty, unpushed, untracked or in-use work is retained.
+ignored paths. The fetch is `git fetch --prune --all`. Inside a `st fleet tend`
+or `st agent spawn --reap` pass it runs once per repository (the worktrees'
+common Git directory) and every tree of that repository reuses the result, a
+failure included; outside a pass every cleanup fetches for itself. Locked, dirty, unpushed, untracked or in-use work is retained.
 Git state is checked again immediately before removal. Branch refs are retained.
 
 Wholly ignored `target`, `node_modules`, `.venv`, `__pycache__`, `dist` and `build`
@@ -46,13 +49,30 @@ to infer ownership. For example (all paths must be absolute):
 
 External targets require a real repository and a non-symlink `CACHEDIR.TAG`.
 The newest known target per common Git repository is kept warm by default;
-keeping a target also retains its containing worktree. Keep paths protect both
+keeping a target also retains its containing worktree. A job end (`ephemeral`),
+a disk-pressure reap (`pressure`) and the ended-job sweep (`sweep`) do not keep
+an ended tree's own in-tree target warm. They remove the tree's ignored,
+untracked build output even when the tree itself is retained, whether for
+unsynced work or for a failed job's diagnosis window. Beside held work only
+provable caches go: `node_modules/`, `.venv/`, `__pycache__/` and a `target/`
+carrying cargo's `CACHEDIR.TAG` or sitting next to `Cargo.toml`; `build/` and
+`dist/` stay with the work. Locked trees, keep paths and output a process still
+uses are kept. Keep paths protect both
 ancestors and descendants. Do not register paths owned by another agent.
+
+`cleanup/lock` covers only local file work: reading the policy, each delete
+with its re-check that the path is still a real, idle directory, and the
+receipts. Git and gh work (inventory, fetch, rescue push, status) runs outside
+it. A worktree's files are removed under the lock and `git worktree prune`
+follows outside it. While it holds the lock, the holder writes its pid into the
+lock file. A cleanup that finds the lock held prints the holder's pid on
+stderr. If the lock is still held after `LOCK_WAIT_S` (30 s), the cleanup
+refuses with a `cleanup refused:` row and deletes nothing.
 
 Per-path dispositions (including allocated bytes removed) are appended to
 `cleanup/events.jsonl` under the state root. Counter totals persist in
 `cleanup/bytes.json`; the governor publisher exports
-`st_cleanup_bytes_freed_total{trigger="cycle|ephemeral"}`. Corrupt counters remain
+`st_cleanup_bytes_freed_total{trigger="cycle|ephemeral|pressure|sweep"}`. Corrupt counters remain
 UNKNOWN rather than publishing an invented zero. Failed proof or cleanup does
 not prevent the lifecycle transition. No cleanup branch deletes source refs.
 
@@ -66,10 +86,14 @@ is retained. There is no kit-only exception to this preservation boundary.
 
 Unpushed commits trigger one ordinary, non-forced push to `wt/rescue/<job>` on
 origin, subject to the existing publication guards. The remote SHA is read back.
-No rescue attempt commits dirty files, drops stashes, retries an uncertain push,
-or authorizes deletion in that cleanup pass. Dirty files and stashes remain
-local and require operator recovery. A missing remote or refused rescue retains
-both the work and the refusal.
+No rescue attempt commits dirty files, drops stashes or retries an uncertain
+push. Only a job-end trigger (`ephemeral`, `pressure`, `sweep`) lets a verified
+rescue release the tree, and only after a fresh observation finds nothing
+dirty, stashed or unpushed. An ended job's tree is never resumed in place, so
+once its commits are on the remote nothing unsynced is left to keep. Agent
+cycles and the orphan reaper still treat a rescue as evidence only. Dirty files
+and stashes remain local and require operator recovery. A missing remote or
+refused rescue retains both the work and the refusal.
 
 Observations and rescue/refusal counters persist atomically under
 `cleanup/preservation.json`; refusal events also append to

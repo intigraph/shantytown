@@ -566,6 +566,39 @@ def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_ref
         assert not any(c[2] == 'push' for c in calls)
 
 
+@pytest.mark.parametrize('visibility', ['forgejo-private', 'github-private', 'github-public'])
+def test_added_digest_refuses_only_on_a_public_target(repair, visibility):
+    # Before: a finished job's tree for a private Forgejo repository was refused
+    # with "added lines: digest", although nobody outside the estate reads it.
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, git_run, calls, _, _ = repair
+    ws = rec['workspace']
+    Path(ws, 'pins.txt').write_text('value ' + 'ab' * 32 + '\n')
+    assert git('-C', ws, 'add', 'pins.txt').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'chore: add pins').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    forgejo = visibility == 'forgejo-private'
+    origin = 'https://git.example.test/o/n.git\n' if forgejo else 'https://github.com/o/n.git\n'
+    def run(*args):
+        calls.append(args)
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, origin, '')
+        return git(*args)
+    if forgejo:
+        rec['forge'] = 'forgejo'
+        answer = dict(full_name='o/n', private=True, internal=False)
+    else:
+        answer = dict(full_name='o/n', visibility=visibility.split('-')[1])
+    def api(path):
+        return answer if path == 'repos/o/n' else info
+    if visibility == 'github-public':
+        with pytest.raises(eph.Refused, match='added lines: digest'):
+            pub.publish(rec, head, gh=api, git=run)
+        assert not any(c[2] == 'push' for c in calls)
+    else:
+        assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
 @pytest.mark.parametrize('info', [
     {}, dict(full_name='other/repo', private=False, internal=False),
     dict(full_name='owner/repo', private='false', internal=False),
@@ -759,9 +792,10 @@ def test_secret_controls_apply_at_every_visibility(publication_policy, public, s
               'digest': 'ab' * 32, 'configured': 'synthetic-sensitive-value'}
     with (publication_policy / 'shantytown.toml').open('a') as stream:
         stream.write("credential = 'synthetic-sensitive-value'\n")
-    if secret == 'configured' and not public:
-        # Configured classes name estate-internal detail; internal targets
-        # skip them. Built-in credential classes are the cross-target guard.
+    if secret in ('configured', 'digest') and not public:
+        # Configured classes and opaque digests are private only from public
+        # view; internal targets skip them. Built-in credential classes are
+        # the cross-target guard.
         guard.scan([('added lines', values[secret])], public=public)
         return
     with pytest.raises(guard.Refused):
@@ -920,14 +954,21 @@ def test_public_target_refuses_every_configured_kind(deployed_denylist, kind):
 
 
 @pytest.mark.parametrize('text,kind', [
-    ('ghp_' + 'A1b2' * 9, 'token'), ('a1' * 32, 'digest'),
+    ('ghp_' + 'A1b2' * 9, 'token'),
     ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private-key'),
 ])
-def test_internal_target_still_refuses_builtin_classes(deployed_denylist, text, kind):
+def test_internal_target_still_refuses_credential_classes(deployed_denylist, text, kind):
     with pytest.raises(guard.Refused) as error:
         guard.scan([('PR body', 'safe\n' + text)], public=False)
     assert kind + ' at 2:1' in str(error.value)
     assert text not in str(error.value)
+
+
+def test_opaque_digest_refuses_only_on_public_target(deployed_denylist):
+    text = 'safe\n' + 'a1' * 32
+    assert guard.findings([('PR body', text)], public=False) == []
+    with pytest.raises(guard.Refused, match='digest at 2:1'):
+        guard.scan([('PR body', text)], public=True)
 
 
 LOCK_SUM = hashlib.sha256(b'crate').hexdigest()

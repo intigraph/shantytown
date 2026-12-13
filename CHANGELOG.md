@@ -4,10 +4,21 @@
 
 ### Features
 
+* Check the live dependency and last activity before queuing a Chaski stale-blocker task.
+
+* `st agent spawn --drain-events` accepts Chaski `ready-work` events (one per ready item revision in a focus epic), re-checks the live ready set and the pool's pick rules, and queues one pool task ticket that carries the event id (aegis-fh6.1.2).
+* The ephemeral pool recruits from ranked ready work by default: `[ephemeral] recruit` now defaults to `true`, and `recruit = false` switches the pool off (aegis-dj67).
 * Recruit the hosted `st:review` AgentType from a pinned WorkflowRun with focus-derived PR binding, persistent per-step idempotency and unsigned causal provenance. Package AgentType projection with an explicit governed adapter and read-back (aegis-za4f.22.3).
 
 ### Bug Fixes
 
+* Recruitment waits six hours before retrying a failed or blocked task. Busy account admission records the refusal reason and stops the current queue drain.
+* Under disk pressure, skip trees whose last reap freed no space within the sweep interval.
+* Fetch and prune each repository once per reap pass across orphan and ended-tree cleanup.
+* Retry kept orphan trees at most hourly, starting with the least recently tried.
+
+* An ended ephemeral job releases its item: when the item's assignee still names the job, the ending clears it (revision-guarded; status unchanged). Torn-down jobs had left 77 open items assigned to job names with no ledger record, which kept them out of pool recruitment (aegis-dj67).
+* The pool fill no longer scans the ledger under the ephemeral lock: cooling reads the records once (it was O(records^2) and held the lock 23+ minutes over 3657 records), and the pick skips closed items and items whose last task job reported done or merged. Spawn-queue notices are live wakes, not stop events, and pool launches send none (aegis-dj67).
 * Configure public publication denylist patterns and optional tracker prefixes per deployment; retain generic digest checks when no list is configured and refuse unreadable policy.
 
 * Ephemeral jobs isolate Ansible home and npm caches and use a short validated private TMPDIR (under the 108-byte Unix socket limit) with teardown cleanup.
@@ -22,6 +33,165 @@
 * `st ops hooks check` reports a harness with no evidence of use on the host (no running process, card pinned to the host, or recent session record, including the XDG codex rollout store) as `not-in-use` on the live and firing layers, distinct from `not-checked`, never ok and never holding exit 2 (aegis-9uq.2).
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
+
+## [0.46.0](https://github.com/intigraph/shantytown/compare/v0.45.5...v0.46.0) (2026-12-12)
+
+
+### Features
+
+* **pr-events:** attribute ci-red fix jobs to chaski ([#1246](https://github.com/intigraph/shantytown/issues/1246)) ([4167d16](https://github.com/intigraph/shantytown/commit/4167d168f62a34b09ee68c6d98e509e30f467b6b))
+
+
+### Bug Fixes
+
+* **ephemeral:** store each run in a closed child and post one bounded summary ([#1249](https://github.com/intigraph/shantytown/issues/1249)) ([7e200f5](https://github.com/intigraph/shantytown/commit/7e200f52b3604d07f78cf9a1097cac2951916c5b))
+* **reap:** fetch each repository once per pass and rotate kept job trees ([#1236](https://github.com/intigraph/shantytown/issues/1236)) ([32ddfa9](https://github.com/intigraph/shantytown/commit/32ddfa91da8b23948a02db75f68c75df3872be8c))
+
+
+### Tests
+
+* **recruit:** seed the 4000-record ledger without per-record fsync ([#1252](https://github.com/intigraph/shantytown/issues/1252)) ([7cb2d3a](https://github.com/intigraph/shantytown/commit/7cb2d3aed519c8d92ce73cb56b4fac6e4b2e171b))
+* **storage:** disable detached maintenance on fixture remotes ([#1253](https://github.com/intigraph/shantytown/issues/1253)) ([519400f](https://github.com/intigraph/shantytown/commit/519400fe571b72ba9e72762adef204f77d843058))
+
+## [0.45.5](https://github.com/intigraph/shantytown/compare/v0.45.4...v0.45.5) (2026-12-12)
+
+
+### Bug Fixes
+
+* **crew:** ignore ephemeral Codex worktree trust churn in settings drift ([#1245](https://github.com/intigraph/shantytown/issues/1245)) ([fbe0137](https://github.com/intigraph/shantytown/commit/fbe013771c8927a2535c21e60ddb6681333c7623))
+
+## [0.45.4](https://github.com/intigraph/shantytown/compare/v0.45.3...v0.45.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **spawn:** the pool fill reads the ledger once, outside the lock ([#1239](https://github.com/intigraph/shantytown/issues/1239)) ([c3a10d4](https://github.com/intigraph/shantytown/commit/c3a10d4c9c739c890adb36971c16fd1b301f1eb3))
+
+## [0.45.3](https://github.com/intigraph/shantytown/compare/v0.45.2...v0.45.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cleanup:** .pytest_cache and mdbook output beside book.toml are build debris ([#1233](https://github.com/intigraph/shantytown/issues/1233)) ([ca58e49](https://github.com/intigraph/shantytown/commit/ca58e49e070d911e8a9e036aa4c22618eb33c1ff))
+* **ephemeral:** prove st's gitignored kit on orphan trees like its untracked kit ([#1231](https://github.com/intigraph/shantytown/issues/1231)) ([8e46ecb](https://github.com/intigraph/shantytown/commit/8e46ecb6d831cd0c155cb554b31b5e1eb07bbc03))
+* **ephemeral:** prove st's gitignored kit on orphan trees like its untracked kit ([#1231](https://github.com/intigraph/shantytown/issues/1231)) ([#1232](https://github.com/intigraph/shantytown/issues/1232)) ([2fd5468](https://github.com/intigraph/shantytown/commit/2fd54683ae3261af48c6f8f0d593f30ea48e0a44))
+* **spawn:** use declared Forgejo job files for controller reads ([#1234](https://github.com/intigraph/shantytown/issues/1234)) ([328047f](https://github.com/intigraph/shantytown/commit/328047f15de38d4e8bc4984bf3bad7f8dfa5d007))
+* **tend:** bound tree cleanup and isolate stall delivery keys by recipient (aegis-kmn) ([2fd5468](https://github.com/intigraph/shantytown/commit/2fd54683ae3261af48c6f8f0d593f30ea48e0a44))
+
+## [0.45.2](https://github.com/intigraph/shantytown/compare/v0.45.1...v0.45.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **codex:** frame crew startup bodies and settle before submitting ([#1229](https://github.com/intigraph/shantytown/issues/1229)) ([6aede01](https://github.com/intigraph/shantytown/commit/6aede01b5d4e0095dd5923b5cbf03c81657fc06b))
+
+## [0.45.1](https://github.com/intigraph/shantytown/compare/v0.45.0...v0.45.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ephemeral:** orphan worktrees judge only their own stashes ([#1225](https://github.com/intigraph/shantytown/issues/1225)) ([7f14967](https://github.com/intigraph/shantytown/commit/7f149676f84e7ca957977b6c5574a742028e3fb8))
+* **ephemeral:** orphan worktrees judge only their own stashes; record long cleanup-lock holds ([7f14967](https://github.com/intigraph/shantytown/commit/7f149676f84e7ca957977b6c5574a742028e3fb8))
+* **triage:** read the Codex 0.177 composer when its footer is gone ([#1223](https://github.com/intigraph/shantytown/issues/1223)) ([afef0ea](https://github.com/intigraph/shantytown/commit/afef0ea9ab6651a0da7787d7f4a276474c8ed633))
+
+## [0.45.0](https://github.com/intigraph/shantytown/compare/v0.44.0...v0.45.0) (2026-12-12)
+
+
+### Features
+
+* **spawn:** the ephemeral pool recruits by default ([#1220](https://github.com/intigraph/shantytown/issues/1220)) ([0f2f281](https://github.com/intigraph/shantytown/commit/0f2f281d79d7ae935f6673b318c6ae97e850addd))
+
+
+### Bug Fixes
+
+* **codex:** keep the shared daemon package at the role's release and report drift ([#1222](https://github.com/intigraph/shantytown/issues/1222)) ([055cb5f](https://github.com/intigraph/shantytown/commit/055cb5f0dedc6486ac5bdf74ef24bb133006d7c6))
+
+## [0.44.0](https://github.com/intigraph/shantytown/compare/v0.43.1...v0.44.0) (2026-12-12)
+
+
+### Features
+
+* **spawn:** the ephemeral pool recruits from ranked ready work ([#1217](https://github.com/intigraph/shantytown/issues/1217)) ([03b430b](https://github.com/intigraph/shantytown/commit/03b430b271d6e15e21ca0ef9035371fa0c11860d))
+
+## [0.43.1](https://github.com/intigraph/shantytown/compare/v0.43.0...v0.43.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **ephemeral:** sweep rotates past held trees; pressure starts at floor plus headroom ([#1216](https://github.com/intigraph/shantytown/issues/1216)) ([cda15ff](https://github.com/intigraph/shantytown/commit/cda15fff6ba086c61e3acfbbbda3617cd5df4b0b))
+
+## [0.43.0](https://github.com/intigraph/shantytown/compare/v0.42.4...v0.43.0) (2026-12-12)
+
+
+### Features
+
+* **storage:** st owns fleet storage lifecycle; scoped stash holds free 270G of eph trees ([#1207](https://github.com/intigraph/shantytown/issues/1207)) ([ea2846c](https://github.com/intigraph/shantytown/commit/ea2846ce42d8b61c43963083f657247c20543e8c))
+* **storage:** st owns fleet storage lifecycle: owner+TTL records, reaper, scoped stash holds (aegis-wye3) ([ea2846c](https://github.com/intigraph/shantytown/commit/ea2846ce42d8b61c43963083f657247c20543e8c))
+
+## [0.42.4](https://github.com/intigraph/shantytown/compare/v0.42.3...v0.42.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cleanup:** keep git I/O outside the cleanup lock; reap only below the floor ([3309cd9](https://github.com/intigraph/shantytown/commit/3309cd9268c26a46058389a117d3a09998b80c57))
+* **cleanup:** never hold the cleanup lock across git or gh I/O ([#1211](https://github.com/intigraph/shantytown/issues/1211)) ([3309cd9](https://github.com/intigraph/shantytown/commit/3309cd9268c26a46058389a117d3a09998b80c57))
+
+## [0.42.3](https://github.com/intigraph/shantytown/compare/v0.42.2...v0.42.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **triage:** ignore the Codex 0.177.1 composer frame rule ([#1208](https://github.com/intigraph/shantytown/issues/1208)) ([e63eb60](https://github.com/intigraph/shantytown/commit/e63eb60c728c6583bee2c3094ef12daa1ca50000))
+
+## [0.42.2](https://github.com/intigraph/shantytown/compare/v0.42.1...v0.42.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ephemeral:** record results for jobs without an item ([#1091](https://github.com/intigraph/shantytown/issues/1091)) ([62b0d89](https://github.com/intigraph/shantytown/commit/62b0d893cc907282511501779a4ae7d21050943a))
+
+## [0.42.1](https://github.com/intigraph/shantytown/compare/v0.42.0...v0.42.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **ephemeral:** release scratch from retained workspaces ([#1204](https://github.com/intigraph/shantytown/issues/1204)) ([73ecfd5](https://github.com/intigraph/shantytown/commit/73ecfd5abfa72fe316bbd0d749d164434be42a2a))
+* **ephemeral:** release tmpdir when workspaces are retained ([73ecfd5](https://github.com/intigraph/shantytown/commit/73ecfd5abfa72fe316bbd0d749d164434be42a2a))
+
+## [0.42.0](https://github.com/intigraph/shantytown/compare/v0.41.3...v0.42.0) (2026-12-11)
+
+
+### Features
+
+* **history:** bound duplicate transcript and catalog retention ([#1202](https://github.com/intigraph/shantytown/issues/1202)) ([6799f0f](https://github.com/intigraph/shantytown/commit/6799f0fcfba848bd0f742650ca750280dd6ff50a))
+
+## [0.41.3](https://github.com/intigraph/shantytown/compare/v0.41.2...v0.41.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **reads:** admit push CI on the bound PR branch and head ([#1196](https://github.com/intigraph/shantytown/issues/1196)) ([53074a0](https://github.com/intigraph/shantytown/commit/53074a05de329af2cb4cb581c32a692ea169a12f))
+
+
+### Tests
+
+* **prime:** retry the slow-registry CLI check when startup eats the deadline ([#1197](https://github.com/intigraph/shantytown/issues/1197)) ([b9bddb5](https://github.com/intigraph/shantytown/commit/b9bddb5ba6e2baf43944473d78aaec42e7a5f666))
+
+## [0.41.2](https://github.com/intigraph/shantytown/compare/v0.41.1...v0.41.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **history:** bound detached worker diagnostic logs ([#1195](https://github.com/intigraph/shantytown/issues/1195)) ([2295cf5](https://github.com/intigraph/shantytown/commit/2295cf50ab7120f2c4fc53e1470ecf4c7eccf5a5))
+
+## [0.41.1](https://github.com/intigraph/shantytown/compare/v0.41.0...v0.41.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **attribution:** tag launched tool requests with task and agent ([7142012](https://github.com/intigraph/shantytown/commit/7142012f3f3b3916de2f37b129b40cee8897fc6c))
+* **attribution:** tag launched tool requests without breaking job startup ([#1171](https://github.com/intigraph/shantytown/issues/1171)) ([7142012](https://github.com/intigraph/shantytown/commit/7142012f3f3b3916de2f37b129b40cee8897fc6c))
+* **cleanup:** reap only provable caches beside held work ([#1193](https://github.com/intigraph/shantytown/issues/1193)) ([8998fa1](https://github.com/intigraph/shantytown/commit/8998fa110b6680b8b11444f7574a3595a08c2952))
 
 ## [0.41.0](https://github.com/intigraph/shantytown/compare/v0.40.4...v0.41.0) (2026-12-11)
 

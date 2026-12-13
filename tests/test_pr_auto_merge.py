@@ -31,6 +31,7 @@ class Forge:
         self.rules = []
         self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
         self.reviews = []
+        self.issue_comments = []
         self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
                          isInMergeQueue=False, autoMergeRequest=None)
         self.calls = []
@@ -42,6 +43,8 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
+            return self.issue_comments
         if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
             page = int(path.rsplit('=', 1)[1])
             return self.changed[(page - 1) * 100:page * 100]
@@ -189,7 +192,7 @@ def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path,
                  repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
                  reason="review-satisfied")
     path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
     monkeypatch.setattr(pe, "review_rounds", lambda r: {("o/n", 7): {"1", "2", "3"}})
     calls = []
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: calls.append(a) or ("auto-merge", "armed"))
@@ -537,6 +540,12 @@ def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp
         with pytest.raises(eph.Refused, match="requests changes"):
             arm()
         assert not f.calls
+    elif scope == "old-head":
+        # Review ruling B: a REQUEST CHANGES on an older head still
+        # stands until a later APPROVE at the current head clears it.
+        with pytest.raises(eph.Refused, match="outstanding REQUEST CHANGES .* at head bbbbbbbbbbbb"):
+            arm()
+        assert not f.calls
     else:
         assert arm()[0] == "auto-merge"
         assert len(f.calls) == 1
@@ -608,7 +617,7 @@ def test_drain_records_a_workflow_refusal_and_never_arms(store, tmp_path, monkey
                  repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
                  reason="review-satisfied")
     path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
     def refuse(*a, **k):
         raise eph.Refused("workflow definition changes are never auto-merged (aegis-imr); "
                           "land by hand at complete green: .github/workflows/ci.yml")
@@ -661,7 +670,7 @@ def test_drain_keeps_hold_pending_then_retries_after_removal(
     root, panes, launched = store
     f = Forge(); f.info["labels"] = labels
     monkeypatch.setattr(cli, "_gh_json", no_open_prs)
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
     monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: f.arm(review_mode="none"))
     event = dict(event_id=pe.event_id("o/n", 7, HEAD, job), repo="o/n", pr=7,
@@ -740,7 +749,7 @@ def test_drain_disarms_held_pr_on_two_cycles(store, tmp_path, monkeypatch):
             return CompletedProcess(argv, 0, "", "")
         return f.run(argv, **kwargs)
     monkeypatch.setattr(cli, "_gh_json", no_open_prs)
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: auto.arm(
         "o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none"))
     event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
@@ -825,7 +834,7 @@ def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
             return result
         monkeypatch.setattr(cli, '_spawn_auto_merge', arm_event)
         monkeypatch.setattr(cli, '_gh_json', no_open_prs)
-        monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e: '')
+        monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e, **kw: '')
         event = dict(event_id=pe.event_id('o/n', 7, HEAD, 'auto-merge'),
                      repo='o/n', pr=7, head=HEAD, job='auto-merge',
                      item='it-1', reason='review-satisfied')
@@ -899,7 +908,7 @@ def test_drain_absent_receipt_stays_pending_and_is_reoffered(store, tmp_path, mo
     root, panes, launched = store
     f = Forge(); f.info["auto_merge"] = None
     monkeypatch.setattr(cli, "_gh_json", no_open_prs)
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
     monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
     shared = cli._spawn_auto_merge
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda a, *args: shared(

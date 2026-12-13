@@ -71,6 +71,64 @@ administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
 
+## Terminal reconciliation (staged, disabled by default)
+
+Item ownership and job execution are separate records. A task such as `task-1`
+keeps its permanent worker; `eph-task-abcdef` identifies an execution attempt.
+At admission the controller captures the exact item owner and revision when
+available. An unreadable or temporary owner leaves that capture unknown. It
+does not assign a guessed owner.
+
+The first terminal result now includes a reconciliation outbox in the same
+atomic, fsynced job-ledger write. Report, timeout, launch failure and stop use
+that shared result path. Duplicate endings keep the first result and request.
+Teardown retains the ledger and does not depend on tracker availability.
+No historical results are backfilled automatically.
+
+The existing tend recovery path consumes at most 20 pending requests per pass,
+oldest attempt first. Consumption is disabled unless the deployment explicitly
+provisions `ephemeral/reconciliation-enabled` containing exactly `v1` and a
+newline. Removing that file is rollback: results, prepared transactions and
+readbacks remain retained. This source change does not provision the marker.
+
+Recovery requires proven job termination and preserves another live local task.
+It reads the exact native item and revision, refuses ambiguous owners and leaves
+changed owners alone. Restoring an ended execution owner requires a captured
+permanent owner and a native proof that no active lease exists. The Seeds adapter
+currently cannot establish that cross-host lease proof, so repair remains
+pending rather than interpreting a local ledger as global liveness.
+
+A repair intent is persisted before submission. The adapter updates only the
+assignee using native revision CAS and a transaction comment. The revision
+binds the exact owner read; there is no unguarded fallback. Success requires an
+exact next revision, the transaction witness and preserved governed metadata.
+Lost replies and interrupted submissions are read back before any further
+action. An unproven submitted write remains unknown and is never blindly resent.
+Held source, checkpoints, blockers and Ask metadata are retained.
+
+The PR event drain can retain fresh merge observations only when repository,
+PR number, exact head, default base, merge commit and explicit item/job relation
+agree. Duplicate observations are idempotent; late observations retain the
+original terminal result. PR titles, URLs and webhook text are not acceptance.
+
+Automatic close is **not implemented or enabled** in this stage. An explicit
+`agent_context.terminal_acceptance` contract can produce a source-close
+recommendation only. Its version is `1`, scope is `source-only`, and it binds
+the current item revision, item ID, repository, PR, head, base and merge commit.
+It also requires `criteria_satisfied: true`, nonempty verification references,
+successful CI proof, no blockers, no hold and no Ask or epic classification.
+Missing contracts produce a legacy recommendation. Runtime acceptance and
+epics remain open with permanent ownership.
+
+Before enabling mutations, the native backend must expose authoritative lease
+coverage and revision-guarded close with reason. The installed close command
+does not expose a revision precondition; the controller must not emulate one
+with a read followed by an unconditional close. CI verification must also be
+connected to the exact merge proof. These are outstanding implementation gates.
+Rollout acceptance then requires a natural installed terminal event, a natural
+merge event, exact native readback and the same bounded before/after owner census.
+No installed-event, rollout or historical-cleanup claim follows from unit tests.
+
 ## Configurable names
 
 Set `[ephemeral] names = ["rex", "raptor", "trike"]` to allocate readable names
@@ -93,7 +151,7 @@ disappear without anyone being told. Each rule below closes one of those gaps.
 | Unbounded spend             | A turn budget (`max_turns`, `0` disables it) and a context budget (`max_context_k`) are checked at every Stop. These count completed Stop-hook boundaries, rather than individual tool calls within one response. A job that reports and tears down before its first Stop can therefore finish with zero recorded turns. An enabled deadline still applies during that response. The agent counts in the usage governor like any card and carries the `first` survival band, so a governor tier sheds it first. |
 | Unbounded fan-out           | `max_agents` caps how many ephemeral agents can be live on a host at once. The fleet governor's lane cap and its tier exclusions apply too. Over cap, a fresh `--ephemeral` spawn is **queued as a visible ticket** (`--list`, `st crew`) and launched when a job ends; retries, recruitment and `max_agents = 0` are still refused. See [The spawn queue](#the-spawn-queue). |
 | A slot spent on a foreign forge | Review and merge jobs read the PR through `gh`, so they work on GitHub only. Before anything is read, locked, cut or launched, spawn resolves the `--repo` forge from the origin of the checkout the job would be cut from. A non-GitHub host is **refused** in one line naming the forge (route the PR to a crew reviewer instead); no slot is spent and no worktree is left behind (aegis-maw). Task jobs are not checked, and an unresolvable origin admits as before. |
-| Silent exit | Every ending records the full result in verified comments on the job item, and sends one keyed `ephemeral-result` event with an item and comment pointer. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
+| Silent exit | Every ending records the full result in a closed child item and sends one keyed `ephemeral-result` event pointing to it. The recipient is the live crew spawner, then the live item assignee, then the administrator. A fallback from a named spawner records why. Live crew recipients also get one signed wake containing only controller-owned text. A repeated ending reuses the evidence receipt; uncertain writes remain UNKNOWN without automatic resend. Reporting failures never prevent teardown. The stop feed renders finished jobs as results, rather than crew to re-dispatch. Per-turn ephemeral stops send no crew stop event. |
 | Unfed panes                 | The job prompt is the agent's verified first turn. On macOS, hook verification is always "cannot tell" because there is no `/proc`, so an ephemeral job is delivered anyway; the deadline does not depend on hooks. Delivered means the job's turn STARTED, not that its text landed: on Claude Code st checks the composer is empty, types the job with no Enter, waits to see it in the box (a long job shows as `[Pasted text #1 +N lines]`), presses Enter as its own keystroke and waits to see the turn start (busy marker, spinner, context-left drop or the job echoed). It presses Enter again, up to three times, only while the box holds just the job, and never on text it did not type. A pane whose job did not start is ended at once as `launch failed`, with the reason. |
 | Respawned zombies           | `st fleet tend` never respawns an ephemeral card. When the pane is dead or past its deadline, tend reaps it instead. The reap runs first in every tend pass, before any early return for a hold or a registry error. A job is `launching` until its job is delivered; tend leaves a launching job with no pane alone for `LAUNCH_GRACE_S` (10 min), so a pass mid-spawn cannot orphan the pane. |
 | Mistaken for crew capacity  | Rule Zero / `free_feedable_workers` skip ephemeral cards, so a coordinator is never told to dispatch board work to one. |
@@ -239,11 +297,15 @@ spawn ─► admit (authority, cap, governor, merge lane) ─► ledger "live" +
 
 The ledger lives at `<root>/ephemeral/<name>.json` and is the source of truth.
 
-Each ending posts the full report, exit observation and publication receipts
-as a verified comment on the job item.
-Bodies over 16,000 UTF-8 bytes split into numbered comments within that limit.
-The stop event carries a bounded pointer naming the item and comment positions.
-No child item is created; existing evidence children remain retained data.
+Each ending creates one child of the job item, already closed so it never
+enters the ready queue. Its description holds the full report, exit observation
+and publication receipts. After verifying the closed status and full description,
+the controller posts one parent comment of at most 600 characters with the verdict,
+available PR and SHA, and child ID. The stop event points to the same child.
+Later workspace cleanup receipts go to that child as well.
+The files and Seeds trackers support this operation. Seeds requires atomic
+`sd create --status closed --reason ...`. Unsupported trackers leave
+delivery UNKNOWN without creating open work.
 The ledger records the write before sending it; repeated endings reuse its
 receipt, and uncertain writes remain UNKNOWN without automatic resend.
 Teardown still runs;
@@ -452,6 +514,67 @@ A ticket whose launch raises instead of refusing is dropped the same way
 ticket never ends a drain (aegis-za4f.16). Tickets dropped in the last 24h show
 on `--list` as `failed` with their reason.
 A retry's superseded job does not drain: that slot is the retry's.
+
+## The pool recruits from ready work
+
+Before this, nothing turned ready work into jobs. A slot that freed with an
+empty queue stayed idle until an administrator or lead spawned into it by hand.
+The pool fills itself (`shantytown/recruit.py`). This is on by default;
+`[ephemeral] recruit = false` switches it off, and that switch is the rollback.
+
+**Triggers, no timer.** A job end or slot release kicks the drain even when the
+queue is empty; a drain that runs out of tickets recruits once, then drains what
+it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
+ready-work event (an item became ready or was ranked), authorized for an
+administrator, lead or human shell under the normal identity policy. Each fill counts
+`free = max_agents - live - queued` and returns without
+reading anything when it is zero, when the pool is paused or draining, or when
+the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
+concurrent triggers cannot recruit past the target.
+
+**Candidates.** One read of the ready list, through the crew refill's own
+selection (`refill.ordered`: unassigned, workable, a real priority, not deferred),
+with directive evidence from the tracker adapter. The complete snapshot is
+filtered and ranked before capping eligible picks at 50; this is not a
+50-row tracker read. A failed, partial or malformed read recruits nothing and
+logs `recruit: UNKNOWN`. Picks are ordered by tier, then by priority and seeds
+rank within the tier: directive-linked work, children of `[fleet] focus_epics`,
+lane Now, Next, unlaned, Later. Skipped, and counted on the log line: held,
+blocked, parked and decision-gated items; items assigned to a crew member (a crew
+plate is theirs); items a live job or a queued ticket already references; items
+whose pool ticket was dropped in the last 24 h or whose task failed or reported
+blocked in the last 6 h; closed items, and items whose newest finished task job reported
+`done` or `merged` (the item is open only until someone closes it; a later
+`blocked` or `failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
+when the controller has no forge token; and items with an open PR whose head
+branch names the item. A repository whose open PR list cannot be read is
+skipped, not guessed.
+
+**Harness.** Claude while its governor admits and its harness cap has room;
+otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
+Governor probes run outside the ledger lock; harness capacity is recounted
+under the enqueue lock and admission is checked again at launch.
+The governor and the disk floor are the only brakes: there is no override flag
+and no priority edit.
+
+**Launch.** A recruit is an ordinary `task` queue ticket with requester `pool`,
+so the existing drain launches it through claim_next, containment, the worktree,
+the disk floor and the per-harness caps unchanged. It launches with the host
+administrator's authority, and its queue notices go to the administrator. Each
+recruit leaves one comment on its item naming the ticket, harness, tier and
+trigger. A pool launch sends no queue notice (the item comment and the job's
+result already report it); a dropped pool ticket wakes the administrator live.
+Queue notices are live wakes, never stop events: the spawn queue is not an
+agent, and as a stop event every launch read "spawn-queue stopped ...
+re-dispatch spawn-queue". If account admission is busy, the job records the
+refusal reason and the drain stops. Remaining tickets wait for the next drain.
+
+**Cost.** A fill reads the ledger and the queue once, outside the lock, for
+everything the pick needs (claimed items, cooling, finished work), then reads
+the live jobs and the queue once more under the enqueue lock. On 12-12 the pick
+re-read every record once per record inside the lock and held it 23+ minutes
+over 3657 records (aegis-dj67). A test now fills over 4000 records with at
+most three ledger scans, at most one of them under the lock (about 0.5 s).
 
 ## PR lifecycle events from chaski
 
@@ -714,11 +837,53 @@ its JSON) whenever a floor is set, and nothing when none is. Rollback: set
 `disk_floor_gb = 0` and run `st agent spawn --pool resume` to drain anything it
 held.
 
-Teardown that **keeps** a job's worktree because it holds work also removes the
-tree's git-ignored top-level `target/` build cache (never a symlink, never a
-tracked directory); the reap sweep does the same, once, for jobs that ended
-before this landed. The edits and commits are the work; a cargo cache of up to
-8G per tree is not. This runs whether or not a floor is set.
+Teardown that **keeps** a job's worktree because it holds work still removes the
+tree's git-ignored, untracked caches (a cargo-marked `target/`, `node_modules/`
+and the others in [event cleanup](event-cleanup.md); never a symlink,
+never a tracked directory, never output a process still uses). The edits and
+commits are the work; a cargo cache of up to 54G per tree is not. This runs
+whether or not a floor is set.
+
+The ended job's private `TMPDIR` is cleaned independently of primary or companion
+worktree retention. Stashes, dirty files and retained source stay in their
+worktrees; they do not retain unrelated temporary databases or test scratch.
+The existing TMPDIR identity checks still refuse uncertain ownership, modes or
+symlinks, and the ledger records that separate cleanup result. Save any evidence
+needed after the job ends outside its disposable TMPDIR before reporting.
+
+**Sync, then delete.** At job end, a tree whose only held work is unpushed
+commits is pushed to `wt/rescue/<job>` on origin (see
+[event cleanup](event-cleanup.md)). Once the remote SHA reads back and a fresh
+observation shows nothing dirty, stashed or unpushed, the tree is deleted. A
+push that fails or cannot be verified keeps the tree and records the rescue as
+refused or UNKNOWN. Dirty files and stashes are never committed or dropped.
+
+**Diagnosis retention.** A job that ended `failed` or `blocked` keeps its tree,
+minus its caches, for 24 hours (`DIAGNOSIS_RETENTION_S`). After that window the
+tree gets the same sync-then-delete rule as any other ended tree.
+
+**Sweep and pressure reaping.** Each `st fleet tend` pass (`st agent spawn
+--reap`) sweeps ended (`done`) jobs whose trees are still on disk and whose
+retention has passed. It retries each tree at most once an hour and handles at
+most eight trees per pass, least recently tried first, so trees that stay held
+go to the back instead of taking every pass. When free space is below the floor
+plus 20G, the tend pass also reaps ended jobs' storage through the same
+cleanup: trees on the pressured filesystem first, then least recently tried.
+Under pressure it skips a tree whose last reap, within the hour, freed 0 bytes
+and keeps trees with no receipt or a positive recovery eligible. Hourly and
+pressure cleanup share a limit of 16 attempts and 60 seconds per pass.
+Below the floor, a spawn and each drain claim do the same; above it they skip
+the reap entirely. Build output goes,
+synced trees are removed, trees holding unsynced work stay, and a tree inside
+its diagnosis window keeps everything except its caches. Pressure reaping stops
+as soon as free space is back above the floor plus 20G, or after ten minutes,
+and never touches a live job. Each
+reap appends `{at, trigger, bytes, removed}` to the job's `reaps` ledger entry.
+A reap that frees bytes also posts a `[workspace reap]` comment on the job's
+item. Posting is best effort and never blocks a spawn.
+`st_eph_worktrees{state="live|retained|held"}` counts job trees on disk.
+`held` counts ended trees past their window that are still kept, and it should
+read zero.
 
 The reap sweep also inventories job worktree directories under configured storage
 roots, including orphans with no ledger record. It retains live jobs, panes,
@@ -881,9 +1046,11 @@ A task job edits source, so it needs more than a review's sandbox:
   For a CI job, use `st agent spawn --read ci-log --read-id <numeric-job-id>`.
   The controller builds explicit GET requests from the live job record, with
   no caller-supplied repository, API path, method, body or transport flags.
-  Log reads verify the CI job and run IDs, repository, PR association and
-  current head SHA before requesting logs. Forks and unrelated commits/runs
-  are refused. Comments and reviews return one API page per invocation.
+  Log reads verify the CI job and run IDs, repository and current head SHA
+  before requesting logs. GitHub runs must either name the bound PR or be push
+  runs with an explicitly empty PR association list and the exact current PR
+  head branch. A matching SHA on another branch is insufficient. Forks and
+  unrelated commits/runs are refused. Comments and reviews return one API page per invocation.
   Main-red task jobs with a validated producer event may read `ci-runs`, `ci-run`,
   `ci-log` and `commit` for their recorded red head, even after the branch moves.
   Discovery requests push runs and retains only runs proving the recorded repository,
@@ -1812,7 +1979,10 @@ Ephemeral Codex startup bodies use explicit terminal bracketed-paste framing.
 Enter is sent separately after the closing paste marker and the composer settle
 check. Unframed writes can still be draining while the visible composer looks
 stable, causing Codex to absorb Enter into its paste instead of starting a turn.
-Only the exact owned composer can authorize the existing bounded key retry;
+Crew Codex relaunches get the same framing and settle check: their startup body
+is recognised by its `[from st startup]` attribution together with the final
+`ST-STARTUP-INBOX-COMPLETE:` or `ST-STARTUP-ANCHOR-COMPLETE:` marker line, so an
+ordinary crew message keeps the unframed transport. Only the exact owned composer can authorize the existing bounded key retry;
 the body is never typed again to recover an ambiguous submission.
 
 An unverified startup also records `submission_unverified` in the job ledger
@@ -1949,8 +2119,9 @@ The `--timeout` limit applies separately to preparation and checks for each chec
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
-once; closed PRs are ignored. Several open PRs or a link to another repository
-or forge refuse implicit adoption; use `--pr N` to select deliberately. An
+once; closed PRs are ignored. Several open PRs refuse implicit adoption; use
+`--pr N` to select deliberately. A link to a PR in another repository or forge
+is not this job's PR: it is skipped and the task starts a fresh branch. An
 unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
 binding. The ledger retains the adoption source and publication binding.
 
@@ -2178,6 +2349,52 @@ UNVERIFIED stands. An empty, idle pane is not proof that the body was lost (its
 marker may be wrapped or out of the captured history), so st never resends it.
 
 
+### Ready-work events
+
+The event drain also accepts Chaski `ready-work` actions (aegis-fh6.1): one per
+ready item revision in a configured focus epic. `pr` is null, `job` is `task`,
+`item` and an integer `revision` identify the event, and `repo` is OWNER/NAME
+or null. The producer digest is SHA256 of
+`chaski.ready-work/v1\n<item>|<revision>|task`; the consumer verifies it and
+keeps a separate ledger namespace. A new item revision is a new event.
+
+The event is a hint. Before queueing anything the drain re-reads the ready set
+once per drain and applies the pool's own pick rules (recruit `skip_reason`):
+
+- superseded (never offered again): the item left the ready set, moved to a
+  newer revision, closed, carries a hold, block, park or decision label, names
+  no single repository, or its last task job reported done or merged;
+- pending (offered again until `PENDING_TTL_S`): a live job or ticket holds the
+  item, it is cooling after a drop or block, an open PR carries its id, the PR
+  list is unreadable, the pool or harness cap is full, the governor refuses, or
+  the disk floor holds;
+- an assigned item is taken only when its assignee has a local crew card with
+  no live pane; any other owner keeps it.
+
+An admitted event queues ONE pool ticket (requester `pool`, so it launches on
+the administrator's standing authority exactly like a recruit) with
+`request_id` = the event's consumer id and `recruit.source` =
+`chaski:ready-work`; the launched job keeps that `request_id`. The drain then
+comments on the item and kicks the queue drain. A failed ready read keeps every
+ready-work event pending: UNKNOWN never recruits.
+
+The same intake handles a `stale-blocker` task. The producer hashes
+`chaski.stale-blocker/v1\n<item>|<revision>|task` with SHA-256. The item
+is the blocker. The separate `dependent` ID identifies an open blocking
+edge to verify. Two dependents share one event for the same blocker revision.
+
+The drain checks the ready set, ownership and pool rules, then reads both
+items and the full blocker comment history. An open task, bug, feature or
+chore must have gone more than 24 hours without an update or comment.
+An external gate, a decision or a missing edge prevents admission.
+Incomplete reads leave the event pending. The ticket retains the pool
+launch identity and records `recruit.requester=chaski` with source
+`chaski:stale-blocker`. Both the ticket and the job carry this source and
+the producer's event ID as `request_id`. The drain ledger keeps the same
+`request_id` alongside its separate internal event hash for replay.
+Hand-spawned tasks carry no Chaski source. The job works the blocker or
+reports the specific impediment on that item.
+
 ### Red default-branch events
 
 The event drain also accepts Chaski `main-red` actions: `pr` is explicitly null,
@@ -2244,6 +2461,14 @@ so failed provisioning also leaves a cleanup receipt. Reap additionally scans
 configured worktree storage and the workspace roots for ephemeral job trees,
 including completed jobs with no checkout or teardown entries. `--reap --dry-run`
 reports these as orphan worktrees without removing them or changing the ledger.
+A dry run checks the full inventory. A regular pass retries kept trees at most
+once an hour, starting with untried trees and then the least recently tried.
+It starts at most 32 checks and starts none after 30 seconds under the ledger
+lock. The rest wait for a later pass, and the reap prints
+`job worktrees: N kept tree(s) deferred to a later pass`. Attempt times are
+kept in `cleanup/worktree-sweep.json` under the st root. They are written once per
+pass, never by a dry run, and an unreadable file makes all trees eligible.
+Live or bound jobs are never deferred.
 
 Removal requires a completed ledger record, absent pane and crew card, the
 expected job branch and registered Git source, no source changes,
@@ -2555,11 +2780,17 @@ the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
-A `done` ending finalizes instead of leaving a WIP draft. The title is the job's
-head commit subject, which must be a conventional `type(scope): summary`; any
-other subject, including the automatic `wip(task)` snapshot commit, refuses with
-that reason rather than inventing a title. The body is the result summary, checked
-by the same public text guard as every other PR body. A new PR is created ready
+A `done` ending finalizes instead of leaving a WIP draft. The title is the newest
+conventional `type(scope): summary` subject the job committed since its base, so
+the automatic `wip(task)` snapshot commit on top of a finished change does not hide
+it; a job with no conventional subject refuses with that reason rather than
+inventing a title. The body is the result summary. Instead of refusing, the public
+text guard redacts what it finds in the final title and body (tracker IDs, configured
+classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
+redacted classes as `redacted` on `end_publication`. A job's own `--publish`
+title and body updates are sanitized the same way. The checkpoint placeholder title,
+`chore(task): preserve source progress`, itself passes the PR title lint, so an
+unfinished draft does not fail CI on its title. A new PR is created ready
 for review; an existing job PR (including one already published at this head) has
 its title and body replaced and is marked ready for review, then read back. On
 GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows
@@ -2585,3 +2816,10 @@ approval prompts, the controller attempts a source WIP commit and draft publicat
 before teardown. A refused or uncertain publication is recorded as such; it is
 not proof of a remote save. Local source and recovery evidence remain subject to
 the existing retention and resume path.
+
+Task labels use hyphens because the client drops labels containing colons.
+Job launches export `SHANTY_TASK` and `QUIPU_TASK` as `eph-<kind>-<item>`
+when an item is available, or `eph-<kind>` for records without an item,
+plus `QUIPU_AGENT` as the job principal. The Seeds client reads `QUIPU_TASK`
+and `QUIPU_AGENT` for `X-Quipu-Task` and `X-Quipu-Agent`, and supplies its own
+`X-Quipu-Client: seeds/<command>` category. These labels grant no authority.

@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -93,12 +95,54 @@ def test_native_landing_and_readback():
         return SimpleNamespace(returncode=0)
     state, receipt = lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
     assert state == 'merged'
-    assert calls[0][1:] == ['merge', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
+    assert calls[0][0] == sys.executable
+    assert calls[0][2:] == ['merge', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
                            '--expected-head', SHA, '--execute']
     assert not any('merge_when' in arg for arg in calls[0])
     with pytest.raises(eph.Refused, match='acknowledgement'):
         lifecycle.land('owner/repo', 7, SHA, request=lambda path: request(path) if path.endswith('/status') else info,
                        run=run)
+
+
+@pytest.mark.parametrize('exit_code', [0, 1, 2])
+def test_native_landing_runs_read_only_python_helper(tmp_path, exit_code):
+    helper = tmp_path / 'landing tool.py'
+    marker = tmp_path / 'invocation.json'
+    helper.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "Path(__file__).with_name('invocation.json').write_text(json.dumps(sys.argv[1:]))\n"
+        f"sys.exit({exit_code})\n"
+    )
+    helper.chmod(0o444)
+    reads = []
+
+    def request(path):
+        reads.append(path)
+        if path.endswith('/status'):
+            return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+        return dict(pull(), merged=marker.exists())
+
+    def run(argv, **kwargs):
+        # Replace only the helper path. Exercise the real process boundary
+        # without invoking a configured deployment tool.
+        prefix = argv[:argv.index('merge')]
+        assert prefix[-1].endswith('.py')
+        assert not kwargs.get('shell')
+        return subprocess.run([*prefix[:-1], str(helper), *argv[len(prefix):]], **kwargs)
+
+    if exit_code:
+        with pytest.raises(eph.Refused, match='native landing'):
+            lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
+        assert len(reads) == 2
+    else:
+        state, _ = lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
+        assert state == 'merged'
+        assert reads[-1] == reads[0] and len(reads) == 3
+    assert json.loads(marker.read_text()) == [
+        'merge', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
+        '--expected-head', SHA, '--execute',
+    ]
 
 
 def test_drain_routes_forgejo_landing_without_github(store, monkeypatch, tmp_path):

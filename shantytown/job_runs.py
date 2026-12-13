@@ -184,6 +184,13 @@ class RegisteredKeySigner:
             os.unlink(f.name)
 
     def start(self, defn: dict, run: str) -> None:
+        if quipu_definitions_enabled():
+            # A name alone can select an unrelated local workflow. Shuttle
+            # must check the same content and persist the pin on its start.
+            self._call("start", defn["name"], run, "--agent", self.identity,
+                       "--version", defn["version"], "--digest",
+                       job_definitions.definition_digest(defn))
+            return
         try:
             self._call("start", defn["name"], run, "--agent", self.identity)
         except RunRefused as e:

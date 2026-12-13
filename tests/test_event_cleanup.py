@@ -1,7 +1,9 @@
 import json
+import time
 import os
 from pathlib import Path
 import subprocess
+
 
 import pytest
 
@@ -64,20 +66,77 @@ def test_work_is_retained(repo, case):
         git('-C', tree, 'stash', 'push')
     else:
         git('-C', primary, 'worktree', 'lock', tree)
+    head = git('-C', tree, 'rev-parse', 'HEAD')
     sweep(repo)
+    if case == 'untracked':
+        # D3 (aegis-wye3): an ended job's untracked files are archived on this
+        # host, noted on HEAD, and dropped; the tree then goes.
+        assert not tree.exists()
+        note = json.loads(git('-C', primary, 'notes', '--ref=rescue', 'show', head))
+        import tarfile
+        with tarfile.open(note['archive']) as tar:
+            assert tar.getnames() == ['new-work']
+        return
+    if case == 'unpushed':
+        # Job end syncs commits to a rescue branch, then nothing is left to keep.
+        assert git('-C', primary, 'ls-remote', '--heads', 'origin',
+                   'wt/rescue/worker').split()[0] == head
+        assert not tree.exists()
+        return
     assert tree.is_dir()
     if case == 'stash':
         assert git('-C', tree, 'stash', 'list')
 
 
-def test_dirty_tree_retains_ignored_derived_output(repo):
-    _, _, tree = repo
+def test_cycle_on_dirty_tree_retains_ignored_derived_output(repo):
+    root, _, tree = repo
     (tree / 'source').write_text('valuable\n')
     (tree / 'build').mkdir()
     (tree / 'build/output').write_text('derived')
-    sweep(repo)
+    c.cleanup(root, 'worker', [tree], trigger='cycle', busy=lambda p: False, log=lambda s: None)
     assert (tree / 'source').read_text() == 'valuable\n'
     assert (tree / 'build').exists()
+
+
+@pytest.mark.parametrize('trigger', ['ephemeral', 'pressure'])
+@pytest.mark.parametrize('case', ['dirty', 'untracked', 'unpushed'])
+def test_job_end_reaps_build_output_but_keeps_held_work(repo, trigger, case):
+    root, primary, tree = repo
+    if case == 'dirty':
+        (tree / 'source').write_text('valuable\n')
+    elif case == 'untracked':
+        (tree / 'new-work').write_text('valuable\n')
+    else:
+        (tree / 'source').write_text('valuable\n')
+        git('-C', tree, 'commit', '-am', 'local-only')
+        # A rescue that cannot push keeps the commits, and the tree with them.
+        git('-C', primary, 'remote', 'set-url', 'origin', str(tree.parent / 'missing.git'))
+    for name in ('target', 'node_modules', 'build'):
+        (tree / name).mkdir()
+        (tree / name / 'blob').write_bytes(b'x' * 8192)
+    (tree / 'target/CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+    rows = c.cleanup(root, 'worker', [tree], primary=[primary], trigger=trigger,
+                     busy=lambda p: False, log=lambda s: None)
+    if case == 'untracked':
+        # D3 (aegis-wye3): untracked-only work is archived and the tree goes.
+        assert not tree.exists()
+        return
+    assert tree.is_dir()
+    assert not (tree / 'target').exists() and not (tree / 'node_modules').exists()
+    assert (tree / 'build/blob').exists()   # ambiguous output stays beside held work
+    assert (tree / ('new-work' if case == 'untracked' else 'source')).read_text() == 'valuable\n'
+    assert sum(row['bytes'] for row in rows) >= 2 * 8192
+    assert any(row['reason'].startswith('workspace retained') for row in rows)
+    assert f'trigger="{trigger}"' in c.metrics(root)
+
+
+def test_job_end_keeps_held_build_output_in_use(repo):
+    root, _, tree = repo
+    (tree / 'source').write_text('valuable\n')
+    (tree / 'target').mkdir()
+    (tree / 'target/blob').write_text('in use')
+    c.cleanup(root, 'worker', [tree], trigger='ephemeral', busy=lambda p: None, log=lambda s: None)
+    assert (tree / 'target/blob').read_text() == 'in use'
 
 
 def test_primary_is_retained(repo):
@@ -164,18 +223,30 @@ def test_corrupt_counter_does_not_break_metrics(tmp_path):
     (tmp_path / 'cleanup').mkdir()
     (tmp_path / 'cleanup/bytes.json').write_text('bad')
     assert 'unknown' in c.metrics(tmp_path)
-    assert ' 0\n' not in c.metrics(tmp_path)
+    # Worktree counts come from the ledger, not the counter: a true zero there.
+    assert ' 0\n' not in ''.join(line + '\n' for line in c.metrics(tmp_path).splitlines()
+                                 if not line.startswith('st_eph_worktrees{'))
 
 
-def test_ignored_target_kept_warm_and_receipt_persisted(repo):
-    root, _, tree = repo
+def test_cycle_keeps_ignored_target_warm_and_receipt_persisted(repo):
+    root, primary, tree = repo
     (tree / 'target').mkdir()
     (tree / 'target/artifact').write_text('warm')
-    sweep(repo)
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='cycle',
+              busy=lambda p: False, log=lambda s: None)
     assert (tree / 'target/artifact').read_text() == 'warm'
     rows = [json.loads(line) for line in (root / 'cleanup/events.jsonl').read_text().splitlines()]
     assert any(row['reason'] == 'kept warm' for row in rows)
-    assert all(row['owner'] == 'worker' and row['trigger'] == 'ephemeral' for row in rows)
+    assert all(row['owner'] == 'worker' and row['trigger'] == 'cycle' for row in rows)
+
+
+def test_job_end_does_not_keep_its_own_target_warm(repo):
+    root, _, tree = repo
+    (tree / 'target').mkdir()
+    (tree / 'target/artifact').write_text('warm')
+    rows = sweep(repo)
+    assert not tree.exists()
+    assert not any(row['reason'] == 'kept warm' for row in rows)
 
 
 def test_locked_tree_preserves_even_ignored_build_output(repo):
@@ -542,6 +613,7 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         elif state == 'stash':
             git('-C', tree, 'stash', 'push')
     monkeypatch.setattr(c, 'in_use', lambda _: False)
+    head = git('-C', tree, 'rev-parse', 'HEAD')
     if route == 'lifecycle':
         c.cleanup(root, tree.name, [tree], trigger='ephemeral', rec=rec)
     elif route == 'spawn':
@@ -550,9 +622,12 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         monkeypatch.setattr(ew, 'inventory', lambda: iter([tree]))
         eph.write(root, rec)
         ew.reap_worktrees(root, pane_alive=lambda _: False)
-    assert tree.exists() == (state != 'clean')
+    # An ended job's verified rescue syncs its commits, so lifecycle cleanup
+    # deletes the tree; the orphan reaper and a record-less spawn path keep it.
+    released = state == 'unpushed' and route in ('lifecycle', 'spawn')
+    assert tree.exists() == (state != 'clean' and not released)
     body = c.metrics(root)
-    if state == 'clean':
+    if state == 'clean' or released:
         assert 'st_eph_workspace_checked_timestamp_seconds{' not in body
         assert 'st_eph_workspace_unpushed_work{' not in body
         assert not (root / 'cleanup/preservation-alerts.jsonl').exists()
@@ -565,7 +640,7 @@ def test_preservation_boundary_routes(repo, monkeypatch, route, state):
         assert alerts[-1]['path'] == str(tree)
         assert alerts[-1][state if state != 'stash' else 'stashes']
     if state == 'unpushed':
-        assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == git('-C', tree, 'rev-parse', 'HEAD')
+        assert git('-C', primary, 'ls-remote', '--heads', 'origin', 'wt/rescue/' + tree.name).split()[0] == head
         assert 'st_eph_workspace_rescues_total 1' in body
 
 
@@ -640,15 +715,232 @@ def test_deleted_observations_retire_while_retained_observations_age(repo, monke
     assert any('deleted' in row for row in data['workspaces'].values())
 
 
-def test_successful_exit_without_removal_does_not_retire_observation(repo):
+def test_successful_exit_without_removal_does_not_retire_observation(repo, monkeypatch):
     root, primary, tree = repo
-    def no_removal(*args):
-        if 'remove' in args:
-            return subprocess.CompletedProcess(args, 0, '', '')
-        return c.git(*args)
-    rows = sweep(repo, run=no_removal)
+    real = c.shutil.rmtree
+    # A removal that returns without removing: the tree's existence decides.
+    monkeypatch.setattr(c.shutil, 'rmtree', lambda p, *a, **k: None if Path(p) == tree else real(p, *a, **k))
+    rows = sweep(repo)
     assert tree.exists()
-    assert any(row['reason'] == 'git removal refused' for row in rows)
+    assert any(row['reason'] == 'removal refused' for row in rows)
     data = json.loads((root / 'cleanup/preservation.json').read_text())
     assert all('deleted' not in row for row in data['workspaces'].values())
     assert 'st_eph_workspace_checked_timestamp_seconds{' in c.metrics(root)
+
+
+def test_a_stash_of_the_primary_checkout_does_not_hold_a_linked_tree(repo):
+    # aegis-wye3: the stash list is the repository's; 24 unrelated quipu
+    # stashes held 758 ended eph trees (270G) on /srv/fleet2.
+    _, primary, tree = repo
+    (primary / 'source').write_text('primary work\n')
+    git('-C', primary, 'stash', 'push')
+    sweep(repo)
+    assert not tree.exists()
+    assert git('-C', primary, 'stash', 'list')
+
+
+def test_tracked_edits_beside_untracked_files_still_block(repo):
+    _, primary, tree = repo
+    (tree / 'source').write_text('valuable\n')
+    (tree / 'new-work').write_text('valuable\n')
+    sweep(repo)
+    assert (tree / 'new-work').exists() and (tree / 'source').read_text() == 'valuable\n'
+
+
+def test_untracked_evidence_stays_inside_the_diagnosis_window(repo):
+    import time
+    root, primary, tree = repo
+    (tree / 'new-work').write_text('evidence\n')
+    c.cleanup(root, 'worker', [tree], primary=[primary], trigger='ephemeral',
+              busy=lambda p: False, log=lambda s: None, retain_until=time.time() + 3600)
+    assert (tree / 'new-work').exists()
+
+
+def test_job_end_archive_drops_the_launcher_kit_without_archiving_it(repo):
+    _, primary, tree = repo
+    (tree / 'CLAUDE.md').write_text('kit\n')
+    (tree / 'result.json').write_text('{}\n')
+    head = git('-C', tree, 'rev-parse', 'HEAD')
+    sweep(repo)
+    assert not tree.exists()
+    note = json.loads(git('-C', primary, 'notes', '--ref=rescue', 'show', head))
+    import tarfile
+    with tarfile.open(note['archive']) as tar:
+        assert tar.getnames() == ['result.json']
+
+
+class _LockProbe:
+    """Measures the longest continuous hold of cleanup/lock from outside."""
+
+    def __init__(self, state):
+        import threading
+        self.path = Path(state) / 'cleanup' / 'lock'
+        self.longest = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        import fcntl
+        import time
+        since = None
+        while not self._stop.is_set():
+            try:
+                with self.path.open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                if since is not None:
+                    self.longest = max(self.longest, time.monotonic() - since)
+                since = None
+            except BlockingIOError:
+                since = time.monotonic() if since is None else since
+            except FileNotFoundError:
+                pass
+            time.sleep(0.005)
+        if since is not None:
+            self.longest = max(self.longest, time.monotonic() - since)
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+
+
+def test_slow_git_never_holds_the_cleanup_lock(repo):
+    # 2026-12-11 a reap held cleanup/lock across every git call of every ended
+    # tree, and each spawn waited behind it in silence. Slow git must now run
+    # outside the lock: the hold stays under a second, measured.
+    import time
+    root, primary, tree = repo
+    (tree / 'build').mkdir()
+    (tree / 'build/output').write_bytes(b'x' * 8192)
+    calls = []
+
+    def slow_git(*args):
+        calls.append(args)
+        time.sleep(0.15)
+        return c.git(*args)
+    with _LockProbe(root) as probe:
+        rows = sweep(repo, run=slow_git)
+    assert not tree.exists(), rows                  # the work still gets done
+    assert len(calls) * 0.15 > 2                    # the slow git really ran
+    assert probe.longest < 1.0, probe.longest
+
+
+def test_lock_waiter_names_the_holder_and_refuses_after_the_bound(repo, monkeypatch, capsys):
+    import fcntl
+    import time
+    root, primary, tree = repo
+    state = root / 'cleanup'
+    state.mkdir(parents=True)
+    monkeypatch.setattr(c, 'LOCK_WAIT_S', 0.3)
+    with (state / 'lock').open('a') as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        other.write('4242')
+        other.flush()
+        start = time.monotonic()
+        rows = sweep(repo)
+        elapsed = time.monotonic() - start
+    assert tree.exists()                            # nothing deleted without the lock
+    assert elapsed < 5
+    assert any(r['reason'].startswith('cleanup refused:') and 'pid 4242' in r['reason'] for r in rows)
+    assert 'held by pid 4242' in capsys.readouterr().err
+    # Once the holder is gone the same cleanup proceeds.
+    rows = sweep(repo)
+    assert not tree.exists(), rows
+
+
+def test_lock_holder_writes_its_pid_and_clears_it(tmp_path):
+    with c.held(tmp_path):
+        assert (tmp_path / 'lock').read_text() == str(os.getpid())
+    assert (tmp_path / 'lock').read_text() == ''
+
+
+def test_a_long_hold_is_recorded_and_a_short_one_is_not(tmp_path, monkeypatch):
+    monkeypatch.setattr(c, 'HOLD_REPORT_S', 0.05)
+    with c.held(tmp_path):
+        pass
+    assert not (tmp_path / 'holds.jsonl').exists()
+    with c.held(tmp_path):
+        time.sleep(0.1)
+    row = json.loads((tmp_path / 'holds.jsonl').read_text())
+    assert row['pid'] == os.getpid() and row['seconds'] >= 0.1 and row['command']
+
+
+def _counting(calls):
+    def run(*args):
+        if 'fetch' in args:
+            calls.append(Path(args[1]))
+        return c.git(*args)
+    return run
+
+
+def test_one_fetch_per_repository_inside_a_reap_pass(repo):
+    """~900 job trees over a handful of repositories each fetched,
+    and twice per tend pass. Inside the pass scope a repository fetches once,
+    whichever walk asks first; outside it every call still fetches."""
+    root, primary, tree = repo
+    other = tree.with_name('worker-2')
+    git('-C', primary, 'worktree', 'add', '-b', 'worker-2', other)
+    calls = []
+    run = _counting(calls)
+    with c.one_fetch_per_repository():
+        assert c.fetch_repository(tree, run).returncode == 0
+        assert c.fetch_repository(other, run).returncode == 0
+        assert c.tree_refusal(other, run) == ''   # the cleanup walk reuses it
+        assert c.tree_refusal(tree, run) == ''
+    assert calls == [tree]
+    calls.clear()
+    c.fetch_repository(tree, run)
+    c.fetch_repository(other, run)
+    assert calls == [tree, other]
+
+
+def test_a_second_repository_still_fetches_inside_the_scope(repo, tmp_path):
+    root, primary, tree = repo
+    remote2 = tmp_path / 'remote2.git'
+    git('init', '--bare', remote2)
+    second = tmp_path / 'second'
+    git('clone', remote2, second)
+    calls = []
+    run = _counting(calls)
+    with c.one_fetch_per_repository():
+        c.fetch_repository(tree, run)
+        c.fetch_repository(second, run)
+        c.fetch_repository(tree, run)
+    assert calls == [tree, second]
+
+
+def test_a_failed_fetch_refuses_every_tree_of_that_repository_in_the_pass(repo):
+    from types import SimpleNamespace
+    root, primary, tree = repo
+    other = tree.with_name('worker-2')
+    git('-C', primary, 'worktree', 'add', '-b', 'worker-2', other)
+    calls = []
+
+    def offline(*args):
+        if 'fetch' in args:
+            calls.append(args)
+            return SimpleNamespace(returncode=1, stdout='', stderr='offline')
+        return c.git(*args)
+    with c.one_fetch_per_repository():
+        assert c.tree_refusal(tree, offline) == 'remote refresh failed'
+        assert c.tree_refusal(other, offline) == 'remote refresh failed'
+    assert len(calls) == 1
+
+
+def test_the_pass_fetch_prunes_a_branch_deleted_upstream(repo, tmp_path):
+    """A deleted upstream branch must not keep backing a tree's commits."""
+    root, primary, tree = repo
+    (tree / 'source').write_text('pushed then deleted\n')
+    git('-C', tree, 'commit', '-am', 'work')
+    git('-C', tree, 'push', 'origin', 'worker')
+    elsewhere = tmp_path / 'elsewhere'
+    git('clone', primary / '..' / 'remote.git', elsewhere)
+    git('-C', elsewhere, 'push', 'origin', '--delete', 'worker')
+    assert git('-C', tree, 'branch', '-r', '--contains', 'HEAD')  # stale copy
+    with c.one_fetch_per_repository():
+        assert c.tree_refusal(tree) == 'HEAD not backed by a fetched remote'

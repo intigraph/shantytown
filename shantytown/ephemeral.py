@@ -158,8 +158,16 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     p = _path(root, rec["name"])
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(rec, indent=2, sort_keys=True))
+    with tmp.open('w') as stream:
+        stream.write(json.dumps(rec, indent=2, sort_keys=True))
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(tmp, p)
+    directory = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
@@ -199,6 +207,19 @@ def records(root) -> list[dict]:
 def live(root) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
     return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+
+
+def unreserve(root, name: str) -> bool:
+    """Drop a spawn's bare admission reservation (aegis-wye3.2). Call under lock().
+
+    Only a LAUNCHING record with no workspace yet is removed: once a worktree,
+    scratch dir or mini exists the job ends through the ordinary teardown
+    instead, so nothing created is ever orphaned by this path."""
+    rec = read(root, name)
+    if rec is None or rec.get("state") != LAUNCHING or rec.get("workspace") or rec.get("mini"):
+        return False
+    _path(root, name).unlink(missing_ok=True)
+    return True
 
 
 def source_job(rec: dict) -> bool:
@@ -312,7 +333,8 @@ def item_state_refusal(item: str, snapshot, despite: str | None) -> str | None:
             f"with: --despite-blocker REASON")
 
 
-def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None) -> str | None:
+def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | None,
+                    *, fixing: tuple[str, str] | None = None) -> str | None:
     """Why a fresh task job must not launch on a red base, or None.
 
     `failing` is the list of failed check names on the base head, or None when
@@ -320,6 +342,13 @@ def base_ci_refusal(repo: str, branch: str, head: str, failing, despite: str | N
     base inherits that red, cannot show its own change green, and reports
     blocked (aegis-n27d.8.2). --despite-red-base REASON is the override."""
     if not failing or (despite or "").strip():
+        return None
+    # `fixing` is the (branch, head) of the validated main-red event the job is
+    # bound to. That job exists to turn exactly this red base green, so the red
+    # base is its subject, not an inherited defect: it launches. Only the exact
+    # red sha is exempt; a newer red head on the branch still refuses, and its
+    # own main-red event recruits its own job.
+    if fixing is not None and tuple(fixing) == (branch, head):
         return None
     names = list(failing)
     shown = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
@@ -401,6 +430,9 @@ class Request:
     request_id: str | None = None    # merge: chaski's work request id, for lane release
     forge: str = "github"
     track: str | None = None         # work track for share routing (aegis-fye); None = roadmap
+    # Attribution of a Chaski-started job, {"requester": "chaski", "source":
+    # "chaski:<condition>"}; None for a hand spawn. It grants nothing.
+    recruit: dict | None = None
 
 
 def validate(req: Request) -> None:
@@ -423,6 +455,13 @@ def validate(req: Request) -> None:
                       "or route it through an item carrying chaski's work request")
     if req.request_id is not None and not re.fullmatch(r"[0-9a-f]{64}", req.request_id):
         raise Refused("request_id must be chaski's 64-hex work request id")
+    if req.recruit is not None and not (
+            isinstance(req.recruit, dict) and set(req.recruit) == {"requester", "source"}
+            and req.recruit["requester"] == "chaski"
+            and isinstance(req.recruit["source"], str)
+            and re.fullmatch(r"chaski:[a-z][a-z-]{0,40}", req.recruit["source"])
+            and req.request_id is not None):
+        raise Refused("recruit must be chaski attribution with the triggering event's request_id")
     if req.track is not None and req.track not in TRACKS:
         raise Refused(f"unknown track {req.track!r}; one of {', '.join(TRACKS)}")
 
@@ -671,6 +710,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         "workspace": None, "worktree_of": None, "result": None,
         "first_commit_at": None, "terminal_turns": None, "delivery": {"state": "unknown"},
     }
+    if req.recruit is not None:
+        record["recruit"] = dict(req.recruit)
 
     if req.job == "triage":
         previous = [j for j in records(root) if j.get("job") == "triage"
@@ -1096,12 +1137,26 @@ def _drain_environment(root, source=None) -> dict | None:
     return env
 
 
+def _recruits(root) -> bool:
+    from . import config
+    try:
+        cfg, err = config.load_or_default(root)
+    except Exception:  # noqa: BLE001 — an unreadable config never recruits
+        return False
+    return not err and bool(getattr(cfg.ephemeral, "recruit", True))
+
+
 def kick_drain(root, *, source=None) -> bool:
     """Start a drain in its own session if anything is queued. The end paths
     call this after a slot frees; it returns at once so an ending job (or a tend
     pass) never waits on the next launch. SHANTY_AGENT is dropped: the drain
-    launches as each ticket's requester, never as the job that just ended."""
-    if not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")):
+    launches as each ticket's requester, never as the job that just ended.
+
+    With an empty queue it still starts the drain when the pool recruits
+    ([ephemeral] recruit): that drain fills the freed slot from ranked ready
+    work. Before, an empty queue returned here and the slot sat idle until a
+    human spawned into it."""
+    if not any(queue_dir(root).glob(f"{TICKET_PREFIX}*.json")) and not _recruits(root):
         return False
     # A Codex tool shell redirects XDG_RUNTIME_DIR into its long workspace.
     # Inheriting it makes systemctl look for the user bus there (E2BIG), so the
@@ -3141,7 +3196,8 @@ def latest_check_runs(checks: list) -> list:
 
 def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: list,
                verdict: dict | None = None, review_mode: str = "non-author",
-               release_files: list | None = None, release_bots: tuple | None = None) -> str:
+               release_files: list | None = None, release_bots: tuple | None = None,
+               comments: list | None = None) -> str:
     """Why this merge must NOT happen, or "". Pure: the caller fetched `pr`
     (GET /repos/R/pulls/N), `reviews` and the head's check runs. Enforced in
     code so "reviews never merge", the pinned head and the lane do not rest on
@@ -3160,7 +3216,7 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
                 f"--head {head[:12]} is a different commit")
     if why := auto_merge_gate(head, pr, reviews, verdict, review_mode,
                               repo=rec.get("repo"), release_files=release_files,
-                              release_bots=release_bots):
+                              release_bots=release_bots, comments=comments):
         return why
     if not checks:
         return "no check runs on the head; green is unproven"
@@ -3172,11 +3228,71 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
     return ""
 
 
+#: The first line of st's own review verdict comment (cli._spawn_post_review_comment).
+_VERDICT_COMMENT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
+
+
+def review_verdicts(reviews: list, comments: list | None = None,
+                    verdict: dict | None = None) -> list[dict]:
+    """Every review verdict on the PR, from ANY head: {verdict, head, at, source}.
+
+    Pure. Sources: GitHub reviews (APPROVED / CHANGES_REQUESTED with their
+    commit), st's verdict comments from an inside author, and the signed-verdict
+    history the caller read (`verdict["history"]`). A row without a full head or
+    a timestamp cannot be ordered and is left out."""
+    rows = []
+    for r in reviews or []:
+        word = {"APPROVED": "approve", "CHANGES_REQUESTED": "changes"}.get(r.get("state"))
+        rows.append({"verdict": word, "head": r.get("commit_id"), "at": r.get("submitted_at"),
+                     "source": "review by " + str((r.get("user") or {}).get("login"))})
+    for c in comments or []:
+        first = (c.get("body") or "").split("\n", 1)[0].strip()
+        match = _VERDICT_COMMENT.fullmatch(first)
+        if match and c.get("author_association") in INSIDE:
+            rows.append({"verdict": "approve" if match[1] == "APPROVE" else "changes",
+                         "head": match[2], "at": c.get("created_at"), "source": "verdict comment"})
+    for h in (verdict or {}).get("history") or []:
+        rows.append({**h, "source": "signed verdict by " + str(h.get("by"))})
+    return [r for r in rows if r["verdict"] and _SHA.fullmatch(r.get("head") or "")
+            and isinstance(r.get("at"), str) and r["at"]]
+
+
+def pr_comments(gh, repo: str, pr: int) -> list:
+    """The PR's issue comments, complete, or Refused: a verdict comment beyond
+    one page could be the standing REQUEST CHANGES."""
+    comments = gh(f"repos/{repo}/issues/{pr}/comments?per_page=100")
+    if (not isinstance(comments, list) or len(comments) >= 100
+            or any(not isinstance(c, dict) for c in comments)):
+        raise Refused("complete comment history is unproved")
+    return comments
+
+
+def outstanding_change_request(head: str, verdicts: list[dict]) -> str:
+    """Why a REQUEST CHANGES still stands, or "" (review ruling B).
+
+    The latest REQUEST CHANGES on the PR, from any head, blocks until a LATER
+    review verdict at the CURRENT head approves. An approval at an older head,
+    or a new push with no review, clears nothing. No review at all blocks
+    nothing: this adds no required review."""
+    changes = [v for v in verdicts if v["verdict"] == "changes"]
+    if not changes:
+        return ""
+    last = max(changes, key=lambda v: v["at"])
+    if any(v["verdict"] == "approve" and v["head"] == head and v["at"] > last["at"]
+           for v in verdicts):
+        return ""
+    return (f"an outstanding REQUEST CHANGES ({last['source']}, at head {last['head'][:12]}, "
+            f"{last['at']}) has no later APPROVE at the current head {head[:12]}")
+
+
 def auto_merge_gate(head: str, pr: dict, reviews: list,
                     verdict: dict | None = None, review_mode: str = "non-author", *,
                     repo: str | None = None, release_files: list | None = None,
-                    release_bots: tuple | None = None) -> str:
-    """Approval and current-head checks; the forge owns the later CI wait."""
+                    release_bots: tuple | None = None, comments: list | None = None) -> str:
+    """Approval and current-head checks; the forge owns the later CI wait.
+
+    `comments` are the PR's issue comments, read so that st's own verdict
+    comments count; None (not read) leaves that source out."""
     if not _SHA.fullmatch(head or ""):
         return "the approved head must be a full 40-hex SHA"
     if (pr.get("head") or {}).get("sha") != head:
@@ -3212,6 +3328,8 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
     # Quipu) stands in for the GitHub approval the shared account cannot give.
     if verdict and verdict.get("blocking"):
         return "a reviewer agent's signed verdict requests changes on this head"
+    if why := outstanding_change_request(head, review_verdicts(reviews, comments, verdict)):
+        return why
     github_ok = any(login != author and r.get("state") == "APPROVED" and r.get("commit_id") == head
                     for login, r in latest.items())
     if review_mode != "none" and not github_ok and not (verdict and verdict.get("approved")):
@@ -3605,6 +3723,10 @@ def record_result(root, name: str, verdict: str, summary: str, cause: str,
                 rec["result"].update(delivered_with_residuals=True, reported_verdict="blocked")
             rec["state"] = ENDING
             rec["ended_at"] = now
+            from .terminal_reconciliation import request
+            outbox = request(rec)
+            if outbox is not None:
+                rec['terminal_reconciliation'] = outbox
             write(root, rec)
     return rec
 
@@ -3975,10 +4097,49 @@ def remove_workspace(rec: dict, root, git=_git) -> str:
             or branch.stdout.strip() != f"wt/{rec['name']}"):
         return f"kept (worktree identity uncertain or branch changed): {dest}"
     from . import event_cleanup
-    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec)
+    rows = event_cleanup.cleanup(root, rec['name'], [dest], trigger='ephemeral', run=git, rec=rec,
+                                 retain_until=retain_until(rec))
+    _storage_job_end(root)
     if not dest.exists():
         return 'removed'
     return 'kept (holds work): ' + str(dest) + '; ' + '; '.join(row['reason'] for row in rows)
+
+
+def _storage_job_end(root) -> None:
+    """A job's end is a storage event: registered paths past their TTL go (aegis-wye3)."""
+    from . import config, fleet_storage
+    try:
+        cfg, _err = config.load_or_default(Path(root))
+        fleet_storage.event(root, cfg.ephemeral, job_end=True)
+    except Exception:  # noqa: BLE001 - teardown never fails on the storage pass
+        pass
+
+
+# A failed or blocked job's tree is the evidence of what went wrong; a day is
+# long enough for a lead to look and short enough that the pool cannot fill
+# the disk with trees nobody will open (2026-12-11).
+DIAGNOSIS_RETENTION_S = 24 * 3600
+# A kept tree is re-tried at most this often: each attempt fetches and pushes.
+SWEEP_INTERVAL_S = 3600
+# Trees swept per call. The sweep runs on the spawn path, and a first pass
+# over a full pool (63 trees on 2026-12-11) must not hold a launch for minutes.
+SWEEP_BATCH = 8
+# Pressure starts this far above the floor (the same headroom as fleet_storage),
+# not below it: 2026-12-12 43G free over a 35G floor read "ok" while ended trees
+# held 270G and spawns waited (aegis-wye3).
+PRESSURE_HEADROOM_GB = 20
+# Share admission across hourly and pressure cleanup. A single cleanup
+# finishes with its receipt even if it crosses the deadline.
+PRESSURE_BUDGET_S = 60
+PRESSURE_BATCH = 16
+
+
+def retain_until(rec: dict) -> float | None:
+    """When a failed or blocked job's tree may be reaped; None if now."""
+    if (rec.get('result') or {}).get('verdict') not in ('failed', 'blocked'):
+        return None
+    ended = rec.get('torn_down_at') or (rec.get('result') or {}).get('at') or time.time()
+    return float(ended) + DIAGNOSIS_RETENTION_S
 
 
 
@@ -4116,10 +4277,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             owned.update(entry, name=name)
             results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
         rec['worktree_teardowns'] = results
-        retained = any(r['result'] not in ('removed', 'none') for r in results)
-        rec['tmpdir_teardown'] = (remove_job_tmpdir(rec)
-            if not retained and rec['workspace_teardown'] in ('removed', 'none')
-            else 'kept (workspace retained)')
+        # Workspace stashes preserve source, not unrelated database/test scratch.
+        # The job has ended; TMPDIR retains its own identity checks and receipt.
+        rec['tmpdir_teardown'] = remove_job_tmpdir(rec)
         # Exact external owner declarations also apply to scratch-only jobs.
         from . import event_cleanup
         try:
@@ -4291,6 +4451,141 @@ def _prompt_clock(root, name: str, since: float | None) -> None:
             write(root, rec)
 
 
+def _ended_trees(rec: dict) -> list[str]:
+    return [p for p in dict.fromkeys(
+        [rec.get("workspace")] + [e.get("workspace") for e in rec.get("worktrees", [])])
+        if p and Path(p).is_dir()]
+
+
+def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | None:
+    """One ended job's cleanup, receipted on its ledger record."""
+    from . import event_cleanup
+    try:
+        rows = event_cleanup.cleanup(root, rec["name"], _ended_trees(rec), trigger=trigger,
+                                     run=git, rec=rec, busy=busy, log=lambda _l: None,
+                                     retain_until=retain_until(rec))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return dict(name=rec["name"], item=rec.get("item"), trigger=trigger, bytes=0,
+                    removed=[], line=f"{rec['name']}: {trigger} reap unknown: {type(error).__name__}")
+    receipt = dict(at=now, trigger=trigger, bytes=sum(r.get("bytes", 0) for r in rows),
+                   removed=[r["path"] for r in rows if r.get("bytes")])
+    with lock(root):
+        current = read(root, rec["name"])
+        if current is not None and current.get("state") == DONE:
+            current["last_reap_at"] = now
+            current.setdefault("reaps", []).append(receipt)
+            write(root, current)
+    # Older receipts can name comment ranges, which are not tracker IDs.
+    evidence = (current or rec).get("report_evidence") or {}
+    target = evidence.get("item") if evidence.get("kind") == "child" else rec.get("item")
+    return dict(receipt, name=rec["name"], item=target,
+                line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
+
+
+def reap_ended(root, policy, *, git=_git, usage=None, busy=None, now=None) -> list[dict]:
+    """Sync, then delete, ended jobs' trees; reclaim oldest-first under the floor.
+
+    2026-12-11 the eph pool took /srv/fleet2 from 224G to 41G free in 1.5h and
+    the floor then queued every spawn until a human reaped 17 ended targets by
+    hand. Only DONE jobs are candidates; cleanup proves each path idle, pushes
+    unpushed commits before a tree goes, and never removes unsynced work.
+
+    A kept tree is re-tried once its diagnosis window has closed, at most once
+    per SWEEP_INTERVAL_S, least recently tried first. Below floor +
+    PRESSURE_HEADROOM_GB every ended tree is a candidate, trees on the pressured
+    filesystem first, until space is back or PRESSURE_BUDGET_S has passed.
+    Returns one receipt per reaped job."""
+    from . import disk
+    now = time.time() if now is None else now
+    deadline = time.monotonic() + PRESSURE_BUDGET_S
+    ended = sorted((r for r in records(root)
+                    if r.get("state") == DONE and r.get("worktree_of") and _ended_trees(r)),
+                   key=lambda r: r.get("torn_down_at") or 0)
+    out = []
+    # Least recently tried first: a tree that stays held goes to the back, so the
+    # batch rotates instead of re-trying the same oldest held trees every hour.
+    due = sorted((r for r in ended
+                  if (retain_until(r) is None or now >= retain_until(r))
+                  and now - (r.get("last_reap_at") or 0) >= SWEEP_INTERVAL_S),
+                 key=lambda r: (r.get("last_reap_at") or 0, r.get("torn_down_at") or 0))
+    for rec in due[:SWEEP_BATCH]:
+        if time.monotonic() >= deadline:
+            return out
+        out.append(_reap(root, rec, "sweep", git=git, busy=busy, now=now))
+
+    def pressured():
+        reading = disk.read(policy, root, usage=usage)
+        if reading.state == disk.LOW:
+            return reading
+        if reading.state == disk.OK and reading.free_gb is not None \
+                and reading.free_gb < reading.floor_gb + PRESSURE_HEADROOM_GB:
+            return reading
+        return None
+
+    reading = pressured()
+    if reading is None:
+        return out
+    swept = {r["name"] for r in out}
+    dev = _device(reading.path)
+
+    def order(rec):
+        here = dev is not None and any(_device(p) == dev for p in _ended_trees(rec))
+        return (not here, rec.get("last_reap_at") or 0, rec.get("torn_down_at") or 0)
+    for rec in sorted(ended, key=order):
+        if len(out) >= PRESSURE_BATCH or time.monotonic() >= deadline:
+            break
+        if rec["name"] in swept or not _ended_trees(rec):
+            continue
+        if _fruitless_recently(rec, now):
+            continue
+        out.append(_reap(root, rec, "pressure", git=git, busy=busy, now=now))
+        if pressured() is None:
+            break
+    return out
+
+
+def _fruitless_recently(rec: dict, now: float) -> bool:
+    """Its last reap freed nothing, within SWEEP_INTERVAL_S: skip it under pressure.
+
+    Retrying held trees on every pass can exhaust the pressure batch before
+    reaching a tree that could free space. Missing receipts remain eligible."""
+    reaps = rec.get("reaps") or []
+    last = reaps[-1] if reaps and isinstance(reaps[-1], dict) else None
+    if last is None or last.get("bytes") != 0:
+        return False
+    at = last.get("at")
+    return isinstance(at, (int, float)) and 0 <= now - at < SWEEP_INTERVAL_S
+
+
+def _device(path) -> int | None:
+    try:
+        return os.stat(path).st_dev
+    except OSError:
+        return None
+
+
+def worktree_metrics(root, now=None) -> str:
+    """Count job trees on disk by lifecycle state.
+
+    `held` is the number that must stay zero: an ended tree past its diagnosis
+    window that the sweep could not sync and delete (2026-12-11 there were 63)."""
+    now = time.time() if now is None else now
+    counts = dict(live=0, retained=0, held=0)
+    try:
+        for rec in records(root):
+            if not rec.get("worktree_of") or not _ended_trees(rec):
+                continue
+            if rec.get("state") != DONE:
+                counts["live"] += 1
+            else:
+                until = retain_until(rec)
+                counts["retained" if until is not None and now < until else "held"] += 1
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "# eph worktree counts UNKNOWN\n"
+    return "# TYPE st_eph_worktrees gauge\n" + "".join(
+        f'st_eph_worktrees{{state="{k}"}} {v}\n' for k, v in counts.items())
+
+
 def disk_build_caches() -> tuple[str, ...]:
     from . import disk
     return disk.BUILD_CACHES
@@ -4306,7 +4601,9 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     does not (False) or cannot tell (None). A prompt seen on two ticks at least
     `prompt_wait_s` apart ends the job as blocked instead of idling to TTL."""
     from .ephemeral_worktrees import reap_worktrees
-    out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
+    from .sweep_rotation import measure
+    with measure("orphan-trees", enabled=not dry_run):
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
     # Repair configurations left by older teardown versions. Keep the same
     # ledger lock as teardown/provisioning; never sweep arbitrary settings.
     with lock(root):

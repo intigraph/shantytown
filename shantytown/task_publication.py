@@ -61,20 +61,23 @@ def pr_binding(repo, pr, info, *, forge="github"):
 
 
 def linked_pr(repo, texts, *, gh, host="github.com"):
-    """Resolve explicit PR links, never bare issue numbers or nearest matches."""
+    """Resolve explicit PR links, never bare issue numbers or nearest matches.
+
+    A link to a PR in another repository or forge is not this job's PR, so it
+    is skipped rather than refused. Refusing it blocked new work on any item
+    that mentioned a related PR elsewhere (a version pin, a diagnosis), with
+    no PR here to bind: the task starts a fresh branch instead."""
     links = set()
     for text in texts:
         for match in re.finditer(
                 r"https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([1-9][0-9]*)(?![0-9A-Za-z])",
                 text):
             origin, slug, number = match.groups()
-            if origin.lower() != host.lower() or slug.lower() != repo.lower():
-                raise eph.Refused('item links a PR in another repository or forge; pass an explicit --pr')
-            links.add(int(number))
+            if origin.lower() == host.lower() and slug.lower() == repo.lower():
+                links.add(int(number))
         for slug, number in re.findall(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)(?![0-9A-Za-z])", text):
-            if slug.lower() != repo.lower():
-                raise eph.Refused('item links a PR in another repository; pass an explicit --pr')
-            links.add(int(number))
+            if slug.lower() == repo.lower():
+                links.add(int(number))
     if len(links) > 20:
         raise eph.Refused('item PR link bound exceeded; pass an explicit --pr')
     opened = []

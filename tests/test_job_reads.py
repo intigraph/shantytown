@@ -772,3 +772,74 @@ def test_cli_read_adopts_the_jobs_own_draft(drafted, tmp_path, monkeypatch):
     monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
     assert _st(root, '--read', 'ci-run', '--read-id', '34') == cli.OK
     assert calls[-1].endswith('/actions/runs/34/jobs')
+
+
+@pytest.fixture
+def own_push(discovery):
+    rec, responses, calls, request = discovery
+    head = responses['repos/owner/repo/pulls/7']['head']
+    head['ref'] = 'wt/eph-task-abc123'
+    run = responses['repos/owner/repo/actions/runs/34']
+    run.update(event='push', head_branch=head['ref'], pull_requests=[])
+    return rec, responses, calls, request
+
+
+# Fourteen fixture reads represent the incident's refusal count, not a live rate.
+PUSH_READS = [('ci-runs', SHA), ('ci-run', '34'), ('ci-log', '12')] * 4 + [
+    ('ci-runs', SHA), ('ci-run', '34')]
+
+
+def test_own_push_fourteen_read_refusal_count(own_push):
+    rec, _, _, request = own_push
+    refused = 0
+    for kind, identifier in PUSH_READS:
+        try:
+            reads.read(rec, kind, identifier, request=request)
+        except eph.Refused:
+            refused += 1
+    assert refused == 0, f'own-head push CI refused {refused}/14 reads (before: 14/14)'
+
+
+@pytest.mark.parametrize('kind,identifier', PUSH_READS[:3])
+@pytest.mark.parametrize('override', [
+    {'pull_requests': [{'number': 8}]}, {'head_sha': 'b' * 40},
+    {'head_branch': 'someone-else'}, {'event': 'workflow_dispatch'},
+    {'head_branch': None}, {'head_repository': {'full_name': 'other/repo'}},
+])
+def test_own_push_foreign_binding_refused_before_payload(own_push, kind, identifier, override):
+    rec, responses, calls, request = own_push
+    responses['repos/owner/repo/actions/runs/34'].update(override)
+    with pytest.raises(eph.Refused):
+        reads.read(rec, kind, identifier, request=request)
+    assert not any(p.endswith('/logs') or p.endswith('/jobs') or '/jobs?filter=' in p for p in calls)
+
+
+@pytest.mark.parametrize('kind,identifier', PUSH_READS[:3])
+def test_pending_draft_receipt_can_read_own_push(own_push, tmp_path, kind, identifier):
+    from shantytown import task_publication
+    rec, _, _, request = own_push
+    ws = tmp_path / 'ws'
+    rec = {**rec, 'pr': None, 'workspace': str(ws)}
+    _receipt(ws, rec['name'])
+    reads.read(task_publication.adopt_pending_pr(rec), kind, identifier, request=request)
+    assert rec['pr'] is None
+
+
+def test_own_push_branch_movement_invalidates_discovery(own_push):
+    rec, _, calls, request = own_push
+    count = 0
+
+    def moving(path):
+        nonlocal count
+        raw = request(path)
+        if path.endswith('/pulls/7'):
+            count += 1
+            if count == 2:
+                body = json.loads(raw)
+                body['head']['ref'] = 'someone-else'
+                return json.dumps(body)
+        return raw
+
+    with pytest.raises(eph.Refused, match='head changed'):
+        reads.read(rec, 'ci-runs', SHA, request=moving)
+    assert calls[-1].endswith('/pulls/7')

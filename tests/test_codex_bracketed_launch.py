@@ -47,3 +47,54 @@ def test_crew_and_unsubmitted_text_keep_existing_transport(monkeypatch):
     calls.clear()
     panes._send('st-eph-task-abc123', BODY, submit=False)
     assert not any(c[-7:] in (START, END) for c in calls)
+
+
+STARTUP = ('[from st startup] anchor text\n\n'
+           '[startup inbox] Durable messages received while you were offline:\n'
+           '\n[msg-1]\n-node ingest has the data.\n\n'
+           'ST-STARTUP-INBOX-COMPLETE:msg-1')
+
+
+@pytest.mark.parametrize('body', [
+    STARTUP,
+    STARTUP.replace('ST-STARTUP-INBOX-COMPLETE:msg-1',
+                    'ST-STARTUP-ANCHOR-COMPLETE:owen:0123456789abcdef'),
+])
+def test_crew_startup_body_is_framed_and_settled_before_enter(monkeypatch, body):
+    # A relaunched crew Codex 0.177 kept its unframed startup body typed and
+    # unsubmitted: Enter landed inside the paste burst. The crew pane name is
+    # not ephemeral, so only the startup body itself can select the framing.
+    panes, calls = transport(monkeypatch, [READY])
+    looks = []
+    def capture(*args, **kwargs):
+        raw = [c for c in calls if 'send-keys' in c]
+        if any(c[-1] == 'Enter' for c in raw):
+            return BUSY
+        if not raw:
+            return READY
+        looks.append(1)
+        return OWNED
+    monkeypatch.setattr(panes, 'capture', capture)
+    panes._send('owen', body)
+    raw = [c for c in calls if 'send-keys' in c]
+    assert raw[0][-7:] == START
+    end = next(i for i, c in enumerate(raw) if c[-7:] == END)
+    assert raw[end + 1][-1] == 'Enter'
+    # The settled-composer wait ran: Enter only after repeated identical frames.
+    assert len(looks) > tmux._CODEX_LAUNCH_STABLE_POLLS
+
+
+@pytest.mark.parametrize('body', [
+    BODY,
+    '[from st startup] ' + BODY,                          # sender without marker
+    BODY + '\nST-STARTUP-INBOX-COMPLETE:msg-1',            # marker without sender
+    STARTUP + '\nplus a trailing line',                    # marker not last
+])
+def test_ordinary_crew_messages_are_not_launch_bodies(body):
+    assert not tmux._codex_launch_body('owen', body)
+
+
+def test_launch_body_selection():
+    assert tmux._codex_launch_body('owen', STARTUP)
+    assert tmux._codex_launch_body('owen', STARTUP + '\n')
+    assert tmux._codex_launch_body('st-eph-task-abc123', BODY)

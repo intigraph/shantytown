@@ -111,6 +111,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_CREW_COUNT_TTL` | seconds `st crew --count` reuses its last successful `busy/total` answer (cached under the store's `.shanty/cache/crew-count`). Its only consumer is a status bar, and each fresh answer is a crew-wide plate read. `0` disables the cache; an UNKNOWN answer is never cached. | `300` |
 | `SHANTY_MODEL` | Launch-generated provenance: exact resolved card/role/fleet model carried to client and tools; absent selection clears inherited metadata. Configure selection through cards or `[model]`, not this carrier. | resolved model; else unset |
 | `SHANTY_AGENT` | who you are, so `st anchor` needs no argument | — |
+| `SHANTY_TASK` | Launch-generated request attribution, mirrored to `QUIPU_TASK` for stack clients. Ephemeral jobs use `eph-<kind>-<item>`; crew panes use their card role. | generated at launch |
 | `SHANTY_TEND_SWEEP_BUDGET_S` | seconds a `st fleet tend` pass may spend on the BEST-EFFORT sweeps that follow respawn (aegis-qwadc). Spending it SKIPS the next sweep; it never interrupts one in flight, because a wall-clock kill lands mid-write. Respawn runs before any of them and is never shed. Raise it on a deployment with slow notifiers; a recurring deferral is a slow store, not failing supervision. | `120` |
 | `SHANTY_CYCLE_REFUSED_RETRY_S` | legacy refusal backoff interval, retained for compatibility; tend now archives and withdraws refused requests within one tick instead of retrying them. A new request is required. | `1800` |
 | `SHANTY_HOSTMEM_FLOOR_GIB` | a ONE-RUN override of `[hostmem] floor_gib`, the physical admission floor (aegis-do672). `0` disables the brake for this invocation. It exists because the alternative an operator reaches for under a brake they need to get past is commenting out the table — which disarms it for everyone and stays disarmed. | the `[hostmem]` table |
@@ -216,7 +217,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
-| `SHANTY_FORGE_TOKEN_FILE` | Fallback API token in a readable 0600 regular file; trailing newlines are removed. `SHANTY_FORGE_TOKEN` takes precedence. | unset |
+| `SHANTY_FORGE_TOKEN_FILE` | API token in a readable 0600 regular file. For Forgejo spawn reads, a jobs declaration with `deliver = "file"` supplies a private file for each request and uses the forge URL from deployment `[env]`. This also covers queue drains. Otherwise `SHANTY_FORGE_TOKEN` takes precedence. | unset |
 | `SHANTY_SECRET_COMMAND` | Secret resolver command template containing `{reference}`; no shell is used. | unset |
 | `SHANTY_FORGE_AUTH_ERROR` | Internal job-launch failure marker; self-hosted forge readers refuse the PR step when reference resolution failed. | unset |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
@@ -533,6 +534,19 @@ at every ending, and resume the most recent published PR for the same item and
 repository. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
+`[ephemeral] recruit` defaults to `true`: the pool fills its own
+free slots from ranked ready work: a job ending, a slot releasing, a queue drain
+that ends with room, or `st agent spawn --recruit` queues one `task` ticket per
+free slot, and the normal drain launches them. Picks follow directive-linked
+work, then `[fleet] focus_epics`, then lanes Now, Next, unlaned and Later, in
+rank order within each. Held, blocked, parked, decision-gated and assigned items,
+items a job or ticket already holds, items with an open PR whose head names them,
+and items with no single `repo:owner/name` label are skipped. Claude takes the
+work while its governor admits; Codex takes P0 and P1 work when Claude is
+refused. The governor and the disk floor are the only brakes; set
+`recruit = false` to switch the pool off (the rollback). See
+[Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
+
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
 at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
@@ -560,8 +574,9 @@ conflicting visibility refuses. A Forgejo repository is internal unless
 alone does not prove world visibility. GitHub visibility is read as reported.
 Private and internal repositories skip every configured denylist class, whatever
 its name, because those classes name estate-internal detail, and they skip the
-bare tracker-item proof. Generic private-key, token and opaque digest checks still
-apply on every target. Public repositories enforce every configured class.
+bare tracker-item proof and the opaque digest check: an operational digest is
+private detail only when the world can read it. Generic private-key and token
+checks still apply on every target. Public repositories enforce every class.
 
 Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
 `*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`

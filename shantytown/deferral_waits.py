@@ -15,8 +15,14 @@ def refuse_execution_wait(reason, dependency_reason, condition, *, window=False)
     appointment = (window and kind == "date"
                    and re.search(r"\b(?:appointment|meeting)\b", prose, re.I)
                    and not re.search(r"\b(?:pending|wait(?:ing)?|blocked)\b", prose, re.I))
+    # A review checkpoint schedules reassessment of an external receipt;
+    # other execution signals must still refuse the window.
+    checkpoint_prose = re.sub(r"\breview checkpoint\b", "checkpoint", prose, flags=re.I)
+    checkpoint = (window and kind == "date" and checkpoint_prose != prose
+                  and not EXECUTION_WAIT.search(checkpoint_prose + "\n" + dependency_reason)
+                  and not re.search(r"\b(?:pending|wait(?:ing)?|blocked)\b", prose, re.I))
     if kind in ("ci-terminal", "pr-merged") or (
-            not appointment and EXECUTION_WAIT.search(prose + "\n" + dependency_reason)):
+            not (appointment or checkpoint) and EXECUTION_WAIT.search(prose + "\n" + dependency_reason)):
         raise ValueError(
             "CI/review/merge wait: stay in_progress and record the exact wake "
             "on the item; do not date-defer work. Record real prerequisites "

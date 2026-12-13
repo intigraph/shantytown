@@ -69,6 +69,62 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
+# fh6 attribution: the Chaski condition a PR event's job is recorded under.
+# Only conditions listed here are attributed; other PR jobs keep no source.
+RECRUIT_SOURCES = {("task", "ci-red"): "chaski:pr-ci-red"}
+MAIN_RED_SOURCE = "chaski:main-red"
+RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
+
+
+def recruit_source(ev: dict) -> str | None:
+    """`chaski:<condition>` for an event the fh6 contract attributes, else None.
+    A main-red event recruits its fix job under `chaski:main-red`; thread events
+    and other PR jobs carry no source."""
+    if is_thread(ev):
+        return None
+    if is_main_red(ev):
+        return MAIN_RED_SOURCE
+    return RECRUIT_SOURCES.get((ev.get("job"), ev.get("reason")))
+
+
+# The refusal detail of an event whose PR names no work item, in the job
+# ledger or the PR. It stays pending (no job, no minted item); the drain counts
+# these per repository and reports each repository's count once a day.
+ITEMLESS = "no work item named in the PR; a job must report on an item"
+
+
+def ledger_item(ev: dict, records: list[dict]) -> str | None:
+    """The item of the newest job record that worked this PR: the same repo,
+    PR and forge, or (GitHub) a result that published the PR's URL. None when
+    no job record knows the PR. The item stays private: it is never written to
+    the forge."""
+    forge = ev.get("forge", "github")
+    url = re.compile(r"github\.com/" + re.escape(ev["repo"]) + r"/pull/" + str(int(ev["pr"])) + r"(?![0-9])")
+    best = None
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        item = rec.get("item")
+        if not isinstance(item, str) or not _ITEM.fullmatch(item):
+            continue
+        try:
+            same = (rec.get("repo") == ev["repo"] and rec.get("forge", "github") == forge
+                    and rec.get("pr") not in (None, "None") and int(rec["pr"]) == int(ev["pr"]))
+        except (TypeError, ValueError):
+            same = False
+        if not same and forge == "github":
+            result = rec.get("result")
+            same = bool(result) and bool(url.search(json.dumps(result)))
+        if not same:
+            continue
+        try:
+            at = float(rec.get("spawned_at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if best is None or at >= best[0]:
+            best = (at, item)
+    return best[1] if best else None
+
 
 def event_id(repo: str, pr: int, head: str, job: str) -> str:
     """The contract's id: sha256 of `repo|pr|head|job`. One event per tuple ever;
@@ -133,6 +189,64 @@ def _parse_main_red(ev: dict) -> dict:
     return dict(event_id=eid, producer_event_id=want, repo=repo, branch=branch,
                 head=head, job="task", pr=None, item=item, reason="main-red",
                 failing=failing, red_at=ev.get("red_at"), observed_at=ev.get("observed_at"))
+
+
+# Chaski's ready_work adapter (aegis-fh6.1): one event per ready item revision in
+# a focus epic. A hint only: cli re-checks live state (recruit.ready_work_check)
+# before one task spawn. A new item revision is a new event.
+READY_WORK = "ready-work"
+
+
+def is_ready_work(ev: dict) -> bool:
+    return ev.get("reason") in (READY_WORK, "stale-blocker")
+
+
+def ready_work_id(item: str, revision: int) -> str:
+    """The producer's id: sha256 of `chaski.ready-work/v1\n<item>|<revision>|task`."""
+    return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
+
+
+def ready_work_wire(ev: dict) -> dict:
+    return {**ev, "event_id": ev["producer_event_id"]}
+
+
+def _parse_ready_work(ev: dict) -> dict:
+    item, revision, repo = ev.get("item"), ev.get("revision"), ev.get("repo")
+    if "repo" not in ev:
+        raise ValueError("ready-work repo is required (OWNER/NAME or null)")
+    if not isinstance(item, str) or not _ITEM.fullmatch(item):
+        raise ValueError("ready-work item is invalid")
+    if isinstance(revision, bool) or not isinstance(revision, int) or not 0 <= revision < 2**53:
+        raise ValueError("ready-work revision must be a non-negative integer")
+    if repo is not None and (not isinstance(repo, str) or not _REPO.fullmatch(repo)
+                             or any(x in (".", "..") or x.startswith("-") for x in repo.split("/"))):
+        raise ValueError("ready-work repo is not OWNER/NAME or null")
+    if ev.get("job") != "task" or "pr" not in ev or ev["pr"] is not None:
+        raise ValueError("ready-work requires a task job and null pr")
+    stamp = ev.get("observed_at")
+    try:
+        if not isinstance(stamp, str) or len(stamp) > 40 or datetime.fromisoformat(
+                stamp.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError()
+    except ValueError:
+        raise ValueError("ready-work observed_at must be a timezone timestamp") from None
+    reason = ev["reason"]
+    extra = {}
+    if reason == "stale-blocker":
+        dependent = ev.get("dependent")
+        if not isinstance(dependent, str) or not _ITEM.fullmatch(dependent) or dependent == item or revision < 1:
+            raise ValueError("invalid stale-blocker witness or revision")
+        extra["dependent"] = dependent
+        want = hashlib.sha256(f"chaski.stale-blocker/v1\n{item}|{revision}|task".encode()).hexdigest()
+    else:
+        want = ready_work_id(item, revision)
+    if ev.get("event_id") != want:
+        raise ValueError("invalid task event_id for condition, item and revision")
+    # A consumer namespace, as for main-red: the producer id cannot settle a PR event.
+    eid = hashlib.sha256((f"st.{reason}/v1\n" + want).encode()).hexdigest()
+    return dict(event_id=eid, producer_event_id=want, repo=repo, pr=None, head=None,
+                job="task", item=item, revision=revision, reason=reason,
+                observed_at=stamp, **extra)
 
 
 # The pinned watch producer projects only action, not its activity-key envelope.
@@ -230,6 +344,8 @@ def parse(line: str) -> dict:
         return _parse_main_red(ev)
     if is_thread(ev):
         return _parse_thread(ev)
+    if is_ready_work(ev):
+        return _parse_ready_work(ev)
     forge = ev.get("forge", "github")
     if forge not in ("github", "forgejo"):
         raise ValueError("unknown forge")
@@ -549,6 +665,10 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
         rec["forge"] = ev["forge"]
     if is_main_red(ev):
         rec["branch"] = ev["branch"]
+    if is_ready_work(ev):
+        rec["revision"] = ev["revision"]
+        if ev["reason"] == "stale-blocker":
+            rec.update(reason=ev["reason"], dependent=ev["dependent"], request_id=ev["producer_event_id"])
     if ev.get("failing"):
         rec["failing"] = ev["failing"]
     if detail:

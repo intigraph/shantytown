@@ -76,8 +76,43 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
                            'blocker_kind', 'closed_at', 'close_reason')
 
 
+# Work-item fields whose `sd create` flag is not the field name: sd spells the
+# close reason `--reason` and the due time `--due`. An unknown flag is a clap
+# parse error (exit 2), so every create carrying it fails before any write.
+SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
+
+
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
+    _supports_closed_children = True
+
+    def terminal_read(self, item_id):
+        return self.stranded_read(item_id)
+
+    def terminal_unleased(self, item_id):
+        # Local job records cannot prove absence of a lease on another host.
+        # Keep repair fenced until the native backend exposes that predicate.
+        return False
+
+    def terminal_restore(self, prepared):
+        row = prepared['before']
+        if (not isinstance(row.get('assignee'), str)
+                or not row['assignee'].startswith('eph-')
+                or type(row.get('revision')) is not int):
+            raise ValueError('terminal ownership CAS precondition unknown')
+        self.update(row['id'], assignee=prepared['owner'],
+                    if_revision=row['revision'], transition_comment=prepared['comment'])
+
+    def terminal_landed(self, prepared, current):
+        row = prepared['before']
+        preserved = (set(GOVERNED_RELEASE_FIELDS) | {'agent_context'}) & set(row)
+        return (current.get('id') == row['id']
+                and current.get('assignee') == prepared['owner']
+                and type(current.get('revision')) is int
+                and current['revision'] == row['revision'] + 1
+                and all(current.get(key) == row[key] for key in preserved)
+                and any(isinstance(c, dict) and c.get('text') == prepared['comment']
+                        for c in current.get('comments', [])))
 
     def _read_tx(self, result) -> int | None:
         """Best-effort source cut from THIS SDK reply, not a separate watermark.
@@ -86,7 +121,7 @@ class SdTracker(BrTracker):
         transports, cached stdout, changed formats and ambiguous replies remain
         UNKNOWN. It annotates observation only; admission never consults it.
         """
-        text = result.stderr
+        text = getattr(result, "stderr", None)
         if not isinstance(text, str) or len(text) > 8192:
             return None
         values = []
@@ -139,7 +174,7 @@ class SdTracker(BrTracker):
         args = ["create", title, "--json"]
         for key, value in fields.items():
             if value is not None:
-                flag = "due" if key == "due_at" else key.replace("_", "-")
+                flag = SD_CREATE_FLAGS.get(key, key.replace("_", "-"))
                 args.append(f"--{flag}={value}")
         args.extend(f"--new-despite={item}" for item in (overrides or []))
         result = self._bd(*args)
@@ -1251,9 +1286,13 @@ class SdTracker(BrTracker):
                         raise ValueError("listing returned no issue array")
                     if payload.get("has_more") is not False or payload.get("total") != len(candidates):
                         raise ValueError("owner listing did not prove completeness")
+                    source_tx = self._read_tx(result)
                     for row in candidates:
                         if not isinstance(row, dict) or not row.get("id"):
                             raise ValueError("listing returned an invalid issue")
+                        # Only the list transport can date this observation.
+                        if source_tx is not None or "tx" in row:
+                            row = dict(row, tx=source_tx)
                         rows[row["id"]] = row
                 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                     # Once completeness is lost, more prefix/owner reads only amplify

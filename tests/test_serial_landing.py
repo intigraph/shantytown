@@ -130,7 +130,7 @@ def test_waiting_head_does_not_reenter_drain_without_manual_go(store, tmp_path, 
     path = tmp_path / 'events.jsonl'
     path.write_text('')
     monkeypatch.setattr(cli, '_gh_json', lambda _: [])
-    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda _: '')
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda _, **kw: '')
     monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a: pytest.fail('manual go required'))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert not launched
@@ -202,7 +202,7 @@ def test_waiting_event_is_settled_without_retry(store, tmp_path, monkeypatch):
     path = tmp_path / 'events.jsonl'
     path.write_text(json.dumps(ev)+'\n')
     monkeypatch.setattr(cli, '_gh_json', lambda _: [])
-    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda _: '')
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda _, **kw: '')
     calls = []
     monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a: calls.append(a) or
                         ('approved-waiting', 'manual go required'))

@@ -39,4 +39,29 @@ REVIEW = {
         {"step": "fail", "from": "approved", "to": "failed"},
     ],
 }
-DEFINITIONS = {d["name"]: d for d in (TASK, REVIEW)}
+#: The per-PR lifecycle (shantytown.code_change). Same content as the published
+#: registry definition, so a compatibility-mode run folds on the same edges.
+CODE_CHANGE = {
+    "name": "st-code-change-v1",
+    "version": "1",
+    "initial": "authored",
+    "terminal": ["verified", "rejected"],
+    "parameters": {"change": "https://w3id.org/intigraph/quechua/ns#PullRequest", "repo": "https://w3id.org/intigraph/quechua/ns#GitRepo", "item": "https://w3id.org/intigraph/quechua/ns#WorkItem"},
+    "policy_query": {"name": "repo_review_mode", "params": {"repo": "run.repo"}, "unknown": "refuse"},
+    "transitions": [
+        {"step": "open-pr", "from": "authored", "to": "pr-open"},
+        {"step": "ci-passed", "from": "pr-open", "to": "ci-green"},
+        {"step": "classify-risk", "from": "ci-green", "to": "risk-classified"},
+        {"step": "require-review", "from": "risk-classified", "to": "review-required"},
+        {"step": "no-review", "from": "risk-classified", "to": "no-review"},
+        {"step": "review", "from": "review-required", "to": "reviewed"},
+        {"step": "approve", "from": "reviewed", "to": "enqueued"},
+        {"step": "modify", "from": "reviewed", "to": "ci-green"},
+        {"step": "reject", "from": "reviewed", "to": "rejected"},
+        {"step": "enqueue", "from": "no-review", "to": "enqueued"},
+        {"step": "merge", "from": "enqueued", "to": "merged"},
+        {"step": "deploy", "from": "merged", "to": "deployed"},
+        {"step": "verify", "from": "deployed", "to": "verified"},
+    ],
+}
+DEFINITIONS = {d["name"]: d for d in (TASK, REVIEW, CODE_CHANGE)}

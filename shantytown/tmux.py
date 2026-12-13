@@ -114,6 +114,26 @@ _CODEX_DEADLINE_S = 25
 _CODEX_OBSERVE_POLLS = 80
 
 
+_STARTUP_MARKER = re.compile(r'ST-STARTUP-(?:INBOX|ANCHOR)-COMPLETE:\S+')
+
+
+def _codex_launch_body(pane: str, text: str) -> bool:
+    """Whether this send is a launch body that needs framing and a settled paste.
+
+    Ephemeral panes were the only launches framed, so a relaunched crew Codex
+    on 0.177.x took its multi-kilobyte startup body as an unframed burst: the
+    Enter that followed joined Codex's paste heuristic and the prompt sat
+    typed and unsubmitted in the composer. Crew startup bodies are recognised
+    by the attributed sender and the completion marker launch delivery ends
+    them with; an ordinary message never carries both.
+    """
+    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane):
+        return True
+    last = text.rstrip('\n').rsplit('\n', 1)[-1]
+    return (text.startswith('[from st startup] ')
+            and bool(_STARTUP_MARKER.fullmatch(last)))
+
+
 def _codex_submission_busy(screen: str) -> bool:
     from . import triage
     if triage.mid_flight(screen):
@@ -969,8 +989,7 @@ class Tmux:
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
         trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
-        bracketed = codex and submit and bool(
-            re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+        bracketed = codex and submit and _codex_launch_body(pane, text)
         if bracketed:
             # Unframed startup writes can still be draining after the composer
             # looks stable: Enter then joins Codex's heuristic paste burst and
@@ -1002,7 +1021,7 @@ class Tmux:
             # of a submit. Read the settled chrome before choosing its key.
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
-            launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+            launch = _codex_launch_body(pane, text)
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):

@@ -51,13 +51,15 @@ raw = Path(os.environ.get("ST_HISTORY_DIR", str(Path.home() / "gt/shantytown/.sh
 try:
     raw.mkdir(parents=True, exist_ok=True)
     raw.chmod(0o700)
-    # Log diagnostics outside the harness's pipes; raw history is owner-only.
-    fd = os.open(raw / "worker.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "ab") as log:
-        subprocess.Popen([sys.argv[1], "--worker"], stdin=subprocess.DEVNULL,
-                         stdout=log, stderr=log, start_new_session=True,
-                         close_fds=True)
+    # A pipe-draining supervisor bounds diagnostics while the capture runs.
+    # Direct O_APPEND descriptors left worker.log growing without a limit.
+    helper = Path(sys.argv[1]).resolve().with_name('history_worker.py')
+    if not helper.is_file():
+        raise OSError('history worker helper missing')
+    subprocess.Popen([sys.executable, str(helper), str(raw), sys.argv[1]],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True,
+                     close_fds=True)
 except OSError as exc:
     print(f"st-history: worker launch failed: {exc}", file=sys.stderr)
     sys.exit(1)

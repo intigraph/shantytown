@@ -98,8 +98,8 @@ def test_a_regular_file_in_place_of_a_dir_refuses(tmp_path):
         eph.make_job_tool_dirs(rec["workspace"], eph.codex_job_tool_env(rec).values())
 
 
-@pytest.mark.parametrize("workspace_result", ["removed", "kept (holds work)"])
-def test_short_tmpdir_binds_socket_and_follows_workspace_teardown(tmp_path, monkeypatch, workspace_result):
+@pytest.mark.parametrize("workspace_result", ["removed", "kept (holds work)", "kept (cleanup uncertain)"])
+def test_short_tmpdir_binds_socket_and_is_independent_of_workspace_teardown(tmp_path, monkeypatch, workspace_result):
     import socket
     rec = _rec(tmp_path)
     rec.update(state=eph.LIVE)
@@ -111,9 +111,10 @@ def test_short_tmpdir_binds_socket_and_follows_workspace_teardown(tmp_path, monk
     eph.write(tmp_path, rec)
     monkeypatch.setattr(eph, "_try_remove_workspace", lambda *a, **kw: workspace_result)
     eph.teardown(tmp_path, rec["name"], kill_session=lambda _: None)
-    assert path.exists() == (workspace_result != "removed")
-    if path.exists():
-        assert eph.read(tmp_path, rec["name"])["tmpdir_teardown"] == "kept (workspace retained)"
+    assert not path.exists()
+    done = eph.read(tmp_path, rec["name"])
+    assert done["workspace_teardown"] == workspace_result
+    assert done["tmpdir_teardown"] == "removed"
 
 
 def test_short_tmpdir_is_a_writable_root(tmp_path):
@@ -140,6 +141,33 @@ def test_short_tmpdir_collision_refuses_launch(tmp_path, monkeypatch, collision)
         with pytest.raises(eph.Refused):
             eph.write_codex_job_sandbox(rec, tmp_path / "daemon", unattended=False,
                                         cache_home=tmp_path / "cache")
+    finally:
+        if path.is_symlink():
+            path.unlink()
+        else:
+            path.rmdir()
+
+
+@pytest.mark.parametrize("collision", ["symlink", "mode"])
+def test_retained_workspace_does_not_bypass_tmpdir_identity_checks(tmp_path, monkeypatch, collision):
+    rec = _rec(tmp_path, state=eph.LIVE)
+    path = eph.job_tmpdir(rec)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "keep"
+    marker.write_text("external data")
+    if collision == "symlink":
+        path.symlink_to(outside, target_is_directory=True)
+    else:
+        path.mkdir(mode=0o755)
+        path.chmod(0o755)
+    eph.write(tmp_path, rec)
+    monkeypatch.setattr(eph, "_try_remove_workspace", lambda *a, **kw: "kept (holds work)")
+    try:
+        done = eph.teardown(tmp_path, rec["name"], kill_session=lambda _: None)
+        assert done["tmpdir_teardown"] == "kept (TMPDIR identity uncertain)"
+        assert marker.read_text() == "external data"
+        assert (path.is_symlink() if collision == "symlink" else path.is_dir())
     finally:
         if path.is_symlink():
             path.unlink()

@@ -1859,6 +1859,9 @@ def build_parser() -> argparse.ArgumentParser:
     hy.add_argument("paths", nargs="*", type=Path)
     hy.add_argument("--roots", action="store_true", help="scan configured roots and agent workspaces")
     hy.add_argument("--json", action="store_true")
+    hy.add_argument("--storage", nargs=argparse.REMAINDER, metavar="scan|register ...",
+                    help="fleet storage lifecycle: `scan` (dry-run report by owner) or "
+                         "`register PATH --owner --kind [--ttl-hours] [--hold]`")
 
     an = sub.add_parser("anchor", help="who am I, what's on my plate")
     an.add_argument("me", nargs="?", help="defaults to $SHANTY_AGENT")
@@ -2162,6 +2165,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mode.add_argument("--list", action="store_true", help="live and recent jobs, and the queue")
     sp_mode.add_argument("--drain", action="store_true",
                          help="launch queued tickets into free slots (the job end paths run this)")
+    sp_mode.add_argument("--recruit", action="store_true",
+                         help="fill free pool slots from ranked ready work as queued task "
+                              "tickets ([ephemeral] recruit); job ends and drains run this")
+    sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
+                    help="with --recruit: the ready-work event that triggered it, recorded "
+                         "as the trigger")
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
@@ -2506,7 +2515,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("-n", "--dry-run", action="store_true", help="read inputs only, no Jev or writes")
 
     jb = leaf("jobs", help="declared jobs, from Quipu ([jobs] graph) — job files are "
-                           "deprecated: new | list | check [name] | run <name> | history [name]")
+                           "deprecated: new | declare | list | check [name] | run <name> | history [name]")
     jb.add_argument("--graph", help="read declarations from this explicit Quipu graph "
                     "(default: [jobs] graph in shantytown.toml); list/check only until "
                     "the signed execution lane is enabled")
@@ -2535,6 +2544,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="declare it disabled (visible, never fired)")
     jb_new.add_argument("-n", "--dry-run", action="store_true",
                         help="print the declaration only; write nothing")
+    jb_decl = jb_sub.add_parser(
+        "declare", help="write ONE Chaski quipu:ScheduledJob node (enabled false), "
+                        "read it back and print the job_digest to pin")
+    jb_decl.add_argument("name")
+    jb_decl.add_argument("--graph", dest="declare_graph", required=True, metavar="IRI",
+                         help="the named graph Chaski's scheduled-jobs config reads")
+    jb_decl.add_argument("--owner", required=True)
+    decl_when = jb_decl.add_mutually_exclusive_group(required=True)
+    decl_when.add_argument("--every", metavar="ISO_DURATION",
+                           help="repeat period, e.g. P7D or PT6H (no months; >= 60s)")
+    decl_when.add_argument("--deadline", metavar="TIMESTAMP",
+                           help="fire once at this ISO 8601 time")
+    jb_decl.add_argument("--start", metavar="TIMESTAMP",
+                         help="first due time --every repeats from (required with --every)")
+    jb_decl.add_argument("--tz", required=True, help="IANA timezone (required)")
+    jb_decl.add_argument("--workflow", required=True, metavar="NAME@VERSION")
+    jb_decl.add_argument("--digest", required=True, help="the workflow's SHA-256")
+    jb_decl.add_argument("--host", required=True, help="host scope Chaski must match")
+    jb_decl.add_argument("--grace", type=int, metavar="SECONDS",
+                         help="lateness allowed before a due time is stale (Chaski default 900)")
+    jb_decl.add_argument("--focus", metavar="IRI")
+    jb_decl.add_argument("--param", action="append", default=[], metavar="NAME=IRI")
+    jb_decl.add_argument("--shadow", action="store_true",
+                         help="declare shadow true: Chaski records would-start firings only")
+    jb_decl.add_argument("-n", "--dry-run", action="store_true",
+                         help="print the node and digest; write nothing")
     jb_sub.add_parser("list", help="every job: trigger, next due, last result")
     jb_check = jb_sub.add_parser(
         "check", help="would it fire NOW, and why — reads events, writes nothing")
@@ -3234,7 +3269,7 @@ def _main(a, argv: list[str] | None = None) -> int:
 def _run_command(a) -> int:
     if a.cmd == "hygiene":
         from .hygiene import command
-        return command(a, _registry(a) if not a.paths else None)
+        return command(a, _registry(a) if not a.paths and a.storage is None else None)
     if a.cmd == "memory":
         from .memory_cli import command
         return command(a)
@@ -4129,7 +4164,37 @@ def _lifecycle_api(rec):
     return api(rec, _gh_json)
 
 
-def _request_forge(req, policy=None):
+def _spawn_forge_files(cfg):
+    return [row for row in cfg.credentials
+            if row['name'] == 'SHANTY_FORGE_TOKEN_FILE' and row['deliver'] == 'file'
+            and 'jobs' in row['to']] if cfg else []
+
+
+def _spawn_api(rec, cfg):
+    """A queue controller runs before the job has its private credential files."""
+    from . import credentials, forge_lifecycle
+    from tempfile import TemporaryDirectory
+
+    rows = _spawn_forge_files(cfg) if rec.get('forge') == 'forgejo' else []
+    if not rows:
+        return _lifecycle_api(rec)
+
+    def read(path):
+        # Never resolve unrelated job secrets or export a token to the controller.
+        # Keep the file alive through the request, including lazy authentication.
+        payloads = credentials.resolve_rows(rows, 'jobs')
+        with TemporaryDirectory(prefix='shantytown-credentials-') as home:
+            # Only the deployment may select the destination for its credential.
+            env = {key: value for key, value in cfg.env.items()
+                   if key in ('SHANTY_FORGE_URL', 'SHANTY_FORGEJO_URL',
+                              'SHANTY_FORGE_HOST_ALIASES', 'SHANTY_FORGEJO_HOST_ALIASES')}
+            env.update(credentials.materialize(payloads, home))
+            return forge_lifecycle.api(rec, _gh_json, environ=env)(path)
+
+    return read
+
+
+def _request_forge(req, policy=None, *, cfg=None):
     from .ephemeral import Refused
     configured = (policy.forge_by_repo if policy else {}).get(req.repo)
     if req.forge not in ('github', 'forgejo') or configured is not None and configured not in ('github', 'forgejo'):
@@ -4154,11 +4219,12 @@ def _request_forge(req, policy=None):
         from .ephemeral import Refused, _REPO
         from .pr_preflight import ForgejoError, Refused as ForgeRefused, canonical_identity
         from .task_publication import binding_read_failure
-        if forge_value("URL", os.environ) and _REPO.fullmatch(req.repo):
+        declared_url = _spawn_forge_files(cfg) and forge_value("URL", cfg.env)
+        if (declared_url or forge_value("URL", os.environ)) and _REPO.fullmatch(req.repo):
             # A repo-only launch has no origin to distinguish the two forges.
             # Only a confirmed missing repository permits the GitHub fallback.
             try:
-                canonical_identity(_lifecycle_api({"forge": "forgejo"}), req.repo)
+                canonical_identity(_spawn_api({"forge": "forgejo"}, cfg), req.repo)
             except ForgejoError as error:
                 if error.status != 404:
                     raise Refused(binding_read_failure(error)) from error
@@ -4171,7 +4237,7 @@ def _request_forge(req, policy=None):
     return "github" if remote else req.forge
 
 
-def _spawn_drop_landed_resume(rec):
+def _spawn_drop_landed_resume(rec, *, cfg=None):
     """Forget a resumed draft PR that is no longer open, so the job starts fresh.
 
     task_checkpoint.resume() adopts the latest earlier job's published PR for
@@ -4185,7 +4251,7 @@ def _spawn_drop_landed_resume(rec):
     if not rec.get('resumed_from'):
         return
     try:
-        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     if (isinstance(info, dict) and info.get('number') == rec['pr']
@@ -4194,11 +4260,11 @@ def _spawn_drop_landed_resume(rec):
                                  'reason': 'merged' if info.get('merged') else 'closed'}
 
 
-def _spawn_task_publication_binding(rec):
+def _spawn_task_publication_binding(rec, *, cfg=None):
     from .task_publication import pr_binding, binding_read_failure
     from .ephemeral import Refused
     try:
-        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     binding = pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
@@ -4221,13 +4287,23 @@ def _spawn_verdict_approval(a, repo, pr, node_id, head, *, quipu=None) -> dict |
     policy, _cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph or not node_id:
         return None
+    quipu = quipu or _spawn_quipu(a)
+    signers = gv.trusted_signers()
     try:
-        return gv.approval(quipu or _spawn_quipu(a), repo=repo, pr=pr, node_id=node_id,
-                           head=head, graph=policy.verdict_graph,
-                           signers=gv.trusted_signers())
+        state = gv.approval(quipu, repo=repo, pr=pr, node_id=node_id,
+                            head=head, graph=policy.verdict_graph, signers=signers)
     except gv.VerdictError as exc:
         print(f"  verdict source unreadable ({exc}); counts as no approval", file=sys.stderr)
         return None
+    # A signed REQUEST CHANGES on an older head still stands.
+    try:
+        state["history"] = gv.history(quipu, repo=repo, pr=pr, node_id=node_id,
+                                      graph=policy.verdict_graph, signers=signers,
+                                      current=head, current_state=state)
+    except gv.VerdictError as exc:
+        print(f"  verdict history unreadable ({exc}); counts as no approval", file=sys.stderr)
+        return None
+    return state
 
 
 def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None, now=None):
@@ -4313,7 +4389,7 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
-def _spawn_base_ci(req):
+def _spawn_base_ci(req, *, cfg=None):
     """(branch, head, failing check names) for the repo's default branch, or None.
 
     One bounded forge read. Any failure is UNKNOWN and the spawn proceeds as
@@ -4321,7 +4397,7 @@ def _spawn_base_ci(req):
     from . import ci_red_notify
     from .ephemeral import _SHA
     try:
-        api = _lifecycle_api({"forge": req.forge})
+        api = _spawn_api({"forge": req.forge}, cfg)
         info = api(f"repos/{req.repo}") or {}
         branch = info.get("default_branch") or ""
         if not branch:
@@ -4354,7 +4430,7 @@ def _spawn_item_context(a, item) -> str:
         return ""
 
 
-def _spawn_adopt_task_pr(a, req, brief):
+def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     """Only complete item/comment reads can establish a unique implicit PR."""
     from dataclasses import replace
     from .task_publication import linked_pr
@@ -4381,7 +4457,7 @@ def _spawn_adopt_task_pr(a, req, brief):
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
     host = remote[0] if remote else "github.com"
-    number = linked_pr(req.repo, texts, gh=_lifecycle_api({"forge": req.forge}), host=host)
+    number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host)
     if number is None:
         return req, None
     return replace(req, pr=number), {"source": "item-description-comments-brief", "pr": number,
@@ -4524,6 +4600,43 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     return state, receipt
 
 
+def _spawn_code_change_review(a, job, verdict, head, landing, reason, *, reader=None,
+                              gh=None, signer=None):
+    """Sign the review job's steps on the PR's code-change run. Never raises.
+
+    The classification reads the repo's review mode itself so an unreadable
+    policy stays UNKNOWN here (and refuses the classification) rather than
+    collapsing into "non-author" the way the merge gate's fail-closed read does.
+    """
+    from . import code_change, job_runs
+    from . import ephemeral as eph
+    try:
+        signer = signer or job_runs.signer_for(job)
+        if signer is None:
+            return None                 # runs off: no reads, no record
+        from .crew_rules import named_rows
+        from .query_identity import declared_read_operation
+        try:
+            with declared_read_operation("review-policy"):
+                rows = (reader or named_rows)(Path(a.root), eph.REVIEW_MODE_QUERY,
+                                              {"repo": job["repo"]}, limit=8, timeout=5)
+            mode = eph.review_mode_from_rows(rows)
+        except Exception:  # noqa: BLE001 - unreadable is UNKNOWN, never a mode
+            mode = None
+        ci_seen = job.get("forge") == "forgejo" and landing == "merged"
+        if not ci_seen and job.get("forge") != "forgejo" and head and head == job.get("head"):
+            try:
+                checks = (gh or _gh_json)(f"repos/{job['repo']}/commits/{head}/check-runs"
+                                          "?per_page=100").get("check_runs")
+                ci_seen = code_change.ci_green(checks)
+            except Exception:  # noqa: BLE001 - unread CI is simply not observed green
+                ci_seen = False
+        return code_change.reviewed(a.root, job, mode, verdict, outcome=landing,
+                                    ci_seen=ci_seen, reason=reason, signer=signer)
+    except Exception:  # noqa: BLE001 - recording never costs the job its report
+        return None
+
+
 def _spawn_merge(a, me, *, gh=_gh_json, run=None, quipu=None, review_reader=None,
                  sleep=None) -> int:
     from . import ephemeral as eph, queue_jump
@@ -4560,6 +4673,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     head = a.head or ""
     info = gh(f"repos/{repo}/pulls/{pr}")
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    comments = eph.pr_comments(gh, repo, pr)
     sha = (info.get("head") or {}).get("sha") or ""
     checks = (gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
               if sha else [])
@@ -4581,7 +4695,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
                              review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
-                             release_files=release_files, release_bots=cfg.ephemeral.release_bots)
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots,
+                             comments=comments)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
         raise eph.Refused(why)
@@ -4594,6 +4709,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     # state and never re-run the merge (aegis-1jtb).
     verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, attempts=1)
     if verdict in ("merged", "enqueued"):
+        from . import code_change
+        code_change.landed(a.root, rec, verdict, ci_seen=True)
         print(f"  {line}; already {verdict} before this job merged; "
               f"now report --verdict {verdict}")
         return OK
@@ -4624,6 +4741,9 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     verdict, line = _spawn_merge_outcome(repo, pr, head, run=run, sleep=sleep, strict_head=jumped)
     if verdict == "blocked":
         raise eph.Refused(line + "; report --verdict blocked with this state")
+    # The gate above proved complete green checks at this exact head.
+    from . import code_change
+    code_change.landed(a.root, rec, verdict, ci_seen=True)
     if note:
         line += '; ' + note
     print(f"  {line}; now report --verdict {verdict}")
@@ -4712,7 +4832,10 @@ def _spawn_governor_refusal(a, card) -> str:
                 verdict, item, policy=getattr(cfg.governor, "dream", dream_admission.Policy()),
                 label=cfg.dream.class_label,
                 cycles=dream_admission.cycle_membership(state, _tracker(a), getattr(item, "assignee", None)),
-                live_jobs=dream_admission.fleet_jobs(a, cfg, ephemeral.live(a.root)),
+                live_jobs=dream_admission.fleet_jobs(a, cfg, [
+                    job for job in ephemeral.live(a.root)
+                    # This spawn's own reservation is not another job (aegis-wye3.2).
+                    if rec is None or job.get("name") != rec.get("name")]),
                 lane=getattr(item, "assignee", None))
             state.count_admission(not refusal)
             if refusal:
@@ -4801,23 +4924,26 @@ def _spawn_item_comment(a):
         receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
-        if type(receipt) is int:
-            return receipt
-        from .work_item import _comment_body
-        rows = _comments(tracker, item_id)
-        return next(index for index, row in enumerate(rows, 1)
-                    if _comment_body(row) == body)
     return comment
 
 
 def _spawn_result_evidence(a):
-    from .job_evidence import comment_parts
+    from .work_item import exact
 
     def create(rec, body):
-        comment = _spawn_item_comment(a)
-        references = [str(comment(rec['item'], part)) for part in comment_parts(body)]
-        span = references[0] if len(references) == 1 else f'{references[0]}–{references[-1]}'
-        return f"{rec['item']} comments {span}"
+        tracker = _tracker(a)
+        # Some adapters silently ignore status on create, leaving work in triage.
+        if not getattr(tracker, '_supports_closed_children', False):
+            raise RuntimeError('tracker cannot create closed evidence children')
+        exact(tracker, rec['item'])
+        child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                               parent=rec['item'], description=body, status='closed',
+                               close_reason='Completed run evidence')
+        observed = exact(tracker, child.id)
+        if (child.id == rec['item'] or observed.status != 'closed'
+                or observed.description != body):
+            raise RuntimeError('report evidence readback unproven')
+        return child.id
     return create
 
 
@@ -4897,6 +5023,27 @@ def _spawn_keep_pane(a, panes, session, name):
     return path
 
 
+def _spawn_release_assignee(a, rec):
+    """aegis-dj67: an ended job must not keep its item. Clear the assignee only
+    when it still names this job, with a revision guard; never touch status.
+    Returns a problem line, or None. A failed read or write is reported, not raised:
+    an orphan assignee only costs recruitment, and the next sweep can see it."""
+    item, name = (rec or {}).get("item"), (rec or {}).get("name")
+    if not item or not name:
+        return None
+    try:
+        tracker = _tracker(a)
+        current = tracker.get(item)
+        if current is None or (getattr(current, "assignee", None) or "").strip() != name:
+            return None
+        tracker.update(item, assignee="", if_revision=current.revision)
+        if (getattr(tracker.get(item), "assignee", None) or "").strip() == name:
+            return f"{item}: assignee {name} release unproven"
+    except Exception as error:  # noqa: BLE001 - reported, never fatal to the ending
+        return f"{item}: assignee {name} release UNKNOWN ({type(error).__name__})"
+    return None
+
+
 def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
@@ -4928,7 +5075,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
         schedule(name)
         current = eph.read(a.root, name) or rec
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
-        return current, [lane] if lane else []
+        released = _spawn_release_assignee(a, current)
+        return current, [p for p in (lane, released) if p]
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
         from . import job_exit
         diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
@@ -4947,6 +5095,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
+    if released := _spawn_release_assignee(a, rec):
+        problems = [*problems, released]
     if drain and not detached:
         eph.account_slot_released(a.root)
     # A synchronous teardown has rewritten the ledger; hand back what it says.
@@ -5037,6 +5187,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return _spawn_pool(a, cfg, None)
         if a.drain:
             return _spawn_drain(a, policy)
+        if getattr(a, "recruit", False):
+            actor = _spawn_actor(require_verified=policy.require_verified_identity)
+            inside = _spawn_inside(a, principal=actor)
+            eph.authority(inside or actor, role_of,
+                          require_verified=policy.require_verified_identity, admit=eph.JOB_MANAGERS)
+            return _spawn_recruit(a, policy, cfg)
         if getattr(a, "drain_events", None) is not None:
             return _spawn_drain_events(a)
         if getattr(a, "approve_workflow", None):
@@ -5059,6 +5215,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # A drained ticket launches as its requester, who passed authority
             # when it was queued; plan() checks that authority again below.
             actor = None if ticket["requester"] == "operator" else ticket["requester"]
+            from .recruit import REQUESTER as pool_requester
+            if ticket["requester"] == pool_requester:
+                # The pool recruits on the administrator's standing behalf: the
+                # admission it passes at launch is the administrator's.
+                actor, _ = _spawn_administrator(files, cfg)
             inside = None
         else:
             actor = _spawn_actor(require_verified=policy.require_verified_identity)
@@ -5142,6 +5303,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if note or problem:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
+            landing = None
             if job.get("job") == "review" and a.verdict == "approve":
                 try:
                     if job.get("forge") == "forgejo":
@@ -5150,11 +5312,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     else:
                         _state, receipt = _spawn_auto_merge(a, job["repo"], job["pr"], a.head,
                                                              review_job=job)
+                    landing = _state
                     summary += "\n\n" + receipt
                     problem = ""  # Signature diagnostics above are advisory after admission.
                 except Exception as error:  # reporting and teardown remain mandatory
                     problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
                     summary += "\n\n" + problem
+            if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
+                _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
                                        detached=True)
             if problem:
@@ -5222,7 +5387,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # The controller ledger is read-only inside source-job sandboxes.
             # Leave acknowledgement and refusal cleanup to the supervisor.
             from .publication_receipt import submit
-            receipt = {k: v for k, v in result.items() if k not in ("metadata", "metadata_refused")}
+            receipt = {k: v for k, v in result.items() if k not in ("metadata", "metadata_refused", "redacted")}
             result["publication_record"] = submit(a.root, me, receipt, rec["workspace"])
             print(json.dumps(result))
             return OK
@@ -5329,7 +5494,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             req = eph.Request(job=old["job"], item=old["item"], harness=old["harness"],
                               repo=old.get("repo"), pr=old.get("pr"),
                               checkout=old.get("checkout"), head=old.get("head"),
-                              request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"))
+                              request_id=old.get("request_id"), track=old.get("track"), forge=old.get("forge", "github"),
+                              recruit=old.get("recruit"))
             retry_of = a.retry
         else:
             if not a.ephemeral or not a.job or not a.item:
@@ -5349,7 +5515,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                               head=head if a.job in ("task", "merge", "triage", "review") or recruiter_scope or recruitment or workflow or hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {}) else None, request_id=request_id,
                               track=getattr(a, "track", None))
             import dataclasses
-            req = dataclasses.replace(req, forge=_request_forge(req, policy))
+            req = dataclasses.replace(req, forge=_request_forge(req, policy, cfg=cfg))
             expected_forge = getattr(a, "_event_forge", (ticket or {}).get("forge", req.forge))
             if req.forge != expected_forge:
                 raise eph.Refused("event forge does not match checkout")
@@ -5365,6 +5531,29 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if workflow is not None:
             import dataclasses
             req = dataclasses.replace(req, harness='codex')
+        from .stale_blocker import SOURCE as chase_source
+        from .recruit import READY_WORK_SOURCE, REQUESTER as pool_requester
+        if (ticket is not None and ticket.get("requester") == pool_requester
+                and (ticket.get("recruit") or {}).get("source") in (READY_WORK_SOURCE, chase_source)
+                and ticket.get("request_id") and req.request_id is None):
+            # Keep the ticket's condition and request id through launch. A
+            # blocker chase uses the producer id, ready work the consumer id.
+            import dataclasses
+            req = dataclasses.replace(req, request_id=ticket["request_id"],
+                                      recruit={"requester": "chaski", "source": ticket["recruit"]["source"]})
+        pr_recruit = (getattr(a, "_event_recruit", None)
+                      or ({"recruit": ticket["recruit"], "request_id": ticket.get("request_id")}
+                          if isinstance((ticket or {}).get("recruit"), dict)
+                          and ticket["recruit"].get("requester") == "chaski"
+                          and ticket["recruit"].get("source") in pe_recruit_sources()
+                          else None))
+        if pr_recruit is not None:
+            # A Chaski PR-event job (fh6 attribution ruling): the record names
+            # requester chaski, its condition and the triggering event id. The
+            # launch requester and its authority are unchanged.
+            import dataclasses
+            req = dataclasses.replace(req, request_id=pr_recruit["request_id"],
+                                      recruit=dict(pr_recruit["recruit"]))
         main_bound = (hasattr(a, "_main_red_event") or "main_red_event" in (ticket or {})
                       or a.retry and "main_red_event" in old)
         main_event = (a._main_red_event if hasattr(a, "_main_red_event") else
@@ -5416,14 +5605,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             raise eph.Refused("merge jobs are retired; a successful review enables forge auto-merge")
         if req.job == "review" and req.forge == "forgejo":
             binding = _spawn_task_publication_binding(
-                {"forge": req.forge, "repo": req.repo, "pr": req.pr})
+                {"forge": req.forge, "repo": req.repo, "pr": req.pr}, cfg=cfg)
             if req.head and req.head != binding['head']:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _lifecycle_api({"forge": req.forge})(f"repos/{req.repo}/pulls/{req.pr}")
+            info = _spawn_api({"forge": req.forge}, cfg)(f"repos/{req.repo}/pulls/{req.pr}")
             if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
@@ -5438,16 +5627,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   + ", ".join(credential_unknown), file=sys.stderr)
         if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=lambda path: _lifecycle_api({"forge": req.forge})(path), root=a.root)
+                req, api=lambda path: _spawn_api({"forge": req.forge}, cfg)(path), root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
         despite_red_base = preflight_overrides.get("red-base")
         red_base = None
         if req.job == "task" and req.repo and not a.dry_run:
-            red_base = _spawn_base_ci(req)
+            red_base = _spawn_base_ci(req, cfg=cfg)
             if red_base is not None:
-                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base)
+                fixing = ((main_event["branch"], main_event["head"])
+                          if main_bound and main_event else None)
+                why = eph.base_ci_refusal(req.repo, *red_base, despite_red_base, fixing=fixing)
                 if why:
                     raise eph.Refused(why)
         if recruitment is not None:
@@ -5527,7 +5718,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx = _spawn_item_context(a, req.item)
         adopted_pr = None
         if not unattended:
-            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx)
+            req, adopted_pr = _spawn_adopt_task_pr(a, req, item_ctx, cfg=cfg)
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
@@ -5544,6 +5735,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         item_ctx += render_lead_comments(lead_comments(
             lambda: _tracker(a), req.item,
             [assignee, getattr(lead, "reports_to", None), admin]))
+        _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
                 workflow_supersedes = wr.refuse_duplicate(a.root, workflow)
@@ -5621,11 +5813,20 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["supersedes"] = workflow_supersedes
             if ticket is not None:
                 rec["ticket"] = ticket["id"]
+                if (ticket.get("requester") == pool_requester
+                        and (ticket.get("recruit") or {}).get("source") == chase_source):
+                    rec["recruit"] = ticket["recruit"]
+                    rec["source"] = chase_source
             if after_report:
                 rec["after_report"] = {"job": after_report, "by": actor or "operator"}
             if despite_red_base and red_base is not None and red_base[2]:
                 rec["despite_red_base"] = {"reason": despite_red_base, "by": actor or "operator",
                                            "head": red_base[1], "failing": list(red_base[2])[:20]}
+            if (not despite_red_base and main_bound and main_event and red_base is not None
+                    and red_base[2] and (red_base[0], red_base[1]) == (main_event["branch"], main_event["head"])):
+                # The red base is this job's subject, not an inherited defect.
+                rec["red_base_subject"] = {"branch": red_base[0], "head": red_base[1],
+                                           "failing": list(red_base[2])[:20]}
             if despite_blocker and req.job == "task":
                 rec["despite_blocker"] = {"reason": despite_blocker, "by": actor or "operator"}
             if despite:
@@ -5652,6 +5853,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 delta = (rec["spawned_at"] - datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()) if stamp else None
                 rec["event_to_spawn_s"] = round(delta, 3) if delta is not None and delta >= 0 else None
             rec["item_context"] = item_ctx
+            from .terminal_reconciliation import capture
+            rec['item_ownership'] = capture(getattr(a, '_spawn_item_snapshot', None))
             if thread_action is not None:
                 rec["external_thread"] = pe.thread_wire(thread_action)
             rec["quipu_context"] = graph_ctx
@@ -5663,153 +5866,173 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             a._spawn_candidate_record = rec
-            governor_refusal = _spawn_governor_refusal(a, probe)
-            # Only a measured exclusion can be deliberately overridden. Account
-            # identity, UNKNOWN accounting and capacity waits keep their gates.
-            if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
-                    and "governor" in preflight_overrides):
-                rec["governor_preflight_refusal"] = str(governor_refusal)
-                governor_refusal = ""
-            if refusal := governor_refusal:
-                if isinstance(refusal, spawn_preflight.GovernorExclusion):
-                    raise eph.Refused(str(refusal) + "; --despite-governor REASON")
-                from .fleet_governor import CapacityWait
-                if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
-                        and recruiter_scope is None and recruitment is None and workflow is None):
+            # aegis-wye3.2: reserve under the lock, then release it. The LAUNCHING
+            # record counts toward the cap and the duplicate checks of every other
+            # spawn (live(), task/merge/review holders), so admission stays
+            # serialised while the slow steps below (governor, GitHub binding, git
+            # worktree, mini registration, provisioning, tracker and Quipu writes)
+            # run without it. Before, they ran inside it and queued every spawn
+            # and drain behind them: max 103 s measured 2026-12-13.
+            if not a.dry_run:
+                eph.write(a.root, rec)
+        governor_refusal = _spawn_governor_refusal(a, probe)
+        # Only a measured exclusion can be deliberately overridden. Account
+        # identity, UNKNOWN accounting and capacity waits keep their gates.
+        if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
+                and "governor" in preflight_overrides):
+            rec["governor_preflight_refusal"] = str(governor_refusal)
+            governor_refusal = ""
+        if refusal := governor_refusal:
+            if isinstance(refusal, spawn_preflight.GovernorExclusion):
+                raise eph.Refused(str(refusal) + "; --despite-governor REASON")
+            from .fleet_governor import CapacityWait
+            if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
+                    and recruiter_scope is None and recruitment is None and workflow is None):
+                # Outside the admission lock now (aegis-wye3.2): retake it to drop
+                # this spawn's reservation and requeue, as one step.
+                with eph.lock(a.root):
+                    eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
                         eph.release(a.root, ticket["id"])
                         a._ticket_requeued = True
                         return OK
                     return _spawn_enqueue(a, req, policy, actor, refusal)
-                raise eph.Refused(refusal)
-            if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
-                from . import review_enqueue
-                try:
-                    review_enqueue.attended_directory(policy)
-                except Exception as error:
-                    raise eph.Refused('attended enqueue custody admission unproved ('
-                                      + type(error).__name__ + ')') from None
-                info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
-                head = info.get('head', {}).get('sha') or ''
-                if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
-                        or info.get('number') != rec['pr']
-                        or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
-                    raise eph.Refused('attended review launch PR/head binding unproved')
-                if workflow is not None and head != req.head:
-                    raise eph.Refused('workflow focus head moved during admission')
-                rec['head'] = head
-            if policy.task_publish_first:
-                from .task_checkpoint import resume
-                resume(a.root, rec)
-            rec['task_publish_first'] = policy.task_publish_first
-            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                _spawn_drop_landed_resume(rec)
-            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                rec['publication_binding'] = _spawn_task_publication_binding(rec)
-                if adopted_pr is not None:
-                    rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
-            shared = _spawn_checkout(rec)
-            if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
-                # aegis-za4f D4: a named repo that resolves no checkout used to
-                # fall back to a scratch dir silently, so a task job had no
-                # source to edit and could only report blocked. Refuse instead.
-                raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
-                                  "the job's worktree from; pass --checkout <path> or clone "
-                                  "it first. Not falling back to a scratch dir.")
-            if a.dry_run:
-                from .grants import bind_job
-                bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
-                         tracker=_tracker(a), persist=False, admins=_grant_admins(a))
-                if recruiter_scope is not None and a.json:
-                    print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
-                                      'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
-                                      'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
-                                      'head': req.head, 'item': req.item, 'job': req.job}))
-                    return OK
-                print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
-                      f"{rec['harness']}, worktree of {shared or 'scratch'}, "
-                      f"reports to {rec['administrator']})")
-                # Preview the prompt the job would get: a real launch records
-                # the source checkout before the prompt is built (aegis-za4f).
-                print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
-                return OK
-            if uid_launch:
-                # Staged by the operator under the target UID. Never copy the
-                # controller's credentials or equip it with the crew's MCP kit.
-                rec['workspace'] = uid_launch[0]['workspace']
-                rec['worktree_of'] = str(shared) if shared else None
-            elif shared is not None:
-                from .workspace import ensure_worktree
-                # Persist ownership before Git or settings provisioning can fail.
-                # This block already holds the spawn ledger lock.
-                rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
-                rec["worktree_of"] = str(shared)
-                rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
-                eph.write(a.root, rec)
-                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
-            else:
-                scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
-                scratch.mkdir(parents=True, exist_ok=True)
-                rec["workspace"] = str(scratch)
-            from .mini_dispatch import enroll
+            raise eph.Refused(refusal)
+        if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
+            from . import review_enqueue
             try:
-                enroll(a.root, rec, policy.mini)
-            finally:
-                if rec.get('mini'):
-                    eph.write(a.root, rec)
-            # Attended jobs get their exact per-job allowlist (aegis-e579 B).
-            # Git destinations already have a receipt if this step fails.
-            eph.write_attended_settings(rec, unattended=unattended)
-            if rec.get("harness") == "codex":
-                # The Codex spelling of the same allowlist, in the job's own
-                # daemon home: without it every gh call waits on a prompt.
-                from .codex_daemon import runtime_home
-                rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
-                                                  unattended=unattended)
-                rec["codex_rules"] = str(rules) if rules else None
-                sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
-                                                      unattended=unattended)
-                rec["codex_sandbox"] = str(sandbox) if sandbox else None
-            # What the trust guard compares against (aegis-e579): the exact base
-            # commit the worktree was cut from, and the settings st just wrote.
-            rec.setdefault("kit_settings_sha256", None)
-            if rec.get("worktree_of"):
-                import subprocess as _sp
-                head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],
-                               capture_output=True, text=True, timeout=30)
-                rec["worktree_base_sha"] = head.stdout.strip() if head.returncode == 0 else None
-            # BOTH HARNESSES, BEFORE ANY LAUNCH (aegis-e579): codex trusts the
-            # workspace with no dialog at all, so this is its only gate; Claude
-            # re-checks at its trust dialog. Fail closed: nothing is launched.
-            if rec.get("worktree_of"):
-                try:
-                    from .provision import expected_servers
-                    kit = expected_servers(a.root)
-                except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
-                    kit = ()
-                if why := eph.trust_surface_refusal(
-                        rec, expected_servers=kit, before_provision=True):
-                    raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
-            # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
-            # report and a teardown, including a launch that is refused.
-            if recruitment is not None:
-                try:
-                    recruitment.recheck(req, uid_launch)
-                    if _spawn_governor_refusal(a, probe) != '':
-                        raise eph.Refused('controller governor did not admit the review')
-                except Exception as error:
-                    raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+                review_enqueue.attended_directory(policy)
+            except Exception as error:
+                raise eph.Refused('attended enqueue custody admission unproved ('
+                                  + type(error).__name__ + ')') from None
+            info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+            head = info.get('head', {}).get('sha') or ''
+            if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
+                    or info.get('number') != rec['pr']
+                    or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
+                raise eph.Refused('attended review launch PR/head binding unproved')
+            if workflow is not None and head != req.head:
+                raise eph.Refused('workflow focus head moved during admission')
+            rec['head'] = head
+        if policy.task_publish_first:
+            from .task_checkpoint import resume
+            resume(a.root, rec)
+        rec['task_publish_first'] = policy.task_publish_first
+        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+            _spawn_drop_landed_resume(rec, cfg=cfg)
+        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+            rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
+            if adopted_pr is not None:
+                rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        shared = _spawn_checkout(rec)
+        if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
+            # aegis-za4f D4: a named repo that resolves no checkout used to
+            # fall back to a scratch dir silently, so a task job had no
+            # source to edit and could only report blocked. Refuse instead.
+            raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
+                              "the job's worktree from; pass --checkout <path> or clone "
+                              "it first. Not falling back to a scratch dir.")
+        if a.dry_run:
             from .grants import bind_job
-            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
-                     admins=_grant_admins(a))
+            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
+                     tracker=_tracker(a), persist=False, admins=_grant_admins(a))
+            if recruiter_scope is not None and a.json:
+                print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
+                                  'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
+                                  'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
+                                  'head': req.head, 'item': req.item, 'job': req.job}))
+                return OK
+            print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
+                  f"{rec['harness']}, worktree of {shared or 'scratch'}, "
+                  f"reports to {rec['administrator']})")
+            # Preview the prompt the job would get: a real launch records
+            # the source checkout before the prompt is built (aegis-za4f).
+            print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
+            return OK
+        if uid_launch:
+            # Staged by the operator under the target UID. Never copy the
+            # controller's credentials or equip it with the crew's MCP kit.
+            rec['workspace'] = uid_launch[0]['workspace']
+            rec['worktree_of'] = str(shared) if shared else None
+        elif shared is not None:
+            from .workspace import ensure_worktree
+            # Persist ownership before Git or settings provisioning can fail.
+            # The record is this spawn's LAUNCHING reservation: no other writer
+            # touches it until it is live or ended, so no lock is held here.
+            rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
+            rec["worktree_of"] = str(shared)
+            rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
             eph.write(a.root, rec)
-            # Publish before any harness starts. Never borrow the dispatcher's
-            # session; an unknown job session stays explicitly unscoped.
-            snapshot = getattr(a, "_spawn_item_snapshot", None)
-            plate_publish.publish_id(
-                a.root, rec["name"], rec["item"], session=rec.get("session"),
-                source="spawn", revision=getattr(snapshot, "revision", None),
-                tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
+            rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+        else:
+            scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
+            scratch.mkdir(parents=True, exist_ok=True)
+            rec["workspace"] = str(scratch)
+        from .mini_dispatch import enroll
+        try:
+            enroll(a.root, rec, policy.mini)
+        finally:
+            if rec.get('mini'):
+                eph.write(a.root, rec)
+        # Attended jobs get their exact per-job allowlist (aegis-e579 B).
+        # Git destinations already have a receipt if this step fails.
+        eph.write_attended_settings(rec, unattended=unattended)
+        if rec.get("harness") == "codex":
+            # The Codex spelling of the same allowlist, in the job's own
+            # daemon home: without it every gh call waits on a prompt.
+            from .codex_daemon import runtime_home
+            rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
+                                              unattended=unattended)
+            rec["codex_rules"] = str(rules) if rules else None
+            sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
+                                                  unattended=unattended)
+            rec["codex_sandbox"] = str(sandbox) if sandbox else None
+        # What the trust guard compares against (aegis-e579): the exact base
+        # commit the worktree was cut from, and the settings st just wrote.
+        rec.setdefault("kit_settings_sha256", None)
+        if rec.get("worktree_of"):
+            import subprocess as _sp
+            head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=30)
+            rec["worktree_base_sha"] = head.stdout.strip() if head.returncode == 0 else None
+        # BOTH HARNESSES, BEFORE ANY LAUNCH (aegis-e579): codex trusts the
+        # workspace with no dialog at all, so this is its only gate; Claude
+        # re-checks at its trust dialog. Fail closed: nothing is launched.
+        if rec.get("worktree_of"):
+            try:
+                from .provision import expected_servers
+                kit = expected_servers(a.root)
+            except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
+                kit = ()
+            if why := eph.trust_surface_refusal(
+                    rec, expected_servers=kit, before_provision=True):
+                raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+        # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
+        # report and a teardown, including a launch that is refused.
+        if recruitment is not None:
+            try:
+                recruitment.recheck(req, uid_launch)
+                if _spawn_governor_refusal(a, probe) != '':
+                    raise eph.Refused('controller governor did not admit the review')
+            except Exception as error:
+                raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+        from .grants import bind_job
+        bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
+                 admins=_grant_admins(a))
+        # Publish before any harness starts. Never borrow the dispatcher's
+        # session; an unknown job session stays explicitly unscoped.
+        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        plate_publish.publish_id(
+            a.root, rec["name"], rec["item"], session=rec.get("session"),
+            source="spawn", revision=getattr(snapshot, "revision", None),
+            tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
+        with eph.lock(a.root):
+            # The reservation must still be ours: a record that vanished or left
+            # LAUNCHING (stopped or reaped meanwhile) is not finished from here.
+            current = eph.read(a.root, rec["name"])
+            if current is None or current.get("state") != eph.LAUNCHING:
+                raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+            eph.write(a.root, rec)
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)
@@ -5894,7 +6117,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             return CANNOT_TELL
         eph.mark_live(a.root, rec["name"])
         if ticket is not None:
-            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}")
+            _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
+                                started=True)
         print(f"  spawned {rec['name']}: {rec['job']} on {rec['item']} "
               f"({rec['harness']}), reports to {rec['administrator']}, "
               + (f"ends by {time.strftime('%H:%MZ', time.gmtime(rec['deadline']))}"
@@ -5908,7 +6132,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
-        if owned and (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING:
+        current = (eph.read(a.root, owned["name"]) or {}) if owned else {}
+        if current.get("state") == eph.LAUNCHING and not current.get("workspace"):
+            # A bare admission reservation (aegis-wye3.2): nothing was created,
+            # so the refusal leaves no trace, as before reservations existed.
+            with eph.lock(a.root):
+                eph.unreserve(a.root, owned["name"])
+        elif current.get("state") == eph.LAUNCHING:
             _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
                        detached=False, drain=False)
         print(f"  refused: {e}", file=sys.stderr)
@@ -5965,6 +6195,11 @@ def _spawn_job_prompt(rec):
 def _spawn_main_red_prompt(rec):
     from . import ephemeral as eph
     text = eph.prompt(rec)
+    from .stale_blocker import SOURCE
+    if (rec.get("recruit") or {}).get("source") == SOURCE:
+        text += ("\n\nThis item is blocking other work. Check the current dependency and work "
+                 "the blocker within scope. If it cannot move, report the exact impediment "
+                 "and required next action on the blocker.")
     event = rec.get("main_red_event")
     if event:
         text += ("\n\nMAIN-RED TRIAGE: investigate the failed default-branch head "
@@ -6056,6 +6291,9 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
                             not_before=getattr(over, "not_before", None))
     if getattr(a, "_spawn_preflight_overrides", None):
         ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
+    if req.recruit is not None:
+        ticket["recruit"] = dict(req.recruit)
+        ticket["request_id"] = req.request_id
     if getattr(a, "_validated_main_red", None) is not None:
         from . import pr_events as pe
         ticket["main_red_event"] = pe.main_red_wire(a._validated_main_red)
@@ -6177,12 +6415,14 @@ def _spawn_drain_events(a) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         from . import pr_triage
-        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e) and e.get("forge", "github") == "github"]
+        pr_only = [e for e in events if not pe.is_main_red(e) and not pe.is_thread(e)
+                   and not pe.is_ready_work(e) and e.get("forge", "github") == "github"]
         repairs, discovery_problems = pr_triage.discover(pr_only, gh=_gh_json, now=time.time())
         for problem in discovery_problems:
             print(f"  events: {problem}", file=sys.stderr)
             rc = CANNOT_TELL
-        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)] + repairs)
+        observed_heads = pe.current_heads([e for e in events if not pe.is_thread(e)
+                                           and not pe.is_ready_work(e)] + repairs)
         jobs = eph.records(a.root)
         terminal_heads = {(j.get("repo"), j.get("pr"), j.get("head")) for j in jobs
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
@@ -6221,7 +6461,7 @@ def _spawn_drain_events(a) -> int:
         # Repair before review or auto-merge; never launch both on the same PR.
         # Recorded red observations can outlive a rerun. Only fresh discovery
         # may recruit CI triage; the stream still supplies repository coverage.
-        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or
+        events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
         done = settled
@@ -6229,6 +6469,9 @@ def _spawn_drain_events(a) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        # Every ready-work item in this file, so the one State built for the
+        # drain reads a PR list for each repository they name.
+        ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
         seen = set()
         for ev in events:
             eid = ev["event_id"]
@@ -6255,6 +6498,10 @@ def _spawn_drain_events(a) -> int:
             if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
                 continue
+            if pe.is_ready_work(ev):
+                if not _drain_ready_work(a, pe, ev, refused, counts, ready_ctx):
+                    rc = CANNOT_TELL
+                continue
             main_red = pe.is_main_red(ev)
             thread = pe.is_thread(ev)
             label = (f"task {ev['repo']}@{ev['branch']}:{ev['head'][:12]}" if main_red else
@@ -6270,7 +6517,7 @@ def _spawn_drain_events(a) -> int:
                 print(f"  superseded {label}: the PR has a newer head")
                 continue
             if ev["job"] in ("merge", "auto-merge"):
-                stale = _drain_event_pr_stale(ev)
+                stale = _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
                 if stale:
                     if not a.dry_run:
                         pe.settle(a.root, ev, "superseded", time.time(), stale)
@@ -6380,14 +6627,17 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts,
                                          "main-red mint UNKNOWN: " + str(error)[:200])
                     continue
-            if ev["item"] is None and not main_red and not thread:
+            if not main_red and not thread:
+                # The job ledger names the item first (the job that opened or
+                # last worked this PR); the PR's own title/body marker is the
+                # fallback. Crew PRs carry no tracker IDs, so without the
+                # ledger most red heads were item-less. Never mint an item.
                 item = _drain_event_job_item(a.root, ev)
                 if item:
                     ev = {**ev, "item": item}
             if ev["item"] is None:
                 rc = CANNOT_TELL
-                _drain_event_pending(a, pe, ev, label, refused, counts,
-                                     "no work item named in the PR; a job must report on an item")
+                _drain_event_pending(a, pe, ev, label, refused, counts, pe.ITEMLESS)
                 continue
             running = (pe.in_flight(ev, eph.live(a.root), eph.tickets(a.root), tried[eid])
                        if eid in tried else None)
@@ -6405,7 +6655,7 @@ def _spawn_drain_events(a) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, "main-red state UNKNOWN: " + str(error)[:160])
                     continue
             else:
-                stale = None if thread else _drain_event_pr_stale(ev)
+                stale = None if thread else _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
             if stale:
                 # Re-read before every spawn (aegis-qi22): the emitter's last
                 # line is not the PR's state, and bobbin#259 had merged while
@@ -6438,6 +6688,9 @@ def _spawn_drain_events(a) -> int:
                 ns.root, ns.registry = a.root, getattr(a, "registry", None)
                 ns.repo = getattr(a, "repo", None)
                 ns._event_forge = ev.get("forge", "github")
+                if (source := pe.recruit_source(ev)) is not None:
+                    ns._event_recruit = {"recruit": {"requester": "chaski", "source": source},
+                                         "request_id": eid}
                 if main_red:
                     ns._main_red_event = pe.main_red_wire(ev)
                 if thread:
@@ -6478,12 +6731,16 @@ def _spawn_drain_events(a) -> int:
                 fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
                 if not isinstance(fallbacks, dict):
                     raise ValueError("expected a repository-to-lead object")
+                deliver = (lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+                    owner, text, key, frm="pr-events"))
                 ci_red_notify.drain(
                     a.root, events, registry=_registry(a), jobs=eph.records(a.root),
                     assignee=lambda item: _tracker(a).get(item).assignee,
-                    fallbacks=fallbacks, api_for=_lifecycle_api,
-                    deliver=lambda owner, text, key: _inbox(a, default="beads").deliver_once(
-                        owner, text, key, frm="pr-events"))
+                    fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver)
+                for line in ci_red_notify.itemless_digest(
+                        a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
+                        deliver=deliver):
+                    print("  " + line)
             except (ValueError, OSError, RuntimeError) as error:
                 print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
                 rc = CANNOT_TELL
@@ -6497,26 +6754,180 @@ def _spawn_drain_events(a) -> int:
     return rc
 
 
+def _open_pr_heads(repo, forgejo, api=None):
+    """The open PR head branch names for `repo`, or None when UNKNOWN.
+
+    Any unreadable, possibly truncated or malformed answer is UNKNOWN: a row
+    that is not an object, or a head without a non-empty string ref, could hide
+    the open PR that should keep an item from being recruited."""
+    api = api or _lifecycle_api({"forge": "forgejo" if repo in forgejo else "github"})
+    rows = api(f"repos/{repo}/pulls?state=open&per_page=100")
+    if not isinstance(rows, list) or len(rows) >= 100:
+        return None
+    heads = []
+    for row in rows:
+        ref = (row.get("head") if isinstance(row, dict) else None)
+        ref = ref.get("ref") if isinstance(ref, dict) else None
+        if not isinstance(ref, str) or not ref:
+            return None
+        heads.append(ref)
+    return heads
+
+
+def _drain_ready_context(a, ctx: dict) -> dict:
+    """One ready read, one live State and one crew census per drain, read
+    lazily on the first ready-work event and shared by the rest. A failed read
+    is kept as ctx["error"]: every ready-work event in this drain stays
+    pending, since UNKNOWN never recruits."""
+    if "rows" in ctx or "error" in ctx:
+        return ctx
+    from . import feed_check, recruit as recruit_mod
+    from .protocols import Agent
+    try:
+        cfg, error = config.load_or_default(Path(a.root))
+        if error:
+            raise RuntimeError("configuration unproved")
+        policy = cfg.ephemeral
+        rows = feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("malformed ready answer")
+        forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
+                            if forge == "forgejo")
+        token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                     or getattr(policy, "forge_token_ref", None))
+
+        def pr_heads(repo):
+            return _open_pr_heads(repo, forgejo)
+
+        # Only the rows an event names need a PR list; the State is per drain.
+        named = set(ctx.get("_items", ()))
+        state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
+                                     pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
+                                     forgejo=forgejo, forge_token=token)
+        registry = FilesRegistry(Path(a.root) / "crew")
+        panes = _panes(a)
+        stopped = {card.name for card in registry.all().exact()
+                   if not (getattr(card, "pane", None) and panes.exists(card.pane))}
+        admin, _ = _spawn_administrator(registry, cfg)
+        if not admin:
+            raise RuntimeError("no administrator card on this host; a recruit could never launch")
+
+        def admits(harness):
+            probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
+                          roles=("worker", "first"), harness=harness, host=cfg.host_name,
+                          reports_to=admin)
+            try:
+                return _spawn_governor_refusal(a, probe) == ""
+            except Exception:  # noqa: BLE001 — unknown admission is a refusal
+                return False
+
+        def disk_hold():
+            from . import disk as disk_mod
+            return disk_mod.read(policy, a.root).refusal()
+
+        ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
+                   admits=admits, forgejo=forgejo, disk_hold=disk_hold)
+    except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
+        ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
+    return ctx
+
+
+def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
+    """One chaski ready-work event (aegis-fh6.1.2). The event is a hint; the
+    live re-check (recruit.ready_work_check) decides. True when the event was
+    settled cleanly (admitted or superseded), False when it stays pending."""
+    from . import recruit as recruit_mod
+    label = f"task {ev['item']}@r{ev['revision']}"
+    ctx = _drain_ready_context(a, ctx)
+    if ctx.get("error"):
+        _drain_event_pending(a, pe, ev, label, refused, counts, ctx["error"])
+        return False
+    reason = ev["reason"]
+    verdict = recruit_mod.ready_work_check(ev, ctx["rows"], ctx["state"], ctx["stopped"])
+    if verdict is None and reason == "stale-blocker":
+        from . import feed_check, stale_blocker
+        candidate = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+        try:
+            adapter = feed_check.backend_adapter(a.root, None)
+            verdict = stale_blocker.check(adapter, ev, candidate)
+        except Exception as exc:
+            verdict = "pending", f"blocker read UNKNOWN ({type(exc).__name__})"
+    if verdict is not None:
+        kind, why = verdict
+        if kind == "superseded":
+            if not a.dry_run:
+                pe.settle(a.root, ev, "superseded", time.time(), why)
+            counts["superseded"] += 1
+            print(f"  superseded {label}: {why}; no spawn")
+            return True
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    if hold := ctx["disk_hold"]():
+        _drain_event_pending(a, pe, ev, label, refused, counts, f"held by the disk floor ({hold})")
+        return False
+    row = next(r for r in ctx["rows"] if r.get("id") == ev["item"])
+    if a.dry_run:
+        counts["admitted"] += 1
+        print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
+        return True
+    ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
+                                                 admits=ctx["admits"], forgejo=ctx["forgejo"])
+    if ticket is None:
+        _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        return False
+    pe.settle(a.root, ev, "admitted", time.time(), f"{reason} queued {ticket['id']} ({ticket['harness']})")
+    counts["admitted"] += 1
+    print(f"  admitted {label}: queued {ticket['id']} ({ticket['harness']}, {ticket['repo']})")
+    comment = _spawn_item_comment(a)
+    try:
+        comment(ev["item"], f"[pool] chaski {reason} event at revision {ev['revision']} queued "
+                            f"{ticket['id']} ({ticket['harness']}); the queue drain launches it "
+                            "as a task job.")
+    except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
+        print(f"  ready-work: {ev['item']}: item comment NOT written ({type(error).__name__})",
+              file=sys.stderr)
+    from . import ephemeral as eph
+    eph.kick_drain(a.root)
+    return True
+
+
+# Bounded check-context pages (100 each) for the main-red freshness proof.
+_MAIN_RED_CHECK_PAGES = 5
+
+
 def _drain_main_red_stale(ev):
     """Fresh bounded default-head/latest-check proof. Unknown never recruits."""
     owner, name = ev["repo"].split("/")
-    query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
-             + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100) {"
-             + " pageInfo { hasNextPage } nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt }"
-             + " ... on StatusContext { context state createdAt } } } } } } } } }")
-    raw = _gh_json("graphql", "-f", "query=" + query)
-    if raw.get("errors"):
-        raise ValueError("forge returned GraphQL errors")
-    ref = raw["data"]["repository"]["defaultBranchRef"]
-    if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
-        raise ValueError("default head unreadable")
-    if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
-        return "default branch/head superseded"
-    contexts = ref["target"]["statusCheckRollup"]["contexts"]
-    if contexts["pageInfo"]["hasNextPage"]:
+    nodes, after = [], None
+    # A repository with more than 100 contexts on its head (quipu carries ~106) was
+    # always UNKNOWN here, so its red mains never recruited. Read every page up to
+    # a bound; the head must not move between pages, and past the bound stays UNKNOWN.
+    for _page in range(_MAIN_RED_CHECK_PAGES):
+        cursor = "" if after is None else ",after:" + json.dumps(after)
+        query = ("query { repository(owner:" + json.dumps(owner) + ",name:" + json.dumps(name)
+                 + ") { defaultBranchRef { name target { ... on Commit { oid statusCheckRollup { contexts(first:100"
+                 + cursor + ") { pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun"
+                 + " { name status conclusion startedAt completedAt }"
+                 + " ... on StatusContext { context state createdAt } } } } } } } } }")
+        raw = _gh_json("graphql", "-f", "query=" + query)
+        if raw.get("errors"):
+            raise ValueError("forge returned GraphQL errors")
+        ref = raw["data"]["repository"]["defaultBranchRef"]
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict):
+            raise ValueError("default head unreadable")
+        if ref["name"] != ev["branch"] or ref["target"]["oid"] != ev["head"]:
+            return "default branch/head superseded"
+        contexts = ref["target"]["statusCheckRollup"]["contexts"]
+        nodes.extend(contexts["nodes"])
+        if not contexts["pageInfo"]["hasNextPage"]:
+            break
+        after = contexts["pageInfo"].get("endCursor")
+        if not after:
+            raise ValueError("check page cursor missing")
+    else:
         raise ValueError("check page truncated")
     latest = {}
-    for check in contexts["nodes"]:
+    for check in nodes:
         kind = check["__typename"]
         if kind == "CheckRun":
             name, at = check["name"], check.get("startedAt")
@@ -6541,9 +6952,25 @@ def _drain_main_red_stale(ev):
     raise ValueError("latest checks not terminal green or red")
 
 
+def pe_recruit_sources():
+    from . import pr_events as pe
+    return pe.RECRUIT_SOURCE_NAMES
+
+
 def _drain_event_job_item(root, ev):
-    """Resolve public PRs through private job records, never publishing the item."""
+    """Resolve public PRs through private job records, never publishing the item.
+
+    First the newest job record that worked this PR (its repo and PR, or a
+    published URL of it in its result), then the job named by a wt/<job>
+    branch. None when the ledger does not know the PR."""
     from . import ephemeral as eph, pr_events as pe
+    try:
+        item = pe.ledger_item(ev, eph.records(root))
+    except (ValueError, OSError, TypeError) as error:
+        print(f"  note: job ledger item lookup UNKNOWN ({error})", file=sys.stderr)
+        item = None
+    if item:
+        return item
     try:
         info = _lifecycle_api(ev)(f"repos/{ev['repo']}/pulls/{ev['pr']}") or {}
         branch = info.get("head", {}).get("ref", "")
@@ -6560,7 +6987,7 @@ def _drain_event_job_item(root, ev):
         return None
 
 
-def _drain_event_pr_stale(ev) -> str:
+def _drain_event_pr_stale(ev, *, root=None) -> str:
     """Why the PR no longer wants this event's step ("pr-merged", "pr-closed",
     "head moved to ..."), or "" while it does. A forge that cannot be read
     keeps the event's old behaviour (offered, and the job re-verifies the PR
@@ -6575,6 +7002,13 @@ def _drain_event_pr_stale(ev) -> str:
         return ""
     if not isinstance(info, dict):
         return ""
+    if root is not None and info.get('merged') is True:
+        from .terminal_reconciliation import offer_merge
+        try:
+            offer_merge(root, ev, info)
+        except (ValueError, OSError, TypeError) as error:
+            print('  note: terminal merge observation UNKNOWN (' + type(error).__name__ + ')',
+                  file=sys.stderr)
     return pe.pr_state(ev, info) or ""
 
 
@@ -6660,18 +7094,89 @@ def _drain_event_pending(a, pe, ev, label, refused, counts, why) -> None:
     print(f"  pending {label}: {why}; offered again next drain", file=sys.stderr)
 
 
-def _spawn_queue_notice(a, ticket, message):
+def _spawn_queue_notice(a, ticket, message, *, started=False):
+    """Tell the requester what the drain did with its ticket.
+
+    A live wake only: the spawn queue is not an agent, and as a stop event every
+    queue launch rendered to the administrator as "spawn-queue stopped ...
+    re-dispatch spawn-queue" (aegis-dj67). A pool launch sends nothing; the
+    recruit already left its item comment, and the job's own result reports."""
     from . import ephemeral as eph
+    from .recruit import REQUESTER as pool_requester
+    to = ticket["requester"]
+    if to == pool_requester and started:
+        return
     if not eph.claim_queue_notice(a.root, ticket["id"]):
         return
-    from .events import FilesEvents
-    FilesEvents(Path(a.root) / "events").persist(
-        to=ticket["requester"], frm="spawn-queue", reason="spawn queue",
-        rose=False, item=ticket["item"], item_status=None, detail=message,
-        key=f"spawn-queue:{ticket['id']}")
+    if to == pool_requester:
+        # Nobody answers to "pool": its drops reach the administrator.
+        cfg, _err = config.load_or_default(Path(a.root))
+        to, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if not to:
+            return
     _cards, _up, wake = _spawn_result_route(a, _panes(a))
-    if wake is not None and ticket.get("requester") != "operator":
-        wake(ticket["requester"], f"[st spawn queue] {message}")
+    if wake is not None and to != "operator":
+        wake(to, f"[st spawn queue] {message}")
+
+
+def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
+    """Fill free pool slots from ranked ready work (shantytown/recruit.py).
+
+    Off unless [ephemeral] recruit = true. The recruits are ordinary queue
+    tickets; when any were queued this kicks the drain that launches them."""
+    from . import ephemeral as eph
+    from . import recruit as recruit_mod
+    from .protocols import Agent
+    if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
+        raise eph.Refused("an ephemeral agent cannot recruit into the pool")
+    if not policy.recruit:
+        print("  recruit: off ([ephemeral] recruit = false); nothing read")
+        return OK
+    if source is None:
+        source = f"event:{a.event.name}" if getattr(a, "event", None) else "command"
+    admin, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+    if not admin:
+        raise eph.Refused("no administrator card on this host; a recruit could never launch")
+
+    def read_ready():
+        from . import feed_check
+        return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
+
+    def admits(harness):
+        probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
+                      roles=("worker", "first"), harness=harness, host=cfg.host_name,
+                      reports_to=admin)
+        try:
+            return _spawn_governor_refusal(a, probe) == ""
+        except Exception:  # noqa: BLE001 — unknown admission is a refusal
+            return False
+
+    forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
+                        if forge == "forgejo")
+
+    def pr_heads(repo):
+        return _open_pr_heads(repo, forgejo)
+
+    def disk_hold():
+        from . import disk as disk_mod
+        return disk_mod.read(policy, a.root).refusal()
+
+    if a.dry_run:
+        with eph.lock(a.root):
+            free = recruit_mod.free_slots(a.root, policy)
+        print(f"would recruit into {max(0, free)} free slot(s) from ranked ready work")
+        return OK
+    token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                 or getattr(policy, "forge_token_ref", None))
+    result = recruit_mod.fill(
+        a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
+        focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=token,
+        disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),
+        log=lambda line: print(f"  {line}", file=sys.stderr))
+    print(f"  {result.line()}")
+    if result.queued and source != "drain":
+        eph.kick_drain(a.root)
+    return OK
 
 
 def _spawn_drain(a, policy) -> int:
@@ -6705,11 +7210,15 @@ def _spawn_drain(a, policy) -> int:
         return OK
     rc = OK
     seen = set()
+    recruited = False
     from . import disk as disk_mod
     while True:
         # Re-read every pass: each launch provisions a worktree, so the drain
         # that filled the disk to its floor must stop there (aegis-xa6w).
-        disk_hold = disk_mod.read(policy, a.root).refusal()
+        reading = disk_mod.read(policy, a.root)
+        disk_hold = reading.refusal()
+        if _spawn_floor_reap(a, policy, reading):
+            disk_hold = disk_mod.read(policy, a.root).refusal()
         with eph.lock(a.root):
             r = eph.routing(policy)
             ticket, notes = eph.claim_next(a.root, cap=r["cap"], now=time.time(),
@@ -6722,7 +7231,19 @@ def _spawn_drain(a, policy) -> int:
         for dropped in eph.dropped(a.root, time.time()):
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if ticket is None or ticket["id"] in seen:
-            return rc
+            # The queue is spent and slots may be free: recruit once per drain
+            # process, then drain what it queued. Once, so a recruit the launch
+            # refuses cannot loop back into the same pass.
+            if recruited or not policy.recruit:
+                return rc
+            recruited = True
+            try:
+                cfg, _err = config.load_or_default(Path(a.root))
+                _spawn_recruit(a, policy, cfg, source="drain")
+            except Exception as error:  # noqa: BLE001 — a recruit never fails the drain
+                print(f"  recruit: UNKNOWN ({type(error).__name__}); nothing recruited",
+                      file=sys.stderr)
+            continue
         seen.add(ticket["id"])
         argv = ["--root", str(a.root), "agent", "spawn", "--ephemeral",
                 "--job", ticket["job"], "--item", ticket["item"]]
@@ -6765,11 +7286,28 @@ def _spawn_drain(a, policy) -> int:
             _spawn_queue_notice(a, dropped, f"dropped {dropped['id']}: {dropped['reason']}")
         if out != OK:
             rc = out
+        if ns is not None and getattr(ns, "_admission_busy", False):
+            # Launching the next ticket back to back hits the same busy
+            # admission lock, and each refusal ends a job. Stop this drain (after the
+            # claimed-ticket handling above); the next job end kicks a fresh one.
+            # No recruit pass either.
+            print(f"  queue: {ticket['id']}: account admission busy; drain stopped",
+                  file=sys.stderr)
+            return rc
 
 
 def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     """End dead or expired ephemeral jobs. Code-side: st fleet tend calls this
-    every pass, so no agent ever polls for it (DIRECTIVE 10/9)."""
+    every pass, so no agent ever polls for it (DIRECTIVE 10/9).
+
+    One pass fetches each repository once, shared by the orphan walk and the
+    ended-tree sweep, never once per job tree."""
+    from .event_cleanup import one_fetch_per_repository
+    with one_fetch_per_repository():
+        return _spawn_reap_pass(a, dry_run=dry_run, quiet=quiet)
+
+
+def _spawn_reap_pass(a, *, dry_run=False, quiet=False) -> int:
     from . import ephemeral as eph
     from . import job_launch
     from .actor_identity import IdentityError
@@ -6833,6 +7371,14 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
     from .submission_trace_retention import pane_snapshot
     lines = eph.reap(a.root, pane_alive=getattr(panes, 'job_alive', panes.exists), end=end, now=time.time(),
                      dry_run=dry_run, prompting=prompting, trace_pane_alive=pane_snapshot(panes))
+    if not dry_run:
+        from .terminal_reconciliation import enabled, recover
+        try:
+            if enabled(a.root):
+                lines += [f'{name}: terminal reconciliation {state}'
+                          for name, state in recover(a.root, _tracker(a))]
+        except Exception as error:
+            problems.append('terminal reconciliation UNKNOWN (' + type(error).__name__ + ')')
     # Queue TTL (aegis-za4f.3) rides the same tend sweep: no poller of its own.
     try:
         cfg, _err = config.load_or_default(Path(a.root))
@@ -6850,6 +7396,14 @@ def _spawn_reap(a, *, dry_run=False, quiet=False) -> int:
                     comment=_spawn_item_comment(a))
     except Exception as error:  # noqa: BLE001 — a TTL read must never stop the reap
         problems.append(f"queue TTL check unproved ({type(error).__name__})")
+    # Ended trees: the hourly sweep, plus the pressure reap below the floor.
+    # Here and not in front of every spawn, which waited on its git I/O.
+    if not dry_run:
+        try:
+            cfg, _err = config.load_or_default(Path(a.root))
+            lines += _pressure_reap(a, eph.pooled(cfg.ephemeral, eph.pool_state(a.root)))
+        except Exception as error:  # noqa: BLE001 — a sweep must never stop the reap
+            problems.append(f"ended-tree sweep unproved ({type(error).__name__})")
     # Disk back above its floor (aegis-xa6w). No job end may come to drain a
     # queue the disk held -- a full disk is exactly when nothing launched -- so
     # the tend sweep kicks it, and only when a ticket could launch right now.
@@ -6898,6 +7452,51 @@ def _spawn_mini_recovery(a, *, dry_run=False, run=None) -> list[str]:
         return True
     findings = mini_dispatch.recover(a.root, policy, live=live, report=report, run=run)
     return [mini_dispatch.finding_text(f) for f in findings]
+
+
+def _pressure_reap(a, policy) -> list[str]:
+    """Sync and delete ended jobs' trees; reclaim space before the floor queues.
+
+    Outside the ledger lock: cleanup takes it per record, and a queued spawn
+    that could have launched on reclaimable space waited on a human before."""
+    import subprocess
+    from . import ephemeral as eph
+    from . import fleet_storage
+    # Pressure on the whole mount, not only job trees (aegis-wye3): below
+    # floor + headroom st reaps expired and rebuildable storage it owns.
+    with _measure_sweep('fleet-storage'):
+        fleet_storage.event(a.root, policy, job_end=False)
+    try:
+        with _measure_sweep('ended-trees'):
+            receipts = eph.reap_ended(a.root, policy)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        receipts = [dict(bytes=0, line=f"reap unknown: {type(error).__name__}")]
+    comment = _spawn_item_comment(a)
+    for r in receipts:
+        print(f"  disk: {r['line']}", file=sys.stderr)
+        if not r.get("bytes") or not r.get("item"):
+            continue
+        # The item is where a lead looks for what happened to a job's tree.
+        try:
+            comment(r["item"], f"[workspace reap] {r['name']} ({r['trigger']}): freed "
+                               f"{r['bytes']} bytes; removed {len(r['removed'])} path(s).")
+        except Exception as error:  # noqa: BLE001 - a receipt never blocks a spawn
+            print(f"  disk: {r['name']}: item receipt NOT written "
+                  f"({type(error).__name__})", file=sys.stderr)
+    return [r["line"] for r in receipts if r.get("bytes")]
+
+
+def _spawn_floor_reap(a, policy, reading=None) -> list[str]:
+    """A spawn or queue drain reaps only when free space is below the floor.
+
+    Above it the reap is not the spawn's job: 2026-12-11 every spawn ran the
+    whole ended-tree sweep first and waited on its git I/O. The hourly sweep of
+    retained trees rides `st agent spawn --reap` instead."""
+    from . import disk as disk_mod
+    reading = disk_mod.read(policy, a.root) if reading is None else reading
+    if reading.state != disk_mod.LOW:
+        return []
+    return _pressure_reap(a, policy)
 
 
 def _spawn_disk_kick(a, *, dry_run=False) -> list[str]:
@@ -7495,8 +8094,10 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
                                     window_restore=window_restore,
                                     reuse_session=reuse_session)
     except fg.AdmissionUnavailable as exc:
-        print('  refused: ' + str(exc), file=sys.stderr)
-        return REFUSED
+        # Without a recorded cause the job
+        # ended "launch refused (see the spawner's stderr)" and recruit re-picked it.
+        a._admission_busy = True        # the queue drain stops here (see _spawn_drain)
+        return _launch_refused(a, str(exc))
 
 
 def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
@@ -12205,6 +12806,13 @@ def _cmd_crew(a) -> int:
         for name, why in codex_blocked:
             print(f"    · {name}: {why}")
         print("    `st agent new <agent>` repairs only that card's daemon and stale lock.")
+    # The TUI and the daemon run different packages; upgrading only the TUI
+    # once read as a finished upgrade while every daemon stayed old.
+    from .codex_release import crew_drift
+    if release_drift := crew_drift(a.root, agents):
+        print("  ⚠ Codex daemon and standalone TUI releases differ or are UNKNOWN")
+        for row in release_drift:
+            print(f"    · {row.line()} — {row.advice()}")
     if blocked_cycles:
         print(f"  ⚠ {len(blocked_cycles)} REQUESTED cycle(s) REFUSED and still "
               f"pending — NOT in flight:")
@@ -17769,6 +18377,41 @@ def _cmd_jobs_new(a) -> int:
     return OK
 
 
+def _cmd_jobs_declare(a) -> int:
+    """st work jobs declare: one Chaski ScheduledJob node, written enabled false.
+    Exit 0 written, read back and digest matched; 1 refused (nothing written);
+    2 outcome unknown (read back before retrying — the write may have committed)."""
+    from . import quipu_scheduled_job as qsj
+    try:
+        decl = qsj.declare(
+            a.name, owner=a.owner, host=a.host, tz=a.tz, workflow=a.workflow,
+            digest=a.digest, every=a.every, start=a.start, deadline=a.deadline,
+            grace=a.grace, focus=a.focus, params=a.param, shadow=a.shadow)
+        graph = qsj.ScheduledJobGraph(a.declare_graph, root=a.root) if not a.dry_run else None
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    print(f"scheduled job {a.name} ({decl.iri}) -> graph {a.declare_graph}, enabled false"
+          f"{', shadow true' if a.shadow else ''}")
+    print(decl.turtle, end="")
+    print(f"job_digest {decl.digest}")
+    if a.dry_run:
+        print("dry run: nothing written")
+        return OK
+    try:
+        served = graph.write(decl)
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except qsj.JobsUnavailable as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    print(f"declared and read back: {decl.iri} job_digest {served}")
+    print(f"pin in Chaski's scheduled-jobs config: pins: {{{a.name}: {served}}}; "
+          "enabling is a separate reviewed change")
+    return OK
+
+
 def _cmd_jobs(a) -> int:
     """st work jobs [list] | check [name] | run <name> | history [name].
 
@@ -17779,6 +18422,10 @@ def _cmd_jobs(a) -> int:
     """
     from . import jobs as jobs_mod
     verb = getattr(a, "jobs_sub", None) or "list"
+    if verb == "declare":
+        # Chaski's ScheduledJob graph is named explicitly; never the [jobs]
+        # graph, whose catalogue reader does not know this node shape.
+        return _cmd_jobs_declare(a)
     if not getattr(a, "graph", None):
         # Job config lives in Quipu (directive crew/scheduled-jobs). Once a
         # deployment names its graph, the read surface goes there with no TOML
@@ -18223,6 +18870,26 @@ def _code_fingerprint(pkg=None) -> str | None:
 
 
 from .tend_read_reuse import scoped_pass as _tend_read_scope
+from .sweep_rotation import measure as _measure_sweep
+
+
+def _admission_denied_census(a, cfg, reg, panes):
+    """A busy launch lock must not also block the fleet owner's observations."""
+    if a.dry_run or not runs_fleet_sweeps(cfg):
+        return CANNOT_TELL
+    from .stranded_adapter import mode, sweep
+    try:
+        if mode() == 'off':
+            return CANNOT_TELL
+        with _measure_sweep('stranded-owner-census', enabled=True):
+            sweep(a.root, reg, _tracker(a), panes, None, census_only=True)
+    except Exception as exc:
+        # The timer treats CANNOT_TELL as success. A missed publication must
+        # fail the unit, without leaking tracker errors or gateway addresses.
+        print(f'  admission held, census failed ({type(exc).__name__})', file=sys.stderr)
+        return REFUSED
+    print('  admission held, read-only census published', file=sys.stderr)
+    return CANNOT_TELL
 
 
 @_tend_read_scope
@@ -18232,7 +18899,8 @@ def _tend_once(a, quiet: bool = False) -> int:
     # unreadable registry): an expired ephemeral job must not outlive its
     # deadline for as long as some unrelated hold lasts (aegis-c01c.2).
     try:
-        _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
+        with _measure_sweep('ephemeral-reap', enabled=not getattr(a, "dry_run", False)):
+            _spawn_reap(a, dry_run=getattr(a, "dry_run", False), quiet=True)
     except Exception as exc:  # noqa: BLE001 — a reap fault must not stop supervision
         print(f"  ⚠ ephemeral reap failed ({type(exc).__name__}: {exc})", file=sys.stderr)
     if (rc := _window_launch_gate(a)) is not None:
@@ -18566,7 +19234,7 @@ def _tend_once(a, quiet: bool = False) -> int:
                                                 budget_agents=agents)
         except fg.AdmissionUnavailable as exc:
             print('  held: administrator launch serialization: ' + str(exc), file=sys.stderr)
-            return CANNOT_TELL
+            return _admission_denied_census(a, cfg, reg, panes)
     # EPHEMERAL CARDS ARE NEVER RESPAWNED (aegis-c01c.2). A dead or expired
     # ephemeral agent is REAPED instead: its result is reported to the
     # administrator and it is torn down. Respawning one is exactly how a spawned
@@ -18595,7 +19263,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         print('  held: ' + str(exc), file=sys.stderr)
         if admin_report is not None:
             print(admin_report.render())
-        return CANNOT_TELL
+        return _admission_denied_census(a, cfg, reg, panes)
     if admin_report is not None:
         rep.findings = admin_report.findings + rep.findings
     if a.dry_run:
@@ -18662,7 +19330,8 @@ def _tend_once(a, quiet: bool = False) -> int:
                 return []
             started = time.monotonic()
             try:
-                return fn()
+                with _measure_sweep(label):
+                    return fn()
             except Exception as e:  # noqa: BLE001 — any sweep error is survivable
                 print(f"  ⚠ tend: the {label} sweep CRASHED ({e!r}) — "
                       f"supervision continues without it this pass", file=sys.stderr)

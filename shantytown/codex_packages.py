@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -78,13 +79,9 @@ def prepare(home: Path, durable: Path) -> None:
     _stabilize_current(durable)
 
 
-def _stabilize_current(durable: Path) -> None:
-    """Retain the updater's selected release without retaining its runtime alias."""
-    current = durable / "current"
-    if not current.is_symlink():
-        if current.exists():
-            raise RuntimeError("daemon current must be a release symlink")
-        return  # a fresh package has not been installed yet
+@contextmanager
+def native_install_lock(durable: Path):
+    """Open and validate the shared lock before the caller attempts flock."""
     lock_path = durable / "install.lock"
     descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a+b") as lock:
@@ -92,7 +89,42 @@ def _stabilize_current(durable: Path) -> None:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1):
             raise RuntimeError("shared native install lock custody is UNKNOWN")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield lock
+
+
+# A launch that finds install.lock held waits this long before refusing. The
+# lock is held by the native updater and by upgrade_daemon's repoint; with
+# LOCK_NB alone, a card launched while another card carried the shared daemon
+# forward refused provisioning, and its chained bootstrap never started.
+LOCK_WAIT_S = 60.0
+
+
+def acquire_install_lock(lock, wait: float | None = None) -> None:
+    """Take the native install lock, waiting up to ``wait`` seconds.
+
+    Raises BlockingIOError when the lock stays busy, as a bare LOCK_NB does,
+    so callers that preserve state on contention keep their contract.
+    """
+    deadline = time.monotonic() + (LOCK_WAIT_S if wait is None else wait)
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+def _stabilize_current(durable: Path) -> None:
+    """Retain the updater's selected release without retaining its runtime alias."""
+    current = durable / "current"
+    if not current.is_symlink():
+        if current.exists():
+            raise RuntimeError("daemon current must be a release symlink")
+        return  # a fresh package has not been installed yet
+    with native_install_lock(durable) as lock:
+        acquire_install_lock(lock)
         before = current.lstat()
         root = durable.resolve(strict=True)
         releases = root / "releases"
@@ -363,6 +395,9 @@ def main() -> int:
     mode.add_argument("--run", action="store_true",
                       help="retain a persistent current pointer after the readiness command")
     parser.add_argument("--durable", required=True, type=Path)
+    parser.add_argument("--standalone", type=Path,
+                        help="with --run: carry the shared daemon package forward "
+                             "to this role standalone package's release first")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -371,6 +406,16 @@ def main() -> int:
     try:
         if args.run:
             prepare(args.home, args.durable)
+            if args.standalone is not None:
+                # The daemon, not the TUI, is what talks to OpenAI. A failed
+                # upgrade keeps the old daemon release and says so; it must not
+                # stop the card from starting at all.
+                from .codex_release import upgrade_daemon
+                try:
+                    note = upgrade_daemon(args.standalone, args.durable)
+                except (OSError, RuntimeError, ValueError) as error:
+                    note = f"daemon package upgrade refused: {error}"
+                print(f"codex release: {note}", file=sys.stderr)
             try:
                 return subprocess.run(command, check=False).returncode
             finally:

@@ -100,7 +100,7 @@ def test_drain_settles_marker_without_admission_or_respawn(store, tmp_path, monk
     from test_ephemeral import _st
     root, _, launched = store
     monkeypatch.setattr(cli, '_gh_json', no_open_prs)
-    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e: '')
+    monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e, **kw: '')
     calls = []
     monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a: calls.append(a) or ('awaiting-lead-approval', 'waiting'))
     event = dict(event_id=pe.event_id('o/n', 7, HEAD, 'auto-merge'), repo='o/n', pr=7,

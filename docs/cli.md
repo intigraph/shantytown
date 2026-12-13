@@ -56,9 +56,11 @@ st work                       the item and the board
   cost [bead] [--sync]        parser-owned cost reads and closed-bead/metric publication
   triage [item ...]             preview Jev board suggestions; --publish comments only
   dream [--run]               inspect or run one bounded spare-capacity reflection cycle
-  jobs [new|list|check|run|history]
+  jobs [new|declare|list|check|run|history]
                               jobs declared in Quipu ([jobs] graph); `new` writes one
-                              (--weekly DAY HH:MM | --every), Chaski fires it. Cron and
+                              (--weekly DAY HH:MM | --every), Chaski fires it; `declare`
+                              writes one Chaski ScheduledJob node (enabled false) and
+                              prints the job_digest to pin. Cron and
                               interval job files are refused; other <root>/jobs/*.toml
                               files are deprecated; see docs/jobs.md
   directive [list|mark|dismiss|track|flush|reclassify]
@@ -80,6 +82,7 @@ st agent                      one agent
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
                               · --report (by the agent) · --reap (tend) · --drain
+                              · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
                               · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
@@ -127,7 +130,7 @@ st fleet                      the whole crew
                               SURVIVAL band — which agents a usage throttle spares.
   init                        scaffold a NEW deployment (wizard): store, cards, hooks, config
   hold gaming [--clear|--status]
-                              hold local launches during a gaming session
+                              defer heavy builds during gaming by default
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -145,7 +148,7 @@ st ops                        the installation
   subscribe                   watch quipu entity events; route governed workflows to the admin
   hooks <register|list|check> keep tools' registered hook bundles rendered, and check they are
   help <topic>                rationale pages: handoff/cycle, haul, inbox
-st <launch cmd> --despite-hold  launch THROUGH a gaming hold, for that one command
+st <launch cmd> --despite-hold  launch THROUGH a full gaming hold, for that one command
 ```
 
 PR event draining discovers CI triage from `filter=latest` check runs for the
@@ -565,6 +568,11 @@ external non-CI gates name their event with `blocked:external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
+For a natural host receipt, use a dated reassessment window: `--window --until
+<UTC time>` with reason `Review checkpoint for next natural Mac reconcile receipt`.
+This wakes owner reassessment; it does not assert that the receipt arrived.
+CI or merge references, pending/waiting/blocked prose, and CI/review/merge
+dependency reasons still refuse the checkpoint.
 Capacity holds do not authorize a date defer or repooling; retain the hold and
 ask the lead for ready work.
 
@@ -962,7 +970,10 @@ identities through repository-scoped head-SHA lookup, bounded task pagination an
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
-status. The helper retains review, holds and serialization policy. This never
+status. Shantytown runs the helper with its Python interpreter, so a
+read-only script needs no executable bit. A nonzero exit leaves the outcome
+unconfirmed and requires inspection before retrying. The helper retains
+review, holds and serialization policy. This never
 arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
 exact-main CI verification remains a handoff.
 
