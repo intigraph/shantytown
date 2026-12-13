@@ -301,6 +301,9 @@ def test_economics_keeps_archived_jobs_in_spawn_window(root):
     assert _hot(root) == {"eph-review-new"}
     after, errors, _ = read_ledger(root / "ephemeral", start=start, end=NOW)
     assert not errors and old in after
+    # Archive moves can change directory iteration order.
+    for rows in (before, after):
+        rows.sort(key=lambda row: row["name"])
     assert summarize(after, start, NOW, now=NOW) == summarize(before, start, NOW, now=NOW)
 
 
