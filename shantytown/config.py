@@ -295,10 +295,14 @@ class OperatorPolicy:
         notes_prefix        item-note fields <prefix>_source / <prefix>_quote and
                             the backstop notice "<PREFIX> ASK ..." (default: name)
         repository_aliases  {"old/slug" = "owner/repo"}: renamed repositories
+        vocabulary_aliases  earlier namespace IRIs that stored Quechua facts may
+                            still use; read as the canonical namespace, never
+                            written (stored facts are not rewritten)
     """
     name: str = "operator"
     notes_prefix: str = ""
     repository_aliases: tuple[tuple[str, str], ...] = ()
+    vocabulary_aliases: tuple[str, ...] = ()
 
     @property
     def notes(self) -> str:
@@ -831,7 +835,7 @@ def _inbox_legacy_read(path: Path, tbl: dict) -> bool:
 
 def _operator(path: Path, tbl: dict) -> OperatorPolicy:
     _refuse_unknown(path, "operator", tbl,
-                    {"name", "notes_prefix", "repository_aliases"})
+                    {"name", "notes_prefix", "repository_aliases", "vocabulary_aliases"})
     name = tbl.get("name", "operator")
     if type(name) is not str or not _OPERATOR_NAME.fullmatch(name):
         raise ConfigError(f"{path}: operator.name must be a lowercase handle like 'operator'")
@@ -843,8 +847,13 @@ def _operator(path: Path, tbl: dict) -> OperatorPolicy:
             type(k) is str and type(v) is str and _REPO_SLUG.fullmatch(k) and _REPO_SLUG.fullmatch(v)
             for k, v in aliases.items())):
         raise ConfigError(f"{path}: operator.repository_aliases must map owner/repo to owner/repo")
+    vocab = tbl.get("vocabulary_aliases", [])
+    if (not isinstance(vocab, list) or not all(
+            type(iri) is str and re.fullmatch(r"https?://[^\s<>\"{}|^`\\]+[#/]", iri) for iri in vocab)):
+        raise ConfigError(f"{path}: operator.vocabulary_aliases must be namespace IRIs ending in # or /")
     return OperatorPolicy(name=name, notes_prefix=notes,
-                          repository_aliases=tuple(sorted(aliases.items())))
+                          repository_aliases=tuple(sorted(aliases.items())),
+                          vocabulary_aliases=tuple(vocab))
 
 
 def _inbox_operators(path: Path, tbl: dict) -> tuple[str, ...]:

@@ -18,6 +18,7 @@ import os
 import shutil
 from types import SimpleNamespace
 from unittest.mock import patch
+os.environ["SHANTY_SHARE_REPOSITORY"] = "example-owner/shantytown"  # aegis-srgm: from the deployment
 
 # Release source must stay clean when modules load.
 sys.dont_write_bytecode = True
@@ -56,7 +57,7 @@ class Publication(unittest.TestCase):
         self.archive.with_name(self.archive.name + ".sha256").write_text(sha + "  " + self.archive.name + "\n")
         self.proof = {
             "schema": "quipu.repository-share-producer/v1",
-            "source_repository": "scbrown/shantytown",
+            "source_repository": "example-owner/shantytown",
             "source_revision": self.revision,
             "release_tag": "v1.2.3",
             "archive_sha256": sha,
@@ -103,7 +104,7 @@ class Publication(unittest.TestCase):
     def test_foreign_repository_and_wrong_source_refuse(self):
         self.prepare()
         for field, value in [
-            ("source_repository", "scbrown/quipu"),
+            ("source_repository", "example-owner/quipu"),
             ("source_revision", "f" * 40),
             ("release_tag", "v9.9.9"),
             ("archive_sha256", "f" * 64),

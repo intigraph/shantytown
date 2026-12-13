@@ -25,7 +25,8 @@ class Links(dict):
 def link_query(onto, graph=None):
     from .seeds_plate import _iri
     branches = []
-    for kind in (onto + "Directive", QUECHUA + "Directive", "https://scbrown.github.io/quechua/ns#Directive"):
+    legacy = tuple(ns + "Directive" for ns in operator_policy.current().vocabulary_aliases)
+    for kind in (onto + "Directive", QUECHUA + "Directive", *legacy):
         for relation in (onto + "trackedBy", QUECHUA + "trackedBy", QUECHUA + "aboutWorkItem"):
             branches.append(f"{{ ?d a {_iri(kind)} ; {_iri(relation)} ?t . }}")
     label = operator_policy.current().directive_label

@@ -251,7 +251,24 @@ handle, `name` (default `operator`):
 name = "operator"            # lowercase handle
 notes_prefix = "operator"    # item-note fields; defaults to name
 repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
+vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namespace spellings
 ```
+
+`vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
+Quechua facts may still use. Reads accept them as the canonical namespace
+(`https://w3id.org/intigraph/quechua/ns#`); nothing is written under them and
+stored facts are never rewritten. With none configured, only the canonical
+namespace is read.
+
+The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
+the `directive_label` parameter. Reload the stored queries before installing a
+shantytown that passes it.
+
+Two release identities are repository settings, not source:
+`SHANTY_SHARE_REPOSITORY` (environment, default the project's repository) names
+where the repository share is published, and the repository variable
+`HOMEBREW_TAP_REPO` names the tap that `release.yml` notifies (unset: no
+notification; the tap reconciles on its own schedule).
 
 | Derived from `name` | Default |
 |---|---|

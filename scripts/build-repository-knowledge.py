@@ -8,6 +8,17 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 
+
+def _share_repository():
+    """The repository named in provenance links: the same identity the share
+    is published under (publish_repository_share.share_repository, aegis-srgm)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "share_publisher", Path(__file__).with_name("publish_repository_share.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.share_repository()
+
 A = "http://aegis.gastown.local/ontology/"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
@@ -128,7 +139,7 @@ def render(source, revision, lookup):
         fact(
             subject,
             PROV + "wasDerivedFrom",
-            "https://github.com/scbrown/shantytown/blob/" + revision + "/" + path,
+            "https://github.com/" + _share_repository() + "/blob/" + revision + "/" + path,
             iri=True,
         )
         for key, value in record.get("properties", {}).items():

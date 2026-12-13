@@ -23,14 +23,21 @@ from . import seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
 SEEDS = "https://seeds.local/"
-BLOCKED_ON = ("https://scbrown.github.io/quechua/ns#blockedOn",
-              "https://w3id.org/intigraph/quechua/ns#blockedOn")
+QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
+BLOCKED_ON = (QUECHUA + "blockedOn",)
+
+
+def blocked_on():
+    """The canonical blockedOn edge plus the earlier namespace spellings this
+    deployment's stored facts may still use ([operator] vocabulary_aliases,
+    aegis-srgm). Read aliases only: nothing is written under them."""
+    return BLOCKED_ON + tuple(ns + "blockedOn" for ns in operator_policy.current().vocabulary_aliases)
 
 
 def blocked_on_pattern(subject, target):
     """Explicit read aliases for one published Quechua edge, no write fallback."""
     return "{ " + " UNION ".join("{ " + subject + " <" + iri + "> " + target + " }"
-                                  for iri in BLOCKED_ON) + " } "
+                                  for iri in blocked_on()) + " } "
 
 
 MESSAGE_PATTERN = json.dumps(r"^\s*(inbox:|mail:)")
@@ -100,6 +107,10 @@ OWNER_MEMBERSHIP = frozenset({
         "status", "issueType", "specVersion", "blockedOn", "revision")),
     *BLOCKED_ON,
 })
+
+
+def owner_membership():
+    return OWNER_MEMBERSHIP | frozenset(blocked_on())
 
 
 def _iri(value: str) -> str:
@@ -738,7 +749,7 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
         while True:
             try:
                 seeds_read_cache.certify_projection(
-                    proof.quipu_url, graphs, set(selected), OWNER_MEMBERSHIP, timeout, urlopen)
+                    proof.quipu_url, graphs, set(selected), owner_membership(), timeout, urlopen)
                 break
             except seeds_read_cache.UnselectedMembershipChanges as change:
                 # Only the fused candidate/guard relation can prove that a

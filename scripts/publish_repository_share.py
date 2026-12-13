@@ -18,9 +18,20 @@ import tempfile
 # Release source must stay clean when modules load.
 sys.dont_write_bytecode = True
 
-REPOSITORY = "scbrown/shantytown"
 EVENT_REPOSITORY = "intigraph/shantytown"
 PUBLISHED_EVENT = "repository-pendant-published"
+
+
+def share_repository():
+    """The repository whose release carries the share (aegis-srgm).
+
+    The project's canonical home, the same repository the completion event
+    names; a fork sets SHANTY_SHARE_REPOSITORY. Never a person's account."""
+    value = os.environ.get("SHANTY_SHARE_REPOSITORY", "") or EVENT_REPOSITORY
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[a-z][a-z0-9-]*", value):
+        raise ValueError("share repository identity is not owner/repo")
+    return value
+
 MEMBERS = {"export.nt", "export.ttl", "payload.nq", "manifest.json", "manifest.ttl", "shapes.ttl", "queries.ttl", "alignments.ttl"}
 
 # Same ancillary byte bound as the native share contract. This source route
@@ -207,7 +218,7 @@ def publish(tag, revision, output):
         (prepared / (archive_name + ".sha256")).write_text(digest(archive) + "  " + archive_name + "\n")
         proof = {
             "schema": "quipu.repository-share-producer/v1",
-            "source_repository": REPOSITORY,
+            "source_repository": share_repository(),
             "source_revision": revision,
             "release_tag": tag,
             "archive_sha256": digest(archive),
@@ -222,7 +233,7 @@ def publish(tag, revision, output):
         names = sorted(p.name for p in prepared.iterdir())
         if held():
             raise ValueError("publication held after preparation")
-        available = json.loads(command(["gh", "release", "view", tag, "--repo", REPOSITORY, "--json", "assets"]))
+        available = json.loads(command(["gh", "release", "view", tag, "--repo", share_repository(), "--json", "assets"]))
         present = {a["name"] for a in available["assets"]} & set(names)
         if present and present != set(names):
             raise ValueError("partial publication; explicit reconciliation required")
@@ -232,7 +243,7 @@ def publish(tag, revision, output):
         if not present:
             if held():
                 raise ValueError("publication held immediately before upload")
-            command(["gh", "release", "upload", tag, "--repo", REPOSITORY, *(output / name for name in names)])
+            command(["gh", "release", "upload", tag, "--repo", share_repository(), *(output / name for name in names)])
         downloaded = private / "downloaded"
         downloaded.mkdir()
         command(
@@ -242,7 +253,7 @@ def publish(tag, revision, output):
                 "download",
                 tag,
                 "--repo",
-                REPOSITORY,
+                share_repository(),
                 "--dir",
                 downloaded,
                 *(arg for name in names for arg in ("--pattern", name)),
