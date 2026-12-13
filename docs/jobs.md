@@ -37,6 +37,39 @@ every host has been measured free of timed job files.
 A refused timed file binds no duty, so it does not make the host's duty
 inventory incomplete. Any other broken job file still does.
 
+## Declare a Chaski scheduled job that runs a Shuttle workflow
+
+Chaski's Quipu-declared scheduled jobs (Chaski `docs/quipu-scheduled-jobs.md`)
+read one `quipu:ScheduledJob` node per job and start a pinned Shuttle workflow
+when it falls due. `st work jobs declare` writes that node in one command:
+
+```sh
+st work jobs declare weekly-digest --graph urn:aegis:scheduled:chaski \
+    --owner operator --every P7D --start 2026-12-01T09:00:00 --tz Europe/Berlin \
+    --workflow weekly-digest-v1@3 --digest <workflow sha256> --host host-a \
+    [--focus IRI] [--param name=IRI] [--grace SECONDS] [--shadow] [-n]
+```
+
+- The schedule is either `--every` with an ISO 8601 duration (weeks, days,
+  hours, minutes or seconds, no months, at least 60s) anchored at `--start`, or
+  one `--deadline` timestamp. `--tz` is required, and a time without an offset
+  is read in that zone.
+- The node is always written with `enabled false`. `--shadow` adds
+  `shadow true`, so Chaski records would-start firings only. Enabling a job is a
+  separate, reviewed change. This command never enables anything.
+- It prints the node and the canonical `job_digest`. The digest is Chaski's
+  `job_digest` over the same fields, and the operator pins it in Chaski's
+  scheduled-jobs config (`pins: {<name>: <digest>}`). `-n` prints the same output
+  and writes nothing.
+- It refuses to replace an existing node or label. It writes through Quipu's
+  authenticated write path and reads the node back with Chaski's own loader
+  query. It succeeds only if the served fields hash to the printed digest and
+  `enabled` reads back `false`.
+
+`--graph` is required and names the graph Chaski's config reads. It is not the
+`[jobs] graph`. Exit codes match `new`: 0 written and verified, 1 refused with
+nothing written, 2 outcome unknown (read back before you retry).
+
 ## Declare a scheduled job
 
 ```toml
@@ -328,6 +361,7 @@ host" is how one job ends up firing on two machines.
 
 ```
 st work jobs new <name>      declare a scheduled job in Quipu; -n prints it and writes nothing
+st work jobs declare <name>  write one Chaski ScheduledJob node (enabled false); prints the job_digest to pin
 st work jobs [list]          every job: trigger, next due, last result, action
 st work jobs check [name]    would it fire NOW, and why — reads sources, writes nothing
 st work jobs run <name>      fire once now, in the foreground; recorded, never retried

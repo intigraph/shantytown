@@ -2515,7 +2515,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("-n", "--dry-run", action="store_true", help="read inputs only, no Jev or writes")
 
     jb = leaf("jobs", help="declared jobs, from Quipu ([jobs] graph) — job files are "
-                           "deprecated: new | list | check [name] | run <name> | history [name]")
+                           "deprecated: new | declare | list | check [name] | run <name> | history [name]")
     jb.add_argument("--graph", help="read declarations from this explicit Quipu graph "
                     "(default: [jobs] graph in shantytown.toml); list/check only until "
                     "the signed execution lane is enabled")
@@ -2544,6 +2544,32 @@ def build_parser() -> argparse.ArgumentParser:
                         help="declare it disabled (visible, never fired)")
     jb_new.add_argument("-n", "--dry-run", action="store_true",
                         help="print the declaration only; write nothing")
+    jb_decl = jb_sub.add_parser(
+        "declare", help="write ONE Chaski quipu:ScheduledJob node (enabled false), "
+                        "read it back and print the job_digest to pin")
+    jb_decl.add_argument("name")
+    jb_decl.add_argument("--graph", dest="declare_graph", required=True, metavar="IRI",
+                         help="the named graph Chaski's scheduled-jobs config reads")
+    jb_decl.add_argument("--owner", required=True)
+    decl_when = jb_decl.add_mutually_exclusive_group(required=True)
+    decl_when.add_argument("--every", metavar="ISO_DURATION",
+                           help="repeat period, e.g. P7D or PT6H (no months; >= 60s)")
+    decl_when.add_argument("--deadline", metavar="TIMESTAMP",
+                           help="fire once at this ISO 8601 time")
+    jb_decl.add_argument("--start", metavar="TIMESTAMP",
+                         help="first due time --every repeats from (required with --every)")
+    jb_decl.add_argument("--tz", required=True, help="IANA timezone (required)")
+    jb_decl.add_argument("--workflow", required=True, metavar="NAME@VERSION")
+    jb_decl.add_argument("--digest", required=True, help="the workflow's SHA-256")
+    jb_decl.add_argument("--host", required=True, help="host scope Chaski must match")
+    jb_decl.add_argument("--grace", type=int, metavar="SECONDS",
+                         help="lateness allowed before a due time is stale (Chaski default 900)")
+    jb_decl.add_argument("--focus", metavar="IRI")
+    jb_decl.add_argument("--param", action="append", default=[], metavar="NAME=IRI")
+    jb_decl.add_argument("--shadow", action="store_true",
+                         help="declare shadow true: Chaski records would-start firings only")
+    jb_decl.add_argument("-n", "--dry-run", action="store_true",
+                         help="print the node and digest; write nothing")
     jb_sub.add_parser("list", help="every job: trigger, next due, last result")
     jb_check = jb_sub.add_parser(
         "check", help="would it fire NOW, and why — reads events, writes nothing")
@@ -18307,6 +18333,41 @@ def _cmd_jobs_new(a) -> int:
     return OK
 
 
+def _cmd_jobs_declare(a) -> int:
+    """st work jobs declare: one Chaski ScheduledJob node, written enabled false.
+    Exit 0 written, read back and digest matched; 1 refused (nothing written);
+    2 outcome unknown (read back before retrying — the write may have committed)."""
+    from . import quipu_scheduled_job as qsj
+    try:
+        decl = qsj.declare(
+            a.name, owner=a.owner, host=a.host, tz=a.tz, workflow=a.workflow,
+            digest=a.digest, every=a.every, start=a.start, deadline=a.deadline,
+            grace=a.grace, focus=a.focus, params=a.param, shadow=a.shadow)
+        graph = qsj.ScheduledJobGraph(a.declare_graph, root=a.root) if not a.dry_run else None
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    print(f"scheduled job {a.name} ({decl.iri}) -> graph {a.declare_graph}, enabled false"
+          f"{', shadow true' if a.shadow else ''}")
+    print(decl.turtle, end="")
+    print(f"job_digest {decl.digest}")
+    if a.dry_run:
+        print("dry run: nothing written")
+        return OK
+    try:
+        served = graph.write(decl)
+    except qsj.JobRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except qsj.JobsUnavailable as exc:
+        print(f"cannot tell: {exc}", file=sys.stderr)
+        return CANNOT_TELL
+    print(f"declared and read back: {decl.iri} job_digest {served}")
+    print(f"pin in Chaski's scheduled-jobs config: pins: {{{a.name}: {served}}}; "
+          "enabling is a separate reviewed change")
+    return OK
+
+
 def _cmd_jobs(a) -> int:
     """st work jobs [list] | check [name] | run <name> | history [name].
 
@@ -18317,6 +18378,10 @@ def _cmd_jobs(a) -> int:
     """
     from . import jobs as jobs_mod
     verb = getattr(a, "jobs_sub", None) or "list"
+    if verb == "declare":
+        # Chaski's ScheduledJob graph is named explicitly; never the [jobs]
+        # graph, whose catalogue reader does not know this node shape.
+        return _cmd_jobs_declare(a)
     if not getattr(a, "graph", None):
         # Job config lives in Quipu (directive crew/scheduled-jobs). Once a
         # deployment names its graph, the read surface goes there with no TOML
