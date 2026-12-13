@@ -19,7 +19,8 @@ def _rec(tmp_path, **kw):
 def test_tool_env_is_inside_the_job_worktree_scratch(tmp_path):
     env = eph.codex_job_tool_env(_rec(tmp_path))
     base = (tmp_path / "ws" / ".work" / "job-env").absolute()
-    assert env == {"XDG_RUNTIME_DIR": str(base / "run"),
+    short = eph.job_tmpdir(dict(name="eph-task-abc123", workspace=str(tmp_path / "ws")))
+    assert env == {"XDG_RUNTIME_DIR": str(short / "run"),
                    "ANSIBLE_LOCAL_TEMP": str(base / "ansible-local"),
                    "ANSIBLE_REMOTE_TEMP": str(base / "ansible-remote"),
                    "ANSIBLE_HOME": str(base / "ansible-home"),
@@ -49,6 +50,8 @@ def test_tool_env_args_pass_the_launch_allowlist(tmp_path):
 
 @pytest.mark.parametrize("arg", [
     'shell_environment_policy.set.XDG_RUNTIME_DIR="/run/user/1000"',
+    'shell_environment_policy.set.XDG_RUNTIME_DIR="/tmp/stj-0123456789abcdef/elsewhere"',
+    'shell_environment_policy.set.XDG_RUNTIME_DIR="/tmp/stj-0123456789abcdef"',
     'shell_environment_policy.set.PATH="/x/.work/job-env/run"',
     'shell_environment_policy.set.UV_CACHE_DIR="/x/.work/job-env/elsewhere"',
     'shell_environment_policy.set.ANSIBLE_LOCAL_TEMP="/x/.work/job-env/run; rm -rf /"',
@@ -216,3 +219,63 @@ def test_rust_parallelism_defaults_reach_job_shells(tmp_path, monkeypatch, job, 
 def test_rust_job_brief_requests_focused_targets():
     assert "cargo test -p <crate> --test <name>" in eph._COMMON
     assert "unless the item asks\nfor the full suite" in eph._COMMON
+
+
+def test_runtime_dir_keeps_the_user_manager_socket_under_the_unix_limit(tmp_path):
+    # A 136-byte worktree runtime dir made `systemd-run --user --scope` fail
+    # with E2BIG: systemd builds $XDG_RUNTIME_DIR/systemd/private from it.
+    deep = tmp_path / ("w" * 80)
+    deep.mkdir()
+    rec = _rec(deep)
+    runtime = eph.codex_job_tool_env(rec)["XDG_RUNTIME_DIR"]
+    assert len(os.fsencode(runtime + "/systemd/private")) < 108
+    workspace_runtime = str(deep / "ws" / ".work" / "job-env" / "run")
+    assert len(os.fsencode(workspace_runtime + "/systemd/private")) >= 108
+
+
+def test_runtime_dir_links_the_bus_and_user_manager_to_the_real_runtime(tmp_path):
+    rec = _rec(tmp_path)
+    real = tmp_path / "real-run"
+    (real / "systemd").mkdir(parents=True)
+    try:
+        eph.make_job_runtime_dir(rec, real=real)
+        run = eph.job_tmpdir(rec) / "run"
+        assert str(run) == eph.codex_job_tool_env(rec)["XDG_RUNTIME_DIR"]
+        assert stat.S_IMODE(os.lstat(run).st_mode) == 0o700
+        assert os.readlink(run / "bus") == str(real / "bus")
+        assert os.readlink(run / "systemd") == str(real / "systemd")
+        # A relaunch is idempotent and repoints a stale link.
+        os.unlink(run / "bus")
+        os.symlink("/elsewhere/bus", run / "bus")
+        eph.make_job_runtime_dir(rec, real=real)
+        assert os.readlink(run / "bus") == str(real / "bus")
+    finally:
+        eph.remove_job_tmpdir(rec)
+    assert real.exists() and (real / "systemd").exists()
+
+
+def test_a_non_link_runtime_entry_refuses(tmp_path):
+    rec = _rec(tmp_path)
+    try:
+        eph.make_job_tmpdir(rec)
+        run = eph.job_tmpdir(rec) / "run"
+        run.mkdir(mode=0o700)
+        (run / "systemd").mkdir()
+        with pytest.raises(eph.Refused):
+            eph.make_job_runtime_dir(rec, real=tmp_path / "real-run")
+    finally:
+        eph.remove_job_tmpdir(rec)
+
+
+def test_writing_the_sandbox_creates_the_linked_runtime_dir(tmp_path, monkeypatch):
+    rec = _rec(tmp_path)
+    monkeypatch.setattr(eph, "codex_job_sandbox",
+                        lambda r, unattended, cache_home=None: ["-c", 'sandbox_mode="workspace-write"'])
+    monkeypatch.setattr(eph, "controller_runtime_dir", lambda: tmp_path / "real-run")
+    try:
+        eph.write_codex_job_sandbox(rec, tmp_path / "home", unattended=False,
+                                    cache_home=tmp_path / "cache")
+        run = eph.job_tmpdir(rec) / "run"
+        assert os.readlink(run / "systemd") == str(tmp_path / "real-run" / "systemd")
+    finally:
+        eph.remove_job_tmpdir(rec)

@@ -1255,8 +1255,12 @@ def _drain_environment(root, source=None) -> dict | None:
                 else:
                     env[key] = value
         else:
-            scratch = codex_job_tool_env(rec or {}).get("XDG_RUNTIME_DIR")
-            if rec is None or scratch and env.get("XDG_RUNTIME_DIR") == scratch:
+            scratch = {codex_job_tool_env(rec or {}).get("XDG_RUNTIME_DIR")}
+            if (rec or {}).get("workspace"):
+                # Jobs launched before the runtime dir moved to /tmp/stj-*.
+                scratch.add(str(Path(rec["workspace"]).absolute() / ".work" / "job-env" / "run"))
+            scratch.discard(None)
+            if rec is None or env.get("XDG_RUNTIME_DIR") in scratch:
                 # Legacy jobs have no controller snapshot. Keep tickets queued
                 # for the existing controller drain; never guess a bus address.
                 return None
@@ -2216,7 +2220,54 @@ def codex_job_tool_env(rec: dict) -> dict:
     env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
     if short := job_tmpdir(rec):
         env["TMPDIR"] = str(short)
+        # systemd 259 reaches the user manager only through
+        # $XDG_RUNTIME_DIR/systemd/private and ignores DBUS_SESSION_BUS_ADDRESS
+        # for --user. Under the worktree that socket path passed AF_UNIX's
+        # 108-byte limit, so `systemd-run --user --scope -p MemoryMax=...`
+        # failed with E2BIG and memory-capped rehearsals could not run as jobs.
+        env["XDG_RUNTIME_DIR"] = str(short / JOB_RUNTIME_LEAF)
     return env
+
+
+#: The short tool-shell runtime dir, inside the job's private /tmp/stj-* dir.
+JOB_RUNTIME_LEAF = "run"
+#: Entries linked from the job runtime dir to the controller's real one, so the
+#: user manager and session bus stay reachable while everything else a tool
+#: writes under XDG_RUNTIME_DIR stays job-local.
+JOB_RUNTIME_LINKS = ("bus", "systemd")
+
+
+def controller_runtime_dir() -> Path:
+    return Path("/run/user") / str(os.getuid())
+
+
+def make_job_runtime_dir(rec: dict, real: Path | None = None) -> None:
+    """Create <job tmpdir>/run (0700) with bus and systemd linked to the real runtime dir."""
+    short = job_tmpdir(rec)
+    if short is None:
+        return
+    make_job_tmpdir(rec)
+    real = Path(real or controller_runtime_dir())
+    parent = os.open(str(short), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = _private_dir_at(parent, JOB_RUNTIME_LEAF)
+    finally:
+        os.close(parent)
+    try:
+        for name in JOB_RUNTIME_LINKS:
+            target = str(real / name)
+            try:
+                if os.readlink(name, dir_fd=fd) == target:
+                    continue
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise Refused(f"job runtime entry {name!r} is not a link st owns "
+                              f"({error.strerror}); refusing to launch") from None
+            os.symlink(target, name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 #: A path GIT_SSH_COMMAND can carry unquoted: git runs that value through a shell.
@@ -2384,6 +2435,7 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
     if env := codex_job_tool_env(rec):
         make_job_tool_dirs(rec["workspace"], JOB_TOOL_ENV.values())
         make_job_tmpdir(rec)
+        make_job_runtime_dir(rec)
         write_codex_job_ssh(rec)
     path = Path(home) / CODEX_SANDBOX_FILE
     for p in (Path(home), path):
@@ -2413,7 +2465,8 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|shell_environment_policy\.set\.(?:XDG_RUNTIME_DIR|ANSIBLE_LOCAL_TEMP'
                           r'|ANSIBLE_REMOTE_TEMP|ANSIBLE_HOME|npm_config_cache|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
                           r'(?:run|ansible-local|ansible-remote|ansible-home|npm-cache|uv-cache|cargo|go-cache|tmp)"'
-                          r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"')
+                          r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"'
+                          r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"')
 
 
 def codex_job_build_args() -> list:
