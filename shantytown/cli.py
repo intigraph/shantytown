@@ -6167,6 +6167,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 and recruitment is None and recruiter_scope is None and not a.retry):
             return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
                                          a._startup_failure, unverified=True)
+        if rc == REFUSED and getattr(a, "_admission_busy", False):
+            # Another launch held the account admission lock. Nothing ran and
+            # nothing is wrong with the item: queue it again like a capacity
+            # wait. Ending it "failed" posted run evidence for a job that never
+            # started and held the item out of recruitment for the 6h backoff.
+            why = getattr(a, "_startup_failure", "") or "account admission busy"
+            return _spawn_requeue_launch(a, rec, req, policy, actor, ticket,
+                                         why, unverified=False)
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).

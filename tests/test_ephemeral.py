@@ -3807,6 +3807,32 @@ def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypa
     assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
 
 
+def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeypatch):
+    from shantytown import recruit
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                           during=lambda a: setattr(a, '_admission_busy', True))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket['item'] == 'it-1' and not eph.live(root)
+    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+    # The queued ticket keeps the item claimed, so the failed-task backoff
+    # never strands it.
+    recs = eph.records(root)
+    assert 'it-1' in recruit.claimed(root, recs, eph.tickets(root))
+
+
+def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False)
+    _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1')
+    assert eph.tickets(root) == []
+    assert eph.records(root)[0]['result']['cause'] == 'launch refused'
+
+
 def test_submission_retry_leads_its_priority_but_never_p0(tmp_path):
     old = _ticket(tmp_path, 'it-old', 1, NOW, '000000000001')
     retry = _ticket(tmp_path, 'it-retry', 1, NOW + 5, '000000000002')
