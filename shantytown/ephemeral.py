@@ -1776,8 +1776,29 @@ def _bound_job_servers(rec: dict) -> set:
     return set(spec["server_defs"]) & set(spec.get("mcp_servers") or ())
 
 
+def _receipt_refusal(rec: dict, servers: set, kit_source: str | None) -> str:
+    """Why provisioning's MCP receipt cannot stand in for an unreadable kit, or ""."""
+    receipt = rec.get("kit_mcp_receipt")
+    names = lambda value: isinstance(value, list) and all(isinstance(n, str) for n in value)
+    if not (isinstance(receipt, dict) and names(receipt.get("kit")) and names(receipt.get("job"))):
+        return "provisioning recorded no valid receipt for this job"
+    if not kit_source or receipt.get("source") != kit_source:
+        return "the receipt is not bound to the configured kit source"
+    kit, job = set(receipt["kit"]), set(receipt["job"])
+    if kit & job or servers != kit | job:
+        return "the file's servers differ from the provisioning receipt"
+    if job:
+        spec = rec.get("jobspec") if isinstance(rec.get("jobspec"), dict) else {}
+        if not spec.get("sha256") or spec.get("sha256") != receipt.get("jobspec_sha256"):
+            return "the job spec changed since provisioning"
+        if not job <= _bound_job_servers(rec):
+            return "job-only servers are no longer bound by a valid job spec"
+    return ""
+
+
 def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
-                          before_provision=False) -> str:
+                          before_provision=False, kit_unavailable: str | None = None,
+                          kit_error: str | None = None, kit_source: str | None = None) -> str:
     """Why the launcher must NOT accept Claude Code's folder-trust dialog for this
     job's worktree, or "" when it may (sattler ruling, aegis-e579, 11-21).
 
@@ -1838,11 +1859,31 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
         if not isinstance(servers, dict):
             return f"mcpServers must be a JSON object: {diagnostic}"
         servers = set(servers)
-        allowed = set(expected_servers if expected_servers is not None else ())
-        # The job-only servers st bound into THIS job's hashed spec (za4f.2:
-        # an anonymous quipu-read) are st's kit too; provisioning writes
-        # them into .mcp.json before the trust dialog appears.
-        allowed |= _bound_job_servers(rec)
+        if kit_error is not None:
+            # The kit source ANSWERED, and the answer was empty, rejected,
+            # truncated or malformed: a definite answer, never an outage.
+            return f"{diagnostic}: the provisioned kit is not established ({kit_error})"
+        if kit_unavailable is None:
+            allowed = set(expected_servers if expected_servers is not None else ())
+            # The job-only servers st bound into THIS job's hashed spec (za4f.2:
+            # an anonymous quipu-read) are st's kit too; provisioning writes
+            # them into .mcp.json before the trust dialog appears.
+            allowed |= _bound_job_servers(rec)
+        else:
+            # The kit source NEVER ANSWERED at launch (an outage, not "no kit").
+            # An empty comparison set would blame the kit's own servers, so use
+            # the receipt provisioning wrote for THIS job instead, under the same
+            # rules the live check applies, and refuse on any doubt:
+            #   - the receipt is well formed and bound to the configured source;
+            #   - the file names EXACTLY the receipted crew-kit and job-only names;
+            #   - job-only names are re-authorized now: the job spec is the one
+            #     that authorized them (same digest) and still binds them.
+            # The digest check below still pins the exact bytes.
+            why = _receipt_refusal(rec, servers, kit_source)
+            if why:
+                return f"{diagnostic}: the kit could not be read ({kit_unavailable}); {why}"
+            receipt = rec["kit_mcp_receipt"]
+            allowed = set(receipt["kit"]) | set(receipt["job"])
         if not allowed or not servers <= allowed:
             return f"{diagnostic} names servers outside the provisioned kit: " + \
                    ", ".join(sorted(servers - allowed)[:5] or ["(no kit to compare)"])
