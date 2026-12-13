@@ -211,7 +211,7 @@ def promotion(quote, requester, urgent, *, expected_requester=None, displaced=()
 
 
 def reorder(previous_rank, rank):
-    """A rank-only move within Now (Sattler ruling B, aegis-vlgs): recorded, not quoted."""
+    """Record both ranks for a move within Now."""
     return json.dumps({'schema': 'queue-reorder/v1', 'lane': 'now',
                        'previous_rank': previous_rank, 'rank': rank}, sort_keys=True)
 

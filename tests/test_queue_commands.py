@@ -384,7 +384,7 @@ def _reorder_args(tmp_path, rank):
 
 
 def test_rank_only_reorder_within_now_needs_no_operator_quote(tmp_path):
-    """Sattler ruling B (aegis-vlgs): aegis-336, in Now at r7 with no rank, set to 3.5."""
+    """An unranked item already in Now can receive its first rank."""
     tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank=None, revision=7)
     tracker.rows.append(vars(tracker.items['test-1']))
     result = work_item.command(_reorder_args(tmp_path, '3.5'), tracker)

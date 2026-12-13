@@ -361,9 +361,7 @@ def _command(args, tracker):
                     expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
                     displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
             else:
-                # Sattler ruling B (aegis-4uog, aegis-vlgs): a rank-only reorder of an
-                # item already in Now adds nothing to Now, so it is routine grooming,
-                # not a promotion. Only ENTRY into Now needs the operator's quote.
+                # Changing order leaves Now membership unchanged.
                 queue_comment = reorder(item.rank, fields['rank'])
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')

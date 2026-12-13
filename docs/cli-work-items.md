@@ -2,6 +2,14 @@
 
 The commands under `st work` that change an item, hold it behind a gate or account for what it cost. This page is part of [the CLI reference](cli.md).
 
+## Reordering items in Now
+
+On Seeds, use `st work item update ITEM --if-revision N --rank 3.5` to
+change the rank of an item already in Now. The queue read must be complete
+and within its caps. The update records the previous and new ranks in
+`queue_reorder`. Moving an item into Now still requires an explicit rank,
+`--quote`, `--urgent` and a `--requester` matching `SHANTY_QUEUE_REQUESTER`.
+
 ## Replacing work-item text
 
 `st work item update ITEM --notes-file FILE` fills empty notes or verifies an
