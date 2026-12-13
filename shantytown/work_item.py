@@ -344,8 +344,12 @@ def _command(args, tracker):
             raise ValueError('lane/rank transition revision UNKNOWN')
         if 'rank' in fields:
             rank_order(fields['rank'])
+        # Only entering Now, or reordering WITHIN Now, needs the capped queue read.
+        # Leaving Now only lowers occupancy, so it never reads the queue: an
+        # over-cap Now (which refuses that read) must stay recoverable (aegis-4uog).
         if (fields.get('lane') == 'now' and item.lane != 'now'
-                or 'rank' in fields and item.lane == 'now' and fields['rank'] != item.rank):
+                or 'rank' in fields and item.lane == 'now' and fields.get('lane', 'now') == 'now'
+                and fields['rank'] != item.rank):
             rows = validate(tracker.queue_rows())
             queue_comment = promotion(getattr(args, 'quote', None),
                 getattr(args, 'requester', None), getattr(args, 'urgent', False),
