@@ -4794,7 +4794,10 @@ def _spawn_governor_refusal(a, card) -> str:
                 verdict, item, policy=getattr(cfg.governor, "dream", dream_admission.Policy()),
                 label=cfg.dream.class_label,
                 cycles=dream_admission.cycle_membership(state, _tracker(a), getattr(item, "assignee", None)),
-                live_jobs=dream_admission.fleet_jobs(a, cfg, ephemeral.live(a.root)),
+                live_jobs=dream_admission.fleet_jobs(a, cfg, [
+                    job for job in ephemeral.live(a.root)
+                    # This spawn's own reservation is not another job (aegis-wye3.2).
+                    if rec is None or job.get("name") != rec.get("name")]),
                 lane=getattr(item, "assignee", None))
             state.count_admission(not refusal)
             if refusal:
@@ -5818,153 +5821,173 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             a._spawn_candidate_record = rec
-            governor_refusal = _spawn_governor_refusal(a, probe)
-            # Only a measured exclusion can be deliberately overridden. Account
-            # identity, UNKNOWN accounting and capacity waits keep their gates.
-            if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
-                    and "governor" in preflight_overrides):
-                rec["governor_preflight_refusal"] = str(governor_refusal)
-                governor_refusal = ""
-            if refusal := governor_refusal:
-                if isinstance(refusal, spawn_preflight.GovernorExclusion):
-                    raise eph.Refused(str(refusal) + "; --despite-governor REASON")
-                from .fleet_governor import CapacityWait
-                if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
-                        and recruiter_scope is None and recruitment is None and workflow is None):
+            # aegis-wye3.2: reserve under the lock, then release it. The LAUNCHING
+            # record counts toward the cap and the duplicate checks of every other
+            # spawn (live(), task/merge/review holders), so admission stays
+            # serialised while the slow steps below (governor, GitHub binding, git
+            # worktree, mini registration, provisioning, tracker and Quipu writes)
+            # run without it. Before, they ran inside it and queued every spawn
+            # and drain behind them: max 103 s measured 2026-12-13.
+            if not a.dry_run:
+                eph.write(a.root, rec)
+        governor_refusal = _spawn_governor_refusal(a, probe)
+        # Only a measured exclusion can be deliberately overridden. Account
+        # identity, UNKNOWN accounting and capacity waits keep their gates.
+        if (isinstance(governor_refusal, spawn_preflight.GovernorExclusion)
+                and "governor" in preflight_overrides):
+            rec["governor_preflight_refusal"] = str(governor_refusal)
+            governor_refusal = ""
+        if refusal := governor_refusal:
+            if isinstance(refusal, spawn_preflight.GovernorExclusion):
+                raise eph.Refused(str(refusal) + "; --despite-governor REASON")
+            from .fleet_governor import CapacityWait
+            if (isinstance(refusal, CapacityWait) and a.ephemeral and not a.retry
+                    and recruiter_scope is None and recruitment is None and workflow is None):
+                # Outside the admission lock now (aegis-wye3.2): retake it to drop
+                # this spawn's reservation and requeue, as one step.
+                with eph.lock(a.root):
+                    eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
                         eph.release(a.root, ticket["id"])
                         a._ticket_requeued = True
                         return OK
                     return _spawn_enqueue(a, req, policy, actor, refusal)
-                raise eph.Refused(refusal)
-            if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
-                from . import review_enqueue
-                try:
-                    review_enqueue.attended_directory(policy)
-                except Exception as error:
-                    raise eph.Refused('attended enqueue custody admission unproved ('
-                                      + type(error).__name__ + ')') from None
-                info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
-                head = info.get('head', {}).get('sha') or ''
-                if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
-                        or info.get('number') != rec['pr']
-                        or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
-                    raise eph.Refused('attended review launch PR/head binding unproved')
-                if workflow is not None and head != req.head:
-                    raise eph.Refused('workflow focus head moved during admission')
-                rec['head'] = head
-            if policy.task_publish_first:
-                from .task_checkpoint import resume
-                resume(a.root, rec)
-            rec['task_publish_first'] = policy.task_publish_first
-            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                _spawn_drop_landed_resume(rec, cfg=cfg)
-            if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-                rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
-                if adopted_pr is not None:
-                    rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
-            shared = _spawn_checkout(rec)
-            if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
-                # aegis-za4f D4: a named repo that resolves no checkout used to
-                # fall back to a scratch dir silently, so a task job had no
-                # source to edit and could only report blocked. Refuse instead.
-                raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
-                                  "the job's worktree from; pass --checkout <path> or clone "
-                                  "it first. Not falling back to a scratch dir.")
-            if a.dry_run:
-                from .grants import bind_job
-                bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
-                         tracker=_tracker(a), persist=False, admins=_grant_admins(a))
-                if recruiter_scope is not None and a.json:
-                    print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
-                                      'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
-                                      'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
-                                      'head': req.head, 'item': req.item, 'job': req.job}))
-                    return OK
-                print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
-                      f"{rec['harness']}, worktree of {shared or 'scratch'}, "
-                      f"reports to {rec['administrator']})")
-                # Preview the prompt the job would get: a real launch records
-                # the source checkout before the prompt is built (aegis-za4f).
-                print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
-                return OK
-            if uid_launch:
-                # Staged by the operator under the target UID. Never copy the
-                # controller's credentials or equip it with the crew's MCP kit.
-                rec['workspace'] = uid_launch[0]['workspace']
-                rec['worktree_of'] = str(shared) if shared else None
-            elif shared is not None:
-                from .workspace import ensure_worktree
-                # Persist ownership before Git or settings provisioning can fail.
-                # This block already holds the spawn ledger lock.
-                rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
-                rec["worktree_of"] = str(shared)
-                rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
-                eph.write(a.root, rec)
-                rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
-            else:
-                scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
-                scratch.mkdir(parents=True, exist_ok=True)
-                rec["workspace"] = str(scratch)
-            from .mini_dispatch import enroll
+            raise eph.Refused(refusal)
+        if policy.review_enqueue_enabled and eph.attended_review(rec) and rec.get("forge") != "forgejo":
+            from . import review_enqueue
             try:
-                enroll(a.root, rec, policy.mini)
-            finally:
-                if rec.get('mini'):
-                    eph.write(a.root, rec)
-            # Attended jobs get their exact per-job allowlist (aegis-e579 B).
-            # Git destinations already have a receipt if this step fails.
-            eph.write_attended_settings(rec, unattended=unattended)
-            if rec.get("harness") == "codex":
-                # The Codex spelling of the same allowlist, in the job's own
-                # daemon home: without it every gh call waits on a prompt.
-                from .codex_daemon import runtime_home
-                rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
-                                                  unattended=unattended)
-                rec["codex_rules"] = str(rules) if rules else None
-                sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
-                                                      unattended=unattended)
-                rec["codex_sandbox"] = str(sandbox) if sandbox else None
-            # What the trust guard compares against (aegis-e579): the exact base
-            # commit the worktree was cut from, and the settings st just wrote.
-            rec.setdefault("kit_settings_sha256", None)
-            if rec.get("worktree_of"):
-                import subprocess as _sp
-                head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],
-                               capture_output=True, text=True, timeout=30)
-                rec["worktree_base_sha"] = head.stdout.strip() if head.returncode == 0 else None
-            # BOTH HARNESSES, BEFORE ANY LAUNCH (aegis-e579): codex trusts the
-            # workspace with no dialog at all, so this is its only gate; Claude
-            # re-checks at its trust dialog. Fail closed: nothing is launched.
-            if rec.get("worktree_of"):
-                try:
-                    from .provision import expected_servers
-                    kit = expected_servers(a.root)
-                except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
-                    kit = ()
-                if why := eph.trust_surface_refusal(
-                        rec, expected_servers=kit, before_provision=True):
-                    raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
-            # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
-            # report and a teardown, including a launch that is refused.
-            if recruitment is not None:
-                try:
-                    recruitment.recheck(req, uid_launch)
-                    if _spawn_governor_refusal(a, probe) != '':
-                        raise eph.Refused('controller governor did not admit the review')
-                except Exception as error:
-                    raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+                review_enqueue.attended_directory(policy)
+            except Exception as error:
+                raise eph.Refused('attended enqueue custody admission unproved ('
+                                  + type(error).__name__ + ')') from None
+            info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+            head = info.get('head', {}).get('sha') or ''
+            if (not eph._SHA.fullmatch(head) or info.get('state') != 'open'
+                    or info.get('number') != rec['pr']
+                    or info.get('base', {}).get('repo', {}).get('full_name') != rec['repo']):
+                raise eph.Refused('attended review launch PR/head binding unproved')
+            if workflow is not None and head != req.head:
+                raise eph.Refused('workflow focus head moved during admission')
+            rec['head'] = head
+        if policy.task_publish_first:
+            from .task_checkpoint import resume
+            resume(a.root, rec)
+        rec['task_publish_first'] = policy.task_publish_first
+        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+            _spawn_drop_landed_resume(rec, cfg=cfg)
+        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+            rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
+            if adopted_pr is not None:
+                rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        shared = _spawn_checkout(rec)
+        if eph.source_job(rec) and rec.get("repo") and shared is None and not uid_launch:
+            # aegis-za4f D4: a named repo that resolves no checkout used to
+            # fall back to a scratch dir silently, so a task job had no
+            # source to edit and could only report blocked. Refuse instead.
+            raise eph.Refused(f"--repo {rec['repo']} resolved no local checkout to cut "
+                              "the job's worktree from; pass --checkout <path> or clone "
+                              "it first. Not falling back to a scratch dir.")
+        if a.dry_run:
             from .grants import bind_job
-            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
-                     admins=_grant_admins(a))
+            bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
+                     tracker=_tracker(a), persist=False, admins=_grant_admins(a))
+            if recruiter_scope is not None and a.json:
+                print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
+                                  'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
+                                  'host': recruiter_scope.host, 'repo': req.repo, 'pr': req.pr,
+                                  'head': req.head, 'item': req.item, 'job': req.job}))
+                return OK
+            print(f"would spawn {rec['name']} ({rec['job']} on {rec['item']}, "
+                  f"{rec['harness']}, worktree of {shared or 'scratch'}, "
+                  f"reports to {rec['administrator']})")
+            # Preview the prompt the job would get: a real launch records
+            # the source checkout before the prompt is built (aegis-za4f).
+            print(_spawn_job_prompt(dict(rec, worktree_of=str(shared) if shared else None)))
+            return OK
+        if uid_launch:
+            # Staged by the operator under the target UID. Never copy the
+            # controller's credentials or equip it with the crew's MCP kit.
+            rec['workspace'] = uid_launch[0]['workspace']
+            rec['worktree_of'] = str(shared) if shared else None
+        elif shared is not None:
+            from .workspace import ensure_worktree
+            # Persist ownership before Git or settings provisioning can fail.
+            # The record is this spawn's LAUNCHING reservation: no other writer
+            # touches it until it is live or ended, so no lock is held here.
+            rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
+            rec["worktree_of"] = str(shared)
+            rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
             eph.write(a.root, rec)
-            # Publish before any harness starts. Never borrow the dispatcher's
-            # session; an unknown job session stays explicitly unscoped.
-            snapshot = getattr(a, "_spawn_item_snapshot", None)
-            plate_publish.publish_id(
-                a.root, rec["name"], rec["item"], session=rec.get("session"),
-                source="spawn", revision=getattr(snapshot, "revision", None),
-                tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
+            rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
+        else:
+            scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
+            scratch.mkdir(parents=True, exist_ok=True)
+            rec["workspace"] = str(scratch)
+        from .mini_dispatch import enroll
+        try:
+            enroll(a.root, rec, policy.mini)
+        finally:
+            if rec.get('mini'):
+                eph.write(a.root, rec)
+        # Attended jobs get their exact per-job allowlist (aegis-e579 B).
+        # Git destinations already have a receipt if this step fails.
+        eph.write_attended_settings(rec, unattended=unattended)
+        if rec.get("harness") == "codex":
+            # The Codex spelling of the same allowlist, in the job's own
+            # daemon home: without it every gh call waits on a prompt.
+            from .codex_daemon import runtime_home
+            rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
+                                              unattended=unattended)
+            rec["codex_rules"] = str(rules) if rules else None
+            sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
+                                                  unattended=unattended)
+            rec["codex_sandbox"] = str(sandbox) if sandbox else None
+        # What the trust guard compares against (aegis-e579): the exact base
+        # commit the worktree was cut from, and the settings st just wrote.
+        rec.setdefault("kit_settings_sha256", None)
+        if rec.get("worktree_of"):
+            import subprocess as _sp
+            head = _sp.run(["git", "-C", rec["workspace"], "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=30)
+            rec["worktree_base_sha"] = head.stdout.strip() if head.returncode == 0 else None
+        # BOTH HARNESSES, BEFORE ANY LAUNCH (aegis-e579): codex trusts the
+        # workspace with no dialog at all, so this is its only gate; Claude
+        # re-checks at its trust dialog. Fail closed: nothing is launched.
+        if rec.get("worktree_of"):
+            try:
+                from .provision import expected_servers
+                kit = expected_servers(a.root)
+            except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
+                kit = ()
+            if why := eph.trust_surface_refusal(
+                    rec, expected_servers=kit, before_provision=True):
+                raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+        # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
+        # report and a teardown, including a launch that is refused.
+        if recruitment is not None:
+            try:
+                recruitment.recheck(req, uid_launch)
+                if _spawn_governor_refusal(a, probe) != '':
+                    raise eph.Refused('controller governor did not admit the review')
+            except Exception as error:
+                raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
+        from .grants import bind_job
+        bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
+                 admins=_grant_admins(a))
+        # Publish before any harness starts. Never borrow the dispatcher's
+        # session; an unknown job session stays explicitly unscoped.
+        snapshot = getattr(a, "_spawn_item_snapshot", None)
+        plate_publish.publish_id(
+            a.root, rec["name"], rec["item"], session=rec.get("session"),
+            source="spawn", revision=getattr(snapshot, "revision", None),
+            tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
+        with eph.lock(a.root):
+            # The reservation must still be ours: a record that vanished or left
+            # LAUNCHING (stopped or reaped meanwhile) is not finished from here.
+            current = eph.read(a.root, rec["name"])
+            if current is None or current.get("state") != eph.LAUNCHING:
+                raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+            eph.write(a.root, rec)
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)
@@ -6064,7 +6087,13 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
-        if owned and (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING:
+        current = (eph.read(a.root, owned["name"]) or {}) if owned else {}
+        if current.get("state") == eph.LAUNCHING and not current.get("workspace"):
+            # A bare admission reservation (aegis-wye3.2): nothing was created,
+            # so the refusal leaves no trace, as before reservations existed.
+            with eph.lock(a.root):
+                eph.unreserve(a.root, owned["name"])
+        elif current.get("state") == eph.LAUNCHING:
             _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
                        detached=False, drain=False)
         print(f"  refused: {e}", file=sys.stderr)
