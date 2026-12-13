@@ -101,6 +101,16 @@ def test_the_move_is_idempotent_and_survives_a_crash_before_the_rename(root, mon
     assert [r["name"] for r in eph.records(root, include_archive=True)] == ["eph-review-crash"]
 
 
+def test_filtered_history_survives_a_torn_index_append(root):
+    _job(root, "eph-review-retry")
+    arc.archive_dir(root).mkdir()
+    arc.index_path(root).write_text('{"name": "eph-review-')
+    arc.archive_pass(root, NOW)
+    assert not _hot(root)
+    history = eph.records(root, include_archive=True, where=lambda row: row.get("pr") == 7)
+    assert [r["name"] for r in history] == ["eph-review-retry"]
+
+
 def test_a_late_write_updates_the_archived_copy_not_a_second_hot_one(root):
     rec = _job(root, "eph-review-late")
     arc.archive_pass(root, NOW)

@@ -174,8 +174,14 @@ def append_index(root, rec: dict, month: str, *, previous=None) -> None:
     row["result_prs"] = re.findall(
         r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)",
         json.dumps([previous.get("result"), rec.get("result")]))
-    with index_path(root).open("a") as stream:
-        stream.write(json.dumps(row, sort_keys=True) + "\n")
+    with index_path(root).open("a+b") as stream:
+        # A torn append must not swallow the next complete lookup row.
+        prefix = b""
+        if stream.seek(0, os.SEEK_END):
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                prefix = b"\n"
+        stream.write(prefix + json.dumps(row, sort_keys=True).encode() + b"\n")
         stream.flush()
         os.fsync(stream.fileno())
 
