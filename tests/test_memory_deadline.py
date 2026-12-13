@@ -58,20 +58,44 @@ def test_on_time_positive_control(tmp_path):
     assert deadline._supervise(command, b'{}', seconds=1) == {'status': 'accepted'}
 
 
-def test_timeout_retains_durable_evidence_no_second_invocation(tmp_path):
+def test_timeout_retains_durable_evidence_no_second_invocation(tmp_path, monkeypatch):
     evidence = tmp_path / 'accepted-intent'
+    committed = b'committed-before-lost-reply'
     command = worker(tmp_path, f'''import os, time
 with open({str(evidence)!r}, 'xb') as stream:
-    stream.write(b'committed-before-lost-reply')
+    stream.write({committed!r})
     stream.flush()
     os.fsync(stream.fileno())
 time.sleep(20)
 ''')
+    # The scenario is a reply lost AFTER the worker committed. On a loaded
+    # runner (the order check runs files in parallel interpreters) a cold
+    # interpreter could outlive the 0.2s budget and be killed before writing,
+    # so the evidence read failed alone yet passed in a warm full suite. Hold
+    # supervision until the commit is visible; the deadline still fires.
+    real_popen = deadline.subprocess.Popen
+    ready = []
+
+    def popen_after_commit(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        limit = time.monotonic() + 30
+        while not (evidence.exists() and evidence.read_bytes() == committed):
+            if process.poll() is not None or time.monotonic() > limit:
+                process.kill()
+                process.wait()
+                pytest.fail('worker never committed its evidence')
+            time.sleep(0.005)
+        ready.append(time.monotonic())
+        return process
+
+    monkeypatch.setattr(deadline.subprocess, 'Popen', popen_after_commit)
     before = time.monotonic()
     with pytest.raises(Unproven, match='outcome unknown'):
         deadline._supervise(command, b'{}', seconds=0.2)
     elapsed = time.monotonic() - before
-    assert 0.18 <= elapsed < 1, elapsed
+    startup = ready[0] - before
+    # Never early; and once the worker is committed, the kill follows promptly.
+    assert 0.18 <= elapsed < max(0.2, startup) + 0.8, (elapsed, startup)
     assert evidence.read_bytes() == b'committed-before-lost-reply'
     # The exclusive file would reject a hidden second worker; metadata remains.
     assert set(tmp_path.iterdir()) == {tmp_path / 'worker.py', evidence}
