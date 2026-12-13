@@ -706,6 +706,7 @@ def _wire(a) -> Dispatcher:
                       audit=FeedAudit(Path(a.root)), handoff=_handoff_advisor(a),
                       binding=binding_for(a.root, tracker, registry, panes),
                       dependency_defer=getattr(tracker, "defer_dependency", None),
+                      external_defer=getattr(tracker, "prepare_external_defer", None),
                       root=Path(a.root))
 
 

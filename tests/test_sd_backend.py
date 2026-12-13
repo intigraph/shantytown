@@ -265,7 +265,8 @@ def test_redefer_twice_keeps_one_new_marker_in_real_scratch_store(tmp_path):
     today = datetime.now(timezone.utc).date()
     stamps = [f"{today + timedelta(days=i)}T17:00:00Z" for i in (1, 2, 3)]
     t.update(ident, notes=f'Preserve original prose\nresume_when: date:{stamps[0]}')
-    d = Dispatcher(FilesRegistry(tmp_path/'crew'), t, NullPanes())
+    d = Dispatcher(FilesRegistry(tmp_path/'crew'), t, NullPanes(),
+                   external_defer=t.prepare_external_defer)
 
     def defer(stamp):
         return d.defer(ident, 'external', f'resume_when: date:{stamp}\nReal event {stamp}',

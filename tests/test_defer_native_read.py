@@ -8,7 +8,13 @@ from shantytown import seeds_item
 from shantytown.dispatch import DeferRefused, DeferUnconfirmed, TrackerWriteLost
 from shantytown.protocols import WorkItem, blocker_kind
 from shantytown.sd import SdTracker
-from test_defer_timeout import PartialBr, dispatcher
+from test_defer_timeout import PartialBr, dispatcher as base_dispatcher
+
+
+def dispatcher(tmp_path, tracker):
+    result = base_dispatcher(tmp_path, tracker)
+    result.external_defer = tracker.prepare_external_defer
+    return result
 
 
 class NativePartial(PartialBr, SdTracker):

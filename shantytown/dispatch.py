@@ -570,7 +570,7 @@ class Plan:
 class Dispatcher:
     def __init__(self, registry: Registry, tracker: Tracker, panes: Panes,
                  governor=None, sender: str | None = None, audit=None, handoff=None,
-                 binding=None, dependency_defer=None, root=None):
+                 binding=None, dependency_defer=None, root=None, external_defer=None):
         self.registry = registry
         # The deployment root, for host-scoped administrator resolution.
         self.root = root
@@ -580,6 +580,7 @@ class Dispatcher:
         self.binding = binding
         # Optional native edge writer, composed independently of Tracker.
         self.dependency_defer = dependency_defer
+        self.external_defer = external_defer
         # WHO IS DISPATCHING (aegis-5vxmz). None means "could not establish", and
         # that stays BARE — see attribution.attribute. Injected rather than read
         # from the environment here because a Dispatcher constructed in a test or
@@ -1135,7 +1136,8 @@ class Dispatcher:
         reason = canonical_reason(reason, active.render())
 
         from datetime import datetime, timezone
-        native_external = kind == "external" and callable(getattr(self.tracker, "defer_external", None))
+        native_external = kind == "external" and self.external_defer is not None
+        previous = None
         if native_external:
             who = gate_authority or item.assignee
             if not who:
@@ -1145,7 +1147,7 @@ class Dispatcher:
                 raise DeferRefused("external gate requires a future recheck")
             gate_reason = "st work defer external: " + reason
             try:
-                previous = self.tracker.external_gate(item_id)
+                previous, apply_gate = self.external_defer(item_id)
             except ValueError as exc:
                 raise DeferRefused(str(exc)) from exc
             except Exception as exc:
@@ -1209,7 +1211,7 @@ class Dispatcher:
             result.gate_owner = who
         if native_bead:
             result.dependency = active.arg
-        if not native_bead and not missing(item, final=True, gate=previous if native_external else None):
+        if not native_bead and not missing(item, final=True, gate=previous):
             result.noop = True
             return result
         from .deferral_waits import validate as validate_wait
@@ -1272,7 +1274,7 @@ class Dispatcher:
         # Both paths change status only after the condition is durable.
         if native_external:
             try:
-                observed = self.tracker.defer_external(item_id, previous, who, gate_reason, deadline)
+                observed = apply_gate(who, gate_reason, deadline)
                 absent = missing(read(item_id), final=True, gate=observed)
             except Exception as exc:
                 raise DeferUnconfirmed(
