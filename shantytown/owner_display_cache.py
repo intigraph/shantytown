@@ -23,6 +23,27 @@ def display_reads():
         _DISPLAY.reset(token)
 
 
+_HOOK = ContextVar('owner_hook_read', default=False)
+
+
+@contextmanager
+def hook_reads():
+    """A Stop hook's reads (n0wc): shared bounded-staleness owner projections,
+    and one attempt per projection. A stop that cannot read its plate in one
+    attempt reports UNKNOWN; restarting it under load is what saturates Quipu."""
+    token = _HOOK.set(True)
+    try:
+        with display_reads():
+            yield
+    finally:
+        _HOOK.reset(token)
+
+
+def single_attempt() -> bool:
+    """True inside hook_reads(): owner projections must not retry in a loop."""
+    return _HOOK.get()
+
+
 class _Incomplete(Exception):
     def __init__(self, answer):
         self.answer = answer

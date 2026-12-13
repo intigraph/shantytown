@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from shantytown.actor_identity import authenticated_actor as REAL_AUTHENTICATED_ACTOR
 
 from shantytown import cli, config
+from shantytown import ci_red_notify as crn
 from shantytown import ephemeral as eph
 from shantytown.events import FilesEvents
 from shantytown.tmux import NullPanes
@@ -4475,13 +4477,30 @@ def test_an_open_ungated_item_and_an_unreadable_item_launch_as_before(store, mon
 BASE = "c" * 40
 
 
-def _forge(monkeypatch, failing_rows):
-    """A GitHub fixture answering the default branch, its head and its checks."""
+UNREADABLE = object()
+
+
+def _forge(monkeypatch, failing_rows, required=None, rules=()):
+    """A GitHub fixture answering the default branch, its head, its checks and
+    its required contexts. required None requires every listed check;
+    UNREADABLE makes branch protection unreadable (aegis-xkx)."""
+    if required is None:
+        required = [n for n, _c in failing_rows]
     def gh(*args):
         if args[0] == "repos/o/n":
             return {"full_name": "o/n", "default_branch": "main"}
         if args[0] == "repos/o/n/commits/main":
             return {"sha": BASE}
+        if args[0] == "repos/o/n/branches/main":
+            if required is UNREADABLE:
+                raise RuntimeError("protection: 403 fixture")
+            return {"name": "main", "protected": True, "protection": {"required_status_checks": {
+                "enforcement_level": "non_admins", "contexts": list(required),
+                "checks": [{"context": n, "app_id": 1} for n in required]}}}
+        if args[0] == "repos/o/n/rules/branches/main":
+            return [{"type": "merge_queue", "parameters": {}}] + [
+                {"type": "required_status_checks",
+                 "parameters": {"required_status_checks": [{"context": n} for n in rules]}}]
         if args[0] == "graphql":
             nodes = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED",
                       "conclusion": c} for n, c in failing_rows]
@@ -4535,6 +4554,103 @@ def test_a_green_or_unreadable_base_launches_as_before(store, monkeypatch, capsy
     assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
     assert all("despite_red_base" not in r for r in eph.live(root))
 
+
+
+# --- only REQUIRED contexts make the base red (aegis-xkx) -----------------------
+# quipu main 7fa6c64f read red to this gate on its merge_group Hold gate alone, a
+# check its branch protection does not require and that cannot go green on a
+# group that already merged; every quipu task spawn was refused.
+
+def test_a_red_non_required_check_with_required_green_launches(store, monkeypatch, capsys):
+    # (a) non-required red + required green = green
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("Hold gate", "FAILURE"), ("Build", "SUCCESS")], required=["Build", "Format"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.OK and len(launched) == 1
+    assert "is red" not in capsys.readouterr().err
+    (rec,) = eph.live(root)
+    assert "despite_red_base" not in rec
+
+
+def test_a_red_required_check_still_refuses(store, monkeypatch, capsys):
+    # (b) a required context red = red, and only the required names are shown
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("Hold gate", "FAILURE"), ("Build", "FAILURE")], required=["Build"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "o/n main is red at cccccccccccc: Build." in err and "Hold gate" not in err
+    assert launched == [] and eph.tickets(root) == []
+
+
+def test_a_ruleset_required_check_counts_too(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("hold-gate", "FAILURE")], required=["Build"], rules=["hold-gate"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "red at cccccccccccc: hold-gate." in capsys.readouterr().err
+
+
+def test_unreadable_protection_is_unknown_not_all_and_not_none(store, monkeypatch, capsys):
+    # (c) protection unreadable = UNKNOWN: the gate neither counts every failing
+    # check nor reads the base green; it reports UNKNOWN as an unreadable base does.
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("Build", "FAILURE")], required=UNREADABLE)
+    req = types.SimpleNamespace(repo="o/n", forge="github")
+    capsys.readouterr()
+    assert cli._spawn_base_ci(req) is None
+    assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
+
+
+def test_a_green_base_never_reads_protection(monkeypatch):
+    # The protection read is spent only when something failed.
+    calls = []
+    _forge(monkeypatch, [("Build", "SUCCESS")], required=UNREADABLE)
+    inner = cli._gh_json
+    monkeypatch.setattr(cli, "_gh_json", lambda *a: (calls.append(a[0]), inner(*a))[1])
+    assert cli._spawn_base_ci(types.SimpleNamespace(repo="o/n", forge="github")) == ("main", BASE, ())
+    assert not any("branches" in c or "rules" in c for c in calls)
+
+
+@pytest.mark.parametrize("info,rules,expected", [
+    ({"name": "main", "protected": False}, [], frozenset()),
+    ({"name": "main", "protected": True, "protection": {"required_status_checks": {
+        "enforcement_level": "off", "contexts": ["Build"]}}}, [], frozenset()),
+    ({"name": "main", "protected": False}, [{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "Tests"}]}}], frozenset({"Tests"})),
+])
+def test_required_contexts_github_shapes(info, rules, expected):
+    def api(path):
+        return rules if "/rules/" in path else info
+    assert crn.required_contexts("o/n", "main", "github", api) == expected
+
+
+@pytest.mark.parametrize("info", [
+    {"name": "other", "protected": False},                       # wrong branch answered
+    {"name": "main"},                                             # protected flag absent
+    {"name": "main", "protected": True, "protection": {}},        # protected, checks hidden
+])
+def test_required_contexts_github_unproved_raises(info):
+    with pytest.raises(ValueError):
+        crn.required_contexts("o/n", "main", "github", lambda path: info if "branches" in path else [])
+
+
+def test_required_contexts_forgejo_globs():
+    info = {"name": "main", "protected": True, "enable_status_check": True,
+            "status_check_contexts": ["ci/test*", "lint"]}
+    req = crn.required_contexts("o/n", "main", "forgejo", lambda path: info)
+    assert crn.required_failing(["ci/test (3.12)", "lint", "hold"], req, "forgejo") == ["ci/test (3.12)", "lint"]
+    off = dict(info, enable_status_check=False)
+    assert crn.required_contexts("o/n", "main", "forgejo", lambda path: off) == frozenset()
+    with pytest.raises(ValueError):
+        crn.required_contexts("o/n", "main", "forgejo",
+                              lambda path: dict(info, status_check_contexts=None))
+    # GitHub matches names exactly; a glob is not a wildcard there.
+    assert crn.required_failing(["ci/test (3.12)"], frozenset({"ci/test*"}), "github") == []
 
 # --- delivered work reported blocked (aegis-n27d.8.2.7) -------------------------
 
@@ -5073,3 +5189,91 @@ def test_unreserve_never_removes_a_record_that_created_anything(tmp_path):
     with eph.lock(root):
         assert eph.unreserve(root, "eph-task-abc123") is True
     assert eph.read(root, "eph-task-abc123") is None
+
+
+# --- teardown holds the ledger lock only to freeze and to commit (aegis-wye3.2) ---
+
+def _tearable(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
+    rec = _rec(tmp_path, name='eph-task-abc123', state=eph.LIVE)
+    _job_tree(tmp_path, rec['name'], 'tree')
+    return rec
+
+
+def test_a_spawn_admits_within_2s_while_a_teardown_removes_worktrees(tmp_path, monkeypatch):
+    rec = _tearable(tmp_path, monkeypatch)
+    seen, real = {}, eph._try_remove_workspace
+
+    def slow_remove(r, root, *, git):
+        seen.setdefault("admits", _admits_within(tmp_path))
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", slow_remove)
+    done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    assert seen == {"admits": True}
+    assert done["state"] == eph.DONE
+
+
+def test_no_destination_can_be_added_once_teardown_has_frozen_the_job(tmp_path, monkeypatch):
+    from shantytown.workspace import WorkspaceError
+    rec = _tearable(tmp_path, monkeypatch)
+    seen, real = {}, eph._try_remove_workspace
+
+    def remove(r, root, *, git):
+        if "late" not in seen:
+            seen["state"] = eph.read(tmp_path, rec['name'])["state"]
+            try:
+                eph.provision_worktree(tmp_path, rec['name'], tmp_path, ensure=lambda *a: "x")
+                seen["late"] = "added"
+            except WorkspaceError:
+                seen["late"] = "refused"
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", remove)
+    eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    # ENDING still counts toward the cap; no provisioner can add a tree after the snapshot.
+    assert seen == {"state": eph.ENDING, "late": "refused"}
+    assert rec['name'] in {r['name'] for r in eph.records(tmp_path)}
+
+
+def test_a_field_written_during_teardown_io_is_kept_by_the_commit(tmp_path, monkeypatch):
+    rec = _tearable(tmp_path, monkeypatch)
+    real = eph._try_remove_workspace
+
+    def remove(r, root, *, git):
+        with eph.lock(tmp_path):
+            cur = eph.read(tmp_path, rec['name'])
+            cur["mid_teardown_probe"] = {"written": True}
+            eph.write(tmp_path, cur)
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", remove)
+    done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    assert done["mid_teardown_probe"] == {"written": True} and done["state"] == eph.DONE
+    assert eph.read(tmp_path, rec['name']) == done
+
+
+def test_the_drain_reads_item_state_without_holding_the_ledger_lock(store, monkeypatch, capsys):
+    # A tracker read can take seconds; every spawn, report and teardown queues
+    # on the ledger lock, so the drain must not read while holding it.
+    root, _panes, launched = store
+    items = {"it-1": "open", "it-2": "closed", "it-3": "open"}
+    reads = []
+
+    def state(a, i):
+        reads.append((i, _admits_within(root, seconds=1.0)))
+        return items.get(i, "missing")
+    monkeypatch.setattr(cli, "_spawn_item_state", state)
+    monkeypatch.setattr(eph, "kick_drain",
+                        lambda r: cli.main(["--root", str(r), "agent", "spawn", "--drain"]))
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (first,) = eph.records(root)
+    items["it-2"] = "open"
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2", "--priority", "0") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-3", "--priority", "1") == cli.OK
+    items["it-2"] = "closed"          # closes while queued: dropped, it-3 launches
+    reads.clear()
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    assert "item it-2 is closed" in capsys.readouterr().err
+    (second,) = eph.live(root)
+    assert second["item"] == "it-3" and len(launched) == 2
+    assert [i for i, _ in reads][:2] == ["it-2", "it-3"]
+    assert reads and all(free for _, free in reads), reads

@@ -131,6 +131,41 @@ def test_now_promotion_atomic_quote_and_cap_refusal_preserved(tmp_path):
     assert json.loads(fields['transition_comment'])['quote'] == 'Please do it now.'
 
 
+def _over_cap(*_):
+    raise ValueError('live lane cap or candidate budget exceeded')
+
+
+@pytest.mark.parametrize('lane', ['later', 'next'])
+def test_leaving_over_cap_now_with_a_rank_needs_no_queue_read(tmp_path, lane):
+    """aegis-4uog: Now at 10 (cap 5) refuses the queue read; demotion must still land."""
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank=None, revision=10)
+    tracker.queue_rows = _over_cap
+    args = SimpleNamespace(item='test-1', item_action='update', dry_run=False,
+                           lane=lane, rank='-49', root=tmp_path)
+    assert work_item.command(args, tracker)['result'] == 'verified'
+    fields = tracker.writes[0][2]
+    assert fields['if_revision'] == 10 and fields['lane'] == lane and fields['rank'] == '-49'
+
+
+def test_reorder_within_over_cap_now_still_refuses(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='now', rank='2', revision=3)
+    tracker.queue_rows = _over_cap
+    args = SimpleNamespace(item='test-1', item_action='update', dry_run=False,
+                           rank='1', quote='Please do it now.', requester='operator',
+                           urgent=True, root=tmp_path)
+    with pytest.raises(ValueError, match='cap or candidate budget'):
+        work_item.command(args, tracker)
+    assert not tracker.writes
+
+
+def test_promotion_into_over_cap_now_still_refuses(tmp_path):
+    tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
+    tracker.queue_rows = _over_cap
+    with pytest.raises(ValueError, match='cap or candidate budget'):
+        work_item.command(promotion_args(tmp_path), tracker)
+    assert not tracker.writes
+
+
 def test_unquoted_promotion_has_no_write(tmp_path):
     tracker = Native(); tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
     args = promotion_args(tmp_path); args.quote = ''
@@ -152,7 +187,7 @@ def test_old_receipt_scope_digest_is_unchanged_by_additive_lane_field():
     from shantytown.dispatch_binding import task_digest, digest
     item = WorkItem('test-1', title='original task', rank='1', lane='now')
     original = {k: v for k, v in asdict(item).items() if k not in {
-        'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane', 'tx'}}
+        'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane', 'tx', 'assignee_missing'}}
     assert task_digest(item) == digest(original)
     assert task_digest(replace(item, tx=42)) == digest(original)
     assert task_digest(replace(item, rank='2')) != task_digest(item)
@@ -310,3 +345,34 @@ def test_queue_authority_config_is_strict_and_beats_environment(tmp_path, monkey
     path.write_text('[env\n')
     with pytest.raises(ValueError, match='UNKNOWN'):
         queue_policy.setting(tmp_path, 'SHANTY_QUEUE_POLICY')
+
+
+@pytest.mark.parametrize('rank', ['0', None])
+def test_intake_inconsistent_projection_keeps_id_without_position(monkeypatch, tmp_path, capsys, rank):
+    class Stale(Native):
+        def queue_rows(self):
+            return [dict(row, rank=rank) for row in self.rows]
+
+    tracker = Stale()
+    assert task(monkeypatch, tmp_path, tracker) == cli.CANNOT_TELL
+    result = capsys.readouterr()
+    assert 'test-new CREATED' in result.err and 'do not repeat create' in result.err
+    assert 'Next position' not in result.out
+    assert [call[0] for call in tracker.writes] == ['create', 'update']
+
+
+def test_full_now_names_candidates_before_write_but_allows_rerank(tmp_path):
+    tracker = Native()
+    for n in range(5, 0, -1):
+        item = WorkItem(f'active-{n}', status='open', lane='now', rank=str(n), revision=1)
+        tracker.items[item.id] = item
+        tracker.rows.append(vars(item))
+    tracker.items['test-1'] = WorkItem('test-1', lane='next', rank='2', revision=3)
+    args = promotion_args(tmp_path)
+    with pytest.raises(ValueError, match='Now is full.*active-1, active-2, active-3, active-4, active-5'):
+        work_item.command(args, tracker)
+    assert not tracker.writes
+    args.item = 'active-5'
+    args.rank = '0'
+    assert work_item.command(args, tracker)['result'] == 'verified'
+    assert tracker.writes[0][1] == 'active-5'

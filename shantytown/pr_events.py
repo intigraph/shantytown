@@ -69,9 +69,14 @@ PENDING_TTL_S = 24 * 3600
 # reviews or merges it. An approved head's merge event is never capped.
 MAX_REVIEW_ROUNDS = 3
 
-# fh6 attribution: the Chaski condition a PR event's job is recorded under.
-# Only conditions listed here are attributed; other PR jobs keep no source.
-RECRUIT_SOURCES = {("task", "ci-red"): "chaski:pr-ci-red"}
+# Without a source, automated triage looks like a manual launch in the ledger.
+RECRUIT_SOURCES = {
+    ("task", "ci-red"): "chaski:pr-ci-red",
+    **{
+        ("triage", reason): f"chaski:pr-{reason.removeprefix('pr-')}"
+        for reason in JOB_REASONS["triage"]
+    },
+}
 MAIN_RED_SOURCE = "chaski:main-red"
 RECRUIT_SOURCE_NAMES = frozenset(RECRUIT_SOURCES.values()) | {MAIN_RED_SOURCE}
 

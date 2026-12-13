@@ -57,6 +57,7 @@ for the restrictions.
 
 | table | what it controls | explained in |
 |---|---|---|
+| `[triage]` | Set `recipient_role = "planner"` to send new-seed batches and unranked reminders to the first matching registry card. Use a built-in role or declare a custom role under `[roles.planner]`; a card in that tree position wins, otherwise the first card that stacks the role in its `roles` set (so a lead can take it without losing its lead position). Remove the key to restore `administrator`. Missing or unreachable recipients leave delivery pending without forwarding to the administrator. | [Ranking action lists](cli-supervision.md#ranking-action-lists) |
 | `[fleet]`, `[modes.<name>]`, `[admin_wake_budget]` | stand-down, load limits, named crew sets, administrator wake limits | the [example file](shantytown.toml.example) |
 | `[governor]` and its tiers, `[session_budget]` | holds on provider usage, per-session ceilings | the example file |
 | `[harness]`, `[model]` | which agent program and model a card runs | the example file, [Harnesses](harnesses.md) |
@@ -360,7 +361,12 @@ establish that a real subscription or its native refresh works.
 (default 50% when context monitoring is declared);
 `context_window` supplies capacity when the transcript does not report it. Role
 and agent overrides use the existing `context_by_role` and `context_by_agent`
-tables. A threshold crossing produces a visible hook instruction to checkpoint
+tables. `[session_budget.context_by_harness.<harness>]` declares only a
+`context_window` for every agent whose card resolves to that harness (card, role,
+fleet default, as launched), including agents named at launch. For capacity, a
+window declared in the agent's or role's own table wins, then the harness window,
+then the fleet `context_window`; thresholds still come from fleet, role and agent.
+A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
 the target and at most 80%). At that line every Stop instructs handoff before
@@ -482,6 +488,13 @@ final slash or hash. Gate verdicts, recruitment and compatibility readers use
 that same base. The default is `http://shantytown.example/ontology/` on these paths.
 `[env] SHANTY_DARK_AGENTS` supplies excluded agent names separated by spaces or
 commas; the default excludes nobody. Declare deployment exclusions explicitly.
+
+### Foreground protection on an offload peer
+
+Set `[ephemeral] foreground_signal` to an absolute local heartbeat path only
+on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
+`max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
+raise this limit. Other peers retain normal pool sizing and launch behavior.
 
 ### Agent names
 
@@ -704,9 +717,12 @@ retaining their existing order within each group.
 `ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
 
-CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`
-to notify after the existing PR-event drain settles a spawn decision, including
-refusals and caps. The durable inbox uses the same backend as `st inbox -d`.
+CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`.
+The PR-event drain sends them BEFORE it spawns any job, so a slow or refused
+launch cannot delay a notice; such a notice reports the job as
+`pending (spawned separately)`. A second pass after the spawns sends what the
+first pass left (with the spawn outcome, including refusals and caps) and the
+one retry of a failed delivery. The durable inbox uses the same backend as `st inbox -d`.
 The recipient is the item's crew assignee (an ephemeral assignee resolves to its
 job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
 `[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
@@ -715,7 +731,7 @@ Without a proven recipient the event ledger records `owner UNKNOWN`.
 
 Each event receives at most one keyed notice. A failed delivery is recorded and
 retried once on the next drain. Notices include up to five failing check names,
-the spawn outcome and a short event identifier. An unavailable status read says
+the spawn outcome (or `pending`) and a short event identifier. An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 

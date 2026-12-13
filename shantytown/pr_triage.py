@@ -1,5 +1,6 @@
 """Discover repair work during the existing PR event drain, never in a new loop."""
 import json
+import sys
 
 from datetime import datetime, timezone
 
@@ -11,6 +12,35 @@ MAX_PAGES = 10
 PAGE_SIZE = 100
 OLD_AFTER_S = 24 * 3600
 RED = {"failure", "timed_out", "action_required"}
+# A merge-queue entry in any of these states is GitHub's to land or eject.
+# A repair job would only refuse to move the enqueued head (each one did, at a
+# full job launch), so discovery skips it. An ejected PR (UNMERGEABLE, or no
+# entry) is repair work again.
+QUEUED = {"QUEUED", "AWAITING_CHECKS", "MERGEABLE", "LOCKED"}
+QUEUE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid isInMergeQueue mergeQueueEntry { state } } } }"""
+
+
+def queue_state(repo, pr, head, *, gh):
+    """The live merge-queue state of this exact head, or None when not queued.
+
+    Raises ValueError when the answer cannot prove either: the caller reports
+    UNKNOWN and recruits nothing for this PR.
+    """
+    owner, name = repo.split("/", 1)
+    data = gh("graphql", "-F", f"owner={owner}", "-F", f"name={name}",
+              "-F", f"number={pr}", "-f", f"query={QUEUE_QUERY}")
+    node = (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not isinstance(node, dict) or node.get("headRefOid") != head \
+            or type(node.get("isInMergeQueue")) is not bool:
+        raise ValueError(f"PR #{pr} merge-queue state is unproved")
+    if not node["isInMergeQueue"]:
+        return None
+    state = (node.get("mergeQueueEntry") or {}).get("state")
+    if not isinstance(state, str):
+        raise ValueError(f"PR #{pr} merge-queue entry is unproved")
+    return state
 
 
 def eligible(info, repo, *, forge="github"):
@@ -87,6 +117,15 @@ def discover(events, *, gh, now):
                         if failing:
                             why = "ci-red"
                     if why is None:
+                        continue
+                    try:
+                        queued = queue_state(repo, pr, head, gh=gh)
+                    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+                        problems.append(f"{repo}#{pr}: merge-queue state UNKNOWN ({exc}); no triage")
+                        continue
+                    if queued in QUEUED:
+                        print(f"  events: skip triage {repo}#{pr}@{head[:8]} ({why}): "
+                              f"in merge queue ({queued})", file=sys.stderr)
                         continue
                     try:
                         item = primary(info.get("body"))

@@ -36,7 +36,8 @@ def payload(value):
                     or any(not isinstance(v, str) or len(v) > 256 for v in proof.values())
                     or not re.fullmatch(r'[0-9a-f]{40}', proof['head'])
                     or not re.fullmatch(re.escape(ontology_base()) + r'gate_approval\.[0-9a-f]{32}', proof['record'])
-                    or not re.fullmatch(r'st-job-verifier\.eph-review-[0-9a-f]{6}', proof['signer'])):
+                    or not proof['signer'].startswith('st-job-verifier.')
+                    or not _is_job_name(proof['signer'][len('st-job-verifier.'):], 'review')):
                 raise IdentityError('invalid job review proof reference')
     else:
         if (set(value) != {'kind', 'token', 'context_k'}
@@ -126,3 +127,9 @@ def submit(base, spec, digest, value, *, trust, owner=0):
             # automatic deletion/retry can manufacture an acknowledged result.
             raise
     return state
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

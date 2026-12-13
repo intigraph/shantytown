@@ -113,6 +113,17 @@ def is_ephemeral_name(name: str | None) -> bool:
     return bool(name) and bool(_NAME.fullmatch(name))
 
 
+def is_job_name(name, *kinds: str) -> bool:
+    """`name` is an allocated job name of one of `kinds` (review, task, ...).
+
+    The ONE rule for identity checks outside this module: hex tokens and
+    configured list names (with their -N reuse suffix) both qualify, exactly
+    what new_name issues. A hex-only regex elsewhere refused list names
+    (aegis-6b6, aegis-j91)."""
+    return (isinstance(name, str) and is_ephemeral_name(name)
+            and any(name.startswith(f"{PREFIX}{kind}-") for kind in kinds))
+
+
 def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
              *, root=None, names: tuple = ()) -> str:
     """Choose under the spawn lock; the caller writes the ledger before unlocking."""
@@ -675,6 +686,13 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     if refusal := cap_refusal(root, policy, harness, req.job):
         over = policy.max_agents > 0 and not harness_off(policy, harness)
         raise (OverCap if over else Refused)(refusal)
+    if getattr(policy, "foreground_signal", None):
+        from .offload import busy
+        if not host:
+            raise Refused("offload requires a named host")
+        if busy(Path(policy.foreground_signal)):
+            # A transient hold must release a claimed queue ticket, not drop it.
+            raise OverCap("offload awaits a fresh idle foreground signal")
     if req.job == "merge":
         if policy.review_enqueue_enabled:
             raise Refused("merge jobs are retired while review enqueue is enabled; "
@@ -1279,7 +1297,8 @@ def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
 
 def pooled(policy, pool: dict):
     """The policy with the administrator's runtime size applied."""
-    if pool.get("size") is None or policy.max_agents <= 0:
+    # A persisted pool resize may predate offload registration.
+    if getattr(policy, "foreground_signal", None) or pool.get("size") is None or policy.max_agents <= 0:
         return policy
     import dataclasses
     return dataclasses.replace(policy, max_agents=pool["size"])
@@ -3868,7 +3887,11 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     problems = []
     if rec.get('report_evidence', {}).get('item'):
         from .job_evidence import summary
-        text = summary(rec, rec['report_evidence']['item'])
+        try:
+            text = summary(rec, rec['report_evidence']['item'])
+        except ValueError:
+            # A pointer too large for delivery must not also prevent teardown.
+            text = "Result evidence UNKNOWN. Inspect the job ledger."
     elif rec.get('report_evidence'):
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
@@ -3876,6 +3899,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     detail = (f"({why}) " if why else "") + text
+    if rec.get("report_evidence") and len(detail) > 600:
+        # The routing note is optional. The evidence ID at the end is essential.
+        detail = text
     try:
         persist_event(to=to, frm=rec["name"], reason=RESULT_REASON,
                       rose=bool(why), item=rec["item"], item_status=None,
@@ -4233,6 +4259,47 @@ def _retire_one(root: Path, path: Path, dry_run: bool, *, directory=False) -> st
         return f"kept (settings retirement uncertain: {type(error).__name__})"
 
 
+@contextmanager
+def _teardown_lock(root, name: str):
+    """Serialize two teardowns of ONE job without holding the ledger lock."""
+    d = ledger_dir(root)
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f".teardown-{name}.lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
+    """Remove a frozen job's destinations. Runs WITHOUT the ledger lock."""
+    out = {"workspace_teardown": _try_remove_workspace(rec, root, git=git)}
+    if rec.get("codex_trust_config"):
+        out["codex_trust_teardown"] = untrust_codex_workspace(rec)
+    results = []
+    seen = {str(Path(rec['workspace']).resolve())} if rec.get('workspace') else set()
+    for entry in rec.get('worktrees', []):
+        dest = str(Path(entry['workspace']).resolve())
+        if dest in seen:
+            continue
+        seen.add(dest)
+        owned = dict(rec)
+        owned.update(entry, name=name)
+        results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
+    out['worktree_teardowns'] = results
+    # Workspace stashes preserve source, not unrelated database/test scratch.
+    # The job has ended; TMPDIR retains its own identity checks and receipt.
+    out['tmpdir_teardown'] = remove_job_tmpdir(rec)
+    # Exact external owner declarations also apply to scratch-only jobs.
+    from . import event_cleanup
+    try:
+        out['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        out['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
+    return out
+
+
 def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
@@ -4265,38 +4332,31 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     ended = read(root, name) or rec
     if ended.get("result") and (ended.get("shuttle_run") or {}).get("state"):
         run_end(root, name, ended["result"]["verdict"])
-    # A provisioner may have held the ledger lock while the pane was killed.
-    # Re-read AFTER that lock is released: never overwrite its new destinations
-    # with the stale spawn record read at the beginning of teardown.
-    with lock(root):
-        rec = read(root, name)
-        rec["workspace_teardown"] = _try_remove_workspace(rec, root, git=git)
-        if rec.get("codex_trust_config"):
-            rec["codex_trust_teardown"] = untrust_codex_workspace(rec)
-        results = []
-        seen = {str(Path(rec['workspace']).resolve())} if rec.get('workspace') else set()
-        for entry in rec.get('worktrees', []):
-            dest = str(Path(entry['workspace']).resolve())
-            if dest in seen:
-                continue
-            seen.add(dest)
-            owned = dict(rec)
-            owned.update(entry, name=name)
-            results.append(dict(entry, result=_try_remove_workspace(owned, root, git=git)))
-        rec['worktree_teardowns'] = results
-        # Workspace stashes preserve source, not unrelated database/test scratch.
-        # The job has ended; TMPDIR retains its own identity checks and receipt.
-        rec['tmpdir_teardown'] = remove_job_tmpdir(rec)
-        # Exact external owner declarations also apply to scratch-only jobs.
-        from . import event_cleanup
-        try:
-            rec['external_cleanup'] = event_cleanup.cleanup(root, name, [], trigger='ephemeral', run=git, rec=rec)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            rec['external_cleanup'] = [{'reason': 'cleanup unknown: ' + type(error).__name__}]
-        rec["state"] = DONE
-        rec["settings_teardown"] = retire_settings(root, rec)
-        rec["torn_down_at"] = time.time() if now is None else now
-        write(root, rec)
+    # The ledger lock is held only to freeze and to commit (aegis-wye3.2). Every
+    # spawn, drain and report admission queues on it, so the git worktree
+    # removals, TMPDIR removal and external cleanup run OUTSIDE it: measured,
+    # a teardown holding it across that I/O delayed admissions up to 6.3 s.
+    # A per-job lock serializes two teardowns of the same job instead.
+    with _teardown_lock(root, name):
+        # Freeze: a provisioner may have held the ledger lock while the pane was
+        # killed. Re-read AFTER it is released, and leave LAUNCHING/LIVE so no
+        # provisioner can add a destination after this snapshot (it refuses
+        # outside those states). ENDING still counts toward the cap in live().
+        with lock(root):
+            snapshot = read(root, name)
+            if snapshot.get("state") in (LAUNCHING, LIVE):
+                snapshot["state"] = ENDING
+                write(root, snapshot)
+        done = _teardown_io(root, name, snapshot, git=git)
+        # Commit: merge the results into a fresh read, so a field another writer
+        # set meanwhile (a recorded result, a delivery) is kept.
+        with lock(root):
+            rec = read(root, name) or snapshot
+            rec.update(done)
+            rec["state"] = DONE
+            rec["settings_teardown"] = retire_settings(root, rec)
+            rec["torn_down_at"] = time.time() if now is None else now
+            write(root, rec)
     from .task_order_projection import retire
     try:
         retire(root, name)

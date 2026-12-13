@@ -8,6 +8,9 @@ import pytest
 from shantytown import cli, ephemeral as eph, forge_lifecycle as lifecycle, job_reads, pr_events as pe
 
 SHA = 'a' * 40
+def history(path):
+    return '/reviews?' in path or '/comments?' in path
+
 
 
 def event(forge='forgejo', job='merge'):
@@ -79,7 +82,8 @@ def test_landing_refuses_before_execute(bad):
     if bad == 'fork':
         info['head']['repo'] = {'full_name': 'fork/repo'}
     with pytest.raises(eph.Refused):
-        lifecycle.land('owner/repo', 7, SHA, request=lambda path: status if path.endswith('/status') else info,
+        lifecycle.land('owner/repo', 7, SHA, request=lambda path: status if path.endswith('/status')
+                       else [] if history(path) else info,
                        run=lambda *a, **k: pytest.fail('executed refused landing'))
 
 
@@ -89,6 +93,8 @@ def test_native_landing_and_readback():
     def request(path):
         if path.endswith('/status'):
             return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+        if history(path):
+            return []
         return dict(info, merged=bool(calls))
     def run(argv, **kwargs):
         calls.append(argv)
@@ -100,7 +106,7 @@ def test_native_landing_and_readback():
                            '--expected-head', SHA, '--execute']
     assert not any('merge_when' in arg for arg in calls[0])
     with pytest.raises(eph.Refused, match='acknowledgement'):
-        lifecycle.land('owner/repo', 7, SHA, request=lambda path: request(path) if path.endswith('/status') else info,
+        lifecycle.land('owner/repo', 7, SHA, request=lambda path: request(path) if path.endswith('/status') or history(path) else info,
                        run=run)
 
 
@@ -121,6 +127,8 @@ def test_native_landing_runs_read_only_python_helper(tmp_path, exit_code):
         reads.append(path)
         if path.endswith('/status'):
             return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+        if history(path):
+            return []
         return dict(pull(), merged=marker.exists())
 
     def run(argv, **kwargs):
@@ -134,11 +142,11 @@ def test_native_landing_runs_read_only_python_helper(tmp_path, exit_code):
     if exit_code:
         with pytest.raises(eph.Refused, match='native landing'):
             lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
-        assert len(reads) == 2
+        assert len(reads) == 4  # PR, status, review and comment history
     else:
         state, _ = lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
         assert state == 'merged'
-        assert reads[-1] == reads[0] and len(reads) == 3
+        assert reads[-1] == reads[0] and len(reads) == 5
     assert json.loads(marker.read_text()) == [
         'merge', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
         '--expected-head', SHA, '--execute',
@@ -369,10 +377,88 @@ def test_landing_dry_run_is_admitted_by_the_drain(store, monkeypatch, tmp_path, 
     monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: pull())
     monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a, **k: pytest.fail('GitHub landing'))
     monkeypatch.setattr(lifecycle, 'land', lambda *a, **k: real(
-        *a, **k, request=lambda path: status if path.endswith('/status') else pull(),
+        *a, **k, request=lambda path: status if path.endswith('/status') else [] if history(path) else pull(),
         run=lambda *a, **k: pytest.fail('dry run executed the helper')))
     assert _st(root, '--drain-events', str(stream), '--dry-run') == cli.OK
     out = capsys.readouterr().out
     assert 'would land forge owner/repo#7' in out
     assert 'would admit 1' in out and 'pending 0' in out
     assert pe.settled(root) == {}
+
+
+OLD = 'b' * 40
+
+
+def review(state, head, at, **over):
+    return dict(state=state, commit_id=head, submitted_at=at, user=dict(login='reviewer'), **over)
+
+
+def landing(reviews=(), comments=()):
+    info, calls = pull(), []
+
+    def request(path):
+        if path.endswith('/status'):
+            return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+        if '/reviews?' in path:
+            return list(reviews)
+        if '/comments?' in path:
+            return list(comments)
+        return dict(info, merged=bool(calls))
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0)
+    return request, run, calls
+
+
+@pytest.mark.parametrize('history', [
+    dict(),
+    dict(reviews=[review('APPROVED', SHA, '2026-12-12T10:00:00Z')]),
+    dict(reviews=[review('REQUEST_CHANGES', OLD, '2026-12-12T09:00:00Z'),
+                  review('APPROVED', SHA, '2026-12-12T10:00:00Z')]),
+    dict(reviews=[review('REQUEST_CHANGES', OLD, '2026-12-12T09:00:00Z', dismissed=True)]),
+    dict(comments=[dict(body='COMMENT looks fine', created_at='2026-12-12T09:00:00Z')]),
+])
+def test_green_head_without_a_standing_change_request_lands(history):
+    request, run, calls = landing(**history)
+    assert lifecycle.land('owner/repo', 7, SHA, request=request, run=run)[0] == 'merged'
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('history,source', [
+    (dict(reviews=[review('REQUEST_CHANGES', OLD, '2026-12-12T09:00:00Z')]), 'review by reviewer'),
+    (dict(reviews=[review('REQUEST_CHANGES', SHA, '2026-12-12T09:00:00Z')]), 'review by reviewer'),
+    (dict(reviews=[review('REQUEST_CHANGES', OLD, '2026-12-12T09:00:00Z'),
+                   review('APPROVED', OLD, '2026-12-12T10:00:00Z')]), 'review by reviewer'),
+    (dict(comments=[dict(body=f'REQUEST CHANGES at head {OLD}\n\nfix it',
+                         created_at='2026-12-12T09:00:00Z')]), 'verdict comment'),
+    (dict(reviews=[review('APPROVED', SHA, '2026-12-12T08:00:00Z')],
+          comments=[dict(body=f'REQUEST CHANGES at head {SHA}', created_at='2026-12-12T09:00:00Z')]),
+     'verdict comment'),
+])
+def test_a_standing_change_request_refuses_a_green_landing(history, source):
+    request, run, calls = landing(**history)
+    with pytest.raises(eph.Refused, match=f'outstanding REQUEST CHANGES \\({source}'):
+        lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
+    assert calls == []
+
+
+def test_an_approve_comment_cannot_clear_a_change_request():
+    request, run, calls = landing(
+        reviews=[review('REQUEST_CHANGES', OLD, '2026-12-12T09:00:00Z')],
+        comments=[dict(body=f'APPROVE at head {SHA}', created_at='2026-12-12T10:00:00Z')])
+    with pytest.raises(eph.Refused, match='outstanding REQUEST CHANGES'):
+        lifecycle.land('owner/repo', 7, SHA, request=request, run=run)
+    assert calls == []
+
+
+@pytest.mark.parametrize('which', ['reviews', 'comments'])
+@pytest.mark.parametrize('bad', [None, {'error': 'x'}, 'full-page'])
+def test_unproved_review_history_refuses(which, bad):
+    rows = [review('APPROVED', SHA, '2026-12-12T10:00:00Z')] * 50 if bad == 'full-page' else bad
+    request, run, calls = landing(**{which: ()})
+    def broken(path):
+        return rows if f'/{which}?' in path else request(path)
+    with pytest.raises(eph.Refused, match=f'complete {which[:-1]} history is unproved'):
+        lifecycle.land('owner/repo', 7, SHA, request=broken, run=run)
+    assert calls == []

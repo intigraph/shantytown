@@ -4390,9 +4390,9 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
 
 
 def _spawn_base_ci(req, *, cfg=None):
-    """(branch, head, failing check names) for the repo's default branch, or None.
+    """(branch, head, failing REQUIRED check names) for the default branch, or None.
 
-    One bounded forge read. Any failure is UNKNOWN and the spawn proceeds as
+    Bounded forge reads; the protection read happens only when something fails. Any failure is UNKNOWN and the spawn proceeds as
     before, with a note; it never blocks on a forge outage."""
     from . import ci_red_notify
     from .ephemeral import _SHA
@@ -4409,6 +4409,13 @@ def _spawn_base_ci(req, *, cfg=None):
         if not _SHA.fullmatch(head or ""):
             raise ValueError("base head unproved")
         failing = ci_red_notify.checks({"repo": req.repo, "head": head, "forge": req.forge}, api)
+        if failing:
+            # Only a check the forge requires to merge makes the base red
+            # (aegis-xkx): a failed non-required check, such as quipu's
+            # merge_group Hold gate on an already merged group, cannot be made
+            # green and must not refuse every task spawn on the repo.
+            required = ci_red_notify.required_contexts(req.repo, branch, req.forge, api)
+            failing = ci_red_notify.required_failing(failing, required, req.forge)
         return branch, head, tuple(failing)
     except Exception as error:  # noqa: BLE001 — UNKNOWN base CI never blocks a spawn
         print(f"  note: base CI UNKNOWN for {req.repo} ({type(error).__name__}); not checked",
@@ -5898,6 +5905,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           harness=rec["harness"], host=rec["host"],
                           reports_to=rec["administrator"])
             a._spawn_candidate_record = rec
+            a._spawn_foreground_signal = policy.foreground_signal
             # aegis-wye3.2: reserve under the lock, then release it. The LAUNCHING
             # record counts toward the cap and the duplicate checks of every other
             # spawn (live(), task/merge/review holders), so admission stays
@@ -6278,6 +6286,30 @@ def _ensure_job_role_settings(root, card) -> list[Path]:
     return written
 
 
+def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
+    """Item states for the drain's next claim, read without the ledger lock.
+
+    Walks the same candidate order claim_next() will (route(), skipping this
+    pass's tries and spaced tickets) and stops at the first open item, so it
+    makes no more tracker reads than claiming under the lock did.
+    """
+    from . import ephemeral as eph
+    pool = eph.pool_state(a.root)
+    if pool["paused"] or pool["draining"] or disk_hold:
+        return {}
+    now, states = time.time(), {}
+    candidates = eph.route(eph.tickets(a.root), eph.live(a.root), cap=r["cap"],
+                           harness_caps=r["harness_caps"], shares=r["shares"],
+                           job_caps=r["job_caps"])
+    for t in candidates:
+        if t["id"] in skip or (t.get("not_before") or 0) > now or t["item"] in states:
+            continue
+        states[t["item"]] = _spawn_item_state(a, t["item"])
+        if states[t["item"]] == "open":
+            break
+    return states
+
+
 def _spawn_item_state(a, item) -> str:
     """open | closed | missing | unknown, for the drain (aegis-cui). Only a
     definite answer drops a ticket: a tracker that cannot tell keeps it."""
@@ -6390,6 +6422,8 @@ def _spawn_pool(a, cfg, actor) -> int:
         if cfg.ephemeral.max_agents <= 0:
             raise eph.Refused("ephemeral spawning is off ([ephemeral] max_agents = 0); "
                               "a runtime pool size cannot switch it on")
+        if cfg.ephemeral.foreground_signal and size is not None and size > 1:
+            raise eph.Refused("foreground offload is limited to one job")
         change = {"size": size}
         verb = f"size {size}" if size is not None else f"size back to config ({cfg.ephemeral.max_agents})"
     elif action == "pause" and not rest:
@@ -6513,6 +6547,10 @@ def _spawn_drain_events(a) -> int:
         events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
+        # The owner's CI RED notice goes out BEFORE any spawn (aegis-fh6.6):
+        # a slow or refused launch must not delay or lose it.
+        if not _drain_ci_red_notices(a, events, before_spawn=True):
+            rc = CANNOT_TELL
         done = settled
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
@@ -6774,25 +6812,9 @@ def _spawn_drain_events(a) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
-        if not a.dry_run and (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() in ("1", "true", "yes"):
-            from . import ci_red_notify
-            try:
-                fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
-                if not isinstance(fallbacks, dict):
-                    raise ValueError("expected a repository-to-lead object")
-                deliver = (lambda owner, text, key: _inbox(a, default="beads").deliver_once(
-                    owner, text, key, frm="pr-events"))
-                ci_red_notify.drain(
-                    a.root, events, registry=_registry(a), jobs=eph.records(a.root),
-                    assignee=lambda item: _tracker(a).get(item).assignee,
-                    fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver)
-                for line in ci_red_notify.itemless_digest(
-                        a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
-                        deliver=deliver):
-                    print("  " + line)
-            except (ValueError, OSError, RuntimeError) as error:
-                print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
-                rc = CANNOT_TELL
+        # After the spawns: retries and anything the first pass left.
+        if not _drain_ci_red_notices(a, events, before_spawn=False):
+            rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
           f"pending {counts['pending']}, expired {counts['expired']}, "
@@ -6801,6 +6823,36 @@ def _spawn_drain_events(a) -> int:
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
           f"mint-capped {counts['mint-capped']}")
     return rc
+
+
+def _drain_ci_red_notices(a, events, *, before_spawn) -> bool:
+    """Durable CI RED owner notices (aegis-za4f.25) when SHANTY_CI_RED_NOTIFY is
+    on. False when the notice state is UNKNOWN (the drain then exits 2)."""
+    from . import ephemeral as eph
+    if a.dry_run or (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() not in ("1", "true", "yes"):
+        return True
+    from . import ci_red_notify
+    try:
+        fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
+        if not isinstance(fallbacks, dict):
+            raise ValueError("expected a repository-to-lead object")
+        deliver = (lambda owner, text, key: _inbox(a, default="beads").deliver_once(
+            owner, text, key, frm="pr-events"))
+        ci_red_notify.drain(
+            a.root, events, registry=_registry(a), jobs=eph.records(a.root),
+            assignee=lambda item: _tracker(a).get(item).assignee,
+            fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver,
+            before_spawn=before_spawn)
+        if not before_spawn:
+            # The item-less digest runs once per drain, after the spawns (as on main).
+            for line in ci_red_notify.itemless_digest(
+                    a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
+                    deliver=deliver):
+                print("  " + line)
+    except (ValueError, OSError, RuntimeError) as error:
+        print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def _open_pr_heads(repo, forgejo, api=None):
@@ -7268,13 +7320,18 @@ def _spawn_drain(a, policy) -> int:
         disk_hold = reading.refusal()
         if _spawn_floor_reap(a, policy, reading):
             disk_hold = disk_mod.read(policy, a.root).refusal()
+        r = eph.routing(policy)
+        # Tracker reads happen OUTSIDE the ledger lock (aegis-wye3.2): every
+        # spawn, report and teardown queues on it. The claim below uses these
+        # answers and reads live only for an item the queue gained meanwhile.
+        states = _drain_prefetch_item_states(a, r, disk_hold, seen)
         with eph.lock(a.root):
-            r = eph.routing(policy)
-            ticket, notes = eph.claim_next(a.root, cap=r["cap"], now=time.time(),
-                                           harness_caps=r["harness_caps"], shares=r["shares"],
-                                           job_caps=r["job_caps"], disk_hold=disk_hold,
-                                           item_state=lambda i: _spawn_item_state(a, i),
-                                           skip=frozenset(seen))
+            ticket, notes = eph.claim_next(
+                a.root, cap=r["cap"], now=time.time(),
+                harness_caps=r["harness_caps"], shares=r["shares"],
+                job_caps=r["job_caps"], disk_hold=disk_hold,
+                item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
+                skip=frozenset(seen))
         for note in notes:
             print(f"  queue: {note}", file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
@@ -8364,6 +8421,17 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             f"MCP containment preparation failed: {detail}", _LAUNCH_REFUSAL_LEDGER_MAX)
         print(f"  could not tell: pane created but {a._startup_failure}", file=sys.stderr)
         return CANNOT_TELL
+    from . import ephemeral as eph
+    if eph.is_ephemeral_name(card.name):
+        from . import offload
+        try:
+            signal_path = config.load(a.root).ephemeral.foreground_signal
+            if signal_path != getattr(a, "_spawn_foreground_signal", signal_path):
+                return _launch_refused(a, "foreground policy changed during admission")
+            if signal_path:
+                offload.prepare(Path(signal_path), panes, session)
+        except (OSError, ValueError, config.ConfigError, subprocess.SubprocessError) as exc:
+            return _launch_refused(a, f"offload preparation failed: {exc}")
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
     runtime.start(card, session)
@@ -11569,7 +11637,12 @@ def _cmd_anchor(a) -> int:
     if getattr(a, "harness", False):
         return _anchor_harness(a, me)
     try:
-        p, _anchor_tracker, registry = _resolve_anchor(a, me, require_complete=True, display=True)
+        # n0wc: status bars and hooks run anchor every few seconds. Share
+        # complete owner projections within the stale TTL and read once:
+        # an unreadable plate is UNKNOWN below, never a restarted fan-out.
+        from .owner_display_cache import hook_reads
+        with hook_reads():
+            p, _anchor_tracker, registry = _resolve_anchor(a, me, require_complete=True, display=True)
     except LookupError as e:
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
@@ -19741,14 +19814,14 @@ def _tend_once(a, quiet: bool = False) -> int:
             print(f"  ✓ acted on {len(unblocked)} unblocked event(s): "
                   f"{', '.join(f'{b} {v}' for b, v in unblocked)}", file=sys.stderr)
         # NEW SEEDS (Stiwi 2026-11-27): every new non-pointer seed reaches the
-        # administrator in ONE batched notice with its likely duplicates, so it is
+        # triage recipient in ONE batched notice with its likely duplicates, so it is
         # ranked, linked, modified or rejected instead of piling up unranked.
         from . import seed_notify as seed_notify_mod
         announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
             Path(a.root), _registry(a), panes, log=_log,
             stand_in=bool(owner_down)).sweep)
         if announced:
-            print(f"  🌱 announced {len(announced)} new seed(s) to the administrator: "
+            print(f"  🌱 announced {len(announced)} new seed(s): "
                   f"{', '.join(announced)}", file=sys.stderr)
         misstatused = _fleet_sweep("blocked-misstatus", lambda: notify_mod.BlockedMisstatusAlerter(
             Path(a.root), _registry(a), panes, log=_log,

@@ -11,6 +11,7 @@ import sys
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote
 
+from . import query_terms
 from .beads import _is_placeholder_dep
 from .protocols import WorkItem, blocker_kind, rank_order
 from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, _iri, typed_cells_query as _query
@@ -201,6 +202,9 @@ def _fields_query(graphs, subject):
                 f"GRAPH {_iri(target_graph)} {{ ?s ?p ?value . }} FILTER({target_fields}) "
                 f"BIND({_iri(target_graph)} AS ?graph) }}"
             )
+    if query_terms.enabled():
+        return ("SELECT ?graph ?s ?p ?value WHERE { "
+                + " UNION ".join(branches) + f" }} LIMIT {CAP}")
     # Verbose JSON emits native integers and structured dates. Project lexical
     # strings and independent RDF kinds so a string
     # priority or literal dependency cannot impersonate an integer or IRI.
@@ -230,10 +234,14 @@ def read_item(tracker, identifier):
     subject = SEEDS + "item/" + quote(identifier, safe="")
     # /query's default flat formatter compacts IRI values to CURIEs. Machine
     # identity/predicate readers require the expanded wire representation.
-    rows = _query(proof, _fields_query(graphs, subject), tracker.timeout,
-                  verbose=True)["rows"]
+    result = _query(proof, _fields_query(graphs, subject), tracker.timeout, verbose=True)
+    if query_terms.enabled() and set(result["columns"]) != {"graph", "s", "p", "value"}:
+        raise ValueError("unexpected item projection columns")
+    rows = result["rows"]
     if len(rows) >= CAP:
         raise ValueError("item field row ceiling reached")
+    if query_terms.enabled():
+        rows = [query_terms.item_row(row) for row in rows]
     facts = _subject_facts(rows, graphs, subject)
     if not facts:
         from .tracker_result import ItemNotFound
