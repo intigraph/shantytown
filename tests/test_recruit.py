@@ -98,7 +98,7 @@ def policy(**changes):
     return Ephemeral(**{"max_agents": 2, "recruit": True, **changes})
 
 
-def fill(root, rows, *, pol=None, admits=lambda h: True, heads=lambda repo: [], **kw):
+def fill(root, rows, *, pol=None, now=NOW, admits=lambda h: True, heads=lambda repo: [], **kw):
     reads = []
 
     def read_ready():
@@ -107,7 +107,7 @@ def fill(root, rows, *, pol=None, admits=lambda h: True, heads=lambda repo: [], 
             raise rows
         return rows
     out = recruit.fill(root, pol or policy(), read_ready=read_ready, admits=admits,
-                       pr_heads=heads, now=NOW, log=lambda line: None, **kw)
+                       pr_heads=heads, now=now, log=lambda line: None, **kw)
     return out, reads
 
 
@@ -615,3 +615,23 @@ def test_corrupt_observation_does_not_block_recruitment_or_live_metrics(tmp_path
     body = recruit.metrics(tmp_path)
     assert "st_eph_pool_live 0" in body
     assert "UNKNOWN" in body and "ready_candidates" not in body
+
+
+@pytest.mark.parametrize("outcome", ["full", "held"])
+def test_no_read_attempt_keeps_original_ready_sample(tmp_path, outcome):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 8\nrecruit = true\n")
+    for suffix in "abcde":
+        eph.write(tmp_path, {"name": "eph-task-" + suffix * 6, "state": eph.LIVE, "item": suffix})
+    pol = policy(max_agents=8)
+    rows = [row(f"ready-{i}") for i in range(10)] + [row("held", labels=["hold"])]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: outcome == "full")
+    assert len(out.queued) == (3 if outcome == "full" else 0)
+
+    _, reads = fill(tmp_path, [], pol=pol, now=NOW + 1800, disk_hold=lambda: "below floor")
+    assert not reads
+    body = recruit.metrics(tmp_path)
+    assert f'st_eph_pool_recruit_total{{outcome="{outcome}"}} 1' in body
+    assert "st_eph_pool_live 5\n" in body
+    assert "st_eph_pool_ready_candidates 10\n" in body
+    assert f"st_eph_pool_ready_timestamp_seconds {NOW}\n" in body
+    assert 'st_eph_pool_skipped{reason="held"} 1' in body
