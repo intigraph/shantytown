@@ -189,10 +189,10 @@ def recover(root, tracker, *, limit=20):
     from . import ephemeral as eph
     if not enabled(root):
         return []
-    # A late merge can reopen an outbox. Only its presence is stable at
-    # archive time. Older index rows lack the flag and need a full read.
+    # A late merge restores the record before reopening it. Older index
+    # rows only tell us whether an outbox existed.
     candidates = eph.records(root, include_archive=True,
-                             where=lambda row: row.get('has_outbox', True))
+                             where=lambda row: row.get('needs_recovery', row.get('has_outbox', True)))
     pending = [r for r in candidates if r.get('state') == eph.DONE
                and (r.get('terminal_reconciliation') or {}).get('state') in ('pending', 'unknown')]
     pending.sort(key=lambda r: ((r['terminal_reconciliation'].get('attempted_at') or 0), r['name']))

@@ -309,3 +309,18 @@ def test_a_late_merge_on_an_archived_job_is_recorded_and_returns_it_to_recover(t
     assert [r['name'] for r in eph.records(tmp_path)] == [rec['name']]
     assert [r['name'] for r in eph.records(tmp_path, include_archive=True)] == [rec['name']]
     assert tr.offer_merge(tmp_path, event, merge_info()) == []
+
+
+def test_recover_skips_settled_archive_files(tmp_path, monkeypatch):
+    from shantytown import ephemeral_archive as arc
+    rec = _archivable(tmp_path, ended(tmp_path), 'confirmed')
+    assert arc.archive_pass(tmp_path, 10 + 3 * 86400)
+    path = arc.archived_path(tmp_path, rec['name'])
+    original = type(path).read_text
+
+    def checked_read(self, *args, **kwargs):
+        assert self != path
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), 'read_text', checked_read)
+    assert tr.recover(tmp_path, Tracker()) == []

@@ -200,12 +200,13 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
         # Otherwise readers prefer the hot copy until the next eligible move.
         # A concurrent restore would hide a late archived write behind the
         # older hot copy. Both restore and archived updates require this lock.
-        from .ephemeral_archive import append_index, archived_path
+        from .ephemeral_archive import INDEX_KEYS, append_index, archived_path
         archived = archived_path(root, rec["name"])
         if archived is not None:
             p = archived
-            if current is None or current.get("result") != rec.get("result"):
-                append_index(root, rec, p.parent.name, previous_result=(current or {}).get("result"))
+            if current is None or any(current.get(k) != rec.get(k)
+                                      for k in (*INDEX_KEYS, "result", "terminal_reconciliation")):
+                append_index(root, rec, p.parent.name, previous=current)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
     with tmp.open('w') as stream:

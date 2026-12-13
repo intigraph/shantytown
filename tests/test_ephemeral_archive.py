@@ -287,3 +287,27 @@ def test_restore_refuses_without_the_ledger_lock(root):
     with eph.lock(root):
         assert arc.restore(root, "eph-review-rex") is True
     assert {r["name"] for r in eph.records(root)} == {"eph-review-rex"}
+
+
+def test_economics_keeps_archived_jobs_in_spawn_window(root):
+    from shantytown.job_economics import read_ledger, summarize
+
+    old = _job(root, "eph-review-old")
+    _job(root, "eph-review-new", ended=NOW - 60)
+    start = NOW - 3 * DAY
+    before, errors, _ = read_ledger(root / "ephemeral", start=start, end=NOW)
+    assert not errors and len(before) == 2
+    arc.archive_pass(root, NOW)
+    assert _hot(root) == {"eph-review-new"}
+    after, errors, _ = read_ledger(root / "ephemeral", start=start, end=NOW)
+    assert not errors and old in after
+    assert summarize(after, start, NOW, now=NOW) == summarize(before, start, NOW, now=NOW)
+
+
+def test_archived_ticket_update_is_searchable(root):
+    rec = _job(root, "eph-review-ticket", ticket="old")
+    arc.archive_pass(root, NOW)
+    assert not _hot(root)
+    with eph.lock(root):
+        eph.write(root, dict(rec, ticket="new"))
+    assert eph.records(root, include_archive=True, where=lambda row: row["ticket"] == "new")
