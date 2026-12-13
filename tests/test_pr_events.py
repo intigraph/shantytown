@@ -1219,6 +1219,7 @@ def test_ready_context_reads_a_pr_list_for_every_named_repo(store, monkeypatch):
                              "repos/o/b/pulls?state=open&per_page=100"]   # o/c not named
     assert ctx["state"].pr_heads == {"o/a": [], "o/b": []}
 
+
 def test_ready_work_requires_the_repo_key():
     ev = _ready()
     del ev["repo"]
@@ -1354,3 +1355,86 @@ def test_malformed_attribution_is_refused(recruit, request_id):
     with pytest.raises(eph.Refused, match="recruit"):
         eph.validate(eph.Request(job="task", item="it-1", repo="o/n", recruit=recruit,
                                  request_id=request_id))
+
+
+def _chase(**kw):
+    import hashlib
+    event = _ready(item="it-1", reason="stale-blocker", dependent="it-2")
+    event["event_id"] = hashlib.sha256(b"chaski.stale-blocker/v1\nit-1|3|task").hexdigest()
+    return {**event, **kw}
+
+
+@pytest.mark.parametrize("change", [dict(dependent="it-1"), dict(dependent=None), dict(dependent="-x"),
+                                     dict(revision=4), dict(reason="ready-work"), dict(job="merge")])
+def test_chase_requires_distinct_witness_and_condition_digest(change):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(_chase(**change)))
+
+
+def _chase_backend(monkeypatch, row, *, comments=(), edge=True, unreadable=False):
+    from types import SimpleNamespace
+    from shantytown import feed_check
+    dep = dict(dependency_type="blocks", id=row["id"], status="open")
+    parent = dict(id="it-2", status="open", dependencies=[dep] if edge else [], dependency_count=int(edge))
+    blocker = dict(issue_type="task", defer_until=None, lane="now", title="fix", dependencies=[], dependency_count=0,
+                   gates=dict(status="exact", gates=[]), external_blockers=dict(status="exact", blockers=[]),
+                   updated_at="2020-01-01T00:00:00Z", comments_total=len(comments))
+    blocker.update(row)
+
+    def show(item):
+        if unreadable:
+            raise RuntimeError()
+        return SimpleNamespace(exact=lambda: {"it-1": blocker, "it-2": parent}[item])
+    adapter = SimpleNamespace(show=show, ruling_comments=lambda item: comments)
+    monkeypatch.setattr(feed_check, "backend_adapter", lambda *args: adapter)
+
+
+def test_chase_queues_once_and_launches_blocker(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    row = _row(item="it-1")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, row)
+    path = _write(tmp_path / "chase.jsonl", _chase(), _chase(dependent="it-3"))
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["item"] == "it-1" and ticket["requester"] == "pool"
+    assert ticket["recruit"]["requester"] == "chaski"
+    assert ticket["recruit"]["source"] == "chaski:stale-blocker"
+    assert ticket["request_id"] == _chase()["event_id"]
+    assert ticket["source"] == "chaski:stale-blocker"
+    ledger = [json.loads(line) for line in pe.ledger_path(root).read_text().splitlines()]
+    assert ledger[-1]["event_id"] == pe.parse(json.dumps(_chase()))["event_id"]
+    assert ledger[-1]["request_id"] == ticket["request_id"]
+    _st(root, "--drain")
+    job, = [r for r in eph.records(root) if r.get("item") == "it-1"]
+    assert len(launched) == 1 and job["request_id"] == ticket["request_id"]
+    assert job["recruit"] == ticket["recruit"]
+    assert job["source"] == "chaski:stale-blocker"
+    assert "work the blocker" in cli._spawn_job_prompt(job)
+
+
+@pytest.mark.parametrize("kwargs,rc", [
+    (dict(comments=[dict(created_at="2099-01-01T00:00:00Z")]), cli.OK),
+    (dict(edge=False), cli.OK), (dict(unreadable=True), cli.CANNOT_TELL),
+])
+def test_chase_no_fire(store, tmp_path, monkeypatch, kwargs, rc):
+    root, panes, launched = store
+    row = _row(item="it-1")
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, row, **kwargs)
+    path = _write(tmp_path / "chase.jsonl", _chase())
+    assert _st(root, "--drain-events", str(path)) == rc
+    assert eph.tickets(root) == [] and launched == []
+
+
+def test_hand_spawn_has_no_chase_attribution(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert "source" not in job and "source" not in (job.get("recruit") or {})
+    assert not job.get("request_id")
