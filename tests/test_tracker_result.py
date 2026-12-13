@@ -137,6 +137,9 @@ class ClearAssigneeTracker(SdTracker):
         assert item == self.item.id
         if self.writes and self.failure == "readback":
             raise TimeoutError("readback unavailable")
+        if self.writes and self.failure == "stale-status":
+            from dataclasses import replace
+            return replace(self.item, status="in_progress")
         if self.writes and self.failure == "missing-assignee":
             from types import SimpleNamespace
             return SimpleNamespace(id=item, status="open")
@@ -176,7 +179,7 @@ def test_clear_assignee_readback(monkeypatch, capsys, observed, verified):
         assert result["mutation_outcome"] == "UNKNOWN"
 
 
-@pytest.mark.parametrize("failure", ["readback", "missing-assignee", "timeout", "mutation"])
+@pytest.mark.parametrize("failure", ["readback", "missing-assignee", "stale-status", "timeout", "mutation"])
 def test_clear_assignee_without_evidence_stays_unknown(monkeypatch, capsys, failure):
     tracker = ClearAssigneeTracker(failure=failure)
     code, result = invoke(monkeypatch, capsys, tracker, "update",
@@ -184,7 +187,7 @@ def test_clear_assignee_without_evidence_stays_unknown(monkeypatch, capsys, fail
     assert code != 0
     assert result["mutation_outcome"] == "UNKNOWN"
     assert tracker.writes == 1
-    assert tracker.reads == (2 if failure in {"readback", "missing-assignee"} else 1)
+    assert tracker.reads == (2 if failure in {"readback", "missing-assignee", "stale-status"} else 1)
 
 
 def test_untrusted_error_fields_cannot_break_envelope(monkeypatch,capsys):
