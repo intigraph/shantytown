@@ -209,6 +209,19 @@ def live(root) -> list[dict]:
     return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
+def unreserve(root, name: str) -> bool:
+    """Drop a spawn's bare admission reservation (aegis-wye3.2). Call under lock().
+
+    Only a LAUNCHING record with no workspace yet is removed: once a worktree,
+    scratch dir or mini exists the job ends through the ordinary teardown
+    instead, so nothing created is ever orphaned by this path."""
+    rec = read(root, name)
+    if rec is None or rec.get("state") != LAUNCHING or rec.get("workspace") or rec.get("mini"):
+        return False
+    _path(root, name).unlink(missing_ok=True)
+    return True
+
+
 def source_job(rec: dict) -> bool:
     """PR triage repairs source; protected alert triage never gains this authority."""
     return rec.get("work_class") != "dream" and (rec.get("job") == "task" or rec.get("job") == "triage"
