@@ -313,8 +313,8 @@ def test_config_table_lists_every_shanty_env_var_the_code_reads():
         if n not in documented and n not in _ENV_ALLOWLIST
     }
     assert not undocumented, (
-        f"these SHANTY_* env vars are read by the code but absent from the README "
-        f"Configuration table (which claims to list everything): {sorted(undocumented)}. "
+        f"these SHANTY_* env vars are read by the code but absent from "
+        f"docs/configuration.md: {sorted(undocumented)}. "
         f"Add each to the table, or to _ENV_ALLOWLIST with a reason if it is not "
         f"operator-facing. SHANTY_ROOT is the one that already bit us."
     )
