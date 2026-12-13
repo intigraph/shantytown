@@ -133,7 +133,8 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
     # removes it. Reading only live jobs would make old receipts ambiguous.
-    used = {p.stem for p in ledger_dir(root).glob("*.json")}
+    from .ephemeral_archive import archived_names
+    used = {p.stem for p in ledger_dir(root).glob("*.json")} | archived_names(root)
     suffix = 1
     while True:
         for short in names:
@@ -154,10 +155,25 @@ def _path(root, name: str) -> Path:
 
 
 def read(root, name: str) -> dict | None:
+    """The record by name: hot first, then the archive (aegis-wye3.2)."""
     try:
         return json.loads(_path(root, name).read_text())
     except FileNotFoundError:
+        pass
+    from .ephemeral_archive import archived_path
+    archived = archived_path(root, name)
+    if archived is None:
         return None
+    try:
+        return json.loads(archived.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def ledger_names(root) -> set[str]:
+    """Every job name the ledger holds, hot or archived, without parsing any."""
+    from .ephemeral_archive import archived_names
+    return {p.stem for p in ledger_dir(root).glob(f"{PREFIX}*.json")} | archived_names(root)
 
 
 def write(root, rec: dict, *, _run_update: bool = False) -> None:
@@ -167,6 +183,11 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
     p = _path(root, rec["name"])
+    if not p.exists():
+        # An archived record is updated where it lies: writing it to the hot
+        # directory would leave two copies of one job.
+        from .ephemeral_archive import archived_path
+        p = archived_path(root, rec["name"]) or p
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
     with tmp.open('w') as stream:
@@ -205,13 +226,22 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
+    """Hot ledger records: every job not yet archived (aegis-wye3.2).
+
+    History readers pass include_archive=True. `where(row)` then narrows the
+    ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
+    files that can match are opened; hot records are always all returned."""
     out = []
     for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
         try:
             out.append(json.loads(p.read_text()))
         except (OSError, ValueError):
             continue
+    if include_archive:
+        from .ephemeral_archive import archived_records
+        hot = {r.get("name") for r in out}
+        out.extend(r for r in archived_records(root, where) if r.get("name") not in hot)
     return out
 
 
@@ -732,7 +762,11 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         record["recruit"] = dict(req.recruit)
 
     if req.job == "triage":
-        previous = [j for j in records(root) if j.get("job") == "triage"
+        head = (req.repo, req.pr, req.head)
+        previous = [j for j in records(root, include_archive=True, where=lambda row:
+                                       row.get("job") == "triage" and
+                                       (row.get("repo"), row.get("pr"), row.get("head")) == head)
+                    if j.get("job") == "triage"
                     and (j.get("repo"), j.get("pr"), j.get("head")) ==
                     (req.repo, req.pr, req.head) and j.get("repair_bundle")]
         if previous:
@@ -1080,7 +1114,11 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     missing tickets are dropped, never launched; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
     lines = []
-    launched = {r.get("ticket") for r in records(root) if r.get("ticket")}
+    claimed = {t["id"] for t in tickets(root) if t.get("state") == CLAIMED}
+    # A claimed ticket whose job was archived must still read as launched.
+    launched = {r.get("ticket") for r in records(
+        root, include_archive=bool(claimed), where=lambda row: row.get("ticket") in claimed)
+        if r.get("ticket")}
     for t in tickets(root):
         if t.get("state") != CLAIMED:
             continue
@@ -4681,7 +4719,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     # spawn admission waits on. The lock is held only per record that has work:
     # re-read it, confirm it is still DONE, then retire and write, exactly as
     # teardown/provisioning serialize on the same lock.
-    for seen in _settings_candidates(root):
+    settings_work = _settings_candidates(root)
+    for seen in settings_work:
         if dry_run:
             result = retire_settings(root, seen, dry_run=True)
         else:
@@ -4698,6 +4737,13 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
         # Build storage is reclaimed at the completion event, not by a
         # later DONE-ledger sweep: that sweep could discard the newest
         # warm target or output reused by another process (t8x).
+    # Finished, delivered, day-old records leave the hot directory that every
+    # locked scan parses (aegis-wye3.2). A record with settings work this pass
+    # waits for the next one, so its teardown receipt is archived with it.
+    from .ephemeral_archive import archive_pass
+    with measure("ledger-archive", enabled=not dry_run):
+        out.extend(archive_pass(root, now, skip={r["name"] for r in settings_work},
+                                dry_run=dry_run))
     # Aggregate trace retention shares the ledger lock with launch/teardown.
     # Failures remain visible without preventing other reaper recovery work.
     from . import submission_trace_retention

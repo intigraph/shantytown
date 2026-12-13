@@ -1,0 +1,200 @@
+"""Move finished ephemeral job records out of the ledger's hot directory.
+
+MEASURED (2026-12-13): records() parsed every ledger file under the ledger
+lock that spawns wait on. 4,146 records, 4,143 of them finished, made one scan
+about 0.3 s, and several scans per locked section queued spawns behind each
+other for up to 3.9 s. A finished record is moved to
+``ephemeral/archive/YYYY-MM/<name>.json`` only once nothing on the hot path can
+still need it. It must be DONE with a recorded result, and that result's keyed
+event must be marked delivered. Its last tree must be gone, it must have no
+settings left to retire and no mini left to settle, and it must have ended more
+than ARCHIVE_AFTER_S ago. Tonight's results, which leads and the stop-hook
+relay read, stay where they are.
+
+Each move is one rename within the ledger's filesystem, done under the ledger
+lock after re-reading the record, so it is atomic per file. Its index row is
+appended BEFORE the rename. A crash between the two therefore leaves the record
+hot with a row that points nowhere; readers skip that row, and the next pass
+moves the record and appends the row again (readers keep the last row per
+name). Re-running a pass is idempotent.
+
+History readers ask for the archive explicitly: ``records(root,
+include_archive=True, where=...)``. ``where`` filters on the index row (the
+keys in INDEX_KEYS), so a lookup by PR, item, ticket or workflow step opens
+only the archived files that can match.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Callable
+
+ARCHIVE_AFTER_S = 24 * 3600
+# One pass moves at most this many records, each under its own short lock hold,
+# and stops at the time budget: the first pass over an old ledger drains it in
+# a few hourly passes without holding the reaper for long.
+ARCHIVE_BATCH = 2000
+ARCHIVE_BUDGET_S = 30.0
+INDEX_KEYS = ("name", "job", "repo", "pr", "head", "forge", "item", "ticket",
+              "workflow_run", "step", "requester", "by", "state", "spawned_at",
+              "ended_at")
+_MONTH = re.compile(r"\d{4}-\d{2}")
+
+
+def archive_dir(root) -> Path:
+    from .ephemeral import ledger_dir
+    return ledger_dir(root) / "archive"
+
+
+def index_path(root) -> Path:
+    return archive_dir(root) / "index.jsonl"
+
+
+def _months(root) -> list[Path]:
+    base = archive_dir(root)
+    if not base.is_dir():
+        return []
+    return sorted(p for p in base.iterdir() if p.is_dir() and _MONTH.fullmatch(p.name))
+
+
+def archived_path(root, name: str) -> Path | None:
+    """The archived file of `name`, or None. A stat per month directory."""
+    for month in _months(root):
+        p = month / f"{name}.json"
+        if p.is_file():
+            return p
+    return None
+
+
+def archived_names(root) -> set[str]:
+    """Every archived job name: directory listings only, nothing is parsed."""
+    return {p.stem for month in _months(root) for p in month.glob("eph-*.json")}
+
+
+def index_rows(root) -> dict[str, dict]:
+    """Index rows by name, the last row winning. A torn last line is skipped."""
+    rows: dict[str, dict] = {}
+    try:
+        lines = index_path(root).read_text().splitlines()
+    except FileNotFoundError:
+        return rows
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("name"), str):
+            rows[row["name"]] = row
+    return rows
+
+
+def archived_records(root, where: Callable[[dict], bool] | None = None) -> list[dict]:
+    """Archived records. Without `where`, every archived file. With it, only the
+    files whose index row matches: a row whose file is missing is a move that
+    has not happened yet, and that record is still read from the hot directory."""
+    out = []
+    if where is None:
+        paths = [p for month in _months(root) for p in sorted(month.glob("eph-*.json"))]
+    else:
+        base = archive_dir(root)
+        paths = [base / str(row.get("month")) / f"{name}.json"
+                 for name, row in sorted(index_rows(root).items()) if where(row)]
+    for p in paths:
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def result_event_delivered(root, name: str) -> bool:
+    """The job's keyed result event exists and its recipient marked it delivered."""
+    key = hashlib.sha256(f"ephemeral:{name}:result".encode()).hexdigest()
+    try:
+        event = json.loads((Path(root) / "events" / f"ev-key-{key}.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(event, dict) and event.get("delivered") is True
+
+
+def _ended(rec: dict) -> float | None:
+    result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+    ended = rec.get("torn_down_at") or result.get("at") or rec.get("ended_at")
+    return float(ended) if isinstance(ended, (int, float)) else None
+
+
+def keep_reason(root, rec: dict, now: float) -> str | None:
+    """Why `rec` stays hot, or None when it may be archived."""
+    from . import ephemeral as eph
+    if rec.get("state") != eph.DONE:
+        return "not done"
+    if not isinstance(rec.get("result"), dict):
+        return "no result"
+    ended = _ended(rec)
+    if ended is None or now - ended <= ARCHIVE_AFTER_S:
+        return "ended within the archive window"
+    if eph._ended_trees(rec):
+        return "tree still on disk"
+    mini = rec.get("mini_outcome") if isinstance(rec.get("mini_outcome"), dict) else {}
+    if rec.get("mini") and mini.get("phase") != "retired":
+        return "mini not retired"
+    if not result_event_delivered(root, rec["name"]):
+        return "result not delivered"
+    return None
+
+
+def move(root, rec: dict) -> Path:
+    """Index, then rename. Caller holds the ledger lock and re-read `rec`."""
+    from .ephemeral import _path
+    ended = _ended(rec) or time.time()
+    month = time.strftime("%Y-%m", time.gmtime(ended))
+    dest_dir = archive_dir(root) / month
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    row = {k: rec.get(k) for k in INDEX_KEYS}
+    row["month"] = month
+    with index_path(root).open("a") as stream:
+        stream.write(json.dumps(row, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    dest = dest_dir / f"{rec['name']}.json"
+    os.rename(_path(root, rec["name"]), dest)
+    return dest
+
+
+def archive_pass(root, now: float, *, skip=frozenset(), dry_run: bool = False,
+                 batch: int = ARCHIVE_BATCH, budget_s: float = ARCHIVE_BUDGET_S) -> list[str]:
+    """Archive eligible hot records. Selection reads outside the lock; each move
+    re-reads its record under the lock and re-judges it there. `skip` names
+    records with settings still to retire this pass."""
+    from . import ephemeral as eph
+    deadline = time.monotonic() + budget_s
+    chosen = [r["name"] for r in eph.records(root)
+              if r.get("name") not in skip and keep_reason(root, r, now) is None]
+    if not chosen:
+        return []
+    if dry_run:
+        return [f"ledger archive: would move {len(chosen)} finished records"]
+    moved = 0
+    for name in chosen[:batch]:
+        if time.monotonic() >= deadline:
+            break
+        try:
+            with eph.lock(root):
+                try:
+                    rec = json.loads(eph._path(root, name).read_text())
+                except FileNotFoundError:
+                    continue
+                if keep_reason(root, rec, now) is not None:
+                    continue
+                move(root, rec)
+                moved += 1
+        except (OSError, ValueError) as error:
+            return [f"ledger archive: moved {moved}, stopped at {name} "
+                    f"({type(error).__name__}); the rest stay hot"]
+    left = len(chosen) - moved
+    return [f"ledger archive: moved {moved} finished records"
+            + (f", {left} left for the next pass" if left else "")]

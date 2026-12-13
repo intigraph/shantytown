@@ -299,7 +299,8 @@ def resume(root, rec):
     """Select the latest recorded draft; admission revalidates its actual head."""
     if rec.get('job') != 'task' or rec.get('pr') or rec.get('uid_binding'):
         return
-    previous = [row for row in eph.records(root)
+    previous = [row for row in eph.records(root, include_archive=True,
+                                         where=lambda r: r.get('item') == rec.get('item'))
                 if row.get('name') != rec['name'] and row.get('item') == rec.get('item')
                 and row.get('repo') == rec.get('repo') and row.get('forge') == rec.get('forge')
                 and row.get('result') and (row.get('publication') or {}).get('verified')
