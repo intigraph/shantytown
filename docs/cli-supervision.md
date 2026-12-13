@@ -519,6 +519,17 @@ consume the following 120-second best-effort admission budget. A slow cycle
 cannot skip this observation. Census failures remain incomplete/unknown, and
 no in-flight mutation is interrupted to enforce a wall-clock deadline.
 
+An operator-stop notice whose delivery is uncertain (send raised, or a pass
+died mid-send) is first read back from the keyed inbox. If that does not prove
+delivery, the notice is resent once per pass, after the pass's first-time
+notices have used the budget. Each stop generation gets at most three resends,
+and the least recently attempted notice goes first. The attempts persist in
+`stranded-work/notice-intents.json`. Once the bound is reached, the notice is
+only read back. Work is never released while its notice is UNKNOWN. After each
+pass the sweep logs `stranded-owner delivery_s=… release_s=… sends=…`, so
+delivery and release latency can be told apart from census cost in the
+sweep's `wall_s`.
+
 Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
 rotate. A claimed wake item remains the retry target while the pane stays idle,
 including after failed delivery and across tend restarts; retrying does not claim
