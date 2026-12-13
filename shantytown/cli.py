@@ -6345,9 +6345,6 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     from . import ephemeral as eph
     panes = _panes(a)
     name = rec["name"]
-    eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session))
-    if panes.exists("st-" + name):
-        raise eph.Refused("failed launch teardown is unproved; no replacement queued")
     priority = a.priority
     if priority is None:
         try:
@@ -6372,11 +6369,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["no_pr"] = True
     if unverified:
         replacement["submission_retry"] = True
-    with eph.lock(a.root):
-        eph.requeue_launch(a.root, name, replacement)
+    eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
+                 requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
-    position = next(n for n, t in enumerate(eph.tickets(a.root), 1) if t["id"] == replacement["id"])
-    print(f"  queued #{position} {replacement['id']}: {req.job} on {req.item} ({why})")
+    print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
     eph.account_slot_released(a.root)
     return OK
 

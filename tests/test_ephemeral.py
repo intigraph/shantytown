@@ -3893,6 +3893,18 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     assert not eph.tickets(root) and calls == ['run_begin']
 
 
+def test_requeue_keeps_the_slot_if_the_pane_survives(store, monkeypatch):
+    root, panes, _ = store
+    monkeypatch.setattr(panes, 'kill_session', lambda session: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                           during=lambda a: setattr(a, '_admission_busy', True))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.REFUSED
+    rec, = eph.live(root)
+    assert rec['state'] == eph.ENDING and not rec.get('result')
+    assert not eph.tickets(root)
+
+
 def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
     root, panes, launched = store
     monkeypatch.setattr(eph, 'kick_drain', lambda r: None)

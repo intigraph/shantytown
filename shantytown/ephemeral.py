@@ -140,7 +140,8 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
     while True:
         for short in names:
             name = f"{PREFIX}{job}-{short}" + (f"-{suffix}" if suffix > 1 else "")
-            if name not in used:
+            # A requeued attempt can still own a mini journal awaiting recovery.
+            if name not in used and not (Path(root) / "minis" / name).exists():
                 return name
         suffix += 1
 
@@ -922,15 +923,6 @@ def enqueue(root, ticket: dict) -> None:
     """Caller holds lock(): the cap check that found no slot and this write are
     one step, or a slot freed in between would sit idle behind a ticket."""
     _put(root, ticket)
-
-
-def requeue_launch(root, name: str, ticket: dict) -> None:
-    """Replace a torn-down reservation with its ticket under the ledger lock."""
-    rec = read(root, name)
-    if not rec or rec.get("state") != DONE or rec.get("result"):
-        raise Refused("launch teardown unproved or job already ended")
-    enqueue(root, ticket)
-    _path(root, name).unlink()
 
 
 def _order(t: dict):
@@ -4496,12 +4488,22 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     return out
 
 
-def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None) -> dict:
+def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,
+             requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
+    if requeue is not None:
+        # Keep the slot and item claimed until the ticket replaces the
+        # reservation. An uncertain stop must never become a failed result.
+        with lock(root):
+            rec = read(root, name)
+            if not rec or rec.get("state") != LAUNCHING or rec.get("result"):
+                raise Refused("launch reservation changed before requeue")
+            rec["state"] = ENDING
+            write(root, rec)
     if 'uid_binding' in rec:
         from . import job_launch
         # No pane/tree observation can establish termination of a separate UID.
@@ -4521,6 +4523,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    if requeue is not None and (session_exists is None or session_exists(f"st-{name}")):
+        raise Refused("failed launch teardown is unproved; no replacement queued")
     # The report ends the run from inside the job's pane, after the result is
     # recorded; a pane killed mid-ending left the run open (ledger `claimed`,
     # shuttle `worked`). With the pane gone nothing else can race it, so end it
@@ -4552,7 +4556,13 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             rec["state"] = DONE
             rec["settings_teardown"] = retire_settings(root, rec)
             rec["torn_down_at"] = time.time() if now is None else now
-            write(root, rec)
+            if requeue is None or rec.get("result"):
+                write(root, rec)
+            else:
+                # No DONE record between the reservation and its replacement.
+                # A concurrent pool fill must see one owner throughout.
+                enqueue(root, requeue)
+                _path(root, name).unlink()
     from .task_order_projection import retire
     try:
         retire(root, name)
@@ -4564,6 +4574,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         (ledger_dir(root) / f".run-{name}.lock").unlink()
     except OSError:
         pass
+    if requeue is not None and rec.get("result"):
+        raise Refused("job ended during teardown; no replacement queued")
     return rec
 
 
