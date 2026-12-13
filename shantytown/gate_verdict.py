@@ -535,7 +535,7 @@ def reconcile_signers(*, quipu, signers: dict, dry_run: bool = False) -> list[st
 def valid_job_pin(name, pin):
     """A registered per-job key is authority for one reviewer and PR head only."""
     return (isinstance(pin, dict) and set(pin) == {'public_key', 'principal', 'repo', 'pr', 'pr_node', 'head', 'author_agent'}
-            and isinstance(pin['principal'], str) and re.fullmatch(r'eph-review-[0-9a-f]{6}', pin['principal'])
+            and isinstance(pin['principal'], str) and _is_job_name(pin['principal'], 'review')
             and name == 'st-job-verifier.' + pin['principal']
             and isinstance(pin['public_key'], str) and _HEX_KEY.fullmatch(pin['public_key'])
             and isinstance(pin['repo'], str) and _REPO.fullmatch(pin['repo'])
@@ -778,3 +778,9 @@ def work_request(description: str | None) -> dict | None:
             return obj
         start = description.find("{", start + 1)
     return None
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

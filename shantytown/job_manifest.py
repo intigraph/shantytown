@@ -67,7 +67,7 @@ def render(directory, bindings, destination, *, catalog_sha256, bindings_sha256)
     output, slots = {}, {}
     uids, users, controllers, keys, requests = set(), set(), set(), set(), set()
     for name, reservation in plan['slots'].items():
-        if (not isinstance(name, str) or not re.fullmatch(r'eph-(review|merge|triage|task)-[0-9a-f]{6}', name)
+        if (not isinstance(name, str) or not _is_job_name(name, 'review', 'merge', 'triage', 'task')
                 or not isinstance(reservation, dict) or set(reservation) != {'uid', 'sha256'}
                 or type(reservation['uid']) is not int
                 or not plan['uid_min'] <= reservation['uid'] <= plan['uid_max']):
@@ -140,3 +140,9 @@ def main(argv=None):
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

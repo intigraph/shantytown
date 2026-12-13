@@ -113,6 +113,17 @@ def is_ephemeral_name(name: str | None) -> bool:
     return bool(name) and bool(_NAME.fullmatch(name))
 
 
+def is_job_name(name, *kinds: str) -> bool:
+    """`name` is an allocated job name of one of `kinds` (review, task, ...).
+
+    The ONE rule for identity checks outside this module: hex tokens and
+    configured list names (with their -N reuse suffix) both qualify, exactly
+    what new_name issues. A hex-only regex elsewhere refused list names
+    (aegis-6b6, aegis-j91)."""
+    return (isinstance(name, str) and is_ephemeral_name(name)
+            and any(name.startswith(f"{PREFIX}{kind}-") for kind in kinds))
+
+
 def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
              *, root=None, names: tuple = ()) -> str:
     """Choose under the spawn lock; the caller writes the ledger before unlocking."""
