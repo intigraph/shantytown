@@ -84,6 +84,7 @@ SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
 
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
+    _supports_closed_children = True
 
     def terminal_read(self, item_id):
         return self.stranded_read(item_id)
@@ -120,7 +121,7 @@ class SdTracker(BrTracker):
         transports, cached stdout, changed formats and ambiguous replies remain
         UNKNOWN. It annotates observation only; admission never consults it.
         """
-        text = result.stderr
+        text = getattr(result, "stderr", None)
         if not isinstance(text, str) or len(text) > 8192:
             return None
         values = []
@@ -1285,9 +1286,13 @@ class SdTracker(BrTracker):
                         raise ValueError("listing returned no issue array")
                     if payload.get("has_more") is not False or payload.get("total") != len(candidates):
                         raise ValueError("owner listing did not prove completeness")
+                    source_tx = self._read_tx(result)
                     for row in candidates:
                         if not isinstance(row, dict) or not row.get("id"):
                             raise ValueError("listing returned an invalid issue")
+                        # Only the list transport can date this observation.
+                        if source_tx is not None or "tx" in row:
+                            row = dict(row, tx=source_tx)
                         rows[row["id"]] = row
                 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                     # Once completeness is lost, more prefix/owner reads only amplify

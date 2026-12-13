@@ -3183,7 +3183,8 @@ def latest_check_runs(checks: list) -> list:
 
 def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: list,
                verdict: dict | None = None, review_mode: str = "non-author",
-               release_files: list | None = None, release_bots: tuple | None = None) -> str:
+               release_files: list | None = None, release_bots: tuple | None = None,
+               comments: list | None = None) -> str:
     """Why this merge must NOT happen, or "". Pure: the caller fetched `pr`
     (GET /repos/R/pulls/N), `reviews` and the head's check runs. Enforced in
     code so "reviews never merge", the pinned head and the lane do not rest on
@@ -3202,7 +3203,7 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
                 f"--head {head[:12]} is a different commit")
     if why := auto_merge_gate(head, pr, reviews, verdict, review_mode,
                               repo=rec.get("repo"), release_files=release_files,
-                              release_bots=release_bots):
+                              release_bots=release_bots, comments=comments):
         return why
     if not checks:
         return "no check runs on the head; green is unproven"
@@ -3214,11 +3215,71 @@ def merge_gate(rec: dict | None, head: str, pr: dict, reviews: list, checks: lis
     return ""
 
 
+#: The first line of st's own review verdict comment (cli._spawn_post_review_comment).
+_VERDICT_COMMENT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
+
+
+def review_verdicts(reviews: list, comments: list | None = None,
+                    verdict: dict | None = None) -> list[dict]:
+    """Every review verdict on the PR, from ANY head: {verdict, head, at, source}.
+
+    Pure. Sources: GitHub reviews (APPROVED / CHANGES_REQUESTED with their
+    commit), st's verdict comments from an inside author, and the signed-verdict
+    history the caller read (`verdict["history"]`). A row without a full head or
+    a timestamp cannot be ordered and is left out."""
+    rows = []
+    for r in reviews or []:
+        word = {"APPROVED": "approve", "CHANGES_REQUESTED": "changes"}.get(r.get("state"))
+        rows.append({"verdict": word, "head": r.get("commit_id"), "at": r.get("submitted_at"),
+                     "source": "review by " + str((r.get("user") or {}).get("login"))})
+    for c in comments or []:
+        first = (c.get("body") or "").split("\n", 1)[0].strip()
+        match = _VERDICT_COMMENT.fullmatch(first)
+        if match and c.get("author_association") in INSIDE:
+            rows.append({"verdict": "approve" if match[1] == "APPROVE" else "changes",
+                         "head": match[2], "at": c.get("created_at"), "source": "verdict comment"})
+    for h in (verdict or {}).get("history") or []:
+        rows.append({**h, "source": "signed verdict by " + str(h.get("by"))})
+    return [r for r in rows if r["verdict"] and _SHA.fullmatch(r.get("head") or "")
+            and isinstance(r.get("at"), str) and r["at"]]
+
+
+def pr_comments(gh, repo: str, pr: int) -> list:
+    """The PR's issue comments, complete, or Refused: a verdict comment beyond
+    one page could be the standing REQUEST CHANGES."""
+    comments = gh(f"repos/{repo}/issues/{pr}/comments?per_page=100")
+    if (not isinstance(comments, list) or len(comments) >= 100
+            or any(not isinstance(c, dict) for c in comments)):
+        raise Refused("complete comment history is unproved")
+    return comments
+
+
+def outstanding_change_request(head: str, verdicts: list[dict]) -> str:
+    """Why a REQUEST CHANGES still stands, or "" (review ruling B).
+
+    The latest REQUEST CHANGES on the PR, from any head, blocks until a LATER
+    review verdict at the CURRENT head approves. An approval at an older head,
+    or a new push with no review, clears nothing. No review at all blocks
+    nothing: this adds no required review."""
+    changes = [v for v in verdicts if v["verdict"] == "changes"]
+    if not changes:
+        return ""
+    last = max(changes, key=lambda v: v["at"])
+    if any(v["verdict"] == "approve" and v["head"] == head and v["at"] > last["at"]
+           for v in verdicts):
+        return ""
+    return (f"an outstanding REQUEST CHANGES ({last['source']}, at head {last['head'][:12]}, "
+            f"{last['at']}) has no later APPROVE at the current head {head[:12]}")
+
+
 def auto_merge_gate(head: str, pr: dict, reviews: list,
                     verdict: dict | None = None, review_mode: str = "non-author", *,
                     repo: str | None = None, release_files: list | None = None,
-                    release_bots: tuple | None = None) -> str:
-    """Approval and current-head checks; the forge owns the later CI wait."""
+                    release_bots: tuple | None = None, comments: list | None = None) -> str:
+    """Approval and current-head checks; the forge owns the later CI wait.
+
+    `comments` are the PR's issue comments, read so that st's own verdict
+    comments count; None (not read) leaves that source out."""
     if not _SHA.fullmatch(head or ""):
         return "the approved head must be a full 40-hex SHA"
     if (pr.get("head") or {}).get("sha") != head:
@@ -3254,6 +3315,8 @@ def auto_merge_gate(head: str, pr: dict, reviews: list,
     # Quipu) stands in for the GitHub approval the shared account cannot give.
     if verdict and verdict.get("blocking"):
         return "a reviewer agent's signed verdict requests changes on this head"
+    if why := outstanding_change_request(head, review_verdicts(reviews, comments, verdict)):
+        return why
     github_ok = any(login != author and r.get("state") == "APPROVED" and r.get("commit_id") == head
                     for login, r in latest.items())
     if review_mode != "none" and not github_ok and not (verdict and verdict.get("approved")):
@@ -4399,7 +4462,10 @@ def _reap(root, rec: dict, trigger: str, *, git, busy, now: float) -> dict | Non
             current["last_reap_at"] = now
             current.setdefault("reaps", []).append(receipt)
             write(root, current)
-    return dict(receipt, name=rec["name"], item=rec.get("item"),
+    # Older receipts can name comment ranges, which are not tracker IDs.
+    evidence = (current or rec).get("report_evidence") or {}
+    target = evidence.get("item") if evidence.get("kind") == "child" else rec.get("item")
+    return dict(receipt, name=rec["name"], item=target,
                 line=f"{rec['name']}: {trigger} reap freed {receipt['bytes']} bytes")
 
 
