@@ -5189,3 +5189,91 @@ def test_unreserve_never_removes_a_record_that_created_anything(tmp_path):
     with eph.lock(root):
         assert eph.unreserve(root, "eph-task-abc123") is True
     assert eph.read(root, "eph-task-abc123") is None
+
+
+# --- teardown holds the ledger lock only to freeze and to commit (aegis-wye3.2) ---
+
+def _tearable(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
+    rec = _rec(tmp_path, name='eph-task-abc123', state=eph.LIVE)
+    _job_tree(tmp_path, rec['name'], 'tree')
+    return rec
+
+
+def test_a_spawn_admits_within_2s_while_a_teardown_removes_worktrees(tmp_path, monkeypatch):
+    rec = _tearable(tmp_path, monkeypatch)
+    seen, real = {}, eph._try_remove_workspace
+
+    def slow_remove(r, root, *, git):
+        seen.setdefault("admits", _admits_within(tmp_path))
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", slow_remove)
+    done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    assert seen == {"admits": True}
+    assert done["state"] == eph.DONE
+
+
+def test_no_destination_can_be_added_once_teardown_has_frozen_the_job(tmp_path, monkeypatch):
+    from shantytown.workspace import WorkspaceError
+    rec = _tearable(tmp_path, monkeypatch)
+    seen, real = {}, eph._try_remove_workspace
+
+    def remove(r, root, *, git):
+        if "late" not in seen:
+            seen["state"] = eph.read(tmp_path, rec['name'])["state"]
+            try:
+                eph.provision_worktree(tmp_path, rec['name'], tmp_path, ensure=lambda *a: "x")
+                seen["late"] = "added"
+            except WorkspaceError:
+                seen["late"] = "refused"
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", remove)
+    eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    # ENDING still counts toward the cap; no provisioner can add a tree after the snapshot.
+    assert seen == {"state": eph.ENDING, "late": "refused"}
+    assert rec['name'] in {r['name'] for r in eph.records(tmp_path)}
+
+
+def test_a_field_written_during_teardown_io_is_kept_by_the_commit(tmp_path, monkeypatch):
+    rec = _tearable(tmp_path, monkeypatch)
+    real = eph._try_remove_workspace
+
+    def remove(r, root, *, git):
+        with eph.lock(tmp_path):
+            cur = eph.read(tmp_path, rec['name'])
+            cur["mid_teardown_probe"] = {"written": True}
+            eph.write(tmp_path, cur)
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", remove)
+    done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    assert done["mid_teardown_probe"] == {"written": True} and done["state"] == eph.DONE
+    assert eph.read(tmp_path, rec['name']) == done
+
+
+def test_the_drain_reads_item_state_without_holding_the_ledger_lock(store, monkeypatch, capsys):
+    # A tracker read can take seconds; every spawn, report and teardown queues
+    # on the ledger lock, so the drain must not read while holding it.
+    root, _panes, launched = store
+    items = {"it-1": "open", "it-2": "closed", "it-3": "open"}
+    reads = []
+
+    def state(a, i):
+        reads.append((i, _admits_within(root, seconds=1.0)))
+        return items.get(i, "missing")
+    monkeypatch.setattr(cli, "_spawn_item_state", state)
+    monkeypatch.setattr(eph, "kick_drain",
+                        lambda r: cli.main(["--root", str(r), "agent", "spawn", "--drain"]))
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (first,) = eph.records(root)
+    items["it-2"] = "open"
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2", "--priority", "0") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-3", "--priority", "1") == cli.OK
+    items["it-2"] = "closed"          # closes while queued: dropped, it-3 launches
+    reads.clear()
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    assert "item it-2 is closed" in capsys.readouterr().err
+    (second,) = eph.live(root)
+    assert second["item"] == "it-3" and len(launched) == 2
+    assert [i for i, _ in reads][:2] == ["it-2", "it-3"]
+    assert reads and all(free for _, free in reads), reads

@@ -6248,6 +6248,30 @@ def _ensure_job_role_settings(root, card) -> list[Path]:
     return written
 
 
+def _drain_prefetch_item_states(a, r: dict, disk_hold: str, skip) -> dict:
+    """Item states for the drain's next claim, read without the ledger lock.
+
+    Walks the same candidate order claim_next() will (route(), skipping this
+    pass's tries and spaced tickets) and stops at the first open item, so it
+    makes no more tracker reads than claiming under the lock did.
+    """
+    from . import ephemeral as eph
+    pool = eph.pool_state(a.root)
+    if pool["paused"] or pool["draining"] or disk_hold:
+        return {}
+    now, states = time.time(), {}
+    candidates = eph.route(eph.tickets(a.root), eph.live(a.root), cap=r["cap"],
+                           harness_caps=r["harness_caps"], shares=r["shares"],
+                           job_caps=r["job_caps"])
+    for t in candidates:
+        if t["id"] in skip or (t.get("not_before") or 0) > now or t["item"] in states:
+            continue
+        states[t["item"]] = _spawn_item_state(a, t["item"])
+        if states[t["item"]] == "open":
+            break
+    return states
+
+
 def _spawn_item_state(a, item) -> str:
     """open | closed | missing | unknown, for the drain (aegis-cui). Only a
     definite answer drops a ticket: a tracker that cannot tell keeps it."""
@@ -7247,13 +7271,18 @@ def _spawn_drain(a, policy) -> int:
         disk_hold = reading.refusal()
         if _spawn_floor_reap(a, policy, reading):
             disk_hold = disk_mod.read(policy, a.root).refusal()
+        r = eph.routing(policy)
+        # Tracker reads happen OUTSIDE the ledger lock (aegis-wye3.2): every
+        # spawn, report and teardown queues on it. The claim below uses these
+        # answers and reads live only for an item the queue gained meanwhile.
+        states = _drain_prefetch_item_states(a, r, disk_hold, seen)
         with eph.lock(a.root):
-            r = eph.routing(policy)
-            ticket, notes = eph.claim_next(a.root, cap=r["cap"], now=time.time(),
-                                           harness_caps=r["harness_caps"], shares=r["shares"],
-                                           job_caps=r["job_caps"], disk_hold=disk_hold,
-                                           item_state=lambda i: _spawn_item_state(a, i),
-                                           skip=frozenset(seen))
+            ticket, notes = eph.claim_next(
+                a.root, cap=r["cap"], now=time.time(),
+                harness_caps=r["harness_caps"], shares=r["shares"],
+                job_caps=r["job_caps"], disk_hold=disk_hold,
+                item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
+                skip=frozenset(seen))
         for note in notes:
             print(f"  queue: {note}", file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
