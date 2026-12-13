@@ -3885,10 +3885,16 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
     wake returns True (delivered), False (not typed) or None (typed, submit
     unconfirmed); the text it is given is wake_text, never the summary."""
     problems = []
-    if rec.get('report_evidence', {}).get('item'):
-        from .job_evidence import summary
+    from .job_evidence import requires_alert_evidence, summary
+    alert = requires_alert_evidence(rec)
+    receipt = rec.get('report_evidence') or {}
+    if alert and receipt.get('state') != 'posted':
+        # A refusal can precede the first receipt. Never publish the full
+        # report or advertise an unverified child through the fallback.
+        text = "Result evidence UNKNOWN. Inspect the job ledger."
+    elif receipt.get('item'):
         try:
-            text = summary(rec, rec['report_evidence']['item'])
+            text = summary(rec, receipt['item'])
         except ValueError:
             # A pointer too large for delivery must not also prevent teardown.
             text = "Result evidence UNKNOWN. Inspect the job ledger."
@@ -3926,7 +3932,7 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
                 problems.append(f"live wake of spawner {to} NOT delivered; "
                                 "the durable event is pending")
     try:
-        if not rec.get("report_evidence"):
+        if not alert and not receipt:
             comment(rec["item"], text)
     except Exception as exc:  # noqa: BLE001
         problems.append(f"item comment NOT written ({type(exc).__name__}: {str(exc)[:120]})")
@@ -4462,8 +4468,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     if wake is not None:
         wake = _wake_once(root, name, wake)
     evidence_problems = []
-    if create_evidence is not None:
-        from .job_evidence import deliver
+    from .job_evidence import deliver, requires_alert_evidence
+    if create_evidence is None and requires_alert_evidence(rec):
+        evidence_problems.append("report evidence UNKNOWN (missing writer)")
+    elif create_evidence is not None:
         try:
             rec = deliver(root, name, create=create_evidence, comment=comment)
         except Exception as error:

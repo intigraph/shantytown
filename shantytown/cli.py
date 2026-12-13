@@ -4935,30 +4935,43 @@ def _spawn_item_comment(a):
 
 
 def _spawn_result_evidence(a):
+    from . import investigate_alert
+    from .job_evidence import requires_alert_evidence
     from .work_item import exact, evidence_parent_verified
 
-    def create(rec, body):
-        from . import investigate_alert
-        alert = investigate_alert.alert_ticket(rec) or investigate_alert.bound_triage(rec)
+    def prepare(rec, body):
+        alert = requires_alert_evidence(rec)
         if alert:
             investigate_alert.check_job(a.root, rec)
             body = f"Investigate alert episode {rec['request_id']}\n" + body
-        tracker = _tracker(a)
-        # Some adapters silently ignore status on create, leaving work in triage.
-        if not getattr(tracker, '_supports_closed_children', False):
-            raise RuntimeError('tracker cannot create closed evidence children')
-        exact(tracker, rec['item'])
-        child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                               parent=rec['item'], description=body, status='closed',
-                               close_reason='Completed run evidence')
-        observed = exact(tracker, child.id)
-        if (child.id == rec['item'] or observed.status != 'closed'
-                or observed.description != body
+        return _tracker(a), body, alert
+
+    def readback(tracker, parent, item, body, alert):
+        observed = exact(tracker, item)
+        if (item == parent or observed.status != 'closed' or observed.description != body
                 or (alert and (observed.assignee or not evidence_parent_verified(
-                    tracker, child.id, rec['item'])))):
+                    tracker, item, parent)))):
             raise RuntimeError('report evidence readback unproven')
-        return child.id
-    return create
+        return item
+
+    class EvidenceWriter:
+        def __call__(self, rec, body):
+            tracker, body, alert = prepare(rec, body)
+            # Some adapters silently ignore status on create, leaving work in triage.
+            if not getattr(tracker, '_supports_closed_children', False):
+                raise RuntimeError('tracker cannot create closed evidence children')
+            exact(tracker, rec['item'])
+            child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                                   parent=rec['item'], description=body, status='closed',
+                                   close_reason='Completed run evidence')
+            return readback(tracker, rec['item'], child.id, body, alert)
+
+        def verify(self, rec, item, body):
+            tracker, body, alert = prepare(rec, body)
+            exact(tracker, rec['item'])
+            return readback(tracker, rec['item'], item, body, alert)
+
+    return EvidenceWriter()
 
 
 def _spawn_item_assignee(a):

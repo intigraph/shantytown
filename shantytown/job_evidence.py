@@ -2,6 +2,11 @@
 from . import ephemeral
 
 
+def requires_alert_evidence(rec):
+    from . import investigate_alert
+    return investigate_alert.alert_ticket(rec) or investigate_alert.bound_triage(rec)
+
+
 def summary(rec, evidence):
     result = rec['result']
     publication = rec.get('publication') or rec.get('end_publication') or {}
@@ -37,9 +42,17 @@ def deliver(root, name, *, create, comment):
         # A recovered receipt must still belong to the original alert job.
         # Verify before claiming a write or accepting an earlier receipt.
         from . import investigate_alert
-        alert = investigate_alert.alert_ticket(rec) or investigate_alert.bound_triage(rec)
+        alert = requires_alert_evidence(rec)
         if alert:
             investigate_alert.check_job(root, rec)
+        if alert and receipt is not None and receipt['state'] == 'created':
+            # A restart may have outlived the original readback. Never recreate
+            # a child on recovery, even if the tracker cannot prove the edge.
+            item = receipt.get('item')
+            verify = getattr(create, 'verify', None)
+            if (receipt.get('kind') != 'child' or not isinstance(item, str) or not item
+                    or verify is None or verify(rec, item, ephemeral.report_text(rec)) != item):
+                raise ephemeral.Refused('alert evidence readback unproven')
         if receipt is None:
             receipt = {'state': 'creating', 'kind': 'child'}
             rec['report_evidence'] = receipt

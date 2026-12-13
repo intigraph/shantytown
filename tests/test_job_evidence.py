@@ -198,3 +198,89 @@ def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_
         assert len(comments) == 1 and event['detail'].endswith(comments[0])
         assert '#42' in comments[0] and 'a' * 40 in comments[0]
         assert comments[0].endswith(f'Evidence: {child}.')
+
+
+@pytest.mark.parametrize('case', [
+    'no-reservation', 'no-writer', 'moved', 'open', 'assigned', 'wrong-episode',
+    'wrong-report', 'missing-child', 'unreadable', 'valid',
+])
+def test_alert_finish_replay(tmp_path, monkeypatch, case):
+    from shantytown import investigate_alert, job_evidence
+    from shantytown.files import FilesTracker
+    from test_investigate_alert import EVENT, HINT, OWNER
+
+    rec = _rec(tmp_path, job='triage', item=OWNER['item'], harness='codex',
+               request_id=EVENT, requester='pool', alert_event=HINT, ticket='fixture',
+               source=investigate_alert.SOURCE, alert_drainer='boss', spawned_by='boss',
+               recruit=dict(requester='chaski', source=investigate_alert.SOURCE))
+    board = tmp_path / 'board'
+    board.mkdir()
+    tracker = FilesTracker(board)
+    parent = tracker._path(rec['item'])
+    parent.write_text('{}')
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    args = SimpleNamespace(root=tmp_path)
+    writer = cli._spawn_result_evidence(args)
+    comment = cli._spawn_item_comment(args)
+    name = rec['name']
+    report = 'x' * 1800
+    if case != 'no-reservation':
+        (tmp_path / 'alert-intents').mkdir(mode=0o700)
+        investigate_alert.check_job(tmp_path, rec, reserve=True)
+    if case not in ('no-reservation', 'no-writer'):
+        eph.record_result(tmp_path, name, 'done', report, 'report', NOW)
+
+        def interrupt(*args):
+            raise RuntimeError('restart before posting')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(job_evidence, 'summary', interrupt)
+            with pytest.raises(RuntimeError, match='restart before posting'):
+                job_evidence.deliver(tmp_path, name, create=writer, comment=comment)
+        receipt = eph.read(tmp_path, name)['report_evidence']
+        assert receipt['state'] == 'created'
+        child = tracker._path(receipt['item'])
+        data = json.loads(child.read_text())
+        assert data['parent'] == rec['item']
+        if case == 'missing-child':
+            child.unlink()
+        elif case == 'unreadable':
+            get = tracker.get
+
+            def unavailable(item):
+                if item == receipt['item']:
+                    raise TimeoutError
+                return get(item)
+
+            monkeypatch.setattr(tracker, 'get', unavailable)
+        elif case != 'valid':
+            change = {
+                'moved': dict(parent='other'),
+                'open': dict(status='open'),
+                'assigned': dict(assignee='someone'),
+                'wrong-episode': dict(description=data['description'].replace(EVENT, 'other')),
+                'wrong-report': dict(description=data['description'] + 'changed'),
+            }[case]
+            child.write_text(json.dumps(data | change))
+
+    before = set(board.glob('*.json'))
+    events, errors, teardown = [], [], []
+    for _ in range(2):
+        saved, problems = eph.finish(
+            tmp_path, name, 'done', report, 'report', now=NOW,
+            persist_event=lambda **event: events.append(event['detail']),
+            comment=comment, create_evidence=None if case == 'no-writer' else writer,
+            schedule_teardown=teardown.append)
+        errors.extend(problems)
+    assert teardown == [name, name]
+    assert set(board.glob('*.json')) == before
+    comments = json.loads(parent.read_text()).get('comments', [])
+    if case == 'valid':
+        assert not errors
+        assert saved['report_evidence']['state'] == 'posted'
+        assert len(comments) == 1 and len(comments[0]['body']) <= 600
+        assert receipt['item'] in comments[0]['body']
+    else:
+        assert [len(c['body']) for c in comments] == []
+        assert len(errors) == 2 and all('evidence UNKNOWN' in e for e in errors)
+        assert len(events) == 2 and all('evidence UNKNOWN' in e and len(e) <= 600 for e in events)
