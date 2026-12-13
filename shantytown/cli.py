@@ -5198,7 +5198,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         return None
     try:
         if a.list:
-            recs = eph.records(a.root)
+            recs = eph.listing(a.root, eph.records(a.root))
             queued = eph.tickets(a.root)
             if a.json:
                 # A queued ticket is a job in state "queued" whose name is its
@@ -8655,27 +8655,28 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
     codex_observed = False
     screen = ""
     try:
-        if job is not None and harness_mod.name_for(card, root=a.root) == "codex":
+        if harness_mod.name_for(card, root=a.root) == "codex":
             # Startup-anchor hooks can still own the turn after its marker
             # appears (aegis-5x2x). Wait before typing, never retry a send whose
             # delivery is uncertain or submit somebody else's composer text.
             from .tmux import _codex_submission_busy
-            from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
+            from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT
             deadline = time.monotonic() + 60
             for look in range(121):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    a._startup_failure = "startup anchor remained busy after 60s; nothing typed"
+                    a._startup_failure = "startup composer not ready after 60s; nothing typed"
                     return False
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
-                if input_state(before) not in (INPUT_EMPTY, INPUT_PLACEHOLDER):
+                state = input_state(before)
+                if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
                     a._startup_failure = "startup composer is not confirmed empty; nothing typed"
                     return False
-                if not _codex_submission_busy(before):
+                if state != INPUT_ABSENT and not _codex_submission_busy(before):
                     break
                 if look == 120:
-                    a._startup_failure = "startup anchor remained busy after 60s; nothing typed"
+                    a._startup_failure = "startup composer not ready after 60s; nothing typed"
                     return False
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
         try:
@@ -8816,7 +8817,7 @@ def _verify_live_hooks(a, card, runtime, panes, session: str) -> int:
         # direction; reporting could-not-tell here would be a false alarm on
         # every leaf agent, and false alarms are what teach an operator to stop
         # reading the output.
-        print(f"  started {card.name} ({session}) — runtime live; the graph "
+        print(f"  {card.name} ({session}) — the graph "
               f"requires no stop directions of this agent.")
         return OK
     # cmdline is deliberately NOT a Panes protocol method (arnold's non-goal for
@@ -8865,7 +8866,7 @@ def _verify_live_hooks(a, card, runtime, panes, session: str) -> int:
     if failure is not None:
         return failure
     verified = sorted(need) if need else "none required by the graph"
-    print(f"  {card.name} ({session}) — runtime live, stop hooks VERIFIED "
+    print(f"  {card.name} ({session}) — stop hooks VERIFIED "
           f"on the live process: {verified}.")
     return OK
 
@@ -11032,8 +11033,13 @@ def _inbox_durable(a, agent, msg: str, panes, typed: str | None = None,
     # comment.
     if live:
         try:
-            panes.send(agent.pane, msg)
-            if _looks_stranded(panes, agent.pane):
+            submitted = panes.send(agent.pane, msg)
+            if harness_mod.name_for(agent, root=a.root) == "codex":
+                from .protocols import SubmissionObserved
+                if (not isinstance(submitted, SubmissionObserved)
+                        or not submitted.matches(agent.pane, msg)):
+                    raise PaneSubmissionUnverified("Codex turn start not observed")
+            elif _looks_stranded(panes, agent.pane):
                 print(f"  -> {agent.name}    delivered to inbox as {item.id} ({backend}); "
                       f"live input is still stranded — the open pointer survives for `st inbox`.")
                 return OK
@@ -11717,7 +11723,7 @@ def _cmd_anchor(a) -> int:
         print(f"  {me}: {feed_note}")
     if p.me.role == "administrator":
         from . import ephemeral as _eph
-        for line in _eph.render(_eph.live(a.root), time.time()):
+        for line in _eph.render(_eph.listing(a.root, _eph.live(a.root)), time.time()):
             print(f"  ephemeral: {line}")
     from . import context_hint
     if context_label := context_hint.crew_label(a.root, p.me):
@@ -19538,6 +19544,15 @@ def _tend_once(a, quiet: bool = False) -> int:
             overdue_sent = _fleet_sweep("overdue-sweep",run_due_reminders)
             if overdue_sent:
                 print(f"  overdue digest delivered to {', '.join(overdue_sent)}", file=sys.stderr)
+        # Batch new seeds with likely duplicates for triage before slower
+        # best-effort sweeps can exhaust the remaining budget.
+        from . import seed_notify as seed_notify_mod
+        announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
+            Path(a.root), _registry(a), panes, log=_log,
+            stand_in=bool(owner_down)).sweep)
+        if announced:
+            print(f"  🌱 announced {len(announced)} new seed(s): "
+                  f"{', '.join(announced)}", file=sys.stderr)
         def _priority_report():
             for note in _priority_fleet_notes(a, _registry(a), panes):
                 _log(note)
@@ -19794,16 +19809,6 @@ def _tend_once(a, quiet: bool = False) -> int:
         if unblocked:
             print(f"  ✓ acted on {len(unblocked)} unblocked event(s): "
                   f"{', '.join(f'{b} {v}' for b, v in unblocked)}", file=sys.stderr)
-        # NEW SEEDS (Stiwi 2026-11-27): every new non-pointer seed reaches the
-        # triage recipient in ONE batched notice with its likely duplicates, so it is
-        # ranked, linked, modified or rejected instead of piling up unranked.
-        from . import seed_notify as seed_notify_mod
-        announced = _fleet_sweep("new-seeds", seed_notify_mod.NewSeedNotifier(
-            Path(a.root), _registry(a), panes, log=_log,
-            stand_in=bool(owner_down)).sweep)
-        if announced:
-            print(f"  🌱 announced {len(announced)} new seed(s): "
-                  f"{', '.join(announced)}", file=sys.stderr)
         misstatused = _fleet_sweep("blocked-misstatus", lambda: notify_mod.BlockedMisstatusAlerter(
             Path(a.root), _registry(a), panes, log=_log,
             seen=consumer.seen_foci).sweep())
