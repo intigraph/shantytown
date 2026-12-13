@@ -139,11 +139,9 @@ def _agent_generation_name(agent: str) -> str:
 def agent_generation(agent: str) -> int | None:
     """This agent's own board-write generation, or None when it cannot be read.
 
-    Every board write st issues with SHANTY_AGENT=<agent> bumps it
-    (invalidate_stale), and only those writes do: the host-wide owner-display
-    generation moves on every crew member's write (80-170 per 10 min on vati),
-    so a reader that wants to notice ITS OWN claim, close or defer compares
-    this one (aegis-1q0)."""
+    The host-wide generation changes for other agents' writes too. Track
+    this agent's potentially hook-changing writes separately so unrelated
+    activity does not force another plate read."""
     try:
         return _generation(_directory(), _agent_generation_name(agent))
     except (*_CACHE_ERRORS, ValueError):

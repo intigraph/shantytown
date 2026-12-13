@@ -59,14 +59,10 @@ from pathlib import Path
 # a 306KB store dump per keystroke.
 POLL_S = 60.0
 
-# A HOOKED verdict is kept longer (aegis-1q0). Losing the hook is rare, and a
-# warning only matters once the hook is EMPTY; at 60 s the poll alone cost
-# about 1.1 owner-rows queries per lead stop. The agent's OWN board writes
-# through st (close, defer, unassign, a new claim) bump its agent generation,
-# and a changed or unreadable generation re-reads at once, so those are seen on
-# the next tool call. A change someone else makes to this agent's hook (a lead
-# unassigning it) waits up to this long. An EMPTY or UNKNOWN verdict keeps
-# POLL_S, so `st go` and warnings are as prompt as before.
+# Most plate reads only confirm that work is still assigned. After the
+# short poll interval, reuse that answer while the agent's own write
+# generation is unchanged and readable. Another agent's reassignment can
+# go unnoticed until the longer interval expires.
 HOOKED_POLL_S = 600.0
 
 # At most one warning per this window. Without it a worker doing legitimate setup
@@ -271,9 +267,9 @@ class Governor:
         """Is something on this agent's hook? True / False / None = COULD NOT LOOK.
 
         Three answers, deliberately, and the third is the whole reason this
-        returns an optional bool instead of a bool. Polled: the cached answer
-        stands for POLL_S. A raised read has its own bounded backoff;
-        it never replaces the last known verdict with a guess.
+        returns an optional bool instead of a bool. Only a confirmed plate
+        assignment can outlive POLL_S. A raised read has its own backoff and
+        never replaces the last known verdict with a guess.
         """
         failed_at = led.get("read_failed_at")
         if failed_at is not None and 0 <= now - float(failed_at) < POLL_S:
@@ -308,7 +304,7 @@ class Governor:
         led["checked_at"] = now
         led["hooked"] = hooked
         # Read BEFORE the plate: a write that lands during the read moves the
-        # generation, so the next call re-reads instead of trusting this answer.
+        # generation and prevents reuse beyond the short poll interval.
         led["generation"] = generation
         led["via"] = via
         return led["hooked"]

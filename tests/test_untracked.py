@@ -228,7 +228,7 @@ def test_an_escalated_stretch_that_ends_can_escalate_again(tmp_path):
 
     plate["fn"] = EMPTY                      # ...and a NEW stretch begins
     # Emptied by someone else, not by weaver's own write: a hooked verdict
-    # stands for HOOKED_POLL_S (aegis-1q0).
+    # stands for HOOKED_POLL_S.
     clock.advance(HOOKED_POLL_S + 1)
     _grind(g, clock, ESCALATE_AFTER_STRIKES + 1, per)
     assert len(FilesEvents(tmp_path / "events").pending("sattler")) == 2
@@ -471,14 +471,14 @@ def test_failed_read_is_unknown_even_after_an_old_hooked_verdict(tmp_path):
     state = {"reader": HELD}
     g = _gov(tmp_path, lambda who: state["reader"](who), clock=clock)
     g.check("weaver")
-    clock.advance(HOOKED_POLL_S + 1)         # a hooked verdict's poll (aegis-1q0)
+    clock.advance(HOOKED_POLL_S + 1)         # a hooked verdict's poll
     state["reader"] = _boom
     g.check("weaver")
     assert g._load("weaver")["hooked"] is True  # historical evidence retained
     assert ledger_activity(tmp_path, "weaver", now=clock())[0] == ACTIVITY_UNKNOWN
 
 
-# --- a hooked verdict is polled less often (aegis-1q0) ------------------------
+# --- a hooked verdict is polled less often ------------------------
 
 def _hook_reads(answers):
     """A plate reader that answers from `answers` in turn and counts calls."""
@@ -508,17 +508,18 @@ def test_a_hooked_plate_is_reread_every_hooked_poll_not_every_poll(tmp_path):
 
 
 def test_the_agent_s_own_write_rereads_and_an_emptied_hook_still_warns(tmp_path, monkeypatch):
-    """Positive control: a close through st empties the hook; the next call
+    """A close through st empties the hook. The first call at POLL_S
     reads the plate again and warns, without waiting for HOOKED_POLL_S."""
     from shantytown import seeds_read_cache
     plate, calls = _hook_reads([True, False])
     clock = _Clock()
     g = _gov(tmp_path, plate, clock=clock)
     assert g.check("weaver").why == "work is on the hook"
-    clock.advance(POLL_S + 1)
-    assert g.check("weaver").why == "work is on the hook" and len(calls) == 1
     monkeypatch.setenv("SHANTY_AGENT", "weaver")
     seeds_read_cache.invalidate_stale()
+    clock.advance(POLL_S - 1)
+    assert g.check("weaver").why == "work is on the hook" and len(calls) == 1
+    clock.advance(1)
     assert g.check("weaver").action == WARN
     assert len(calls) == 2
 

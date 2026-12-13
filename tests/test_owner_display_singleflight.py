@@ -266,8 +266,7 @@ def test_equivalent_keyword_order_shares_the_same_host_key(owner_wire):
 
 @pytest.mark.real_store
 def test_only_an_agent_s_hook_changing_writes_move_its_generation(owner_wire, sdk_write, monkeypatch):
-    """aegis-1q0: the untracked hook keeps a hooked verdict until the agent's own
-    generation moves. A comment cannot move a hook; an update can."""
+    """A comment cannot move a hook, but an update can."""
     monkeypatch.setenv('SHANTY_AGENT', 'weaver')
     start = cache.agent_generation('weaver')
     sdk_write('comments', 'add', 'fixture-1', 'a note')
