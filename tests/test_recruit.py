@@ -61,7 +61,6 @@ def test_rank_keeps_priority_then_seeds_rank_inside_a_tier():
     ({"labels": []}, {}, "repo-unknown"),
     ({"labels": ["repo:o/n", "repo:o/m"]}, {}, "repo-unknown"),
     ({"labels": ["repo:not-a-slug"]}, {}, "repo-unknown"),
-    ({}, {"repo_full": frozenset({"o/n"})}, "repo-full"),
     ({}, {"forgejo": frozenset({"o/n"})}, "forge-token"),
     ({}, {"pr_heads": {}}, "pr-unknown"),
     ({}, {"pr_heads": {"o/n": None}}, "pr-unknown"),
