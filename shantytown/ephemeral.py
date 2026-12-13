@@ -4664,7 +4664,7 @@ def _settings_candidates(root) -> list[dict]:
 
 def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
          prompting=None, prompt_wait_s: float = PROMPT_WAIT_S,
-         trace_pane_alive=None) -> list[str]:
+         trace_pane_alive=None, orphan_budget_s=None) -> list[str]:
     """End every live job whose pane is gone or whose deadline passed, and finish
     any teardown a crash left half-done. Returns one line per action.
 
@@ -4674,7 +4674,7 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
     from .ephemeral_worktrees import reap_worktrees
     from .sweep_rotation import measure
     with measure("orphan-trees", enabled=not dry_run):
-        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run)
+        out = reap_worktrees(root, pane_alive=pane_alive, dry_run=dry_run, budget_s=orphan_budget_s)
     # Repair configurations left by older teardown versions; never sweep
     # arbitrary settings. Selecting is a read-only dry run over every DONE
     # record (4,096 on 2026-12-13, ~2 s) and runs OUTSIDE the ledger lock, which
