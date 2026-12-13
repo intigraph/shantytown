@@ -4746,14 +4746,28 @@ def _left(rec, now) -> str:
     return f"{left}m left" if left >= 0 else f"{-left}m OVER"
 
 
+def listing(root, recs):
+    """Keep started turns in the view and completed Stop counts in the ledger."""
+    from . import job_usage
+    rows = []
+    for rec in recs:
+        if rec.get("harness") == "codex" and rec.get("state") in (LAUNCHING, LIVE, ENDING):
+            rec = dict(rec, turns=job_usage.live_codex_turns(rec, root))
+        rows.append(rec)
+    return rows
+
+
 def render(recs: list[dict], now: float, *, recent: int = 5) -> list[str]:
     """Lines for `st agent spawn --list`, `st crew` and the admin's anchor."""
     lines = []
     running = [r for r in recs if r.get("state") in (LAUNCHING, LIVE, ENDING)]
     for r in running:
         target = f" {r['repo']}#{r['pr']}" if r.get("pr") else ""
+        turns = r.get("turns", 0)
+        if r["harness"] == "codex" and not turns:
+            turns = "UNKNOWN"
         lines.append(f"{r['name']:<20} {r['job']:<7} {r['item']}{target} · {r['harness']} · "
-                     f"{track_of(r)} · {r['state']} · turn {r.get('turns', 0)}/{r['max_turns']} · {_left(r, now)}")
+                     f"{track_of(r)} · {r['state']} · turn {turns}/{r['max_turns']} · {_left(r, now)}")
     done = sorted((r for r in recs if r.get("state") == DONE),
                   key=lambda r: r.get("ended_at") or 0, reverse=True)[:recent]
     for r in done:

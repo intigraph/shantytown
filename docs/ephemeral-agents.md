@@ -387,6 +387,11 @@ and nothing is declared, so write provenance stays visibly partial.
 
 ## Administrator surface
 
+For active Codex jobs, `st agent spawn --list` counts turns from the job
+workspace's rollouts, including a first turn still in progress. Missing or
+incomplete evidence displays as `UNKNOWN` (JSON `turns` is `null`). The stored
+Stop count still governs the turn budget.
+
 ```
 st agent spawn --ephemeral --job review --item aegis-x --repo owner/name --pr 12 [--checkout PATH]
 st agent spawn --list [--json]          # live + recent jobs and queued tickets (also in `st crew` and the admin's `st anchor`)
