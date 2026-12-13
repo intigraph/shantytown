@@ -7,25 +7,27 @@ config takes effect without a restart. An unreadable config falls back to the
 neutral defaults, the same contract as config.load_or_default."""
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from . import config
 
-_CACHE: dict = {}
+
+@lru_cache(maxsize=1)
+def _load(root: Path, stamp: tuple[int, int] | None) -> config.OperatorPolicy:
+    cfg, _error = config.load_or_default(root)
+    return cfg.operator
 
 
 def current(root=None) -> config.OperatorPolicy:
     if root is None:
         from .cli import _default_root
         root = _default_root()
-    path = config.config_path(Path(root))
+    root = Path(root).absolute()
     try:
-        stamp = path.stat().st_mtime_ns
+        # An atomic replacement can preserve the previous file's mtime.
+        stat = config.config_path(root).stat()
+        stamp = (stat.st_ino, stat.st_mtime_ns)
     except OSError:
         stamp = None
-    key = (str(path), stamp)
-    if key not in _CACHE:
-        _CACHE.clear()
-        cfg, _error = config.load_or_default(Path(root))
-        _CACHE[key] = cfg.operator
-    return _CACHE[key]
+    return _load(root, stamp)

@@ -56,12 +56,19 @@ def test_configured_operator_drives_matchers(monkeypatch):
 
 def test_accessor_reads_the_deployment_file(tmp_path, monkeypatch):
     import importlib
+    import os
     from shantytown import operator_policy
     real = importlib.reload(operator_policy)   # undo the conftest pin for this test
     path = config.config_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('[operator]\nname = "avery"\n')
     assert real.current(tmp_path).name == "avery"
+    replacement = tmp_path / "replacement"
+    replacement.write_text('[operator]\nname = "blair"\n')
+    stamp = path.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(path)
+    assert real.current(tmp_path).name == "blair"
     assert real.current(tmp_path / "absent").name == "operator"
 
 
