@@ -9,6 +9,10 @@ class Exhausted(Exception):
     """Stop without treating unavailable evidence as a negative verdict."""
 
 
+class TriagePreflightDeferred(Exhausted):
+    """The triage PR read stopped before queueing or launching was possible."""
+
+
 active = ContextVar("pr_drain_budget", default=None)
 
 

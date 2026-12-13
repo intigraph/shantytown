@@ -563,3 +563,39 @@ def test_a_pr_with_no_repair_reason_never_reads_the_queue():
     events, problems = pt.discover([_ev()], gh=forge(pr, reads=reads), now=NOW)
     assert (events, problems) == ([], [])
     assert 'graphql' not in reads
+
+
+_budgeted_gh = cli._gh_json
+
+
+@pytest.mark.parametrize("limit", ["6", "7"], ids=["pr", "publication"])
+def test_budget_defers_ci_preflight_without_consuming_attempt(store, tmp_path, monkeypatch, limit):
+    root, _, launched = store
+    pr = info()
+    pr["created_at"] = "2026-11-28T12:00:00Z"
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    gh = forge(pr, conclusion="failure")
+    def request(path, *args):
+        if path == "rate_limit":
+            return {"resources": {"core": {"remaining": 5000}}}
+        return gh(path, *args)
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    path = _write(tmp_path / "events", _ev())
+    args = ("--drain-events", str(path), "--github-rest-budget")
+    assert _st(root, *args, limit, "1000") == cli.CANNOT_TELL
+    assert not launched and not pe.attempted(root) and not pe.first_refused(root)
+    for _ in range(2):
+        assert _st(root, *args, "200", "1000") == cli.OK
+        assert len(launched) == 1
+
+
+def test_deferred_retry_preserves_prior_and_indeterminate_intents(tmp_path):
+    ev = _ev(job="triage", reason="ci-red")
+    pe.settle(tmp_path, ev, "spawning", 1)
+    pe.settle(tmp_path, ev, "spawning", 2)
+    pe.settle(tmp_path, ev, "preflight-deferred", 3)
+    assert pe.attempted(tmp_path) == {ev["event_id"]: 1}
+    pe.settle(tmp_path, ev, "spawning", 4)
+    assert pe.attempted(tmp_path) == {ev["event_id"]: 4}

@@ -5627,9 +5627,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused('review head moved; nothing launched')
             import dataclasses
             req = dataclasses.replace(req, head=binding['head'])
+
+        def preflight_api(path):
+            from .pr_drain_budget import Exhausted, TriagePreflightDeferred
+            try:
+                return _spawn_api({"forge": req.forge}, cfg)(path)
+            except Exhausted as error:
+                if req.job == "triage":
+                    raise TriagePreflightDeferred(str(error)) from error
+                raise
+
         if req.job == "triage" and req.repo and req.pr:
             from . import pr_triage
-            info = _spawn_api({"forge": req.forge}, cfg)(f"repos/{req.repo}/pulls/{req.pr}")
+            info = preflight_api(f"repos/{req.repo}/pulls/{req.pr}")
             if not pr_triage.eligible(info, req.repo, forge=req.forge):
                 raise eph.Refused("PR triage requires an open internal in-repository PR without draft or hold")
             if not req.head or (info.get("head") or {}).get("sha") != req.head:
@@ -5644,7 +5654,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                   + ", ".join(credential_unknown), file=sys.stderr)
         if req.repo and eph.source_job({"job": req.job, "repo": req.repo, "pr": req.pr}):
             publication_reason, publication_unknown = spawn_preflight.publication_readiness(
-                req, api=lambda path: _spawn_api({"forge": req.forge}, cfg)(path), root=a.root)
+                req, api=preflight_api, root=a.root)
             spawn_preflight.admit("publication", publication_reason, preflight_overrides)
             if publication_unknown:
                 print("  note: " + publication_unknown, file=sys.stderr)
@@ -6453,7 +6463,7 @@ def _drain_events(a, discovery=None) -> int:
     Capped (settled): a new head's review or a fix for a PR that already has
     pr_events.MAX_REVIEW_ROUNDS reviewed heads; raised once per PR."""
     from . import ephemeral as eph
-    from .pr_drain_budget import Exhausted
+    from .pr_drain_budget import Exhausted, TriagePreflightDeferred
     from . import pr_events as pe
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain PR events")
@@ -6771,6 +6781,14 @@ def _drain_events(a, discovery=None) -> int:
                 if thread:
                     ns._thread_action = pe.thread_wire(ev)
                 out = _cmd_spawn(ns)
+            except TriagePreflightDeferred:
+                # These preflight reads precede any launch or enqueue. Keep the
+                # intent for crashes or an indeterminate launch downstream.
+                if eid not in tried or eid in retryable:
+                    pe.settle(a.root, ev, "preflight-deferred", time.time())
+                raise
+            except Exhausted:
+                raise
             except (Exception, SystemExit) as error:  # noqa: BLE001
                 # One event's crash must not end the drain, the lesson of
                 # aegis-za4f.16 for queued tickets.

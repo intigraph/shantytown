@@ -2839,3 +2839,8 @@ Budgeted drains use the existing open PR listing to skip historical arms
 and share discovery details for the same PR. Incomplete coverage cannot
 settle an event. Fresh checks before acting still run. Keep conditional
 GET support enabled on the configured gh transport for cross-run reuse.
+
+A budget stop during triage PR or publication preflight records
+`preflight-deferred` to cancel that attempt's intent before launch.
+Earlier attempts and uncertain launches retain duplicate protection.
+A budget stop during merge policy checks leaves refusal history unchanged.

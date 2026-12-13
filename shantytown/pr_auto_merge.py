@@ -7,6 +7,7 @@ import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
+from .pr_drain_budget import Exhausted
 
 class ReviewRequired(eph.Refused):
     """Admission needs a review job for the pinned head."""
@@ -88,7 +89,7 @@ def admission_policy(repo, info, *, gh):
         # A ruleset-only setup needs a separately proved bypass policy, not a guess.
         if not checks or (protection.get("enforce_admins") or {}).get("enabled") is not True:
             raise eph.Refused("BLOCKED: no required checks enforced for admins and no merge queue; refusing optional-CI merge")
-    except eph.Refused:
+    except (eph.Refused, Exhausted):
         raise
     except Exception as exc:
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
