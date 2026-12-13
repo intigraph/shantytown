@@ -12,6 +12,7 @@ from shantytown import recruit_channel, recruit_endpoint, recruit_receiver as re
 from shantytown import recruit_transport
 from shantytown.actor_identity import IdentityError
 from test_recruit_launch import native, ctx, private_store  # noqa: F401
+from test_recruit_channel_launch import HANG_GUARD, event_driven_budget
 
 REAL_PEER_UID = recruit_channel._peer_uid
 
@@ -53,13 +54,14 @@ def request(native, listener, *, envelope=None, raw=False):
                     outcomes.append(recruit_transport.exchange(client, signed, peer_uid=os.geteuid()))
             except Exception as error:
                 outcomes.append(error)
-    worker = threading.Thread(target=send)
-    worker.start()
-    try:
-        result = receiver.launch_once(listener, args=native.args, timeout=1, **native.kwargs)
-    finally:
-        worker.join(2)
-        assert not worker.is_alive()
+    with event_driven_budget():
+        worker = threading.Thread(target=send)
+        worker.start()
+        try:
+            result = receiver.launch_once(listener, args=native.args, timeout=1, **native.kwargs)
+        finally:
+            worker.join(HANG_GUARD)
+            assert not worker.is_alive()
     assert outcomes == [result]
     return result
 
@@ -158,7 +160,8 @@ def test_lost_response_keeps_durable_launch_without_retry(native, listening):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.connect(listener.getsockname())
         client.sendall(json.dumps(native.signed()).encode())
-    with pytest.raises(recruit_transport.DeliveryUnknown, match='retain durable state'):
+    with event_driven_budget(), pytest.raises(recruit_transport.DeliveryUnknown,
+                                              match='retain durable state'):
         receiver.launch_once(listener, args=native.args, timeout=1, **native.kwargs)
     assert len(native.launched) == 1
     with pytest.raises(IdentityError, match='replay'):

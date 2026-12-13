@@ -1,21 +1,49 @@
 """Real connected socket/signature/store/spawn; synthetic enrollment/launcher."""
 from dataclasses import replace
+from contextlib import contextmanager
 import json
 import os
+import select
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from shantytown import recruit_channel as channel, recruit_transport as transport
-from shantytown import cli, recruit_handoff as handoff, recruit_store as rs
+from shantytown import cli, recruit_handoff as handoff, recruit_receiver, recruit_store as rs
 from shantytown import recruit_request as rr
 from shantytown.actor_identity import IdentityError
 from test_recruit_launch import native, ctx, private_store  # noqa: F401
 
 
-def exchange(native, monkeypatch, *, envelope=None, timeout=1):
+# Only a hang guard for event-driven waits; never an I/O budget under test.
+HANG_GUARD = 30
+
+
+@contextmanager
+def event_driven_budget():
+    """Hold the recruit I/O budgets still so only socket readiness decides.
+
+    The budgets also cover the in-process spawn, which took 0.3-0.5s here and
+    overran a 1s budget under host load, so success-path tests failed with
+    expiry or DeliveryUnknown. Budget expiry keeps its own real-clock tests.
+    """
+    def wait(read, write, error, _budget):
+        return select.select(read, write, error, HANG_GUARD)
+    with pytest.MonkeyPatch.context() as patch:
+        for module in (transport, channel, recruit_receiver):
+            patch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: 0.0))
+            patch.setattr(module, 'select', SimpleNamespace(select=wait))
+        yield
+
+
+def exchange(native, monkeypatch, *, envelope=None, timeout=1, real_clock=False):
+    if not real_clock:
+        with event_driven_budget():
+            return exchange(native, monkeypatch, envelope=envelope,
+                            timeout=timeout, real_clock=True)
     monkeypatch.setattr(channel, '_peer_uid', lambda _: native.pin.uid)
     sender, receiver = socket.socketpair()
     observed = []
@@ -36,7 +64,7 @@ def exchange(native, monkeypatch, *, envelope=None, timeout=1):
                                               timeout=timeout, **native.kwargs)
         return result, observed
     finally:
-        worker.join(2)
+        worker.join(HANG_GUARD)
         assert not worker.is_alive()
 
 
@@ -49,6 +77,20 @@ def test_signed_connected_request_enters_existing_spawn_once(native, monkeypatch
         assert store.db.execute('SELECT state FROM operations').fetchall() == [('launched',)]
     with pytest.raises(IdentityError, match='replay'):
         exchange(native, monkeypatch)
+    assert len(native.launched) == 1
+
+
+def test_success_path_does_not_depend_on_scheduler_delay(native, monkeypatch):
+    original = cli._launch
+
+    def stalled(*args, **kwargs):
+        result = original(*args, **kwargs)
+        time.sleep(0.08)
+        return result
+
+    monkeypatch.setattr(cli, '_launch', stalled)
+    result, observed = exchange(native, monkeypatch, timeout=0.04)
+    assert observed == [result] and result['state'] == 'launched'
     assert len(native.launched) == 1
 
 
@@ -116,7 +158,7 @@ def test_late_native_launch_retains_attempt_after_response_budget(native, monkey
 
     monkeypatch.setattr(cli, '_launch', slow)
     with pytest.raises(transport.DeliveryUnknown, match='retain durable state'):
-        exchange(native, monkeypatch, timeout=0.04)
+        exchange(native, monkeypatch, timeout=0.04, real_clock=True)
     assert len(native.launched) == 1
     with rs.Store(native.pin) as store:
         assert store.db.execute('SELECT state FROM operations').fetchall() == [('launched',)]
