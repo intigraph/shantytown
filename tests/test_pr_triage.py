@@ -18,8 +18,20 @@ def info(**over):
                 base=dict(ref='main', repo=dict(full_name='o/n')), **over)
 
 
-def forge(pr, *, status='success', conclusion='success'):
-    def gh(path):
+def queue_answer(pr, *, queued=False, state=None, head=None):
+    entry = dict(state=state) if state else None
+    return dict(data=dict(repository=dict(pullRequest=dict(
+        headRefOid=head or pr['head']['sha'], isInMergeQueue=queued, mergeQueueEntry=entry))))
+
+
+def forge(pr, *, status='success', conclusion='success', queue=None, reads=None):
+    def gh(path, *args):
+        if reads is not None:
+            reads.append(path)
+        if path == 'graphql':
+            if isinstance(queue, Exception):
+                raise queue
+            return queue if queue is not None else queue_answer(pr)
         if '/pulls?' in path:
             return [pr] if '&page=1' in path else []
         if '/pulls/' in path:
@@ -73,9 +85,9 @@ def test_discovery_pages_and_reports_unreadable_coverage(monkeypatch):
     monkeypatch.setattr(pt, 'PAGE_SIZE', 1)
     pr = info()
     calls = []
-    def gh(path):
+    def gh(path, *args):
         calls.append(path)
-        return forge(pr)(path)
+        return forge(pr)(path, *args)
     assert len(pt.discover([_ev()], gh=gh, now=NOW)[0]) == 1
     assert any('page=2' in p for p in calls)
     events, problems = pt.discover([_ev()], gh=lambda _: (_ for _ in ()).throw(RuntimeError('offline')), now=NOW)
@@ -88,7 +100,7 @@ def test_drain_discovers_a_pr_without_its_own_event_once(store, tmp_path, monkey
     root, panes, launched = store
     pr = info(); pr['number'] = 8
     base_gh = forge(pr)
-    monkeypatch.setattr(cli, '_gh_json', lambda p: dict(state='closed') if p.endswith('/pulls/1') else base_gh(p))
+    monkeypatch.setattr(cli, '_gh_json', lambda p, *a: dict(state='closed') if p.endswith('/pulls/1') else base_gh(p, *a))
     # Repository coverage comes from another historical PR in the stream.
     path = _write(tmp_path / 'events', _ev(pr=1, item='it-other'))
     assert _st(root, '--drain-events', str(path)) == cli.OK
@@ -210,13 +222,13 @@ def test_protected_triage_cannot_close_any_pr():
 def test_latest_nonfailure_never_recruits(conclusion):
     pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
     calls = []
-    def gh(path):
+    def gh(path, *args):
         calls.append(path)
         if '/check-runs?' in path and 'filter=latest' not in path:
             return dict(total_count=2, check_runs=[
                 dict(name='test', head_sha=HEAD, status='completed', conclusion='cancelled'),
                 dict(name='test', head_sha=HEAD, status='in_progress', conclusion=None)])
-        return forge(pr, conclusion=conclusion)(path)
+        return forge(pr, conclusion=conclusion)(path, *args)
     assert pt.discover([_ev()], gh=gh, now=NOW) == ([], [])
     assert any('filter=latest' in path for path in calls)
 
@@ -248,11 +260,11 @@ def test_latest_failure_attempted_once_even_after_refusal(store, tmp_path, monke
 def test_failing_set_identity_is_stable_and_rearms_for_different_checks():
     pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
     names = ['test', 'lint']
-    def gh(path):
+    def gh(path, *args):
         if '/check-runs?' in path:
             return dict(total_count=len(names), check_runs=[dict(
                 name=name, head_sha=HEAD, status='completed', conclusion='failure') for name in names])
-        return forge(pr)(path)
+        return forge(pr)(path, *args)
     def event():
         return pt.discover([_ev()], gh=gh, now=NOW)[0][0]
     first = event()
@@ -299,8 +311,8 @@ def test_latest_failure_launches_once(store, tmp_path, monkeypatch, failed_launc
 @pytest.mark.parametrize('change', [dict(head_sha=NEWER), dict(status='in_progress')])
 def test_failure_requires_completed_current_head(change):
     pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
-    def gh(path):
-        data = forge(pr, conclusion='failure')(path)
+    def gh(path, *args):
+        data = forge(pr, conclusion="failure")(path, *args)
         if '/check-runs?' in path:
             data['check_runs'][0].update(change)
         return data
@@ -509,3 +521,45 @@ def test_terminal_refusal_blocks_new_check_set_at_same_head(store, tmp_path, mon
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert len(launched) == 1
     assert any(r.get('detail') == 'terminal refusal at this head' for r in pe.settled(root).values())
+
+
+@pytest.mark.parametrize('state', sorted(pt.QUEUED))
+def test_a_pr_in_the_merge_queue_recruits_no_triage_and_says_so(state, capsys):
+    pr = info()
+    gh = forge(pr, queue=queue_answer(pr, queued=True, state=state))
+    events, problems = pt.discover([_ev()], gh=gh, now=NOW)
+    assert (events, problems) == ([], [])
+    assert f'skip triage o/n#7@{HEAD[:8]} (pr-old): in merge queue ({state})' in capsys.readouterr().err
+
+
+def test_an_ejected_queue_entry_is_repair_work_again():
+    pr = info()
+    gh = forge(pr, queue=queue_answer(pr, queued=True, state='UNMERGEABLE'))
+    events, problems = pt.discover([_ev()], gh=gh, now=NOW)
+    assert problems == []
+    assert [e['reason'] for e in events] == ['pr-old']
+
+
+@pytest.mark.parametrize('queue', [
+    RuntimeError('gh api graphql failed: rate limited'),
+    dict(data=dict(repository=dict(pullRequest=None))),
+    'moved-head',
+    'no-entry-state',
+])
+def test_an_unproved_queue_state_is_unknown_and_recruits_nothing(queue):
+    pr = info()
+    if queue == 'moved-head':
+        queue = queue_answer(pr, queued=False, head='f' * 40)
+    elif queue == 'no-entry-state':
+        queue = queue_answer(pr, queued=True)
+    events, problems = pt.discover([_ev()], gh=forge(pr, queue=queue), now=NOW)
+    assert events == []
+    assert len(problems) == 1 and 'merge-queue state UNKNOWN' in problems[0]
+
+
+def test_a_pr_with_no_repair_reason_never_reads_the_queue():
+    pr = info(); pr.update(created_at='2026-11-28T12:00:00Z')
+    reads = []
+    events, problems = pt.discover([_ev()], gh=forge(pr, reads=reads), now=NOW)
+    assert (events, problems) == ([], [])
+    assert 'graphql' not in reads

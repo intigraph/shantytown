@@ -106,3 +106,41 @@ def test_configuration_accepts_lane_rotation_and_rejects_bad_fields(tmp_path):
         path.write_text('[dream]\n' + extra + '\n')
         with pytest.raises(config.ConfigError):
             config.load(tmp_path)
+
+
+def test_real_stop_queues_one_cycle_on_the_leads_tend_haul(tmp_path):
+    # The done line end to end: the real stop hook, config and tracker, no
+    # stubbed producer. The P0 half is the same stop saying no, so the
+    # assertion that a cycle appears can fail.
+    from test_stop_event import _reg, _Panes
+    from shantytown import cli
+    from shantytown.events import FilesEvents
+    (tmp_path / "shantytown.toml").write_text(
+        "[dream]\nlead_stop = true\n[governor.dream]\nenabled = true\n")
+    reg = _reg(tmp_path)
+    tracker = FilesTracker(tmp_path / "items")
+    design = tracker.create("Design the next sprint", assignee="maldoon", priority=0)
+    events = FilesEvents(tmp_path / "events")
+    panes = _Panes({"p-maldoon", "p-hammond"})
+
+    def stop():
+        assert stop_event._send(reg, events, panes, "maldoon", tmp_path) == 0
+
+    def haul():
+        rows = [r for r in cli._tracker_rows(tracker) if r.get("status") == "open"]
+        return stop_event._assigned_to("maldoon", rows)
+
+    stop()
+    assert [row["id"] for row in haul()] == [design.id]
+    assert dream.State(tmp_path).read().get("cycles", {}) == {}
+
+    tracker.update(design.id, status="closed")
+    stop()
+    [row] = haul()
+    assert dream.is_cycle(row) and row["priority"] == 1
+    cycle = dream.State(tmp_path).read()["cycles"][row["id"]]
+    assert cycle["event"] == "lead-stop" and cycle["lane"] == "maldoon"
+    assert cycle["event_id"] == events.pending("hammond")[-1].id
+
+    stop()
+    assert [r["id"] for r in haul()] == [row["id"]]

@@ -119,3 +119,9 @@ def test_observe_unknown_is_not_known_violation_and_dry_run_writes_nothing(tmp_p
 
 def test_observe_mode_does_not_enable_enforced_intake():
     assert enabled('observe') is False
+
+
+def test_full_next_names_candidates_in_rank_order():
+    rows = [row(f'pending-{n}', rank=str(n)) for n in range(40, 0, -1)]
+    with pytest.raises(ValueError, match='Next is full.*pending-1, pending-2, .*pending-40'):
+        intake(rows)

@@ -1,27 +1,10 @@
-"""Verified result comments and one bounded notification pointer per job run."""
+"""One durable evidence item and one bounded parent receipt per job run."""
 from . import ephemeral
-
-
-COMMENT_BYTES = 16000
-
-
-def comment_parts(body):
-    """Keep UTF-8 characters intact and reserve room for numbered headers."""
-    raw = body.encode('utf-8')
-    if len(raw) <= COMMENT_BYTES:
-        return [body]
-    chunks = []
-    while raw:
-        chunk = raw[:COMMENT_BYTES - 80].decode('utf-8', errors='ignore')
-        chunks.append(chunk)
-        raw = raw[len(chunk.encode('utf-8')):]
-    return [f"Result part {index}/{len(chunks)}\n{chunk}"
-            for index, chunk in enumerate(chunks, 1)]
 
 
 def summary(rec, evidence):
     result = rec['result']
-    publication = rec.get('publication') or {}
+    publication = rec.get('publication') or rec.get('end_publication') or {}
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
@@ -33,6 +16,8 @@ def summary(rec, evidence):
     pointer = f" Evidence: {evidence}."
     if len(pointer) > 400:
         raise ValueError('evidence identifier exceeds receipt budget')
+    if repo and pr and len(' '.join(parts) + pointer) > 600:
+        parts[1] = f'PR: #{pr}.'
     return ' '.join(parts)[:600 - len(pointer)] + pointer
 
 
@@ -50,7 +35,7 @@ def deliver(root, name, *, create, comment):
         rec = ephemeral.read(root, name)
         receipt = rec.get('report_evidence')
         if receipt is None:
-            receipt = {'state': 'creating'}
+            receipt = {'state': 'creating', 'kind': 'child'}
             rec['report_evidence'] = receipt
             _save(root, name, receipt)
             try:
@@ -67,6 +52,15 @@ def deliver(root, name, *, create, comment):
             if receipt['state'] == 'posted':
                 return ephemeral.read(root, name)
             raise RuntimeError('report evidence write UNKNOWN; inspect before retrying')
+        body = summary(rec, receipt['item'])
+        receipt['state'] = 'posting'
+        _save(root, name, receipt)
+        try:
+            comment(rec['item'], body)
+        except Exception:
+            receipt['state'] = 'unknown'
+            _save(root, name, receipt)
+            raise
         receipt['state'] = 'posted'
         _save(root, name, receipt)
         return ephemeral.read(root, name)

@@ -106,14 +106,18 @@ def _refusal(stderr) -> str:
     return reason if len(reason) <= _REASON_MAX else reason[:_REASON_MAX] + "…"
 
 
-def read(proof, query: str, timeout: int) -> dict:
+def read(proof, query: str, timeout: int, *, typed=False) -> dict:
     """SDK owns config, private IPC and proof validation.
 
     Every failure raises; none is an empty answer. The caller decides whether a
     direct read follows (seeds_plate._query does)."""
     if not proof.quipu_url or not proof.graph or timeout <= 0:
         raise ValueError("push read UNKNOWN: authoritative board binding missing")
-    payload = json.dumps({"query": query}).encode()
+    from . import query_terms
+    args = {"query": query}
+    if typed:
+        args["term_format"] = query_terms.FORMAT
+    payload = json.dumps(args).encode()
     if len(payload) > 60 * 1024:
         raise ValueError("push read UNKNOWN: projection query exceeds budget")
     try:
@@ -130,7 +134,7 @@ def read(proof, query: str, timeout: int) -> dict:
         raise ReaderUnavailable(
             f"push read UNKNOWN: SDK refused (exit {child.returncode}): "
             f"{_refusal(getattr(child, 'stderr', None))}")
-    if len(child.stdout) > 8 * 1024 * 1024:
+    if len(child.stdout) > (query_terms.LIMIT if typed else 8 * 1024 * 1024):
         raise ValueError("push read UNKNOWN: SDK response exceeded budget")
     try:
         result = json.loads(child.stdout)

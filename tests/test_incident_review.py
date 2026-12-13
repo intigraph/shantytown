@@ -60,6 +60,14 @@ def go(ctx, *, head=HEAD, action='opened', frozen=None, digest=None, mode=None, 
         review_mode=lambda _: mode, jobs=ctx['jobs'])
 
 
+@pytest.mark.parametrize('name', ['eph-review-raptor', 'eph-review-raptor-2'])
+def test_configured_list_names_bind_like_hex_tokens(ctx, name):
+    ctx['jobs'].name = name
+    first = go(ctx)
+    assert getattr(first, 'name', None) == name
+    assert len(ctx['jobs'].launches) == 1
+
+
 def test_open_duplicate_completed_job_and_head_move(ctx):
     first = go(ctx)
     assert isinstance(first, Review) and not first.replay and first.head == HEAD

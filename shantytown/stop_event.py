@@ -1418,6 +1418,18 @@ def _main(argv: list[str] | None = None) -> int:
     me = _stop_identity(reg, panes, me_env)
     if me is None:
         return 1
+    # n0wc: every Stop runs send, haul and (leads) drain as separate processes,
+    # and each read the owner plate with exact projections: about 10 /query per
+    # stop, about 20 s each when Quipu read dispatch is saturated. Inside the
+    # hook scope, complete owner projections are shared for at most the stale
+    # TTL (own writes invalidate) and each read gets one attempt: an
+    # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
+    from .owner_display_cache import hook_reads
+    with hook_reads():
+        return _dispatch(mode, reg, events, panes, me, root)
+
+
+def _dispatch(mode, reg, events, panes, me, root) -> int:
     if mode == "send":
         result = _send(reg, events, panes, me, root)
         from . import agent_hold

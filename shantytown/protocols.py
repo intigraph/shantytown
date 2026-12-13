@@ -309,6 +309,9 @@ class WorkItem:
     # Source transaction of this exact read, when supplied by the transport.
     # This is observation metadata, never a later head or a freshness proof.
     tx: int | None = field(default=None, compare=False)
+    # A native row can omit the owner key entirely. Its default None then
+    # cannot prove that an explicit clear succeeded.
+    assignee_missing: bool = field(default=False, compare=False, repr=False)
 
 
 @runtime_checkable

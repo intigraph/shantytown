@@ -1,6 +1,8 @@
 """Opt-in, durable CI notices after PR event admission has finished."""
+import fnmatch
 import json
 import time
+from urllib.parse import quote
 
 from . import ephemeral as eph, pr_events as pe
 
@@ -68,12 +70,68 @@ def checks(ev, api):
     return sorted(set(names))
 
 
+
+def required_contexts(repo, branch, forge, api):
+    """The status contexts the forge REQUIRES to merge into branch.
+
+    A frozenset of names (GitHub: exact) or patterns (Forgejo: globs). A
+    readable branch that requires nothing gives the empty set. Raises when
+    the set cannot be read: that is UNKNOWN, never "all checks" and never
+    "none" (aegis-xkx)."""
+    ref = quote(branch, safe='')
+    info = api(f"repos/{repo}/branches/{ref}")
+    if not isinstance(info, dict) or info.get('name') != branch:
+        raise ValueError('branch protection unproved')
+    if forge == 'forgejo':
+        if not info.get('protected') or not info.get('enable_status_check'):
+            return frozenset()
+        names = info.get('status_check_contexts')
+        if not isinstance(names, list):
+            raise ValueError('required contexts unreadable')
+        return frozenset(n for n in names if isinstance(n, str) and n)
+    if not isinstance(info.get('protected'), bool):
+        raise ValueError('branch protection unproved')
+    names = set()
+    if info['protected']:
+        checks = (info.get('protection') or {}).get('required_status_checks')
+        if not isinstance(checks, dict):
+            raise ValueError('required contexts unreadable')
+        if checks.get('enforcement_level', 'everyone') != 'off':
+            names.update(n for n in checks.get('contexts') or [] if isinstance(n, str))
+            names.update(c.get('context') for c in checks.get('checks') or []
+                         if isinstance(c, dict) and isinstance(c.get('context'), str))
+    rules = api(f"repos/{repo}/rules/branches/{ref}")
+    if not isinstance(rules, list):
+        raise ValueError('ruleset rules unreadable')
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get('type') == 'required_status_checks':
+            for c in (rule.get('parameters') or {}).get('required_status_checks') or []:
+                if isinstance(c, dict) and isinstance(c.get('context'), str):
+                    names.add(c['context'])
+    names.discard('')
+    return frozenset(names)
+
+
+def required_failing(failing, required, forge):
+    """The failing names that a required context matches, in order."""
+    if forge == 'forgejo':
+        return [n for n in failing if any(fnmatch.fnmatchcase(n, p) for p in required)]
+    return [n for n in failing if n in required]
+
 def bounded(value, limit):
     return ' '.join(str(value).split()).encode('utf-8')[:limit].decode('utf-8', errors='ignore')
 
 
-def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver):
-    """Caller holds the PR-event lock. Failed delivery gets one later attempt."""
+def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver,
+          before_spawn=False):
+    """Caller holds the PR-event lock. Failed delivery gets one later attempt.
+
+    before_spawn=True is the notice pass the event drain runs BEFORE any job
+    spawn (aegis-fh6.6): it needs no spawn outcome, so a slow or refused launch
+    cannot delay the owner's notice (owen measured 0/12 within 120 s, median
+    316 s, quipu#1617 at 3387 s, while notices waited on launches). The job
+    field then says the spawn is a separate step. The later pass, after the
+    spawns, only retries failed deliveries and events the first pass left."""
     ledger = pe._ledger(root)
     notices, outcomes = {}, {}
     for row in ledger:
@@ -97,7 +155,7 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
         if previous and (previous['outcome'] != 'notify-failed' or previous['attempts'] >= 2):
             continue
         outcome = outcomes.get(eid, {})
-        if not outcome or outcome.get('outcome') == 'spawning':
+        if not before_spawn and (not outcome or outcome.get('outcome') == 'spawning'):
             continue
         if outcome.get('outcome') == 'superseded':
             record(ev, 'superseded')
@@ -129,8 +187,12 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             matched = [j for j in jobs if (j.get('repo'), j.get('pr'), j.get('head'),
                        j.get('job'), j.get('forge', 'github')) ==
                        (ev['repo'], ev['pr'], ev['head'], ev['job'], ev.get('forge', 'github'))]
-            job = (matched[-1]['name'] if matched and outcome.get('outcome') == 'admitted'
-                   else 'refused: ' + bounded(outcome.get('detail') or outcome['outcome'], 70))
+            if matched and outcome.get('outcome') == 'admitted':
+                job = matched[-1]['name']
+            elif outcome.get('outcome') in (None, 'spawning'):
+                job = 'pending (spawned separately)'
+            else:
+                job = 'refused: ' + bounded(outcome.get('detail') or outcome['outcome'], 70)
             text = (f"CI RED {ev['repo']}#{ev['pr']} head {ev['head'][:12]}: failing {failing}"
                     f" | job {job} | event {eid[:12]}")
             fresh = api(f"repos/{ev['repo']}/pulls/{ev['pr']}")

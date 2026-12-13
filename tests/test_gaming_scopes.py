@@ -113,3 +113,38 @@ def test_unproven_protected_process_still_refuses_scope(monkeypatch):
 
     monkeypatch.setattr(Path, 'read_bytes', environment)
     assert not scopes.owned_scope('/test', 'worker', 1, '/test-scope')[0]
+
+
+def _reparent_after_first_walk(monkeypatch, identity):
+    """Pid 2 is a pane child on the first ancestry walk; its parent then exits
+    and it is reparented to init, as a double-forked hook worker is."""
+    from pathlib import Path
+    monkeypatch.setattr(scopes.panemem, 'scope_is_exclusive_to', lambda *a: (False, 'reparented'))
+    monkeypatch.setattr(scopes.panemem, 'scope_pids', lambda *a: [1, 2])
+    walks = {'pid2': 0}
+
+    def descendant(pid, parent):
+        if pid == parent:
+            return True
+        if pid == 2 and parent == 1:
+            walks['pid2'] += 1
+            return walks['pid2'] == 1
+        return False
+
+    monkeypatch.setattr(scopes.panemem, '_is_descendant', descendant)
+    monkeypatch.setattr(Path, 'read_bytes', lambda p: identity)
+    monkeypatch.setattr(Path, 'read_text', lambda p: '2 (history_worker) S 1 2')
+
+
+def test_runtime_reparented_during_check_keeps_scope_owned(monkeypatch):
+    _reparent_after_first_walk(monkeypatch, b'SHANTY_AGENT=worker\0SHANTY_ROOT=/test\0')
+    assert scopes.owned_scope('/test', 'worker', 1, '/test-scope')[0]
+
+
+def test_reparented_process_with_foreign_identity_names_the_refusal(monkeypatch):
+    # The pass that forgives the reparenting race must still say no to a tree
+    # that belongs to somebody else, and say which process it refused.
+    _reparent_after_first_walk(monkeypatch, b'SHANTY_AGENT=other\0SHANTY_ROOT=/test\0')
+    owned, why = scopes.owned_scope('/test', 'worker', 1, '/test-scope')
+    assert not owned
+    assert 'pid 2 history_worker ppid 1' in why

@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from . import query_terms
 from .seeds_plate import (SCHEMA, SEEDS, _iri, typed_cells_query as _query,
                           root_context_query as _root_query)
 
@@ -52,8 +53,11 @@ def _value(cell):
 
 def _rows(proof, query, timeout, *, root=False):
     read = _root_query if root else _query
-    return [{k: _value(v) for k, v in row.items()}
-            for row in read(proof, query, timeout, verbose=True)["rows"]]
+    result = read(proof, query, timeout, verbose=True)
+    if not root and query_terms.enabled() and set(result["columns"]) != {
+            "position", "when", "author", "gist"}:
+        raise ValueError("unexpected comment projection columns")
+    return [{k: _value(v) for k, v in row.items()} for row in result["rows"]]
 
 
 def episodes_query(subject: str, about: str, limit: int = EPISODES) -> str:

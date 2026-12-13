@@ -25,7 +25,15 @@ BASE = (Path('/Library/Application Support/Shantytown/jobs') if sys.platform == 
         else Path('/etc/shantytown/jobs'))
 HELPER = Path('/usr/local/libexec/st-job-launcher')
 OWNER = 0
-_NAME = re.compile(r'eph-(review|merge|triage|task)-[0-9a-f]{6}')
+class _JobName:
+    """Registered job principals: hex or configured list names (aegis-j91)."""
+    @staticmethod
+    def fullmatch(name):
+        from .ephemeral import is_job_name
+        return is_job_name(name, 'review', 'merge', 'triage', 'task')
+
+
+_NAME = _JobName()
 IDENTITY_FIELDS = {'version', 'principal', 'controller_uid', 'uid', 'gid', 'username', 'home', 'root'}
 FIELDS = IDENTITY_FIELDS | {'controller_root', 'workspace', 'settings', 'harness', 'request', 'argv', 'environment', 'review'}
 ENVIRONMENT = {'PATH', 'LANG', 'LC_ALL', 'TERM', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}

@@ -1,9 +1,10 @@
-"""Terminal reports preserve full evidence as verified item comments."""
+"""Terminal reports preserve full evidence without growing the parent discussion."""
 from types import SimpleNamespace
+import json
 
 import pytest
 
-from shantytown import cli, ephemeral as eph, job_evidence
+from shantytown import cli, ephemeral as eph
 from shantytown.events import FilesEvents
 from test_ephemeral import NOW, _rec
 
@@ -26,16 +27,20 @@ def test_ending_posts_one_bounded_pointer_and_preserves_full_result(tmp_path):
             persist_event=events.persist, comment=lambda *args: comments.append(args),
             create_evidence=create, schedule_teardown=lambda name: None, now=NOW)
         assert problems == []
-    assert len(created) == 1
-    assert comments == []
+    assert len(created) == len(comments) == 1
     assert created[0][0] == rec['item']
     assert 'full report ' * 200 in created[0][1]
+    assert 'Publication: ' + json.dumps(rec['publication'], sort_keys=True) in created[0][1]
     assert 'Exit observation: exited' in created[0][1]
+    assert comments[0][0] == rec['item']
+    assert len(comments[0][1]) <= 600
+    assert 'DONE' in comments[0][1] and 'example/project#7' in comments[0][1]
+    assert 'a' * 40 in comments[0][1] and 'Evidence: run-1' in comments[0][1]
     assert 'Evidence: run-1' in events.pending('boss')[0].detail
     assert saved['report_evidence']['state'] == 'posted'
 
 
-@pytest.mark.parametrize('leg', ['create'])
+@pytest.mark.parametrize('leg', ['create', 'comment'])
 def test_uncertain_write_never_repeats_or_falls_back_to_full_parent(tmp_path, leg):
     rec = _rec(tmp_path)
     calls = []
@@ -61,26 +66,6 @@ def test_uncertain_write_never_repeats_or_falls_back_to_full_parent(tmp_path, le
     assert calls.count('teardown') == 2
 
 
-@pytest.mark.parametrize('body', ['full result', '🌱' * 12000])
-def test_cli_evidence_is_verified_comments(tmp_path, monkeypatch, body):
-    from shantytown.files import FilesTracker
-    from shantytown.work_item import _comments
-    tracker = FilesTracker(tmp_path / 'items')
-    parent = tracker.create('Work')
-    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
-    monkeypatch.setattr(tracker, 'create', lambda *a, **kw: pytest.fail('created child'))
-    create = cli._spawn_result_evidence(SimpleNamespace(root=tmp_path))
-    evidence = create({'item': parent.id, 'name': 'example'}, body)
-    rows = _comments(tracker, parent.id)
-    assert parent.id in evidence and 'comments 1' in evidence
-    assert all(len(row['body'].encode()) <= job_evidence.COMMENT_BYTES for row in rows)
-    if len(rows) == 1:
-        assert rows[0]['body'] == body
-    else:
-        assert ''.join(row['body'].split('\n', 1)[1] for row in rows) == body
-        assert rows[0]['body'].startswith(f'Result part 1/{len(rows)}\n')
-
-
 def test_cli_unproven_comment_is_unknown(tmp_path, monkeypatch):
     from shantytown.files import FilesTracker
     from shantytown import work_item
@@ -93,14 +78,14 @@ def test_cli_unproven_comment_is_unknown(tmp_path, monkeypatch):
     monkeypatch.setattr(work_item, 'comment_verified', lambda *a: False)
     _, problems = eph.finish(
         tmp_path, rec['name'], 'done', 'complete', 'report',
-        persist_event=lambda **kw: None, comment=lambda *a: pytest.fail('extra comment'),
+        persist_event=lambda **kw: None, comment=cli._spawn_item_comment(None),
         create_evidence=cli._spawn_result_evidence(SimpleNamespace(root=tmp_path)),
         schedule_teardown=lambda name: None, now=NOW)
     assert any('evidence UNKNOWN' in problem for problem in problems)
     assert eph.read(tmp_path, rec['name'])['report_evidence']['state'] == 'unknown'
 
 
-def test_finish_notification_points_to_verified_result_comment(tmp_path, monkeypatch):
+def test_finish_links_closed_child_without_adding_open_work(tmp_path, monkeypatch):
     from shantytown.files import FilesTracker
     from shantytown.work_item import _comments
     tracker = FilesTracker(tmp_path / 'items')
@@ -111,13 +96,87 @@ def test_finish_notification_points_to_verified_result_comment(tmp_path, monkeyp
     monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
     events = []
     saved, problems = eph.finish(
-        tmp_path, rec['name'], 'done', 'private full result', 'report',
+        tmp_path, rec['name'], 'done', 'private full result' * 2000, 'report',
         persist_event=lambda **kw: events.append(kw),
-        comment=lambda *a: pytest.fail('extra summary comment'),
+        comment=cli._spawn_item_comment(None),
         create_evidence=cli._spawn_result_evidence(SimpleNamespace(root=tmp_path)),
         schedule_teardown=lambda name: None, now=NOW)
     assert problems == []
-    assert len(_comments(tracker, parent.id)) == 1
-    assert f'{parent.id} comments 1' in events[0]['detail']
+    [row] = _comments(tracker, parent.id)
+    assert row['body'] == events[0]['detail']
+    assert len(row['body']) <= 600
+    child_id = row['body'].split('Evidence: ')[1].removesuffix('.')
+    child = tracker.get(child_id)
+    assert child.description == eph.report_text(saved)
+    assert child.status == 'closed' and child.close_reason
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, 'cleanup', lambda *a, **kw: [dict(bytes=1, path='tree')])
+    receipt = eph._reap(tmp_path, saved, 'sweep', git=None, busy=None, now=NOW)
+    assert receipt['item'] == child_id
+    assert json.loads(tracker._path(child_id).read_text())['parent'] == parent.id
+    assert [p.stem for p in tracker.root.glob('*.json')
+            if tracker.get(p.stem).status == 'open'] == [parent.id]
     assert 'private full result' not in events[0]['detail']
     assert saved['report_evidence']['state'] == 'posted'
+
+
+@pytest.mark.parametrize('status,description', [
+    ('closed', 'full result'), ('open', 'full result'), ('closed', 'truncated'),
+])
+def test_seeds_creates_closed_in_one_write_and_checks_readback(monkeypatch, status, description):
+    from shantytown.sd import SdTracker
+    tracker = SdTracker()
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    writes = []
+
+    def submit(*args):
+        writes.append(args)
+        return SimpleNamespace(returncode=0, stdout='{"id":"work-1.1"}')
+
+    monkeypatch.setattr(tracker, '_bd', submit)
+    monkeypatch.setattr(tracker, 'get', lambda key: SimpleNamespace(
+        id=key, status=status, description=description))
+    create = cli._spawn_result_evidence(None)
+    rec = {'item': 'work-1', 'name': 'example'}
+    if status == 'closed' and description == 'full result':
+        assert create(rec, 'full result') == 'work-1.1'
+    else:
+        with pytest.raises(RuntimeError, match='readback unproven'):
+            create(rec, 'full result')
+    [args] = writes
+    assert args[0] == 'create'
+    assert {'--parent=work-1', '--description=full result', '--status=closed'} <= set(args)
+    assert '--reason=Completed run evidence' in args
+    assert not any(arg.startswith('--close-reason') for arg in args)
+
+
+def test_unsupported_tracker_refused_before_child_creation(monkeypatch):
+    tracker = SimpleNamespace(create=lambda *args, **kwargs: pytest.fail('unexpected write'))
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    with pytest.raises(RuntimeError, match='cannot create closed evidence children'):
+        cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'example'}, 'result')
+
+
+@pytest.mark.parametrize('repo_size, oversized', [(105, False), (200, False), (200, True)])
+def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_path, repo_size, oversized):
+    rec = _rec(tmp_path, spawned_by='worker', publication={
+        'repo': 'org/' + 'r' * repo_size, 'pr': 42, 'head': 'a' * 40})
+    child = 'run-' + 'x' * (600 if oversized else 365)
+    events, comments, ended = [], [], []
+    _, problems = eph.finish(
+        tmp_path, rec['name'], 'done', 'complete', 'report',
+        persist_event=lambda **kw: events.append(kw),
+        comment=lambda item, body: comments.append(body),
+        create_evidence=lambda record, body: child,
+        schedule_teardown=ended.append, now=NOW)
+    assert ended == [rec['name']]
+    [event] = events
+    assert event['rose'] and len(event['detail']) <= 600
+    if oversized:
+        assert problems and not comments
+        assert 'UNKNOWN' in event['detail']
+    else:
+        assert not problems
+        assert len(comments) == 1 and event['detail'].endswith(comments[0])
+        assert '#42' in comments[0] and 'a' * 40 in comments[0]
+        assert comments[0].endswith(f'Evidence: {child}.')

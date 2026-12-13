@@ -304,6 +304,7 @@ class FilesTracker:
     """A work item is a json file. That's the whole tracker."""
 
     _structured_defer = True
+    _supports_closed_children = True
 
     def __init__(self, root: Path):
         # NO mkdir here. Constructing a tracker must not touch the disk.
@@ -402,6 +403,11 @@ class FilesTracker:
         item_id = f"st-{n}"
         d = {"title": title, "status": "open", "revision": 1}
         d.update({k: v for k, v in fields.items() if v is not None})
+        # Producers pass labels as the comma string the sd/br CLIs take. Stored
+        # raw, get() turned "dream,dream-cycle" into one label per character, so
+        # a lead-stop dream cycle lost every label that identifies it as one.
+        if isinstance(d.get("labels"), str):
+            d["labels"] = [v.strip() for v in d["labels"].split(",") if v.strip()]
         write_json_atomic(self._path(item_id), d)
         return self.get(item_id)
 

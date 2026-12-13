@@ -804,6 +804,8 @@ def test_main_red_retry_carries_metadata_and_revalidates_head(store,tmp_path,mon
     monkeypatch.setattr(cli,'_drain_main_red_stale',lambda ev:'')
     assert _st(root,'--retry',job['name'])==cli.OK
     assert eph.read(root,launched[-1].name)['main_red_event']==job['main_red_event']
+    assert eph.read(root,launched[-1].name)['recruit']=={"requester":"chaski","source":"chaski:main-red"}
+    assert eph.read(root,launched[-1].name)['request_id']==job['request_id']
 
 
 @pytest.mark.parametrize('thread,kind,path,number', [
@@ -858,6 +860,7 @@ def test_thread_drain_admits_once_with_receiver_owned_draft_prompt(store, tmp_pa
     assert _st(root, '--drain-events', str(path)) == cli.OK
     rec, = eph.records(root)
     assert rec['pr'] is None and rec['head'] is None
+    assert rec.get('recruit') is None
     got = pe.parse(json.dumps(raw))
     assert rec['request_id'] == got['event_id']
     prompt = cli._spawn_job_prompt(rec)
@@ -877,6 +880,12 @@ def test_thread_refusal_stays_pending(store, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, '_spawn_governor_refusal', lambda a, card: None)
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert len(launched) == 1
+    assert "recruit" not in eph.records(root)[0]       # a thread job carries no Chaski source
+
+
+@pytest.mark.parametrize("ev", [_thread(), _thread(job="task"), _ev(reason="changes-requested")])
+def test_thread_and_other_pr_events_have_no_recruit_source(ev):
+    assert pe.recruit_source(pe.parse(json.dumps(ev))) is None
 
 
 def test_thread_queue_retains_metadata_and_identity(store, tmp_path, monkeypatch):
@@ -1042,18 +1051,20 @@ def test_unrelated_auto_merge_refusal_does_not_recruit_review(store, tmp_path, m
     assert not launched and not eph.tickets(root)
 
 
-@pytest.mark.parametrize('enabled,dry_run,want', [(False, False, 0), (True, False, 1), (True, True, 0)])
+@pytest.mark.parametrize('enabled,dry_run,want', [(False, False, 0), (True, False, 2), (True, True, 0)])
 def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enabled, dry_run, want):
     from shantytown import ci_red_notify
     root, _, _ = store
     calls = []
     monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: lambda path: {'state': 'open', 'head': {'sha': HEAD}})
-    monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(kwargs['before_spawn']))
     if enabled:
         monkeypatch.setenv('SHANTY_CI_RED_NOTIFY', 'true')
     events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
     _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
     assert len(calls) == want
+    if want:
+        assert calls == [True, False]     # the notice pass runs before any spawn (aegis-fh6.6)
 
 
 # --- chaski ready-work (aegis-fh6.1.2) ---------------------------------------
@@ -1219,6 +1230,7 @@ def test_ready_context_reads_a_pr_list_for_every_named_repo(store, monkeypatch):
                              "repos/o/b/pulls?state=open&per_page=100"]   # o/c not named
     assert ctx["state"].pr_heads == {"o/a": [], "o/b": []}
 
+
 def test_ready_work_requires_the_repo_key():
     ev = _ready()
     del ev["repo"]
@@ -1344,6 +1356,80 @@ def test_a_queued_ci_red_ticket_keeps_attribution_through_launch_and_retry(store
     assert again["recruit"] == CHASKI_CI_RED and again["request_id"] == second["event_id"]
 
 
+TRIAGE_SOURCES = {"pr-old": "chaski:pr-old", "pr-dirty": "chaski:pr-dirty",
+                  "pr-blocked": "chaski:pr-blocked", "ci-red": "chaski:pr-ci-red"}
+
+
+def test_every_triage_reason_has_a_chaski_source():
+    assert set(pe.JOB_REASONS["triage"]) == set(TRIAGE_SOURCES)
+    for reason, source in TRIAGE_SOURCES.items():
+        assert pe.recruit_source(_ev(job="triage", reason=reason)) == source
+        assert source in pe.RECRUIT_SOURCE_NAMES
+
+
+def _triage_forge(monkeypatch, repairs=()):
+    """An open internal PR #7 at HEAD; discovery returns exactly `repairs`."""
+    from shantytown import pr_triage
+
+    def gh(path, *args):
+        if path.startswith("repos/o/n/pulls/7"):
+            return {"number": 7, "state": "open", "draft": False, "body": "it-1",
+                    "head": {"sha": HEAD, "ref": "b", "repo": {"full_name": "o/n"}},
+                    "base": {"ref": "main", "repo": {"full_name": "o/n"}},
+                    "user": {"login": "x"}, "author_association": "OWNER", "labels": []}
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(pr_triage, "discover", lambda events, gh, now: (list(repairs), []))
+
+
+@pytest.mark.parametrize("reason", sorted(TRIAGE_SOURCES))
+def test_a_triage_job_records_chaski_attribution_and_its_event(store, tmp_path, monkeypatch, reason):
+    root, _panes, _launched = store
+    ev = _ev(job="triage", reason=reason)
+    if reason == "ci-red":
+        # A red-CI triage names its failing checks and is recruited only by
+        # fresh discovery, never from the recorded stream.
+        ev.update(failing=["Tests"], event_id=pe.triage_id("o/n", 7, HEAD, ["Tests"]))
+        _triage_forge(monkeypatch, repairs=[pe.parse(json.dumps(ev))])
+    else:
+        _triage_forge(monkeypatch)
+    _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev)))
+    (rec,) = eph.records(root)
+    assert rec["job"] == "triage" and rec["pr"] == 7
+    assert rec["recruit"] == {"requester": "chaski", "source": TRIAGE_SOURCES[reason]}
+    assert rec["request_id"] == ev["event_id"]
+
+
+def test_queued_triage_keeps_attribution_through_launch(store, tmp_path, monkeypatch):
+    root, _, _ = store
+    monkeypatch.setattr(eph, "kick_drain", lambda root: None)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: "open")
+    first = _ev(item="it-2", pr=8, reason="ci-red")
+    assert _st(root, "--drain-events", str(_write(tmp_path / "first.jsonl", first))) == cli.OK
+    _triage_forge(monkeypatch)
+    ev = _ev(job="triage", reason="pr-dirty")
+    assert _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev))) == cli.OK
+    expected = {"requester": "chaski", "source": "chaski:pr-dirty"}
+    (ticket,) = eph.tickets(root)
+    assert ticket["recruit"] == expected and ticket["request_id"] == ev["event_id"]
+    (rec,) = eph.records(root)
+    rec["state"] = eph.DONE
+    eph.write(root, rec)
+    assert _st(root, "--drain") == cli.OK
+    (active,) = eph.live(root)
+    assert active["job"] == "triage"
+    assert active["recruit"] == expected and active["request_id"] == ev["event_id"]
+
+
+def test_a_hand_spawned_triage_still_carries_no_source(store, tmp_path, monkeypatch):
+    root, _panes, _launched = store
+    _triage_forge(monkeypatch)
+    assert _st(root, "--ephemeral", "--job", "triage", "--item", "it-1",
+               "--repo", "o/n", "--pr", "7", "--head", HEAD) == cli.OK
+    (rec,) = eph.records(root)
+    assert "recruit" not in rec and rec.get("request_id") is None
+
+
 @pytest.mark.parametrize("recruit,request_id", [
     ({"requester": "chaski", "source": "chaski:pr-ci-red"}, None),
     ({"requester": "pool", "source": "chaski:pr-ci-red"}, "a" * 64),
@@ -1354,3 +1440,97 @@ def test_malformed_attribution_is_refused(recruit, request_id):
     with pytest.raises(eph.Refused, match="recruit"):
         eph.validate(eph.Request(job="task", item="it-1", repo="o/n", recruit=recruit,
                                  request_id=request_id))
+
+
+def _chase(**kw):
+    import hashlib
+    event = _ready(item="it-1", reason="stale-blocker", dependent="it-2")
+    event["event_id"] = hashlib.sha256(b"chaski.stale-blocker/v1\nit-1|3|task").hexdigest()
+    return {**event, **kw}
+
+
+@pytest.mark.parametrize("change", [dict(dependent="it-1"), dict(dependent=None), dict(dependent="-x"),
+                                     dict(revision=4), dict(reason="ready-work"), dict(job="merge")])
+def test_chase_requires_distinct_witness_and_condition_digest(change):
+    with pytest.raises(ValueError):
+        pe.parse(json.dumps(_chase(**change)))
+
+
+def _chase_backend(monkeypatch, row, *, comments=(), edge=True, unreadable=False):
+    from types import SimpleNamespace
+    from shantytown import feed_check
+    dep = dict(dependency_type="blocks", id=row["id"], status="open")
+    parent = dict(id="it-2", status="open", dependencies=[dep] if edge else [], dependency_count=int(edge))
+    blocker = dict(issue_type="task", defer_until=None, lane="now", title="fix", dependencies=[], dependency_count=0,
+                   gates=dict(status="exact", gates=[]), external_blockers=dict(status="exact", blockers=[]),
+                   updated_at="2020-01-01T00:00:00Z", comments_total=len(comments))
+    blocker.update(row)
+
+    def show(item):
+        if unreadable:
+            raise RuntimeError()
+        return SimpleNamespace(exact=lambda: {"it-1": blocker, "it-2": parent}[item])
+    adapter = SimpleNamespace(show=show, ruling_comments=lambda item: comments)
+    monkeypatch.setattr(feed_check, "backend_adapter", lambda *args: adapter)
+
+
+def test_chase_queues_once_and_launches_blocker(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    row = _row(item="it-1")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, row)
+    path = _write(tmp_path / "chase.jsonl", _chase(), _chase(dependent="it-3"))
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["item"] == "it-1" and ticket["requester"] == "pool"
+    assert ticket["recruit"]["requester"] == "chaski"
+    assert ticket["recruit"]["source"] == "chaski:stale-blocker"
+    assert ticket["request_id"] == _chase()["event_id"]
+    assert ticket["source"] == "chaski:stale-blocker"
+    ledger = [json.loads(line) for line in pe.ledger_path(root).read_text().splitlines()]
+    assert ledger[-1]["event_id"] == pe.parse(json.dumps(_chase()))["event_id"]
+    assert ledger[-1]["request_id"] == ticket["request_id"]
+    _st(root, "--drain")
+    job, = [r for r in eph.records(root) if r.get("item") == "it-1"]
+    assert len(launched) == 1 and job["request_id"] == ticket["request_id"]
+    assert job["recruit"] == ticket["recruit"]
+    assert job["source"] == "chaski:stale-blocker"
+    assert "work the blocker" in cli._spawn_job_prompt(job)
+
+
+@pytest.mark.parametrize("kwargs,rc", [
+    (dict(comments=[dict(created_at="2099-01-01T00:00:00Z")]), cli.OK),
+    (dict(edge=False), cli.OK), (dict(unreadable=True), cli.CANNOT_TELL),
+])
+def test_chase_no_fire(store, tmp_path, monkeypatch, kwargs, rc):
+    root, panes, launched = store
+    row = _row(item="it-1")
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, row, **kwargs)
+    path = _write(tmp_path / "chase.jsonl", _chase())
+    assert _st(root, "--drain-events", str(path)) == rc
+    assert eph.tickets(root) == [] and launched == []
+
+
+@pytest.mark.parametrize("field", ["dependency_count", "comments_total"])
+def test_chase_boolean_count_keeps_event_pending(store, tmp_path, monkeypatch, field):
+    root, panes, launched = store
+    row = _row(item="it-1")
+    _ready_ctx(monkeypatch, root, [row])
+    _chase_backend(monkeypatch, {**row, field: False})
+    path = _write(tmp_path / "chase.jsonl", _chase())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert eph.tickets(root) == [] and launched == []
+
+
+def test_hand_spawn_has_no_chase_attribution(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    job, = eph.records(root)
+    assert len(launched) == 1
+    assert "source" not in job and "source" not in (job.get("recruit") or {})
+    assert not job.get("request_id")

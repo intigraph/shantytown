@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from .answer import Answer
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity
-from . import seeds_read_cache, seeds_push_read
+from . import seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
 SEEDS = "https://seeds.local/"
@@ -143,17 +143,21 @@ def _query_live(proof, query: str, timeout: int, *, verbose: bool = False) -> di
 
 
 def typed_cells_query(proof, query: str, timeout: int, *, verbose: bool = True) -> dict:
-    """Declare an expanded, typed result read before choosing its transport.
-
-    Item identity cannot be reconstructed from the projection's compact cells.
-    This is a separate supported primary read, never recovery from a push
-    refusal and never evidence about the projection's execution time.
-    """
+    """Select one representation and transport before reading any rows."""
     if verbose is not True:
         raise ValueError("typed cells require the verbose wire representation")
     with declared_query_identity("st-typed-cells", operation="typed-cells"):
-        return _query_wire(proof, query, seeds_read_cache.projection_timeout(timeout),
-                           verbose=True, declared_agent="st-typed-cells")
+        timeout = seeds_read_cache.projection_timeout(timeout)
+        if query_terms.enabled():
+            if seeds_push_read.enabled():
+                if seeds_read_cache.primary_reads_required():
+                    raise ValueError("primary profiling unavailable on the projection")
+                result = seeds_push_read.read(proof, query, timeout, typed=True)
+            else:
+                result = _query_wire(proof, query, timeout, typed=True,
+                                     declared_agent="st-typed-cells")
+            return query_terms.validate(result)
+        return _query_wire(proof, query, timeout, verbose=True, declared_agent="st-typed-cells")
 
 
 def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True) -> dict:
@@ -166,7 +170,7 @@ def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True)
 
 
 def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
-                declared_agent: str | None = None) -> dict:
+                declared_agent: str | None = None, typed=False) -> dict:
     headers = {"Content-Type": "application/json", "X-Quipu-Client": "seeds"}
     headers.update(read_headers())
     if declared_agent is not None:
@@ -175,6 +179,8 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
         # An inherited QUIPU_AGENT normally wins caller attribution. These two
         # explicit read contracts must remain separately measurable even then.
         headers["X-Quipu-Agent"] = declared_agent
+    if typed:
+        headers["Accept"] = query_terms.MEDIA
     payload = {"query": query}
     if verbose:
         payload["verbose"] = True
@@ -188,8 +194,11 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
     with open_read(proof.quipu_url, request, timeout=timeout, opener=urlopen) as response:
         if response.status != 200:
             raise ValueError("plate query did not succeed")
-        body = response.read(8 * 1024 * 1024 + 1)
-        if len(body) > 8 * 1024 * 1024:
+        if typed and response.headers.get("Content-Type") != query_terms.MEDIA:
+            raise ValueError("typed projection media type mismatch")
+        limit = query_terms.LIMIT if typed else 8 * 1024 * 1024
+        body = response.read(limit + 1)
+        if len(body) > limit:
             raise ValueError("plate response byte budget reached")
         result = json.loads(body)
     return _validate_query(result, query)
@@ -477,6 +486,11 @@ def _retry_owner_projection(function):
             raise ValueError("owner projection recovery allowance must be 3..8")
         budget = {"remaining": tokens,
                   "deadline": time.monotonic() + 3 * kwargs.get("timeout", 30)}
+        from .owner_display_cache import single_attempt
+        if single_attempt():
+            # n0wc: a Stop hook reads once. A moved watermark, store or a
+            # timeout leaves the plate UNKNOWN instead of restarting the read.
+            budget["remaining"] = 1
         error = "projection changed"
         while budget["remaining"]:
             budget["remaining"] -= 1
@@ -691,9 +705,9 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                              batch_size=field_batch_size, recover_timeouts=recovery_tokens > 3)
         if include_waits:
             field_options["fields"] = {**FIELDS, SEEDS + "ontology/notes": "notes"}
-        if active_only:
-            # Haul backoff needs the native revision in its existing field read,
-            # not an SDK show of every held item on every stop.
+        if active_only or plate_owners is not None or decision:
+            # Haul and crew plates need the native revision in the existing
+            # field read. Do not hydrate individual items to recover it.
             field_options["fields"] = {**field_options.get("fields", FIELDS),
                                        SCHEMA + "version": "revision"}
         grouped = _project_fields(proof, selected, graphs, timeout, **field_options)

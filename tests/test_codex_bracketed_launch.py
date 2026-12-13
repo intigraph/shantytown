@@ -98,3 +98,7 @@ def test_launch_body_selection():
     assert tmux._codex_launch_body('owen', STARTUP)
     assert tmux._codex_launch_body('owen', STARTUP + '\n')
     assert tmux._codex_launch_body('st-eph-task-abc123', BODY)
+    # Configured name lists give eph-<job>-<short> and, once taken, -<N>.
+    assert tmux._codex_launch_body('st-eph-task-dilo', BODY)
+    assert tmux._codex_launch_body('st-eph-task-dilo-3', BODY)
+    assert not tmux._codex_launch_body('st-eph-task-dilo-x', BODY)

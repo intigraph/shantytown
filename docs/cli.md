@@ -56,9 +56,11 @@ st work                       the item and the board
   cost [bead] [--sync]        parser-owned cost reads and closed-bead/metric publication
   triage [item ...]             preview Jev board suggestions; --publish comments only
   dream [--run]               inspect or run one bounded spare-capacity reflection cycle
-  jobs [new|list|check|run|history]
+  jobs [new|declare|list|check|run|history]
                               jobs declared in Quipu ([jobs] graph); `new` writes one
-                              (--weekly DAY HH:MM | --every), Chaski fires it. Cron and
+                              (--weekly DAY HH:MM | --every), Chaski fires it; `declare`
+                              writes one Chaski ScheduledJob node (enabled false) and
+                              prints the job_digest to pin. Cron and
                               interval job files are refused; other <root>/jobs/*.toml
                               files are deprecated; see docs/jobs.md
   directive [list|mark|dismiss|track|flush|reclassify]
@@ -203,11 +205,18 @@ context_threshold_pct = 60
 
 [session_budget.context_by_agent.alice]
 context_window = 200000
+
+# Capacity of the model a harness runs, for every card on that harness,
+# including ephemeral agents. Agent and role declarations still win.
+[session_budget.context_by_harness.codex]
+context_window = 258400
 ```
 
 Declare the actual deployment window; transcript model names can omit window
 variants. Role and agent overrides inherit global settings; an agent override takes
-precedence over its role. Use agent declarations for mixed-model crews. Without an explicit window, Codex uses the server-provided `model_context_window`
+precedence over its role. Use harness windows for mixed-harness crews and agent
+declarations for exceptions. An explicit fleet window would otherwise also apply
+to harnesses whose transcripts report their own capacity. Without an explicit window, Codex uses the server-provided `model_context_window`
 from the same usage record. Claude needs a declaration; missing capacity reports
 UNKNOWN. Enabling any context setting enables coverage for the whole crew:
 otherwise undeclared agents use a 50% threshold with no assumed capacity. A
@@ -968,7 +977,10 @@ identities through repository-scoped head-SHA lookup, bounded task pagination an
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
-status. The helper retains review, holds and serialization policy. This never
+status. Shantytown runs the helper with its Python interpreter, so a
+read-only script needs no executable bit. A nonzero exit leaves the outcome
+unconfirmed and requires inspection before retrying. The helper retains
+review, holds and serialization policy. This never
 arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
 exact-main CI verification remains a handoff.
 
