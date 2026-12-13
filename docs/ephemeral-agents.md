@@ -376,8 +376,9 @@ retry refused for a sibling job leaves the original running. A retry of a job
 launched with `--despite-live` carries that reason over, since the slice it
 was launched beside is still live.
 
-`--harness` overrides the default. `[ephemeral.harness_by_job]` changes the
-defaults per deployment.
+Every PR-lifecycle job (review, merge, triage, task) defaults to codex
+(aegis-87h). `--harness` overrides the default. `[ephemeral.harness_by_job]`
+changes the defaults per deployment.
 
 `[ephemeral.model_by_harness]` names the model a job runs on each harness
 (aegis-jsp0). Spawn copies it onto the job card, so the launch passes `--model`
@@ -703,6 +704,30 @@ before any retry.
   (`pr-merged`), closed (`pr-closed`) or a head other than the event's
   (`head moved to ...`) settles the event as superseded with no spawn. A forge
   that cannot be read is noted and the event is offered as recorded.
+- **Held** (settled, aegis-87h): a triage or fix (`task`) event never
+  launches a job on a PR someone has already finished with or is working on:
+  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read);
+  - a trusted comment (OWNER, MEMBER or COLLABORATOR) whose first line is
+    `APPROVE at head <sha>` names the event's head, and no later trusted
+    `REQUEST CHANGES at head <sha>` names the same head;
+  - the item is `in_progress` under a crew member (a registered agent that is
+    not an ephemeral job).
+
+  The verdict must be the entire first line, exactly as written: no leading
+  indent, quote marker or trailing text (a CR line ending is fine). The drain reads comments
+  in order across pages. If the REST budget runs out, the event stays pending
+  without consuming a launch attempt.
+
+  The drain prints `held <event>: <reason>; no <job> job launched`, adds it to
+  the `held` count in its summary line, and settles the event with the reason
+  as its detail. The owner's CI RED notice is separate and still goes out. On
+  2026-12-13 a ci-red triage pushed a docs commit onto armed #1332, which
+  disarmed it and cancelled its CI, and five triage and fix jobs worked #1328
+  while its author was revising it. A live task, triage or merge job on the
+  same item holds the event too, but only until that job ends: the event is
+  counted as held and left pending (exit 2), as for an older head's job. An
+  unreadable comment list or item is noted on stderr and only that part of
+  the check is skipped. Reviews and merges are never held.
 - **Launch-failed** (settled): a spawn that made a job which then failed to
   launch counts one `launch-failure` against the event. At
   `pr_events.MAX_LAUNCH_FAILURES` (3) the event is settled `launch-failed` and
@@ -936,7 +961,7 @@ verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
-[ephemeral.harness_by_job]
+[ephemeral.harness_by_job]     # all four default to codex (aegis-87h)
 review = "codex"
 
 # The model each harness's jobs run and declare (aegis-jsp0). Unset = none.

@@ -46,7 +46,8 @@ LEDGER = "pr-events.jsonl"
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
-SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped")
+SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
+            "held")
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -647,6 +648,70 @@ def in_flight(ev: dict, live: list[dict], tickets: list[dict], since: float) -> 
             if not isinstance(born, (int, float)) or born < since:
                 continue
         return r.get("name") or r.get("id") or "?"
+    return None
+
+
+# aegis-87h: crew verdicts are PR comments whose first line is "APPROVE at head
+# <sha>" or "REQUEST CHANGES at head <sha>" (the shared login cannot approve its
+# own PR through the reviews API). Only these associations are trusted.
+TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+_VERDICT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
+# Jobs that hold an item: a second fix/triage job must not work it in parallel.
+HOLDING_JOBS = ("task", "triage", "merge")
+
+
+def approved_at_head(comments: list, head: str) -> str | None:
+    """The trusted APPROVE comment's time for exactly `head`, or None. A later
+    trusted REQUEST CHANGES at the same head withdraws it."""
+    approved = None
+    for row in comments if isinstance(comments, list) else []:
+        if not isinstance(row, dict) or row.get("author_association") not in TRUSTED_ASSOCIATIONS:
+            continue
+        # The first line as written: only a CR line ending is dropped, so an
+        # indented or quoted example is never read as a verdict.
+        first = str(row.get("body") or "").split("\n", 1)[0].removesuffix("\r")
+        match = _VERDICT.fullmatch(first)
+        if not match or match.group(2) != head:
+            continue
+        approved = (row.get("created_at") or "?") if match.group(1) == "APPROVE" else None
+    return approved
+
+
+def live_holder(ev: dict, live: list[dict]) -> str | None:
+    """The live task/triage/merge job holding this event's item, or None. A
+    live job ends, so this hold is transient: the drain leaves the event
+    pending (as aegis-bmu3 does for an older head's job) instead of settling."""
+    item = ev.get("item")
+    for r in live:
+        if item and r.get("item") == item and r.get("job") in HOLDING_JOBS:
+            return r.get("name") or "?"
+    return None
+
+
+def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str | None:
+    """Why a triage/fix event must not launch a job now, or None (aegis-87h).
+
+    Measured 2026-12-13: a ci-red triage pushed a docs commit onto an armed
+    PR (#1332), which disarmed it and cancelled its CI; on #1328 three triage
+    and two fix jobs worked the PR while its author was revising it. The owner
+    still gets the CI-red notice; only the automatic job is withheld.
+
+    `claim` is the item's (status, assignee, is_crew) or None when unread."""
+    if ev.get("job") not in ("task", "triage") or is_main_red(ev) or is_thread(ev):
+        return None
+    if isinstance(info, dict) and info.get("auto_merge"):
+        return "PR is armed for auto-merge"
+    when = approved_at_head(comments, ev["head"])
+    if when:
+        return f"trusted APPROVE at head {ev['head'][:12]} ({when})"
+    item = ev.get("item")
+    job = live_holder(ev, live)
+    if job:
+        return f"item {item} held by live job {job}"
+    if claim is not None:
+        status, assignee, is_crew = claim
+        if status == "in_progress" and assignee and is_crew:
+            return f"item {item} is in progress under {assignee}"
     return None
 
 

@@ -6564,19 +6564,20 @@ def _spawn_pool(a, cfg, actor) -> int:
 def _spawn_drain_events(a) -> int:
     from .pr_drain_budget import Budget, Discovery, Exhausted, active
     limits = getattr(a, "github_rest_budget", None)
-    if limits is None:
-        return _drain_events(a)
-    if min(limits) < 0:
+    if limits is not None and min(limits) < 0:
         print("negative GitHub REST budget or reserve", file=sys.stderr)
         return CANNOT_TELL
-    token = active.set(Budget(*limits))
+    token = active.set(Budget(*limits)) if limits is not None else None
     try:
+        if token is None:
+            return _drain_events(a)
         return _drain_events(a, Discovery(_gh_json))
     except Exhausted as error:
         print(f"  drain deferred: {error}; unprocessed events stay pending", file=sys.stderr)
         return CANNOT_TELL
     finally:
-        active.reset(token)
+        if token is not None:
+            active.reset(token)
 
 
 def _drain_events(a, discovery=None) -> int:
@@ -6604,7 +6605,8 @@ def _drain_events(a, discovery=None) -> int:
         raise eph.Refused(f"cannot read {a.drain_events}: {e.strerror or e}") from None
     rc = OK
     counts = {"admitted": 0, "superseded": 0, "pending": 0, "expired": 0,
-              "launch-failed": 0, "capped": 0, "minted": 0, "mint-reused": 0, "mint-capped": 0}
+              "launch-failed": 0, "capped": 0, "held": 0, "minted": 0, "mint-reused": 0,
+              "mint-capped": 0}
     with pe.lock(a.root):
         reported = pe.malformed_seen(a.root)
         for lid, problem in problems:
@@ -6871,7 +6873,9 @@ def _drain_events(a, discovery=None) -> int:
                     _drain_event_pending(a, pe, ev, label, refused, counts, "main-red state UNKNOWN: " + str(error)[:160])
                     continue
             else:
-                stale = None if thread else _drain_event_pr_stale(ev, root=a.root if not a.dry_run else None)
+                pr_info = {}
+                stale = None if thread else _drain_event_pr_stale(
+                    ev, root=a.root if not a.dry_run else None, seen=pr_info)
             if stale:
                 # Re-read before every spawn (aegis-qi22): the emitter's last
                 # line is not the PR's state, and bobbin#259 had merged while
@@ -6881,6 +6885,24 @@ def _drain_events(a, discovery=None) -> int:
                 counts["superseded"] += 1
                 print(f"  superseded {label}: {stale}; no spawn")
                 continue
+            if ev["job"] in ("task", "triage") and not thread and not main_red:
+                why_held = _drain_event_held(a, pe, ev, pr_info)
+                if why_held and "held by live job" in why_held:
+                    # Transient: the job ends. Re-offered next drain (aegis-bmu3).
+                    rc = CANNOT_TELL
+                    counts["held"] += 1
+                    _drain_event_pending(a, pe, ev, label, refused, counts, why_held)
+                    counts["pending"] -= 1      # counted once, as held
+                    continue
+                if why_held:
+                    # aegis-87h: armed, approved at head, or held by a job or a
+                    # crew member. Counted and named, never silent; the CI-red
+                    # owner notice is separate and still goes out.
+                    if not a.dry_run:
+                        pe.settle(a.root, ev, "held", time.time(), why_held)
+                    counts["held"] += 1
+                    print(f"  held {label}: {why_held}; no {ev['job']} job launched")
+                    continue
             reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
             if not thread and not main_red and pe.capped(ev, reviewed):
                 # Review of #792: capping only the review left round 3's fix
@@ -6955,7 +6977,8 @@ def _drain_events(a, discovery=None) -> int:
     verb = "would admit" if a.dry_run else "admitted"
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
           f"pending {counts['pending']}, expired {counts['expired']}, "
-          f"launch-failed {counts['launch-failed']}, capped {counts['capped']}, already settled "
+          f"launch-failed {counts['launch-failed']}, capped {counts['capped']}, "
+          f"held {counts['held']}, already settled "
           f"{len({e['event_id'] for e in events} & set(done))}, "
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
           f"mint-capped {counts['mint-capped']}")
@@ -7225,7 +7248,7 @@ def _drain_event_job_item(root, ev):
         return None
 
 
-def _drain_event_pr_stale(ev, *, root=None) -> str:
+def _drain_event_pr_stale(ev, *, root=None, seen=None) -> str:
     """Why the PR no longer wants this event's step ("pr-merged", "pr-closed",
     "head moved to ..."), or "" while it does. A forge that cannot be read
     keeps the event's old behaviour (offered, and the job re-verifies the PR
@@ -7240,6 +7263,8 @@ def _drain_event_pr_stale(ev, *, root=None) -> str:
         return ""
     if not isinstance(info, dict):
         return ""
+    if seen is not None:
+        seen.update(info)           # reused by the hold check (aegis-87h)
     if root is not None and info.get('merged') is True:
         from .terminal_reconciliation import offer_merge
         try:
@@ -7248,6 +7273,50 @@ def _drain_event_pr_stale(ev, *, root=None) -> str:
             print('  note: terminal merge observation UNKNOWN (' + type(error).__name__ + ')',
                   file=sys.stderr)
     return pe.pr_state(ev, info) or ""
+
+
+def _drain_event_held(a, pe, ev, info) -> str:
+    """Why this triage/fix event's job must not launch now, or "" (aegis-87h).
+
+    Same outage rule as _drain_event_pr_stale: an unreadable forge or tracker
+    read is noted loudly and that part of the check is skipped (an outage must
+    not settle live events; the launch cap still bounds the cost). The live-job
+    check is local and always runs."""
+    from . import ephemeral as eph
+    if info.get("auto_merge"):
+        return pe.held(ev, info, [], [], None) or ""
+    comments = []
+    if info:                       # the PR itself was readable
+        from . import pr_preflight
+        from .pr_drain_budget import Exhausted
+        # A later page can grant or withdraw approval. Let REST exhaustion
+        # reach the drain before it records a hold or a launch attempt.
+        total = info.get("comments")
+        try:
+            comments = pr_preflight.pages(
+                _lifecycle_api(ev), f"repos/{ev['repo']}/issues/{ev['pr']}/comments",
+                maximum=max(3200, total + 1) if isinstance(total, int) else 3200)
+        except pr_preflight.Refused as error:
+            raise Exhausted(f"verdict comments incomplete: {error}") from error
+        except (RuntimeError, ValueError, OSError) as error:
+            print(f"  note: {ev['repo']}#{ev['pr']} verdict comments unreadable ({error}); "
+                  "approval hold not checked", file=sys.stderr)
+    claim = None
+    try:
+        found = _tracker(a).get(ev["item"])
+        assignee = getattr(found, "assignee", None)
+        is_crew = False
+        if isinstance(assignee, str) and assignee and not eph.is_ephemeral_name(assignee):
+            try:
+                _registry(a).get(assignee)
+                is_crew = True
+            except LookupError:
+                is_crew = False     # a human or retired name: not a crew claim
+        claim = (getattr(found, "status", None), assignee, is_crew)
+    except Exception as error:  # noqa: BLE001 - any tracker failure leaves the claim unread
+        print(f"  note: {ev['item']} claim unreadable ({type(error).__name__}); "
+              "crew-claim hold not checked", file=sys.stderr)
+    return pe.held(ev, info, comments, eph.live(a.root), claim) or ""
 
 
 def _drain_event_launch_failed(a, pe, ev, label, made, why, counts) -> bool:

@@ -94,13 +94,13 @@ def test_review_and_merge_need_a_pr_and_jobs_are_closed():
     eph.validate(eph.Request(job="review", item="it-1", repo="o/n", pr=3))
 
 
-def test_reviews_default_to_codex_and_the_rest_to_claude():
+def test_lifecycle_jobs_default_to_codex_unless_overridden():
     p = _policy()
-    assert eph.harness_for(eph.Request("review", "i"), p) == "codex"
-    assert eph.harness_for(eph.Request("merge", "i"), p) == "claude"
+    for job in ("review", "merge", "triage", "task"):
+        assert eph.harness_for(eph.Request(job, "i"), p) == "codex"
     assert eph.harness_for(eph.Request("review", "i", harness="claude"), p) == "claude"
     assert eph.harness_for(eph.Request("task", "i"),
-                           _policy(harness_by_job={"task": "codex"})) == "codex"
+                           _policy(harness_by_job={"task": "claude"})) == "claude"
 
 
 def test_administrator_and_opt_in_verified_authority():
@@ -694,7 +694,12 @@ def store(tmp_path, monkeypatch):
         return behaviour["rc"]
     panes.behaviour = behaviour
     monkeypatch.setattr(cli, "_launch", fake_launch)
-    monkeypatch.setattr(cli, "_runtime", lambda a, p: None)
+
+    class Runtime:
+        def settings_path(self, card):
+            return root / "config.toml"
+
+    monkeypatch.setattr(cli, "_runtime", lambda a, p: Runtime())
     monkeypatch.delenv("SHANTY_AGENT", raising=False)
     monkeypatch.setenv("GT_ROOT", str(tmp_path / "gt"))
     return root, panes, launched
@@ -710,7 +715,7 @@ def test_spawn_launches_a_supervised_card_then_queues_over_cap(store, capsys):
     (rec,) = eph.records(root)
     card = json.loads((root / "crew" / f"{rec['name']}.json").read_text())
     assert card["reports_to"] == "boss" and card["roles"] == ["worker", "first"]
-    assert card["dangerous"] is False and card["harness"] == "claude"
+    assert card["dangerous"] is False and card["harness"] == "codex"
     assert launched[0].name == rec["name"]
     assert Path(rec["workspace"]).is_dir()
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
@@ -731,7 +736,7 @@ def test_spawn_puts_the_configured_model_on_the_job_card_and_its_launch(store):
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text()
                     + "[ephemeral.model_by_harness]\nclaude = \"claude-opus-5-5\"\n")
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--harness", "claude", "--repo", "o/n", "--item", "it-1") == cli.OK
     (rec,) = eph.records(root)
     assert rec["model"] == "claude-opus-5-5"
     card_json = json.loads((root / "crew" / f"{rec['name']}.json").read_text())
@@ -748,7 +753,7 @@ def test_spawn_without_a_configured_job_model_declares_none(store):
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text()
                     + "[ephemeral.model_by_harness]\ncodex = \"gpt-5.5\"\n")
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--harness", "claude", "--repo", "o/n", "--item", "it-1") == cli.OK
     (rec,) = eph.records(root)
     assert rec["model"] is None and launched[0].model is None
     assert "model" not in json.loads((root / "crew" / f"{rec['name']}.json").read_text())
@@ -2656,7 +2661,7 @@ def test_with_shares_configured_the_under_share_track_drains_first(tmp_path):
 
 def test_list_shows_harness_and_track_on_tickets_and_live_jobs(store, capsys):
     root, _panes, launched = store
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1", "--track", "ops") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1", "--harness", "claude", "--track", "ops") == cli.OK
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2",
                "--harness", "codex", "--track", "backlog") == cli.OK
     capsys.readouterr()

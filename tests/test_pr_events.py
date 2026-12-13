@@ -195,7 +195,7 @@ def test_private_job_item_fallback(store, tmp_path, monkeypatch, item, record_it
         eph.write(root, dict(name="eph-task-123abc", item=record_item, state=eph.DONE))
     info = dict(state="open", body="Public change without a tracker marker",
                 head=dict(ref=branch, sha=HEAD))
-    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    monkeypatch.setattr(cli, "_gh_json", lambda path: [] if "/comments?" in path else info)
     events = _write(tmp_path / "ev.jsonl", _ev(item=item))
     assert _st(root, "--drain-events", str(events)) == (cli.OK if want else cli.CANNOT_TELL)
     jobs = [r for r in eph.records(root) if r.get("state") != eph.DONE]
@@ -208,7 +208,7 @@ def test_a_job_that_worked_the_pr_names_its_item_without_a_wt_branch(store, tmp_
     eph.write(root, dict(name="eph-task-0c2dda", item="it-9", repo="o/n", pr=7,
                          state=eph.DONE, spawned_at=1.0))
     info = dict(state="open", body="no marker", head=dict(ref="crew/fix", sha=HEAD))
-    monkeypatch.setattr(cli, "_gh_json", lambda path: info)
+    monkeypatch.setattr(cli, "_gh_json", lambda path: [] if "/comments?" in path else info)
     events = _write(tmp_path / "ev.jsonl", _ev(item=None, reason="ci-red"))
     assert _st(root, "--drain-events", str(events)) == cli.OK
     assert [r["item"] for r in eph.records(root) if r.get("state") != eph.DONE] == ["it-9"]
@@ -499,6 +499,8 @@ def _forge(monkeypatch, **info):
 
     def gh(*args):
         seen.append(args[0])
+        if "/comments?" in args[0]:
+            return []
         return {"state": "open", "merged": False, "head": {"sha": HEAD}, **info}
     monkeypatch.setattr(cli, "_gh_json", gh)
     return seen
@@ -1056,7 +1058,11 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
     from shantytown import ci_red_notify
     root, _, _ = store
     calls = []
-    monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: lambda path: {'state': 'open', 'head': {'sha': HEAD}})
+    def read(path):
+
+        return [] if '/comments?' in path else {'state': 'open', 'head': {'sha': HEAD}}
+
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: read)
     monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(kwargs['before_spawn']))
     if enabled:
         monkeypatch.setenv('SHANTY_CI_RED_NOTIFY', 'true')
@@ -1534,3 +1540,143 @@ def test_hand_spawn_has_no_chase_attribution(store, monkeypatch):
     assert len(launched) == 1
     assert "source" not in job and "source" not in (job.get("recruit") or {})
     assert not job.get("request_id")
+
+
+# --- aegis-87h: no triage/fix job on an armed, approved or held PR ----------
+
+from types import SimpleNamespace
+
+
+def _verdict(kind, head, assoc="MEMBER", at="2026-12-13T12:00:00Z"):
+    return {"author_association": assoc, "created_at": at, "body": f"{kind} at head {head}\n\nbody"}
+
+
+def _forge_and_tracker(monkeypatch, *, auto_merge=None, comments=(), status="open",
+                       assignee=None, crew=("ian",)):
+    reads = []
+    def api(ev):
+        def gh(path):
+            reads.append(path)
+            repo, pr = ev.get("repo"), ev.get("pr")    # also called with {"forge": ...}
+            if repo and path.startswith(f"repos/{repo}/issues/{pr}/comments"):
+                return list(comments)
+            if repo and path == f"repos/{repo}/pulls/{pr}":
+                return {"state": "open", "head": {"sha": ev["head"]}, "auto_merge": auto_merge}
+            raise RuntimeError("offline fixture")          # every other read, as the store
+        return gh
+    monkeypatch.setattr(cli, "_lifecycle_api", api)
+    monkeypatch.setattr(cli, "_tracker", lambda a: SimpleNamespace(
+        get=lambda item: SimpleNamespace(status=status, assignee=assignee)))
+    def get(name):
+        if name not in crew:
+            raise LookupError(name)
+        return SimpleNamespace(name=name)
+    monkeypatch.setattr(cli, "_registry", lambda a: SimpleNamespace(get=get))
+    return reads
+
+
+# GitHub ci-red triage comes only from fresh discovery (tests/test_pr_triage.py
+# covers it there); the stream's task events take this path.
+@pytest.mark.parametrize("job,reason", [("task", None)])
+@pytest.mark.parametrize("hold", ["armed", "approved", "crew-claim"])
+def test_a_held_pr_launches_no_triage_or_fix_job(store, tmp_path, monkeypatch, capsys, job, reason, hold):
+    root, _panes, launched = store
+    _forge_and_tracker(monkeypatch,
+                       auto_merge={"merge_method": "squash"} if hold == "armed" else None,
+                       comments=[_verdict("APPROVE", HEAD)] if hold == "approved" else [],
+                       status="in_progress" if hold == "crew-claim" else "open",
+                       assignee="ian" if hold == "crew-claim" else None)
+    ev = _ev(job=job, reason=reason) if reason else _ev(job=job)
+    path = _write(tmp_path / "ev.jsonl", ev)
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    out = capsys.readouterr().out
+    assert launched == [] and eph.records(root) == [] and eph.tickets(root) == []
+    (row,) = pe.settled(root).values()
+    assert row["outcome"] == "held"
+    assert {"armed": "armed for auto-merge", "approved": "trusted APPROVE at head",
+            "crew-claim": "in progress under ian"}[hold] in row["detail"]
+    assert "held 1" in out and f"no {job} job launched" in out
+    # Settled for this head: the next drain does not relaunch or re-read it.
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert launched == [] and "already settled 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("comments,assignee", [
+    ([_verdict("APPROVE", HEAD, assoc="CONTRIBUTOR")], None),          # untrusted
+    ([_verdict("APPROVE", NEWER)], None),                              # another head
+    ([_verdict("APPROVE", HEAD), _verdict("REQUEST CHANGES", HEAD)], None),   # withdrawn
+    ([], "a-human"),                                                   # not a crew claim
+], ids=["untrusted", "other-head", "withdrawn", "non-crew-claim"])
+def test_no_hold_still_launches(store, tmp_path, monkeypatch, comments, assignee):
+    root, _panes, launched = store
+    _forge_and_tracker(monkeypatch, comments=comments, status="in_progress", assignee=assignee)
+    path = _write(tmp_path / "ev.jsonl", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1
+    (row,) = pe.settled(root).values()
+    assert row["outcome"] == "admitted"
+
+
+def test_a_live_job_on_the_item_keeps_the_event_pending_not_settled(store, tmp_path, monkeypatch, capsys):
+    """A live job ends, so this hold is transient: re-offered, as aegis-bmu3."""
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge_and_tracker(monkeypatch)
+    path = tmp_path / "ev.jsonl"
+    _write(path, _ev(pr=7))
+    assert _st(root, "--drain-events", str(path)) == cli.OK          # job on PR 7 is live
+    _write(path, _ev(pr=7), _ev(pr=8))
+    capsys.readouterr()
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert len(launched) == 1
+    assert "held by live job" in capsys.readouterr().err
+    assert 8 not in {r["pr"] for r in pe.settled(root).values() if r.get("outcome") != "refused"}
+
+
+def test_a_review_is_never_held(store, tmp_path, monkeypatch):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, 'disarm', lambda *a, **k: ('unarmed', 'verified'))
+    monkeypatch.setitem(eph.DEFAULT_HARNESS, "review", "claude")   # fixture has no codex
+    root, _panes, launched = store
+    reads = _forge_and_tracker(monkeypatch, comments=[_verdict("APPROVE", HEAD)],
+                               status="in_progress", assignee="ian")
+    path = _write(tmp_path / "ev.jsonl", _ev(job="review"))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1
+    assert not [p for p in reads if "/comments" in p]
+
+
+def test_approved_at_head_reads_only_the_first_line_of_trusted_comments():
+    assert pe.approved_at_head([{"author_association": "OWNER", "created_at": "t",
+                                 "body": "quoting: APPROVE at head " + HEAD}], HEAD) is None
+    assert pe.approved_at_head([_verdict("APPROVE", HEAD, assoc="COLLABORATOR")], HEAD)
+    assert pe.approved_at_head("not a list", HEAD) is None
+
+
+@pytest.mark.parametrize("body", ["\n    APPROVE at head " + HEAD, "APPROVE at head " + HEAD + "?"])
+def test_only_complete_first_line_verdict_holds(body):
+    assert pe.approved_at_head([{"author_association": "OWNER", "body": body}], HEAD) is None
+
+
+def test_invalid_comment_page_defers_even_without_rest_limit(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    _forge_and_tracker(monkeypatch, comments=[{}] * 101)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert not launched and not pe.attempted(root) and not pe.settled(root)
+
+
+@pytest.mark.parametrize("body", [
+    "  APPROVE at head " + HEAD,                    # indented first line
+    "> APPROVE at head " + HEAD,                    # quoted
+    "APPROVE at head " + HEAD + " (pending CI)",    # trailing text
+    "APPROVE at head " + HEAD + " ",                # trailing space
+], ids=["indented", "quoted", "trailing-text", "trailing-space"])
+def test_a_verdict_line_is_read_untrimmed(body):
+    assert pe.approved_at_head([{"author_association": "MEMBER", "body": body}], HEAD) is None
+
+
+def test_a_crlf_verdict_line_still_counts():
+    row = {"author_association": "MEMBER", "created_at": "t",
+           "body": "APPROVE at head " + HEAD + "\r\n\r\nno findings"}
+    assert pe.approved_at_head([row], HEAD) == "t"
