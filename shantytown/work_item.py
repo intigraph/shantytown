@@ -251,7 +251,9 @@ def _command(args, tracker):
             item = read_item(tracker, args.item)
         else:
             item = exact(tracker, args.item)
-        return asdict(item)
+        result = asdict(item)
+        result.pop("assignee_missing", None)
+        return result
     # Mutation preconditions and read-backs retain the full SDK read.
     item = exact(tracker, args.item)
     if args.item_action == "comment":
@@ -407,8 +409,15 @@ def _command(args, tracker):
         tracker.update(item.id, **options, **fields)
         phase("READBACK")
         after = exact(tracker, item.id)
-        if any(getattr(after, key, None) != value for key, value in fields.items()):
-            raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
+        for key, value in fields.items():
+            actual = getattr(after, key, object())
+            # Native readers represent an explicitly cleared owner as null.
+            # Missing evidence and other falsey values must still fail readback.
+            if (key == "assignee" and value == "" and actual is None
+                    and not getattr(after, "assignee_missing", False)):
+                continue
+            if actual != value:
+                raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:

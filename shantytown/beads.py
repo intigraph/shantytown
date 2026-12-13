@@ -294,6 +294,7 @@ class BeadsTracker:
             description=(None if "description" not in d else
                          "" if d["description"] is None else d["description"]),
             assignee=d.get("assignee"),
+            assignee_missing="assignee" not in d,
             # bd's own numbering, 0 = highest. _priority never invents one: a
             # bead with no priority arrives as None so a governed dispatch can
             # say "nobody stated how important this is" instead of guessing.
