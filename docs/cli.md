@@ -132,7 +132,8 @@ st fleet                      the whole crew
                               SURVIVAL band — which agents a usage throttle spares.
   init                        scaffold a NEW deployment (wizard): store, cards, hooks, config
   hold gaming [--clear|--status]
-                              defer heavy builds during gaming by default
+                              defer heavy builds during gaming by default;
+                              --launch-status / --builds-status split the exit code
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing

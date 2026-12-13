@@ -208,7 +208,13 @@ an agent cannot decide the game is over.
 
 `st fleet hold gaming --status` is a read-only gate for local build/reindex wrappers:
 exit 1 means defer, 0 means clear/off, and 2 means unknown. Never interpret 2 as
-proof of absence. `--probe --metrics <path.prom>` writes an atomic textfile for
+proof of absence. Two narrower reads share those exit codes.
+`--builds-status` is the builds-held gate (heavy local builds, CI build pools).
+It answers exactly what `--status` answers. `--launch-status` is the
+launch/deploy-hold gate. It exits 1 only while a full-effect hold holds
+launches, so a deploy is not deferred by a builds-only hold such as media
+playback. `--status` keeps its aggregate exit code until consumers migrate.
+Deploys should read `--launch-status` and build pools `--builds-status`. `--probe --metrics <path.prom>` writes an atomic textfile for
 Prometheus, including hold state, probe freshness and session start. The probe
 and tend both retry coordinator advisory delivery until accepted, then dedupe
 repeats. Initial clear does not send a spurious session-ended notification.
