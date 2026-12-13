@@ -207,7 +207,8 @@ def _observe(root, result, now, outcome, log, candidates=None):
             totals = state.setdefault("totals", {})
             totals[outcome] = totals.get(outcome, 0) + 1
             # A slow tracker read can finish after a newer fill.
-            if now >= state.get("at", 0):
+            # Full and held attempts count, but neither observed tracker readiness.
+            if outcome not in ("full", "held") and now >= state.get("at", 0):
                 state.update(at=now, candidates=candidates, skipped=result.skipped)
             write_json_atomic(eph.ledger_dir(root) / "recruit.json", state)
     except (OSError, ValueError, TypeError, AttributeError) as error:

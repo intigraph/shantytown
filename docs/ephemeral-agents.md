@@ -628,14 +628,15 @@ ledger and `st_eph_pool_target` from the current size and reserve.
 `st_eph_pool_enabled` is zero when paused, draining or recruitment is disabled.
 The last ranked fill supplies `st_eph_pool_ready_candidates` before the pick
 limit and admission, `st_eph_pool_ready_timestamp_seconds` and
-`st_eph_pool_skipped{reason}`. A skipped or failed ready read omits these
-samples. The exporter never queries the tracker. Check observation age before
+`st_eph_pool_skipped{reason}`. A full queue or disk hold preserves these
+samples with their original timestamp. A failed ready read clears them.
+The exporter never queries the tracker. Check observation age before
 interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
 attempts by outcome (full, held, unknown, queued, refused or empty).
 
 The example Prometheus rule in `examples/alerts/ephemeral-pool.yml` fires after
 30 minutes with live jobs more than two below target while recruitment is
-enabled and the last fill found eligible work. It ignores ready observations
+enabled and the last ready read found eligible work. It ignores ready observations
 older than one hour. Missing or stale observations cannot prove a healthy
 interval. Run `promtool test rules examples/alerts/ephemeral-pool.test.yml`
 to check the threshold and recovery before installing the rule.
