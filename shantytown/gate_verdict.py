@@ -584,6 +584,42 @@ def gates_query(pr: str, head: str, graph: str) -> str:
             + f"FILTER(?t IN ({classes})) }} }}")
 
 
+#: More heads than this with verdict records cannot be read as one history.
+HISTORY_HEADS = 32
+
+
+def heads_query(pr: str, graph: str) -> str:
+    """Every head that has a verdict record about the PR."""
+    classes = ", ".join("<" + iri + ">" for iri in (*aliases("GateApproval"), *aliases("Decision")))
+    return (f"SELECT DISTINCT ?head WHERE {{ GRAPH <{_graph(graph)}> {{ "
+            f"?v a ?t ; <{ontology_base()}aboutGitHubEntity> <{pr}> . "
+            + pattern("?v", "commitSha", "?head")
+            + f"FILTER(?t IN ({classes})) }} }} LIMIT {HISTORY_HEADS + 1}")
+
+
+def history(quipu, *, repo: str, pr: int, node_id: str, graph: str, signers: dict,
+            current: str | None = None, current_state: dict | None = None) -> list[dict]:
+    """Each counted verdict on the PR at ANY head: {verdict, head, at, by}.
+
+    Every head is read through approval(), so the rules for trust, vetoes and
+    the author agent are the same as for the current head; `current_state`, the
+    caller's approval() of `current`, is reused rather than verified twice.
+    Raises VerdictError when the heads cannot be listed completely."""
+    heads = sorted({_cell(r, "head") for r in quipu.query(heads_query(pr_iri(node_id), graph))} - {None})
+    if len(heads) > HISTORY_HEADS:
+        raise VerdictError(f"more than {HISTORY_HEADS} heads carry verdicts; history is unproved")
+    rows = []
+    for head in heads:
+        if not _SHA.fullmatch(head):
+            continue
+        state = (current_state if head == current and current_state is not None else
+                 approval(quipu, repo=repo, pr=pr, node_id=node_id, head=head, graph=graph,
+                          signers=signers))
+        for word in (*state["approvals"], *state["blocking"]):
+            rows.append({"verdict": word["verdict"], "head": head, "at": word["at"], "by": word["by"]})
+    return rows
+
+
 def verdicts_query(gates: list[str], graph: str) -> str:
     values = " ".join(json.dumps(g) for g in gates)
     return (f"SELECT (STR(?ver) AS ?verdict) ?target ?verifier ?sig WHERE {{ VALUES ?target {{ {values} }} "

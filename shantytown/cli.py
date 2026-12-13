@@ -4287,13 +4287,23 @@ def _spawn_verdict_approval(a, repo, pr, node_id, head, *, quipu=None) -> dict |
     policy, _cfg = _spawn_verdict_policy(a)
     if not policy.verdict_graph or not node_id:
         return None
+    quipu = quipu or _spawn_quipu(a)
+    signers = gv.trusted_signers()
     try:
-        return gv.approval(quipu or _spawn_quipu(a), repo=repo, pr=pr, node_id=node_id,
-                           head=head, graph=policy.verdict_graph,
-                           signers=gv.trusted_signers())
+        state = gv.approval(quipu, repo=repo, pr=pr, node_id=node_id,
+                            head=head, graph=policy.verdict_graph, signers=signers)
     except gv.VerdictError as exc:
         print(f"  verdict source unreadable ({exc}); counts as no approval", file=sys.stderr)
         return None
+    # A signed REQUEST CHANGES on an older head still stands.
+    try:
+        state["history"] = gv.history(quipu, repo=repo, pr=pr, node_id=node_id,
+                                      graph=policy.verdict_graph, signers=signers,
+                                      current=head, current_state=state)
+    except gv.VerdictError as exc:
+        print(f"  verdict history unreadable ({exc}); counts as no approval", file=sys.stderr)
+        return None
+    return state
 
 
 def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None, now=None):
@@ -4663,6 +4673,7 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
     head = a.head or ""
     info = gh(f"repos/{repo}/pulls/{pr}")
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    comments = eph.pr_comments(gh, repo, pr)
     sha = (info.get("head") or {}).get("sha") or ""
     checks = (gh(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
               if sha else [])
@@ -4684,7 +4695,8 @@ def _spawn_merge_locked(a, me, *, gh=_gh_json, run=None, quipu=None, review_read
             raise eph.Refused("the PR base moved while reading release files")
     why = eph.merge_gate(rec, head, info, reviews, checks, verdict,
                              review_mode=_spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh),
-                             release_files=release_files, release_bots=cfg.ephemeral.release_bots)
+                             release_files=release_files, release_bots=cfg.ephemeral.release_bots,
+                             comments=comments)
     eph.record_merge_gate_decision(a.root, me, why, repo, pr, head)
     if why:
         raise eph.Refused(why)
