@@ -1096,8 +1096,10 @@ def session_start_hooks(root=None) -> list[dict]:
     caller keep working unchanged; passing it is what lets the brief find a
     store that is not under the agent's cwd.
     """
+    pins = {"type": "command", "timeout": 5,
+            "command": f"{_hook_interpreter()} -m shantytown.bobbin_session_pins"}
     return [{"hooks": [_resume_brief_cmd(root), _session_anchor_cmd(root),
-                       _query_first_cmd(), _yupana_brief_cmd()]}]
+                       _query_first_cmd(), _yupana_brief_cmd(), pins]}]
 
 
 # THE MATCHER, once. Both harnesses emit it and both readers look for it, so a
@@ -1454,6 +1456,10 @@ def _settings_env(role: str, root=None) -> dict:
             else os.environ.get(key)
         if val:
             env[key] = val
+    # Bobbin's memory reader does not consult QUIPU_SERVER. Both harnesses
+    # must follow the same deployment selection, including graph moves.
+    if "QUIPU_SERVER" in env:
+        env["BOBBIN_QUIPU_REMOTE"] = env["QUIPU_SERVER"]
     env.update(_dp_metrics_env(root))
     return env
 
@@ -1494,7 +1500,7 @@ def apply_carried_env(merged: dict, emitted: dict) -> dict:
     if not isinstance(env, dict):
         return merged
     still_emitted = emitted.get("env") if isinstance(emitted.get("env"), dict) else {}
-    for key in _CARRIED_ENV:
+    for key in (*_CARRIED_ENV, "BOBBIN_QUIPU_REMOTE"):
         if key not in still_emitted:
             env.pop(key, None)
     return merged
