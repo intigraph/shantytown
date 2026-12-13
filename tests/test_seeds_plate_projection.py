@@ -1265,3 +1265,40 @@ def test_duplicate_json_keys_do_not_authorize_readiness(monkeypatch):
                  '{"version":1,"blockers":{},"managed_status":false,"generation":1,"generation":0,"events":[]}')]
     monkeypatch.setattr(seeds_plate, '_query', lambda *a: answer(wire))
     assert seeds_plate.unblocked_ids(PROOF, [dict(id='test-dup', status='in_progress')]) == set()
+
+
+@pytest.mark.parametrize("versions,expected", [([17], 17), ([], None), ([True], None),
+                                               ([17, 18], None)])
+def test_crew_anchor_publishes_roster_revision_without_show(tmp_path, monkeypatch, versions, expected):
+    from shantytown import cli, plate_publish
+    from shantytown.tmux import NullPanes
+
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew/worker.json").write_text(json.dumps({"role": "worker"}))
+    tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
+    monkeypatch.setattr(cli, "_tracker", lambda *a, **kw: tracker)
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **kw: NullPanes())
+    monkeypatch.setattr(tracker, "prove_store", lambda: PROOF)
+    monkeypatch.setattr(tracker, "_bd", lambda *a: pytest.fail("unexpected SDK read"))
+    monkeypatch.setattr(tracker, "directive_rows", lambda rows: rows)
+    monkeypatch.setattr(seeds_plate, "external_blocked_ids", lambda *a, **kw: set())
+    calls = []
+
+    def query(proof, query, timeout):
+        calls.append(query)
+        subject = dict(subject=seeds_plate.SEEDS + "item/test-held", graph=G)
+        if len(calls) == 1:
+            return answer([subject])
+        rows = fields()
+        predicate = seeds_plate.SCHEMA + "version"
+        if predicate in query:
+            rows.extend(dict(subject, predicate=predicate, value=v) for v in versions)
+        return answer(rows)
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    assert cli.main(["--root", str(tmp_path), "--backend", "seeds",
+                     "anchor", "worker", "--json"]) == 0
+    assert len(calls) == 2
+    data = json.loads(plate_publish.plate_path(tmp_path, "worker").read_text())
+    assert (data["item"], data["source"], data["revision"], data["tx"]) == (
+        "test-held", "anchor", expected, None)
