@@ -90,3 +90,18 @@ desirepath_repo = "example/signal"
     assert doctor._install_steps(spec, None) == ("go install github.com/example/signal/cmd/dp@latest",)
     with pytest.raises(pr_auto_merge.eph.Refused):
         pr_auto_merge.quipu_ci_authority("example/graph", 1, "", {}, None)
+
+
+def test_mixed_case_operator_labels_keep_human_work_out_of_dispatch(tmp_path, monkeypatch):
+    from shantytown import ask_visibility, inbox, operator_policy
+
+    policy = _load(tmp_path, '[operator]\nneeds_label = "Needs-Review"\ndecision_label = "Pending-Choice"\n').operator
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
+    for label in ("Pending-Choice", "pending-choice", "PENDING-CHOICE"):
+        assert inbox.is_decision([label])
+        assert ask_visibility.is_ask({"labels": [label]})
+    for label in ("Needs-Review", "needs-review", "NEEDS-REVIEW"):
+        assert inbox.is_unfeedable("Choose", [label])
+        assert ask_visibility.is_ask({"labels": [label]})
+    assert not inbox.is_decision(["pending-choice-extra"])
+    assert not inbox.is_unfeedable("Choose", ["needs-review-extra"])

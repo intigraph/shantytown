@@ -175,3 +175,15 @@ def test_invalid_deferral_evidence_stops_order_before_return_or_claim(fields):
         return [dict(candidates[0], sampled_at=params["now"], **fields)]
     with pytest.raises(ValueError):
         ordered(None, candidates, owner="ada", board="urn:board", reader=reader, now=NOW)
+
+
+def test_selected_root_supplies_directive_label(tmp_path, monkeypatch):
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, "current", lambda root=None:
+                        config.OperatorPolicy(name="avery") if root == tmp_path else config.OperatorPolicy())
+
+    def reader(root, name, params, **bounds):
+        assert params["directive_label"] == "avery-directive"
+        return [dict(item("a"), sampled_at=params["now"], deferral_observation="UNKNOWN")]
+
+    ordered(tmp_path, [item("a")], owner="ada", board="urn:board", reader=reader, now=NOW)

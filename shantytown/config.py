@@ -318,11 +318,11 @@ class OperatorPolicy:
 
     @property
     def needs_label(self) -> str:
-        return self.ask_labels_override[0] if self.ask_labels_override else f"needs-{self.name}"
+        return self.ask_labels_override[0].lower() if self.ask_labels_override else f"needs-{self.name}"
 
     @property
     def decision_label(self) -> str:
-        return self.ask_labels_override[1] if self.ask_labels_override else f"decision-{self.name}"
+        return self.ask_labels_override[1].lower() if self.ask_labels_override else f"decision-{self.name}"
 
     @property
     def blocked_label(self) -> str:

@@ -69,7 +69,7 @@ def ordered(root, candidates, *, owner, board, reader=None, now=None):
         raise ValueError("pickup clock lacks timezone")
     from . import operator_policy
     params = {"board": board, "owner": owner,
-              "directive_label": operator_policy.current().directive_label,
+              "directive_label": operator_policy.current(root).directive_label,
               "now": now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")}
     # Fixed indexed parameters, not interpolated SPARQL or arbitrary query text.
     params.update({f"id{i:02}": ident for i, ident in enumerate(sorted(by_id))})

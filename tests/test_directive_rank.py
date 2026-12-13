@@ -115,3 +115,31 @@ def test_flat_parent_index_carries_label_ancestry_outside_candidate_rows():
     links['epic'] = {'label:operator-directive'}
     links.parents['child'] = {'epic'}
     assert annotate([{'id': 'child'}], links)[0]['directive_links'] == ['label:operator-directive via epic']
+
+
+def test_selected_root_drives_query_response_and_local_labels(tmp_path, monkeypatch):
+    import json
+    from shantytown import _deadline_http, config, operator_policy, quipu
+    from shantytown.directive_rank import read_links
+
+    policy = config.OperatorPolicy(name="avery", vocabulary_aliases=("https://old.example/ns#",))
+    monkeypatch.setattr(operator_policy, "current",
+                        lambda root=None: policy if root == tmp_path else config.OperatorPolicy())
+    onto = "https://example.invalid/ontology/"
+    monkeypatch.setattr(quipu, "resolve_onto", lambda **kw: onto)
+    monkeypatch.setattr(quipu, "resolve_server", lambda **kw: "https://example.invalid")
+    queries = []
+
+    def post(url, body, headers, **budgets):
+        queries.append(json.loads(body)["query"])
+        rows = [{"directive": onto + "avery-directive-one", "target": onto + "a"},
+                {"directive": "label:avery-directive", "target": onto + "b"}]
+        return json.dumps({"rows": rows, "count": len(rows), "truncated": False})
+
+    monkeypatch.setattr(_deadline_http, "post", post)
+    rows = [{"id": "a"}, {"id": "b"}, {"id": "c", "labels": ["avery-directive"]}]
+    marked = load(tmp_path, rows, reader=read_links)
+    assert "https://old.example/ns#Directive" in queries[0]
+    assert "avery-directive-" in queries[0]
+    assert [row["directive_links"] for row in marked] == [
+        ["avery-directive-one"], ["label:avery-directive"], ["label:avery-directive"]]

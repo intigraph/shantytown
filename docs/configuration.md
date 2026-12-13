@@ -243,7 +243,8 @@ existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 ## The operator (`[operator]`)
 
 Set `name` to the operator handle. Omit the display name and label overrides
-to derive them from the handle. Map previous repository slugs to the configured
+to derive them from the handle. ASK and dispatch checks compare operator labels
+case-insensitively. Map previous repository slugs to the configured
 canonical slug in `repository_aliases` to keep CI protection after a transfer.
 
 ```toml
@@ -266,7 +267,7 @@ stored facts are never rewritten. With none configured, only the canonical
 namespace is read.
 
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
-the `directive_label` parameter. Reload the stored queries before installing a
+the `directive_label` parameter from the selected root’s operator policy. Reload the stored queries before installing a
 shantytown that passes it.
 
 Two release identities are repository settings, not source:
