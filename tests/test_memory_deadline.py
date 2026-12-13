@@ -58,22 +58,34 @@ def test_on_time_positive_control(tmp_path):
     assert deadline._supervise(command, b'{}', seconds=1) == {'status': 'accepted'}
 
 
-def test_timeout_retains_durable_evidence_no_second_invocation(tmp_path):
+def test_timeout_retains_durable_evidence_no_second_invocation(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+
     evidence = tmp_path / 'accepted-intent'
-    command = worker(tmp_path, f'''import os, time
+    command = worker(tmp_path, f'''import os
 with open({str(evidence)!r}, 'xb') as stream:
     stream.write(b'committed-before-lost-reply')
     stream.flush()
     os.fsync(stream.fileno())
-time.sleep(20)
 ''')
-    before = time.monotonic()
+
+    # Inject reply loss only after the real worker commits and exits. Racing
+    # startup and fsync against 200 ms also tested the host's kill/reap
+    # latency. The one- and two-second budget tests exercise real timeouts.
+    class LostReply(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            assert timeout is not None and timeout > 0
+            super().communicate(input)
+            assert self.returncode == 0
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    launch = Mock(wraps=LostReply)
+    monkeypatch.setattr(deadline.subprocess, 'Popen', launch)
     with pytest.raises(Unproven, match='outcome unknown'):
-        deadline._supervise(command, b'{}', seconds=0.2)
-    elapsed = time.monotonic() - before
-    assert 0.18 <= elapsed < 1, elapsed
+        deadline._supervise(command, b'{}')
+    launch.assert_called_once()
     assert evidence.read_bytes() == b'committed-before-lost-reply'
-    # The exclusive file would reject a hidden second worker; metadata remains.
     assert set(tmp_path.iterdir()) == {tmp_path / 'worker.py', evidence}
 
 
