@@ -2,8 +2,7 @@
 
 `CrewLane` describes a crew execution lane owning workstreams. It is separate
 from the Seeds `now/next/later` field, governor harness lanes and agent trait
-axes. This is the P1 source proposal for aegis-if9v.1; it does not install a CLI,
-register a live stored query or claim that live lane records exist.
+axes. It does not register a live stored query or claim that live lane records exist.
 
 The persistent vocabulary and `CrewLaneShape` are in
 `knowledge/crew-lane.shapes.ttl`. The stored query source is
@@ -40,21 +39,40 @@ All records link through `prov:wasDerivedFrom` to operator message
 `om-20261202T052808Z-d7db7a99ff9659e9`. This source reference does not substitute
 for the governed episode's session, work-item link and transaction provenance.
 
+## Enforcement: Core shape, one writer, consumer re-check
+
+Quipu refuses SHACL-SPARQL at registry load ("unsupported SHACL-SPARQL"), so a
+shape carrying `sh:sparql` can never be installed. Ruling (dearing, sattler
+concurring, 2026-12-13, aegis-if9v.1 option A): the invariants are enforced by
+three parts together, none of them sufficient alone.
+
+1. **Core shape.** `CrewLaneShape` uses only Core constraints. It requires each
+   field exactly once, the selector `^lane:[a-z0-9][a-z0-9-]*$`, and the lane IRI
+   form `a:crew-lane-<slug>`.
+2. **Selector uniqueness by identity.** `shantytown.crew_lanes` mints the lane
+   IRI from the normalized selector (`lane:ops` -> `a:crew-lane-ops`), so two
+   records with one selector are the same node. An identical restatement writes
+   nothing; a conflicting one is refused.
+3. **One serialized writer.** `python -m shantytown.crew_lanes write <spec.json>
+   --task <id>` is the only sanctioned write path. Under one host lock it reads
+   every existing lane, merges the proposal, validates the WHOLE prospective
+   set (per-lane fields, one lane per selector, floors summing to at most 1.0),
+   and writes only the new lanes through the governed graph-extract Turtle
+   adapter (`--turtle - --task`). `--dry-run` prints the Turtle instead.
+4. **Consumer re-check.** Readers use `crew_lanes.read_lanes` (or
+   `python -m shantytown.crew_lanes check`). A failed, truncated or empty read,
+   a missing or repeated singleton, an IRI that does not match its selector, a
+   shared selector or floors above 1.0 is UNKNOWN, never an allocation.
+
+The initial lane spec is `knowledge/crew-lanes-initial.json`.
+
 ## Review and installation gates
 
-The placement ruling requires shape review before governed data writes. After
-review, deliver the stored query through a follow-up Gold PR using the existing
-`ansible/roles/quipu_server/files/*-query.md` pattern. Persist the shape in the
-reviewed server shape set before writing records. Confirm the server supports
-and enforces both SHACL-SPARQL constraints: selector uniqueness and the total
-share cap. Core-only validation is insufficient. Validation must see the entire
-prospective lane graph, including existing lanes, and serialize competing
-writes; validating an isolated candidate cannot enforce these invariants.
-
-Use the governed graph-extract path for the four records after review and policy
-confirmation. Search before minting their IRIs. Verify the response, transaction
-and reader work-item link, then read through `crew_lanes`: exactly four complete
-rows with directive and episode provenance. Record the transaction on
-aegis-if9v.1. Local pySHACL tests demonstrate both refusal cases against the
-complete fixture; they do not prove enforcement by the live server. Live
-registration, reviewed writes and read-back remain installation acceptance.
+Persist the Core shape in the reviewed server shape set and register
+`crew_lanes` through the existing `ansible/roles/quipu_server/files/*-query.md`
+pattern. Write the four records only through the writer, after searching before
+minting. Verify the response, transaction and reader work-item link, then read
+back through `crew_lanes` (exactly four complete rows) and `crew_lanes check`.
+Record the transaction on aegis-if9v.1. Local pySHACL and writer tests do not
+prove live server enforcement; live registration, the governed write and
+read-back remain installation acceptance.
