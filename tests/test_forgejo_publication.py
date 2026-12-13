@@ -149,7 +149,7 @@ def test_forgejo_inventory_refuses_bound_without_empty_page(monkeypatch):
 
 
 def test_forgejo_override_cannot_select_other_host(monkeypatch):
-    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://other.lan')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://other.example')
     with pytest.raises(p.Refused, match='origin host'):
         p.ForgejoAPI('git.example')
 

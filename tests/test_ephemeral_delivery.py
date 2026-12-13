@@ -600,7 +600,7 @@ def test_opencode_suggestion_stays_empty_when_gray_is_still_in_force(code):
 
 
 # -- a box still filling with the job (aegis-j550) ------------------------------
-# opencode 1.18.35 on vati renders a typed ~4KB job over 10-20s (measured with a
+# opencode 1.18.35 on alpha renders a typed ~4KB job over 10-20s (measured with a
 # throwaway pane: nothing is lost, the last line arrives late). The live b1n7
 # retry eph-task-db96a9 was refused "never showed in the composer (partial)"
 # after the 8s window while the job was still arriving.

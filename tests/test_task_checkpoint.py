@@ -301,13 +301,13 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     calls, writes, pushes = [], [], []
     visible = fault in ('base', 'changed', 'existing')
     repo = rec['repo']
-    origin = f'https://github.com/{repo}.git' if forge == 'github' else f'git@git.lan:{repo}.git'
+    origin = f'https://github.com/{repo}.git' if forge == 'github' else f'git@git.example:{repo}.git'
     if fault == 'origin':
         origin = f'https://undeclared.example/{repo}.git'
     if fault == 'repo':
         origin = origin.replace(repo, 'other/repo')
     monkeypatch.setenv('SHANTY_FORGE_URL', 'http://forge.example')
-    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.lan')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
     monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'test-token')
     info = dict(number=7, state='open', draft=True, author_association='OWNER',
                 html_url=f'https://github.com/{repo}/pull/7' if forge == 'github'

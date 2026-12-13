@@ -2988,15 +2988,15 @@ def test_disk_path_overrides_the_watched_filesystem(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr(disk_mod.shutil, "disk_usage",
                         lambda p: seen.append(str(p)) or _Usage(1, 0, 1))
-    disk_mod.read(_policy(disk_floor_gb=1, disk_path="/srv/fleet"), tmp_path)
-    assert seen == ["/srv/fleet"]
+    disk_mod.read(_policy(disk_floor_gb=1, disk_path="/srv/pool"), tmp_path)
+    assert seen == ["/srv/pool"]
 
 
 def test_config_reads_and_refuses_the_disk_floor(tmp_path):
     (tmp_path / "shantytown.toml").write_text(
-        "[ephemeral]\ndisk_floor_gb = 100\ndisk_path = \"/srv/fleet\"\n")
+        "[ephemeral]\ndisk_floor_gb = 100\ndisk_path = \"/srv/pool\"\n")
     cfg = config.load(tmp_path)
-    assert cfg.ephemeral.disk_floor_gb == 100 and cfg.ephemeral.disk_path == "/srv/fleet"
+    assert cfg.ephemeral.disk_floor_gb == 100 and cfg.ephemeral.disk_path == "/srv/pool"
     assert config.Ephemeral().disk_floor_gb == 0          # off unless configured
     for bad in ("disk_floor_gb = -1", "disk_floor_gb = true", 'disk_path = "relative/x"'):
         (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\n{bad}\n")

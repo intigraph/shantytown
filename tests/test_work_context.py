@@ -1,6 +1,6 @@
 """Exact work-item context before semantic search (aegis-ayj).
 
-Replays the kota retro: a search for the exact ID answered NO CONTEXT while the
+Replays the bravo retro: a search for the exact ID answered NO CONTEXT while the
 item had eight linked episodes. Each section is its own bounded read, so one
 failed read is UNKNOWN and never an empty answer.
 """
@@ -35,7 +35,7 @@ class Tracker:
 PROOF = SimpleNamespace(quipu_url="http://quipu.test", graph=GRAPH)
 EPISODE = {"act": ONTO + "episode_x", "when": {"datatype": "xsd:dateTime", "value": "2026-10-25T02:25:50Z"},
            "label": "arnold-edp-final-end", "who": "session s arnold task:aegis-edp",
-           "gist": "BEFORE: kota moved\nAFTER: names"}
+           "gist": "BEFORE: bravo moved\nAFTER: names"}
 
 
 def answer(rows_for):
@@ -76,7 +76,7 @@ def test_exact_reads_surface_linked_episodes_a_search_would_miss(monkeypatch, kn
     assert "EXACT CONTEXT for aegis-edp" in text
     assert "[closed] P0 Use DNS names only @arnold" in text
     assert "blocked on: aegis-spz" in text and "notes: gated on Gold main green" in text
-    assert "episodes (1):" in text and "2026-10-25T02:25:50Z arnold-edp-final-end: BEFORE: kota moved AFTER: names" in text
+    assert "episodes (1):" in text and "2026-10-25T02:25:50Z arnold-edp-final-end: BEFORE: bravo moved AFTER: names" in text
     assert "#31 2026-10-25T02:25:57Z arnold: END recap" in text
     assert "dns-names-only" in text
     assert "record: " + EPISODE["act"] in text
