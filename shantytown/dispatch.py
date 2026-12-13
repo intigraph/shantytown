@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 
 from . import stores
 from .attribution import attribute
-from .protocols import BLOCKER_KIND_LABELS, Panes, Registry, Tracker, SubmissionObserved
+from .protocols import (BLOCKER_KIND_LABELS, ExternalGateConflict, Panes, Registry,
+                        SubmissionObserved, Tracker)
 from .triage import Action, Decision, triage
 
 # Verify reads SCROLLBACK and polls briefly. Measured against a real Claude Code
@@ -1148,7 +1149,7 @@ class Dispatcher:
             gate_reason = "st work defer external: " + reason
             try:
                 previous, apply_gate = self.external_defer(item_id)
-            except ValueError as exc:
+            except ExternalGateConflict as exc:
                 raise DeferRefused(str(exc)) from exc
             except Exception as exc:
                 raise DeferUnconfirmed(f"{item_id}: external gate UNKNOWN: {exc}") from exc
@@ -1274,7 +1275,7 @@ class Dispatcher:
         # Both paths change status only after the condition is durable.
         if native_external:
             try:
-                observed = apply_gate(who, gate_reason, deadline)
+                observed = apply_gate(who, gate_reason, deadline, matches)
                 absent = missing(read(item_id), final=True, gate=observed)
             except Exception as exc:
                 raise DeferUnconfirmed(

@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from .br import BrTracker, _failure_reason
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
-from .protocols import WorkItem
+from .protocols import ExternalGateConflict, WorkItem
 from .inbox import MESSAGE_PREFIXES, is_message, is_board_message, is_unworkable
 
 #: Backends served by a br-compatible CLI. A site that asks "is this a tracker
@@ -178,10 +178,10 @@ class SdTracker(BrTracker):
         if not active:
             return None
         if len(active) != 1 or not active[0]["reason"].startswith("st work defer external: "):
-            raise ValueError("cannot replace unrelated or multiple active gates")
+            raise ExternalGateConflict("cannot replace unrelated or multiple active gates")
         return active[0]
 
-    def _defer_external(self, item_id, previous, who, reason, deadline):
+    def _defer_external(self, item_id, previous, who, reason, deadline, matches):
         """sd ungate clears all gates. Recheck ownership after staging notes."""
         def change(verb, *args):
             try:
@@ -194,8 +194,11 @@ class SdTracker(BrTracker):
                 raise RuntimeError(f"sd blockers {verb} failed (exit {result.returncode}): {cause}")
             return observed
 
-        if self._external_gate(item_id) != previous:
+        current = self._external_gate(item_id)
+        if current != previous:
             raise RuntimeError("external gate changed during deferral")
+        if matches(current):
+            return current
         if previous and change("ungate") is not None:
             raise RuntimeError("previous gate still active")
         args = [f"--who={who}", f"--reason={reason}"]

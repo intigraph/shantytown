@@ -152,3 +152,49 @@ def test_past_recheck_refused_before_notes_change(tmp_path, monkeypatch):
     with pytest.raises(DeferRefused, match="future recheck"):
         dispatcher(tmp_path, tracker).defer("item-1", "external", "wait", until="2000-01-01")
     assert not tracker.writes
+
+
+def test_repair_missing_marker_preserves_matching_gate(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    defer(tmp_path, tracker)
+    marker, = [line for line in tracker.row["notes"].splitlines()
+               if line.startswith("resume_when:")]
+    tracker.row["notes"] = tracker.row["notes"].replace(marker, "")
+    tracker.calls.clear()
+
+    assert not defer(tmp_path, tracker).noop
+    assert tracker.row["notes"].splitlines().count(marker) == 1
+    assert not any(call[0] == "blockers" for call in tracker.calls)
+    assert tracker.calls[-1][0] == "show"
+
+
+@pytest.mark.parametrize("output", ["{", "[]", "[{}, {}]"])
+def test_unreadable_gate_is_unknown_before_writes(tmp_path, monkeypatch, output):
+    tracker = native(monkeypatch)
+
+    def unreadable(item_id, *args):
+        assert args[0] == "show"
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    monkeypatch.setattr(tracker, "_bd_for", unreadable)
+    with pytest.raises(DeferUnconfirmed, match="external gate UNKNOWN"):
+        defer(tmp_path, tracker)
+    assert not tracker.writes
+
+
+def test_gate_lost_during_marker_repair_is_unconfirmed(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    defer(tmp_path, tracker)
+    tracker.row["notes"] = ""
+    tracker.calls.clear()
+    read_gate = tracker._external_gate
+
+    def lose_gate_after_staging(item_id):
+        if "resume_when:" in tracker.row["notes"]:
+            tracker.row["gates"]["gates"].clear()
+        return read_gate(item_id)
+
+    monkeypatch.setattr(tracker, "_external_gate", lose_gate_after_staging)
+    with pytest.raises(DeferUnconfirmed, match="changed during deferral"):
+        defer(tmp_path, tracker)
+    assert not any(call[0] == "blockers" for call in tracker.calls)
