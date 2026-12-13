@@ -7,7 +7,7 @@ class Fixture:
     def __init__(self, ordinary):
         self.rows = [dict(id=f'work-{i}', title='Implementation', assignee='worker',
                           status='open', priority=1) for i in range(ordinary)]
-        self.rows += [dict(id=f'ask-{i}', title='ASK Stiwi: choose', assignee='worker',
+        self.rows += [dict(id=f'ask-{i}', title='ASK operator: choose', assignee='worker',
                            status='open', labels=['desk']) for i in range(5)]
     def capacity_rows(self, owner):
         return Answer.complete_read(self.rows, how='isolated fixture')

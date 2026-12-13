@@ -5,6 +5,7 @@ An unavailable link index means UNKNOWN, never a negative directive claim.
 """
 from __future__ import annotations
 
+from . import operator_policy
 import json
 import re
 from urllib.parse import unquote
@@ -24,11 +25,13 @@ class Links(dict):
 def link_query(onto, graph=None):
     from .seeds_plate import _iri
     branches = []
-    for kind in (onto + "Directive", QUECHUA + "Directive", "https://scbrown.github.io/quechua/ns#Directive"):
+    legacy = tuple(ns + "Directive" for ns in operator_policy.current().vocabulary_aliases)
+    for kind in (onto + "Directive", QUECHUA + "Directive", *legacy):
         for relation in (onto + "trackedBy", QUECHUA + "trackedBy", QUECHUA + "aboutWorkItem"):
             branches.append(f"{{ ?d a {_iri(kind)} ; {_iri(relation)} ?t . }}")
+    label = operator_policy.current().directive_label
     direct = ("{ { " + " UNION ".join(branches) + " } "
-              + f"FILTER(STRSTARTS(STR(?d), {json.dumps(onto + 'stiwi-directive-')}) || "
+              + f"FILTER(STRSTARTS(STR(?d), {json.dumps(onto + label + '-')}) || "
               + f"STRSTARTS(STR(?d), {json.dumps(onto + 'om-')})) }}")
     branches = [direct]
     if graph is not None:
@@ -36,8 +39,8 @@ def link_query(onto, graph=None):
         for current in (graph, ephemeral):
             shadow = (f"FILTER NOT EXISTS {{ GRAPH {_iri(ephemeral)} {{ ?t a <https://schema.org/Action> }} }} "
                       if current == graph else '')
-            branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> "stiwi-directive" }} '
-                            + shadow + 'BIND("label:stiwi-directive" AS ?d) }')
+            branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> {json.dumps(label)} }} '
+                            + shadow + f'BIND({json.dumps("label:" + label)} AS ?d) }}')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?child <https://schema.org/isPartOf> ?t }} '
                             + shadow.replace('?t ', '?child ')
                             + 'BIND(CONCAT("parent:", STR(?child)) AS ?d) }')
@@ -73,9 +76,10 @@ def read_links(root, *, proof=None):
             if not child or not ID.fullmatch(child):
                 raise ValueError('directive parent identity UNKNOWN')
             key = None
-        elif directive == 'label:stiwi-directive':
+        elif directive == 'label:' + operator_policy.current().directive_label:
             key = directive
-        elif directive.startswith(onto) and directive[len(onto):].startswith(('stiwi-directive-', 'om-')):
+        elif directive.startswith(onto) and directive[len(onto):].startswith(
+                (operator_policy.current().directive_label + '-', 'om-')):
             key = directive[len(onto):]
         else:
             continue
@@ -120,8 +124,9 @@ def annotate(rows, links):
             labels = parent_row.get('labels') or []
             if isinstance(labels, str):
                 labels = labels.split(',')
-            if 'stiwi-directive' in labels:
-                found.add('label:stiwi-directive' + (f' via {current}' if current != ident else ''))
+            label = operator_policy.current().directive_label
+            if label in labels:
+                found.add('label:' + label + (f' via {current}' if current != ident else ''))
             # Explicit parent metadata and canonical dotted IDs are both links.
             parent = parent_row.get('parent_id') or parent_row.get('parent')
             if isinstance(parent, str) and ID.fullmatch(parent):

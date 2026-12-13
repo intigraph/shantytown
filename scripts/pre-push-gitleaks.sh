@@ -5,7 +5,7 @@
 # pre-push.d/50-gitleaks next to the guard). The guard reads git's ref list ONCE and
 # replays it on stdin to every chained hook; arguments are <remote> <url>.
 #
-# WHY A SECOND MECHANISM. Stiwi ruled 2026-09-24 that hostnames and crew names are
+# WHY A SECOND MECHANISM. The operator ruled 2026-09-24 that hostnames and crew names are
 # fine in public repos while secrets and personal data are still scrubbed. The scrub
 # guard's patterns are identifier regexes projected from the policy graph; it has
 # never recognised a credential. gitleaks is purpose-built for that, so credentials

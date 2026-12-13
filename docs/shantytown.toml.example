@@ -407,7 +407,7 @@ min_sync_version = 1
 # ---------------------------------------------------------------------------
 # [governor] — SPIN THE CREW DOWN AS CLAUDE USAGE CLIMBS.
 #
-# Stiwi: "i want to be able to spin down the crew at certain configured
+# the operator: "i want to be able to spin down the crew at certain configured
 # intervals. like 50% spin down and only work p1+ issues. 70% p0 issues, 80%
 # only support crew and then 95% stop and have all crew ensure work is pushed"
 #

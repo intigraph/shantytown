@@ -28,7 +28,7 @@ the title, so they can disagree. Nothing expires a message; the only closer is
 "read it", so an agent that is offline for a week returns to hundreds of
 pointers.
 
-The direction (Stiwi, 2026-10-31): messages belong in a different graph from
+The direction (the operator, 2026-10-31): messages belong in a different graph from
 work items and from ROOT, with their own lifecycle.
 
 ## Decisions
@@ -45,7 +45,7 @@ work items and from ROOT, with their own lifecycle.
 
 ## Ownership amendment (2026-11-27)
 
-Ruling (Stiwi, 2026-11-27, recorded as the Quipu decision
+Ruling (the operator, 2026-11-27, recorded as the Quipu decision
 `chaski/message-ownership`): messages belong to Chaski. Seeds keeps `sd msg`
 for beads compatibility and defers to Chaski underneath. `st` gets a pluggable
 message system, with Chaski as one implementation. Chaski needs no interface
@@ -105,7 +105,7 @@ does: it reacts to graph changes and handles deadlines and expiry.
    messages in live windows. Today it exceeds 30 seconds.
 5. Seeds contains no message lifecycle code.
 
-### Settled on 2026-11-27 (Stiwi)
+### Settled on 2026-11-27 (the operator)
 
 1. **Write credential.** `st` holds no Quipu write credential. Message writes
    reuse the Seeds credential.
@@ -197,7 +197,7 @@ delivered ──read──▶ read ──ack──▶ acked
 - **expiry.** A message expires when its TTL has passed since `dateSent`. The
   TTL is seeds `[msg] ttl` (default 7 days; `SEEDS_MSG_TTL` overrides; `0`
   never expires). Expiry is DERIVED when a mailbox is read: nothing writes
-  `dateExpired`, nothing sweeps, and nothing is deleted (aegis-9qx, Stiwi
+  `dateExpired`, nothing sweeps, and nothing is deleted (the operator
   2026-11-20). Unread counts and listings read only the windows overlapping the
   last TTL, and remote reads filter by send time on the server. Delivery
   idempotence and acknowledgment lookups still read expired mail

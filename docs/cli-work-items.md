@@ -116,13 +116,13 @@ arguments or message text and are diagnostic declarations, not identities or
 authorization. Server logging and reader coverage are required to use them in
 a traffic census; sending the headers alone does not establish attribution.
 
-## Technical gates and Steve asks
+## Technical gates and operator asks
 
-`st work defer ITEM bead --reason 'resume_when: closed:TARGET' --dependency-reason 'Required API/schema/artifact from TARGET'` requires a one-line technical dependency. Queue order belongs on the plate. The target inherits the waiting item's priority before the item is deferred; an unconfirmed priority write stops without replaying it. A Steve ask behind a lower-priority target requires Sattler's `--sattler-reason`, recorded with the deferral. Dry runs write nothing.
+`st work defer ITEM bead --reason 'resume_when: closed:TARGET' --dependency-reason 'Required API/schema/artifact from TARGET'` requires a one-line technical dependency. Queue order belongs on the plate. The target inherits the waiting item's priority before the item is deferred; an unconfirmed priority write stops without replaying it. An operator ask behind a lower-priority target requires Sattler's `--sattler-reason`, recorded with the deferral. Dry runs write nothing.
 
 Declare `repo: NAME` and/or `epic: ID` on separate notes lines. Different or unknown scopes flag Sattler through the existing natural tend pass. The pass follows at most eight gate links and performs at most 25 additional exact metadata reads; unreadable/truncated/cyclic chains retain UNKNOWN or a cycle finding and never release work based on those findings. Stall events are delivered once per chain until resolution, with a persistent delivery ledger. No additional timer is installed.
 
-For an original Steve ask, retain these notes using the normal exact item notes update:
+For an original operator ask, retain these notes using the normal exact item notes update:
 
 ```text
 steve_quote: Exact requested work
@@ -136,7 +136,7 @@ Use the original full UTC timestamp, never the item's creation/modification date
 
 The existing natural `st fleet tend` pass sends at most one gate-backstop digest
 per recipient per pass. Sattler receives the selected stalled chains and pending
-Steve asks together; a verified ask escalation to Hammond remains a later pass.
+operator asks together; a verified ask escalation to Hammond remains a later pass.
 The 12-event and metadata-read budgets remain in force. Pending events and ask
 stages advance only after confirmed digest delivery; failed or indeterminate
 sends retain pending state without retrying within that pass.

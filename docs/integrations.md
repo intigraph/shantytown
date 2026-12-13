@@ -11,24 +11,24 @@
 
 ## The inventory — measured, not remembered
 
-**GitHub (`scbrown/*`) is authoritative.** Stiwi, 2026-07-16: *"make sure you use the github repo
+**GitHub is authoritative.** The operator, 2026-07-16: *"make sure you use the github repo
 version if there are duplicates, the most up to date stuff is on github."*
 
 | tool | home | what it is | shantytown |
 |---|---|---|---|
-| **beads** | github `scbrown/beads` | issue tracker on Dolt | **first-class tracker** |
-| **bobbin** | github `scbrown/bobbin` | code context / semantic search | **first-class context** |
-| **quipu** | github `scbrown/quipu` | RDF/SPARQL knowledge graph | **first-class knowledge** |
+| **beads** | github `beads` (the operator's account) | issue tracker on Dolt | **first-class tracker** |
+| **bobbin** | github `intigraph/bobbin` | code context / semantic search | **first-class context** |
+| **quipu** | github `intigraph/quipu` | RDF/SPARQL knowledge graph | **first-class knowledge** |
 | **tapestry** | *(not public)* | HTMX dashboard over beads | **first-class dashboard** — see below |
 | **reactor** | — | watches bead lifecycle, fires actions | **event source**, with caveats |
-| **desire-path (dp)** | github `scbrown/desire-path` | records failed tool calls | **telemetry — the best idea nobody is using** |
-| **shanty** | github `scbrown/shanty` | Go tmux wrapper | pane adapter, later |
-| **skein** | github `scbrown/skein` (archived) | former agent-skills collection | archived; its skills now ship with their tools (shantytown's are in `skills/`) |
+| **desire-path (dp)** | github `intigraph/desire-path` | records failed tool calls | **telemetry — the best idea nobody is using** |
+| **shanty** | github `intigraph/shanty` | Go tmux wrapper | pane adapter, later |
+| **skein** | github `skein` (the operator's account) (archived) | former agent-skills collection | archived; its skills now ship with their tools (shantytown's are in `skills/`) |
 | **Gas Town** | github `gastownhall/gastown` | the harness this shrinks | — |
 | gt-api | *(not public)* | tapestry's intended backend | **do not build.** See below. |
 
 **A dangling reference, found while surveying:** a stale `ssh://` remote for quipu → *"Cannot find
-repository."* It does not exist. GitHub's `scbrown/quipu` has 58 branches and is the only quipu.
+repository."* It does not exist. GitHub's `intigraph/quipu` has 58 branches and is the only quipu.
 Seven of our own issues still cite the dead path. Nothing is stranded there — there is no there —
 but the citations are wrong and will send someone hunting.
 
@@ -36,7 +36,7 @@ but the citations are wrong and will send someone hunting.
 
 ## The dashboard: ship no dashboard
 
-Stiwi asked for a pluggable dashboard with Tapestry first-class. The survey produced a better answer
+The operator asked for a pluggable dashboard with Tapestry first-class. The survey produced a better answer
 than an interface.
 
 **Measured, just now:**

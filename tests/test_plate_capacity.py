@@ -62,11 +62,11 @@ def test_messages_deferred_terminal_records_and_other_owner_do_not_use_slots(tmp
 
 @pytest.mark.parametrize('classification', [
     {'labels': [label]} for label in
-    ('needs-stiwi', 'blocked:human', 'desk', 'decision-needed', 'decision-stiwi')
+    ('needs-operator', 'blocked:human', 'desk', 'decision-needed', 'decision-operator')
 ] + [
-    {'title': ' \tASK Stiwi: choose'},
+    {'title': ' \tASK operator: choose'},
     {'blocker_kind': 'blocked:human'},
-    {'labels': 'technical, needs-stiwi '},
+    {'labels': 'technical, needs-operator '},
     {'labels': [{'name': 'desk'}]},
 ])
 def test_waiting_on_human_does_not_consume_capacity(classification):
@@ -76,15 +76,15 @@ def test_waiting_on_human_does_not_consume_capacity(classification):
     before = json.dumps(row, sort_keys=True)
     assert not real_work(row)
     assert json.dumps(row, sort_keys=True) == before
-    assert real_work(dict(row, title='Discuss ASK Stiwi syntax',
+    assert real_work(dict(row, title='Discuss ASK operator syntax',
                           labels=['desk-notes'], blocker_kind='blocked:external'))
 
 
 def test_five_work_and_five_owned_asks_admit_priority_one_without_hiding_asks(tmp_path):
     root, tracker = world(tmp_path, 5)
-    asks = [tracker.create('ASK Stiwi: choose', assignee='worker', labels=[label])
-            for label in ('needs-stiwi', 'blocked:human', 'desk',
-                          'decision-needed', 'decision-stiwi')]
+    asks = [tracker.create('ASK operator: choose', assignee='worker', labels=[label])
+            for label in ('needs-operator', 'blocked:human', 'desk',
+                          'decision-needed', 'decision-operator')]
     before = {item.id: tracker._path(item.id).read_bytes() for item in asks}
     assert size(tracker, 'worker') == 5
     pool = tracker.create('New priority one request', priority=1)
@@ -113,7 +113,7 @@ def test_resolved_ask_then_reclassified_crew_work_does_not_keep_a_free_slot():
         def capacity_rows(self, owner):
             return Answer.complete_read([self.row], how='fixture')
 
-    row = dict(id='fixture-1', title='ASK Stiwi: choose', labels=['desk'],
+    row = dict(id='fixture-1', title='ASK operator: choose', labels=['desk'],
                assignee='worker', status='closed')
     tracker = Snapshot(row)
     assert size(tracker, 'worker') == 0
@@ -207,7 +207,7 @@ def test_conversion_unknown_commit_is_never_repeated(tmp_path, mode):
 
 
 MALFORMED_DECISION_LABELS = [
-    {'desk': False}, {'desk': True}, {'needs-stiwi': False}, {'name': 'desk'},
+    {'desk': False}, {'desk': True}, {'needs-operator': False}, {'name': 'desk'},
     {'alarm': False}, 42, True, [42], [None], [{'desk': False}],
     ['technical', {}], ['technical', []], [{'name': ['desk']}],
 ]

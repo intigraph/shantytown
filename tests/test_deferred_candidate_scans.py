@@ -20,8 +20,8 @@ SEEDS, SCHEMA = seeds_plate.SEEDS, seeds_plate.SCHEMA
 G = 'https://example.test/graph'
 GRAPHS = (G, G + '#seeds-ephemeral')
 PROOF = StoreProof('--quipu', None, 'https://example.test', 'test', G)
-NOTES = (None, '', 'repo: x', 'steve_quote: why', 'resume_when: closed:x',
-         'steve_quote: a\nresume_when: closed:y', 'Steve_Quote: not a marker')
+NOTES = (None, '', 'repo: x', 'operator_quote: why', 'resume_when: closed:x',
+         'operator_quote: a\nresume_when: closed:y', 'Steve_Quote: not a marker')
 STATUSES = ('open', 'blocked', 'in_progress', 'deferred', 'closed')
 
 
@@ -41,7 +41,7 @@ def old_branches(graphs):
             branches.append(f'{{ GRAPH {iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
                             f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
                             f'<{SEEDS}ontology/notes> ?askNotes . '
-                            'FILTER(CONTAINS(?askNotes, "steve_quote:")) } '
+                            'FILTER(CONTAINS(?askNotes, "operator_quote:")) } '
                             f'BIND({json.dumps(graph)} AS ?graph) }}')
     for graph in graphs:
         for status in ('open', 'blocked'):
@@ -105,9 +105,9 @@ def test_merged_scans_select_exactly_the_old_candidate_set(monkeypatch):
 
 @pytest.mark.parametrize('status,marker,selected', [
     ('in_progress', 'resume_when: closed:x', False),  # gates never covered in_progress
-    ('in_progress', 'steve_quote: why', True),
+    ('in_progress', 'operator_quote: why', True),
     ('blocked', 'resume_when: closed:x', True),
-    ('closed', 'steve_quote: a\nresume_when: closed:y', False),
+    ('closed', 'operator_quote: a\nresume_when: closed:y', False),
 ])
 def test_marker_scope_per_status_is_unchanged(monkeypatch, status, marker, selected):
     data = Dataset()

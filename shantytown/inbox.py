@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
 from .protocols import WorkItem
+from . import operator_policy
 
 
 @dataclass(frozen=True)
@@ -118,9 +119,12 @@ def is_board_message(title: str, labels=()) -> bool:
 # in live use), so match the FAMILY, not one spelling; a canonicalization is a
 # separate cleanup, and until it lands under-matching would silently reopen the
 # hole this closes.
-_DECISION_LABELS = frozenset({
-    "decision-needed", "decision-stiwi", "decision", "needs-stiwi-decision",
-})
+_DECISION_LABELS = frozenset({"decision-needed", "decision"})
+
+
+def _decision_labels():
+    operator = operator_policy.current()
+    return _DECISION_LABELS | {operator.decision_label, operator.needs_decision_label}
 
 
 def is_decision(labels) -> bool:
@@ -139,7 +143,7 @@ def is_decision(labels) -> bool:
     (feed_check.hauls) and coordinator dispatch (feed_check.dispatchable) so the
     three cannot disagree about what a worker may be handed — the same single-
     predicate discipline as is_message, for the same drift reason."""
-    return any((lbl or "").strip().lower() in _DECISION_LABELS
+    return any((lbl or "").strip().lower() in _decision_labels()
                for lbl in (labels or []))
 
 
@@ -222,9 +226,7 @@ def is_anchor(labels) -> bool:
 # unsafe, it is impossible.
 # Human-only work can be OPEN/ready on a decision desk without blocked:human.
 # Counting it as available work produces false Rule Zero/priority alerts.
-_HUMAN_BLOCKED_LABELS = frozenset({
-    "blocked:human", "blocked:external", "desk", "needs-stiwi",
-})
+_HUMAN_BLOCKED_LABELS = frozenset({"blocked:human", "blocked:external", "desk"})
 
 # Labels/titles for beads that are RECORDS, not work: a session handoff is a
 # report someone wrote, and an ANCHOR bead says "do not close" in its own title
@@ -270,7 +272,7 @@ def is_unfeedable(title, labels) -> bool:
     if any(t.startswith(p) for p in _RECORD_TITLE_PREFIXES):
         return True
     low = {(lbl or "").strip().lower() for lbl in (labels or [])}
-    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | _RECORD_LABELS))
+    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | {operator_policy.current().needs_label} | _RECORD_LABELS))
             or is_ops_label_set(low))
 
 

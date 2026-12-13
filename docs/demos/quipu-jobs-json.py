@@ -15,7 +15,7 @@ sys.path.insert(0, str(source))
 from shantytown import cli  # noqa: E402
 
 schema = 'https://schema.org/'
-quechua = 'https://scbrown.github.io/quechua/ns#'
+quechua = 'https://w3id.org/intigraph/quechua/ns#'
 xsd = 'http://www.w3.org/2001/XMLSchema#'
 rdf_type = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
 job, event, schedule = ('urn:example:'+name for name in ('review', 'occurrences', 'schedule'))
