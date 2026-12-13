@@ -257,8 +257,9 @@ recipient, `[escalation] human_proxy`:
 human_proxy = "agent-name"   # one agent name
 ```
 
-- Key absent from a config that loads: the previous hop is kept, and every use
-  logs `[escalation] human_proxy is not configured; using the legacy default`.
+- Key absent from a config that loads: there is no second hop. The ask stays with
+  the administrator, and every use logs `[escalation] human_proxy is not configured;
+  the second hop is skipped`. There is no built-in recipient name.
 - Config that does not load (for example `human_proxy = 42`): the second hop is
   refused, nothing is delivered and the ledger does not advance.
 
