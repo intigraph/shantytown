@@ -1163,6 +1163,52 @@ def _retry_deferred_projection(function):
     return read
 
 
+SHED_RETRIES = 2  # per read, across all candidate queries
+
+
+def _shed_retry(call, deadline, retries, server):
+    """Run call(time_left); re-send it once quipu stops shedding (aegis-zknv).
+
+    A 429, or this host's busy gate refusing a background read because of one
+    (QuipuBusy), means the query never ran, so the same query re-sent returns
+    the same candidate set; certification still fences the snapshot. The wait
+    is the longer of the response's Retry-After and the recorded busy window;
+    it and the retry come out of the caller's deadline, never extending it. When
+    the retry would not fit, the refusal stands and the read stays UNKNOWN."""
+    from urllib.error import HTTPError
+
+    from . import quipu_busy
+    while True:
+        time_left = deadline - time.monotonic()
+        if time_left <= 0:
+            raise ValueError("deferral candidate time budget reached")
+        try:
+            return call(time_left)
+        except (HTTPError, quipu_busy.QuipuBusy) as error:
+            if isinstance(error, HTTPError) and error.code != 429:
+                raise
+            if retries["left"] <= 0:
+                raise
+            # The longer of the server's Retry-After and the recorded busy
+            # window. If the busy file could not be written, remaining() is 0;
+            # the response's own Retry-After (else quipu_busy's default) still
+            # holds, so a retry never lands inside the server's cooldown.
+            advertised = 0.0
+            if isinstance(error, HTTPError):
+                header = error.headers.get("Retry-After") if error.headers is not None else None
+                try:
+                    advertised = float(header) if header is not None else quipu_busy.DEFAULT_SECONDS
+                except (TypeError, ValueError):
+                    advertised = quipu_busy.DEFAULT_SECONDS
+            wait = max(advertised, quipu_busy.remaining(server), 0.0) + 0.05
+            # Leave room for the query itself, not just the wait. A wait that
+            # does not fit leaves the refusal standing: UNKNOWN, no retry.
+            if time.monotonic() + wait + 1.0 > deadline:
+                raise
+            retries["left"] -= 1
+            time.sleep(wait)
+
+
 @declared_read_operation("deferred-rows")
 @_retry_deferred_projection
 def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=None) -> Answer[list[dict]]:
@@ -1185,22 +1231,19 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     f'BIND({json.dumps(graph)} AS ?graph) }}'
                 )
         if include_asks:
+            # One notes scan per (graph, status) selects both asks (open, blocked,
+            # in_progress) and resume_when gates (open, blocked). Scanning the same
+            # notes twice cost about 3.6 of the 27.8 s budget (aegis-zknv).
             for graph in graphs:
                 for status in ("open", "blocked", "in_progress"):
+                    test = 'CONTAINS(?markerNotes, "steve_quote:")'
+                    if status != "in_progress":
+                        test += ' || CONTAINS(?markerNotes, "resume_when:")'
                     branches.append(
                         f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
                         f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
-                        f'<{SEEDS}ontology/notes> ?askNotes . '
-                        'FILTER(CONTAINS(?askNotes, "steve_quote:")) } '
-                        f'BIND({json.dumps(graph)} AS ?graph) }}')
-        if include_asks:
-            for graph in graphs:
-                for status in ("open", "blocked"):
-                    branches.append(
-                        f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
-                        f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
-                        f'<{SEEDS}ontology/notes> ?gateNotes . '
-                        'FILTER(CONTAINS(?gateNotes, "resume_when:")) } '
+                        f'<{SEEDS}ontology/notes> ?markerNotes . '
+                        f'FILTER({test}) }} '
                         f'BIND({json.dumps(graph)} AS ?graph) }}')
         if target_ids is not None:
             if not target_ids or len(target_ids) > 25:
@@ -1220,13 +1263,16 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
         groups = [branches] if target_ids is not None else [[branch] for branch in branches]
         candidates = []
         deadline = time.monotonic() + timeout
+        retries = {"left": SHED_RETRIES}
         for group in groups:
             time_left = deadline - time.monotonic()
             if time_left <= 0:
                 raise ValueError("deferral candidate time budget reached")
             remaining = 10000 - len(candidates)
-            rows = _query(proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
-                          + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left)["rows"]
+            rows = _shed_retry(lambda time_left, remaining=remaining, group=group: _query(
+                proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
+                + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left),
+                deadline, retries, proof.quipu_url)["rows"]
             if time.monotonic() >= deadline:
                 raise ValueError("deferral candidate time budget reached")
             candidates.extend(rows)

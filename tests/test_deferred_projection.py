@@ -76,7 +76,7 @@ def test_original_ask_candidates_are_scoped_without_description(monkeypatch):
   return dict(rows=wire(status='open',notes='steve_quote: Data\nsteve_ask_at: 2026-10-05T12:00:00Z\nsteve_source: original') if 'AS ?predicate' in q else [dict(subject=S,graph=G)])
  monkeypatch.setattr(seeds_plate,'_query',query)
  rows=seeds_plate.deferred_rows(PROOF,include_asks=True).exact()
- assert rows[0]['status']=='open' and any('CONTAINS(?askNotes, "steve_quote:")' in q for q in calls)
+ assert rows[0]['status']=='open' and any('CONTAINS(?markerNotes, "steve_quote:")' in q for q in calls)
  assert all('description' not in q and '?s ?p ?o' not in q for q in calls)
 def test_gate_target_metadata_closed_and_batch_bound(monkeypatch):
  calls=[]
@@ -128,8 +128,8 @@ def test_status_only_blocked_waiter_native_tend_once_across_restart(monkeypatch,
     assert len(calls) == expected
     if expected:
         assert 'test-one -> test-two' in calls[0] and 'gate target is deferred/blocked' in calls[0]
-    assert len(candidate_queries) == 4 * 16
-    assert any('"blocked"' in q and 'CONTAINS(?gateNotes, "resume_when:")' in q
+    assert len(candidate_queries) == 4 * 12
+    assert any('"blocked"' in q and 'CONTAINS(?markerNotes, "resume_when:")' in q
                for q in candidate_queries)
 
 
@@ -150,7 +150,8 @@ def test_other_typed_fields_still_refuse_and_name_the_field(monkeypatch):
 
 
 def test_backstop_splits_candidate_union_without_losing_classes(monkeypatch):
-    """The measured 16-arm candidate times out; each unchanged arm completes."""
+    """The measured 16-arm candidate times out; each arm completes on its own.
+    Asks and gates share one notes scan per (graph, status) (aegis-zknv): 12 arms."""
     candidates = []
     hydrated = []
     def query(proof, q, timeout):
@@ -165,11 +166,11 @@ def test_backstop_splits_candidate_union_without_losing_classes(monkeypatch):
         return dict(rows=[dict(subject=S, graph=G)], count=1, truncated=False)
     monkeypatch.setattr(seeds_plate, '_query', query)
     assert seeds_plate.deferred_rows(PROOF, include_asks=True).exact()[0]['id'] == 'test-one'
-    assert len(candidates) == 16 and len(hydrated) == 1
+    assert len(candidates) == 12 and len(hydrated) == 1
     assert all(len(q.encode()) < 700 for q in candidates)
     for graph in (G, G + '#seeds-ephemeral'):
         scoped = [q for q in candidates if f'GRAPH <{graph}>' in q]
-        assert len(scoped) == 8
+        assert len(scoped) == 6
         assert any('"deferred"' in q for q in scoped)
         for predicate in ('scheduledTime', 'deferUntil'):
             assert any('"open"' in q and predicate in q for q in scoped)
@@ -251,7 +252,7 @@ def test_split_candidate_set_equals_union_on_real_graphs(monkeypatch):
     monkeypatch.setattr(seeds_plate, '_query', query)
     with pytest.raises(PartialAnswer):
         seeds_plate.deferred_rows(PROOF, include_asks=True).exact()
-    assert len(queries) == 16 and found == expected
+    assert len(queries) == 12 and found == expected
     arms = [q.split(' WHERE { ', 1)[1].rsplit(' } LIMIT ', 1)[0] for q in queries]
     original = 'SELECT (STR(?s) AS ?subject) ?graph WHERE { ' + ' UNION '.join(arms) + ' } LIMIT 10000'
     union = {(str(row.subject), str(row.graph)) for row in dataset.query(original)}
