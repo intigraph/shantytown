@@ -1345,6 +1345,63 @@ def test_a_queued_ci_red_ticket_keeps_attribution_through_launch_and_retry(store
     assert again["recruit"] == CHASKI_CI_RED and again["request_id"] == second["event_id"]
 
 
+TRIAGE_SOURCES = {"pr-old": "chaski:pr-old", "pr-dirty": "chaski:pr-dirty",
+                  "pr-blocked": "chaski:pr-blocked", "ci-red": "chaski:pr-ci-red"}
+
+
+def test_every_triage_reason_has_a_chaski_source():
+    # aegis-ym0: derived from JOB_REASONS, so a new triage reason is attributed too.
+    assert set(pe.JOB_REASONS["triage"]) == set(TRIAGE_SOURCES)
+    for reason, source in TRIAGE_SOURCES.items():
+        assert pe.recruit_source(_ev(job="triage", reason=reason)) == source
+        assert source in pe.RECRUIT_SOURCE_NAMES
+
+
+def _triage_forge(monkeypatch, repairs=()):
+    """An open internal PR #7 at HEAD; discovery returns exactly `repairs`."""
+    from shantytown import pr_triage
+
+    def gh(path, *args):
+        if path.startswith("repos/o/n/pulls/7"):
+            return {"number": 7, "state": "open", "draft": False, "body": "it-1",
+                    "head": {"sha": HEAD, "ref": "b", "repo": {"full_name": "o/n"}},
+                    "base": {"ref": "main", "repo": {"full_name": "o/n"}},
+                    "user": {"login": "x"}, "author_association": "OWNER", "labels": []}
+        raise RuntimeError("offline fixture")
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(pr_triage, "discover", lambda events, gh, now: (list(repairs), []))
+
+
+@pytest.mark.parametrize("reason", sorted(TRIAGE_SOURCES))
+def test_a_triage_job_records_chaski_attribution_and_its_event(store, tmp_path, monkeypatch, reason):
+    # Before aegis-ym0 a PR-lifecycle triage launch recorded recruit None and
+    # request_id None: in the ledger it was indistinguishable from an operator
+    # hand-spawn. The record is written before the launch, so this holds even
+    # where the offline fixture cannot complete the launch itself.
+    root, _panes, _launched = store
+    ev = _ev(job="triage", reason=reason)
+    if reason == "ci-red":
+        # A red-CI triage names its failing checks and is recruited only by
+        # fresh discovery, never from the recorded stream.
+        ev.update(failing=["Tests"], event_id=pe.triage_id("o/n", 7, HEAD, ["Tests"]))
+        _triage_forge(monkeypatch, repairs=[pe.parse(json.dumps(ev))])
+    else:
+        _triage_forge(monkeypatch)
+    _st(root, "--drain-events", str(_write(tmp_path / "ev.jsonl", ev)))
+    (rec,) = eph.records(root)
+    assert rec["job"] == "triage" and rec["pr"] == 7
+    assert rec["recruit"] == {"requester": "chaski", "source": TRIAGE_SOURCES[reason]}
+    assert rec["request_id"] == ev["event_id"]
+
+
+def test_a_hand_spawned_triage_still_carries_no_source(store, tmp_path, monkeypatch):
+    root, _panes, _launched = store
+    _triage_forge(monkeypatch)
+    _st(root, "--ephemeral", "--job", "triage", "--item", "it-1", "--repo", "o/n", "--pr", "7")
+    for rec in eph.records(root):
+        assert "recruit" not in rec and rec.get("request_id") is None
+
+
 @pytest.mark.parametrize("recruit,request_id", [
     ({"requester": "chaski", "source": "chaski:pr-ci-red"}, None),
     ({"requester": "pool", "source": "chaski:pr-ci-red"}, "a" * 64),
