@@ -3893,6 +3893,32 @@ def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
     assert not eph.tickets(root) and calls == ['run_begin']
 
 
+def test_requeue_reserves_name_through_cleanup_without_mini(tmp_path, monkeypatch):
+    from shantytown import task_order_projection
+
+    root = tmp_path
+    name = 'eph-task-rex'
+    eph.write(root, dict(name=name, state=eph.LAUNCHING, item='it-1'))
+    ticket = eph.ticket_for(eph.Request(job='task', item='it-1'), harness='claude',
+                            priority=1, requester='boss', now=1)
+    run_lock = eph.ledger_dir(root) / f'.run-{name}.lock'
+    run_lock.touch()
+    attempted = []
+
+    def allocate_during_retirement(root, agent):
+        assert agent == name and not (root / 'minis' / name).exists()
+        with eph.lock(root):
+            attempted.append(eph.new_name('task', root=root, names=('rex',)))
+
+    monkeypatch.setattr(task_order_projection, 'retire', allocate_during_retirement)
+    eph.teardown(root, name, kill_session=lambda _: None,
+                 session_exists=lambda _: False, requeue=ticket)
+    assert attempted == ['eph-task-rex-2']
+    assert not run_lock.exists()
+    assert eph.new_name('task', root=root, names=('rex',)) == name
+    assert eph.tickets(root) == [ticket]
+
+
 def test_requeue_keeps_the_slot_if_the_pane_survives(store, monkeypatch):
     root, panes, _ = store
     monkeypatch.setattr(panes, 'kill_session', lambda session: None)

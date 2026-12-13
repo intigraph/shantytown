@@ -4548,6 +4548,17 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 snapshot["state"] = ENDING
                 write(root, snapshot)
         done = _teardown_io(root, name, snapshot, git=git)
+        # Replacing the reservation frees the name for immediate reuse. Finish
+        # all name-based cleanup first, or we could unlink a successor's lock.
+        from .task_order_projection import retire
+        try:
+            retire(root, name)
+        except (OSError, ValueError):
+            pass  # ENDING already prevents projection publication.
+        try:
+            (ledger_dir(root) / f".run-{name}.lock").unlink()
+        except OSError:
+            pass
         # Commit: merge the results into a fresh read, so a field another writer
         # set meanwhile (a recorded result, a delivery) is kept.
         with lock(root):
@@ -4563,17 +4574,6 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 # A concurrent pool fill must see one owner throughout.
                 enqueue(root, requeue)
                 _path(root, name).unlink()
-    from .task_order_projection import retire
-    try:
-        retire(root, name)
-    except (OSError, ValueError):
-        pass  # Terminal ledger already prevents reads; cleanup is best effort.
-    # Review of #758: run locks were never removed and piled up in the ledger
-    # dir. The run has ended by now; a late step would only recreate it.
-    try:
-        (ledger_dir(root) / f".run-{name}.lock").unlink()
-    except OSError:
-        pass
     if requeue is not None and rec.get("result"):
         raise Refused("job ended during teardown; no replacement queued")
     return rec
