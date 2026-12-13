@@ -667,7 +667,9 @@ def approved_at_head(comments: list, head: str) -> str | None:
     for row in comments if isinstance(comments, list) else []:
         if not isinstance(row, dict) or row.get("author_association") not in TRUSTED_ASSOCIATIONS:
             continue
-        first = str(row.get("body") or "").split("\n", 1)[0].strip()
+        # The first line as written: only a CR line ending is dropped, so an
+        # indented or quoted example is never read as a verdict.
+        first = str(row.get("body") or "").split("\n", 1)[0].removesuffix("\r")
         match = _VERDICT.fullmatch(first)
         if not match or match.group(2) != head:
             continue

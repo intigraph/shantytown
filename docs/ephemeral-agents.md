@@ -713,7 +713,8 @@ before any retry.
   - the item is `in_progress` under a crew member (a registered agent that is
     not an ephemeral job).
 
-  The verdict must occupy the entire first line. The drain reads comments
+  The verdict must be the entire first line, exactly as written: no leading
+  indent, quote marker or trailing text (a CR line ending is fine). The drain reads comments
   in order across pages. If the REST budget runs out, the event stays pending
   without consuming a launch attempt.
 

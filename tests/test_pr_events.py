@@ -1664,3 +1664,19 @@ def test_invalid_comment_page_defers_even_without_rest_limit(store, tmp_path, mo
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
     assert not launched and not pe.attempted(root) and not pe.settled(root)
+
+
+@pytest.mark.parametrize("body", [
+    "  APPROVE at head " + HEAD,                    # indented first line
+    "> APPROVE at head " + HEAD,                    # quoted
+    "APPROVE at head " + HEAD + " (pending CI)",    # trailing text
+    "APPROVE at head " + HEAD + " ",                # trailing space
+], ids=["indented", "quoted", "trailing-text", "trailing-space"])
+def test_a_verdict_line_is_read_untrimmed(body):
+    assert pe.approved_at_head([{"author_association": "MEMBER", "body": body}], HEAD) is None
+
+
+def test_a_crlf_verdict_line_still_counts():
+    row = {"author_association": "MEMBER", "created_at": "t",
+           "body": "APPROVE at head " + HEAD + "\r\n\r\nno findings"}
+    assert pe.approved_at_head([row], HEAD) == "t"
