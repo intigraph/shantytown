@@ -1172,8 +1172,8 @@ def _shed_retry(call, deadline, retries, server):
     A 429, or this host's busy gate refusing a background read because of one
     (QuipuBusy), means the query never ran, so the same query re-sent returns
     the same candidate set; certification still fences the snapshot. The wait
-    is the recorded busy window (Retry-After, else quipu_busy's default) and it
-    and the retry come out of the caller's deadline, never extending it. When
+    is the longer of the response's Retry-After and the recorded busy window;
+    it and the retry come out of the caller's deadline, never extending it. When
     the retry would not fit, the refusal stands and the read stays UNKNOWN."""
     from urllib.error import HTTPError
 
@@ -1189,11 +1189,21 @@ def _shed_retry(call, deadline, retries, server):
                 raise
             if retries["left"] <= 0:
                 raise
-            wait = quipu_busy.remaining(server) + 0.05
-            if wait <= 0.05:
-                wait = 0.5  # the busy file was not writable; a short pause
-            # Leave room for the query itself, not just the wait.
-            if time.monotonic() + wait >= deadline - 1.0:
+            # The longer of the server's Retry-After and the recorded busy
+            # window. If the busy file could not be written, remaining() is 0;
+            # the response's own Retry-After (else quipu_busy's default) still
+            # holds, so a retry never lands inside the server's cooldown.
+            advertised = 0.0
+            if isinstance(error, HTTPError):
+                header = error.headers.get("Retry-After") if error.headers is not None else None
+                try:
+                    advertised = float(header) if header is not None else quipu_busy.DEFAULT_SECONDS
+                except (TypeError, ValueError):
+                    advertised = quipu_busy.DEFAULT_SECONDS
+            wait = max(advertised, quipu_busy.remaining(server), 0.0) + 0.05
+            # Leave room for the query itself, not just the wait. A wait that
+            # does not fit leaves the refusal standing: UNKNOWN, no retry.
+            if time.monotonic() + wait + 1.0 > deadline:
                 raise
             retries["left"] -= 1
             time.sleep(wait)

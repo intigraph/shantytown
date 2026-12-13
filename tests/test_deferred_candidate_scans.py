@@ -142,7 +142,7 @@ def clock(monkeypatch):
 
 def test_a_429_is_retried_after_the_busy_window(monkeypatch, clock):
     monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 2.0)
-    answers = [shed(), {'rows': ['ok']}]
+    answers = [shed(retry_after=1), {'rows': ['ok']}]  # the longer busy window wins
     calls = []
     def call(time_left):
         calls.append(time_left)
@@ -154,6 +154,33 @@ def test_a_429_is_retried_after_the_busy_window(monkeypatch, clock):
     assert seeds_plate._shed_retry(call, clock['t'] + 30, retries, 'q') == {'rows': ['ok']}
     assert retries['left'] == 1
     assert calls[1] == pytest.approx(30 - 2.05)  # the wait came out of the same deadline
+
+
+def test_a_long_retry_after_is_honoured_when_the_busy_file_is_unwritable(monkeypatch, clock):
+    """apato-5: remaining() is 0 when the busy file cannot be written, but the
+    429 says Retry-After: 60. With 30 s left the wait cannot fit: one call, no
+    sleep, the 429 stands (UNKNOWN)."""
+    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.0)
+    calls = []
+    def call(time_left):
+        calls.append(time_left)
+        raise shed(retry_after=60)
+    retries = {'left': 2}
+    with pytest.raises(HTTPError):
+        seeds_plate._shed_retry(call, clock['t'] + 30, retries, 'q')
+    assert len(calls) == 1 and clock['t'] == 1000.0 and retries['left'] == 2
+
+
+def test_a_short_retry_after_waits_its_own_length(monkeypatch, clock):
+    monkeypatch.setattr(quipu_busy, 'remaining', lambda server: 0.0)
+    answers = [shed(retry_after=3), {'rows': []}]
+    def call(time_left):
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    assert seeds_plate._shed_retry(call, clock['t'] + 30, {'left': 2}, 'q') == {'rows': []}
+    assert clock['t'] == pytest.approx(1003.05)
 
 
 def test_a_busy_gate_refusal_is_retried_too(monkeypatch, clock):
