@@ -23,6 +23,7 @@ so the rules can be tested without any of them.
 from __future__ import annotations
 
 import fcntl
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -468,10 +469,21 @@ def lock(root):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / ".lock", "w") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
+        token = _LOCKED.set(_LOCKED.get() | {str(d.resolve())})
         try:
             yield
         finally:
+            _LOCKED.reset(token)
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+_LOCKED = ContextVar("ephemeral_ledger_locked", default=frozenset())
+
+
+def lock_held(root) -> bool:
+    """Whether this context holds lock(root). restore() checks it, so a move
+    back to the hot directory never races an archived write (aegis-wye3.2)."""
+    return str(ledger_dir(root).resolve()) in _LOCKED.get()
 
 
 # --- admission ----------------------------------------------------------------

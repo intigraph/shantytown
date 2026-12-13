@@ -191,8 +191,14 @@ def restore(root, name: str) -> bool:
     """Move an archived record back to the hot directory. Caller holds the
     ledger lock. Used when a late event makes it pending again (a merge observed
     after archiving), so the hot-only readers that settle it see it. Its stale
-    index row then points at a missing file, which readers skip."""
-    from .ephemeral import _path
+    index row then points at a missing file, which readers skip.
+
+    Refused without the lock: write() picks the archived path for an archived
+    record, so an unlocked restore between that choice and its os.replace
+    would hide the late write behind the older hot copy."""
+    from .ephemeral import _path, lock_held
+    if not lock_held(root):
+        raise RuntimeError(f"restore({name}) needs the ledger lock")
     archived = archived_path(root, name)
     hot = _path(root, name)
     if archived is None or hot.exists():

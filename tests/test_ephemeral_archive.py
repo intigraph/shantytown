@@ -276,3 +276,14 @@ def test_history_retention_finds_an_archived_record(root):
     arc.archive_pass(root, NOW)
     moved = eph.record_path(root, "eph-task-cdx")
     assert moved != hot and moved.is_file() and "archive" in moved.parts
+
+
+def test_restore_refuses_without_the_ledger_lock(root):
+    _job(root, "eph-review-rex")
+    arc.archive_pass(root, NOW)
+    with pytest.raises(RuntimeError, match="needs the ledger lock"):
+        arc.restore(root, "eph-review-rex")
+    assert {r["name"] for r in eph.records(root)} == set()
+    with eph.lock(root):
+        assert arc.restore(root, "eph-review-rex") is True
+    assert {r["name"] for r in eph.records(root)} == {"eph-review-rex"}
