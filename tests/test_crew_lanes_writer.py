@@ -26,10 +26,19 @@ def triples(lanes_or_turtle):
             for r in graph.query(cl.LANE_TRIPLES)]
 
 
+LOCKS = {}
+
+
+@pytest.fixture(autouse=True)
+def lock_dir(tmp_path):
+    LOCKS["dir"] = tmp_path          # rex-4 nit: test locks live in tmp_path, never /tmp
+    yield tmp_path
+
+
 def run(proposed, existing_rows=()):
     projected = []
     written = cl.write(proposed, read_existing=lambda: list(existing_rows),
-                       project=projected.append, lock_path=Path("/tmp") / f"lanes-{id(projected)}.lock")
+                       project=projected.append, lock_path=LOCKS["dir"] / "writer.lock")
     return written, projected
 
 
@@ -102,7 +111,7 @@ def test_an_unreadable_existing_set_refuses_before_any_write():
     projected = []
     with pytest.raises(cl.Unknown):
         cl.write(spec(), read_existing=broken, project=projected.append,
-                 lock_path=Path("/tmp/lanes-broken.lock"))
+                 lock_path=LOCKS["dir"] / "writer.lock")
     assert projected == []
 
 
@@ -195,3 +204,57 @@ def test_non_finite_shares_are_refused(share):
     hand = cl.to_turtle(spec()).replace('"0.10"^^', f'"{share}"^^')
     with pytest.raises(cl.Unknown):
         cl.read_lanes(triples(hand))
+
+
+
+# --- rex-4: one lock per deployment -----------------------------------------------
+
+@pytest.fixture
+def deployment(tmp_path, monkeypatch):
+    from shantytown import deployment as dep
+    root = tmp_path / "dep" / ".shanty"
+    root.mkdir(parents=True)
+    deep = tmp_path / "dep" / "a" / "b"
+    deep.mkdir(parents=True)
+    monkeypatch.delenv("SHANTY_ROOT", raising=False)
+    monkeypatch.setattr(dep, "read_pointer", lambda: None)
+    return root, deep
+
+
+def test_the_writer_lock_is_the_deployment_roots_from_any_directory(cli, deployment, monkeypatch):
+    spec_file, projected, _ = cli
+    root, deep = deployment
+    taken = []
+    real = cl.write
+    monkeypatch.setattr(cl, "write", lambda *a, lock_path, **k: taken.append(lock_path) or real(*a, lock_path=lock_path, **k))
+    for where in (deep, root.parent):                 # two operators, two directories
+        monkeypatch.chdir(where)
+        assert cl.main(["write", str(spec_file), "--task", "t", "--dry-run"]) == 0
+        assert not (where / ".shanty").exists() or where == root.parent
+    assert taken == [root / "crew-lanes" / "writer.lock"] * 2
+    assert not (deep / ".shanty").exists()
+
+
+def test_no_deployment_refuses_and_creates_nothing(cli, tmp_path, monkeypatch, capsys):
+    from shantytown import deployment as dep
+    spec_file, projected, _ = cli
+    lonely = tmp_path / "nowhere"
+    lonely.mkdir()
+    monkeypatch.chdir(lonely)
+    monkeypatch.delenv("SHANTY_ROOT", raising=False)
+    monkeypatch.setattr(dep, "read_pointer", lambda: None)
+    assert cl.main(["write", str(spec_file), "--task", "t"]) == 2
+    assert "no shantytown deployment root" in capsys.readouterr().out
+    assert not (lonely / ".shanty").exists() and projected == []
+
+
+def test_shares_serialize_as_valid_xsd_decimal():
+    lane = cl.Lane(**{**spec()[0].__dict__, "share": cl.Decimal("1E-7")})
+    assert '"0.0000001"^^<http://www.w3.org/2001/XMLSchema#decimal>' in cl.to_turtle([lane])
+    assert cl.read_lanes(triples([lane])) == [lane]
+
+
+def test_check_with_a_bad_graph_is_a_usage_error(cli, capsys):
+    assert cl.main(["check", "--graph", "not an iri"]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("usage:") and "UNKNOWN" not in out

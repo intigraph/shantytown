@@ -157,7 +157,7 @@ def to_turtle(lanes: list[Lane]) -> str:
             f"    <{NS}laneSelectorLabel> {_literal(lane.selector)} ;\n"
             f"    <{NS}laneEpic> <{NS}{lane.epic}> ;\n"
             f"    <{NS}priorityBand> {_literal(lane.band)} ;\n"
-            f"    <{NS}minCapacityShare> \"{lane.share}\"^^<{XSD}decimal> ;\n"
+            f"    <{NS}minCapacityShare> \"{format(lane.share, 'f')}\"^^<{XSD}decimal> ;\n"
             f"    <{NS}laneExecutor> {_literal(lane.executor)} ;\n"
             f"    <{NS}unattendedAfterHours> \"{lane.unattended_hours}\"^^<{XSD}integer> ;\n"
             f"    <{PROV}wasDerivedFrom> <{NS}{lane.source}> .\n")
@@ -273,7 +273,7 @@ def read_lanes(rows, *, truncated: bool = False) -> list[Lane]:
 
 @contextlib.contextmanager
 def _writer_lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(exist_ok=True)          # inside an existing root only; never creates a root
     with open(path, "a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
@@ -328,7 +328,8 @@ def main(argv=None) -> int:
     w.add_argument("--task", required=True)
     w.add_argument("--graph")
     w.add_argument("--dry-run", action="store_true")
-    w.add_argument("--root", type=Path, default=Path(os.environ.get("SHANTY_ROOT", ".shanty")))
+    w.add_argument("--root", type=Path, default=None,
+                   help="deployment root (default: st's resolver: SHANTY_ROOT, walk-up, pointer)")
     c = sub.add_parser("check", help="read every lane and apply the consumer re-check")
     c.add_argument("--graph")
     args = parser.parse_args(argv)
@@ -338,6 +339,9 @@ def main(argv=None) -> int:
     except Exception as error:
         print(f"crew lanes UNKNOWN: registry unavailable: {type(error).__name__}: {error}")
         return 3
+    if args.graph is not None and not _IRI.fullmatch(args.graph):
+        print(f"usage: --graph must be an absolute IRI, got {args.graph!r}")
+        return 2
     if args.verb == "check":
         try:
             lanes = read_lanes(read_rows(registry, args.graph))
@@ -356,11 +360,18 @@ def main(argv=None) -> int:
     except (OSError, ValueError, LaneRefused) as error:
         print(f"refused: {error}")
         return 2
+    # One lock per DEPLOYMENT (rex-4): resolve the root the way st does, and never
+    # invent one; a cwd-relative fallback would give each operator a private lock.
+    from .deployment import resolve_root, BY_CWD
+    root, how = resolve_root(args.root)
+    if how == BY_CWD or not root.is_dir():
+        print(f"refused: no shantytown deployment root found ({root}); pass --root or set SHANTY_ROOT")
+        return 2
     project = ((lambda turtle: print(turtle)) if args.dry_run
                else _adapter_project(args.task, args.graph))
     try:
         written = write(proposed, read_existing=lambda: read_rows(registry, args.graph),
-                        project=project, lock_path=args.root / "crew-lanes" / "writer.lock")
+                        project=project, lock_path=root / "crew-lanes" / "writer.lock")
     except LaneRefused as error:
         print(f"refused: {error}")
         return 2
