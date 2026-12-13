@@ -11476,7 +11476,12 @@ def _cmd_anchor(a) -> int:
     if getattr(a, "harness", False):
         return _anchor_harness(a, me)
     try:
-        p, _anchor_tracker, registry = _resolve_anchor(a, me, require_complete=True, display=True)
+        # n0wc: status bars and hooks run anchor every few seconds. Share
+        # complete owner projections within the stale TTL and read once:
+        # an unreadable plate is UNKNOWN below, never a restarted fan-out.
+        from .owner_display_cache import hook_reads
+        with hook_reads():
+            p, _anchor_tracker, registry = _resolve_anchor(a, me, require_complete=True, display=True)
     except LookupError as e:
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED

@@ -477,6 +477,11 @@ def _retry_owner_projection(function):
             raise ValueError("owner projection recovery allowance must be 3..8")
         budget = {"remaining": tokens,
                   "deadline": time.monotonic() + 3 * kwargs.get("timeout", 30)}
+        from .owner_display_cache import single_attempt
+        if single_attempt():
+            # n0wc: a Stop hook reads once. A moved watermark, store or a
+            # timeout leaves the plate UNKNOWN instead of restarting the read.
+            budget["remaining"] = 1
         error = "projection changed"
         while budget["remaining"]:
             budget["remaining"] -= 1
