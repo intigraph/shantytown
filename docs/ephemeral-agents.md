@@ -228,6 +228,23 @@ are not copied. Missing, malformed or foreign observation data abstains, and a
 publication failure does not change launch admission. Dry runs publish nothing.
 This is observability data, not a new authorization or freshness proof.
 
+### Who authors a job's result
+
+Every job ending runs through one path, whichever process runs it: the job's own
+`--report`, a `--stop` or `--retry` by its lead, the tend reaper, a budget end,
+or a refused launch. That path writes the closed evidence child and the one
+parent summary with the job's name as the tracker actor. It does this even when
+the st controller writes them for a job that never ran. The signing profile is
+unchanged, so the store still records the process principal as the audit trail
+of who actually wrote. On a refused or failed launch, the summary also says that
+the job never ran and that the st controller recorded the result.
+
+There is one fallback. Only the Seeds (`sd`) tracker accepts a declared actor.
+On another tracker backend st names no actor on these writes, so the backend's
+own default applies, usually the process user. Controller receipts that are not
+a job's result keep the process actor: queue-ticket comments, TTL notices and
+workspace-reap notes.
+
 ## Lifecycle
 
 ### Review report to enqueue Action (default OFF)
