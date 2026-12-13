@@ -581,7 +581,7 @@ def test_blocked_ending_without_pr_pushes_the_branch_only(source, monkeypatch):
 def test_respawn_resumes_a_branch_only_checkpoint(source):
     root, _, rec = source
     rec.update(result={'verdict': 'blocked'},
-               publication={'branch': f"wt/{rec['name']}", 'head': 'c' * 40, 'verified': True})
+               branch_checkpoint={'repo': rec['repo'], 'branch': f"wt/{rec['name']}", 'head': 'c' * 40})
     eph.write(root, rec)
     new = {**rec, 'name': 'eph-task-def456', 'publication': None, 'result': None}
     checkpoint.resume(root, new)
@@ -844,3 +844,58 @@ def test_stranded_push_refuses_an_expected_commit_it_cannot_resolve(source):
     git(ws, 'commit', '-qam', 'fix(module): work')
     note = eph.push_stranded_work(rec, base='main', expected='f' * 40)
     assert 'NOT pushed' in note and not rec.get('publication')
+
+
+def test_branch_checkpoint_needs_this_attempts_own_push(source, monkeypatch):
+    """A preloaded same-head receipt is not this attempt's push (aegis-b3d9 review)."""
+    from shantytown import publication_text
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    prior = {'branch': f"wt/{rec['name']}", 'head': head, 'verified': True}
+    rec['publication'] = dict(prior)
+    monkeypatch.setattr(checkpoint.preflight, 'verify_origin', lambda *a: None)
+    monkeypatch.setattr(checkpoint.preflight, 'git', lambda ws_, *args: head if args[0] == 'rev-parse' else '')
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(eph, 'push_stranded_work',
+                        lambda *a, **k: 'branch NOT pushed: worktree is not on the job branch')
+    with pytest.raises(eph.Refused, match='NOT pushed'):
+        checkpoint.push_branch(rec, head, api=None)
+    assert rec['publication'] == prior
+
+
+def test_refused_ending_names_the_focused_push_and_respawn_resumes_it(source, monkeypatch):
+    """Focused validation pushed A; the ending's checkpoint is refused. The
+    comment and a respawn still name A, newer work stays unpublished, no PR."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    receipt = {'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+               'verified': True, 'branch_only': True}
+    publication_receipt.submit(root, rec['name'], receipt, ws)
+    assert 'branch checkpoint recorded' in publication_receipt.merge(root, rec['name'])
+    # Newer work plus an uncommitted instruction change: the ending refuses its commit.
+    (ws / 'module.py').write_text('newer\n')
+    (ws / 'AGENTS.md').write_text('# changed\n')
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('opened a PR'))
+    current = eph.read(root, rec['name'])
+    note = checkpoint.preserve(root, current, api=lambda *a, **k: pytest.fail('PR API'), verdict='blocked')
+    assert note.startswith('end publication: unpublished')
+    assert f"last pushed checkpoint wt/{rec['name']} at {a}" in note
+    remote_head = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', f"refs/heads/wt/{rec['name']}"],
+                                 capture_output=True, text=True).stdout.strip()
+    assert remote_head == a
+    ended = eph.read(root, rec['name'])
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
+           'branch_checkpoint': None, 'end_publication': None}
+    checkpoint.resume(root, new)
+    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': a} and not new.get('pr')

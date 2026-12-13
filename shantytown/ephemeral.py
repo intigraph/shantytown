@@ -4161,6 +4161,19 @@ def record_publication(root, name, receipt, workspace):
         write(root, rec)
 
 
+def record_branch_checkpoint(root, name, checkpoint, workspace):
+    """A verified pushed job branch, kept apart from PR bindings (aegis-b3d9)."""
+    with lock(root):
+        rec = read(root, name)
+        if (not rec or not source_job(rec) or rec.get("state") not in (LIVE, LAUNCHING)
+                or rec.get("workspace") != str(workspace)
+                or checkpoint.get("branch") != f"wt/{name}"
+                or not _SHA.fullmatch(checkpoint.get("head") or "")):
+            raise Refused("branch checkpoint is not bound to a live source-job checkout")
+        rec["branch_checkpoint"] = dict(checkpoint)
+        write(root, rec)
+
+
 def remove_workspace(rec: dict, root, git=_git) -> str:
     """'removed', 'kept (holds work)' or 'none'. Never discards output."""
     ws = rec.get("workspace")

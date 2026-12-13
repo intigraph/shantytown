@@ -228,9 +228,17 @@ def push_branch(rec, head, *, api, git=eph._git):
         raise eph.Refused(str(error)) from None
     # Push exactly the scanned commit, never HEAD (aegis-b3d9 review): a commit
     # made after the scan must not reach the public branch.
+    # Only this attempt's own verified push counts (aegis-b3d9 review): a
+    # receipt left from an earlier push at the same head proves nothing now.
+    prior = rec.pop('publication', None)
+    branch = f"wt/{rec.get('name')}"
     note = eph.push_stranded_work(rec, git=git, expected=head)
     pushed = rec.get('publication') or {}
-    if pushed.get('verified') is not True or pushed.get('head') != head:
+    if (not note.startswith('pushed ') or pushed.get('verified') is not True
+            or pushed.get('head') != head or pushed.get('branch') != branch):
+        rec.pop('publication', None)
+        if prior is not None:
+            rec['publication'] = prior
         raise eph.Refused(note or 'branch push unverified; inspect before retrying')
     return {'repo': rec['repo'], 'branch': pushed['branch'], 'head': head,
             'verified': True, 'pr': None, 'branch_only': True}
@@ -331,16 +339,25 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 # Unfinished: the branch is the checkpoint, named in the ending's
                 # item comment; no pull request exists for it (aegis-b3d9).
                 outcome = {'state': 'pushed', 'head': head, 'branch': receipt['branch']}
+                rec['branch_checkpoint'] = {'repo': rec['repo'], 'branch': receipt['branch'], 'head': head}
             if receipt.get('final'):
                 outcome['final'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
+    saved = rec.get('branch_checkpoint') or {}
+    if outcome['state'] == 'unpublished' and saved.get('head'):
+        # This ending's own checkpoint failed; an earlier verified push of the
+        # job branch still holds the work (aegis-b3d9). Name it, never a PR.
+        outcome['checkpoint'] = dict(saved)
     rec['end_publication'] = outcome
     _save(root, rec)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
+    if 'checkpoint' in outcome:
+        where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; no PR until done"
+
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
 
 
@@ -352,16 +369,22 @@ def resume(root, rec):
     for the new job to fetch and merge; no PR exists to adopt."""
     if rec.get('job') != 'task' or rec.get('pr') or rec.get('uid_binding'):
         return
+    def saved(row):
+        pub = row.get('publication') or {}
+        if pub.get('verified') is True and pub.get('pr'):
+            return pub
+        branch = row.get('branch_checkpoint') or {}
+        if (branch.get('branch') == f"wt/{row.get('name')}"
+                and eph._SHA.fullmatch(str(branch.get('head') or ''))):
+            return branch
+        return None
     previous = [row for row in eph.records(root)
                 if row.get('name') != rec['name'] and row.get('item') == rec.get('item')
                 and row.get('repo') == rec.get('repo') and row.get('forge') == rec.get('forge')
-                and row.get('result') and (row.get('publication') or {}).get('verified')
-                and ((row.get('publication') or {}).get('pr')
-                     or eph._SHA.fullmatch(str((row.get('publication') or {}).get('head') or ''))
-                     and str((row.get('publication') or {}).get('branch') or '').startswith('wt/'))]
+                and row.get('result') and saved(row)]
     if previous:
         latest = max(previous, key=lambda row: row.get('spawned_at', 0))
-        pub = latest['publication']
+        pub = saved(latest)
         rec['resumed_from'] = latest['name']
         if pub.get('pr'):
             rec['pr'] = pub['pr']
