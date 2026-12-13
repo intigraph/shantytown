@@ -4920,7 +4920,10 @@ def _forge_full_name(slug: str) -> str | None:
     return name if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) else None
 
 
-def _spawn_item_comment(a):
+def _spawn_item_comment(a, actor=None):
+    """The item-comment leg. `actor` names the ephemeral job a result comment
+    is written for: st's controller may record it (a refused launch), but job
+    writes carry the job identity."""
     from .work_item import _comments, exact, comment_verified
 
     def comment(item_id, body):
@@ -4928,10 +4931,29 @@ def _spawn_item_comment(a):
         # only the comment leg, never the event or the teardown (notify()).
         tracker = _tracker(a)
         exact(tracker, item_id)
-        receipt = _comments(tracker, item_id, body)
+        with _declared_actor(tracker, actor):
+            receipt = _comments(tracker, item_id, body)
         if not comment_verified(tracker, item_id, body, receipt):
             raise RuntimeError("item comment readback unproven")
     return comment
+
+
+@contextlib.contextmanager
+def _declared_actor(tracker, actor):
+    """Name `actor` (an ephemeral job) on this tracker's writes for the block.
+
+    Job writes carry the job identity even when the st controller makes them
+    for the job, e.g. after a refused launch. The process principal is still
+    recorded by the store; it is the audit trail for who actually wrote."""
+    if not actor:
+        yield
+        return
+    previous = getattr(tracker, "declared_actor", None)
+    tracker.declared_actor = actor
+    try:
+        yield
+    finally:
+        tracker.declared_actor = previous
 
 
 def _spawn_result_evidence(a):
@@ -4950,9 +4972,10 @@ def _spawn_result_evidence(a):
         if isinstance(bound, (int, float)):
             tracker.timeout = max(bound, EVIDENCE_WRITE_TIMEOUT_S)
         try:
-            child = tracker.create(f"Ephemeral run result: {rec['name']}",
-                                   parent=rec['item'], description=body, status='closed',
-                                   close_reason='Completed run evidence')
+            with _declared_actor(tracker, rec['name']):
+                child = tracker.create(f"Ephemeral run result: {rec['name']}",
+                                       parent=rec['item'], description=body, status='closed',
+                                       close_reason='Completed run evidence')
         finally:
             if isinstance(bound, (int, float)):
                 tracker.timeout = bound
@@ -5105,7 +5128,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
     card_of, is_up, wake = _spawn_result_route(a, panes)
     rec, problems = eph.finish(a.root, name, verdict, summary, cause,
                                persist_event=events.persist,
-                               comment=_spawn_item_comment(a),
+                               comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
                                card_of=card_of, is_up=is_up, wake=wake if wake_result else None,
@@ -5185,7 +5208,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         return None
     try:
         if a.list:
-            recs = eph.records(a.root)
+            recs = eph.listing(a.root, eph.records(a.root))
             queued = eph.tickets(a.root)
             if a.json:
                 # A queued ticket is a job in state "queued" whose name is its
@@ -8638,27 +8661,28 @@ def _deliver_startup_inbox(a, card, panes, session: str) -> bool | None:
     codex_observed = False
     screen = ""
     try:
-        if job is not None and harness_mod.name_for(card, root=a.root) == "codex":
+        if harness_mod.name_for(card, root=a.root) == "codex":
             # Startup-anchor hooks can still own the turn after its marker
             # appears (aegis-5x2x). Wait before typing, never retry a send whose
             # delivery is uncertain or submit somebody else's composer text.
             from .tmux import _codex_submission_busy
-            from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER
+            from .triage import input_state, INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT
             deadline = time.monotonic() + 60
             for look in range(121):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    a._startup_failure = "startup anchor remained busy after 60s; nothing typed"
+                    a._startup_failure = "startup composer not ready after 60s; nothing typed"
                     return False
                 before = panes.capture(session, history=200, attrs=True,
                                        timeout=min(2, remaining))
-                if input_state(before) not in (INPUT_EMPTY, INPUT_PLACEHOLDER):
+                state = input_state(before)
+                if state not in (INPUT_EMPTY, INPUT_PLACEHOLDER, INPUT_ABSENT):
                     a._startup_failure = "startup composer is not confirmed empty; nothing typed"
                     return False
-                if not _codex_submission_busy(before):
+                if state != INPUT_ABSENT and not _codex_submission_busy(before):
                     break
                 if look == 120:
-                    a._startup_failure = "startup anchor remained busy after 60s; nothing typed"
+                    a._startup_failure = "startup composer not ready after 60s; nothing typed"
                     return False
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
         try:
@@ -8799,7 +8823,7 @@ def _verify_live_hooks(a, card, runtime, panes, session: str) -> int:
         # direction; reporting could-not-tell here would be a false alarm on
         # every leaf agent, and false alarms are what teach an operator to stop
         # reading the output.
-        print(f"  started {card.name} ({session}) — runtime live; the graph "
+        print(f"  {card.name} ({session}) — the graph "
               f"requires no stop directions of this agent.")
         return OK
     # cmdline is deliberately NOT a Panes protocol method (arnold's non-goal for
@@ -8848,7 +8872,7 @@ def _verify_live_hooks(a, card, runtime, panes, session: str) -> int:
     if failure is not None:
         return failure
     verified = sorted(need) if need else "none required by the graph"
-    print(f"  {card.name} ({session}) — runtime live, stop hooks VERIFIED "
+    print(f"  {card.name} ({session}) — stop hooks VERIFIED "
           f"on the live process: {verified}.")
     return OK
 
@@ -11015,8 +11039,13 @@ def _inbox_durable(a, agent, msg: str, panes, typed: str | None = None,
     # comment.
     if live:
         try:
-            panes.send(agent.pane, msg)
-            if _looks_stranded(panes, agent.pane):
+            submitted = panes.send(agent.pane, msg)
+            if harness_mod.name_for(agent, root=a.root) == "codex":
+                from .protocols import SubmissionObserved
+                if (not isinstance(submitted, SubmissionObserved)
+                        or not submitted.matches(agent.pane, msg)):
+                    raise PaneSubmissionUnverified("Codex turn start not observed")
+            elif _looks_stranded(panes, agent.pane):
                 print(f"  -> {agent.name}    delivered to inbox as {item.id} ({backend}); "
                       f"live input is still stranded — the open pointer survives for `st inbox`.")
                 return OK
@@ -11700,7 +11729,7 @@ def _cmd_anchor(a) -> int:
         print(f"  {me}: {feed_note}")
     if p.me.role == "administrator":
         from . import ephemeral as _eph
-        for line in _eph.render(_eph.live(a.root), time.time()):
+        for line in _eph.render(_eph.listing(a.root, _eph.live(a.root)), time.time()):
             print(f"  ephemeral: {line}")
     from . import context_hint
     if context_label := context_hint.crew_label(a.root, p.me):

@@ -126,7 +126,7 @@ def test_failure_diagnostic_is_saved_before_teardown_and_not_replaced(tmp_path, 
     panes = Panes()
     monkeypatch.setattr(cli, '_panes', lambda a: panes)
     monkeypatch.setattr(cli, '_spawn_result_route', lambda *a: (None, None, None))
-    monkeypatch.setattr(cli, '_spawn_item_comment', lambda a: lambda *a: None)
+    monkeypatch.setattr(cli, '_spawn_item_comment', lambda a, **_: lambda *a: None)
     monkeypatch.setattr(ephemeral, 'run_end', lambda *a: None)
     monkeypatch.setattr(ephemeral, 'notify', lambda *a, **kw: [])
     def teardown(root, ended, kill_session):

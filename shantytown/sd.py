@@ -81,6 +81,30 @@ GOVERNED_RELEASE_FIELDS = ('status', 'priority', 'labels', 'defer_until', 'title
 # parse error (exit 2), so every create carrying it fails before any write.
 SD_CREATE_FLAGS = {"due_at": "due", "close_reason": "reason"}
 
+# sd's exit code for a read that could not start (ErrorKind::Busy).
+SD_EXIT_BUSY = 9
+# TRANSITIONAL: sd before the BUSY kind (seeds-ai 0.39 .. 0.42.0) exits 1
+# for a shed read, recognisable only by this busy wording. It matches ONLY that
+# wording, never a plain timeout ("answered HTTP 408"), which keeps the
+# compatibility fallback.
+# REMOVE WHEN: seeds-ai 0.42.1 or later (shed read = exit 9 / BUSY) is
+# installed on every host that runs st. Then delete this pattern and its
+# clause in _sd_busy, and the legacy-wording cases in the tests.
+_LEGACY_BUSY = re.compile(r'\bis busy \(HTTP (?:408|429|503)\)')
+
+
+def _sd_busy(result) -> bool:
+    """Did sd fail because quipu shed the read before starting it?"""
+    if result.returncode == SD_EXIT_BUSY:
+        return True
+    try:
+        error = json.loads(result.stdout or '{}').get('error') or {}
+    except (ValueError, AttributeError):
+        error = {}
+    if isinstance(error, dict) and error.get('code') == 'BUSY':
+        return True
+    return bool(_LEGACY_BUSY.search(_failure_reason(result)))
+
 
 class SdTracker(BrTracker):
     """BrTracker over `sd`, pinned to one proven store."""
@@ -367,6 +391,14 @@ class SdTracker(BrTracker):
             return None
         result = self._bd('msg', 'inbox', '--to', to, '--limit', str(limit), '--json')
         if result.returncode:
+            # A busy quipu (a shed read: sd exit 9 / BUSY) never widens: the
+            # compatibility enumeration is a LARGER read against a server that
+            # has just said it is full. Checked before the 408
+            # rule, because a background sd reports a shed 408 with
+            # Retry-After as busy and its message still says "HTTP 408".
+            if _sd_busy(result):
+                raise RuntimeError(f'sd msg inbox UNKNOWN: quipu busy, read not started; '
+                                   f'not widening: {_failure_reason(result)}')
             # Native query timeouts permit the compatibility enumeration;
             # other failures retain their refusal rather than widen reads.
             if re.search(r'HTTP 408\b', _failure_reason(result)):
@@ -1536,7 +1568,12 @@ class SdTracker(BrTracker):
         from .actor_identity import authenticated_actor
         actor = authenticated_actor() or os.environ.get("SHANTY_AGENT", "").strip()
         explicit_actor = any(arg == "--actor" or arg.startswith("--actor=") for arg in args)
-        identity = ["--actor", actor] if actor and not explicit_actor else []
+        # A write the st controller makes FOR an ephemeral job (its result
+        # evidence after a refused launch) carries the job's name as the actor;
+        # the signing profile, and so the recorded principal, stay this process.
+        declared = getattr(self, "declared_actor", None)
+        named = declared or actor
+        identity = ["--actor", named] if named and not explicit_actor else []
         translated = list(self._translate(args))
         from .tracker_result import active
         if active() and "--json" not in translated:
@@ -1589,7 +1626,7 @@ class SdTracker(BrTracker):
             result = None
             try:
                 if mutation(self._translate(args)) and not pinned_config:
-                    asserted = actor
+                    asserted = named
                     for i, arg in enumerate(args):
                         if arg.startswith('--actor='):
                             asserted = arg.partition('=')[2]

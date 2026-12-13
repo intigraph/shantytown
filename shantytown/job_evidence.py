@@ -22,6 +22,13 @@ def failure_class(error):
     return type(error).__name__
 
 
+#: Result causes that end a job before its agent ever started. The st
+#: controller records these results itself, under the job's name, so the
+#: summary must say plainly that the job did no work.
+NEVER_RAN = ("launch refused", "launch failed")
+NEVER_RAN_NOTE = "{cause} before start; the job never ran; result recorded by the st controller."
+
+
 def summary(rec, evidence):
     result = rec['result']
     publication = rec.get('publication') or rec.get('end_publication') or {}
@@ -29,6 +36,8 @@ def summary(rec, evidence):
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
     parts = [f"Ephemeral {rec['job']}: {result['verdict'].upper()}."]
+    if result.get('cause') in NEVER_RAN:
+        parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
     if repo and pr:
         parts.append(f'PR: {repo}#{pr}.')
     if head:
@@ -37,7 +46,7 @@ def summary(rec, evidence):
     if len(pointer) > 400:
         raise ValueError('evidence identifier exceeds receipt budget')
     if repo and pr and len(' '.join(parts) + pointer) > 600:
-        parts[1] = f'PR: #{pr}.'
+        parts = [f'PR: #{pr}.' if part.startswith('PR: ') else part for part in parts]
     return ' '.join(parts)[:600 - len(pointer)] + pointer
 
 
