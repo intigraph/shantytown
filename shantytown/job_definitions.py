@@ -56,6 +56,13 @@ def _bounded_run(args, *, stdout, stderr, timeout):
         process.stdout.close()
 
 
+def definition_digest(raw: dict) -> str:
+    """Use the same canonical JSON at resolution and at Shuttle start."""
+    encoded = json.dumps(raw, sort_keys=True, separators=(',', ':'),
+                         ensure_ascii=True, allow_nan=False).encode('ascii')
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def resolve(kind, *, expected=None, runner=None):
     if kind not in (*NAMES, 'merge', 'triage'):
         raise DefinitionUnavailable(f'unknown job kind {kind!r}')
@@ -82,9 +89,7 @@ def resolve(kind, *, expected=None, runner=None):
             raise DefinitionUnavailable('Quipu definition reply exceeds bound')
         reply = json.loads(payload)
         raw, digest = reply['definition'], reply['digest']
-        encoded = json.dumps(raw, sort_keys=True, separators=(',', ':'),
-                             ensure_ascii=True, allow_nan=False).encode('ascii')
-        if (not re.fullmatch('[0-9a-f]{64}', digest) or hashlib.sha256(encoded).hexdigest() != digest
+        if (not re.fullmatch('[0-9a-f]{64}', digest) or definition_digest(raw) != digest
                 or (expected is not None and expected != digest)):
             raise DefinitionUnavailable('Quipu definition pinned digest mismatch')
         if raw['name'] != name or raw['version'] != '1':
