@@ -1739,7 +1739,7 @@ def _bound_job_servers(rec: dict) -> set:
 
 
 def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
-                          before_provision=False) -> str:
+                          before_provision=False, kit_unavailable: str | None = None) -> str:
     """Why the launcher must NOT accept Claude Code's folder-trust dialog for this
     job's worktree, or "" when it may (sattler ruling, aegis-e579, 11-21).
 
@@ -1800,11 +1800,25 @@ def trust_surface_refusal(rec: dict | None, *, run=None, expected_servers=None,
         if not isinstance(servers, dict):
             return f"mcpServers must be a JSON object: {diagnostic}"
         servers = set(servers)
-        allowed = set(expected_servers if expected_servers is not None else ())
-        # The job-only servers st bound into THIS job's hashed spec (za4f.2:
-        # an anonymous quipu-read) are st's kit too; provisioning writes
-        # them into .mcp.json before the trust dialog appears.
-        allowed |= _bound_job_servers(rec)
+        if kit_unavailable is None:
+            allowed = set(expected_servers if expected_servers is not None else ())
+            # The job-only servers st bound into THIS job's hashed spec (za4f.2:
+            # an anonymous quipu-read) are st's kit too; provisioning writes
+            # them into .mcp.json before the trust dialog appears.
+            allowed |= _bound_job_servers(rec)
+        else:
+            # The live kit could not be read at launch (its source did not
+            # answer). An empty comparison set would blame the kit's own
+            # servers. Compare instead with the names provisioning recorded
+            # for this job, which it checked against the kit it had loaded;
+            # the digest check below still pins the exact bytes. No record:
+            # refuse, and say why.
+            recorded = rec.get("kit_mcp_servers")
+            if not (isinstance(recorded, list) and recorded
+                    and all(isinstance(name, str) for name in recorded)):
+                return (f"{diagnostic}: the provisioned kit could not be read "
+                        f"({kit_unavailable}) and provisioning recorded no kit for this job")
+            allowed = set(recorded)
         if not allowed or not servers <= allowed:
             return f"{diagnostic} names servers outside the provisioned kit: " + \
                    ", ".join(sorted(servers - allowed)[:5] or ["(no kit to compare)"])

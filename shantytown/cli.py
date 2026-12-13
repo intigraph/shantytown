@@ -3994,6 +3994,14 @@ def _observe_live(runtime, panes, session, card=None, *, trust_guard=None,
     return False
 
 
+def _kit_unavailable(error) -> str:
+    """A bounded reason for an unreadable kit; never an HTTP body or secret."""
+    from .tooling import ToolingError
+    if isinstance(error, ToolingError):
+        return str(error)[:120]
+    return type(error).__name__
+
+
 def _job_trust_guard(a, card):
     """For an ephemeral job, the check that must pass before its folder-trust
     dialog is accepted (aegis-e579); None for a crew card, whose workspace the
@@ -4003,13 +4011,15 @@ def _job_trust_guard(a, card):
         return None
 
     def guard():
+        unavailable = None
         try:
             from .provision import expected_servers
             servers = expected_servers(a.root)
-        except Exception:  # noqa: BLE001 -- no kit to compare: .mcp.json refuses
-            servers = ()
+        except Exception as error:  # noqa: BLE001 -- the guard refuses or uses provisioning's record
+            servers, unavailable = (), _kit_unavailable(error)
         return _eph.trust_surface_refusal(_eph.read(a.root, card.name),
-                                          expected_servers=servers)
+                                          expected_servers=servers,
+                                          kit_unavailable=unavailable)
     return guard
 
 
@@ -6030,13 +6040,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # workspace with no dialog at all, so this is its only gate; Claude
         # re-checks at its trust dialog. Fail closed: nothing is launched.
         if rec.get("worktree_of"):
+            unavailable = None
             try:
                 from .provision import expected_servers
                 kit = expected_servers(a.root)
-            except Exception:  # noqa: BLE001 -- no kit: an .mcp.json refuses
-                kit = ()
+            except Exception as error:  # noqa: BLE001 -- refuses, or uses provisioning's record
+                kit, unavailable = (), _kit_unavailable(error)
             if why := eph.trust_surface_refusal(
-                    rec, expected_servers=kit, before_provision=True):
+                    rec, expected_servers=kit, before_provision=True,
+                    kit_unavailable=unavailable):
                 raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
         # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
         # report and a teardown, including a launch that is refused.

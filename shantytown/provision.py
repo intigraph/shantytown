@@ -1167,14 +1167,20 @@ def _record_job_kit_file(card: Agent, root, ws: Path, rel: str, body: str | None
         eph.write(root, rec)
 
 
-def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
+def _record_job_mcp(card: Agent, root, ws: Path, rendered: str, kit=None) -> None:
     """Record the sha256 of the .mcp.json just published into an ephemeral
     job's workspace, so the trust guard admits exactly st's own bytes.
 
     The guard used to admit any .mcp.json whose server NAMES were the kit's,
     so a planted file reusing a kit name with its own command would have been
     trusted (aegis-8et). No record, or a record for another workspace, records
-    nothing: the guard then refuses the file, failing closed."""
+    nothing: the guard then refuses the file, failing closed.
+
+    With `kit` (the server names this provisioning loaded), it also records the
+    published server names, but only when every one is a kit server or one of
+    the job's own hash-bound servers. The launch guard falls back to that record
+    when the live kit cannot be read at launch; the digest still pins the bytes.
+    A name outside the kit records no names, so that fallback refuses."""
     from . import ephemeral as eph
     if not eph.is_ephemeral_name(card.name):
         return
@@ -1188,6 +1194,11 @@ def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
         if target.is_symlink() or target.read_bytes() != rendered.encode("utf-8"):
             return
         rec["kit_mcp_sha256"] = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        rec.pop("kit_mcp_servers", None)
+        if kit is not None:
+            names = set(servers_in_text(rendered))
+            if names <= set(kit) | eph._bound_job_servers(rec):
+                rec["kit_mcp_servers"] = sorted(names)
         eph.write(root, rec)
 
 
@@ -1494,7 +1505,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
-    _record_job_mcp(card, root, ws, rendered)
+    _record_job_mcp(card, root, ws, rendered,
+                    kit=servers_in_text(template if template is not None else tmpl.read_text()))
     _project_codex_mcp(card, root, rendered, template)
     if card.harness == "agy":
         from .agy import project_mcp
