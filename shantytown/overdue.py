@@ -160,7 +160,7 @@ class OverdueAlerter:
                     or (event.get("recipient") is not None and not isinstance(event["recipient"],str))):
                 raise ValueError("invalid unlock reminder event")
             current.append({"id":event["id"],"due_at":event["episode"],
-                            "assignee":event["recipient"],"kind":"unlock"})
+                            "assignee":event["recipient"],"kind":"unlock","lapsed":event.get("lapsed", False)})
             if self.unlock_target is not None and event["id"] != self.unlock_target:
                 raise ValueError("unlock event escaped reaction target")
         try:
@@ -278,6 +278,10 @@ class OverdueAlerter:
             unlock_count = len(keys) - overdue_count - len(spec_keys)
             body = (f"Work reminders ({overdue_count} overdue, {unlock_count} unlocked): {preview}. "
                     "Close, re-rank, or re-date with a reason. Full digest: notify/overdue.json.")
+            lapses = [details[key]["id"] for key in keys if details[key].get("lapsed")]
+            if lapses:
+                body = (f"Work reminders ({overdue_count} overdue, {unlock_count-len(lapses)} unlocked, "
+                        f"{len(lapses)} lapsed blocks) — {preview}. Re-check with st work recheck <id>.")
             if spec_keys:
                 notices = []
                 for key in spec_keys[:3]:

@@ -731,7 +731,7 @@ class SdTracker(BrTracker):
             raise ValueError("unlock target identity UNKNOWN")
         return identifier
 
-    def unlock_events(self, identifier=None):
+    def unlock_events(self, identifier=None, *, include_observed=False):
         args = () if identifier is None else (self._unlock_target(identifier),)
         value = self._blocker_result("events", *args)
         events = value.get("events")
@@ -756,6 +756,8 @@ class SdTracker(BrTracker):
                 raise ValueError("unlock event escaped target")
             rows.append({"kind":"unlock","id":event["issue_id"],
                          "episode":event["event_id"],"recipient":event.get("assignee")})
+            if include_observed:
+                rows[-1]["observed_at"] = event.get("observed_at")
         return Answer.complete_read(rows,how="selected Seeds persistent pending unlock events")
 
     def unlock_receipt(self, identifier, event_id):
