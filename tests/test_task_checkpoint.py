@@ -983,13 +983,14 @@ def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypa
     b = branch_head
     assert note.startswith('end publication: unpublished')
     assert f"last pushed checkpoint wt/{rec['name']} at {b}" in note and a not in note
+    assert 'PR state UNKNOWN' in note
     ended = eph.read(root, rec['name'])
     ended['result'] = {'verdict': 'blocked'}
     eph.write(root, ended)
     new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
            'branch_checkpoint': None, 'end_publication': None}
     checkpoint.resume(root, new)
-    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b}
+    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b, 'pr': 'unknown'}
 
 
 @pytest.mark.parametrize('bound,url', [
@@ -1022,3 +1023,68 @@ def test_branch_receipt_on_another_forge_is_refused_with_the_default_api(source,
     with pytest.raises(eph.Refused, match='origin'):
         publication_receipt.merge(root, rec['name'])
     assert not eph.read(root, rec['name']).get('branch_checkpoint')
+
+
+def test_lost_create_reply_is_unknown_and_a_respawn_never_opens_a_second_pr(source, monkeypatch):
+    """The forge creates the DONE PR but the reply is lost. The ending must not
+    claim no PR exists, and across both jobs exactly one create happens."""
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    forge = {}          # head branch -> PR number, the server's real state
+    creates = []
+
+    def create(ws_, repo, base, item, body, title, decisions, **kwargs):
+        branch = checkpoint.preflight.git(ws_, 'symbolic-ref', '--short', 'HEAD')
+        if branch in forge:
+            raise checkpoint.preflight.Refused('candidate branch already has an open PR')
+        creates.append(branch)
+        forge[branch] = 40 + len(creates)
+        raise OSError('connection reset after the server created the PR')
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
+                        lambda api, repo, branch: [forge[branch]] if branch in forge else [])
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    first = eph.read(root, rec['name'])
+    note = checkpoint.preserve(root, first, api=lambda *a, **k: {}, verdict='done',
+                               summary='Finished the module change.')
+    assert 'no PR until done' not in note and 'PR state UNKNOWN' in note
+    ended = eph.read(root, rec['name'])
+    assert ended['branch_checkpoint']['pr'] == 'unknown'
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    # The respawn resumes that branch on its own job branch and reports done.
+    name = 'eph-task-def456'
+    git(ws, 'checkout', '-qb', f'wt/{name}')
+    new = {**ended, 'name': name, 'publication': None, 'result': None, 'pr': None,
+           'branch_checkpoint': None, 'end_publication': None, 'spawned_at': 2}
+    checkpoint.resume(root, new)
+    assert new['resume_branch']['pr'] == 'unknown' and not new.get('pr')
+    eph.write(root, new)
+    (ws / 'module.py').write_text('final again\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change again')
+    second = eph.read(root, name)
+    note2 = checkpoint.preserve(root, second, api=lambda *a, **k: {}, verdict='done',
+                                summary='Finished the module change.')
+    first_branch = f"wt/{rec['name']}"
+    assert f"already has PR #{forge[first_branch]}" in note2
+    assert creates == [f"wt/{rec['name']}"]
+
+
+def test_unreadable_resumed_branch_pr_state_refuses_creation(source, monkeypatch):
+    _, ws, rec = source
+    rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'pr': 'unknown'}
+
+    def unreadable(*a, **k):
+        raise OSError('forge unavailable')
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', unreadable)
+    with pytest.raises(eph.Refused, match='PR state UNKNOWN'):
+        checkpoint.reconcile_resumed_pr(rec, api=None)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', lambda *a: [])
+    assert checkpoint.reconcile_resumed_pr(rec, api=None) is None

@@ -248,6 +248,27 @@ def push_branch(rec, head, *, api, git=eph._git):
             'verified': True, 'pr': None, 'branch_only': True}
 
 
+def reconcile_resumed_pr(rec, api):
+    """Refuse a fresh PR while the resumed job's branch may already have one.
+
+    A job that resumes an earlier job's branch works on its own wt/<job>
+    branch, so the create path's same-branch duplicate check cannot see a PR
+    the earlier job opened (for example one whose create reply was lost). The
+    forge is read for the resumed branch first: a PR found, or an unreadable
+    answer, refuses; only a definite "none" lets creation continue."""
+    saved = rec.get('resume_branch') or {}
+    branch = saved.get('branch')
+    if not branch:
+        return
+    try:
+        found = preflight.candidate_prs(api, rec['repo'], branch)
+    except Exception as error:
+        raise eph.Refused(f'resumed branch {branch} PR state UNKNOWN; refusing a second PR') from error
+    if found:
+        raise eph.Refused(f'resumed branch {branch} already has PR #{found[0]}; '
+                          'update that PR instead of opening another')
+
+
 def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
     """Use the existing publication gates, including metadata and remote read-back.
 
@@ -292,8 +313,16 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
         values, _, redacted = _sanitize(api, rec['repo'], rec.get('forge', 'github'),
                                         [('PR title', title), ('PR body', body)])
         title, body = values['PR title'], values['PR body']
-    result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
-                           create=True, draft=not final, api=api)
+    reconcile_resumed_pr(rec, api)
+    try:
+        result = preflight.run(ws, rec['repo'], 'main', item, body, title, [],
+                               create=True, draft=not final, api=api)
+    except Exception:
+        # The forge may have created the PR and lost only the reply: its
+        # existence is UNKNOWN, never absent, until a forge read settles it.
+        if rec.get('branch_checkpoint'):
+            rec['branch_checkpoint'] = {**rec['branch_checkpoint'], 'pr': 'unknown'}
+        raise
     info = api(f"repos/{rec['repo']}/pulls/{result['number']}")
     binding = task_publication.pr_binding(rec['repo'], result['number'], info,
                                           forge=rec.get('forge', 'github'))
@@ -359,7 +388,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
     if 'checkpoint' in outcome:
-        where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; no PR until done"
+        pr_note = ('PR state UNKNOWN (a create reply may have been lost); reconcile before any new PR'
+                   if saved.get('pr') == 'unknown' else 'no PR until done')
+        where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
 
@@ -374,7 +405,7 @@ def resume(root, rec):
         return
     def saved(row):
         pub = row.get('publication') or {}
-        if pub.get('verified') is True and pub.get('pr'):
+        if pub.get('verified') is True and type(pub.get('pr')) is int:
             return pub
         branch = row.get('branch_checkpoint') or {}
         if (branch.get('branch') == f"wt/{row.get('name')}"
@@ -390,7 +421,9 @@ def resume(root, rec):
         latest = max(previous, key=lambda row: row.get('spawned_at', 0))
         pub = saved(latest)
         rec['resumed_from'] = latest['name']
-        if pub.get('pr'):
+        if type(pub.get('pr')) is int:
             rec['pr'] = pub['pr']
         else:
             rec['resume_branch'] = {'branch': pub['branch'], 'head': pub['head']}
+            if pub.get('pr') == 'unknown':
+                rec['resume_branch']['pr'] = 'unknown'

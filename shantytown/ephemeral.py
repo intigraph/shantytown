@@ -2888,6 +2888,9 @@ def prompt(rec: dict) -> str:
                      f"branch {saved['branch']} at {saved['head']}. Fetch it "
                      f"(`git fetch origin {saved['branch']}`), verify that head, merge it into your "
                      "branch, rerun focused checks and continue from there instead of redoing it.")
+        if saved.get("pr") == "unknown":
+            metadata += (" A PR for that branch may already exist (its create reply was lost); "
+                         "st refuses a second one until the forge shows none.")
     if rec.get("resume_repair"):
         saved = rec["resume_repair"]
         metadata += (f"\nPrior local repair: {saved['head']} in bundle {saved['path']}. "
