@@ -535,3 +535,29 @@ def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypat
     # The refused ticket did not stay claimed: it is dropped with its reason.
     left = {t["item"]: t for t in eph.tickets(tmp_path)}
     assert calls[0] not in left and len(left) == 2
+
+
+def test_priority_ceiling_only_limits_auto_recruitment(store):
+    from shantytown import config
+    root, _, launched = store
+    path = root / "shantytown.toml"
+    assert config.load(root).ephemeral.recruit_max_priority is None
+    path.write_text(path.read_text().replace("recruit = false", "recruit = true")
+                    + "[ephemeral.pool]\nrecruit_max_priority = 0\n")
+    policy = config.load(root).ephemeral
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+               "--item", "explicit", "--priority", "1") == cli.OK
+    assert len(launched) == 1
+    rows = [row(f"work-{p}", priority=p) for p in range(5)]
+    from dataclasses import replace
+    fill(root, rows, pol=replace(policy, max_agents=6))
+    assert [t["item"] for t in eph.tickets(root)] == ["work-0"]
+
+
+@pytest.mark.parametrize("value", ["true", "-1", "5", '"0"'])
+def test_invalid_recruit_priority_ceiling(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f"[ephemeral.pool]\nrecruit_max_priority = {value}\n")
+    with pytest.raises(config.ConfigError, match="recruit_max_priority"):
+        config.load(tmp_path)

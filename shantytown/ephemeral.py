@@ -924,6 +924,15 @@ def enqueue(root, ticket: dict) -> None:
     _put(root, ticket)
 
 
+def requeue_launch(root, name: str, ticket: dict) -> None:
+    """Replace a torn-down reservation with its ticket under the ledger lock."""
+    rec = read(root, name)
+    if not rec or rec.get("state") != DONE or rec.get("result"):
+        raise Refused("launch teardown unproved or job already ended")
+    enqueue(root, ticket)
+    _path(root, name).unlink()
+
+
 def _order(t: dict):
     p = t.get("priority")
     return (p if isinstance(p, int) else UNRANKED,

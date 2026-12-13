@@ -459,10 +459,10 @@ new review.
 
 ## The spawn queue
 
-When another launch holds the account admission lock, the replacement ticket
-keeps the item claimed until the queue drains again. The ledger records the
-failed launch attempt as `launch requeued`. It creates no run evidence or
-result notification and starts no six-hour recruitment backoff.
+When another launch holds the account admission lock, the queue keeps the
+item claimed. Each requeue increments `attempts` and updates `last_reason`
+on the same ticket. It leaves no job record, evidence or result notification
+and starts no six-hour recruitment backoff.
 
 Source jobs resolve their checkout before enqueueing and store its absolute path
 in the ticket. A later drain uses that path even if its working directory or
@@ -552,7 +552,9 @@ A retry's superseded job does not drain: that slot is the retry's.
 Before this, nothing turned ready work into jobs. A slot that freed with an
 empty queue stayed idle until an administrator or lead spawned into it by hand.
 The pool fills itself (`shantytown/recruit.py`). This is on by default;
-`[ephemeral] recruit = false` switches it off, and that switch is the rollback.
+`[ephemeral] recruit = false` switches it off. Set `recruit_max_priority = 0` in
+`[ephemeral.pool]` to limit new recruits to P0 while allowing explicit
+launches at any priority. The default allows all priorities.
 
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
@@ -1215,7 +1217,7 @@ when chaski's receiver runs.
 Every job is one Shuttle workflow run, named after the job (`eph-task-…`).
 `shantytown/job_runs.py` holds the definitions and the lifecycle:
 
-- **start** once the ledger is written at spawn (`st-ephemeral-task-v1`, or
+- **start** on delivery or terminal launch failure (`st-ephemeral-task-v1`, or
   `st-ephemeral-review-v1` for a review job), in state `spawned`;
 - **claim** when the job's prompt is delivered (`mark_live`);
 - **end** on the recorded result: a task that reports `done`/`merged` walks

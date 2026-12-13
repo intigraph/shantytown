@@ -55,6 +55,7 @@ class State:
     cooling: frozenset = frozenset()
     #: Items whose newest finished task job reported done (or merged).
     done: frozenset = frozenset()
+    max_priority: int | None = None
 
 
 def repo_of(row) -> str | None:
@@ -82,6 +83,11 @@ def tier(row, focus, by_id) -> str:
 def skip_reason(row, state: State) -> str | None:
     """Why the pool must not recruit this row, or None. Order matters only for
     the counts: the first reason that applies is the one recorded."""
+    from .priority_advisory import priority
+    if state.max_priority is not None:
+        level = priority(row)
+        if level is None or not 0 <= level <= state.max_priority:
+            return "priority"
     labels = [v.lower() for v in (row.get("labels") or []) if isinstance(v, str)]
     title = str(row.get("title") or "")
     if str(row.get("status") or "").lower() in _CLOSED:
@@ -262,7 +268,7 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             now=None) -> State:
+             now=None, max_priority=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
     rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown)."""
@@ -287,7 +293,7 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
             heads[repo] = None if got is None else [str(h) for h in got]
         except Exception:  # noqa: BLE001 — an unreadable PR list skips that repo
             heads[repo] = None
-    return State(focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
+    return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
 
@@ -324,7 +330,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return result
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
-                     forge_token=forge_token, now=now)
+                     forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority)
     picks = rank(rows, state)[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers

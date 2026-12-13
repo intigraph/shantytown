@@ -3818,7 +3818,7 @@ def test_unverified_launch_requeues_once_in_a_fresh_pane(store, monkeypatch):
                '--item', 'it-1', '--priority', '1') == cli.OK
     first = launched[0].name
     retry, = eph.tickets(root)
-    assert retry['submission_retry'] and eph.read(root, first)['state'] == eph.DONE
+    assert retry['submission_retry'] and eph.read(root, first) is None
     assert not panes.exists('st-' + first)
     assert _st(root, '--drain') == cli.CANNOT_TELL
     assert len(launched) == 2 and launched[1].name != first
@@ -3834,7 +3834,8 @@ def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypa
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
                '--item', 'it-1') == cli.OK
     assert len(eph.tickets(root)) == 1 and not eph.live(root)
-    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+    assert not eph.records(root)
+    assert eph.tickets(root)[0]['last_reason'] == 'full'
 
 
 def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeypatch):
@@ -3852,11 +3853,44 @@ def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeyp
                '--item', 'it-1') == cli.OK
     ticket, = eph.tickets(root)
     assert ticket['item'] == 'it-1' and not eph.live(root)
+    assert not eph.records(root)
+    assert 'it-1' in recruit.claimed(root)
+    assert 'it-1' not in recruit.cooling(root, NOW)
+    assert 'account admission busy' in ticket['last_reason']
+
+
+def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
+    from shantytown import job_evidence
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    calls = []
+    for module, attr in ((eph, 'finish'), (eph, 'run_begin'), (eph, 'run_end'),
+                         (job_evidence, 'deliver'), (cli, '_spawn_quipu')):
+        monkeypatch.setattr(module, attr, lambda *a, key=attr, **kw: calls.append(key))
+
+    def busy(a):
+        a._admission_busy = True
+        a._startup_failure = f'busy {len(launched)}'
+
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False, during=busy)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.OK
+    original, = eph.tickets(root)
+    for attempt in range(1, 4):
+        if attempt > 1:
+            assert _st(root, '--drain') == cli.OK
+        ticket, = eph.tickets(root)
+        assert ticket['id'] == original['id']
+        assert ticket['attempts'] == attempt
+        assert ticket['last_reason'] == f'busy {attempt}'
+        assert eph.records(root) == [] and calls == []
+
+    panes.behaviour.update(rc=cli.OK, delivered=True, during=None)
+    assert _st(root, '--drain') == cli.OK
     rec, = eph.records(root)
-    assert rec['result']['cause'] == 'launch requeued'
-    assert 'it-1' in recruit.claimed(root, [rec], [ticket])
-    assert 'it-1' not in recruit.cooling(root, rec['ended_at'])
-    assert 'report_evidence' not in rec
+    assert rec['state'] == eph.LIVE and rec['ticket'] == original['id']
+    assert not eph.tickets(root) and calls == ['run_begin']
 
 
 def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
