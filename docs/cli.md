@@ -43,6 +43,8 @@ st attach --no-start          attach only if already running; never create a ses
 st work                       the item and the board
   item <show|update|comment|close> <id>
                               exact-ID operations on the configured work tracker
+  recheck <item> unblocked    remove lapsed gates and verify the item reopened
+  recheck <item> still-blocked --who <party> --reason <condition> --recheck-at <future RFC3339>
   repool <item>               hand an item back to the pool: status -> open AND
                               assignee cleared, one verified write. Clearing the
                               assignee alone leaves it in_progress — off `bd ready`,
@@ -515,7 +517,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-one. Eight verbs at the top level and forty-three grouped commands under five groups
+Fifty-two. Eight verbs at the top level and forty-four grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -1026,3 +1028,17 @@ Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
+
+### Re-checking lapsed Seeds gates
+
+With external unlock reminders enabled, the reminder reader inspects the exact
+item for each pending Seeds unlock. A blocked item with all gates lapsed appears
+on its owner's anchor and at Stop. A missing or down owner sends the reminder
+to the administrator. Ranking shows the oldest lapses, identifies missing live
+owners and raises P0 and P1 lapses. Acknowledging delivery keeps the duty open.
+
+Use `st work recheck <item> still-blocked --who human --reason "waiting for approval" --recheck-at <future-RFC3339>`
+to replace the expired condition. Use `st work recheck <item> unblocked` once
+the condition has been met. Both commands check current gates and verify the
+result. Seeds gate commands have no revision precondition. Coordinate concurrent
+edits and inspect the item before retrying an uncertain result.
