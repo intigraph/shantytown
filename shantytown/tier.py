@@ -545,6 +545,16 @@ def sole_role_holder(registry: Registry, role: str, *, host: str | None = None) 
     return names[0] if names else None
 
 
+def local_administrator(registry: Registry, root) -> str | None:
+    """THE eligibility rule for who administers this deployment (aegis-oo2):
+    the sole administrator card on the configured host (or with no host).
+    The gate backstop and the defer authority check both call this, so they
+    cannot disagree about who the administrator is."""
+    from .deployment import local_host
+    return sole_role_holder(registry, "administrator",
+                            host=local_host(root) if root is not None else None)
+
+
 def find_role_recipient(registry: Registry, role: str, *, stacked: bool = True) -> str | None:
     """The single recipient for `role`, first matching card in registry order.
 

@@ -307,3 +307,32 @@ def test_second_hop_message_is_role_neutral(tmp_path):
  r,_=_stage_one(tmp_path);sent=[]
  _Backstop(tmp_path,NOW,lambda who,msg:sent.append(msg) or who,administrator='admin-a',human_proxy='proxy-p').run(r,lambda _:None)
  assert 'prior administrator delivery verified' in sent[0]
+
+def _h1_dispatcher(tmp_path, *cards):
+ root=tmp_path/'root';root.mkdir();(root/'shantytown.toml').write_text('[host]\nname = "h1"\n')
+ reg=FilesRegistry(tmp_path/'crew')
+ for card in cards:reg.set(card)
+ tr=FilesTracker(tmp_path/'items');tr.update('paper',status='open',priority=0,notes=ASK);tr.update('code',status='open',priority=3)
+ return Dispatcher(reg,tr,NullPanes(),root=root),tr
+def _defer(d,who):
+ return d.defer('paper','bead','resume_when: closed:code',dependency_reason='Paper executes code',sattler_reason='why',gate_authority=who)
+def test_defer_accepts_the_local_administrator_beside_a_remote_one(tmp_path,monkeypatch):
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-b',role='administrator',host='h2'))
+ _defer(d,'admin-a')
+ assert tr.get('code').priority==0
+def test_defer_refuses_a_remote_only_administrator(tmp_path,monkeypatch):
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-b',role='administrator',host='h2'))
+ with pytest.raises(DeferRefused):_defer(d,'admin-b')
+ assert tr.get('code').priority==3
+def test_defer_refuses_two_administrators_on_the_same_host(tmp_path,monkeypatch):
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,tr=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-c',role='administrator',host='h1'))
+ with pytest.raises(DeferRefused,match='refusing to pick one'):_defer(d,'admin-a')
+ assert tr.get('code').priority==3
+def test_backstop_and_defer_share_one_eligibility_rule(tmp_path,monkeypatch):
+ from shantytown.notify import backstop_administrator
+ monkeypatch.delenv('SHANTY_HOST',raising=False)
+ d,_=_h1_dispatcher(tmp_path,Agent(name='admin-a',role='administrator',host='h1'),Agent(name='admin-b',role='administrator',host='h2'))
+ assert backstop_administrator(d.root,d.registry)=='admin-a'

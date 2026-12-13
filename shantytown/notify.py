@@ -1953,9 +1953,8 @@ def backstop_administrator(root, reg):
     """The sole card holding the administrator role on this host. Two holders
     raise AmbiguousRole inside the sweep's guarded block, so nothing is
     delivered and the ledger is retained."""
-    from .deployment import local_host
-    from .tier import sole_role_holder
-    return sole_role_holder(reg, "administrator", host=local_host(root))
+    from .tier import local_administrator
+    return local_administrator(reg, root)
 
 
 def backstop_human_proxy(root, log):

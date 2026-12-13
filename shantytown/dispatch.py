@@ -569,8 +569,10 @@ class Plan:
 class Dispatcher:
     def __init__(self, registry: Registry, tracker: Tracker, panes: Panes,
                  governor=None, sender: str | None = None, audit=None, handoff=None,
-                 binding=None, dependency_defer=None):
+                 binding=None, dependency_defer=None, root=None):
         self.registry = registry
+        # The deployment root, for host-scoped administrator resolution.
+        self.root = root
         self.tracker = tracker
         self.panes = panes
         self.handoff = handoff
@@ -1113,10 +1115,10 @@ class Dispatcher:
             if gate_target.id != active.arg:
                 raise DeferRefused("gate lookup returned a different target ID")
             try:
-                from .tier import sole_role_holder
+                from .tier import local_administrator
                 inherited_priority = validate_gate(
                     item, gate_target, dependency_reason, sattler_reason, gate_authority,
-                    administrator=lambda: sole_role_holder(self.registry, "administrator"))
+                    administrator=lambda: local_administrator(self.registry, self.root))
             except (ValueError, LookupError) as exc:
                 raise DeferRefused(str(exc)) from exc
             reason += "\ndependency_reason: " + dependency_reason.strip()
