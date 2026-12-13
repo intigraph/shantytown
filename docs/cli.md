@@ -565,13 +565,26 @@ deferral and removes old blocker-kind labels. The dependency controls readiness.
 A date-only bead request refuses before writing; no unchecked `blocked:bead`
 label is added. Dry runs validate the gate without writing either item or edge.
 
+On Seeds 0.39, `st work defer ITEM external` writes a native `sd blockers gate`.
+The caller owns the recheck, falling back to the assignee when the caller is
+unavailable. Supply a future `--until` or a date marker to set the recheck.
+For an event without a deadline, Seeds supplies its seven-day gate lifetime.
+The command verifies the active gate and `blocked` status. A recheck is a
+reminder to assess the condition again, not evidence that the event happened.
+
+Re-deferring the same request leaves its gate intact. To change a gate, the
+command checks for a single gate created by this path, stages the new notes,
+checks the gate again, then clears and replaces it. These are separate writes.
+If interrupted, inspect the item's notes and `sd show ITEM --json` gate list
+before retrying. Multiple or unrelated active gates require separate resolution.
+
 CI, review and merge waits stay `in_progress`, including P0 and milestone work.
 Record the exact head/run/review wake on the item. `st work defer` refuses both
 `ci-terminal:`/`pr-merged:` conditions and explicit CI/review/merge waits before
 any write, even with a 24-hour backstop, `--window` or `--dry-run`. Historical
 CI/PR deferrals remain readable; this does not manufacture green CI or release
 any existing gate. Record real technical prerequisites as dependency edges;
-external non-CI gates name their event with `blocked:external`.
+external non-CI gates name their event with `st work defer ITEM external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
@@ -592,7 +605,7 @@ and parked labels, future deadlines and other open dependencies
 continue to hold the item. The scheduled sweep reads the complete item and its
 condition again before reopening it.
 
-A `blocked:external` hold can be satisfied by an unambiguous `closed:`,
+A legacy `blocked:external` hold can be satisfied by an unambiguous `closed:`,
 `release:` or `installed:` condition only when its evaluator returns a definite
 MET. An unmet condition, an UNKNOWN read, additional prose or a human/access
 hold keeps the item deferred. A `date:` review never grants that permission.

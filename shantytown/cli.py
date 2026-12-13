@@ -12152,6 +12152,10 @@ def _cmd_defer(a) -> int:
         return CANNOT_TELL
     if "gate_scope_flag:" in r.reason:
         print("  ⚠ gate scope flagged for Sattler on the next natural tend pass.", file=sys.stderr)
+    if r.gate_owner:
+        verb = "already has" if r.noop else "would record" if a.dry_run else "recorded and verified"
+        print(f"  {a.item} {verb} external gate for {r.gate_owner}, condition {r.condition!r}.")
+        return OK
     if r.dependency:
         verb = "would record" if a.dry_run else "recorded and verified"
         print(f"  {verb} dependency {a.item} waits for {r.dependency} to close; "

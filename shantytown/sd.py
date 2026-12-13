@@ -159,6 +159,44 @@ class SdTracker(BrTracker):
 
     _tool = "sd"
 
+    def external_gate(self, item_id):
+        """Only a single gate created by this deferral path may be replaced."""
+        result = self._bd_for(item_id, "show", item_id, "--comments-limit", "0", "--json")
+        if result.returncode:
+            raise RuntimeError("could not read external gate")
+        row, = json.loads(result.stdout)
+        ledger = row["gates"]
+        if row["id"] != item_id or ledger["status"] != "exact" or not isinstance(ledger["gates"], list):
+            raise RuntimeError("external gate read incomplete")
+        active = [g for g in ledger["gates"] if g["state"] == "active"]
+        if not active:
+            return None
+        if len(active) != 1 or not active[0]["reason"].startswith("st work defer external: "):
+            raise ValueError("cannot replace unrelated or multiple active gates")
+        return active[0]
+
+    def defer_external(self, item_id, previous, who, reason, deadline):
+        """sd ungate clears all gates. Recheck ownership after staging notes."""
+        def change(verb, *args):
+            try:
+                result = self._bd_for(item_id, "blockers", verb, item_id, *args, "--json")
+            finally:
+                observed = self.external_gate(item_id)
+            if result.returncode:
+                from .br import redact_cause
+                cause = redact_cause(result.stderr.strip() or result.stdout.strip())
+                raise RuntimeError(f"sd blockers {verb} failed (exit {result.returncode}): {cause}")
+            return observed
+
+        if self.external_gate(item_id) != previous:
+            raise RuntimeError("external gate changed during deferral")
+        if previous and change("ungate") is not None:
+            raise RuntimeError("previous gate still active")
+        args = [f"--who={who}", f"--reason={reason}"]
+        if deadline:
+            args.append(f"--recheck-at={deadline}")
+        return change("gate", *args)
+
     def defer_dependency(self, item_id, blocker, reason):
         """Verify the native edge before releasing the active item to its gate."""
         result = self._bd_for(item_id, "dep", "add", item_id, blocker,

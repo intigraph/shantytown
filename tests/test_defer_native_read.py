@@ -1,10 +1,11 @@
 """Remote deferral needs exact fields, not the SDK's comment hydration."""
+import json
 import subprocess
 
 import pytest
 
 from shantytown import seeds_item
-from shantytown.dispatch import DeferUnconfirmed, TrackerWriteLost
+from shantytown.dispatch import DeferRefused, DeferUnconfirmed, TrackerWriteLost
 from shantytown.protocols import WorkItem, blocker_kind
 from shantytown.sd import SdTracker
 from test_defer_timeout import PartialBr, dispatcher
@@ -14,10 +15,28 @@ class NativePartial(PartialBr, SdTracker):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.quipu = 'https://example.org/quipu'
+        self.row.update(assignee="owner", gates={"status": "exact", "gates": []})
+        self.calls = []
+        self.wrong = False
         self.hydrations = 0
         self.field_reads = 0
 
     def _bd_for(self, item_id, *args):
+        self.calls.append(args)
+        if args == ("show", item_id, "--comments-limit", "0", "--json"):
+            return subprocess.CompletedProcess(args, 0, json.dumps([self.row]), "")
+        if args[0] == "blockers":
+            assert args[1:3] == ("gate", item_id)
+            assert "resume_when:" in self.row["notes"]
+            self.writes.append(args)
+            opts = dict(arg.split("=", 1) for arg in args if "=" in arg)
+            self.row["status"] = "blocked"
+            self.row["gates"]["gates"].append(dict(
+                state="active", who=opts["--who"], reason=opts["--reason"],
+                recheck_at="2099-01-02" if self.wrong else opts["--recheck-at"]))
+            if self.fail_write == len(self.writes):
+                raise subprocess.TimeoutExpired("gate", 30)
+            return subprocess.CompletedProcess(args, 0, "", "")
         if args[0] == 'show':
             self.hydrations += 1
             raise subprocess.TimeoutExpired('SDK comment hydration', 30)
@@ -28,7 +47,7 @@ class NativePartial(PartialBr, SdTracker):
         assert item_id == 'item-1'
         row = self.row
         return WorkItem(id=item_id, title=row['title'], status=row['status'],
-            priority=row['priority'], notes=row.get('notes'),
+            assignee=row["assignee"], priority=row['priority'], notes=row.get('notes'),
             defer_until=row.get('defer_until'), labels=tuple(row['labels']),
             blocker_kind=blocker_kind(row['labels']))
 
@@ -44,11 +63,11 @@ def test_native_defer_never_hydrates_sdk_comments_including_notes_merge(tmp_path
     t.row['notes'] = 'preserve this history'
     result = dispatcher(tmp_path, t).defer('item-1', 'external',
         'wait for publication\nresume_when: release:example/project@v1.2.3',
-        until='2026-12-01')
+        until='2099-01-01')
     assert not result.noop
-    assert t.row['status'] == 'deferred'
+    assert t.row['status'] == 'blocked'
     assert 'preserve this history' in t.row['notes']
-    assert t.row['labels'] == ['blocked:external']
+    assert t.row['labels'] == []
     assert len(t.writes) == 2
     assert t.field_reads >= 4  # initial, notes preimage, prepared and final reads
     assert t.hydrations == 0
@@ -60,7 +79,7 @@ def test_native_unreadable_fields_never_fall_back_or_write(tmp_path, monkeypatch
         raise ValueError('incomplete native fields')
     monkeypatch.setattr(seeds_item, 'read_item', fail)
     with pytest.raises(ValueError, match='incomplete native fields'):
-        dispatcher(tmp_path, t).defer('item-1', 'external', 'wait', until='2026-12-01')
+        dispatcher(tmp_path, t).defer('item-1', 'external', 'wait', until='2099-01-01')
     assert t.writes == []
     assert t.hydrations == 0
 
@@ -68,16 +87,62 @@ def test_native_unreadable_fields_never_fall_back_or_write(tmp_path, monkeypatch
 def test_native_timeout_after_commit_preserves_condition_without_retry(tmp_path, monkeypatch):
     t = native(monkeypatch, fail_write=2, after_commit=True)
     with pytest.raises(DeferUnconfirmed, match='No automatic retry'):
-        dispatcher(tmp_path, t).defer('item-1', 'external', 'wait', until='2026-12-01')
+        dispatcher(tmp_path, t).defer('item-1', 'external', 'wait', until='2099-01-01')
+    assert t.calls[-1][0] == "show"
     assert len(t.writes) == 2
-    assert t.row['defer_until'] == '2026-12-01'
+    assert t.row['defer_until'] == '2099-01-01'
     assert t.hydrations == 0
 
 
 def test_native_missing_prepared_notes_does_not_hide_work(tmp_path, monkeypatch):
     t = native(monkeypatch, drop='--notes')
     with pytest.raises(TrackerWriteLost):
-        dispatcher(tmp_path, t).defer('item-1', 'external', 'wait', until='2026-12-01')
+        dispatcher(tmp_path, t).defer('item-1', 'external', 'wait', until='2099-01-01')
     assert len(t.writes) == 1
     assert t.row['status'] == 'open'
     assert t.hydrations == 0
+
+
+def defer(tmp_path, tracker, **kw):
+    return dispatcher(tmp_path, tracker).defer(
+        "item-1", "external", "provider response", until="2099-01-01", **kw)
+
+
+def test_gate_verified_once_and_dry_run_is_read_only(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    assert defer(tmp_path, tracker, dry_run=True).gate_owner == "owner"
+    assert all(call[0] == "show" for call in tracker.calls)
+    assert not defer(tmp_path, tracker).noop
+    assert defer(tmp_path, tracker).noop
+    assert sum(call[0] == "blockers" for call in tracker.calls) == 1
+
+
+def test_foreign_gate_preserved_before_staging_notes(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    tracker.row["gates"]["gates"].append(dict(state="active", reason="independent decision"))
+    with pytest.raises(DeferRefused, match="unrelated"):
+        defer(tmp_path, tracker)
+    assert all(call[0] == "show" for call in tracker.calls)
+
+
+def test_wrong_recheck_cannot_confirm_success(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    tracker.wrong = True
+    with pytest.raises(TrackerWriteLost):
+        defer(tmp_path, tracker)
+
+
+def test_another_owners_gate_is_preserved(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    defer(tmp_path, tracker)
+    before = list(tracker.writes)
+    with pytest.raises(DeferRefused, match="another caller"):
+        defer(tmp_path, tracker, gate_authority="other")
+    assert tracker.writes == before
+
+
+def test_past_recheck_refused_before_notes_change(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    with pytest.raises(DeferRefused, match="future recheck"):
+        dispatcher(tmp_path, tracker).defer("item-1", "external", "wait", until="2000-01-01")
+    assert not tracker.writes

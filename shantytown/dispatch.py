@@ -463,6 +463,7 @@ class Deferred:
     #: to feeders at once, which is the aegis-bqcjws defect.
     condition: str = ""
     dependency: str = ""
+    gate_owner: str = ""
 
 
 @dataclass
@@ -1133,7 +1134,34 @@ class Dispatcher:
             reason += "\ndefer_window: scheduled"
         reason = canonical_reason(reason, active.render())
 
-        def missing(current, final=False):
+        from datetime import datetime, timezone
+        native_external = kind == "external" and callable(getattr(self.tracker, "defer_external", None))
+        if native_external:
+            who = gate_authority or item.assignee
+            if not who:
+                raise DeferRefused("external gate needs a caller or assignee")
+            deadline = date or (active.arg if active.kind == "date" else "")
+            if deadline and parse_stamp(deadline) <= datetime.now(timezone.utc):
+                raise DeferRefused("external gate requires a future recheck")
+            gate_reason = "st work defer external: " + reason
+            try:
+                previous = self.tracker.external_gate(item_id)
+            except ValueError as exc:
+                raise DeferRefused(str(exc)) from exc
+            except Exception as exc:
+                raise DeferUnconfirmed(f"{item_id}: external gate UNKNOWN: {exc}") from exc
+
+            if previous and previous.get("who") != who:
+                raise DeferRefused("cannot replace an external gate owned by another caller")
+
+            def matches(gate):
+                if not gate or gate.get("who") != who or gate.get("reason") != gate_reason:
+                    return False
+                stamp = parse_stamp(gate.get("recheck_at"))
+                return (stamp is not None and stamp > datetime.now(timezone.utc)
+                        and (not deadline or stamp == parse_stamp(deadline)))
+
+        def missing(current, final=False, gate=None):
             absent = {}
             if reason not in (current.notes or ""):
                 absent["defer_reason"] = (current.notes, reason)
@@ -1166,7 +1194,10 @@ class Dispatcher:
             if (parse_condition(current.notes or "") != active
                     or len(MARKER_PREFIX.findall(current.notes or "")) != 1):
                 absent["resume_when"] = (current.notes, active.render())
-            if final:
+            if final and native_external:
+                if current.status != "blocked" or not matches(gate):
+                    absent["external_gate"] = (current.status, "blocked")
+            elif final:
                 for key, want in (("status", "deferred"), ("blocker_kind", label)):
                     if getattr(current, key) != want:
                         absent[key] = (getattr(current, key), want)
@@ -1174,12 +1205,13 @@ class Dispatcher:
 
         result = Deferred(item_id, kind, label, reason, was_status=item.status,
                           condition=condition)
+        if native_external:
+            result.gate_owner = who
         if native_bead:
             result.dependency = active.arg
-        if not native_bead and not missing(item, final=True):
+        if not native_bead and not missing(item, final=True, gate=previous if native_external else None):
             result.noop = True
             return result
-        from datetime import datetime, timezone
         from .deferral_waits import validate as validate_wait
         try:
             validate_wait(reason, dependency_reason, active,
@@ -1237,9 +1269,18 @@ class Dispatcher:
         if write_until:
             fields["defer_until"] = write_until
         write_verified(fields)
-        # Never send condition/reason again with the status write: a backend
-        # interrupted after status is safe because those fields already exist.
-        write_verified({"status": "deferred", "blocker_kind": label}, final=True)
+        # Both paths change status only after the condition is durable.
+        if native_external:
+            try:
+                observed = self.tracker.defer_external(item_id, previous, who, gate_reason, deadline)
+                absent = missing(read(item_id), final=True, gate=observed)
+            except Exception as exc:
+                raise DeferUnconfirmed(
+                    f"{item_id}: external gate unconfirmed ({exc}). No automatic retry.") from exc
+            if absent:
+                raise TrackerWriteLost(item_id, absent, 1)
+        else:
+            write_verified({"status": "deferred", "blocker_kind": label}, final=True)
         result.track_attempts = 1
         return result
 
