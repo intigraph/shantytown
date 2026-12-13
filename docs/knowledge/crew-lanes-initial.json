@@ -1,0 +1,10 @@
+[
+  {"name": "ops", "lead": "harding", "selector": "lane:ops", "epic": "aegis-g68w",
+   "band": "normal", "share": "0.20", "source": "om-20261202T052808Z-d7db7a99ff9659e9"},
+  {"name": "product", "lead": "dearing", "selector": "lane:product", "epic": "aegis-a3v",
+   "band": "milestone", "share": "0.30", "source": "om-20261202T052808Z-d7db7a99ff9659e9"},
+  {"name": "command-center", "lead": "owen", "selector": "lane:command-center", "epic": "aegis-edu",
+   "band": "milestone", "share": "0.15", "source": "om-20261202T052808Z-d7db7a99ff9659e9"},
+  {"name": "extras", "lead": "ellie", "selector": "lane:extras", "epic": "aegis-1agh",
+   "band": "never-starved", "share": "0.10", "source": "om-20261202T052808Z-d7db7a99ff9659e9"}
+]
