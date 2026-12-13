@@ -5367,3 +5367,31 @@ def test_reap_rejudges_a_candidate_under_the_lock_before_retiring(tmp_path, monk
     assert ("eph-task-bbbbbb", False) in calls
     assert eph.read(tmp_path, "eph-task-bbbbbb")["settings_teardown"] == "retired"
     assert "eph-task-bbbbbb: settings retired" in lines
+
+
+def test_no_pr_rides_a_queued_ticket_into_the_drain(store, monkeypatch):
+    """aegis-prt: a queued main-only task must not adopt the item's linked PR
+    when the drain launches it later."""
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-1", "--despite-live", "watch main", "--no-pr") == cli.OK
+    (t,) = eph.tickets(root)
+    assert t["no_pr"] is True
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and eph.tickets(root) == []
+    assert any(r.get("no_pr") is True and r.get("pr") is None for r in eph.live(root))
+
+
+def test_a_retried_no_pr_job_stays_off_the_linked_pr(store, monkeypatch):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--no-pr") == cli.OK
+    (first,) = eph.live(root)
+    assert first["no_pr"] is True
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    assert second["no_pr"] is True and second.get("pr") is None
