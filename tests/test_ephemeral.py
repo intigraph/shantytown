@@ -5409,3 +5409,31 @@ def test_a_retried_no_pr_job_stays_off_the_linked_pr(store, monkeypatch):
     assert _st(root, "--retry", first["name"]) == cli.OK
     (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
     assert second["no_pr"] is True and second.get("pr") is None
+
+
+@pytest.mark.parametrize("stage", ["governor", "commit", "refusal"])
+def test_spawn_preserves_replaced_launching_record(store, monkeypatch, capsys, stage):
+    from shantytown import plate_publish
+
+    root, _, launched = store
+    replacement = {}
+
+    def replace(*args, **kwargs):
+        with eph.lock(root):
+            (current,) = eph.records(root)
+            replacement.update(current, item="it-2")
+            eph.write(root, replacement)
+        if stage == "refusal":
+            raise eph.Refused("preflight refused")
+        return ""
+
+    if stage == "commit":
+        monkeypatch.setattr(plate_publish, "publish_id", replace)
+    else:
+        monkeypatch.setattr(cli, "_spawn_governor_refusal", replace)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.REFUSED
+    assert replacement["state"] == eph.LAUNCHING
+    assert eph.records(root) == [replacement]
+    assert not launched and not (root / "crew" / f"{replacement['name']}.json").exists()
+    if stage != "refusal":
+        assert "reservation changed" in capsys.readouterr().err

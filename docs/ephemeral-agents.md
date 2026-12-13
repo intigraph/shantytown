@@ -824,8 +824,12 @@ requeues it. A claimer already past its ledger write still launches its job;
 stop that job by name.
 
 **Crash semantics: exactly-once launch, never lost.** The claim marks the
-ticket with the drainer's pid. The spawn writes the ledger record carrying
-`ticket` and deletes the ticket file in the same `lock()` step. The next claim
+ticket with the drainer's pid. The spawn reserves a slot with a `LAUNCHING`
+record carrying `ticket`. It releases the ledger lock during worktree creation,
+provisioning and network calls. Before updating the reservation it checks
+under the lock that the record still matches its last write. A changed
+record stops admission even if it still says `LAUNCHING`. The final ledger
+write, ticket settlement and card creation share one lock hold. The next claim
 first recovers: a claimed ticket a ledger record names is settled, never
 relaunched; one with no record whose claimer is dead (or older than
 `LAUNCH_GRACE_S`) goes back to queued with its age ONCE (`MAX_RECOVERIES`); a

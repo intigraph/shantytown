@@ -5252,6 +5252,21 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
     reservation = None
+    expected_launch = None
+
+    def check_launch():
+        # A replacement can also be LAUNCHING. Compare the last persisted
+        # image under the same lock as every admission write.
+        if eph.read(a.root, rec["name"]) != expected_launch:
+            raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+
+    def save_launch():
+        nonlocal expected_launch
+        with eph.lock(a.root):
+            check_launch()
+            eph.write(a.root, rec)
+            expected_launch = json.loads(json.dumps(rec))
+
     if recruitment is not None:
         from .recruit_launch import Admission
         if not isinstance(recruitment, Admission):
@@ -6052,10 +6067,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
                 eph.write(a.root, rec)
+                expected_launch = json.loads(json.dumps(rec))
                 if drain_budget.get() is not None:
-                    # rec changes during preflight. Keep its exact JSON ledger
-                    # image to distinguish this reservation from a replacement.
-                    reservation = json.loads(json.dumps(rec))
+                    reservation = expected_launch
         governor_refusal = _spawn_governor_refusal(a, probe)
         # Only a measured exclusion can be deliberately overridden. Account
         # identity, UNKNOWN accounting and capacity waits keep their gates.
@@ -6072,6 +6086,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # Outside the admission lock now (aegis-wye3.2): retake it to drop
                 # this spawn's reservation and requeue, as one step.
                 with eph.lock(a.root):
+                    check_launch()
                     eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
                         eph.release(a.root, ticket["id"])
@@ -6143,12 +6158,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         elif shared is not None:
             from .workspace import ensure_worktree
             # Persist ownership before Git or settings provisioning can fail.
-            # The record is this spawn's LAUNCHING reservation: no other writer
-            # touches it until it is live or ended, so no lock is held here.
             rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
             rec["worktree_of"] = str(shared)
             rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
-            eph.write(a.root, rec)
+            save_launch()
             rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
         else:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
@@ -6159,7 +6172,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             enroll(a.root, rec, policy.mini)
         finally:
             if rec.get('mini'):
-                eph.write(a.root, rec)
+                save_launch()
         # Attended jobs get their exact per-job allowlist (aegis-e579 B).
         # Git destinations already have a receipt if this step fails.
         eph.write_attended_settings(rec, unattended=unattended)
@@ -6211,12 +6224,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             source="spawn", revision=getattr(snapshot, "revision", None),
             tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
         with eph.lock(a.root):
-            # The reservation must still be ours: a record that vanished or left
-            # LAUNCHING (stopped or reaped meanwhile) is not finished from here.
-            current = eph.read(a.root, rec["name"])
-            if current is None or current.get("state") != eph.LAUNCHING:
-                raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+            check_launch()
             eph.write(a.root, rec)
+            expected_launch = None
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)
@@ -6341,13 +6351,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
-        current = (eph.read(a.root, owned["name"]) or {}) if owned else {}
-        if current.get("state") == eph.LAUNCHING and not current.get("workspace"):
-            # A bare admission reservation (aegis-wye3.2): nothing was created,
-            # so the refusal leaves no trace, as before reservations existed.
+        end_launch = False
+        if owned and expected_launch is not None:
             with eph.lock(a.root):
-                eph.unreserve(a.root, owned["name"])
-        elif current.get("state") == eph.LAUNCHING:
+                current = eph.read(a.root, owned["name"])
+                if current == expected_launch:
+                    if current.get("workspace"):
+                        end_launch = True
+                    else:
+                        eph.unreserve(a.root, owned["name"])
+        elif owned and not a.dry_run:
+            end_launch = (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING
+        if end_launch:
             _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
                        detached=False, drain=False)
         print(f"  refused: {e}", file=sys.stderr)
