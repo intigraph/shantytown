@@ -2022,7 +2022,15 @@ def build_parser() -> argparse.ArgumentParser:
     actions.add_argument("--set", action="store_true",
                          help="create a persistent manual hold (a bare name only reads status)")
     actions.add_argument("--clear", action="store_true", help="clear manual override only")
-    actions.add_argument("--status", action="store_true", help="exit 1 held, 0 clear/off, 2 unknown")
+    actions.add_argument("--status", action="store_true",
+                         help="legacy aggregate: exit 1 when heavy builds must wait (any hold "
+                              "or throttle), 0 clear/off, 2 unknown; same as --builds-status")
+    actions.add_argument("--launch-status", action="store_true",
+                         help="launch/deploy hold only: exit 1 while a full hold holds launches, "
+                              "0 otherwise (a builds-only hold is 0), 2 unknown")
+    actions.add_argument("--builds-status", action="store_true",
+                         help="builds held: exit 1 while heavy local builds must wait, "
+                              "0 clear/off, 2 unknown")
     actions.add_argument("--probe", action="store_true", help="scheduled read-only detector sweep")
     actions.add_argument("--enable-detection", action="store_true")
     actions.add_argument("--disable-detection", action="store_true")
@@ -19022,6 +19030,8 @@ def _cmd_hold(a) -> int:
         quiet_time_mod.manual(root, a.kind, clear=True)
     elif getattr(a, 'set', False):
         quiet_time_mod.manual(root, a.kind)
+    elif getattr(a, 'launch_status', False) or getattr(a, 'builds_status', False):
+        a.status = True
     elif not a.status and not a.probe:
         # aegis-e5r1: a bare `st fleet hold gaming` run to READ status used to
         # create a manual hold, which held the whole fleet for 9.5 hours. A bare
@@ -19084,6 +19094,11 @@ def _cmd_hold(a) -> int:
             sent = _gaming_advisory(a, status)
             if sent:
                 print("quiet-time advisory delivered to coordinator: " + ", ".join(sent))
+    if a.status and getattr(a, 'launch_status', False):
+        # A deploy or launch only needs to know whether launches are held. Under
+        # --status a builds-only media hold exited 1 and deferred quipu deploys
+        # for a whole film, though that hold never stops a launch.
+        return CANNOT_TELL if status.state == "unknown" else int(status.held)
     if a.status:
         # THROTTLED, not held (aegis-da2tfj review). This exit code is the admission gate
         # for heavy work that runs OUTSIDE the throttled pane scopes: the CD cargo build,
