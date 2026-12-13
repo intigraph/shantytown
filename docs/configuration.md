@@ -361,7 +361,12 @@ establish that a real subscription or its native refresh works.
 (default 50% when context monitoring is declared);
 `context_window` supplies capacity when the transcript does not report it. Role
 and agent overrides use the existing `context_by_role` and `context_by_agent`
-tables. A threshold crossing produces a visible hook instruction to checkpoint
+tables. `[session_budget.context_by_harness.<harness>]` declares only a
+`context_window` for every agent whose card resolves to that harness (card, role,
+fleet default, as launched), including agents named at launch. For capacity, a
+window declared in the agent's or role's own table wins, then the harness window,
+then the fleet `context_window`; thresholds still come from fleet, role and agent.
+A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
 the target and at most 80%). At that line every Stop instructs handoff before

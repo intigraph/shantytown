@@ -205,11 +205,18 @@ context_threshold_pct = 60
 
 [session_budget.context_by_agent.alice]
 context_window = 200000
+
+# Capacity of the model a harness runs, for every card on that harness,
+# including ephemeral agents. Agent and role declarations still win.
+[session_budget.context_by_harness.codex]
+context_window = 258400
 ```
 
 Declare the actual deployment window; transcript model names can omit window
 variants. Role and agent overrides inherit global settings; an agent override takes
-precedence over its role. Use agent declarations for mixed-model crews. Without an explicit window, Codex uses the server-provided `model_context_window`
+precedence over its role. Use harness windows for mixed-harness crews and agent
+declarations for exceptions. An explicit fleet window would otherwise also apply
+to harnesses whose transcripts report their own capacity. Without an explicit window, Codex uses the server-provided `model_context_window`
 from the same usage record. Claude needs a declaration; missing capacity reports
 UNKNOWN. Enabling any context setting enables coverage for the whole crew:
 otherwise undeclared agents use a 50% threshold with no assumed capacity. A
