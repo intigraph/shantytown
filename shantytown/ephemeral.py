@@ -4456,12 +4456,14 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
         wake = _wake_once(root, name, wake)
     evidence_problems = []
     if create_evidence is not None:
-        from .job_evidence import deliver
+        from .job_evidence import deliver, failure_class
         try:
             rec = deliver(root, name, create=create_evidence, comment=comment)
         except Exception as error:
             rec = read(root, name)
-            evidence_problems.append(f"report evidence UNKNOWN ({type(error).__name__}); inspect before retrying")
+            # A repeat ending must still name the first write's recorded cause.
+            cause = (rec.get('report_evidence') or {}).get('error') or failure_class(error)
+            evidence_problems.append(f"report evidence UNKNOWN ({cause}); inspect before retrying")
     problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
