@@ -1,0 +1,122 @@
+# Adapted for Shantytown from intigraph/quipu 2e91bda4 (Apache-2.0). Copyright 2026 Steve Brown.
+name: Hold dequeue
+
+# A merge group may have passed hold-gate before the label arrived.
+# Try to dequeue the PR and disable auto-merge, then report the outcome.
+# A refused mutation fails the job even if the other operation succeeded.
+#
+# Same-repository PRs receive the write token. Fork PRs are skipped before
+# any API call because their pull_request token is read-only. No PR code is run.
+#
+# Use the built-in workflow token. A refusal requires maintainer intervention.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  hold-dequeue:
+    name: hold-dequeue
+    if: github.event.label.name == 'hold'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Dequeue and disarm a held PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKEN_SOURCE: GITHUB_TOKEN
+          REPO: ${{ github.repository }}
+          HOLD_LABEL: hold
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_FORK" = true ]; then
+            echo "Skipping fork PR: pull_request tokens are read-only; a maintainer must dequeue and disarm manually."
+            exit 0
+          fi
+          echo "Token: $TOKEN_SOURCE"
+          if ! printf '%s\n' "$PR_NUMBER" | grep -Eqx '[0-9]+'; then
+            echo "::error::No pull request number in the event."
+            exit 1
+          fi
+          # Live labels, never the event payload: a label removed again before
+          # this job runs leaves the PR alone.
+          labels="$(gh api "repos/$REPO/issues/$PR_NUMBER/labels" --paginate --jq '.[].name')"
+          if ! printf '%s\n' "$labels" | grep -Fxq -- "$HOLD_LABEL"; then
+            echo "#$PR_NUMBER no longer carries '$HOLD_LABEL'; nothing to do."
+            exit 0
+          fi
+          if ! state="$(gh api graphql \
+            -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$PR_NUMBER" \
+            -f query='query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  id isInMergeQueue autoMergeRequest { enabledAt }
+                }
+              }
+            }' \
+            --jq '.data.repository.pullRequest
+              | select(has("autoMergeRequest") and (.isInMergeQueue | type == "boolean"))
+              | "\(.id) \(.isInMergeQueue) \(.autoMergeRequest != null)"')"; then
+            echo "::error::Cannot read the queue and auto-merge state of #$PR_NUMBER."
+            exit 1
+          fi
+          read -r pr_id queued armed <<<"$state"
+          if [ -z "$pr_id" ] || [ "$pr_id" = null ] \
+            || ! printf '%s %s\n' "$queued" "$armed" | grep -Eqx '(true|false) (true|false)'; then
+            echo "::error::#$PR_NUMBER answered an incomplete state ('$state'); refusing to guess."
+            exit 1
+          fi
+          if [ "$queued" = false ] && [ "$armed" = false ]; then
+            echo "#$PR_NUMBER is neither queued nor armed; the hold-gate check holds it."
+            exit 0
+          fi
+          did="" failed=""
+          if [ "$queued" = true ]; then
+            if out="$(gh api graphql -f id="$pr_id" \
+                 -f query='mutation($id: ID!) {
+                   dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } }
+                 }' \
+                 --jq '.data.dequeuePullRequest.mergeQueueEntry.id')" \
+               && [ -n "$out" ] && [ "$out" != null ]; then
+              echo "#$PR_NUMBER removed from the merge queue."
+              did="$did- removed it from the merge queue"$'\n'
+            else
+              echo "::error::dequeuePullRequest was refused for #$PR_NUMBER with $TOKEN_SOURCE."
+              failed="$failed- could NOT remove it from the merge queue ($TOKEN_SOURCE was refused)"$'\n'
+            fi
+          fi
+          if [ "$armed" = true ]; then
+            if out="$(gh api graphql -f id="$pr_id" \
+                 -f query='mutation($id: ID!) {
+                   disablePullRequestAutoMerge(input: {pullRequestId: $id}) {
+                     pullRequest { autoMergeRequest { enabledAt } }
+                   }
+                 }' \
+                 --jq '.data.disablePullRequestAutoMerge.pullRequest | has("autoMergeRequest") and .autoMergeRequest == null')" \
+               && [ "$out" = true ]; then
+              echo "#$PR_NUMBER auto-merge disarmed."
+              did="$did- disarmed auto-merge"$'\n'
+            else
+              echo "::error::disablePullRequestAutoMerge was refused for #$PR_NUMBER with $TOKEN_SOURCE."
+              failed="$failed- could NOT disarm auto-merge ($TOKEN_SOURCE was refused)"$'\n'
+            fi
+          fi
+          body="The \`$HOLD_LABEL\` label was added, so the hold-dequeue workflow:"$'\n\n'"$did$failed"
+          if [ -n "$failed" ]; then
+            body="$body"$'\n'"A maintainer must finish this by hand (see docs/attended-review-enqueue.md)."
+          fi
+          body="$body"$'\n'"Remove the label, then re-queue or re-arm, to release it."
+          if ! gh api "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null; then
+            echo "::error::Could not comment on #$PR_NUMBER."
+            failed="${failed}comment"
+          fi
+          if [ -n "$failed" ]; then
+            exit 1
+          fi
+          echo "PASS #$PR_NUMBER is out of the queue and disarmed."

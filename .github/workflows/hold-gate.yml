@@ -1,0 +1,149 @@
+# Adapted for Shantytown from intigraph/quipu 2e91bda4 (Apache-2.0). Copyright 2026 Steve Brown.
+name: Hold gate
+
+# The `hold` label means "must not land". A label by itself gates nothing: an
+# armed auto-merge still fires, and the merge queue never looks at labels. This
+# check FAILS while a PR carries `hold`, so once `hold-gate` is a required
+# status check, a held PR cannot merge, whether it was armed before or after
+# the label went on.
+#
+# It reads the PR's CURRENT labels through the API, never the event payload,
+# so a stale or re-run job still reports the label state at the time it runs.
+#
+# merge_group: the queue builds a temporary branch
+# gh-readonly-queue/<base>/pr-<N>-<sha>. The job reads the base branch's merge
+# queue, finds the entry whose head commit is this group's head (it must be PR
+# N), and checks that entry plus every entry ahead of it (a batched group
+# carries them). Commit subjects are never trusted to name the members. Any
+# incomplete or inconsistent answer fails the group.
+#
+# A hold added after the group's run has already passed is not caught here;
+# hold-dequeue.yml removes the PR from the queue and disarms auto-merge when the
+# label is added.
+#
+# No checkout. Require hold-gate separately in the main branch rules.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+# The newest label event for a PR supersedes older runs of the same PR.
+concurrency:
+  group: hold-gate-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  hold-gate:
+    name: hold-gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Refuse while any PR in scope carries the hold label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HOLD_LABEL: hold
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          prs=""
+          case "$EVENT" in
+            pull_request)
+              prs="$PR_NUMBER" ;;
+            merge_group)
+              ref_pr="$(printf '%s\n' "$QUEUE_REF" | sed -n 's#.*/pr-\([0-9][0-9]*\)-[0-9a-f]*$#\1#p')"
+              if [ -z "$ref_pr" ]; then
+                echo "::error::Cannot resolve the PR from merge-group ref '$QUEUE_REF'."
+                exit 1
+              fi
+              # Membership comes from the queue itself, never from commit
+              # subjects: a merge commit or a customised squash subject need
+              # not name its PR. The group built for an entry contains every
+              # entry ahead of it, so find this group's entry by its head
+              # commit and take every entry at or ahead of its position. Any
+              # gap in that answer fails the group.
+              base_branch="${QUEUE_BASE_REF#refs/heads/}"
+              if ! entries="$(gh api graphql \
+                -F owner="${REPO%%/*}" -F name="${REPO#*/}" -f branch="$base_branch" \
+                -f query='query($owner: String!, $name: String!, $branch: String!) {
+                  repository(owner: $owner, name: $name) {
+                    mergeQueue(branch: $branch) {
+                      entries(first: 100) {
+                        totalCount
+                        nodes { position headCommit { oid } pullRequest { number } }
+                      }
+                    }
+                  }
+                }' \
+                --jq '.data.repository.mergeQueue.entries
+                  | "total \(.totalCount)",
+                    (.nodes[] | "\(.position) \(.headCommit.oid) \(.pullRequest.number)")')"; then
+                echo "::error::Cannot read the merge queue for '$base_branch'."
+                exit 1
+              fi
+              total="$(printf '%s\n' "$entries" | sed -n 's/^total //p')"
+              rows="$(printf '%s\n' "$entries" | grep -v '^total ' || true)"
+              if ! printf '%s\n' "$total" | grep -Eqx '[0-9]+' \
+                || [ "$(wc -l <<<"$rows")" -ne "$total" ] \
+                || [ "$total" -gt 100 ] \
+                || [ "$(printf '%s\n' "$rows" | grep -Ecx '[0-9]+ ([0-9a-f]{40}|null) [1-9][0-9]*')" -ne "$total" ]; then
+                echo "::error::The merge queue for '$base_branch' answered incompletely; refusing to guess its members."
+                exit 1
+              fi
+              # A later queue entry may still be waiting for its synthetic head.
+              # Positions and PR identities must nevertheless be unambiguous.
+              if ! awk 'seen_pos[$1]++ || seen_pr[$3]++ {exit 1}' <<<"$rows"; then
+                echo "::error::Duplicate queue position or pull request."
+                exit 1
+              fi
+              if ! [[ "$QUEUE_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::Invalid merge group head."
+                exit 1
+              fi
+              mine="$(printf '%s\n' "$rows" | awk -v head="$QUEUE_HEAD" '$2 == head')"
+              if [ "$(printf '%s\n' "$mine" | grep -c .)" -ne 1 ]; then
+                echo "::error::No single queue entry has head $QUEUE_HEAD; the group is stale or unknown."
+                exit 1
+              fi
+              read -r position _ entry_pr <<<"$mine"
+              if [ "$entry_pr" != "$ref_pr" ]; then
+                echo "::error::Queue entry for $QUEUE_HEAD is #$entry_pr, but the ref names #$ref_pr."
+                exit 1
+              fi
+              if ! awk -v p="$position" '$1 <= p && $2 == "null" {exit 1}' <<<"$rows"; then
+                echo "::error::An entry in this group has no head yet."
+                exit 1
+              fi
+              prs="$(printf '%s\n' "$rows" | awk -v p="$position" '$1 <= p {print $3}' | sort -un)" ;;
+            *)
+              echo "::error::Unexpected event '$EVENT'."
+              exit 1 ;;
+          esac
+          if [ -z "$prs" ]; then
+            echo "::error::No pull request in scope."
+            exit 1
+          fi
+          held=""
+          for pr in $prs; do
+            labels="$(gh api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name')"
+            if printf '%s\n' "$labels" | grep -Fxq -- "$HOLD_LABEL"; then
+              echo "::error::#$pr carries the '$HOLD_LABEL' label and must not merge. Remove the label to release it."
+              held="$held #$pr"
+            else
+              echo "#$pr: no '$HOLD_LABEL' label."
+            fi
+          done
+          if [ -n "$held" ]; then
+            echo "Held:$held"
+            exit 1
+          fi
+          echo "PASS no PR in scope is held."

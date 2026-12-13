@@ -60,3 +60,27 @@ The normal merge queue performs landing; the review never starts a merge job.
 Qualification must observe both refusal and positive enqueue on the real forge.
 Offline signatures and a stub adapter demonstrate the report handoff, not a
 live queue entry, a protected job UID or canonical runtime admission.
+
+## Holding a pull request
+
+The `hold-gate` check reads current GitHub labels when a pull request changes
+or a merge group is built. It checks the group's head and every earlier queue
+entry. A later entry can still be waiting for its head. An unreadable label
+list, an ambiguous group, or a queue with more than 100 entries fails the check.
+
+A maintainer must make `hold-gate` a required GitHub Actions check on the
+target branch for it to block landing. First verify a successful unheld
+`merge_group` run. Preserve the existing queue and required checks. Confirm on
+a disposable pull request that an armed request with `hold` remains unmerged,
+then remove the label and confirm the normal queue can land it.
+
+A label can arrive after the group passes. On a same-repository pull request,
+`hold-dequeue` rechecks the label, removes a queued request and disables armed
+auto-merge using the workflow token. Neither workflow checks out pull request
+code. For a fork, a refused mutation or a delayed workflow, a maintainer must
+remove the request from the queue and disable auto-merge manually. Verify
+both states before relying on the hold. Removing the label reruns the check.
+Requeue or rearm explicitly once all other gates pass.
+
+To retire the workflows, remove the required check before removing its
+producer. Keep manual queue removal and disarming in place for held requests.
