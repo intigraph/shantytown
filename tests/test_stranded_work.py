@@ -574,3 +574,115 @@ def test_native_adapter_refuses_direct_deploy_release():
                priority=0, labels=['deploy-operation'], revision=3)
     with pytest.raises(ValueError, match='eligible revision-bound'):
         SdTracker.release_stranded(NoIO(), row, 'preserve', operator_stopped=True)
+
+
+def _operator_world(tmp_path, items, failing, *, latency=30.0, confirm=None):
+    """Operator-stopped records whose notices to some owners never prove delivery."""
+    service = StrandedWork(tmp_path)
+    rows = [dict(id=identity, assignee=name, status='open', priority=1, title='work',
+                 labels=[], revision=1) for identity, name in items]
+    clock, sends, released = [0.0], [], []
+    def notify(destination, body, marker):
+        name = body.split(' owner ')[1].split()[0]
+        sends.append((name, marker))
+        clock[0] += latency
+        if name in failing:
+            raise TimeoutError('possibly delivered')
+    def release(current, comment, *, operator_stopped=False):
+        released.append(current['id'])
+        next(r for r in rows if r['id'] == current['id'])['assignee'] = ''
+        return 'released'
+    def tick(at):
+        return service.tick(copy.deepcopy(rows), {name: object() for _, name in items},
+            observe=lambda name, card: dict(state='operator-stopped', generation='g-' + name,
+                                            resume_at=None, intentional_stop=True),
+            recipient=lambda *_: 'lead', notify=notify,
+            read=lambda identity: copy.deepcopy(next(r for r in rows if r['id'] == identity)),
+            release=release, checkpoint=lambda *_: dict(worktree='w', branch='b', checkpoint='c'),
+            fence=lambda _: nullcontext(), now=at, release_admitted=True,
+            operator_release_only=True, priority_tiered=True, clock=lambda: clock[0],
+            confirm=confirm)
+    return SimpleNamespace(service=service, sends=sends, released=released, tick=tick)
+
+
+def test_uncertain_notices_cannot_starve_a_deliverable_record(tmp_path):
+    """Two undeliverable owners spent the whole pass budget every pass."""
+    world = _operator_world(tmp_path, [('a-1', 'a'), ('b-1', 'b'), ('c-1', 'c')], {'a', 'b'})
+    for n in range(6):
+        world.tick(1000 + n * 900)
+    assert world.released == ['c-1']
+    per_owner = {name: sum(1 for sent, _ in world.sends if sent == name) for name in 'abc'}
+    assert per_owner == {'a': 3, 'b': 3, 'c': 1}
+
+
+def test_uncertain_retries_rotate_least_recent_first(tmp_path):
+    world = _operator_world(tmp_path, [('a-1', 'a'), ('b-1', 'b'), ('c-1', 'c')],
+                            {'a', 'b', 'c'}, latency=40.0)
+    world.tick(0)      # a then b fits; c waits
+    world.tick(900)    # c first (fresh), then the least recent retry
+    world.tick(1800)
+    order = [name for name, _ in world.sends]
+    # Fresh notices first; then one retry per pass while the budget lasts,
+    # and the retry skipped last pass goes first in the next.
+    assert order[:3] == ['a', 'b', 'c']
+    assert {order[3], order[4]} == {'a', 'b'}
+
+
+def test_one_owner_marker_is_sent_once_per_pass_and_bounded(tmp_path):
+    world = _operator_world(tmp_path, [('w-1', 'w'), ('w-2', 'w'), ('w-3', 'w')], {'w'})
+    findings = []
+    for n in range(6):
+        sent = len(world.sends)
+        findings.extend(world.tick(1000 + n * 900))
+        assert len(world.sends) - sent <= 1
+    assert len(world.sends) == 3 and not world.released
+    assert ('w-1', 'error delivery UNKNOWN; retry bound 3 reached, read-back only') in findings
+    ledger = json.loads((world.service.root / 'notice-intents.json').read_text())
+    assert [entry['attempts'] for entry in ledger.values()] == [3]
+    assert all(entry['notice'] == 'unknown' for entry in world.service.snapshot().values())
+
+
+def test_uncertain_notice_reconciles_by_keyed_read_back_without_resend(tmp_path):
+    readbacks = []
+    def confirm(destination, body, marker):
+        readbacks.append(marker)
+        return True
+    world = _operator_world(tmp_path, [('w-1', 'w')], {'w'}, confirm=confirm)
+    world.tick(1000)
+    assert len(world.sends) == 1 and not readbacks
+    findings = world.tick(3000)
+    assert len(world.sends) == 1 and len(readbacks) == 1
+    assert ('w-1', 'error delivery reconciled: delivered') in findings
+    assert world.released == ['w-1']
+
+
+def test_failed_read_back_never_releases(tmp_path):
+    def confirm(*_):
+        raise OSError('inbox unreadable')
+    world = _operator_world(tmp_path, [('w-1', 'w')], {'w'}, confirm=confirm)
+    for n in range(5):
+        world.tick(1000 + n * 900)
+    assert not world.released
+
+
+def test_notice_interrupted_mid_send_is_retried_not_stuck(tmp_path):
+    """A pass that died after recording 'attempting' left the notice stuck."""
+    world = _operator_world(tmp_path, [('w-1', 'w')], set())
+    crashed = []
+    def crash(*_):
+        crashed.append(1)
+        raise KeyboardInterrupt
+    real = world.tick
+    with pytest.raises(KeyboardInterrupt):
+        world.service.tick([dict(id='w-1', assignee='w', status='open', priority=1,
+                                 title='work', labels=[], revision=1)], {'w': object()},
+            observe=lambda *_: dict(state='operator-stopped', generation='g-w',
+                                    resume_at=None, intentional_stop=True),
+            recipient=lambda *_: 'lead', notify=crash, read=None, release=None,
+            checkpoint=None, fence=None, now=1000, release_admitted=True,
+            operator_release_only=True, priority_tiered=True)
+    assert world.service.snapshot()['w-1']['notice'] == 'attempting'
+    real(3000)
+    assert len(world.sends) == 1 and not world.released
+    real(3900)
+    assert len(world.sends) == 1 and world.released == ['w-1']

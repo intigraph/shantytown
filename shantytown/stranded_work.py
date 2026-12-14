@@ -23,6 +23,11 @@ from .inbox import is_deploy_operation, is_board_message, is_ops_record
 from .owned_work import _agent, _time
 
 T1 = T2 = 3600  # Legacy attention/library defaults; fleet release uses owner priority.
+# An uncertain owner notice is resent at most this many times per stop
+# generation. Unbounded resends of two undeliverable notices spent the whole
+# pass budget every pass and starved a deliverable third record indefinitely.
+MAX_NOTICE_ATTEMPTS = 3
+_UNCERTAIN = frozenset({'attempting', 'unknown'})
 
 
 def owner(row):
@@ -125,12 +130,18 @@ class StrandedWork:
              checkpoint, fence, now=None, release_admitted=False, t1=T1, t2=T2,
              budget=5, max_intents=4, clock=time.monotonic, operator_release_only=False,
              operator_budget=60, max_operator_releases=40, max_operator_notices=10,
-             priority_tiered=False, census=None):
+             priority_tiered=False, census=None, confirm=None,
+             max_notice_attempts=MAX_NOTICE_ATTEMPTS):
         """One complete, bounded snapshot; no retries or ownership guesses.
 
         read/release are revision-aware adapter seams, NOT generic update.
         notify uses the existing keyed inbox. A pending/unknown remote intent
         is never submitted again, even if this process died before its reply.
+        An uncertain operator-stop notice is the one bounded exception: the
+        keyed inbox makes a resend idempotent, so it is first read back through
+        confirm (when given), then resent at most once per pass and at most
+        max_notice_attempts times per marker, after first deliveries had their
+        turn. Release still requires a proven delivery.
         """
         now = _time(time.time() if now is None else now)
         if any(not math.isfinite(v) or v < 0 for v in (t1, t2)) or t2 < t1:
@@ -141,6 +152,8 @@ class StrandedWork:
                 or type(max_operator_releases) is not int or not 0 < max_operator_releases <= 100
                 or type(max_operator_notices) is not int or not 0 < max_operator_notices <= 20):
             raise ValueError('invalid operator-stop pass bounds')
+        if type(max_notice_attempts) is not int or not 0 < max_notice_attempts <= 10:
+            raise ValueError('invalid stranded-owner notice retry bound')
         start = clock()
         deadline, intents = start + budget, 0
         # A recorded operator stop with proven process absence releases a whole
@@ -148,7 +161,12 @@ class StrandedWork:
         # stop generation, and a separate release cap. Under the inferred-class
         # bounds (two intents per item, four per pass) 32 items took 16 passes.
         operator_deadline, operator_releases, operator_notices = start + operator_budget, 0, 0
-        owner_notices = {}
+        # Per-pass outcome per marker, failures included: an owner marker
+        # shared by several items is sent at most once in a pass.
+        pass_notices = {}
+        retries = {}
+        self.last_pass = timing = dict(delivery_s=0.0, sends=0, readbacks=0,
+                                       release_s=0.0, retries_deferred=0)
         if len(rows) > 5000 or len(cards) > 100:
             raise ValueError('stranded-owner census exceeds bounds')
         if len({r['id'] for r in rows}) != len(rows):
@@ -167,6 +185,43 @@ class StrandedWork:
                 result.extend(self._reconcile(data, read, now))
             def save():
                 write_json_atomic(self.root / 'attention.json', data)
+            ledger = self._notice_ledger(now) if census is None else {}
+            def save_ledger():
+                write_json_atomic(self.root / 'notice-intents.json', ledger)
+            def send(name, destination, body, marker, items):
+                record = ledger.setdefault(marker, dict(owner=name, attempts=0))
+                record.update(attempts=record.get('attempts', 0) + 1, last_attempt_at=now,
+                              recipient=destination, outcome='attempting')
+                for item in items:
+                    item.update(notice='attempting', recipient=destination)
+                save()
+                save_ledger()
+                began = clock()
+                try:
+                    notify(destination, body, marker)
+                    outcome = 'delivered'
+                except Exception:
+                    outcome = 'unknown'
+                timing['delivery_s'] += clock() - began
+                timing['sends'] += 1
+                record['outcome'] = outcome
+                for item in items:
+                    item['notice'] = outcome
+                save()
+                save_ledger()
+                return outcome
+            def read_back(destination, body, marker):
+                """Exact keyed read-back; any failure leaves the notice UNKNOWN."""
+                if not callable(confirm) or not destination or timing['readbacks'] >= 20:
+                    return False
+                timing['readbacks'] += 1
+                began = clock()
+                try:
+                    return confirm(destination, body, marker) is True
+                except Exception:
+                    return False
+                finally:
+                    timing['delivery_s'] += clock() - began
             for identity, previous in data.items():
                 if identity not in active:
                     row = seen.get(identity)
@@ -253,11 +308,48 @@ class StrandedWork:
                           previous['down_since']], separators=(',', ':')).encode()).hexdigest()
                 marker = 'stranded-owner:' + key
                 previous['marker'] = marker
-                if operator_stopped and owner_notices.get(marker) == 'delivered':
-                    previous.update(notice='delivered', recipient=owner_notices[marker + ':to'])
-                elif operator_stopped and previous['notice'] == 'unknown':
-                    # Keyed delivery is idempotent: re-reading by key never sends twice.
-                    previous['notice'] = 'pending'
+                body = (f'{marker} ERROR owner {name} operator-stopped; its assigned '
+                        f'work returns to the pool (assignee cleared, in_progress->open, '
+                        f'deferrals kept). Ledger {self.root / "attention.json"}; '
+                        f'checkpoint/trees retained.') if operator_stopped else (
+                        f'{marker} ERROR {identity}: owner {name} {state}; '
+                        f'down since {previous["down_since"]}. Persistent attention '
+                        f'{self.root / "attention.json"}; checkpoint/trees retained.')
+                # Receipt readers match bodies that START with the marker; an
+                # 'ERROR ' prefix made every notice read back UNKNOWN, and an
+                # UNKNOWN notice refuses release forever.
+                if len(body.encode()) > 480:
+                    raise ValueError('stranded-owner pointer exceeds inbox bound')
+                record = ledger.get(marker) or {}
+                if previous['notice'] != 'delivered' and marker in pass_notices:
+                    outcome, destination = pass_notices[marker]
+                    previous.update(notice=outcome, recipient=destination)
+                    if outcome == 'retry':
+                        retries[marker]['items'].append((identity, previous))
+                        previous['notice'] = 'unknown'
+                elif previous['notice'] != 'delivered' and record.get('outcome') == 'delivered':
+                    previous.update(notice='delivered', recipient=record.get('recipient'))
+                elif previous['notice'] in _UNCERTAIN or record.get('outcome') in _UNCERTAIN:
+                    destination = previous.get('recipient') or record.get('recipient')
+                    if read_back(destination, body, marker):
+                        previous.update(notice='delivered', recipient=destination)
+                        if marker in ledger:
+                            ledger[marker]['outcome'] = 'delivered'
+                            save_ledger()
+                        pass_notices[marker] = ('delivered', destination)
+                        result.append((identity, 'error delivery reconciled: delivered'))
+                    else:
+                        previous['notice'] = 'unknown'
+                        if operator_stopped and record.get('attempts', 0) < max_notice_attempts:
+                            # Resend after this pass's first deliveries, so an
+                            # uncertain notice cannot spend their budget.
+                            pass_notices[marker] = ('retry', destination)
+                            retries[marker] = dict(name=name, body=body, items=[(identity, previous)])
+                        elif operator_stopped:
+                            pass_notices[marker] = ('unknown', destination)
+                            result.append((identity, 'error delivery UNKNOWN; retry bound '
+                                           f'{max_notice_attempts} reached, read-back only'))
+                    save()
                 if previous['notice'] == 'pending':
                     exhausted = (operator_notices >= max_operator_notices
                                  or clock() >= operator_deadline) if operator_stopped else (
@@ -271,33 +363,12 @@ class StrandedWork:
                     except (ValueError, LookupError):
                         result.append((identity, 'administrator route UNKNOWN; no release'))
                         continue
-                    body = (f'{marker} ERROR owner {name} operator-stopped; its assigned '
-                            f'work returns to the pool (assignee cleared, in_progress->open, '
-                            f'deferrals kept). Ledger {self.root / "attention.json"}; '
-                            f'checkpoint/trees retained.') if operator_stopped else (
-                            f'{marker} ERROR {identity}: owner {name} {state}; '
-                            f'down since {previous["down_since"]}. Persistent attention '
-                            f'{self.root / "attention.json"}; checkpoint/trees retained.')
-                    # Receipt readers match bodies that START with the marker; an
-                    # 'ERROR ' prefix made every notice read back UNKNOWN, and an
-                    # UNKNOWN notice refuses release forever (aegis-byt).
-                    if len(body.encode()) > 480:
-                        raise ValueError('stranded-owner pointer exceeds inbox bound')
-                    previous.update(notice='attempting', recipient=destination)
-                    save()
                     if operator_stopped:
                         operator_notices += 1
                     else:
                         intents += 1
-                    try:
-                        notify(destination, body, marker)
-                        previous['notice'] = 'delivered'
-                        if operator_stopped:
-                            owner_notices[marker] = 'delivered'
-                            owner_notices[marker + ':to'] = destination
-                    except Exception:
-                        previous['notice'] = 'unknown'
-                    save()
+                    outcome = send(name, destination, body, marker, [previous])
+                    pass_notices[marker] = (outcome, destination)
                 result.append((identity, 'needs attention'))
                 if not release_admitted or not previous['release_due']:
                     continue
@@ -347,6 +418,7 @@ class StrandedWork:
                         operator_releases += 1
                     else:
                         intents += 1
+                    began = clock()
                     try:
                         outcome = (release(current, comment, operator_stopped=True)
                                    if operator_stopped else release(current, comment))
@@ -355,11 +427,48 @@ class StrandedWork:
                         previous['release'] = outcome
                     except Exception:
                         previous['release'] = 'unknown'
+                    timing['release_s'] += clock() - began
                     journal[intent_key]['outcome'] = previous['release']
                     write_json_atomic(journal_path, journal)
                     save()
                     result.append((identity, 'release ' + previous['release']))
+            # Bounded resends of uncertain notices, least recently attempted
+            # first, so capped passes rotate across stuck markers. Release of
+            # a now-delivered notice waits for the next pass's fresh checks.
+            for marker, job in sorted(retries.items(), key=lambda pair: (
+                    ledger.get(pair[0], {}).get('last_attempt_at', -1), pair[0])):
+                identities = [identity for identity, _ in job['items']]
+                if operator_notices >= max_operator_notices or clock() >= operator_deadline:
+                    timing['retries_deferred'] += 1
+                    result.extend((identity, 'error delivery retry deferred; pass budget exhausted')
+                                  for identity in identities)
+                    continue
+                try:
+                    destination = recipient(job['name'], cards)
+                except (ValueError, LookupError):
+                    result.extend((identity, 'administrator route UNKNOWN; no release')
+                                  for identity in identities)
+                    continue
+                operator_notices += 1
+                outcome = send(job['name'], destination, job['body'], marker,
+                               [item for _, item in job['items']])
+                attempt = ledger[marker]['attempts']
+                finding = ('error delivery retry delivered; release on a later pass'
+                           if outcome == 'delivered' else
+                           f'error delivery retry {attempt}/{max_notice_attempts} UNKNOWN; no release')
+                result.extend((identity, finding) for identity in identities)
         return result
+
+    def _notice_ledger(self, now, keep=7 * 86400):
+        """Durable per-marker notice attempts; settled entries age out."""
+        path = self.root / 'notice-intents.json'
+        ledger = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(ledger, dict) or not all(isinstance(v, dict) for v in ledger.values()):
+            raise ValueError('stranded notice ledger malformed')
+        return {marker: entry for marker, entry in ledger.items()
+                if entry.get('outcome') in _UNCERTAIN
+                or not isinstance(entry.get('last_attempt_at'), (int, float))
+                or now - entry['last_attempt_at'] < keep}
 
     def _reconcile(self, data, read, now, limit=20):
         """Settle earlier 'attempting'/'unknown' releases by exact read-back.
