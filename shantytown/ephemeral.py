@@ -2625,6 +2625,12 @@ identity checks remain gates; this guidance grants no additional permissions.
 """
 
 
+_STACK_BOUNDARY_REVIEW = """For Quipu stack repositories, check the diff against the StackBoundary map in Quipu.
+Compare each added artifact and dependency with the target repository's ownership and allowed dependencies.
+REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connectors, queries or data paths to a repo the map doesn't give them to, or that adds a dependency edge the map doesn't allow. Cite the map row. This rule is in force in every round, including round 4 and later.
+If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never invent a citation."""
+
+
 _JOBS = {
     "review": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`
@@ -2974,6 +2980,8 @@ Report once through the guarded report command when the cycle is complete."""
 Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.
 Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
 The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
+    if rec["job"] == "review":
+        job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
