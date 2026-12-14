@@ -93,7 +93,11 @@ def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None,
     # work remains actionable, but is labelled rather than presented as READY.
     p0_ids = set(p0)
     witnesses = {r["id"]: r for r in rows if r["id"] in p0_ids}
-    witnesses.update({r["id"]: r for r in unowned})
+    # READY establishes eligibility, but only the annotated snapshot carries
+    # the current link evidence. Replacing a witness loses its tie-break.
+    evidence = {r["id"]: r.get("directive_links") for r in rows}
+    witnesses.update({r["id"]: {**r, "directive_links": evidence.get(r["id"])}
+                      for r in unowned})
     ordered = sorted(witnesses.values(), key=lambda r: (
         priority(r) if priority(r) is not None else math.inf,
         *rank_order(r.get("rank"), r.get("due_at"), r.get("created_at"))[:2],
