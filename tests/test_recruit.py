@@ -52,6 +52,10 @@ def test_rank_keeps_priority_then_seeds_rank_inside_a_tier():
     ({"labels": ["repo:o/n", "feed:held"]}, {}, "held"),
     ({"labels": ["repo:o/n", "blocked:human"]}, {}, "blocked"),
     ({"status": "blocked"}, {}, "blocked"),
+    ({"labels": ["repo:o/n", "human-blocked"]}, {}, "blocked"),
+    ({"labels": ["repo:o/n", "acceptance-window:open"]}, {}, "blocked"),
+    ({"title": "Release: unmerged dependency"}, {}, "blocked"),
+    ({"title": "Smoke test: pending install"}, {}, "blocked"),
     ({"labels": ["repo:o/n", "parked"]}, {}, "parked"),
     ({"title": "later #parked"}, {}, "parked"),
     ({"labels": ["repo:o/n", "decision-needed"]}, {}, "decision-needed"),
@@ -119,6 +123,35 @@ def test_fill_queues_ranked_work_into_free_slots_as_pool_tickets(tmp_path):
     assert {t["requester"] for t in ts} == {"pool"}
     assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {("task", "o/n", "claude")}
     assert "2 of 2 free slot(s) filled" in out.line()
+
+
+def test_gated_ready_work_leaves_the_slot_for_actionable_work(tmp_path):
+    # Human-only root resize, release dependency, alert observation and
+    # post-install verification can all appear in the ready snapshot.
+    gated = [
+        row("resize", title="Resize hypervisor root", blocker_kind="human"),
+        row("release", title="Ship release", open_blockers=["unmerged-fix"]),
+        row("observe", title="Verify pool alert: 24h acceptance window still open"),
+        row("smoke", title="Smoke test", labels=["repo:o/n", "install:pending"]),
+    ]
+    eligible = row("fix", priority=3, title="Fix installer after acceptance window closed")
+    out, _ = fill(tmp_path, gated + [eligible], pol=policy(max_agents=1))
+    assert out.skipped == {"blocked": 4}
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["fix"]
+    for item in gated:
+        event = {"item": item["id"], "revision": 1}
+        assert recruit.ready_work_check(event, [dict(item, revision=1)], state(), set()) == (
+            "superseded", "blocked")
+
+
+def test_unreadable_dependencies_keep_the_event_pending():
+    item = row("release", revision=1, unreadable_deps=1)
+    event = {"item": "release", "revision": 1}
+    assert recruit.rank([item], state()) == []
+    assert recruit.ready_work_check(event, [item], state(), set()) == (
+        "pending", "dependencies-unknown")
+    item.update(unreadable_deps=0, open_blockers=[])
+    assert recruit.ready_work_check(event, [item], state(), set()) is None
 
 
 def test_a_full_pool_reads_nothing(tmp_path):

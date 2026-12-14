@@ -36,6 +36,15 @@ FALLBACK_PRIORITIES = (0, 1)
 TIERS = ("directive", "focus", "now", "next", "unlaned", "later")
 
 _HOLD = re.compile(r"(?:^|[:/])(?:hold|held)(?:$|[:/])")
+# Some ready rows carry the outstanding prerequisite only as a status
+# marker. Match explicit states, so work on the installer or alert can run.
+_WAITING = re.compile(
+    r"\b(?:human blocked|blocked (?:by|on) human|unmerged dependency|dependency (?:still )?unmerged"
+    r"|open acceptance window|acceptance window (?:is )?(?:still )?open"
+    r"|pending install(?:ation)?|install(?:ation)? (?:is )?(?:still )?pending"
+    r"|(?:awaiting|waiting (?:on|for)) (?:merge|install(?:ation)?|human approval))\b",
+    re.IGNORECASE,
+)
 _PARKED = ("parked", "#parked")
 _CLOSED = ("closed", "done", "tombstone")
 #: A finished task job with one of these verdicts did the item's work.
@@ -84,6 +93,7 @@ def tier(row, focus, by_id) -> str:
 def skip_reason(row, state: State) -> str | None:
     """Why the pool must not recruit this row, or None. Order matters only for
     the counts: the first reason that applies is the one recorded."""
+    from .ask_visibility import is_ask
     from .priority_advisory import priority
     if state.max_priority is not None:
         level = priority(row)
@@ -102,6 +112,14 @@ def skip_reason(row, state: State) -> str | None:
         return "parked"
     if any("decision" in v for v in labels):
         return "decision-needed"
+    if row.get("unreadable_deps"):
+        return "dependencies-unknown"
+    if row.get("blocker_kind") or row.get("open_blockers") or is_ask(row):
+        return "blocked"
+    if any(_WAITING.fullmatch(re.sub(r"[-_:]+", " ", label)) for label in labels):
+        return "blocked"
+    if _WAITING.search(title.replace("-", " ")):
+        return "blocked"
     assignee = row.get("assignee")
     if (assignee is not None and not isinstance(assignee, str)) or (assignee or "").strip():
         # A crew plate is that member's own queue; the pool never takes it. An

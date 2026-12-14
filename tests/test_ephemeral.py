@@ -1374,6 +1374,10 @@ def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeyp
 
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
 def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output, monkeypatch):
+    # Other processes exiting on a busy runner can make the process scan
+    # inconclusive before the rescue assertions exercise Git.
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     # Rescue notes must work on a clean CI host without global Git identity.
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
     monkeypatch.setenv('GIT_CONFIG_SYSTEM', '/dev/null')

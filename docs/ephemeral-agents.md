@@ -604,6 +604,14 @@ when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
 
+Both ranked fills and ready-work events check the current ready row for
+human asks, blocker kinds and open dependencies. Unreadable dependencies
+keep an event pending. For prerequisites outside the dependency graph,
+use explicit labels such as `human-blocked`, `unmerged-dependency`,
+`acceptance-window:open` or `install:pending`. Equivalent title markers
+such as “acceptance window still open” also block recruitment. Remove the
+marker when the prerequisite clears.
+
 **Harness.** Claude while its governor admits and its harness cap has room;
 otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
 Governor probes run outside the ledger lock; harness capacity is recounted
