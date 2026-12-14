@@ -207,3 +207,39 @@ def test_ready_work_count_filters_messages_on_legacy_adapter(monkeypatch):
     adapter = SimpleNamespace(tracker=None, ready=lambda: Answer.complete_read(rows, how="fixture"))
     monkeypatch.setattr(feed_check, "TrackerAdapter", lambda *args: adapter)
     assert cli._ready_count(None, None) == 1
+
+
+def test_ready_count_honours_legacy_and_current_blocking_edges(monkeypatch):
+    rdflib = pytest.importorskip("rdflib")
+    dataset = rdflib.Dataset()
+    graph = dataset.graph(rdflib.URIRef(G))
+    schema = rdflib.Namespace(seeds_plate.SCHEMA)
+    items = rdflib.Namespace(seeds_plate.SEEDS + "item/")
+    status = rdflib.URIRef(seeds_plate.SEEDS + "ontology/status")
+    current = "https://w3id.org/intigraph/quechua/ns#blockedOn"
+    legacy, = set(seeds_plate.BLOCKED_ON) - {current}
+
+    # An open prerequisite can itself be blocked by work in progress.
+    for name, blocker, predicate in [
+        ("child", "parent", legacy),
+        ("parent", "active", legacy),
+        ("other", "running", current),
+        ("ready", "finished", legacy),
+    ]:
+        subject = items[name]
+        graph.add((subject, rdflib.RDF.type, schema.Action))
+        graph.add((subject, schema.identifier, rdflib.Literal(name)))
+        graph.add((subject, schema.name, rdflib.Literal(name)))
+        graph.add((subject, status, rdflib.Literal("open")))
+        graph.add((subject, rdflib.URIRef(predicate), items[blocker]))
+    for name in ("active", "running"):
+        graph.add((items[name], status, rdflib.Literal("in_progress")))
+    graph.add((items["finished"], status, rdflib.Literal("closed")))
+
+    def query(proof, text, timeout):
+        rows = [{str(k): str(v) for k, v in r.asdict().items()} for r in dataset.query(text)]
+        assert [row["id"] for row in rows] == ["ready"]
+        return dict(rows=rows, count=len(rows), truncated=False)
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    assert seeds_plate.ready_count(PROOF, now=NOW) == 1

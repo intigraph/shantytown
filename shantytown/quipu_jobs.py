@@ -21,17 +21,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .quipu import request_headers, resolve_server
 
 SCHEMA = "https://schema.org/"
+QUECHUA = "https://scbrown.github.io/quechua/ns#"  # historical read spelling
 QUECHUA_CANONICAL = "https://w3id.org/intigraph/quechua/ns#"
-QUECHUA = QUECHUA_CANONICAL
-_QUECHUA_TERMS = ("sourceKind", "owner", "enabled")
-
-
-def _read_aliases():
-    """Earlier namespace spellings a deployment's stored facts may still use,
-    read as the canonical terms ([operator] vocabulary_aliases)."""
-    from . import operator_policy
-    return {ns + name: QUECHUA_CANONICAL + name
-            for ns in operator_policy.current().vocabulary_aliases for name in _QUECHUA_TERMS}
+_QUECHUA_READ_ALIASES = {QUECHUA_CANONICAL + name: QUECHUA + name
+                        for name in ("sourceKind", "owner", "enabled")}
 RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 XSD = "http://www.w3.org/2001/XMLSchema#"
 MAX_TRIPLES = 4096
@@ -110,13 +103,12 @@ def decode_catalogue(body: dict) -> list[DeclaredJob]:
     if not rows or len(rows) > MAX_TRIPLES or type(body.get('count')) is not int or body['count'] != len(rows):
         raise JobsUnavailable("catalogue has no declaration control or exceeds the complete-read bound")
     facts: dict[str, dict[str, set[Term]]] = {}
-    aliases = _read_aliases()
     for row in rows:
         if (not isinstance(row, dict) or row.get('subjectIRI') is not True or
                 type(row.get('objectIRI')) is not bool):
             raise JobsUnavailable("typed/IRI query capability missing")
         subject, predicate = _iri(row.get('s')), _iri(row.get('p'))
-        predicate = aliases.get(predicate, predicate)
+        predicate = _QUECHUA_READ_ALIASES.get(predicate, predicate)
         value, is_iri, datatype = row.get('o'), row['objectIRI'], row.get('datatype')
         # Verbose Quipu wraps typed literals; projected DATATYPE remains the
         # independent term-kind witness. Never unwrap an IRI or contradictory cell.

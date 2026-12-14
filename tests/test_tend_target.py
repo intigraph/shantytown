@@ -145,7 +145,7 @@ def test_a_DRY_RUN_under_a_target_still_shows_who_would_come_up():
 def test_an_unknown_role_sorts_LAST_not_first():
     """A deployment-declared role (traits.py) is not in the built-in reporting
     process, so nothing in it depends on that agent being up."""
-    fleet = [Agent(name="operator-a", role="advisor", pane="p-operator"),
+    fleet = [Agent(name="operator-a", role="advisor", pane="p-stiwi"),
              Agent(name="admin", role="administrator", pane="p-admin")]
     spawned = []
     _tender(live=set(), target=1, spawned=spawned).pass_over(fleet)

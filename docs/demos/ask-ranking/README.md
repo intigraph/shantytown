@@ -1,6 +1,6 @@
 # ASK decisions in priority comparisons
 
-An unlabelled `ASK operator` P1 item must not tell a worker doing P2 work to
+An unlabelled `ASK Stiwi` P1 item must not tell a worker doing P2 work to
 switch tasks. The same fixture with real unowned P1 work must still advise it.
 
 [Terminal recording](recording.txt) · [timing](timing.txt) · [reproducer](run.py).

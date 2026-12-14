@@ -222,7 +222,7 @@ def test_a_later_changes_verdict_blocks_and_the_latest_word_per_reviewer_counts(
 
 def _pr(**kw):
     pr = {"head": {"sha": HEAD}, "state": "open", "merged": False, "draft": False,
-          "author_association": "MEMBER", "user": {"login": "legacy-owner"}, "node_id": NODE,
+          "author_association": "MEMBER", "user": {"login": "scbrown"}, "node_id": NODE,
           "labels": []}
     pr.update(kw)
     return pr
@@ -241,7 +241,7 @@ def test_merge_gate_takes_a_verified_verdict_instead_of_a_github_review():
     assert "requests changes" in eph.merge_gate(
         MERGE, HEAD, _pr(), [], GREEN, dict(APPROVED, blocking=[{"by": "x"}]))
     # Same-login GitHub "approval" (the shared account) still never counts.
-    self_review = [{"user": {"login": "legacy-owner"}, "state": "APPROVED", "commit_id": HEAD}]
+    self_review = [{"user": {"login": "scbrown"}, "state": "APPROVED", "commit_id": HEAD}]
     assert "no non-author APPROVE" in eph.merge_gate(MERGE, HEAD, _pr(), self_review, GREEN)
 
 

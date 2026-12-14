@@ -79,7 +79,7 @@
       "subject": "http://aegis.gastown.local/ontology/doc/shantytown/README.md",
       "properties": {
         "startHereOrder": 1,
-        "glossaryTerm": "https://w3id.org/intigraph/quechua/ns#WorkItem"
+        "glossaryTerm": "https://scbrown.github.io/quechua/ns#WorkItem"
       },
       "source_hash_mode": "release-bytes",
       "summary_source": "docs/knowledge/README-md-start-here-summary.md",

@@ -47,7 +47,7 @@ be overridden by a stop file. This authoritative class gets immediate attention;
 release becomes due after the same measured priority threshold for ordinary
 and parked work in open, hooked,
 in-progress, blocked and deferred states. ASK/desk-class items (an `ASK ` title,
-an ASK label such as `desk`, `needs-operator`, `decision-needed` or
+an ASK label such as `desk`, `needs-stiwi`, `decision-needed` or
 `blocked:human`, or a human blocker) are decisions held for a person, not
 capacity: they stay with their owner and stay visible. A `DESK:` title prefix counts the
 same as `ASK `. Release read-back compares only the governed fields (status,

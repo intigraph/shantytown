@@ -66,7 +66,7 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         "[triage] recipient's pane."),
     ("notify.py", "deliver_backstop"): (
         ATTRIBUTED_HERE,
-        "Operator-ask escalation to Hammond from the existing tend pass; "
+        "Steve-ask escalation to Hammond from the existing tend pass; "
         "attribute(text, ST_TEND) signs the verified recipient's pane message."),
     ("notify.py", "_deliver_agent"): (
         ATTRIBUTED_HERE,

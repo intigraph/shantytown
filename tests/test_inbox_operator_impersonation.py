@@ -2,7 +2,7 @@
 and a scratch-root send can never reach the live deployment.
 
 Measured 2026-11-27: an ephemeral job testing `st inbox` against a scratch root,
-with SHANTY_AGENT set to the operator in its environment, delivered a DURABLE "[from <operator>]"
+with SHANTY_AGENT=stiwi in its environment, delivered a DURABLE "[from stiwi]"
 message to a lead, who acted on it as operator direction.
 """
 from __future__ import annotations
@@ -155,6 +155,6 @@ def test_scratch_root_inbox_command_writes_nothing(unmigrated, monkeypatch, tmp_
 
 def test_config_rejects_a_malformed_operator_list(tmp_path):
     from shantytown.config import ConfigError, load
-    (tmp_path / "shantytown.toml").write_text('[inbox]\noperators = "someone"\n')
+    (tmp_path / "shantytown.toml").write_text('[inbox]\noperators = "stiwi"\n')
     with pytest.raises(ConfigError, match="inbox.operators"):
         load(tmp_path)

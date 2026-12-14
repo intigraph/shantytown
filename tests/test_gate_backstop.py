@@ -2,14 +2,14 @@ from datetime import datetime, timezone, timedelta
 from types import SimpleNamespace
 import pytest
 from functools import partial
-from shantytown.gate_backstop import Backstop as _Backstop, validate_gate, operator_ask
+from shantytown.gate_backstop import Backstop as _Backstop, validate_gate, steve_ask
 from shantytown.protocols import Agent
 Backstop=partial(_Backstop,administrator='sattler',human_proxy='hammond')
 from shantytown.dispatch import Dispatcher, DeferRefused
 from shantytown.files import FilesTracker, FilesRegistry
 from shantytown.tmux import NullPanes
 NOW=datetime(2026,10,13,16,tzinfo=timezone.utc)
-ASK='operator_quote: Give me ARM F backing data\noperator_source: operator 2026-10-05 retained request\noperator_ask_at: 2026-10-05T12:00:00Z'
+ASK='steve_quote: Give me ARM F backing data\nsteve_source: Steve 2026-10-05 retained request\nsteve_ask_at: 2026-10-05T12:00:00Z'
 def rows():
  return [{'id':'aegis-s9sjf.8','status':'deferred','priority':1,'notes':'repo: paper\nresume_when: closed:aegis-i7xl1x.1'}, {'id':'aegis-i7xl1x.1','status':'deferred','notes':'repo: seeds','updated_at':'2026-10-08T00:00:00Z'}]
 def test_exact_chain_delivered_once_restart_and_failed_delivery(tmp_path):
@@ -43,9 +43,9 @@ def test_started_by_ordered_escalation_and_resolution(tmp_path):
  r[0]['status']='in_progress'
  assert Backstop(tmp_path,NOW,lambda *a:pytest.fail('started')).run(r,lambda _:None)==[]
 def test_ask_requires_original_precise_provenance(tmp_path):
- assert operator_ask(ASK)
- assert operator_ask(ASK.replace('2026-10-05T12:00:00Z','2026-10-05')) is None
- assert operator_ask(ASK.replace('operator_source:','source:')) is None
+ assert steve_ask(ASK)
+ assert steve_ask(ASK.replace('2026-10-05T12:00:00Z','2026-10-05')) is None
+ assert steve_ask(ASK.replace('steve_source:','source:')) is None
  r=[{'id':'x','status':'open','notes':ASK.replace('2026-10-05','2026-10-12')}]
  assert Backstop(tmp_path,NOW,lambda *a:pytest.fail('early')).run(r,lambda _:None)==[]
 def test_gate_priority_and_technical_reason(tmp_path):
@@ -104,7 +104,7 @@ def test_observed_stability_when_modified_timestamp_missing(tmp_path):
  assert Backstop(tmp_path,NOW+timedelta(hours=48),lambda *a:calls.append(a) or True).run(r,lambda _:None)
  assert '48h' in calls[0][1]
 def test_unproven_ask_metadata_event_once_without_age_claim(tmp_path):
- r=[{'id':'paper','status':'open','notes':'operator_quote: Please supply data'}];calls=[]
+ r=[{'id':'paper','status':'open','notes':'steve_quote: Please supply data'}];calls=[]
  deliver=lambda *a:calls.append(a) or True
  Backstop(tmp_path,NOW,deliver).run(r,lambda _:None)
  Backstop(tmp_path,NOW,deliver).run(r,lambda _:None)
@@ -130,7 +130,7 @@ def test_priority_timeout_not_retried_and_waiter_stays_open(tmp_path):
  with pytest.raises(DeferUnconfirmed):Dispatcher(FilesRegistry(tmp_path/'crew'),tr,NullPanes()).defer('a','bead','resume_when: closed:b',dependency_reason='Required API')
  assert calls==['b'] and tr.get('a').status=='open' and tr.get('b').priority==0
 def test_empty_quote_cannot_borrow_next_metadata_line():
- assert operator_ask(ASK.replace('operator_quote: Give me ARM F backing data','operator_quote:')) is None
+ assert steve_ask(ASK.replace('steve_quote: Give me ARM F backing data','steve_quote:')) is None
 def test_batch_failure_never_falls_back_to_single_reads(tmp_path):
  r=rows()[:1];r[0]['notes']='repo: paper\nresume_when: closed:other'
  def fail(ids):raise TimeoutError('batch UNKNOWN')
@@ -164,7 +164,7 @@ def test_digest_failure_preserves_all_events_and_ask_stage(tmp_path):
  r=rows()+[{'id':'ask','status':'open','notes':ASK}]
  calls=[]
  assert Backstop(tmp_path,NOW,lambda *a:calls.append(a) or False).run(r,lambda _:None)==[]
- assert len(calls)==1 and 'STALL' in calls[0][1] and 'OPERATOR ASK NOT STARTED' in calls[0][1]
+ assert len(calls)==1 and 'STALL' in calls[0][1] and 'STEVE ASK NOT STARTED' in calls[0][1]
  state=Backstop(tmp_path,NOW,lambda *a:True).state
  assert any(v.get('stage')==0 for v in state.values())
  assert not any(v.get('delivered') for v in state.values())

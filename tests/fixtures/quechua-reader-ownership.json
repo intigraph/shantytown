@@ -1,6 +1,6 @@
 [
   {
-    "old": "https://legacy.example/quechua/ns#blockedOn",
+    "old": "https://scbrown.github.io/quechua/ns#blockedOn",
     "new": "https://w3id.org/intigraph/quechua/ns#blockedOn",
     "owner": "quechua/ns",
     "declared_in": [
@@ -12,7 +12,7 @@
     ]
   },
   {
-    "old": "https://legacy.example/quechua/ns#enabled",
+    "old": "https://scbrown.github.io/quechua/ns#enabled",
     "new": "https://w3id.org/intigraph/quechua/ns#enabled",
     "owner": "quechua/ns",
     "declared_in": [
@@ -23,7 +23,7 @@
     ]
   },
   {
-    "old": "https://legacy.example/quechua/ns#owner",
+    "old": "https://scbrown.github.io/quechua/ns#owner",
     "new": "https://w3id.org/intigraph/quechua/ns#owner",
     "owner": "quechua/ns",
     "declared_in": [
@@ -34,7 +34,7 @@
     ]
   },
   {
-    "old": "https://legacy.example/quechua/ns#sourceKind",
+    "old": "https://scbrown.github.io/quechua/ns#sourceKind",
     "new": "https://w3id.org/intigraph/quechua/ns#sourceKind",
     "owner": "quechua/ns",
     "declared_in": [

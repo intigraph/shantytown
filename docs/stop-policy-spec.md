@@ -3,7 +3,7 @@
 > Status: **BUILT** (administrator chain), 2026-07-30. Written before the code, to
 > keep the work honest. Process wording was reconciled with current milestone-wait rules on 2026-11-14.
 >
-> Owner-directed (the operator, 2026-07-29): *"lets make sure we're writing to a cohesive
+> Owner-directed (Stiwi, 2026-07-29): *"lets make sure we're writing to a cohesive
 > vision with a solid UX and not hacking up around a bunch of bugs trying to fix
 > something we shouldn't keep."*
 >
@@ -115,7 +115,7 @@ a dispatch that dispatch will refuse.
 Measured 2026-10-28 on the Mac: the only crew member was busy, ~10 P0s sat
 unstarted, and the administrator's stop was **allowed** — Rule Zero only sees
 *(free crew) × (unassigned ready work)*, so the administrator's own plate and
-its own in-flight work were invisible. The operator: *"you keep stopping when there is
+its own in-flight work were invisible. Stiwi: *"you keep stopping when there is
 much work to do."*
 
 **The plate.** READY items (open, unblocked — the tracker's own readiness read,
@@ -502,13 +502,13 @@ the existing context advice before normal haul/policy work. Repeating Stop
 without changing that set proceeds through the ordinary policy; this reminder
 never requires a successful write to release the next Stop.
 
-Only a user message whose first line is `operator ruling: <choice>` or
-`operator decided: <choice>` qualifies (an optional `[from operator]` prefix is
+Only a user message whose first line is `Stiwi ruling: <choice>` or
+`Stiwi decided: <choice>` qualifies (an optional `[from stiwi]` prefix is
 accepted). Assistant prose, tool output, quoted examples, questions and vague
 mentions do not qualify. This is an explicit attribution cue, not authentication
 of the human issuer. Verify the attribution before recording it.
 
-The reminder gives `cy record decision --chose ... --by person-operator --about ...
+The reminder gives `cy record decision --chose ... --by person-stiwi --about ...
 --topic ...`, shell-quoting literal values. Optional `About: <entity>` and
 `Topic: <registered-topic>` lines supply those arguments. Without them the
 command uses required `RULING_ABOUT` and `RULING_TOPIC` shell variables and names

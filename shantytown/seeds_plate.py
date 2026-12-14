@@ -16,28 +16,20 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .answer import Answer
-from . import operator_policy
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity
 from . import seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
 SEEDS = "https://seeds.local/"
-QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
-BLOCKED_ON = (QUECHUA + "blockedOn",)
-
-
-def blocked_on():
-    """The canonical blockedOn edge plus the earlier namespace spellings this
-    deployment's stored facts may still use ([operator] vocabulary_aliases).
-    Read aliases only: nothing is written under them."""
-    return BLOCKED_ON + tuple(ns + "blockedOn" for ns in operator_policy.current().vocabulary_aliases)
+BLOCKED_ON = ("https://scbrown.github.io/quechua/ns#blockedOn",
+              "https://w3id.org/intigraph/quechua/ns#blockedOn")
 
 
 def blocked_on_pattern(subject, target):
     """Explicit read aliases for one published Quechua edge, no write fallback."""
     return "{ " + " UNION ".join("{ " + subject + " <" + iri + "> " + target + " }"
-                                  for iri in blocked_on()) + " } "
+                                  for iri in BLOCKED_ON) + " } "
 
 
 MESSAGE_PATTERN = json.dumps(r"^\s*(inbox:|mail:)")
@@ -107,10 +99,6 @@ OWNER_MEMBERSHIP = frozenset({
         "status", "issueType", "specVersion", "blockedOn", "revision")),
     *BLOCKED_ON,
 })
-
-
-def owner_membership():
-    return OWNER_MEMBERSHIP | frozenset(blocked_on())
 
 
 def _iri(value: str) -> str:
@@ -749,7 +737,7 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
         while True:
             try:
                 seeds_read_cache.certify_projection(
-                    proof.quipu_url, graphs, set(selected), owner_membership(), timeout, urlopen)
+                    proof.quipu_url, graphs, set(selected), OWNER_MEMBERSHIP, timeout, urlopen)
                 break
             except seeds_read_cache.UnselectedMembershipChanges as change:
                 # Only the fused candidate/guard relation can prove that a
@@ -1227,9 +1215,6 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
     """Project evaluation fields; fresh full detail still gates every release."""
     how = "Seeds deferred and dated-open candidate fields; shared and ephemeral graphs"
     fields = {**FIELDS, SEEDS + "ontology/notes": "notes"}
-    # The operator's ask provenance field, from [operator]; the
-    # config validates it as a lowercase identifier, so it is safe in SPARQL.
-    ask_marker = f"{operator_policy.current().notes}_quote:"
     # Selection, projection and certification share ONE caller deadline. Each
     # used to start its own allowance, so a 30 s read ran 34.7 s
     # and a blind sweep could not say which phase spent it. The trace is fixed
@@ -1279,7 +1264,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             # notes twice cost about 3.6 of the 27.8 s budget (aegis-zknv).
             for graph in graphs:
                 for status in ("open", "blocked", "in_progress"):
-                    test = f'CONTAINS(?markerNotes, "{ask_marker}")'
+                    test = 'CONTAINS(?markerNotes, "steve_quote:")'
                     if status != "in_progress":
                         test += ' || CONTAINS(?markerNotes, "resume_when:")'
                     branches.append(
@@ -1391,7 +1376,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     or row["status"] not in statuses
                     or (target_ids is None and row["status"] != "deferred" and row["defer_until"] is None
                         and not (include_asks and any(marker in (row["notes"] or "")
-                                                     for marker in (ask_marker, "resume_when:"))))
+                                                     for marker in ("steve_quote:", "resume_when:"))))
                     or any(row[k] is not None and not isinstance(row[k], str)
                            for k in ("notes", "assignee", "defer_until"))):
                 raise ValueError("incomplete or changed deferral candidate")

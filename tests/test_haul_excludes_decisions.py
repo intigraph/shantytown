@@ -42,8 +42,8 @@ def test_haul_still_feeds_real_work():
 
 def test_the_whole_decision_label_family_is_excluded():
     """The store's vocabulary is fragmented; matching only one spelling would
-    leave the others (7 decision-operator beads today) still auto-fed."""
-    fam = ["decision-needed", "decision-operator", "decision", "needs-operator-decision"]
+    leave the others (7 decision-stiwi beads today) still auto-fed."""
+    fam = ["decision-needed", "decision-stiwi", "decision", "needs-stiwi-decision"]
     got = _assigned_to("weaver", [_bead(f"st-{i}", "gate", labels=[lbl])
                                   for i, lbl in enumerate(fam)])
     assert got == [], f"a decision-family label slipped through: {got}"
@@ -52,8 +52,8 @@ def test_the_whole_decision_label_family_is_excluded():
 def test_haul_matches_the_predicate_exactly():
     """THE POINT: one predicate, asserted against inbox.is_decision itself, so
     haul/feed/dispatch cannot disagree about what a worker may be handed."""
-    cases = [["decision-needed"], ["security"], ["decision-operator", "example_forge"],
-             [], ["needs-operator-decision"], ["frontend", "decision"]]
+    cases = [["decision-needed"], ["security"], ["decision-stiwi", "example_forge"],
+             [], ["needs-stiwi-decision"], ["frontend", "decision"]]
     beads = [_bead(f"st-{i}", "x", labels=ls) for i, ls in enumerate(cases)]
     kept = {b["id"] for b in _assigned_to("weaver", beads)}
     assert kept == {f"st-{i}" for i, ls in enumerate(cases) if not is_decision(ls)}
@@ -72,7 +72,7 @@ def test_a_decision_bead_is_not_an_active_anchor():
 def test_a_worker_holding_only_decision_beads_is_not_self_feeding():
     got = hauls([
         _bead("st-1", "a", labels=["decision-needed"]),
-        _bead("st-2", "b", labels=["decision-operator"]),
+        _bead("st-2", "b", labels=["decision-stiwi"]),
     ])
     assert got == {}, f"weaver looks self-feeding on decision beads alone: {got}"
 

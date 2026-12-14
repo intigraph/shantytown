@@ -438,48 +438,23 @@ def test_published_quechua_declaration_preserves_rdf_kinds_and_wire_body():
     assert body == before
 
 
-LEGACY = 'https://legacy.example/quechua/ns#'
-
-
-@pytest.fixture
-def legacy_namespace(monkeypatch):
-    """A deployment whose stored facts still use an earlier namespace spelling
-    declares it in [operator] vocabulary_aliases."""
-    from shantytown import config, operator_policy
-    monkeypatch.setattr(operator_policy, 'current',
-                        lambda root=None: config.OperatorPolicy(vocabulary_aliases=(LEGACY,)))
-
-
-def test_conflicting_legacy_and_published_enablement_refuses(legacy_namespace):
+def test_conflicting_legacy_and_published_enablement_refuses():
     body = catalogue()
     row = copy.deepcopy(row_for(body, q.QUECHUA + 'enabled'))
-    row.update(p=LEGACY + 'enabled', o=False)
+    row.update(p=q.QUECHUA_CANONICAL + 'enabled', o=False)
     body['rows'].append(row)
     body['count'] = len(body['rows'])
     with pytest.raises(q.JobRefused, match='exactly one'):
         q.decode_catalogue(body)
 
 
-def test_quechua_aliases_match_the_published_crosswalk(legacy_namespace):
+def test_quechua_aliases_match_the_published_crosswalk():
     from pathlib import Path
     from shantytown import seeds_plate
     rows = json.loads((Path(__file__).parent / 'fixtures/quechua-reader-ownership.json').read_text())
-    actual = dict(q._read_aliases())
-    legacy, canonical = seeds_plate.blocked_on()[1], seeds_plate.blocked_on()[0]
-    actual[legacy] = canonical
+    actual = {legacy: canonical for canonical, legacy in q._QUECHUA_READ_ALIASES.items()}
+    actual[seeds_plate.BLOCKED_ON[0]] = seeds_plate.BLOCKED_ON[1]
     assert actual == {row['old']: row['new'] for row in rows}
-
-
-def test_legacy_spelling_is_read_only_when_configured(legacy_namespace, monkeypatch):
-    body = catalogue()
-    for row in body['rows']:
-        if row['p'].startswith(q.QUECHUA_CANONICAL):
-            row['p'] = LEGACY + row['p'][len(q.QUECHUA_CANONICAL):]
-    assert len(q.decode_catalogue(copy.deepcopy(body))) == len(q.decode_catalogue(catalogue()))
-    from shantytown import config, operator_policy
-    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy())
-    with pytest.raises(q.JobRefused):
-        q.decode_catalogue(body)
 
 
 def one_shot_catalogue():

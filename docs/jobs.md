@@ -433,12 +433,12 @@ description = "triage PRs from outside contributors on pixelsrc"
 
 [trigger]
 on = "gh.pr.opened"
-repo = "example-org/pixelsrc"
-match = { author_not = "repo-owner" }
+repo = "scbrown/pixelsrc"
+match = { author_not = "scbrown" }
 
 [action]
 dispatch = "hammond"
-title = "triage outside PR example-org/pixelsrc#{{event.number}}: {{event.title}}"
+title = "triage outside PR scbrown/pixelsrc#{{event.number}}: {{event.title}}"
 body = "Opened by {{event.author}}: {{event.url}}. Read it, label it, reply or route it."
 no_graph_context = "outside contributions are not modelled in the graph yet"
 ```

@@ -5,7 +5,7 @@ description = "A small harness for running a crew of coding agents."
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{ name = "Shantytown contributors" }]
+authors = [{ name = "Steve Brown", email = "scbrown3@gmail.com" }]
 dependencies = ["cryptography>=50.0.0,<51"]
 
 # Declared for TWO reasons, both of which broke a deploy tonight:
