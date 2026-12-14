@@ -454,6 +454,14 @@ permission and leave the ledger read-only. An empty summary is refused before
 publishing a verdict or ending the job. Existing stdin reports remain supported
 for callers that can supply stdin without wrapping the command.
 
+For Quipu stack repositories, every review round checks the diff against the
+target repository’s ownership (`stackBoundaryOwns`) and allowed dependencies
+(`stackMayDependOn`) in Quipu. A repository can have an ownership row with
+no allowed dependencies. Reviewers cite that row and
+report `request-changes` for misplaced tool artifacts or disallowed dependencies.
+If the row is unavailable, reviewers identify the missing evidence as UNKNOWN.
+This instruction applies to attended, protected and Forgejo reviews.
+
 The guarded merge reads the PR back after `gh pr merge` exits 0, because on a
 repo with a merge queue that exit only means the PR was ADDED to the queue
 (shantytown#762 was reported merged while it sat at queue position 1). It prints

@@ -164,6 +164,28 @@ def test_review_prompt_is_independent_and_never_merges(tmp_path):
     assert "Do NOT comment on the PR" in attended and "gh pr comment" not in attended
 
 
+@pytest.mark.parametrize("settings", [
+    {},
+    {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
+    {"forge": "forgejo"},
+])
+def test_stack_boundary_review_survives_prompt_selection(tmp_path, settings):
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=7, **settings)
+    text = eph.prompt(rec)
+    assert "stackBoundaryOwns" in text
+    assert "stackMayDependOn" in text
+    assert "no allowed dependencies" in text
+    assert "report the evidence gap as UNKNOWN" in text
+    assert ("REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, "
+            "connectors, queries or data paths to a repo the map doesn't give them to, "
+            "or that adds a dependency edge the map doesn't allow. Cite the map row. "
+            "This rule is in force in every round, including round 4 and later.") in text
+
+
+def test_task_prompt_does_not_issue_review_verdicts(tmp_path):
+    assert "Cite the map row" not in eph.prompt(_rec(tmp_path, repo="o/n"))
+
+
 def test_protected_alert_triage_never_inherits_fix_permission(tmp_path):
     rec = _rec(tmp_path, job="triage", item="alert-1",
                uid_binding={"uid": 60000, "sha256": "a" * 64})
