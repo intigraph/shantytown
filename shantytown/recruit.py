@@ -15,9 +15,11 @@ brakes; there is no override.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable
 
 from . import ephemeral as eph
@@ -35,6 +37,15 @@ FALLBACK_PRIORITIES = (0, 1)
 TIERS = ("directive", "focus", "now", "next", "unlaned", "later")
 
 _HOLD = re.compile(r"(?:^|[:/])(?:hold|held)(?:$|[:/])")
+# Some ready rows carry the outstanding prerequisite only as a status
+# marker. Match explicit states, so work on the installer or alert can run.
+_WAITING = re.compile(
+    r"\b(?:human blocked|blocked (?:by|on) human|unmerged dependency|dependency (?:still )?unmerged"
+    r"|open acceptance window|acceptance window (?:is )?(?:still )?open"
+    r"|pending install(?:ation)?|install(?:ation)? (?:is )?(?:still )?pending"
+    r"|(?:awaiting|waiting (?:on|for)) (?:merge|install(?:ation)?|human approval|acceptance))\b",
+    re.IGNORECASE,
+)
 _PARKED = ("parked", "#parked")
 _CLOSED = ("closed", "done", "tombstone")
 #: A finished task job with one of these verdicts did the item's work.
@@ -56,6 +67,7 @@ class State:
     #: Items whose newest finished task job reported done (or merged).
     done: frozenset = frozenset()
     max_priority: int | None = None
+    blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
 
 
 def repo_of(row) -> str | None:
@@ -83,6 +95,7 @@ def tier(row, focus, by_id) -> str:
 def skip_reason(row, state: State) -> str | None:
     """Why the pool must not recruit this row, or None. Order matters only for
     the counts: the first reason that applies is the one recorded."""
+    from .ask_visibility import is_ask
     from .priority_advisory import priority
     if state.max_priority is not None:
         level = priority(row)
@@ -101,6 +114,14 @@ def skip_reason(row, state: State) -> str | None:
         return "parked"
     if any("decision" in v for v in labels):
         return "decision-needed"
+    if row.get("unreadable_deps"):
+        return "dependencies-unknown"
+    if row.get("blocker_kind") or row.get("open_blockers") or is_ask(row):
+        return "blocked"
+    if any(_WAITING.fullmatch(re.sub(r"[-_:]+", " ", label)) for label in labels):
+        return "blocked"
+    if _WAITING.search(title.replace("-", " ")):
+        return "blocked"
     assignee = row.get("assignee")
     if (assignee is not None and not isinstance(assignee, str)) or (assignee or "").strip():
         # A crew plate is that member's own queue; the pool never takes it. An
@@ -111,6 +132,18 @@ def skip_reason(row, state: State) -> str | None:
         return "claimed"
     if item in state.cooling:
         return "cooling"
+    if item in state.blocked_reports:
+        # A job name is known before the report. A pre-existing label
+        # must not authorize a retry when a later typo fix advances updated_at.
+        ended, name = state.blocked_reports[item]
+        if not eph.is_job_name(name, "task") or f"retry-after:{name}:{ended}" not in labels:
+            return "blocked-reported"
+        try:
+            updated = datetime.fromisoformat(row.get("updated_at"))
+            if updated.tzinfo is None or updated.timestamp() <= ended:
+                return "blocked-reported"
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "blocked-reported"
     if item in state.done:
         # The last job finished it; the item is open only until someone closes
         # it. Recruiting again relaunched aegis-boa4 an hour after its PR merged.
@@ -190,6 +223,68 @@ class Fill:
                 + (f"; skipped {skips}" if skips else ""))
 
 
+def _observations(root):
+    try:
+        return json.loads((eph.ledger_dir(root) / "recruit.json").read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def _observe(root, result, now, outcome, log, candidates=None):
+    """Keep counters across drains. Never strand an enqueued ticket on an exporter error."""
+    from .files import write_json_atomic
+    try:
+        with eph.lock(root):
+            state = _observations(root)
+            totals = state.setdefault("totals", {})
+            totals[outcome] = totals.get(outcome, 0) + 1
+            # A slow tracker read can finish after a newer fill.
+            # Full and held attempts count, but neither observed tracker readiness.
+            if outcome not in ("full", "held") and now >= state.get("at", 0):
+                state.update(at=now, candidates=candidates, skipped=result.skipped)
+            write_json_atomic(eph.ledger_dir(root) / "recruit.json", state)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        log(f"recruit: metrics UNKNOWN ({type(error).__name__})")
+    return result
+
+
+def metrics(root):
+    """Sample current occupancy separately from the last event-driven ready read."""
+    from .config import load
+    try:
+        pool = eph.pool_state(root)
+        policy = eph.pooled(load(root).ephemeral, pool)
+        if policy.max_agents <= 0:
+            return ""
+        enabled = policy.recruit and not (pool["paused"] or pool["draining"])
+        lines = [f"st_eph_pool_live {len(eph.live(root))}",
+                 f"st_eph_pool_target {target(policy)}",
+                 f"st_eph_pool_enabled {int(enabled)}"]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "# ephemeral pool UNKNOWN\n"
+    try:
+        state = _observations(root)
+        observations = ["# TYPE st_eph_pool_recruit_total counter"]
+        for outcome, count in state.get("totals", {}).items():
+            if outcome in ("full", "held", "unknown", "queued", "refused", "empty"):
+                observations.append(f'st_eph_pool_recruit_total{{outcome="{outcome}"}} {int(count)}')
+        if state.get("candidates") is not None:
+            observations.append(f'st_eph_pool_ready_candidates {int(state["candidates"])}')
+            observations.append(f'st_eph_pool_ready_timestamp_seconds {float(state["at"])}')
+            for reason, count in state["skipped"].items():
+                if re.fullmatch("[a-z-]+", reason):
+                    observations.append(f'st_eph_pool_skipped{{reason="{reason}"}} {int(count)}')
+        lines.extend(observations)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        lines.append("# ephemeral recruitment UNKNOWN")
+    return "\n".join(lines) + "\n"
+
+
+def target(policy) -> int:
+    """Keep room for review launches even when ranked work is plentiful."""
+    return max(0, policy.max_agents - policy.recruit_reserve)
+
+
 def free_slots(root, policy, live=None, queued=None) -> int:
     """target - live - queued. A count that decides needs eph.lock(). Pass the live records
     and tickets already read under that lock to avoid reading them again."""
@@ -198,7 +293,7 @@ def free_slots(root, policy, live=None, queued=None) -> int:
         return 0
     live = eph.live(root) if live is None else live
     queued = eph.tickets(root) if queued is None else queued
-    return policy.max_agents - len(live) - len(queued)
+    return target(policy) - len(live) - len(queued)
 
 
 def harness_room(root, policy, harness, live=None, queued=None) -> int:
@@ -255,16 +350,19 @@ def cooling(root, now, recs=None, drops=None) -> set:
     return out - {None}
 
 
-def done_reported(recs) -> set:
-    """Items whose newest finished task job reported done or merged.
-
-    A later blocked or failed report supersedes an older done one, so an item
-    that was reopened and then failed is still eligible."""
+def _latest_reports(recs):
     newest: dict = {}
     for rec, verdict, ended in _finished_tasks(recs):
         if rec["item"] not in newest or ended > newest[rec["item"]][0]:
-            newest[rec["item"]] = (ended, verdict)
-    return {item for item, (_ended, verdict) in newest.items() if verdict in DONE_VERDICTS}
+            newest[rec["item"]] = (ended, verdict, rec.get("name"))
+    done = {item for item, (_, verdict, _) in newest.items() if verdict in DONE_VERDICTS}
+    blocked = {item: (ended, name) for item, (ended, verdict, name) in newest.items()
+               if verdict == "blocked"}
+    return done, blocked
+
+
+def done_reported(recs) -> set:
+    return _latest_reports(recs)[0]
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
@@ -282,7 +380,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     recs = eph.records(root, include_archive=True, where=lambda row: (
         row.get("job") == "task" and row.get("item") in items))
     queued, drops = eph.tickets(root), eph.dropped(root, now)
-    held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
+    held, cool = claimed(root, recs, queued), cooling(root, now, recs, drops)
+    done, blocked = _latest_reports(recs)
     repos = {repo_of(r) for r in rows} - {None}
     heads = {}
     for repo in sorted(repos):
@@ -295,7 +394,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
             heads[repo] = None
     return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
-                 forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
+                 forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
+                 blocked_reports=blocked)
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
@@ -318,20 +418,21 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     result.free = free_slots(root, policy)
     if result.free <= 0:
         result.reason = "pool full; nothing read"
-        return result
+        return _observe(root, result, now, "full", log)
     if hold := disk_hold():
         result.reason = f"held by the disk floor ({hold}); nothing read"
-        return result
+        return _observe(root, result, now, "held", log)
     try:
         rows = read_ready()
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError("malformed ready answer")
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
-        return result
+        return _observe(root, result, now, "unknown", log)
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
                      forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority)
-    picks = rank(rows, state)[:PICK_LIMIT]
+    ranked = rank(rows, state)
+    picks = ranked[:PICK_LIMIT]
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
     # while those external reads run. The drain rechecks admission at launch.
@@ -388,7 +489,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
                                     "the queue drain launches it as a task job.")
         except Exception as error:  # noqa: BLE001 — a receipt never blocks a recruit
             log(f"recruit: {ticket['item']}: item comment NOT written ({type(error).__name__})")
-    return result
+    outcome = "queued" if result.queued else "refused" if refused else "empty"
+    return _observe(root, result, now, outcome, log, len(ranked))
 
 
 # --- Chaski ready-work events (aegis-fh6.1.2) -------------------------------------

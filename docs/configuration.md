@@ -588,6 +588,9 @@ work while its governor admits; Codex takes P0 and P1 work when Claude is
 refused. Set `recruit = false` in `[ephemeral]` to switch recruitment off.
 In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
 Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
+The same table accepts `reserve`, a nonnegative number of slots withheld from
+automatic task recruitment for reviews (default 0). At or above the effective
+pool size it stops new automatic task recruitment.
 Explicit launches and existing tickets are unaffected. See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 

@@ -396,6 +396,9 @@ def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
                 f"{item} is {name}; nothing was launched. Re-run with: --after-report {name}")
     for row in (comments or {}).get("rows") or []:
         author = str(row.get("author") or "").rsplit("/", 1)[-1]
+        # The controller posts recruitment notices under a crew identity.
+        if str(row.get("gist") or row.get("text") or "").lstrip().startswith("[pool] recruited"):
+            continue
         when = _comment_time(row.get("when"))
         if author and not is_ephemeral_name(author) and when is not None and when > ended:
             return None

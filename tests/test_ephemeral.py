@@ -1374,6 +1374,10 @@ def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeyp
 
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
 def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output, monkeypatch):
+    # Other processes exiting on a busy runner can make the process scan
+    # inconclusive before the rescue assertions exercise Git.
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     # Rescue notes must work on a clean CI host without global Git identity.
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
     monkeypatch.setenv('GIT_CONFIG_SYSTEM', '/dev/null')
@@ -4477,6 +4481,8 @@ def test_after_report_refusal_pure_cases():
     earlier = "1970-01-01T02:30:00Z"   # 9_000 s, before the report
     crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
     assert eph.after_report_refusal("it-1", prior, crew, None, now) is None
+    notice = {"rows": [dict(crew["rows"][0], gist="[pool] recruited as ticket")]}
+    assert eph.after_report_refusal("it-1", prior, notice, None, now)
     old = {"rows": [{"author": "sattler", "when": earlier}]}
     assert eph.after_report_refusal("it-1", prior, old, None, now)
     job = {"rows": [{"author": "eph-task-aaaaaa", "when": later}]}
