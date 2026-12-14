@@ -9,7 +9,7 @@ from shantytown import pr_preflight as p
 
 
 CURRENT = "intigraph/yupana"
-LEGACY = "legacy-owner/yupana"
+LEGACY = "scbrown/yupana"
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def moved(tmp_path, monkeypatch):
     (checkout / "source.txt").write_text("change\n")
     git("commit", "-qam", "change")
     head = git("rev-parse", "HEAD")
-    git("remote", "add", "origin", "git@github.com:legacy-owner/yupana.git")
+    git("remote", "add", "origin", "git@github.com:scbrown/yupana.git")
 
     data = tmp_path / "data"
     helper = data / "aegis-exec-src/scripts/lib/stack_repos.py"
@@ -77,8 +77,8 @@ def preflight(moved, forge, **kwargs):
                  "Concrete title", [], api=forge, **kwargs)
 
 
-@pytest.mark.parametrize("origin", ["git@github.com:legacy-owner/yupana.git",
-    "https://github.com/legacy-owner/yupana.git", "ssh://git@github.com/legacy-owner/yupana.git"])
+@pytest.mark.parametrize("origin", ["git@github.com:scbrown/yupana.git",
+    "https://github.com/scbrown/yupana.git", "ssh://git@github.com/scbrown/yupana.git"])
 def test_mapped_legacy_origin_passes_full_readonly_preflight(moved, origin):
     checkout, git, base, head, _ = moved
     git("remote", "set-url", "origin", origin)
@@ -98,7 +98,7 @@ def test_exact_origin_passes_without_optional_stack_helper(moved):
 
 
 @pytest.mark.parametrize("origin", ["git@github.com:foreign/yupana.git",
-    "git@gitlab.com:legacy-owner/yupana.git", "git@github.com:legacy-owner/unmapped.git"])
+    "git@gitlab.com:scbrown/yupana.git", "git@github.com:scbrown/unmapped.git"])
 def test_foreign_host_owner_or_unmapped_repo_refuses_with_fix(moved, origin):
     checkout, git, base, head, _ = moved
     git("remote", "set-url", "origin", origin)

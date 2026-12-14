@@ -652,8 +652,8 @@ def _verified_sender(a, panes) -> tuple[str | None, bool]:
     if authenticated and getattr(a, "me", None) not in (None, authenticated):
         return None, False
     # aegis-vpy, 2026-11-27: an ephemeral job testing `st inbox` against a
-    # scratch root, with SHANTY_AGENT set to the operator in its environment, delivered a
-    # DURABLE "[from <operator>]" message to a lead, who acted on it as operator
+    # scratch root, with SHANTY_AGENT=stiwi in its environment, delivered a
+    # DURABLE "[from stiwi]" message to a lead, who acted on it as operator
     # direction. Three independent closures, each sufficient for its own leg:
     if (refusal := _scratch_root_refusal(a)):
         print(f"  refused: {refusal}", file=sys.stderr)
@@ -2058,7 +2058,7 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("--dependency-reason", default="", help="one-line technical reason for a closed gate; queue order is not a dependency")
     df.add_argument("--window", action="store_true",
                     help="explicit real scheduled window; permits a short date instead of an event backstop")
-    df.add_argument("--sattler-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
+    df.add_argument("--sattler-reason", default="", help="Sattler rationale for a Steve ask behind lower priority")
     df.add_argument("-n", "--dry-run", action="store_true")
 
     cr = sub.add_parser("crew", help="who exists, what state, what role")
@@ -4205,7 +4205,8 @@ def _spawn_canonical_repo(repo: str) -> str:
 
     A renamed or transferred repo answers under its old slug through a
     redirect, but `st repo pr` requires the canonical slug, so a job spawned
-    with the old name did all its work and could not open its PR after a transfer. An
+    with the old name did all its work and could not open its PR (measured on
+    eph-task-596fe4: scbrown/shantytown -> intigraph/shantytown). An
     unreachable forge keeps the given slug and says so: it must not block
     every spawn, and the PR step still refuses loudly on a mismatch.
     """
@@ -15068,7 +15069,7 @@ def _resolve_repo(repo: str) -> Path:
     a Gas Town rig rather than a checkout, and ``$GT_ROOT/<name>-src`` carries
     its own ``.git`` marker, the source checkout wins. Legacy checkout compatibility:
     ``~/gt/hank`` owns ``.beads`` and a bare ``.repo.git`` cache, while
-    ``~/gt/hank-src`` is the editable hank checkout.
+    ``~/gt/hank-src`` is the editable scbrown/hank checkout (aegis-gbuap).
 
     The own ``.git`` marker is load-bearing. ``~/gt`` is itself a repository,
     so asking Git whether ``~/gt/hank`` is in a worktree returns ``~/gt`` and
@@ -17238,7 +17239,7 @@ def _cmd_subscribe(a) -> int:
     state_path = a.root / "events" / "quipu-subscription.json"
     state = qe.SubscriptionState.load(state_path)
     # The shuttle half: workflow runs in quipu's windowed operational graphs
-    # (intigraph/shuttle). Same watermarked-poll honesty, its own state file,
+    # (scbrown/shuttle). Same watermarked-poll honesty, its own state file,
     # and its own CANNOT TELL — a store that predates graph kinds reports
     # loudly instead of reading as an empty workload, without failing the
     # quipu-events half beside it.
@@ -20001,7 +20002,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         if cycled:
             print(f"  ⚠ prompted {len(cycled)} agent(s) to checkpoint and cycle: "
                   f"{', '.join(cycled)}", file=sys.stderr)
-        # PERFORM, not just prompt (operator 2026-10-07). A prompted
+        # PERFORM, not just prompt (aegis-zl7jwm, Steve 2026-10-07). A prompted
         # agent that is idle past the line and has checkpointed to its plate bead
         # since the prompt gets a cycle request, served just below by the same
         # path a self-request takes. $SHANTY_AUTO_CYCLE=0 turns it off.

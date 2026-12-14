@@ -155,7 +155,7 @@ class Knowledge(unittest.TestCase):
         text = self.render()
         self.assertIn("2592000", text)
         self.assertIn("reviewAfter", text)
-        self.assertRegex(text, r"glossaryTerm> <https://[^>\s]+/quechua/ns#WorkItem>")
+        self.assertIn("glossaryTerm> <https://scbrown.github.io/quechua/ns#WorkItem>", text)
         self.assertIn('knowledgeKind> "idea"', text)
         self.assertIn('interfaceKind> "file-format"', text)
         self.assertIn('supersessionStatus> "not-recorded-in-source"', text)

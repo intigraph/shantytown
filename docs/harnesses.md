@@ -538,7 +538,7 @@ workers only; [Local models and OpenCode](local-models.md) and the
 
 ### Handoff before compaction (aegis-902vnu)
 
-The operator, 2026-09-03: *"you should be handing off before compaction same with all st agents"*.
+Stiwi, 2026-09-03: *"you should be handing off before compaction same with all st agents"*.
 
 st's existing handoff lines (400k idle, 600k mid-haul) are "before compaction" only if the harness
 compacts LATER than they fire — and st reads no harness's compaction threshold. The asymmetry in

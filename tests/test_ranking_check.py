@@ -36,8 +36,8 @@ def test_equal_priority_and_owned_waiters_never_invent_priority_violation():
 
 
 @pytest.mark.parametrize("change", [
-    {"title": "ASK operator: choose an account"},
-    {"labels": ["needs-operator"]}, {"labels": ["desk"]},
+    {"title": "ASK Stiwi: choose an account"},
+    {"labels": ["needs-stiwi"]}, {"labels": ["desk"]},
     {"labels": ["decision-needed"]}, {"labels": ["blocked:bead"]},
     {"labels": ["blocked:external"]}, {"labels": ["parked:by-design"]},
 ])

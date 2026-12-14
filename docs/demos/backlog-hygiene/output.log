@@ -5,13 +5,13 @@ Before:
   advisory log: administrator ranking [fleet]: ranking check recorded in tend log; no unowned P0 in complete active snapshot
 ranking check (advisory; no auto-reassignment)
 no proven live-agent priority mismatch
-unowned: 3 READY; 0 P0 active; ASK operator retain decision P3, native-operation P3, stale-work P3
+unowned: 3 READY; 0 P0 active; ASK Stiwi retain decision P3, native-operation P3, stale-work P3
 cohort counts: fixture
 After:
   advisory log: administrator ranking [fleet]: ranking check recorded in tend log; no unowned P0 in complete active snapshot
 ranking check (advisory; no auto-reassignment)
 no proven live-agent priority mismatch
-unowned: 3 READY; 0 P0 active; ASK operator retain decision P3, native-operation P3, stale-work P3
+unowned: 3 READY; 0 P0 active; ASK Stiwi retain decision P3, native-operation P3, stale-work P3
 cohort counts: fixture
 stale-work review (supplied READY scope only): 1 unowned P3/P4 with metadata >= 30 days old; 0 freshness UNKNOWN; stale-work. Review comments, dependents, due dates and current custody before proposing close or renewal; no automatic closure. Inbox/deferred cull coverage not measured.
 Control: ASK and native operation excluded from review; no administrator page.

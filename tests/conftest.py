@@ -510,13 +510,3 @@ def full_gaming_hold():
         gaming.manual(root)
 
     return hold
-
-
-@pytest.fixture(autouse=True)
-def _neutral_operator_policy(monkeypatch):
-    """Tests see the neutral [operator] defaults, never this host's deployment
-    config. A test that needs another policy sets its own."""
-    from shantytown import config, operator_policy
-    real_current = operator_policy.current
-    monkeypatch.setattr(operator_policy, 'current', lambda root=None, *, strict=False: config.OperatorPolicy())
-    return real_current

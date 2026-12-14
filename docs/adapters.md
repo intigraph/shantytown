@@ -1,6 +1,6 @@
 # shantytown — first-class defaults, pluggable everything
 
-> The operator has now said the same thing three times about three different layers: *"bring your own panes"*,
+> Stiwi has now said the same thing three times about three different layers: *"bring your own panes"*,
 > *"bring your own tracker"*, and *"first class support for claude code but make it plugable so
 > opencode and codex and stuff can be swapped"*. That is **one design stance, stated three times.**
 > This doc states it once.
@@ -195,7 +195,7 @@ Two honest gaps, named rather than papered over:
 
 ## Context and knowledge — bobbin and quipu, first-class
 
-The operator: *"i want first class support for bobbin and quipu as well."*
+Stiwi: *"i want first class support for bobbin and quipu as well."*
 
 These are **not trackers** and shouldn't be forced through that interface. They're two different
 things and conflating them is how a harness grows a town:
@@ -630,10 +630,7 @@ lower the baseline to N`. Lower the baseline in the same change that reduces
 the count; never increase it to admit new matches. The baseline contains only a
 count, so names and patterns stay outside the repository.
 
-Public CI runs with `--strict-source` in each test job. Any non-allowlisted
-match in `shantytown/` or `tests/` fails even below the historical baseline.
-Include operator handles, personal owners and local usernames as whole-word
-patterns in the deployment denylist. The repository variable
+Public CI runs the script in each test job. The repository variable
 `ST_NAME_LINT_BASELINE` supplies this optional count. Set the repository secret or variable
 `ST_NAME_DENYLIST` to the multiline expressions (the secret takes precedence)
 and optionally the repository variable `ST_NAME_ALLOWLIST_FILE` to a tracked

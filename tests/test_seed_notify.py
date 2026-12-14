@@ -286,10 +286,10 @@ def test_unlaned_notice_bounds_names_to_oldest_ten_and_excludes_mechanics(tmp_pa
 def test_new_notice_uses_current_lane_and_directive_evidence(tmp_path):
     world = _baselined(tmp_path)
     world.board.append(_row('aegis-d', 'directive work', world.now + timedelta(seconds=1),
-                            lane='next', priority=0, labels=['operator-directive', 'lane:ops']))
+                            lane='next', priority=0, labels=['stiwi-directive', 'lane:ops']))
     world.tick(tmp_path, seed_notify.WINDOW + 5)
     text = world.msgs[-1]
-    assert 'directive YES: label:operator-directive' in text
+    assert 'directive YES: label:stiwi-directive' in text
     assert 'board lane next; team lane:ops' in text
     assert 'st work item update aegis-d --lane next' in text
 

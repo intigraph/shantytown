@@ -24,7 +24,7 @@ def test_stale_external_label_does_not_decide_band_or_release_hold():
     assert r['status']=='deferred' and result['undefer_proposed'] is False and result['changes_applied'] is False
 
 
-@pytest.mark.parametrize('label',['blocked:human','blocked:needs-operator','desk','needs-operator'])
+@pytest.mark.parametrize('label',['blocked:human','blocked:needs-stiwi','desk','needs-stiwi'])
 def test_explicit_gate_stays_blocked_with_zero_edges(label):
     assert proposal(row(labels=[label],open_blockers=[]))['band']=='blocked'
 
@@ -96,7 +96,7 @@ def test_p0_behind_proven_stale_gate_is_immediate(status):
 
 
 def test_stale_p0_never_overrides_real_human_or_open_dependency_gate():
-    assert proposal(row(priority=0,labels=['blocked:external','needs-operator'],open_blockers=[]))['band']=='blocked'
+    assert proposal(row(priority=0,labels=['blocked:external','needs-stiwi'],open_blockers=[]))['band']=='blocked'
     assert proposal(row(priority=0,labels=['blocked:bead'],open_blockers=['real']))['band']=='blocked'
 
 
