@@ -149,6 +149,15 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
     candidates.update({eid: r['event'] for eid, r in notices.items()
                        if r['outcome'] == 'notify-failed' and r['attempts'] < 2})
 
+    def red_head(ev):
+        return (ev.get('forge', 'github'), ev['repo'], ev['pr'], ev['head'])
+
+    # One notice per red head (aegis-fh6.7). The triage event and a later fix
+    # task for the same head carry different event_ids; keyed on event_id alone,
+    # the owner got the same red twice, the second up to 73 minutes later.
+    notified = {red_head(r['event']) for r in notices.values()
+                if r['outcome'] == 'notify-sent' and isinstance(r.get('event'), dict)}
+
     def record(ev, outcome, attempts=0, detail=''):
         row = dict(ev, outcome='notify-' + outcome, attempts=attempts,
                    detail=bounded(detail, 300), event=ev, at=time.time())
@@ -164,6 +173,9 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             continue
         if outcome.get('outcome') == 'superseded':
             record(ev, 'superseded')
+            continue
+        if red_head(ev) in notified:
+            record(ev, 'duplicate', detail='owner already notified for this red head')
             continue
         attempts = previous.get('attempts', 0)
         try:
@@ -210,6 +222,7 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             attempts += 1
             deliver(owner, text, 'ci-red:' + eid)
             record(ev, 'sent', attempts, owner)
+            notified.add(red_head(ev))
         except Exception as error:  # noqa: BLE001 -- a broken inbox must not stop the drain
             record(ev, 'failed', max(attempts, previous.get('attempts', 0) + 1), str(error))
 
