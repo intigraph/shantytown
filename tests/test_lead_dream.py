@@ -7,11 +7,22 @@ from shantytown import config, dream, lead_dream, stop_event
 from shantytown.files import FilesTracker
 
 
+GOVERNOR = """
+[governor]
+source = "stub"
+stub_pct = 40
+[[governor.tier]]
+at = 30
+min_priority = 0
+"""
+
+
 def setup(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(GOVERNOR)
     cfg = config.Config()
     cfg = replace(cfg, dream=replace(cfg.dream, lead_stop=True))
     cfg = replace(cfg, governor=replace(cfg.governor, dream=replace(cfg.governor.dream, enabled=True)))
-    card = SimpleNamespace(name="designer", role="lead", harness="codex")
+    card = SimpleNamespace(name="designer", role="lead", harness="claude")
     tracker = FilesTracker(tmp_path / "items")
     return cfg, card, tracker
 
@@ -116,7 +127,7 @@ def test_real_stop_queues_one_cycle_on_the_leads_tend_haul(tmp_path):
     from shantytown import cli
     from shantytown.events import FilesEvents
     (tmp_path / "shantytown.toml").write_text(
-        "[dream]\nlead_stop = true\n[governor.dream]\nenabled = true\n")
+        GOVERNOR + "[dream]\nlead_stop = true\n[governor.dream]\nenabled = true\n")
     reg = _reg(tmp_path)
     tracker = FilesTracker(tmp_path / "items")
     design = tracker.create("Design the next sprint", assignee="maldoon", priority=0)
@@ -144,3 +155,67 @@ def test_real_stop_queues_one_cycle_on_the_leads_tend_haul(tmp_path):
 
     stop()
     assert [r["id"] for r in haul()] == [row["id"]]
+
+
+def test_only_waiting_p0s_allow_one_cycle(tmp_path):
+    from shantytown import ephemeral
+    cfg, card, tracker = setup(tmp_path)
+    rows = [dict(id=str(i), assignee=card.name, priority=0, **fields)
+            for i, fields in enumerate([
+                {"open_blockers": ["dependency"]}, {"labels": ["waiting-unit:build.service"]},
+                {"defer_until": "2099-01-01T00:00:00Z"}, {"labels": ["blocked:external"]},
+                {"status": "in_progress"}])]
+    def run(event):
+        return lead_dream.admit(tmp_path, cfg, card, event, tracker, lambda: rows)
+    assert run("before") is None
+    ephemeral.write(tmp_path, dict(name="eph-task-test", state=ephemeral.LIVE, item="4"))
+    first = run("idle")
+    assert first and run("again") is None
+    assert list(lead_dream.status_lines(tmp_path, tracker)) == [f"dream: designer cycle {first} open"]
+    tracker.update(first, status="closed")
+    second = run("next")
+    tracker.update(second, status="closed")
+    assert run("idle") is None
+
+
+def test_ceiling_refusal_is_visible_once_and_does_not_rotate(tmp_path):
+    cfg, card, tracker = setup(tmp_path)
+    path = tmp_path / "shantytown.toml"
+    path.write_text(GOVERNOR.replace("40", "85"))
+    def run(event):
+        return lead_dream.admit(tmp_path, cfg, card, event, tracker, lambda: [])
+    assert run("high") is None
+    assert run("still-high") is None
+    assert not tracker.root.exists()
+    assert list(lead_dream.status_lines(tmp_path, tracker)) == [
+        "dream: designer cycle high refused(usage at or above ceiling_pct)"]
+    path.write_text(GOVERNOR)
+    item = run("recovered")
+    assert dream.State(tmp_path).read()["cycles"][item]["domain"] == "retro"
+
+
+def test_reviewed_proposals_are_ranked_p2_once(tmp_path):
+    cfg, card, tracker = setup(tmp_path)
+    cycle = lead_dream.admit(tmp_path, cfg, card, "stop", tracker, lambda: [])
+    proposal = dict(change="Cache repeated reads", repo="owner/project",
+                    evidence="CI logs, 10 duplicate reads last week", benefit="lower cost",
+                    cost="one day", done="at most one read per run")
+    def file(rows):
+        return lead_dream.file_proposals(tmp_path, tracker, card, cycle, rows)
+    with pytest.raises(ValueError):
+        file([proposal] * 6)
+    with pytest.raises(ValueError):
+        file([proposal, dict(proposal, priority=0)])
+    ids = file([proposal, dict(proposal, change="Batch reads")])
+    assert len(ids) == 2
+    for rank, item in enumerate(ids, 1):
+        row = tracker.get(item)
+        assert row.priority == 2 and str(row.rank) == str(rank)
+        assert set(row.labels) == {"sprint:next", "work-class:dream-proposal"}
+        assert cycle in row.description
+    assert tracker.get(cycle).priority == 1
+    with pytest.raises(ValueError):
+        file([proposal])
+    tracker.update(cycle, status="closed")
+    assert list(lead_dream.status_lines(tmp_path, tracker)) == [
+        f"dream: designer cycle {cycle} done(2 proposals)"]
