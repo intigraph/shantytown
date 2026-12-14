@@ -2517,6 +2517,8 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--apply", action="store_true", help="apply reclassify (default: dry-run)")
 
     dm = leaf("dream", help="inspect or run one bounded spare-capacity reflection cycle")
+    dm.add_argument("--file-proposals", nargs=2, metavar=("CYCLE", "FILE"),
+                    help="file a lead-reviewed ranked JSON array as next-sprint P2 items")
     dm.add_argument("--run", action="store_true",
                     help="run one cycle now (still requires idle work queue and measured headroom)")
     dm.add_argument("-n", "--dry-run", action="store_true",
@@ -18541,6 +18543,21 @@ def _dream_sweep(a, cfg, agents, panes, *, force=False, dry_run=False):
 
 
 def _cmd_dream(a) -> int:
+    if getattr(a, "file_proposals", None):
+        from . import lead_dream
+        cycle, source = a.file_proposals
+        if a.run or a.dry_run or not _me(a):
+            print("filing requires a lead identity and no run or preview flags", file=sys.stderr)
+            return REFUSED
+        try:
+            items = lead_dream.file_proposals(
+                a.root, _tracker(a), _registry(a).get(_me(a)), cycle,
+                json.loads(Path(source).read_text()))
+        except Exception as error:
+            print(f"proposal filing stopped: {error}", file=sys.stderr)
+            return REFUSED
+        print("filed next-sprint proposals:", *items)
+        return OK
     cfg = config.load(Path(a.root))
     state = dream_mod.State(a.root).read()
     if not a.run:
@@ -19396,6 +19413,13 @@ def _tend_once(a, quiet: bool = False) -> int:
     cfg, governors = _governors(a)
     verdicts = {name: gov.evaluate(persist=not a.dry_run)
                 for name, gov in governors.items()}
+    if getattr(getattr(cfg, "dream", None), "lead_stop", False):
+        from . import lead_dream
+        try:
+            for line in lead_dream.status_lines(a.root, _tracker(a)):
+                print(f"  {line}")
+        except Exception as error:
+            print(f"  lead dream status UNKNOWN: {type(error).__name__}", file=sys.stderr)
     setpoint_advisories = {}
     utilization_advisories = {}
     # THE PROMETHEUS EXPORT (aegis-ycqgyx, the operator directive 2026-09-01). Collected

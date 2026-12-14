@@ -86,7 +86,8 @@ class State:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         previous = self.read()
         cycles = previous.get("cycles", {})
-        cycles[item_id] = {"cycle_id": item_id, "event": event, "event_id": event_id, "domain": plan.domain,
+        cycle_id = f"{plan.agent}:{event_id}" if event == "lead-stop" else item_id
+        cycles[item_id] = {"cycle_id": cycle_id, "event": event, "event_id": event_id, "domain": plan.domain,
                            "lane": plan.agent, "open": True}
         data = {"cycles": cycles, "last_at": now, "last_item": item_id, "last_mode": plan.mode,
                 "last_domain": plan.domain, "last_agent": plan.agent}
