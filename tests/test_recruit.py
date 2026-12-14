@@ -128,6 +128,7 @@ def test_fill_queues_ranked_work_into_free_slots_as_pool_tickets(tmp_path):
 def test_gated_ready_work_leaves_the_slot_for_actionable_work(tmp_path):
     # Human-only root resize, release dependency, alert observation and
     # post-install verification can all appear in the ready snapshot.
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "unchanged", "blocked", NOW - 7 * 3600))
     gated = [
         row("resize", title="Resize hypervisor root", blocker_kind="human"),
         row("release", title="Ship release", open_blockers=["unmerged-fix"]),
@@ -135,8 +136,13 @@ def test_gated_ready_work_leaves_the_slot_for_actionable_work(tmp_path):
         row("smoke", title="Smoke test", labels=["repo:o/n", "install:pending"]),
     ]
     eligible = row("fix", priority=3, title="Fix installer after acceptance window closed")
-    out, _ = fill(tmp_path, gated + [eligible], pol=policy(max_agents=1))
-    assert out.skipped == {"blocked": 4}
+    unchanged = row("unchanged", updated_at="2026-12-01T00:00:00Z", revision=1)
+    out, _ = fill(tmp_path, gated + [unchanged, eligible], pol=policy(max_agents=1))
+    assert out.skipped == {"blocked": 4, "blocked-reported": 1}
+    snapshot = recruit.snapshot(tmp_path, [unchanged], pr_heads=lambda repo: [], now=NOW)
+    event = {"item": "unchanged", "revision": 1}
+    assert recruit.ready_work_check(event, [unchanged], snapshot, set()) == (
+        "pending", "blocked-reported")
     assert [t["item"] for t in eph.tickets(tmp_path)] == ["fix"]
     for item in gated:
         event = {"item": item["id"], "revision": 1}
@@ -412,13 +418,16 @@ def finished(name, item, verdict, ended, job="task"):
             "ended_at": ended, "result": {"verdict": verdict}}
 
 
-def test_a_recent_blocked_report_cools_its_item_and_an_old_one_does_not(tmp_path):
+@pytest.mark.parametrize("updated, expected", [
+    (None, []), ("invalid", []), ("2027-01-15T08:00:00Z", ["b"]),
+])
+def test_blocked_retry_requires_both_cooldown_and_later_item_update(tmp_path, updated, expected):
     eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 60))
     eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked",
                                  NOW - recruit.BACKOFF_S - 60))
     assert recruit.cooling(tmp_path, NOW) == {"a"}
-    fill(tmp_path, [row("a"), row("b")], pol=policy(max_agents=2))
-    assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
+    fill(tmp_path, [row("a", updated_at=updated), row("b", updated_at=updated)])
+    assert [t["item"] for t in eph.tickets(tmp_path)] == expected
 
 
 def test_a_refused_or_failed_launch_backs_off_for_six_hours(tmp_path):

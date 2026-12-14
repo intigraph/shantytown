@@ -19,6 +19,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Callable
 
 from . import ephemeral as eph
@@ -66,6 +67,7 @@ class State:
     #: Items whose newest finished task job reported done (or merged).
     done: frozenset = frozenset()
     max_priority: int | None = None
+    blocked_at: dict[str, float] = field(default_factory=dict)
 
 
 def repo_of(row) -> str | None:
@@ -130,6 +132,15 @@ def skip_reason(row, state: State) -> str | None:
         return "claimed"
     if item in state.cooling:
         return "cooling"
+    if item in state.blocked_at:
+        # Comments live separately from the item. Elapsed time alone gives
+        # the next job no evidence that the prerequisite changed.
+        try:
+            updated = datetime.fromisoformat(row.get("updated_at"))
+            if updated.tzinfo is None or updated.timestamp() <= state.blocked_at[item]:
+                return "blocked-reported"
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "blocked-reported"
     if item in state.done:
         # The last job finished it; the item is open only until someone closes
         # it. Recruiting again relaunched aegis-boa4 an hour after its PR merged.
@@ -336,16 +347,18 @@ def cooling(root, now, recs=None, drops=None) -> set:
     return out - {None}
 
 
-def done_reported(recs) -> set:
-    """Items whose newest finished task job reported done or merged.
-
-    A later blocked or failed report supersedes an older done one, so an item
-    that was reopened and then failed is still eligible."""
+def _latest_reports(recs):
     newest: dict = {}
     for rec, verdict, ended in _finished_tasks(recs):
         if rec["item"] not in newest or ended > newest[rec["item"]][0]:
             newest[rec["item"]] = (ended, verdict)
-    return {item for item, (_ended, verdict) in newest.items() if verdict in DONE_VERDICTS}
+    done = {item for item, (_, verdict) in newest.items() if verdict in DONE_VERDICTS}
+    blocked = {item: ended for item, (ended, verdict) in newest.items() if verdict == "blocked"}
+    return done, blocked
+
+
+def done_reported(recs) -> set:
+    return _latest_reports(recs)[0]
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
@@ -363,7 +376,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     recs = eph.records(root, include_archive=True, where=lambda row: (
         row.get("job") == "task" and row.get("item") in items))
     queued, drops = eph.tickets(root), eph.dropped(root, now)
-    held, cool, done = claimed(root, recs, queued), cooling(root, now, recs, drops), done_reported(recs)
+    held, cool = claimed(root, recs, queued), cooling(root, now, recs, drops)
+    done, blocked = _latest_reports(recs)
     repos = {repo_of(r) for r in rows} - {None}
     heads = {}
     for repo in sorted(repos):
@@ -376,7 +390,8 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
             heads[repo] = None
     return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
-                 forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done))
+                 forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
+                 blocked_at=blocked)
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),

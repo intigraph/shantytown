@@ -4481,6 +4481,8 @@ def test_after_report_refusal_pure_cases():
     earlier = "1970-01-01T02:30:00Z"   # 9_000 s, before the report
     crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
     assert eph.after_report_refusal("it-1", prior, crew, None, now) is None
+    notice = {"rows": [dict(crew["rows"][0], gist="[pool] recruited as ticket")]}
+    assert eph.after_report_refusal("it-1", prior, notice, None, now)
     old = {"rows": [{"author": "sattler", "when": earlier}]}
     assert eph.after_report_refusal("it-1", prior, old, None, now)
     job = {"rows": [{"author": "eph-task-aaaaaa", "when": later}]}

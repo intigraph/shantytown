@@ -599,7 +599,7 @@ plate is theirs); items a live job or a queued ticket already references; items
 whose pool ticket was dropped in the last 24 h or whose task failed or reported
 blocked in the last 6 h; closed items, and items whose newest finished task job reported
 `done` or `merged` (the item is open only until someone closes it; a later
-`blocked` or `failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
+`failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
 when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
@@ -611,6 +611,12 @@ use explicit labels such as `human-blocked`, `unmerged-dependency`,
 `acceptance-window:open` or `install:pending`. Equivalent title markers
 such as “acceptance window still open” also block recruitment. Remove the
 marker when the prerequisite clears.
+
+If the latest task reported `blocked`, the pool also requires an item
+`updated_at` timestamp later than the report, even after the six-hour
+cooldown. A missing or unreadable timestamp keeps the item out of the pool.
+The pool treats that item edit as evidence of change. Its own
+`[pool] recruited` comments also cannot clear the manual spawn guard.
 
 **Harness.** Claude while its governor admits and its harness cap has room;
 otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
