@@ -542,7 +542,17 @@ work outside Now/Next, and ordinary work occupying Now/Next while directives
 wait. These notices advise; they do not rewrite lanes or ranks.
 
 Directive evidence uses a bounded flat read of operator links, labels and
-parent relations, with local ancestry resolution. Plate ordering preserves
+parent relations and epic types. An explicit `directiveKind` must be
+`operator`. Older directives without a kind retain the legacy name check.
+A direct link applies to its target. Inheritance requires a recorded parent
+path to a typed epic, so a dotted ID alone cannot promote work. Resolving
+paths locally keeps the read count independent of the number of candidates.
+The query requests one overflow row beyond 4,096 and has a two-second,
+512 KiB budget. Incomplete reads discard graph evidence, while explicit
+local labels remain usable. Administrator READY witnesses use the same
+snapshot evidence after priority and exact rank, before date and ID ties.
+
+Plate ordering preserves
 lifecycle, readiness, lane and explicit rank before applying the signal;
 Now/Next continue to suppress priority ordering. A tracker invocation reads
 its directive index at most once for plate/queue selection. Capacity-only
