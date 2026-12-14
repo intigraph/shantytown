@@ -1053,7 +1053,7 @@ def test_unrelated_auto_merge_refusal_does_not_recruit_review(store, tmp_path, m
     assert not launched and not eph.tickets(root)
 
 
-@pytest.mark.parametrize('enabled,dry_run,want', [(False, False, 0), (True, False, 2), (True, True, 0)])
+@pytest.mark.parametrize('enabled,dry_run,want', [(False, False, 0), (True, False, 1), (True, True, 0)])
 def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enabled, dry_run, want):
     from shantytown import ci_red_notify
     root, _, _ = store
@@ -1063,14 +1063,14 @@ def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enab
         return [] if '/comments?' in path else {'state': 'open', 'head': {'sha': HEAD}}
 
     monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: read)
-    monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(kwargs['before_spawn']))
+    monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(pe._ledger(root)))
     if enabled:
         monkeypatch.setenv('SHANTY_CI_RED_NOTIFY', 'true')
     events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
     _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
     assert len(calls) == want
     if want:
-        assert calls == [True, False]     # the notice pass runs before any spawn (aegis-fh6.6)
+        assert calls[0][-1]['outcome'] in ('admitted', 'refused', 'launch-failure')
 
 
 # --- chaski ready-work (aegis-fh6.1.2) ---------------------------------------

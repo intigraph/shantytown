@@ -210,52 +210,28 @@ def test_keyed_delivery_recovers_after_receipt_write_crash(harness, monkeypatch)
     assert len(box.unread('owner')) == 1
 
 
-def _unsettled(tmp_path):
-    """A red event the drain has not spawned yet: no ledger outcome at all."""
-    ev = dict(event_id=pe.event_id('org/project', 8, HEAD, 'task'), repo='org/project',
-              pr=8, head=HEAD, job='task', item='work-1', reason='ci-red', forge='forgejo')
-    return ev
-
-
-def test_before_spawn_notice_needs_no_spawn_outcome(harness):
-    """aegis-fh6.6: the notice no longer waits for the launch (0/12 within 120 s)."""
-    root, _, _, options, notices, _ = harness
-    ev = _unsettled(root)
-    notify.drain(root, [ev], **options)                      # the old after-spawn pass
-    assert notices == []                                     # still waits for an outcome
-    notify.drain(root, [ev], **options, before_spawn=True)
-    assert len(notices) == 1
-    assert '| job pending (spawned separately) |' in notices[0][1]
-    # The after-spawn pass of the same drain, and later drains, send nothing more.
-    pe.settle(root, ev, 'admitted', 2, 'ci-red')
+@pytest.mark.parametrize('state', [None, 'spawning', 'preflight-deferred'])
+def test_notice_waits_for_outcome_and_uses_resolved_item(harness, state):
+    root, original, _, options, notices, reads = harness
+    ev = dict(original, pr=8, item=None, event_id=pe.event_id('org/project', 8, HEAD, 'task'))
+    options['assignee'] = lambda item: 'lead'
+    if state:
+        pe.settle(root, ev, state, 1)
     notify.drain(root, [ev], **options)
-    notify.drain(root, [ev], **options, before_spawn=True)
+    assert not notices and not reads
+    pe.settle(root, dict(ev, item=original['item']), 'refused', 2, 'pool capped')
+    notify.drain(root, [ev], **options)
+    notify.drain(root, [ev], **options)
     assert len(notices) == 1
+    assert notices[0][0] == 'lead'
+    assert '| job refused: pool capped |' in notices[0][1]
 
 
-def test_before_spawn_notice_keeps_supersession(harness):
-    root, _, info, options, notices, _ = harness
-    ev = _unsettled(root)
-    info['head'] = dict(sha='b' * 40, ref='owner/change')     # the PR moved on
-    notify.drain(root, [ev], **options, before_spawn=True)
-    assert notices == []
-    rows = [r for r in pe._ledger(root) if r['event_id'] == ev['event_id']]
-    assert rows[-1]['outcome'] == 'notify-superseded'
-
-
-def test_before_spawn_failure_still_gets_its_one_retry(harness):
-    root, _, _, options, notices, _ = harness
-    ev = _unsettled(root)
-    calls = []
-
-    def broken(owner, text, key):
-        calls.append(key)
-        raise OSError('inbox down')
-    notify.drain(root, [ev], **dict(options, deliver=broken), before_spawn=True)
-    pe.settle(root, ev, 'refused', 2, 'pool capped')         # the spawn step settles it
-    notify.drain(root, [], **options)                        # the one retry
-    notify.drain(root, [], **options)
-    assert len(calls) == 1 and len(notices) == 1
+def test_admission_without_job_record_is_not_a_refusal(harness):
+    root, ev, _, _, notices, _ = harness
+    pe.settle(root, ev, 'admitted', 2, 'ci-red')
+    run(harness)
+    assert '| job admitted (name UNKNOWN) |' in notices[0][1]
 
 
 def _itemless(root, repo, pr, at, job='task'):

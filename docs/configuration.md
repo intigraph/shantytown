@@ -807,11 +807,9 @@ retaining their existing order within each group.
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
 
 CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`.
-The PR-event drain sends them BEFORE it spawns any job, so a slow or refused
-launch cannot delay a notice; such a notice reports the job as
-`pending (spawned separately)`. A second pass after the spawns sends what the
-first pass left (with the spawn outcome, including refusals and caps) and the
-one retry of a failed delivery. The durable inbox uses the same backend as `st inbox -d`.
+The PR-event drain sends notices once admission finishes, including refusals
+and caps. A slow launch can delay delivery. The durable inbox uses the same
+backend as `st inbox -d`.
 The recipient is the item's crew assignee (an ephemeral assignee resolves to its
 job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
 `[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
@@ -820,7 +818,8 @@ Without a proven recipient the event ledger records `owner UNKNOWN`.
 
 Each event receives at most one keyed notice. A failed delivery is recorded and
 retried once on the next drain. Notices include up to five failing check names,
-the spawn outcome (or `pending`) and a short event identifier. An unavailable status read says
+the spawn outcome and a short event identifier. If admission succeeded but no job
+name is available yet, the notice says `admitted (name UNKNOWN)`. An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 
