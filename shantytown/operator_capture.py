@@ -320,26 +320,51 @@ def _shape(registry, name=None):
     return result
 
 
+class _ProfileUnavailable(CaptureRefused):
+    """Only statements using this profile must wait for the next flush."""
+
+
 def _default_writer(root):
     from .quipu import QuipuRegistry
+    from .quipu_auth import CredentialRefused
     registry = QuipuRegistry(root=root, client_label="st-operator-capture")
-    classes = _shape(registry).get("classes")
-    if not isinstance(classes, list):
-        raise CaptureRefused("served vocabulary UNKNOWN")
-    # The public capture profile is admitted independently of the legacy
-    # OperatorMessage profile. Never guess a public term from its legacy name.
-    for name, terms in (("quechua-capture-directive", ("Directive", "verbatimText", "traceabilityDueAt")),
-                        ("quechua-capture-workitem", ("aboutWorkItem",))):
-        profile = _shape(registry, name).get("turtle", "")
-        if (f"<{QUECHUA}>" not in profile
+    # Cache failures too, so a retired profile costs one probe per drain.
+    profiles = {}
+
+    def served(name=None):
+        if name not in profiles:
+            try:
+                profiles[name] = _shape(registry, name) if name else _shape(registry)
+            except CredentialRefused as error:
+                profiles[name] = error
+            except Exception as error:
+                profiles[name] = _ProfileUnavailable(f"{name or 'vocabulary'}: {error}")
+        result = profiles[name]
+        if isinstance(result, Exception):
+            raise result.with_traceback(None)
+        return result
+
+    def require_profile(name, terms):
+        profile = served(name).get("turtle", "")
+        if (not isinstance(profile, str) or f"<{QUECHUA}>" not in profile
                 or any(not re.search(r"\bq:" + term + r"\b", profile) for term in terms)):
-            raise CaptureRefused(f"unserved capture terms in {name}; statements remain owed")
-    if QUECHUA + "Directive" not in classes:
-        raise CaptureRefused("unserved quechua:Directive; statements remain owed")
+            raise _ProfileUnavailable(f"unserved capture terms in {name}; statements remain owed")
+
+    def require_class(iri, label):
+        classes = served().get("classes")
+        if not isinstance(classes, list):
+            raise _ProfileUnavailable("served vocabulary UNKNOWN")
+        if iri not in classes:
+            raise _ProfileUnavailable(f"unserved {label}; statements remain owed")
 
     def write(record, statement):
-        if statement == "message" and registry.onto + "OperatorMessage" not in classes:
-            raise CaptureRefused("unserved OperatorMessage; statements remain owed")
+        if statement == "message":
+            require_class(registry.onto + "OperatorMessage", "OperatorMessage")
+        elif statement == "directive":
+            require_profile("quechua-capture-directive", ("Directive", "verbatimText", "traceabilityDueAt"))
+            require_class(QUECHUA + "Directive", "quechua:Directive")
+        elif statement.startswith("tracked:"):
+            require_profile("quechua-capture-workitem", ("aboutWorkItem",))
         ttl = turtle(registry.onto, record, statement, minutes=track_minutes(root))
         # Check the exact emitted triples, including text and timestamp. A
         # successful HTTP response alone never marks the spool delivered.
@@ -402,7 +427,10 @@ def flush(root, key: str | None = None, *, writer=None) -> tuple[int, list[str]]
                 from .quipu import safe_write_diagnostic
                 detail = safe_write_diagnostic(str(error))
                 failed.append(f"{record.key} {statement}: {type(error).__name__}: {detail}")
-                break   # keep order: never write trackedBy before the node exists
+                # Once the message exists its work links have their own profile.
+                if statement == "directive" and isinstance(error, _ProfileUnavailable):
+                    continue
+                break
 
             def wrote(fresh, statement=statement):
                 if statement not in fresh.written:
@@ -693,10 +721,18 @@ def notices(root, *, now: datetime | None = None) -> list[str]:
     if unreadable:
         lines += [f"  OPERATOR MESSAGES UNKNOWN ({len(unreadable)}): spool record(s) unreadable, "
                   "kept on disk: " + ", ".join(unreadable[:8])]
-    owed = [r.key for r in found if r.owed()]
-    if owed:
-        lines += [f"  OPERATOR CAPTURE SPOOLED ({len(owed)}): Quipu write pending. "
-                  "`st work directive flush`."]
+    pending = late = 0
+    for record in found:
+        count = len(record.owed())
+        pending += count
+        if count and age(record) > timedelta(minutes=30):
+            late += count
+    if pending:
+        lines.append(f"  OPERATOR CAPTURE SPOOLED ({pending} statements): Quipu write pending. "
+                     "`st work directive flush`.")
+        if late:
+            lines.append(f"  OPERATOR CAPTURE ALERT ({late} statements older than 30m): "
+                         "check `st work directive flush` failures.")
     return lines
 
 

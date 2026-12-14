@@ -1,16 +1,18 @@
 from shantytown.directive_rank import annotate, action, details, load, link_query, MAX_LINKS
 
 
-def test_direct_and_dotted_and_explicit_parent_links():
-    rows = [{'id': 'a'}, {'id': 'a.2.3'}, {'id': 'other', 'parent': 'a'}]
+def test_direct_and_typed_epic_links_require_recorded_ancestry():
+    rows = [{'id': 'a', 'issue_type': 'epic'}, {'id': 'a.2.3'},
+            {'id': 'other', 'parent': 'a'}, {'id': 'child', 'parent': 'other'}]
     result = annotate(rows, {'a': {'om-real'}})
     assert result[0]['directive_links'] == ['om-real']
-    assert result[1]['directive_links'] == ['om-real via a']
+    assert result[1]['directive_links'] == []
+    assert result[3]['directive_links'] == ['om-real via a']
     assert result[2]['directive_links'] == ['om-real via a']
 
 
 def test_label_inheritance_cycles_and_stale_flags():
-    rows = [{'id': 'a', 'labels': ['operator-directive'], 'parent': 'b'},
+    rows = [{'id': 'a', 'issue_type': 'epic', 'labels': ['operator-directive'], 'parent': 'b'},
             {'id': 'b', 'parent': 'a'}, {'id': 'c', 'directive_links': ['stale']}]
     result = annotate(rows, {})
     assert result[1]['directive_links'] == ['label:operator-directive via a']
@@ -49,6 +51,8 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
     monkeypatch.setattr(quipu, 'resolve_server', lambda **kw: 'https://example.invalid')
     rows = [{'directive': onto+'om-real', 'target': onto+'a'},
             {'directive': onto+'operator-directive-real', 'target': 'https://seeds.local/item/b'},
+            {'directive': onto+'om-admin', 'kind': 'admin-ruling', 'target': onto+'c'},
+            {'directive': onto+'new', 'kind': 'operator', 'target': onto+'d'},
             {'directive': onto+'admin-ruling', 'target': onto+'c'},
             {'directive': 'https://foreign.invalid/om-fake', 'target': onto+'c'}]
     calls = []
@@ -56,8 +60,9 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
         calls.append((url, json.loads(body), budgets))
         return json.dumps({'rows': rows, 'count': len(rows), 'truncated': False})
     monkeypatch.setattr(_deadline_http, 'post', post)
-    assert read_links(None) == {'a': {'om-real'}, 'b': {'operator-directive-real'}}
+    assert read_links(None) == {'a': {'om-real'}, 'b': {'operator-directive-real'}, 'd': {'new'}}
     assert len(calls) == 1 and calls[0][2]['timeout'] == 2
+    assert 'directiveKind' in calls[0][1]['query']
     assert '(STR(?t) AS ?target)' in calls[0][1]['query']
 
 
@@ -113,12 +118,43 @@ def test_flat_parent_index_carries_label_ancestry_outside_candidate_rows():
     from shantytown.directive_rank import Links
     links = Links()
     links['epic'] = {'label:operator-directive'}
+    links.epics.add('epic')
     links.parents['child'] = {'epic'}
     assert annotate([{'id': 'child'}], links)[0]['directive_links'] == ['label:operator-directive via epic']
 
 
+def test_non_epic_parent_cannot_promote_child():
+    rows = [{'id': 'parent', 'issue_type': 'task'}, {'id': 'child', 'parent': 'parent'}]
+    assert annotate(rows, {'parent': {'om-real'}})[1]['directive_links'] == []
+
+
+def test_graph_epic_outside_plate_and_one_read_per_tracker(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from shantytown import _deadline_http, quipu, sd
+    onto = 'https://example.invalid/'
+    target = 'https://seeds.local/item/'
+    monkeypatch.setattr(quipu, 'resolve_onto', lambda **kw: onto)
+    calls = []
+
+    def post(url, body, headers, **budgets):
+        calls.append(json.loads(body)['query'])
+        rows = [{'directive': onto+'new', 'target': onto+'parent', 'kind': 'operator'},
+                {'directive': 'parent:'+target+'child', 'target': target+'parent'},
+                {'directive': 'epic', 'target': target+'parent'}]
+        return json.dumps({'rows': rows, 'count': len(rows), 'truncated': False})
+
+    monkeypatch.setattr(_deadline_http, 'post', post)
+    tracker = object.__new__(sd.SdTracker)
+    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(quipu_url=onto, graph=onto))
+    for _ in range(2):
+        assert tracker.directive_rows([{'id': 'child'}])[0]['directive_links'] == ['new via parent']
+    assert len(calls) == 1 and 'issueType> "epic"' in calls[0]
+
+
 def test_selected_root_drives_query_response_and_local_labels(tmp_path, monkeypatch):
     import json
+    from types import SimpleNamespace
     from shantytown import _deadline_http, config, operator_policy, quipu
     from shantytown.directive_rank import read_links
 
@@ -127,7 +163,6 @@ def test_selected_root_drives_query_response_and_local_labels(tmp_path, monkeypa
                         lambda root=None: policy if root == tmp_path else config.OperatorPolicy())
     onto = "https://example.invalid/ontology/"
     monkeypatch.setattr(quipu, "resolve_onto", lambda **kw: onto)
-    monkeypatch.setattr(quipu, "resolve_server", lambda **kw: "https://example.invalid")
     queries = []
 
     def post(url, body, headers, **budgets):
@@ -138,8 +173,11 @@ def test_selected_root_drives_query_response_and_local_labels(tmp_path, monkeypa
 
     monkeypatch.setattr(_deadline_http, "post", post)
     rows = [{"id": "a"}, {"id": "b"}, {"id": "c", "labels": ["avery-directive"]}]
-    marked = load(tmp_path, rows, reader=read_links)
+    proof = SimpleNamespace(quipu_url=onto, graph=onto)
+    assert "b" not in read_links(tmp_path)
+    marked = load(tmp_path, rows, reader=lambda root: read_links(root, proof=proof))
     assert "https://old.example/ns#Directive" in queries[0]
+    assert 'BIND("label:avery-directive" AS ?d)' in queries[1]
     assert "avery-directive-" in queries[0]
     assert [row["directive_links"] for row in marked] == [
         ["avery-directive-one"], ["label:avery-directive"], ["label:avery-directive"]]

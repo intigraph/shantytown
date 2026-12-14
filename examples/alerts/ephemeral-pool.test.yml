@@ -1,0 +1,79 @@
+rule_files:
+  - ephemeral-pool.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: st_eph_pool_target
+        values: '8+0x100'
+      - series: st_eph_pool_enabled
+        values: '1+0x100'
+      - series: st_eph_pool_live
+        values: '5+0x30 6 5+0x68'
+      - series: st_eph_pool_ready_candidates
+        values: '1+0x100'
+      - series: st_eph_pool_ready_timestamp_seconds
+        values: '0+0x100'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Ephemeral pool more than two jobs below target with ready work
+              description: Check queued tickets, harness admission and the last recruitment outcome.
+      - eval_time: 31m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: st_eph_pool_target
+        values: '8+0x90'
+      - series: st_eph_pool_enabled
+        values: '1+0x60 0+0x29'
+      - series: st_eph_pool_live
+        values: '1+0x90'
+      - series: st_eph_pool_ready_timestamp_seconds
+        values: '0+60x90'
+      - series: st_eph_pool_ready_candidates
+        values: '_x30 0+0x29 1+0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []
+  # Queued tickets stall while the original ready sample ages.
+  - interval: 1m
+    input_series:
+      - series: st_eph_pool_target
+        values: '8+0x100'
+      - series: st_eph_pool_enabled
+        values: '1+0x100'
+      - series: st_eph_pool_live
+        values: '5+0x100'
+      - series: st_eph_pool_ready_candidates
+        values: '10+0x100'
+      - series: st_eph_pool_ready_timestamp_seconds
+        values: '0+0x100'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Ephemeral pool more than two jobs below target with ready work
+              description: Check queued tickets, harness admission and the last recruitment outcome.
+      - eval_time: 61m
+        alertname: EphemeralPoolBelowTarget
+        exp_alerts: []

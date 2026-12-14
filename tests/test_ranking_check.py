@@ -242,3 +242,13 @@ def test_focus_label_config_rejects_invalid_values(tmp_path, key, value):
     (tmp_path / 'shantytown.toml').write_text(f'[fleet]\n{key} = {value}\n')
     with pytest.raises(ConfigError, match=key):
         load(tmp_path)
+
+
+def test_ready_witnesses_use_snapshot_links_after_priority_and_exact_rank():
+    ready = [work('a', rank='2'), work('z', rank='2.0'), work('first', rank='1'),
+             work('urgent', 0), work('last', 2)]
+    rows = [dict(r, directive_links=['operator'] if r['id'] in ('z', 'last') else [])
+            for r in ready]
+    text, _ = ranking.digest(ready, rows, [], set(), counts='counts')
+    assert 'urgent P0, first P1, z P1, a P1, last P2' in text
+    assert all('directive_links' not in r for r in ready)

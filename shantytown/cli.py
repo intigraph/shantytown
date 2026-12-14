@@ -1983,8 +1983,10 @@ def build_parser() -> argparse.ArgumentParser:
     wi.add_argument("--session", help="session provenance; defaults to the actor's current recorded session")
     wi.add_argument("--description-file", type=Path)
     wi.add_argument("--notes-file", type=Path)
+    wi.add_argument("--add-label", action="append", help="add one label (repeatable, guarded update)")
+    wi.add_argument("--remove-label", action="append", help="remove one label (repeatable, guarded update)")
     wi.add_argument("--if-revision", type=int,
-                    help="Seeds only: refuse unless the item still has this revision; reread and rebase on conflict")
+                    help="Seeds or files: refuse unless the item still has this revision; reread and rebase on conflict")
     wi.add_argument("--replace-text", action="store_true",
                     help="explicitly replace non-empty notes/description from the supplied file; read back first")
     wi.add_argument("--file", type=Path)
@@ -2523,6 +2525,8 @@ def build_parser() -> argparse.ArgumentParser:
     bt = leaf("triage", help="Jev advisory routing, duplicate and severity suggestions")
     bt.add_argument("items", nargs="*")
     bt.add_argument("--limit", type=int, default=5)
+    bt.add_argument("--repo-labels", type=Path, metavar="FILE",
+                    help="count repository coverage in up to 1000 saved JSON rows without board reads")
     bt.add_argument("--jev-command", help="quoted argv for the installed Camayoc Jev MCP server")
     bt.add_argument("--publish", action="store_true", help="append advisory comments; never assign")
     bt.add_argument("--benchmark", help="JSONL of at least 30 previously routed issues")
@@ -3491,6 +3495,13 @@ def _run_command(a) -> int:
         try:
             if a.limit < 1 or a.limit > 100 or (a.publish and (a.dry_run or a.benchmark)):
                 raise ValueError("limit must be 1..100; publish cannot combine with dry-run/benchmark")
+            if getattr(a, "repo_labels", None) is not None:
+                from .work_labels import saved_counts
+                if (a.items or a.publish or a.benchmark or a.jev_command or a.limit != 5
+                        or any(v for k, v in vars(a).items() if k.startswith("rank_"))):
+                    raise ValueError("--repo-labels takes only a saved sample")
+                print(json.dumps(saved_counts(a.repo_labels)))
+                return OK
             if getattr(a, "rank_proposals", False):
                 from . import board_rank, fleet as fleet_mod
                 from .deployment import local_host
@@ -5166,7 +5177,16 @@ def _spawn_release_assignee(a, rec):
     return None
 
 
-def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_result=True):
+def _spawn_kill_session(panes, session):
+    try:
+        from . import codex_daemon
+        codex_daemon.stop_owned(session.removeprefix("st-"))
+    except Exception:  # noqa: BLE001 — a missing daemon is the goal state
+        pass
+    panes.kill_session(session)
+
+
+def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True):
     """Every ending goes through here: result once, report, teardown. A
     synchronous teardown frees its slot here, so it kicks the queue (aegis-cui);
     a detached one kicks it from the teardown process once the pane is gone."""
@@ -5178,12 +5198,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
     def kill(session):
         if verdict in ("failed", "blocked"):
             _spawn_keep_pane(a, panes, session, name)
-        try:
-            from . import codex_daemon
-            codex_daemon.stop_owned(name)
-        except Exception:  # noqa: BLE001 — a missing daemon is the goal state
-            pass
-        panes.kill_session(session)
+        _spawn_kill_session(panes, session)
 
     def schedule(n):
         if detached:
@@ -5199,6 +5214,8 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
         lane = _spawn_lane_release(a, current) if 'uid_binding' in current else ''
         released = _spawn_release_assignee(a, current)
         return current, [p for p in (lane, released) if p]
+    if rec["state"] == eph.LAUNCHING and not rec.get("shuttle_run"):
+        eph.run_begin(a.root, name)
     if verdict in ('failed', 'blocked') and rec.get('result') is None:
         from . import job_exit
         diagnostic = job_exit.collect(panes, f'st-{name}', rec, time.time())
@@ -5213,7 +5230,7 @@ def _spawn_end(a, name, verdict, summary, cause, *, detached, drain=True, wake_r
                                comment=_spawn_item_comment(a, actor=name),
                                create_evidence=_spawn_result_evidence(a),
                                schedule_teardown=schedule, now=time.time(),
-                               card_of=card_of, is_up=is_up, wake=wake if wake_result else None,
+                               card_of=card_of, is_up=is_up, wake=wake,
                                assignee_of=_spawn_item_assignee(a))
     if lane := _spawn_lane_release(a, rec):
         problems = [*problems, lane]
@@ -5240,6 +5257,21 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
     from .protocols import Agent
     from .pr_drain_budget import Exhausted, TriagePreflightDeferred, active as drain_budget
     reservation = None
+    expected_launch = None
+
+    def check_launch():
+        # A replacement can also be LAUNCHING. Compare the last persisted
+        # image under the same lock as every admission write.
+        if eph.read(a.root, rec["name"]) != expected_launch:
+            raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+
+    def save_launch():
+        nonlocal expected_launch
+        with eph.lock(a.root):
+            check_launch()
+            eph.write(a.root, rec)
+            expected_launch = json.loads(json.dumps(rec))
+
     if recruitment is not None:
         from .recruit_launch import Admission
         if not isinstance(recruitment, Admission):
@@ -6040,10 +6072,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             # and drain behind them: max 103 s measured 2026-12-13.
             if not a.dry_run:
                 eph.write(a.root, rec)
+                expected_launch = json.loads(json.dumps(rec))
                 if drain_budget.get() is not None:
-                    # rec changes during preflight. Keep its exact JSON ledger
-                    # image to distinguish this reservation from a replacement.
-                    reservation = json.loads(json.dumps(rec))
+                    reservation = expected_launch
         governor_refusal = _spawn_governor_refusal(a, probe)
         # Only a measured exclusion can be deliberately overridden. Account
         # identity, UNKNOWN accounting and capacity waits keep their gates.
@@ -6060,6 +6091,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 # Outside the admission lock now (aegis-wye3.2): retake it to drop
                 # this spawn's reservation and requeue, as one step.
                 with eph.lock(a.root):
+                    check_launch()
                     eph.unreserve(a.root, rec["name"])
                     if ticket is not None:
                         eph.release(a.root, ticket["id"])
@@ -6131,12 +6163,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         elif shared is not None:
             from .workspace import ensure_worktree
             # Persist ownership before Git or settings provisioning can fail.
-            # The record is this spawn's LAUNCHING reservation: no other writer
-            # touches it until it is live or ended, so no lock is held here.
             rec["workspace"] = str(worktree_for(shared, rec["name"]).absolute())
             rec["worktree_of"] = str(shared)
             rec["worktrees"] = [dict(workspace=rec["workspace"], worktree_of=str(shared))]
-            eph.write(a.root, rec)
+            save_launch()
             rec["workspace"] = eph.prepare_source_worktree(shared, rec, ensure=ensure_worktree)
         else:
             scratch = eph.ledger_dir(a.root) / "scratch" / rec["name"]
@@ -6147,7 +6177,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             enroll(a.root, rec, policy.mini)
         finally:
             if rec.get('mini'):
-                eph.write(a.root, rec)
+                save_launch()
         # Attended jobs get their exact per-job allowlist (aegis-e579 B).
         # Git destinations already have a receipt if this step fails.
         eph.write_attended_settings(rec, unattended=unattended)
@@ -6199,20 +6229,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             source="spawn", revision=getattr(snapshot, "revision", None),
             tx=getattr(snapshot, "tx", None), mini=rec.get("mini"))
         with eph.lock(a.root):
-            # The reservation must still be ours: a record that vanished or left
-            # LAUNCHING (stopped or reaped meanwhile) is not finished from here.
-            current = eph.read(a.root, rec["name"])
-            if current is None or current.get("state") != eph.LAUNCHING:
-                raise eph.Refused(f"{rec['name']}: launch reservation changed during admission")
+            check_launch()
             eph.write(a.root, rec)
+            expected_launch = None
             if ticket is not None:
                 eph.settle(a.root, ticket["id"])     # same lock as the ledger write
             files.root.mkdir(parents=True, exist_ok=True)
             (files.root / f"{rec['name']}.json").write_text(
                 json.dumps(eph.card_for(rec, unattended=unattended), indent=2))
-        # One Shuttle run per job, started once the ledger exists so every path
-        # from here (including a refused launch) ends it (aegis-za4f.19.1).
-        eph.run_begin(a.root, rec["name"])
         card = files.get(rec["name"])
         if not rec.get("uid_binding"):
             try:
@@ -6295,6 +6319,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             print(f"  refused: {rec['name']} came up but its job was not delivered; "
                   "ended and reported", file=sys.stderr)
             return CANNOT_TELL
+        # A retry owns only a ticket. Starting a workflow before admission
+        # would require signing a failed run for every busy lock.
+        eph.run_begin(a.root, rec["name"])
         eph.mark_live(a.root, rec["name"])
         if ticket is not None:
             _spawn_queue_notice(a, ticket, f"started {rec['name']}: {rec['job']} on {rec['item']}",
@@ -6329,13 +6356,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         # Ownership was persisted before worktree creation. Even a refusal
         # before card creation must settle that receipt and release its slot.
         owned = locals().get("rec")
-        current = (eph.read(a.root, owned["name"]) or {}) if owned else {}
-        if current.get("state") == eph.LAUNCHING and not current.get("workspace"):
-            # A bare admission reservation (aegis-wye3.2): nothing was created,
-            # so the refusal leaves no trace, as before reservations existed.
+        end_launch = False
+        if owned and expected_launch is not None:
             with eph.lock(a.root):
-                eph.unreserve(a.root, owned["name"])
-        elif current.get("state") == eph.LAUNCHING:
+                current = eph.read(a.root, owned["name"])
+                if current == expected_launch:
+                    if current.get("workspace"):
+                        end_launch = True
+                    else:
+                        eph.unreserve(a.root, owned["name"])
+        elif owned and not a.dry_run:
+            end_launch = (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING
+        if end_launch:
             _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
                        detached=False, drain=False)
         print(f"  refused: {e}", file=sys.stderr)
@@ -6344,11 +6376,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
     from . import ephemeral as eph
-    _spawn_end(a, rec["name"], "failed", why, "launch requeued",
-               detached=False, drain=False, wake_result=False)
-    if ((eph.read(a.root, rec["name"]) or {}).get("state") != eph.DONE
-            or _panes(a).exists("st-" + rec["name"])):
-        raise eph.Refused("failed launch teardown is unproved; no replacement queued")
+    panes = _panes(a)
+    name = rec["name"]
     priority = a.priority
     if priority is None:
         try:
@@ -6360,7 +6389,9 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
                                  requester=actor, now=time.time())
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
-                            if k not in ("id", "state", "claimed_by", "claimed_at")})
+                            if k not in ("state", "claimed_by", "claimed_at")})
+    replacement["attempts"] = replacement.get("attempts", 0) + 1
+    replacement["last_reason"] = why
     for attr, key in (("_validated_main_red", "main_red_event"),
                       ("_validated_thread", "external_thread")):
         if getattr(a, attr, None) is not None:
@@ -6371,11 +6402,10 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
         replacement["no_pr"] = True
     if unverified:
         replacement["submission_retry"] = True
-    with eph.lock(a.root):
-        eph.enqueue(a.root, replacement)
+    eph.teardown(a.root, name, kill_session=lambda session: _spawn_kill_session(panes, session),
+                 requeue=replacement, session_exists=panes.exists)
     a._ticket_requeued = True
-    position = next(n for n, t in enumerate(eph.tickets(a.root), 1) if t["id"] == replacement["id"])
-    print(f"  queued #{position} {replacement['id']}: {req.job} on {req.item} ({why})")
+    print(f"  requeued {replacement['id']}: {req.job} on {req.item} ({why})")
     eph.account_slot_released(a.root)
     return OK
 
@@ -7115,7 +7145,8 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         named = set(ctx.get("_items", ()))
         state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
                                      pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
-                                     forgejo=forgejo, forge_token=token)
+                                     forgejo=forgejo, forge_token=token,
+                                     max_priority=policy.recruit_max_priority)
         registry = FilesRegistry(Path(a.root) / "crew")
         panes = _panes(a)
         stopped = {card.name for card in registry.all().exact()

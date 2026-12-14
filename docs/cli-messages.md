@@ -76,7 +76,13 @@ now records them itself:
   governed graph-extract path, confirm the target graph and vocabulary, and
   verify read-back. This command never applies the proposal.
 - The writer checks the authenticated served vocabulary and public capture
-  profiles before writing, then verifies the emitted statements by read-back.
+  profiles per statement, then verifies the emitted statements by read-back.
+  Messages require only the served `OperatorMessage` class. Directive typing
+  requires `quechua-capture-directive` and the public `q:Directive` class.
+  Once the message exists, work links use `quechua-capture-workitem` independently.
+  Each profile is probed at most once per flush. The administrator anchor counts
+  owed statements and alerts when any remain for more than 30 minutes from
+  message receipt, independently of the tracking deadline.
   Missing terms, refused writes and unproved read-back stay owed in the spool.
   OperatorMessage still uses the served legacy profile; no public equivalent
   was served at inspection. A public profile needs a reviewed proposal before

@@ -12,6 +12,28 @@ and within its caps. The update records the previous and new ranks in
 Those three flags apply only to entering Now: a reorder that passes any of them
 is refused, not silently stripped.
 
+## Editing labels and checking repository coverage
+
+Read the item and confirm its repository before editing. For example, to
+replace an exemption with a confirmed mapping in one guarded update, run
+`st work item update ITEM --if-revision N --remove-label no-repo --add-label repo:owner/project`.
+Repeat either flag for multiple labels. Use one label per flag. The command
+preserves unrelated labels and checks the full label set on readback.
+Use `--dry-run` to see the proposed labels.
+
+Seeds and files guard the write with the revision read from the item when
+you omit the token. A stale token or unsupported backend refuses the edit.
+A label-only request already satisfied at the current revision writes nothing.
+If the outcome is uncertain, inspect the item before trying again.
+
+`st work triage --repo-labels FILE` reads a saved JSON array of at most 1,000
+rows and 16 MiB, either directly or under the `issues` key. Supply a unique `id`, a `priority` from P0 to P4 and a
+`labels` array per row. This mode makes no board or model calls. Counts cover
+only the supplied sample. Missing repository labels include explicit
+`no-repo` exemptions. The unclassified count excludes exemptions and conflicts,
+and urgent means P0 or P1. Review the reported conflict IDs for malformed
+or multiple repository labels or a repository alongside `no-repo`.
+
 ## Replacing work-item text
 
 `st work item update ITEM --notes-file FILE` fills empty notes or verifies an
@@ -34,8 +56,9 @@ Guarded Seeds failures emit JSON on stderr with exit 4 (conflict) or 8
 (indeterminate); bearer strings remain redacted. The option refuses every
 non-update verb before it can write.
 Independent fields still share one item revision: explicitly
-reread and rebase even when another writer changed a different field. Other
-backends refuse `--if-revision` rather than silently dropping the guard.
+reread and rebase even when another writer changed a different field.
+The files backend also checks revisions under the item lock. Other backends
+refuse `--if-revision`.
 
 The command writes once and verifies the exact new text. A timeout or failed
 read-back can follow a committed write: inspect the item before deciding on any

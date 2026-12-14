@@ -164,6 +164,28 @@ def test_review_prompt_is_independent_and_never_merges(tmp_path):
     assert "Do NOT comment on the PR" in attended and "gh pr comment" not in attended
 
 
+@pytest.mark.parametrize("settings", [
+    {},
+    {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
+    {"forge": "forgejo"},
+])
+def test_stack_boundary_review_survives_prompt_selection(tmp_path, settings):
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=7, **settings)
+    text = eph.prompt(rec)
+    assert "stackBoundaryOwns" in text
+    assert "stackMayDependOn" in text
+    assert "no allowed dependencies" in text
+    assert "report the evidence gap as UNKNOWN" in text
+    assert ("REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, "
+            "connectors, queries or data paths to a repo the map doesn't give them to, "
+            "or that adds a dependency edge the map doesn't allow. Cite the map row. "
+            "This rule is in force in every round, including round 4 and later.") in text
+
+
+def test_task_prompt_does_not_issue_review_verdicts(tmp_path):
+    assert "Cite the map row" not in eph.prompt(_rec(tmp_path, repo="o/n"))
+
+
 def test_protected_alert_triage_never_inherits_fix_permission(tmp_path):
     rec = _rec(tmp_path, job="triage", item="alert-1",
                uid_binding={"uid": 60000, "sha256": "a" * 64})
@@ -1374,6 +1396,10 @@ def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeyp
 
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
 def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output, monkeypatch):
+    # Other processes exiting on a busy runner can make the process scan
+    # inconclusive before the rescue assertions exercise Git.
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     # Rescue notes must work on a clean CI host without global Git identity.
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
     monkeypatch.setenv('GIT_CONFIG_SYSTEM', '/dev/null')
@@ -3818,7 +3844,7 @@ def test_unverified_launch_requeues_once_in_a_fresh_pane(store, monkeypatch):
                '--item', 'it-1', '--priority', '1') == cli.OK
     first = launched[0].name
     retry, = eph.tickets(root)
-    assert retry['submission_retry'] and eph.read(root, first)['state'] == eph.DONE
+    assert retry['submission_retry'] and eph.read(root, first) is None
     assert not panes.exists('st-' + first)
     assert _st(root, '--drain') == cli.CANNOT_TELL
     assert len(launched) == 2 and launched[1].name != first
@@ -3834,7 +3860,8 @@ def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypa
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
                '--item', 'it-1') == cli.OK
     assert len(eph.tickets(root)) == 1 and not eph.live(root)
-    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+    assert not eph.records(root)
+    assert eph.tickets(root)[0]['last_reason'] == 'full'
 
 
 def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeypatch):
@@ -3852,11 +3879,82 @@ def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeyp
                '--item', 'it-1') == cli.OK
     ticket, = eph.tickets(root)
     assert ticket['item'] == 'it-1' and not eph.live(root)
+    assert not eph.records(root)
+    assert 'it-1' in recruit.claimed(root)
+    assert 'it-1' not in recruit.cooling(root, NOW)
+    assert 'account admission busy' in ticket['last_reason']
+
+
+def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
+    from shantytown import job_evidence
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    calls = []
+    for module, attr in ((eph, 'finish'), (eph, 'run_begin'), (eph, 'run_end'),
+                         (job_evidence, 'deliver'), (cli, '_spawn_quipu')):
+        monkeypatch.setattr(module, attr, lambda *a, key=attr, **kw: calls.append(key))
+
+    def busy(a):
+        a._admission_busy = True
+        a._startup_failure = f'busy {len(launched)}'
+
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False, during=busy)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.OK
+    original, = eph.tickets(root)
+    for attempt in range(1, 4):
+        if attempt > 1:
+            assert _st(root, '--drain') == cli.OK
+        ticket, = eph.tickets(root)
+        assert ticket['id'] == original['id']
+        assert ticket['attempts'] == attempt
+        assert ticket['last_reason'] == f'busy {attempt}'
+        assert eph.records(root) == [] and calls == []
+
+    panes.behaviour.update(rc=cli.OK, delivered=True, during=None)
+    assert _st(root, '--drain') == cli.OK
     rec, = eph.records(root)
-    assert rec['result']['cause'] == 'launch requeued'
-    assert 'it-1' in recruit.claimed(root, [rec], [ticket])
-    assert 'it-1' not in recruit.cooling(root, rec['ended_at'])
-    assert 'report_evidence' not in rec
+    assert rec['state'] == eph.LIVE and rec['ticket'] == original['id']
+    assert not eph.tickets(root) and calls == ['run_begin']
+
+
+def test_requeue_reserves_name_through_cleanup_without_mini(tmp_path, monkeypatch):
+    from shantytown import task_order_projection
+
+    root = tmp_path
+    name = 'eph-task-rex'
+    eph.write(root, dict(name=name, state=eph.LAUNCHING, item='it-1'))
+    ticket = eph.ticket_for(eph.Request(job='task', item='it-1'), harness='claude',
+                            priority=1, requester='boss', now=1)
+    run_lock = eph.ledger_dir(root) / f'.run-{name}.lock'
+    run_lock.touch()
+    attempted = []
+
+    def allocate_during_retirement(root, agent):
+        assert agent == name and not (root / 'minis' / name).exists()
+        with eph.lock(root):
+            attempted.append(eph.new_name('task', root=root, names=('rex',)))
+
+    monkeypatch.setattr(task_order_projection, 'retire', allocate_during_retirement)
+    eph.teardown(root, name, kill_session=lambda _: None,
+                 session_exists=lambda _: False, requeue=ticket)
+    assert attempted == ['eph-task-rex-2']
+    assert not run_lock.exists()
+    assert eph.new_name('task', root=root, names=('rex',)) == name
+    assert eph.tickets(root) == [ticket]
+
+
+def test_requeue_keeps_the_slot_if_the_pane_survives(store, monkeypatch):
+    root, panes, _ = store
+    monkeypatch.setattr(panes, 'kill_session', lambda session: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                           during=lambda a: setattr(a, '_admission_busy', True))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.REFUSED
+    rec, = eph.live(root)
+    assert rec['state'] == eph.ENDING and not rec.get('result')
+    assert not eph.tickets(root)
 
 
 def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
@@ -4405,6 +4503,8 @@ def test_after_report_refusal_pure_cases():
     earlier = "1970-01-01T02:30:00Z"   # 9_000 s, before the report
     crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
     assert eph.after_report_refusal("it-1", prior, crew, None, now) is None
+    notice = {"rows": [dict(crew["rows"][0], gist="[pool] recruited as ticket")]}
+    assert eph.after_report_refusal("it-1", prior, notice, None, now)
     old = {"rows": [{"author": "sattler", "when": earlier}]}
     assert eph.after_report_refusal("it-1", prior, old, None, now)
     job = {"rows": [{"author": "eph-task-aaaaaa", "when": later}]}
@@ -5409,3 +5509,31 @@ def test_a_retried_no_pr_job_stays_off_the_linked_pr(store, monkeypatch):
     assert _st(root, "--retry", first["name"]) == cli.OK
     (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
     assert second["no_pr"] is True and second.get("pr") is None
+
+
+@pytest.mark.parametrize("stage", ["governor", "commit", "refusal"])
+def test_spawn_preserves_replaced_launching_record(store, monkeypatch, capsys, stage):
+    from shantytown import plate_publish
+
+    root, _, launched = store
+    replacement = {}
+
+    def replace(*args, **kwargs):
+        with eph.lock(root):
+            (current,) = eph.records(root)
+            replacement.update(current, item="it-2")
+            eph.write(root, replacement)
+        if stage == "refusal":
+            raise eph.Refused("preflight refused")
+        return ""
+
+    if stage == "commit":
+        monkeypatch.setattr(plate_publish, "publish_id", replace)
+    else:
+        monkeypatch.setattr(cli, "_spawn_governor_refusal", replace)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.REFUSED
+    assert replacement["state"] == eph.LAUNCHING
+    assert eph.records(root) == [replacement]
+    assert not launched and not (root / "crew" / f"{replacement['name']}.json").exists()
+    if stage != "refusal":
+        assert "reservation changed" in capsys.readouterr().err

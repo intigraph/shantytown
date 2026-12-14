@@ -454,6 +454,14 @@ permission and leave the ledger read-only. An empty summary is refused before
 publishing a verdict or ending the job. Existing stdin reports remain supported
 for callers that can supply stdin without wrapping the command.
 
+For Quipu stack repositories, every review round checks the diff against the
+target repository’s ownership (`stackBoundaryOwns`) and allowed dependencies
+(`stackMayDependOn`) in Quipu. A repository can have an ownership row with
+no allowed dependencies. Reviewers cite that row and
+report `request-changes` for misplaced tool artifacts or disallowed dependencies.
+If the row is unavailable, reviewers identify the missing evidence as UNKNOWN.
+This instruction applies to attended, protected and Forgejo reviews.
+
 The guarded merge reads the PR back after `gh pr merge` exits 0, because on a
 repo with a merge queue that exit only means the PR was ADDED to the queue
 (shantytown#762 was reported merged while it sat at queue position 1). It prints
@@ -476,10 +484,10 @@ new review.
 
 ## The spawn queue
 
-When another launch holds the account admission lock, the replacement ticket
-keeps the item claimed until the queue drains again. The ledger records the
-failed launch attempt as `launch requeued`. It creates no run evidence or
-result notification and starts no six-hour recruitment backoff.
+When another launch holds the account admission lock, the queue keeps the
+item claimed. Each requeue increments `attempts` and updates `last_reason`
+on the same ticket. It leaves no job record, evidence or result notification
+and starts no six-hour recruitment backoff.
 
 Source jobs resolve their checkout before enqueueing and store its absolute path
 in the ticket. A later drain uses that path even if its working directory or
@@ -569,14 +577,19 @@ A retry's superseded job does not drain: that slot is the retry's.
 Before this, nothing turned ready work into jobs. A slot that freed with an
 empty queue stayed idle until an administrator or lead spawned into it by hand.
 The pool fills itself (`shantytown/recruit.py`). This is on by default;
-`[ephemeral] recruit = false` switches it off, and that switch is the rollback.
+`[ephemeral] recruit = false` switches it off. Set `recruit_max_priority = 0` in
+`[ephemeral.pool]` to limit new recruits to P0 while allowing explicit
+launches at any priority. The default allows all priorities.
 
 **Triggers, no timer.** A job end or slot release kicks the drain even when the
 queue is empty; a drain that runs out of tickets recruits once, then drains what
 it queued. `st agent spawn --recruit [--event FILE]` is the same fill for a
 ready-work event (an item became ready or was ranked), authorized for an
-administrator, lead or human shell under the normal identity policy. Each fill counts
-`free = max_agents - live - queued` and returns without
+administrator, lead or human shell under the normal identity policy. Set `reserve = 2` in
+`[ephemeral.pool]` to leave two slots for reviews and other explicit launches.
+The default is zero. Both ranked fills and ready-work events use
+`target = max(0, max_agents - reserve)`. Each fill counts
+`free = target - live - queued` and returns without
 reading anything when it is zero, when the pool is paused or draining, or when
 the disk floor holds launches. The enqueue step recounts under the ledger lock (the only ledger read under it), so two
 concurrent triggers cannot recruit past the target.
@@ -594,10 +607,29 @@ plate is theirs); items a live job or a queued ticket already references; items
 whose pool ticket was dropped in the last 24 h or whose task failed or reported
 blocked in the last 6 h; closed items, and items whose newest finished task job reported
 `done` or `merged` (the item is open only until someone closes it; a later
-`blocked` or `failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
+`failed` report allows a retry after the cooldown); items with no single `repo:owner/name` label; Forgejo repositories
 when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
+
+Both ranked fills and ready-work events check the current ready row for
+human asks, blocker kinds and open dependencies. Unreadable dependencies
+keep an event pending. For prerequisites outside the dependency graph,
+use explicit labels such as `human-blocked`, `unmerged-dependency`,
+`acceptance-window:open` or `install:pending`. Equivalent title markers
+such as “acceptance window still open” or “awaiting acceptance” and labels
+such as `waiting-for-acceptance` also block recruitment. Remove the
+marker when the prerequisite clears.
+
+If the latest task reported `blocked`, clear the prerequisite and add the
+label `retry-after:<job-name>:<ended_at>` using the exact name and numeric
+`ended_at` from the finished job record, including any fractional seconds.
+A job name alone is available before the report and cannot clear it. The
+pool requires both the matching label and a readable item `updated_at`
+later than the report. The six-hour cooldown and all other gates still
+apply. A title edit alone or a label for a previous report cannot release
+the block. The pool’s own `[pool] recruited` comments also cannot clear
+the manual spawn guard.
 
 **Harness.** Claude while its governor admits and its harness cap has room;
 otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
@@ -617,6 +649,24 @@ Queue notices are live wakes, never stop events: the spawn queue is not an
 agent, and as a stop event every launch read "spawn-queue stopped ...
 re-dispatch spawn-queue". If account admission is busy, the job records the
 refusal reason and the drain stops. Remaining tickets wait for the next drain.
+
+**Pool metrics.** The governor exporter samples `st_eph_pool_live` from the
+ledger and `st_eph_pool_target` from the current size and reserve.
+`st_eph_pool_enabled` is zero when paused, draining or recruitment is disabled.
+The last ranked fill supplies `st_eph_pool_ready_candidates` before the pick
+limit and admission, `st_eph_pool_ready_timestamp_seconds` and
+`st_eph_pool_skipped{reason}`. A full queue or disk hold preserves these
+samples with their original timestamp. A failed ready read clears them.
+The exporter never queries the tracker. Check observation age before
+interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
+attempts by outcome (full, held, unknown, queued, refused or empty).
+
+The example Prometheus rule in `examples/alerts/ephemeral-pool.yml` fires after
+30 minutes with live jobs more than two below target while recruitment is
+enabled and the last ready read found eligible work. It ignores ready observations
+older than one hour. Missing or stale observations cannot prove a healthy
+interval. Run `promtool test rules examples/alerts/ephemeral-pool.test.yml`
+to check the threshold and recovery before installing the rule.
 
 **Cost.** A fill reads the ledger and the queue once, outside the lock, for
 everything the pick needs (claimed items, cooling, finished work), then reads
@@ -824,8 +874,12 @@ requeues it. A claimer already past its ledger write still launches its job;
 stop that job by name.
 
 **Crash semantics: exactly-once launch, never lost.** The claim marks the
-ticket with the drainer's pid. The spawn writes the ledger record carrying
-`ticket` and deletes the ticket file in the same `lock()` step. The next claim
+ticket with the drainer's pid. The spawn reserves a slot with a `LAUNCHING`
+record carrying `ticket`. It releases the ledger lock during worktree creation,
+provisioning and network calls. Before updating the reservation it checks
+under the lock that the record still matches its last write. A changed
+record stops admission even if it still says `LAUNCHING`. The final ledger
+write, ticket settlement and card creation share one lock hold. The next claim
 first recovers: a claimed ticket a ledger record names is settled, never
 relaunched; one with no record whose claimer is dead (or older than
 `LAUNCH_GRACE_S`) goes back to queued with its age ONCE (`MAX_RECOVERIES`); a
@@ -1232,7 +1286,7 @@ when chaski's receiver runs.
 Every job is one Shuttle workflow run, named after the job (`eph-task-…`).
 `shantytown/job_runs.py` holds the definitions and the lifecycle:
 
-- **start** once the ledger is written at spawn (`st-ephemeral-task-v1`, or
+- **start** on delivery or terminal launch failure (`st-ephemeral-task-v1`, or
   `st-ephemeral-review-v1` for a review job), in state `spawned`;
 - **claim** when the job's prompt is delivered (`mark_live`);
 - **end** on the recorded result: a task that reports `done`/`merged` walks
@@ -2332,8 +2386,7 @@ existing admission rules.
 ## Job tool-shell environment (aegis-js1)
 
 A Codex task job's tool shells get owner-only (0700) directories in
-`<worktree>/.work/job-env/`: `XDG_RUNTIME_DIR` uses `run/`,
-`ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` use `ansible-local/` and
+`<worktree>/.work/job-env/`: `ANSIBLE_LOCAL_TEMP` and `ANSIBLE_REMOTE_TEMP` use `ansible-local/` and
 `ansible-remote/`, `ANSIBLE_HOME` uses `ansible-home/`, `npm_config_cache` uses
 `npm-cache/`, `UV_CACHE_DIR` uses `uv-cache/`, `CARGO_HOME` uses `cargo/`, and
 `GOCACHE` uses `go-cache/`. Cargo fetches into its private registry using the
@@ -2345,7 +2398,21 @@ The controller creates it with mode 0700 and opens it with `O_NOFOLLOW`; a symli
 foreign owner or unexpected mode refuses launch. It is an explicit writable root
 and teardown removes it even when the worktree is retained. Uncertain cleanup
 preserves the directory and records that result. The worktree scratch is excluded
-from the clean-tree check. These settings reach tool shells through
+from the clean-tree check.
+
+`XDG_RUNTIME_DIR` is `/tmp/stj-<16 hex digits>/run` (0700). Its `bus` and
+`systemd` entries are symlinks to the same names in `/run/user/<uid>`, so
+`systemctl --user` and `systemd-run --user` can find the user manager. systemd
+259 reaches the user manager only through `$XDG_RUNTIME_DIR/systemd/private`; a
+runtime dir under the worktree pushed that socket path past the 108-byte limit
+and `systemd-run --user --scope` failed with E2BIG before it connected. Anything
+else a tool writes under `XDG_RUNTIME_DIR` stays job-local.
+
+That fixes the path only. Codex's workspace-write sandbox runs tool shells in
+their own PID namespace, where the manager's peer PID reads as 0 and sd-bus
+refuses the connection ("No data available"). So a memory-capped
+`systemd-run --user --scope` still fails inside a sandboxed Codex tool shell.
+Claude job shells are not namespaced and run it as-is. These settings reach tool shells through
 `shell_environment_policy.set`; Codex's own process and socket are unchanged.
 The launch allowlist accepts only the declared environment keys and path shapes.
 

@@ -640,8 +640,13 @@ rank order within each. Held, blocked, parked, decision-gated and assigned items
 items a job or ticket already holds, items with an open PR whose head names them,
 and items with no single `repo:owner/name` label are skipped. Claude takes the
 work while its governor admits; Codex takes P0 and P1 work when Claude is
-refused. The governor and the disk floor are the only brakes; set
-`recruit = false` to switch the pool off (the rollback). See
+refused. Set `recruit = false` in `[ephemeral]` to switch recruitment off.
+In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
+Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
+The same table accepts `reserve`, a nonnegative number of slots withheld from
+automatic task recruitment for reviews (default 0). At or above the effective
+pool size it stops new automatic task recruitment.
+Explicit launches and existing tickets are unaffected. See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
