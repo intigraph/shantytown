@@ -36,6 +36,18 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.50.0](https://github.com/intigraph/shantytown/compare/v0.49.2...v0.50.0) (2026-12-14)
+
+
+### Features
+
+* **tend:** account for every new-seeds id per pass with its notice lag ([#1374](https://github.com/intigraph/shantytown/issues/1374)) ([8fe8584](https://github.com/intigraph/shantytown/commit/8fe8584e52df682606ab81d0160f04f11a5a2388))
+
+
+### Bug Fixes
+
+* **tend:** bound stranded-owner notice retries and rotate them fairly ([#1375](https://github.com/intigraph/shantytown/issues/1375)) ([1bb5549](https://github.com/intigraph/shantytown/commit/1bb554903c6344fd1bf3b58ccf1c99ce0319b139))
+
 ## [0.49.2](https://github.com/intigraph/shantytown/compare/v0.49.1...v0.49.2) (2026-12-14)
 
 
