@@ -2625,8 +2625,9 @@ identity checks remain gates; this guidance grants no additional permissions.
 """
 
 
-_STACK_BOUNDARY_REVIEW = """For Quipu stack repositories, check the diff against the StackBoundary map in Quipu.
-Compare each added artifact and dependency with the target repository's ownership and allowed dependencies.
+_STACK_BOUNDARY_REVIEW = """For Quipu stack repositories, read the target repository's boundary map row in Quipu.
+Compare added artifacts with stackBoundaryOwns and dependencies with stackMayDependOn.
+Read dependency edges as optional so a repository with no allowed dependencies still returns its ownership row.
 REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connectors, queries or data paths to a repo the map doesn't give them to, or that adds a dependency edge the map doesn't allow. Cite the map row. This rule is in force in every round, including round 4 and later.
 If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never invent a citation."""
 

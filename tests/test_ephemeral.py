@@ -172,7 +172,10 @@ def test_review_prompt_is_independent_and_never_merges(tmp_path):
 def test_stack_boundary_review_survives_prompt_selection(tmp_path, settings):
     rec = _rec(tmp_path, job="review", repo="o/n", pr=7, **settings)
     text = eph.prompt(rec)
-    assert "StackBoundary" in text
+    assert "stackBoundaryOwns" in text
+    assert "stackMayDependOn" in text
+    assert "no allowed dependencies" in text
+    assert "report the evidence gap as UNKNOWN" in text
     assert ("REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, "
             "connectors, queries or data paths to a repo the map doesn't give them to, "
             "or that adds a dependency edge the map doesn't allow. Cite the map row. "

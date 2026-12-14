@@ -455,7 +455,9 @@ publishing a verdict or ending the job. Existing stdin reports remain supported
 for callers that can supply stdin without wrapping the command.
 
 For Quipu stack repositories, every review round checks the diff against the
-target repository’s `StackBoundary` row in Quipu. Reviewers cite that row and
+target repository’s ownership (`stackBoundaryOwns`) and allowed dependencies
+(`stackMayDependOn`) in Quipu. A repository can have an ownership row with
+no allowed dependencies. Reviewers cite that row and
 report `request-changes` for misplaced tool artifacts or disallowed dependencies.
 If the row is unavailable, reviewers identify the missing evidence as UNKNOWN.
 This instruction applies to attended, protected and Forgejo reviews.
