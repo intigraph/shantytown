@@ -36,6 +36,15 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.49.1](https://github.com/intigraph/shantytown/compare/v0.49.0...v0.49.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **operator:** preserve configured labels in typed directive and deferred queries ([#1369](https://github.com/intigraph/shantytown/issues/1369)) ([1ff4b49](https://github.com/intigraph/shantytown/commit/1ff4b4916d13dfcfd17f93c9c34f7d4da7f4fbfc))
+* **recruit:** gate acceptance waits and bind retries to report time ([#1372](https://github.com/intigraph/shantytown/issues/1372)) ([df16bf4](https://github.com/intigraph/shantytown/commit/df16bf4e27f3ae05709f4f5fd0f8182b696669a7))
+* **review:** check stack ownership and allowed dependencies in every review round ([#1376](https://github.com/intigraph/shantytown/issues/1376)) ([a77daa4](https://github.com/intigraph/shantytown/commit/a77daa494412f3016d1282672af5798e8f99b2ab))
+
 ## [0.49.0](https://github.com/intigraph/shantytown/compare/v0.48.0...v0.49.0) (2026-12-13)
 
 
