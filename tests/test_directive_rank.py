@@ -12,20 +12,20 @@ def test_direct_and_typed_epic_links_require_recorded_ancestry():
 
 
 def test_label_inheritance_cycles_and_stale_flags():
-    rows = [{'id': 'a', 'issue_type': 'epic', 'labels': ['stiwi-directive'], 'parent': 'b'},
+    rows = [{'id': 'a', 'issue_type': 'epic', 'labels': ['operator-directive'], 'parent': 'b'},
             {'id': 'b', 'parent': 'a'}, {'id': 'c', 'directive_links': ['stale']}]
     result = annotate(rows, {})
-    assert result[1]['directive_links'] == ['label:stiwi-directive via a']
+    assert result[1]['directive_links'] == ['label:operator-directive via a']
     assert result[2]['directive_links'] == []
 
 
 def test_unknown_is_not_no_and_label_positive_survives_outage():
-    rows = [{'id': 'a'}, {'id': 'b', 'labels': ['stiwi-directive']}]
+    rows = [{'id': 'a'}, {'id': 'b', 'labels': ['operator-directive']}]
     def broken(root):
         raise TimeoutError()
     result = load(None, rows, reader=broken)
     assert result[0]['directive_links'] is None and 'UNKNOWN' in details(result[0])
-    assert result[1]['directive_links'] == ['label:stiwi-directive']
+    assert result[1]['directive_links'] == ['label:operator-directive']
 
 
 def test_suggestions_keep_priority_and_require_explicit_link():
@@ -50,7 +50,7 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
     monkeypatch.setattr(quipu, 'resolve_onto', lambda **kw: onto)
     monkeypatch.setattr(quipu, 'resolve_server', lambda **kw: 'https://example.invalid')
     rows = [{'directive': onto+'om-real', 'target': onto+'a'},
-            {'directive': onto+'stiwi-directive-real', 'target': 'https://seeds.local/item/b'},
+            {'directive': onto+'operator-directive-real', 'target': 'https://seeds.local/item/b'},
             {'directive': onto+'om-admin', 'kind': 'admin-ruling', 'target': onto+'c'},
             {'directive': onto+'new', 'kind': 'operator', 'target': onto+'d'},
             {'directive': onto+'admin-ruling', 'target': onto+'c'},
@@ -60,7 +60,7 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
         calls.append((url, json.loads(body), budgets))
         return json.dumps({'rows': rows, 'count': len(rows), 'truncated': False})
     monkeypatch.setattr(_deadline_http, 'post', post)
-    assert read_links(None) == {'a': {'om-real'}, 'b': {'stiwi-directive-real'}, 'd': {'new'}}
+    assert read_links(None) == {'a': {'om-real'}, 'b': {'operator-directive-real'}, 'd': {'new'}}
     assert len(calls) == 1 and calls[0][2]['timeout'] == 2
     assert 'directiveKind' in calls[0][1]['query']
     assert '(STR(?t) AS ?target)' in calls[0][1]['query']
@@ -110,17 +110,17 @@ def test_no_signal_preserves_relative_order_and_input_rows_are_unchanged():
 
 def test_later_suggestion_names_an_exact_rank_before_existing_later_work():
     result = load(None, [{'id': 'old', 'lane': 'later', 'rank': '-2.5'},
-                         {'id': 'directive', 'priority': 1, 'labels': ['stiwi-directive']}], reader=lambda root: {})
+                         {'id': 'directive', 'priority': 1, 'labels': ['operator-directive']}], reader=lambda root: {})
     assert '--lane later --rank -3.5' in action(result[1])
 
 
 def test_flat_parent_index_carries_label_ancestry_outside_candidate_rows():
     from shantytown.directive_rank import Links
     links = Links()
-    links['epic'] = {'label:stiwi-directive'}
+    links['epic'] = {'label:operator-directive'}
     links.epics.add('epic')
     links.parents['child'] = {'epic'}
-    assert annotate([{'id': 'child'}], links)[0]['directive_links'] == ['label:stiwi-directive via epic']
+    assert annotate([{'id': 'child'}], links)[0]['directive_links'] == ['label:operator-directive via epic']
 
 
 def test_non_epic_parent_cannot_promote_child():
@@ -150,3 +150,34 @@ def test_graph_epic_outside_plate_and_one_read_per_tracker(monkeypatch):
     for _ in range(2):
         assert tracker.directive_rows([{'id': 'child'}])[0]['directive_links'] == ['new via parent']
     assert len(calls) == 1 and 'issueType> "epic"' in calls[0]
+
+
+def test_selected_root_drives_query_response_and_local_labels(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from shantytown import _deadline_http, config, operator_policy, quipu
+    from shantytown.directive_rank import read_links
+
+    policy = config.OperatorPolicy(name="avery", vocabulary_aliases=("https://old.example/ns#",))
+    monkeypatch.setattr(operator_policy, "current",
+                        lambda root=None: policy if root == tmp_path else config.OperatorPolicy())
+    onto = "https://example.invalid/ontology/"
+    monkeypatch.setattr(quipu, "resolve_onto", lambda **kw: onto)
+    queries = []
+
+    def post(url, body, headers, **budgets):
+        queries.append(json.loads(body)["query"])
+        rows = [{"directive": onto + "avery-directive-one", "target": onto + "a"},
+                {"directive": "label:avery-directive", "target": onto + "b"}]
+        return json.dumps({"rows": rows, "count": len(rows), "truncated": False})
+
+    monkeypatch.setattr(_deadline_http, "post", post)
+    rows = [{"id": "a"}, {"id": "b"}, {"id": "c", "labels": ["avery-directive"]}]
+    proof = SimpleNamespace(quipu_url=onto, graph=onto)
+    assert "b" not in read_links(tmp_path)
+    marked = load(tmp_path, rows, reader=lambda root: read_links(root, proof=proof))
+    assert "https://old.example/ns#Directive" in queries[0]
+    assert 'BIND("label:avery-directive" AS ?d)' in queries[1]
+    assert "avery-directive-" in queries[0]
+    assert [row["directive_links"] for row in marked] == [
+        ["avery-directive-one"], ["label:avery-directive"], ["label:avery-directive"]]

@@ -45,4 +45,4 @@ print(json.dumps(dict(time=datetime.now(timezone.utc).isoformat(), waiting=count
                          dict(id='parked', title='parked', labels=['parked:by-design']),
                          dict(id='manual', title='ordinary task', issue_type='task', labels=['feed:manual']),
                          dict(id='owned', title='owned', assignee='other'),
-                         dict(id='human', title='human', labels=['needs-stiwi'])])), indent=2))
+                         dict(id='human', title='human', labels=['needs-operator'])])), indent=2))

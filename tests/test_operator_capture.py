@@ -411,7 +411,7 @@ def test_st_task_directive_refuses_an_unlinkable_ref_before_creating(tmp_path, m
     created = []
     monkeypatch.setattr(cli, "_tracker", lambda a: created.append(1) or (_ for _ in ()).throw(AssertionError))
     rc = cli.main(["--root", str(tmp_path), "task", "x",
-                   "--directive", "http://aegis.gastown.local/ontology/stiwi-directive-hand-minted"])
+                   "--directive", "http://aegis.gastown.local/ontology/operator-directive-hand-minted"])
     assert rc == cli.REFUSED and not created
     assert "not an operator message key" in capsys.readouterr().err
 

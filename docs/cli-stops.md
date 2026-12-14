@@ -212,7 +212,7 @@ remain, but haul exclusion uses the explicit label.
 ### ASK records do not enter worker hooks
 
 The haul uses the same ASK classifier as assignment capacity: ASK labels,
-a title beginning `ASK Stiwi`, or a structured `blocked:human` blocker. It skips
+a title beginning `ASK operator`, or a structured `blocked:human` blocker. It skips
 these records in both ready and in-progress queues, then feeds executable work.
 `st go` also refuses an ASK for every crew role, including an administrator
 dispatching to itself, before changing the item or sending input. Ownership,
@@ -224,7 +224,7 @@ once for that unchanged set of items, rather than repeatedly resuming the ASK.
 
 ### Human-only ready work is not dispatchable
 
-The shared unfeedable predicate excludes `desk` and `needs-stiwi` labels as well
+The shared unfeedable predicate excludes `desk` and `needs-operator` labels as well
 as `blocked:human` and `blocked:external`. An open, unassigned operator action
 can appear in ready without being executable by a crew worker. Rule Zero and
 priority advisories exclude these records; labels are matched after trimming
@@ -259,7 +259,7 @@ Two changes, and the second is the one that matters:
 
 > **The escape hatch stays.** `st go`'s refusal still ends *"or raise its priority
 > if it really is that important"* — an earlier draft of this fix reworded it and
-> that decision was **withdrawn** (Stiwi, on the bead). The bump is legitimate
+> that decision was **withdrawn** (the operator, on the bead). The bump is legitimate
 > because it is **recorded**: `bd history` carries priority per revision with
 > timestamps, so an inflation is visible and diffable after the fact. What was
 > wrong was never the hatch; it was the blocking hook *herding* an automated actor

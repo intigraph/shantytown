@@ -1480,6 +1480,20 @@ def _chase_backend(monkeypatch, row, *, comments=(), edge=True, unreadable=False
         return SimpleNamespace(exact=lambda: {"it-1": blocker, "it-2": parent}[item])
     adapter = SimpleNamespace(show=show, ruling_comments=lambda item: comments)
     monkeypatch.setattr(feed_check, "backend_adapter", lambda *args: adapter)
+    return adapter
+
+
+@pytest.mark.parametrize("label", ["Review:Human", "PENDING-CHOICE"])
+def test_chase_superseded_by_configured_operator_label(monkeypatch, label):
+    from shantytown import config, operator_policy, stale_blocker
+
+    policy = config.OperatorPolicy(ask_labels_override=("review:human", "Pending-Choice"))
+    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    row = _row(item="it-1", labels=["repo:o/n"])
+    assert stale_blocker.check(_chase_backend(monkeypatch, row), _chase(), row) is None
+    row["labels"].append(label)
+    assert stale_blocker.check(_chase_backend(monkeypatch, row), _chase(), row) == (
+        "superseded", "blocker no longer eligible")
 
 
 def test_chase_queues_once_and_launches_blocker(store, tmp_path, monkeypatch):

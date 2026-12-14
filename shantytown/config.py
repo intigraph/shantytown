@@ -277,6 +277,85 @@ class HostPeer:
     root: str
 
 
+_OPERATOR_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_NOTES_PREFIX = re.compile(r"[a-z][a-z0-9_]{0,31}")
+_REPO_SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+@dataclass(frozen=True)
+class OperatorPolicy:
+    """[operator]: how this deployment names its human operator.
+
+    Shantytown is open source, so no person's name is built into it. Every
+    operator-facing label, title prefix, directive marker and ruling matcher is
+    derived from ``name`` (default "operator"); a deployment that already uses
+    other spellings declares them here instead of in source.
+
+        name                the operator's handle in labels and titles:
+                            needs-<name>, decision-<name>, "ASK <name>:",
+                            <name>-directive, "[from <name>] <Name> ruling: ..."
+        notes_prefix        item-note fields <prefix>_source / <prefix>_quote and
+                            the backstop notice "<PREFIX> ASK ..." (default: name)
+        repository_aliases  {"old/slug" = "owner/repo"}: renamed repositories
+        vocabulary_aliases  earlier namespace IRIs that stored Quechua facts may
+                            still use; read as the canonical namespace, never
+                            written (stored facts are not rewritten)
+    """
+    name: str = "operator"
+    notes_prefix: str = ""
+    display_name: str = ""
+    ask_labels_override: tuple[str, ...] = ()
+    quipu_repo: str = "intigraph/quipu"
+    desirepath_repo: str = "intigraph/desire-path"
+    repository_aliases: tuple[tuple[str, str], ...] = ()
+    vocabulary_aliases: tuple[str, ...] = ()
+
+    @property
+    def notes(self) -> str:
+        return self.notes_prefix or self.name.replace("-", "_")
+
+    @property
+    def ask_title_prefix(self) -> str:
+        return f"ask {self.display_name or self.name}".lower()
+
+    @property
+    def needs_label(self) -> str:
+        return self.ask_labels_override[0].lower() if self.ask_labels_override else f"needs-{self.name}"
+
+    @property
+    def decision_label(self) -> str:
+        return self.ask_labels_override[1].lower() if self.ask_labels_override else f"decision-{self.name}"
+
+    @property
+    def blocked_label(self) -> str:
+        return f"blocked:{self.needs_label}"
+
+    @property
+    def needs_decision_label(self) -> str:
+        return f"needs-{self.name}-decision"
+
+    @property
+    def directive_label(self) -> str:
+        return f"{self.name}-directive"
+
+    @property
+    def person_id(self) -> str:
+        return f"person-{self.name}"
+
+    @property
+    def ask_labels(self) -> frozenset:
+        """Labels that make an item an ASK for the operator (ask_visibility)."""
+        return frozenset({self.needs_label, "blocked:human", "desk", "decision-needed",
+                          self.decision_label})
+
+    def canonical_repo(self, repo: str) -> str:
+        folded = repo.casefold()
+        for old, new in self.repository_aliases:
+            if old.casefold() == folded:
+                return new
+        return repo
+
+
 @dataclass(frozen=True)
 class Config:
     """The whole file, resolved. `path` is None when no file was found — callers
@@ -394,6 +473,8 @@ class Config:
     # authority no agent has, so the name is attributable only through the
     # operator's own channel or a protected-UID identity bound to it.
     inbox_operators: tuple[str, ...] = ()
+    # [operator] — see OperatorPolicy.
+    operator: OperatorPolicy = field(default_factory=OperatorPolicy)
     # [harness] — WHICH AGENT PROGRAM, for cards that do not say (harness.py).
     # Two levels, and a card still beats both:
     #
@@ -525,7 +606,7 @@ _TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_bu
              "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
+             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
@@ -715,6 +796,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   inbox_store=_inbox_store(path, _table(path, data, "inbox")),
                   inbox_legacy_read=_inbox_legacy_read(path, _table(path, data, "inbox")),
                   inbox_operators=_inbox_operators(path, _table(path, data, "inbox")),
+                  operator=_operator(path, _table(path, data, "operator")),
                   path=path)
 
 
@@ -755,6 +837,45 @@ def _inbox_legacy_read(path: Path, tbl: dict) -> bool:
     if not enabled and tbl.get("store", "seed") != "message-graph":
         raise ConfigError(f"{path}: inbox.legacy_read=false requires message-graph")
     return enabled
+
+
+def _operator(path: Path, tbl: dict) -> OperatorPolicy:
+    _refuse_unknown(path, "operator", tbl,
+                    {"name", "notes_prefix", "repository_aliases", "vocabulary_aliases",
+                     "display_name", "needs_label", "decision_label", "quipu_repo", "desirepath_repo"})
+    name = tbl.get("name", "operator")
+    if type(name) is not str or not _OPERATOR_NAME.fullmatch(name):
+        raise ConfigError(f"{path}: operator.name must be a lowercase handle like 'operator'")
+    notes = tbl.get("notes_prefix", "")
+    if type(notes) is not str or (notes and not _NOTES_PREFIX.fullmatch(notes)):
+        raise ConfigError(f"{path}: operator.notes_prefix must be a lowercase identifier")
+    aliases = tbl.get("repository_aliases", {})
+    if (not isinstance(aliases, dict) or not all(
+            type(k) is str and type(v) is str and _REPO_SLUG.fullmatch(k) and _REPO_SLUG.fullmatch(v)
+            for k, v in aliases.items())):
+        raise ConfigError(f"{path}: operator.repository_aliases must map owner/repo to owner/repo")
+    vocab = tbl.get("vocabulary_aliases", [])
+    if (not isinstance(vocab, list) or not all(
+            type(iri) is str and re.fullmatch(r"https?://[^\s<>\"{}|^`\\]+[#/]", iri) for iri in vocab)):
+        raise ConfigError(f"{path}: operator.vocabulary_aliases must be namespace IRIs ending in # or /")
+    defaults = OperatorPolicy(name=name)
+    labels = (tbl.get("needs_label", defaults.needs_label),
+              tbl.get("decision_label", defaults.decision_label))
+    display = tbl.get("display_name", name)
+    for value in (display, *labels):
+        if not isinstance(value, str) or not value.strip() or value.strip() != value or not value.isprintable():
+            raise ConfigError(f"{path}: operator display name and labels must be nonempty printable text")
+    if any("," in label for label in labels):
+        raise ConfigError(f"{path}: operator labels cannot contain commas")
+    repos = {key: tbl.get(key, getattr(defaults, key)) for key in ("quipu_repo", "desirepath_repo")}
+    for key, slug in repos.items():
+        if not isinstance(slug, str) or not _REPO_SLUG.fullmatch(slug) or {".", ".."}.intersection(slug.split("/")):
+            raise ConfigError(f"{path}: operator.{key} must be owner/repo")
+    return OperatorPolicy(name=name, notes_prefix=notes, display_name=tbl.get("display_name", ""),
+                          ask_labels_override=labels if {"needs_label", "decision_label"} & tbl.keys() else (),
+                          **repos,
+                          repository_aliases=tuple(sorted(aliases.items())),
+                          vocabulary_aliases=tuple(vocab))
 
 
 def _inbox_operators(path: Path, tbl: dict) -> tuple[str, ...]:

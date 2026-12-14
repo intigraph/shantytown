@@ -12,11 +12,17 @@ import sys
 from pathlib import Path
 import re
 import shlex
+
+from . import operator_policy
 import stat
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 20000
-MARKER = re.compile(r'^(?:\[from stiwi\]\s*)?Stiwi\s+(?:ruling|decided)\s*:\s*(\S[^\n]{5,999})$', re.I)
+def marker():
+    """'[from <name>] <Name> ruling: ...' for the deployment's [operator]."""
+    name = re.escape(operator_policy.current().name)
+    return re.compile(r'^(?:\[from ' + name + r'\]\s*)?' + name
+                      + r'\s+(?:ruling|decided)\s*:\s*(\S[^\n]{5,999})$', re.I)
 SCOPE = re.compile(r'^[A-Za-z][A-Za-z0-9_:/#.?=-]{0,255}$')
 
 
@@ -70,7 +76,7 @@ def _text(content):
 
 def _ruling(text):
     lines = text.strip().splitlines()
-    match = MARKER.fullmatch(lines[0]) if lines else None
+    match = marker().fullmatch(lines[0]) if lines else None
     if not match or match[1].rstrip().endswith('?'):
         return None
     fields = {}
@@ -179,7 +185,7 @@ def pending(payload):
 
 
 def command(ruling):
-    words = ['cy', 'record', 'decision', '--chose', ruling['chose'], '--by', 'person-stiwi']
+    words = ['cy', 'record', 'decision', '--chose', ruling['chose'], '--by', operator_policy.current().person_id]
     result = shlex.join(words)
     for flag in ('about', 'topic'):
         value = ruling.get(flag)

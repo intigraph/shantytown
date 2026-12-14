@@ -1,6 +1,6 @@
 # shantytown — identity: quipu is the truth, the card is a projection
 
-> Stiwi, 2026-07-16: *"the design says that cards are the source of truth when thats actually
+> The operator, 2026-07-16: *"the design says that cards are the source of truth when thats actually
 > incorrect, quipu should be the source of truth"*.
 >
 > Correct, and the earlier version of this doc was wrong. **Quipu holds identity. The card is a
@@ -84,7 +84,7 @@ $ st fleet roles set malcolm lead --reports ellie,ian --dry-run
   1 graph write. 3 cards projected. 3 hooks emitted. Nothing written (--dry-run).
 ```
 
-Role creation stays **generative** — Stiwi, 2026-07-16: *"when you create these specialized agent
+Role creation stays **generative** — the operator, 2026-07-16: *"when you create these specialized agent
 types, it creates these stop hooks for you and changes the agent card."* The only change is *where the
 truth lands*: the graph first, then the card and the hooks fall out of it. Card and hooks are both
 projections of one write, which is why they cannot disagree.
@@ -127,7 +127,7 @@ The `none` knowledge adapter survives *(once knowledge exists — aegis-ks9b; it
 is no `none` registry.
 
 **What this costs, stated plainly:** shantytown gains a hard dependency on a graph database, and
-"smaller than what it replaces" gets harder to defend. Two honest mitigations, and I'd want Stiwi's
+"smaller than what it replaces" gets harder to defend. Two honest mitigations, and I'd want the operator's
 call rather than my preference:
 
 - **The projection is the degraded mode.** Quipu down → the harness still *runs* on last-known cards;

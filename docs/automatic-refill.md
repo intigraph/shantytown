@@ -156,7 +156,7 @@ absent, malformed, from the future or older than three attempt intervals
 (15 minutes). Otherwise it reorders its candidates: IDs in the ranked window
 come first in query order, and every other candidate keeps today's
 priority/rank order after them, so the bounded window never starves the tail.
-The lane split keeps Stiwi's ruling. Inside Next, laned items still come
+The lane split keeps the operator's ruling. Inside Next, laned items still come
 before unlaned ones and each group follows the query order. Now and Later stay
 oldest-first, and the query order only breaks ties there. If no order can be
 consumed, refill uses today's order exactly; this path never produces an empty

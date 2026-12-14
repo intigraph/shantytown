@@ -21,7 +21,7 @@ held = dict(id="held", title="Actual work", priority=2, status="in_progress",
 try:
     for label, predicate in [("BEFORE", base.workable), ("AFTER", candidate)]:
         ranking_check.workable = predicate
-        for title, expected in [("ASK Stiwi: choose an account", label == "BEFORE"),
+        for title, expected in [("ASK operator: choose an account", label == "BEFORE"),
                                 ("Fix a parser", True)]:
             row = dict(id="candidate", title=title, priority=1, status="open", labels=[])
             text, _ = ranking_check.digest([row], [held, row], [Agent(name="worker")],
