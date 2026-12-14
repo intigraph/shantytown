@@ -421,13 +421,25 @@ def finished(name, item, verdict, ended, job="task"):
 @pytest.mark.parametrize("updated, expected", [
     (None, []), ("invalid", []), ("2027-01-15T08:00:00Z", ["b"]),
 ])
-def test_blocked_retry_requires_both_cooldown_and_later_item_update(tmp_path, updated, expected):
+def test_cleared_retry_requires_cooldown_and_later_item_update(tmp_path, updated, expected):
     eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 60))
     eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked",
                                  NOW - recruit.BACKOFF_S - 60))
     assert recruit.cooling(tmp_path, NOW) == {"a"}
-    fill(tmp_path, [row("a", updated_at=updated), row("b", updated_at=updated)])
+    fill(tmp_path, [row("a", updated_at=updated, labels=["repo:o/n", "retry-after:eph-task-aaaaaa"]),
+                    row("b", updated_at=updated, labels=["repo:o/n", "retry-after:eph-task-bbbbbb"])])
     assert [t["item"] for t in eph.tickets(tmp_path)] == expected
+
+
+@pytest.mark.parametrize("extra", [[], ["retry-after:eph-task-aaaaaa"]])
+def test_title_edit_or_stale_clearance_cannot_retry_latest_block(tmp_path, extra):
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 9 * 3600))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "a", "blocked", NOW - 7 * 3600))
+    edited = row("a", title="Corrected spelling", updated_at="2027-01-15T08:00:00Z",
+                 revision=3, labels=["repo:o/n", *extra])
+    out, _ = fill(tmp_path, [edited, row("b", priority=3)], pol=policy(max_agents=1))
+    assert out.skipped == {"blocked-reported": 1}
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
 
 
 def test_a_refused_or_failed_launch_backs_off_for_six_hours(tmp_path):

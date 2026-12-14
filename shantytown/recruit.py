@@ -67,7 +67,7 @@ class State:
     #: Items whose newest finished task job reported done (or merged).
     done: frozenset = frozenset()
     max_priority: int | None = None
-    blocked_at: dict[str, float] = field(default_factory=dict)
+    blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
 
 
 def repo_of(row) -> str | None:
@@ -132,12 +132,15 @@ def skip_reason(row, state: State) -> str | None:
         return "claimed"
     if item in state.cooling:
         return "cooling"
-    if item in state.blocked_at:
-        # Comments live separately from the item. Elapsed time alone gives
-        # the next job no evidence that the prerequisite changed.
+    if item in state.blocked_reports:
+        # A typo fix also advances updated_at. Require clearance for this
+        # particular report so an old disposition cannot release a new block.
+        ended, name = state.blocked_reports[item]
+        if not eph.is_job_name(name, "task") or f"retry-after:{name}" not in labels:
+            return "blocked-reported"
         try:
             updated = datetime.fromisoformat(row.get("updated_at"))
-            if updated.tzinfo is None or updated.timestamp() <= state.blocked_at[item]:
+            if updated.tzinfo is None or updated.timestamp() <= ended:
                 return "blocked-reported"
         except (TypeError, ValueError, OverflowError, OSError):
             return "blocked-reported"
@@ -351,9 +354,10 @@ def _latest_reports(recs):
     newest: dict = {}
     for rec, verdict, ended in _finished_tasks(recs):
         if rec["item"] not in newest or ended > newest[rec["item"]][0]:
-            newest[rec["item"]] = (ended, verdict)
-    done = {item for item, (_, verdict) in newest.items() if verdict in DONE_VERDICTS}
-    blocked = {item: ended for item, (ended, verdict) in newest.items() if verdict == "blocked"}
+            newest[rec["item"]] = (ended, verdict, rec.get("name"))
+    done = {item for item, (_, verdict, _) in newest.items() if verdict in DONE_VERDICTS}
+    blocked = {item: (ended, name) for item, (ended, verdict, name) in newest.items()
+               if verdict == "blocked"}
     return done, blocked
 
 
@@ -391,7 +395,7 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
-                 blocked_at=blocked)
+                 blocked_reports=blocked)
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),

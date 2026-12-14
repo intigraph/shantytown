@@ -612,11 +612,13 @@ use explicit labels such as `human-blocked`, `unmerged-dependency`,
 such as “acceptance window still open” also block recruitment. Remove the
 marker when the prerequisite clears.
 
-If the latest task reported `blocked`, the pool also requires an item
-`updated_at` timestamp later than the report, even after the six-hour
-cooldown. A missing or unreadable timestamp keeps the item out of the pool.
-The pool treats that item edit as evidence of change. Its own
-`[pool] recruited` comments also cannot clear the manual spawn guard.
+If the latest task reported `blocked`, clear the prerequisite and add the
+label `retry-after:<job-name>` using the task name from that report. The
+pool requires both the matching label and a readable item `updated_at`
+later than the report. The six-hour cooldown and all other gates still
+apply. A title edit alone or a label for a previous report cannot release
+the block. The pool’s own `[pool] recruited` comments also cannot clear
+the manual spawn guard.
 
 **Harness.** Claude while its governor admits and its harness cap has room;
 otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
