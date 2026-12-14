@@ -219,3 +219,45 @@ def test_reviewed_proposals_are_ranked_p2_once(tmp_path):
     tracker.update(cycle, status="closed")
     assert list(lead_dream.status_lines(tmp_path, tracker)) == [
         f"dream: designer cycle {cycle} done(2 proposals)"]
+
+
+def test_blocked_plate_and_owning_lead_cli(tmp_path, monkeypatch):
+    import json
+    from test_stop_event import _reg
+    from shantytown import cli
+    reg = _reg(tmp_path)
+    (tmp_path / "shantytown.toml").write_text(
+        GOVERNOR + "[dream]\nlead_stop = true\n[governor.dream]\nenabled = true\n")
+    tracker = FilesTracker(tmp_path / "items")
+    design = tracker.create("Waiting for dependency", assignee="maldoon", priority=0,
+                            unreadable_deps=1)
+    with pytest.raises(ValueError, match="dependency state UNKNOWN"):
+        lead_dream.produce(tmp_path, reg, "maldoon", "unknown")
+    tracker.update(design.id, unreadable_deps=0, open_blockers=["dependency"])
+    cycle = lead_dream.produce(tmp_path, reg, "maldoon", "blocked")
+    assert cycle
+    artifact = tmp_path / "reviewed.json"
+    artifact.write_text(json.dumps([dict(change="Batch reads", repo="owner/project",
+        benefit="reduce load", cost="one day", evidence="CI logs, two calls yesterday",
+        done="one call per run")]))
+    args = ["--root", str(tmp_path), "--backend", "files", "work", "dream",
+            "--file-proposals", cycle, str(artifact)]
+    monkeypatch.setenv("SHANTY_AGENT", "ellie")
+    assert cli.main(args) == cli.REFUSED
+    monkeypatch.setenv("SHANTY_AGENT", "maldoon")
+    assert cli.main(args) == cli.OK
+    assert tracker.get("st-3").priority == 2
+
+
+def test_uncertain_proposal_write_is_not_repeated(tmp_path, monkeypatch):
+    cfg, card, tracker = setup(tmp_path)
+    cycle = lead_dream.admit(tmp_path, cfg, card, "stop", tracker, lambda: [])
+    proposal = dict(change="Batch reads", repo="owner/project", benefit="speed",
+                    cost="one day", evidence="CI logs, two calls yesterday", done="one call")
+    def lose_receipt(*args, **kwargs):
+        raise TimeoutError
+    monkeypatch.setattr(tracker, "create", lose_receipt)
+    with pytest.raises(TimeoutError):
+        lead_dream.file_proposals(tmp_path, tracker, card, cycle, [proposal])
+    with pytest.raises(ValueError, match="pending reconciliation"):
+        lead_dream.file_proposals(tmp_path, tracker, card, cycle, [proposal])

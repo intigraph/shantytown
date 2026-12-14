@@ -347,6 +347,8 @@ class FilesTracker:
             rank=d.get("rank"), due_at=d.get("due_at"), created_at=d.get("created_at"),
             issue_type=d.get("issue_type"), unblocks=d.get("unblocks"),
             default=d.get("default"), expires_at=d.get("expires_at"),
+            open_blockers=tuple(d.get("open_blockers") or ()),
+            unreadable_deps=d.get("unreadable_deps", 0),
             blocker_kind=blocker_kind(d.get("labels")),
             labels=tuple(d.get("labels") or ()),
             defer_until=(d.get("defer_until") or None),

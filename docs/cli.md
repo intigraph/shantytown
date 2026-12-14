@@ -548,7 +548,10 @@ trust rewrites preserve the fingerprint while the notify remains unchanged.
 The twenty-sixth is **dream**: the inspect/preview/manual-run surface for bounded
 background reflection. Cycles require explicit admission; `tend` never creates
 them because an interval elapsed. Status shows the last cycle, rotation and
-capacity policy without running supervision.
+capacity policy without running supervision. With lead Stop cycles enabled,
+`st fleet tend` shows each participating lead's latest result. The owning lead
+can file a reviewed batch with `st work dream --file-proposals CYCLE FILE`.
+See [Dream](dream.md) for the JSON format and admission rules.
 
 The twenty-seventh is **defer**: the tracker already knew how to hide work, but bare
 deferral did not require the deferrer to state whether the blocker was a bead, human,

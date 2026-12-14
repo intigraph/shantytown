@@ -27,16 +27,13 @@ def _ready(root, reg, tracker, lead):
     from . import cli, feed_check
     from .files import FilesTracker
     from .sd import SdTracker
-    from .inbox import is_unworkable, _deferred_until_is_future
     if isinstance(tracker, SdTracker):
         projected = tracker.feed_rows([lead])
         if projected is not None:
             return projected[0] + projected[1]
     if isinstance(tracker, FilesTracker):
         return [row for row in cli._tracker_rows(tracker)
-                if row.get("status") in ("open", "in_progress", "hooked")
-                and not row.get("open_blockers") and not is_unworkable(row.get("status"))
-                and not _deferred_until_is_future(row.get("defer_until"))]
+                if row.get("status") in ("open", "in_progress", "hooked")]
     adapter = feed_check.backend_adapter(root, reg)
     return adapter.ready().exact() + adapter.active().exact()
 
@@ -47,7 +44,7 @@ def _usage(root, card):
     return cli._governor_verdicts_for(args, [card])[card.name][1]
 
 
-def _actionable(row, cfg, live):
+def _actionable(row, cfg):
     from .ask_visibility import label_names
     from .frozen import is_frozen
     from .inbox import _deferred_until_is_future, is_unfeedable
@@ -60,8 +57,7 @@ def _actionable(row, cfg, live):
             and not waiting_label(row) and not is_frozen(row, config=cfg)
             and not is_unfeedable(row.get("title", ""), labels)
             and not any(label.startswith("waiting-unit:") and label != "waiting-unit:"
-                        for label in labels)
-            and row.get("id") not in live)
+                        for label in labels))
 
 
 def admit(root, cfg, card, event_id, tracker, ready):
@@ -100,11 +96,15 @@ def admit(root, cfg, card, event_id, tracker, ready):
             return None
         rows = ready()
         own = [r for r in rows if owner_name(r.get("assignee")) == card.name]
+        if any(r.get("unreadable_deps") for r in own if r.get("priority") == 0):
+            raise ValueError("P0 dependency state UNKNOWN")
         if any(dream.is_cycle(r) for r in own):
             return None
-        live = {job["item"] for job in ephemeral.live(root) if job.get("item")}
-        if any(_actionable(r, cfg, live) for r in own):
-            return None
+        candidates = [r for r in own if _actionable(r, cfg)]
+        if candidates:
+            live = {job["item"] for job in ephemeral.live(root) if job.get("item")}
+            if any(r.get("id") not in live for r in candidates):
+                return None
         try:
             verdict = _usage(root, card)
         except Exception:
@@ -166,7 +166,7 @@ def file_proposals(root, tracker, card, cycle, proposals):
     for row in proposals:
         if (not isinstance(row, dict) or set(row) != fields
                 or any(not isinstance(v, str) or not v.strip() for v in row.values())
-                or len(row["change"].splitlines()) != 1):
+                or row["change"].splitlines() != [row["change"]]):
             raise ValueError("expected a one-line change, repo, evidence, benefit, cost and done")
     record = dream.State(root).read().get("cycles", {}).get(cycle, {})
     if (card.role != "lead" or record.get("event") != "lead-stop"
