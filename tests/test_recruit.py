@@ -130,6 +130,10 @@ def test_gated_ready_work_leaves_the_slot_for_actionable_work(tmp_path):
     # post-install verification can all appear in the ready snapshot.
     eph.write(tmp_path, finished("eph-task-aaaaaa", "unchanged", "blocked", NOW - 7 * 3600))
     gated = [
+        row("verify", title="Release verification: waiting for acceptance"),
+        row("accept", title="Awaiting acceptance"),
+        row("wait", labels=["repo:o/n", "waiting-for-acceptance"]),
+        row("await", labels=["repo:o/n", "awaiting-acceptance"]),
         row("resize", title="Resize hypervisor root", blocker_kind="human"),
         row("release", title="Ship release", open_blockers=["unmerged-fix"]),
         row("observe", title="Verify pool alert: 24h acceptance window still open"),
@@ -138,12 +142,14 @@ def test_gated_ready_work_leaves_the_slot_for_actionable_work(tmp_path):
     eligible = row("fix", priority=3, title="Fix installer after acceptance window closed")
     unchanged = row("unchanged", updated_at="2026-12-01T00:00:00Z", revision=1)
     out, _ = fill(tmp_path, gated + [unchanged, eligible], pol=policy(max_agents=1))
-    assert out.skipped == {"blocked": 4, "blocked-reported": 1}
+    assert out.skipped == {"blocked": len(gated), "blocked-reported": 1}
     snapshot = recruit.snapshot(tmp_path, [unchanged], pr_heads=lambda repo: [], now=NOW)
     event = {"item": "unchanged", "revision": 1}
     assert recruit.ready_work_check(event, [unchanged], snapshot, set()) == (
         "pending", "blocked-reported")
     assert [t["item"] for t in eph.tickets(tmp_path)] == ["fix"]
+    assert recruit.ready_work_check(
+        {"item": "fix", "revision": 1}, [dict(eligible, revision=1)], state(), set()) is None
     for item in gated:
         event = {"item": item["id"], "revision": 1}
         assert recruit.ready_work_check(event, [dict(item, revision=1)], state(), set()) == (
@@ -422,16 +428,36 @@ def finished(name, item, verdict, ended, job="task"):
     (None, []), ("invalid", []), ("2027-01-15T08:00:00Z", ["b"]),
 ])
 def test_cleared_retry_requires_cooldown_and_later_item_update(tmp_path, updated, expected):
-    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 60))
-    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked",
-                                 NOW - recruit.BACKOFF_S - 60))
+    recent = NOW - 60
+    earlier = NOW - recruit.BACKOFF_S - 60.125
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", recent))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked", earlier))
     assert recruit.cooling(tmp_path, NOW) == {"a"}
-    fill(tmp_path, [row("a", updated_at=updated, labels=["repo:o/n", "retry-after:eph-task-aaaaaa"]),
-                    row("b", updated_at=updated, labels=["repo:o/n", "retry-after:eph-task-bbbbbb"])])
+    fill(tmp_path, [
+        row("a", updated_at=updated, labels=["repo:o/n", f"retry-after:eph-task-aaaaaa:{recent}"]),
+        row("b", updated_at=updated, labels=["repo:o/n", f"retry-after:eph-task-bbbbbb:{earlier}"]),
+    ])
     assert [t["item"] for t in eph.tickets(tmp_path)] == expected
 
 
-@pytest.mark.parametrize("extra", [[], ["retry-after:eph-task-aaaaaa"]])
+def test_prelabelled_task_needs_report_specific_clearance_after_typo_edit(tmp_path):
+    name = "eph-task-bbbbbb"
+    running = row("a", labels=["repo:o/n", f"retry-after:{name}"], revision=2)
+    ended = NOW - 7 * 3600
+    eph.write(tmp_path, finished(name, "a", "blocked", ended))
+    edited = dict(running, title="Corrected spelling", revision=3, updated_at="2027-01-15T08:00:00Z")
+    snapshot = recruit.snapshot(tmp_path, [edited], pr_heads=lambda repo: [], now=NOW)
+    event = {"item": "a", "revision": 3}
+    assert recruit.ready_work_check(event, [edited], snapshot, set()) == (
+        "pending", "blocked-reported")
+    cleared = dict(edited, labels=["repo:o/n", f"retry-after:{name}:{ended}"], revision=4)
+    assert recruit.ready_work_check(dict(event, revision=4), [cleared], snapshot, set()) is None
+
+
+@pytest.mark.parametrize("extra", [
+    [], ["retry-after:eph-task-bbbbbb"], [f"retry-after:eph-task-aaaaaa:{NOW - 9 * 3600}"],
+    [f"retry-after:eph-task-bbbbbb:{NOW - 9 * 3600}"],
+])
 def test_title_edit_or_stale_clearance_cannot_retry_latest_block(tmp_path, extra):
     eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 9 * 3600))
     eph.write(tmp_path, finished("eph-task-bbbbbb", "a", "blocked", NOW - 7 * 3600))

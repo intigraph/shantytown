@@ -609,11 +609,14 @@ human asks, blocker kinds and open dependencies. Unreadable dependencies
 keep an event pending. For prerequisites outside the dependency graph,
 use explicit labels such as `human-blocked`, `unmerged-dependency`,
 `acceptance-window:open` or `install:pending`. Equivalent title markers
-such as “acceptance window still open” also block recruitment. Remove the
+such as “acceptance window still open” or “awaiting acceptance” and labels
+such as `waiting-for-acceptance` also block recruitment. Remove the
 marker when the prerequisite clears.
 
 If the latest task reported `blocked`, clear the prerequisite and add the
-label `retry-after:<job-name>` using the task name from that report. The
+label `retry-after:<job-name>:<ended_at>` using the exact name and numeric
+`ended_at` from the finished job record, including any fractional seconds.
+A job name alone is available before the report and cannot clear it. The
 pool requires both the matching label and a readable item `updated_at`
 later than the report. The six-hour cooldown and all other gates still
 apply. A title edit alone or a label for a previous report cannot release

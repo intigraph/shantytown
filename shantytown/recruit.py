@@ -43,7 +43,7 @@ _WAITING = re.compile(
     r"\b(?:human blocked|blocked (?:by|on) human|unmerged dependency|dependency (?:still )?unmerged"
     r"|open acceptance window|acceptance window (?:is )?(?:still )?open"
     r"|pending install(?:ation)?|install(?:ation)? (?:is )?(?:still )?pending"
-    r"|(?:awaiting|waiting (?:on|for)) (?:merge|install(?:ation)?|human approval))\b",
+    r"|(?:awaiting|waiting (?:on|for)) (?:merge|install(?:ation)?|human approval|acceptance))\b",
     re.IGNORECASE,
 )
 _PARKED = ("parked", "#parked")
@@ -133,10 +133,10 @@ def skip_reason(row, state: State) -> str | None:
     if item in state.cooling:
         return "cooling"
     if item in state.blocked_reports:
-        # A typo fix also advances updated_at. Require clearance for this
-        # particular report so an old disposition cannot release a new block.
+        # A job name is known before the report. A pre-existing label
+        # must not authorize a retry when a later typo fix advances updated_at.
         ended, name = state.blocked_reports[item]
-        if not eph.is_job_name(name, "task") or f"retry-after:{name}" not in labels:
+        if not eph.is_job_name(name, "task") or f"retry-after:{name}:{ended}" not in labels:
             return "blocked-reported"
         try:
             updated = datetime.fromisoformat(row.get("updated_at"))
