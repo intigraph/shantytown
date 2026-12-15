@@ -36,6 +36,13 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.51.0](https://github.com/intigraph/shantytown/compare/v0.50.0...v0.51.0) (2026-12-15)
+
+
+### Features
+
+* **fleet:** halt mode stops feeds and wakes until resume or replenish ([#1383](https://github.com/intigraph/shantytown/issues/1383)) ([411dc3c](https://github.com/intigraph/shantytown/commit/411dc3cf02a7afb696890b3943599ca5297a6a78))
+
 ## [0.50.0](https://github.com/intigraph/shantytown/compare/v0.49.2...v0.50.0) (2026-12-14)
 
 
