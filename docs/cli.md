@@ -134,6 +134,9 @@ st fleet                      the whole crew
   hold gaming [--clear|--status]
                               defer heavy builds during gaming by default;
                               --launch-status / --builds-status split the exit code
+  halt [--set --reason R [--until T] [--resume-below P]|--clear|--status]
+                              fleet halt: no feeds, stop-hook wakes or ephemeral launches
+                              until T, until usage < P, or --clear; [halt] at = auto-enter
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -518,7 +521,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-two. Eight verbs at the top level and forty-four grouped commands under five groups
+Fifty-three. Eight verbs at the top level and forty-five grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying

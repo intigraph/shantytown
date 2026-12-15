@@ -66,6 +66,7 @@ from .hygiene import Policy as HygienePolicy, configuration as hygiene_configura
 from . import governor as governor_mod
 from . import hostmem as hostmem_mod
 from . import quiet_detectors
+from . import halt as halt_mod
 from . import session_budget as session_budget_mod
 from .governor import Policy as GovernorPolicy, GovernorError
 from .hostmem import Limits as HostMemLimits
@@ -370,6 +371,8 @@ class Config:
     # default-off-by-omission rule as the governor.
     session_budget: SessionLimits = field(default_factory=SessionLimits)
     quiet_time: quiet_detectors.Policy = field(default_factory=quiet_detectors.Policy)
+    # [halt] — the automatic fleet halt (aegis-c3wr). Absent means manual only.
+    halt: halt_mod.Policy = field(default_factory=halt_mod.Policy)
     # [hostmem] — the PHYSICAL brake (aegis-do672). A third axis beside the usage
     # governor and the per-session ceiling: tokens are refilled by waiting, RAM is
     # refilled by something finishing, and a governor that can only see the first
@@ -522,7 +525,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 # --- parsing ----------------------------------------------------------------
 
 _TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
@@ -706,6 +709,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   precedence=_precedence(path, _table(path, data, "precedence")),
                   governor=_governor(path, _table(path, data, "governor")),
                   quiet_time=_quiet_time(path, _table(path, data, "quiet_time")),
+                  halt=_halt(path, _table(path, data, "halt")),
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
@@ -1827,6 +1831,13 @@ def resolve_crew(selectors, agents: list[Agent]) -> Roster:
 def _quiet_time(path: Path, tbl: dict) -> quiet_detectors.Policy:
     try:
         return quiet_detectors.parse(tbl)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _halt(path: Path, tbl: dict) -> halt_mod.Policy:
+    try:
+        return halt_mod.parse(tbl)
     except ValueError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 

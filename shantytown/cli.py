@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-four grouped commands: fifty-two, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-five grouped commands: fifty-three, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -8,6 +8,7 @@
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
     fleet → start [--mode] · tend [--install|--status|--reauth|--target]
             · roles [--check|set|band|sync] · init · hold gaming [--clear|--status|--probe]
+            · halt [--set --reason [--until|--resume-below]|--clear|--status]
             · window {plan|drain|clear|release|abort} · dashboard [admin]
             · watch [--peer|--metrics|--dry-run]
     repo  → worktree [--gc] · push [--branch] · context · pr [--create]
@@ -1727,7 +1728,7 @@ from .surface import SURFACE, GROUP_OF  # noqa: E402
 _GROUP_HELP = {
     "work": "the item and the board: item, recheck, repool, defer, cost, dream, triage, jobs",
     "agent": "one agent: new, spawn, stop, harness, cycle, input, ask, answer, log, history, stats",
-    "fleet": "the fleet: start, tend, roles, init, hold, window, dashboard, watch",
+    "fleet": "the fleet: start, tend, roles, init, hold, halt, window, dashboard, watch",
     "repo": "a shared project repo: worktree, push, context, pr",
     "ops": "the installation: doctor, provision, subscribe, hooks, help",
 }
@@ -2015,6 +2016,19 @@ def build_parser() -> argparse.ArgumentParser:
     fh.add_argument("--until", help="UTC date/time or closed:<exact-item-id>")
     fh.add_argument("--reason-file", type=Path)
     fh.add_argument("-n", "--dry-run", action="store_true")
+
+    ht = leaf("halt", help="halt the fleet: no feeds, stop-hook wakes or ephemeral "
+                           "launches until a resume time, token replenish or --clear")
+    ht_act = ht.add_mutually_exclusive_group()
+    ht_act.add_argument("--set", action="store_true", help="halt now (needs --reason)")
+    ht_act.add_argument("--clear", action="store_true", help="lift the halt now")
+    ht_act.add_argument("--status", action="store_true",
+                        help="print the halt; exit 1 while halted, 0 when not")
+    ht.add_argument("--until", help="with --set: lift at this ISO-8601 time (timezone required)")
+    ht.add_argument("--resume-below", type=float, metavar="PCT",
+                    help="with --set: lift when governor usage falls below PCT")
+    ht.add_argument("--reason", help="with --set: why, recorded on the halt")
+    ht.add_argument("-n", "--dry-run", action="store_true")
 
     hold = leaf("hold", help="configurable quiet-time holds and scheduled observation")
     hold.add_argument("kind", help="configured detector name, or all for aggregate status/probe")
@@ -3309,6 +3323,8 @@ def _run_command(a) -> int:
             return _refuse_gaming(a, gaming)
     if a.cmd == "hold-feed":
         return _cmd_hold_feed(a)
+    if a.cmd == "halt":
+        return _cmd_halt(a)
     if a.cmd == "hold":
         return _cmd_hold(a)
     if a.cmd == "anchor":
@@ -19218,6 +19234,38 @@ def _cmd_watch(a) -> int:
     return outcome.exit_code
 
 
+def _cmd_halt(a) -> int:
+    """st fleet halt — the operator's switch for the aegis-c3wr fleet halt."""
+    from . import halt as halt_mod
+    if a.set:
+        if not a.reason:
+            print("  refused: --set needs --reason", file=sys.stderr)
+            return REFUSED
+        try:
+            until = halt_mod.parse_until(a.until) if a.until else None
+            if a.resume_below is not None and not 0 < a.resume_below <= 100:
+                raise ValueError("--resume-below must be a percentage in (0, 100]")
+            if a.dry_run:
+                print(f"  would halt: {a.reason}")
+                return OK
+            rec = halt_mod.set_halt(a.root, by=_actor(), reason=a.reason,
+                                    until=until, resume_below=a.resume_below)
+        except ValueError as error:
+            print(f"  refused: {error}", file=sys.stderr)
+            return REFUSED
+        print(f"  {halt_mod.render(rec)}")
+        return OK
+    if a.clear:
+        if a.dry_run:
+            print("  would lift the halt")
+            return OK
+        print("  halt lifted" if halt_mod.clear(a.root) else "  no halt was in force")
+        return OK
+    rec = halt_mod.active(a.root)
+    print(f"  {halt_mod.render(rec)}")
+    return 1 if rec is not None else OK
+
+
 @declared_query_identity(None, source="st-tend", operation="tend")
 def _cmd_tend(a) -> int:
     """tend — one supervision pass, or manage the timer that runs them.
@@ -19413,6 +19461,18 @@ def _tend_once(a, quiet: bool = False) -> int:
     cfg, governors = _governors(a)
     verdicts = {name: gov.evaluate(persist=not a.dry_run)
                 for name, gov in governors.items()}
+    # THE FLEET HALT (aegis-c3wr). Evaluated here because this pass already reads
+    # usage; when a halt is in force the pass does NOTHING else — no refill, no
+    # respawn, no ranking or stale digests. Those were the busy waiting the
+    # operator measured on 2026-12-14 while the crew was stopped by hand.
+    from . import halt as halt_mod
+    halted, change = halt_mod.evaluate(a.root, cfg.halt, verdicts,
+                                       persist=not a.dry_run)
+    if change:
+        print(f"  {change}", file=sys.stderr)
+    if halted is not None:
+        print(f"  {halt_mod.render(halted)}", file=sys.stderr)
+        return OK
     if getattr(getattr(cfg, "dream", None), "lead_stop", False):
         from . import lead_dream
         try:
