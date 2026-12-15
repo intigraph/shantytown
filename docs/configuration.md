@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
+| `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
 | `[keep_current]` | the fetch deadline `st agent cycle` allows for each work tree | [The CLI](cli.md) |
 | `[cycle_advice]` | keep-or-cycle advice at a handoff | the example file, [Cycle advice](cycle-advice.md) |
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |

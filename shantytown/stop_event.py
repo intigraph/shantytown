@@ -1423,6 +1423,13 @@ def _main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
     root = _root(argv)
+    # A HALTED FLEET IS NOT WOKEN (aegis-c3wr). `send` still records the stop so
+    # nothing is lost; `drain` and `haul` are the paths that re-woke a stopped
+    # administrator and fed a halted lead. They resume when the halt lifts.
+    if mode in ("drain", "haul"):
+        from . import halt
+        if halt.active(root) is not None:
+            return 0
     reg = FilesRegistry(root / "crew")
     events = FilesEvents(root / "events")
     panes = Tmux(socket=declared_socket(root))
