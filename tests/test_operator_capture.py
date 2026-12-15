@@ -212,7 +212,10 @@ def test_seed_link_writes_directive_and_tracked_by(tmp_path):
     linked = oc.track(tmp_path, f"{ONTO}{record.key}", SEED, writer=w)
     assert linked.directive and linked.tracked_by == [SEED]
     assert w.calls[1:] == [(record.key, "directive"), (record.key, f"tracked:{SEED}")]
-    assert f"q:aboutWorkItem a:{SEED}" in oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    # The work item is a full IRI: Quipu's SPARQL parser rejects a prefixed name
+    # whose local part has dots, and the read-back reuses this exact pattern.
+    emitted = oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    assert f"q:aboutWorkItem <{ONTO}{SEED}> ." in emitted and f"a:{SEED}" not in emitted
     oc.track(tmp_path, record.key, SEED, writer=w)
     assert len(w.calls) == 3                               # relinking is not a second edge
 

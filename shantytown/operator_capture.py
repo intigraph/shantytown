@@ -287,7 +287,10 @@ def turtle(onto: str, record: Record, statement: str, *, minutes: int = TRACK_MI
                 f"  q:verbatimText {_literal(shown)} ;\n"
                 f'  q:traceabilityDueAt "{due:%Y-%m-%dT%H:%M:%SZ}"^^xsd:dateTime .\n')
     elif statement.startswith("tracked:"):
-        body = f"{s} q:aboutWorkItem a:{statement.split(':', 1)[1]} .\n"
+        # A full IRI, never `a:<seed>`: a child seed ID has dots (parent.1.2)
+        # and Quipu's SPARQL parser rejects that prefixed name in the read-back,
+        # which left the link owed forever and blocked the statements behind it.
+        body = f"{s} q:aboutWorkItem <{onto}{statement.split(':', 1)[1]}> .\n"
     else:
         raise CaptureRefused(f"unknown statement {statement!r}")
     return (f"@prefix a: <{onto}> .\n"
