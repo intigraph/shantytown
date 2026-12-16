@@ -4651,6 +4651,44 @@ def _spawn_review_mode(a, repo, *, reader=None, pr=None, head=None, gh=None, det
     return mode
 
 
+def _spawn_record_landing(root, name, outcome):
+    """Keep the APPROVE's arm outcome in the job record. Never raises.
+
+    It lived only in the result summary, so when the item comment failed the
+    record could not say whether the arm ran or why it refused.
+    """
+    from . import ephemeral as eph
+    try:
+        with eph.lock(root):
+            current = eph.read(root, name)
+            if current is not None:
+                current["landing"] = outcome
+                eph.write(root, current)
+    except Exception:  # noqa: BLE001 - recording never costs the job its report
+        pass
+
+
+def _spawn_pin_review_head(rec):
+    """(head, note) for an attended review launched without --head.
+
+    The report's auto-merge arm needs the head the job was launched on. Only
+    the retired enqueue path pinned it, so a review a lead spawned by hand
+    approved a PR that could never arm. Best-effort: an unread forge leaves the
+    head unpinned and says so; the arm then refuses with that reason.
+    """
+    from . import ephemeral as eph
+    try:
+        info = _lifecycle_api(rec)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+    except Exception as error:  # noqa: BLE001 - unread is UNKNOWN, never a head
+        return None, "UNKNOWN: PR read failed (" + type(error).__name__ + ")"
+    head = (info.get("head") or {}).get("sha") or ""
+    if (not eph._SHA.fullmatch(head) or info.get("state") != "open"
+            or info.get("number") != rec["pr"]
+            or (info.get("base") or {}).get("repo", {}).get("full_name") != rec["repo"]):
+        return None, "UNKNOWN: PR identity or head unproved"
+    return head, "pinned from the open PR at launch"
+
+
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
                       quipu=None, review_job=None, serial_read=None):
     from . import pr_auto_merge
@@ -4672,13 +4710,26 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
         author = gv.author_agent(quipu or _spawn_quipu(a), info.get("node_id") or "",
                                  graph=policy.verdict_graph) if policy.verdict_graph else None
         reviewer = review_job.get("name")
+        # One combined refusal hid which proof was missing: two live approvals
+        # stranded for days on two different causes that read identically.
         if (review_job.get("job") != "review" or review_job.get("repo") != repo
-                or review_job.get("pr") != pr or not reviewer or not author
-                or reviewer.lower() == author.lower()
-                or review_job.get("head") != head
-                or (info.get("head", {}).get("repo") or {}).get("full_name") != repo
+                or review_job.get("pr") != pr or not reviewer):
+            why = "the report is not this PR's review job"
+        elif not author:
+            why = "the PR has no recorded author agent"
+        elif reviewer.lower() == author.lower():
+            why = "the reviewer is the PR's author agent"
+        elif not review_job.get("head"):
+            why = "the review job was launched without a pinned head"
+        elif review_job.get("head") != head:
+            why = "the reported head is not the review job's pinned head"
+        elif ((info.get("head", {}).get("repo") or {}).get("full_name") != repo
                 or (info.get("base", {}).get("repo") or {}).get("full_name") != repo):
-            raise pr_auto_merge.eph.Refused("non-author exact-head review job is unproved")
+            why = "the PR head or base is outside the repository"
+        else:
+            why = ""
+        if why:
+            raise pr_auto_merge.eph.Refused(f"non-author exact-head review job is unproved: {why}")
         # The controller has this attended report; signer registration must not
         # strand an approval. Existing vetoes still pass through the merge gate.
         verdict = {**verdict, "approved": True}
@@ -5490,9 +5541,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     landing = _state
                     summary += "\n\n" + receipt
                     problem = ""  # Signature diagnostics above are advisory after admission.
+                    outcome = {"state": _state, "head": a.head, "receipt": str(receipt)[:600]}
                 except Exception as error:  # reporting and teardown remain mandatory
                     problem = "auto-merge unproved (" + type(error).__name__ + "): " + str(error)[:240]
                     summary += "\n\n" + problem
+                    outcome = {"state": "unproved", "head": a.head, "error": problem}
+                _spawn_record_landing(a.root, me, outcome)
             if job.get("job") == "review" and a.verdict in ("approve", "request-changes", "reject"):
                 _spawn_code_change_review(a, job, a.verdict, a.head, landing, summary)
             rec, problems = _spawn_end(a, me, a.verdict, summary, "report",
@@ -6134,6 +6188,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             if workflow is not None and head != req.head:
                 raise eph.Refused('workflow focus head moved during admission')
             rec['head'] = head
+        elif (eph.attended_review(rec) and rec.get("forge") != "forgejo"
+                and rec.get("pr") and not rec.get("head")):
+            rec['head'], rec['head_pin'] = _spawn_pin_review_head(rec)
         if policy.task_publish_first and not no_pr:
             # --no-pr also refuses resuming a previous job's published PR.
             from .task_checkpoint import resume

@@ -31,7 +31,13 @@ report; they do not gate this handoff. The author agent must still be proved,
 and exact-head checks, standing change requests, outside-contributor exclusion,
 hold labels and GitHub admission requirements still apply. Both head and base
 repositories must match the review job repository; a fork cannot use this
-attended approval handoff. A valid current-head
+attended approval handoff. The exact head is the one the review job was
+launched on: a review spawned without `--head` pins the open PR's head at
+launch (`head_pin` in the job record says whether that read succeeded), and an
+unpinned review cannot arm. A refusal names the missing proof, for example
+`the PR has no recorded author agent`, and the report keeps the outcome in the
+job record's `landing` field even when the item comment cannot be posted.
+A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
@@ -1259,7 +1265,9 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   `tracked or staged change` or `untracked path outside st's kit`), never the
   path.
 - **Authorship.** `st repo pr --create` records `<PR> aegis:authoredByAgent
-  "<agent>"` so chaski and the gate can tell author from reviewer.
+  "<agent>"` so chaski and the gate can tell author from reviewer. When a task
+  job's DONE ending opens its PR, the controller records the same fact for that
+  job and notes the result as `authorship` in the job's `end_publication`.
 
 The signer is st on the host, not the agent: ephemeral agents get a new name
 per spawn, so no human could register theirs. Key custody is quipu's v1
