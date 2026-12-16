@@ -382,12 +382,14 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
     monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    comments = []
+
     def publish():
         if ending:
-            # Non-DONE endings keep the WIP draft; the DONE rows finalize it.
             verdict = 'done' if done else 'blocked'
             result, _ = eph.finish(root, rec['name'], verdict, SUMMARY if done else '', 'report',
-                                   persist_event=lambda *a: None, comment=lambda *a: None,
+                                   persist_event=lambda *a: None, comment=lambda *a: comments.append(a),
+                                   create_evidence=lambda *a: 'run-1',
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == verdict
             if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
@@ -411,10 +413,15 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         if ending:
             result = publish()
             outcome = result['end_publication']
+            assert len(comments) == 1 and comments[0][0] == item
+            body = comments[0][1]
             if refused:
+                assert 'Checkpoint:' not in body
                 assert outcome['state'] == 'unpublished', outcome
                 assert checkpoint.preserve(root, result, api=None) == ''
             else:
+                assert f'Checkpoint: {branch}. SHA: {head}.' in body
+                assert 'PR:' not in body
                 assert outcome == {'state': 'pushed', 'head': head, 'branch': branch}, outcome
                 assert 'pr' not in result or not result['pr']
         elif refused:
@@ -905,6 +912,8 @@ def test_refused_ending_names_the_focused_push_and_respawn_resumes_it(source, mo
     assert remote_head == a
     ended = eph.read(root, rec['name'])
     ended['result'] = {'verdict': 'blocked'}
+    from shantytown import job_evidence
+    assert f"Checkpoint: wt/{rec['name']}. SHA: {a}." in job_evidence.summary(ended, 'run-1')
     eph.write(root, ended)
     new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
            'branch_checkpoint': None, 'end_publication': None}
