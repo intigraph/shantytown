@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -70,25 +71,43 @@ class Handoffs:
                     target=target, action=action[1].lower(), since=now,
                     reference=reference, **bindings(body)))
 
-    def sweep(self, agents, states, active, jobs, deliver, *, now=None):
+    def sweep(self, agents, states, active, jobs, deliver, *, retire=None, now=None):
         """Armed by the normal tend sweep; delivery never enters the stop stream."""
         now = time.time() if now is None else now
         admins = [a.name for a in agents if a.role == 'administrator']
         rows = []
+        live = set()
         with self.state() as data:
+            # Earlier ledgers grouped deliveries by idle start time. Keep
+            # the current episode's retry keys intact across the upgrade.
+            for old in list(data['sent']):
+                name, ident, kind = json.loads(old)
+                if kind == 'idle':
+                    continue
+                recipients = data['sent'].pop(old)
+                if kind == data['idle'].get(name):
+                    for receipt in recipients.values():
+                        if 'pending' in receipt:
+                            receipt['pending']['legacy_group'] = old
+                    data['sent'][json.dumps([name, ident, 'idle'])] = recipients
             for card in agents:
                 state = states.get(card.name)
                 if state is None or state.state not in ('idle', 'saturated'):
                     data['idle'].pop(card.name, None)
                     continue
                 since = data['idle'].setdefault(card.name, now)
-                if now - since < 900:
-                    continue
                 for item in active:
                     if item.get('assignee') != card.name or item.get('status') != 'in_progress':
                         continue
                     if any(j.get('item') == item['id'] or j.get('requester') == card.name
                            or j.get('spawned_by') == card.name for j in jobs):
+                        continue
+                    key = json.dumps([card.name, item['id'], 'idle'])
+                    recipients = set(admins + ([card.reports_to] if card.reports_to else []))
+                    if now - since < 900:
+                        # After a pane-read gap, restart the clock without
+                        # retiring or duplicating a still-unresolved notice.
+                        live.update((key, recipient) for recipient in recipients)
                         continue
                     pending = [r for r in data['pending'].values()
                                if r['item'] == item['id'] and r['requester'] == card.name]
@@ -104,12 +123,12 @@ class Handoffs:
                         body += remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
                     else:
                         body += ', no open handoff and no live job'
-                    key = json.dumps([card.name, item['id'], since])
                     sent = data['sent'].setdefault(key, {})
-                    for recipient in sorted(set(admins + ([card.reports_to] if card.reports_to else []))):
+                    for recipient in sorted(recipients):
+                        live.add((key, recipient))
                         receipt = sent.setdefault(recipient, {})
-                        previous = receipt.get('at')
-                        if previous is not None and now - previous < 3600:
+                        receipt.update(body=body, last_seen=now, ticks=receipt.get('ticks', 0) + 1)
+                        if 'at' in receipt and 'pending' not in receipt:
                             continue
                         # Persist the exact payload before sending: an ambiguous
                         # delivery must retry the same receipt, even as age grows.
@@ -118,23 +137,75 @@ class Handoffs:
                             'body': body, 'key': scoped})
                         write_json_atomic(self.path, data)
                         try:
-                            deliver(recipient, pending_notice['body'], pending_notice['key'])
+                            message = deliver(recipient, pending_notice['body'], pending_notice['key'])
                         except RuntimeError as error:
                             # Legacy fan-out reused one global key. Only an explicit
                             # binding conflict proves this envelope did not land.
                             # Timeouts and other unknown outcomes keep the old key.
-                            if (not pending_notice['key'].startswith(key + ':')
+                            group = pending_notice.get('legacy_group', key)
+                            if (not pending_notice['key'].startswith(group + ':')
                                     or str(error) != 'sd msg send failed: CONFLICT: delivery key '
                                                      'is already bound to a different message'):
                                 raise
                             pending_notice['key'] = scoped
                             write_json_atomic(self.path, data)
-                            deliver(recipient, pending_notice['body'], scoped)
+                            message = deliver(recipient, pending_notice['body'], scoped)
+                        if message is not None:
+                            receipt['id'] = message.id
+                            receipt['original'] = pending_notice['body']
                         receipt['at'] = now
                         receipt.pop('pending')
                         write_json_atomic(self.path, data)
                         rows.append((recipient, pending_notice['body']))
+            for key, recipients in list(data['sent'].items()):
+                for recipient, receipt in list(recipients.items()):
+                    if (key, recipient) in live:
+                        continue
+                    name, ident, _ = json.loads(key)
+                    if name not in states and any(
+                            i.get('assignee') == name and i.get('id') == ident
+                            and i.get('status') == 'in_progress' for i in active):
+                        # An unreadable pane cannot prove recovery.
+                        continue
+                    if 'pending' in receipt:
+                        if retire is None:
+                            continue
+                        # Resolve a lost acknowledgment with the exact original
+                        # key so a landed notice cannot outlive the stall.
+                        notice = receipt['pending']
+                        message = deliver(recipient, notice['body'], notice['key'])
+                        receipt.update(id=message.id, original=notice['body'])
+                        del receipt['pending']
+                    if 'id' in receipt:
+                        if retire is None:
+                            continue
+                        retire(recipient, receipt['id'], receipt['original'])
+                    del recipients[recipient]
+                if not recipients:
+                    del data['sent'][key]
         return rows
+
+    def current_messages(self, messages):
+        """Project the mutable notice onto its immutable delivery receipt."""
+        if not any((m.body or '').startswith('STALL: ') for m in messages):
+            return messages
+        try:
+            data = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return messages
+        updates = {}
+        for recipients in data['sent'].values():
+            for recipient, receipt in recipients.items():
+                if 'id' not in receipt:
+                    continue
+                at = datetime.fromtimestamp(receipt['last_seen'], timezone.utc)
+                updates[recipient, receipt['id'], receipt['original']] = (
+                    f"{receipt['body']} [last seen {at:%Y-%m-%d %H:%M:%SZ}, ticks {receipt['ticks']}]")
+        result = []
+        for message in messages:
+            body = updates.get((message.to, message.id, message.body))
+            result.append(replace(message, body=body) if body else message)
+        return result
 
 
 def remedy(row, item):
@@ -164,23 +235,36 @@ def observe(root, tracker, actor, body, **kwargs):
 
 
 def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
-    from . import ephemeral
+    from . import ephemeral, inbox_count_cache
     from .notify import agent_states
     projection = getattr(tracker, 'active_rows', None)
     answer = projection([a.name for a in agents]) if callable(projection) else None
     active = answer.exact() if answer is not None else fallback_active()
     box = None
 
-    def deliver(recipient, body, key):
+    def mailbox():
         nonlocal box
-        import hashlib
         if box is None:
             box = inbox()
+        return box
+
+    def retire(recipient, ident, original):
+        message = mailbox().get_message(recipient, ident)
+        if (message is None or message.id != ident or message.to != recipient
+                or message.body != original):
+            raise RuntimeError('stall receipt binding UNKNOWN')
+        mailbox().mark_read(recipient, [ident])
+        inbox_count_cache.invalidate(recipient)
+
+    def deliver(recipient, body, key):
+        import hashlib
         key = 'action-stall:' + hashlib.sha256(key.encode()).hexdigest()
-        box.deliver_once(recipient, body, key, frm='st fleet tend')
+        message = mailbox().deliver_once(recipient, body, key, frm='st fleet tend')
+        inbox_count_cache.invalidate(recipient)
+        return message
 
     return Handoffs(root).sweep(agents, agent_states(agents, panes, runtime),
-                                active, ephemeral.live(root), deliver)
+                                active, ephemeral.live(root), deliver, retire=retire)
 
 
 def bindings(body):

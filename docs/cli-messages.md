@@ -368,7 +368,9 @@ closes. Undated messages sort after dated messages in both views; ties use stabl
 message IDs. Explicit `--read-id` selection still reads only those receipts.
 
 The membership count and selected metadata are separate observations, not an
-atomic snapshot; concurrent changes can require retrying a read. Unsupported
+atomic snapshot. If the same store advances during a standalone counted
+message-graph read, the reader discards the page and retries once within the
+same bounds. A second change leaves the count UNKNOWN. Unsupported
 owner statuses, duplicate receipts across graphs, legacy format uncertainty and
 transport failures remain UNKNOWN. These bounds never authorize bulk draining
 an operator’s inbox; reading and acknowledging stay separate actions.
