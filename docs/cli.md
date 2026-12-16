@@ -114,6 +114,9 @@ st agent                      one agent
   memory <agent> <capabilities|inspect|read|query|export|commit|deliver|stage|sync>
                               explicit versioned memory transport; no native root replacement
   history <agent>             captured transcripts, and whether the source survives
+  failure <agent>             a StopFailure hold and its record. --clear --reason TEXT
+                              retires it with a receipt (administrator or operator,
+                              never the held agent); delivery resumes next tend pass.
   remote {list|pair <agent>}  discover existing Codex servers or request a manual pairing code
   stats [agent] [--files]     files/skills plus provider tokens and cache dimensions
   stats --graph               graph-context adoption: what share of dispatches carried a
@@ -521,7 +524,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-three. Eight verbs at the top level and forty-five grouped commands under five groups
+Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -804,6 +807,28 @@ patrols on harness session crons that died with the session. A job file is
 evaluated by the tend pass, so it inherits the root, the journal and the crash
 isolation. It is a command and not a tend flag for dream's reason: "what runs,
 when, and did it work" has to be readable without running supervision.
+
+The fifty-fourth is **failure**: the reviewed end of a StopFailure hold. A
+safeguard-blocked record suppresses every wake, escalation and tend delivery to
+the held agent until someone reviews it, and the reviewer is the administrator.
+When the administrator itself was held, nothing could clear the record but a
+hand `mv`, and its stop events and alerts went silent for 33 hours. `st agent
+failure <agent>` shows the record; `--clear --reason TEXT` moves it to
+`stop-failures.retired/` with a receipt inside it and a line in
+`receipts.jsonl`. The administrator or the operator may clear a hold; the held
+agent and ephemeral jobs may not. Three more rules close the same silence:
+
+- `st fleet tend` pages the operator (a durable inbox message to
+  `SHANTY_OPERATOR`, else the first `[inbox] operators` name) on the first pass
+  that sees the administrator held, and about any other agent held for 30
+  minutes. It re-pages every 30 minutes until the hold ends. With no operator
+  declared, the pass says the page is UNKNOWN on stderr.
+- A fresh conversation in the held launch (a new `session_id` on a clean Stop,
+  as after `/clear`) or three clean Stops downgrade the hold to the alert
+  `safeguard-recovered`. An alert holds no delivery, and the next stop event
+  carries the note. The record stays until someone clears it.
+- The safeguard sweep is mandatory in every tend pass, so the sweep budget
+  cannot defer a page.
 
 The binary is **`st`**, not `shanty`: `shanty` is Stiwi's own tmux command and ours would shadow it
 on PATH. This doc said `shanty` in all 29 of its examples long after the entry point was `st`, so
