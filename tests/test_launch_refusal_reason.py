@@ -208,8 +208,23 @@ def bare_refusals(source: str) -> list[int]:
             and n.value.id == "REFUSED"]
 
 
-def test_no_refusal_in_launch_admitted_skips_the_recorder():
-    assert bare_refusals(inspect.getsource(cli._launch_admitted)) == []
+@pytest.mark.parametrize("fn", [cli._launch, cli._launch_locked, cli._launch_admitted])
+def test_no_launch_refusal_skips_the_recorder(fn):
+    assert bare_refusals(inspect.getsource(fn)) == []
+
+
+def test_early_launch_refusals(launch, monkeypatch):
+    from shantytown.stranded_work import StrandedWork
+    args = launch.args
+    card = SimpleNamespace(name="example")
+    assert cli._launch(args, None, None, None) == cli.REFUSED
+    assert "card unavailable" in args._startup_failure
+    monkeypatch.setattr(StrandedWork, "unresolved_release", lambda *a: True)
+    assert cli._launch_locked(args, card, None, None) == cli.REFUSED
+    assert "stopped-owner" in args._startup_failure
+    monkeypatch.setattr(cli.config, "load_or_default", lambda root: (None, "bad config"))
+    assert cli._launch_locked(args, card, None, None, dry_run=True) == cli.REFUSED
+    assert args._startup_failure == "bad config"
 
 
 def test_helpers_that_return_refusals_record_them():

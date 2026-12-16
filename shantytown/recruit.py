@@ -61,6 +61,7 @@ class State:
     #: Items whose newest finished task job reported done (or merged).
     done: frozenset = frozenset()
     max_priority: int | None = None
+    review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
 
 
@@ -124,6 +125,8 @@ def skip_reason(row, state: State) -> str | None:
     item = row.get("id")
     if item in state.claimed:
         return "claimed"
+    if item in state.review_capped:
+        return "review-capped"
     if item in state.cooling:
         return "cooling"
     if item in state.blocked_reports:
@@ -375,7 +378,10 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # changes by including them.
     items = {r.get("id") for r in rows} - {None}
     recs = eph.records(root, include_archive=True, where=lambda row: (
-        row.get("job") == "task" and row.get("item") in items))
+        row.get("job") in ("task", "review") and row.get("item") in items))
+    from . import pr_events as pe
+    history = pe.change_requests(recs)
+    capped = frozenset(i for i in items if pe.change_rounds(history, i) >= pe.MAX_REVIEW_ROUNDS)
     queued, drops = eph.tickets(root), eph.dropped(root, now)
     held, cool = claimed(root, recs, queued), cooling(root, now, recs, drops)
     done, blocked = _latest_reports(recs)
@@ -392,7 +398,7 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
-                 blocked_reports=blocked)
+                 blocked_reports=blocked, review_capped=capped)
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), forgejo=frozenset(),

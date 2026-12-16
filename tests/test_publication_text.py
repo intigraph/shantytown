@@ -1127,3 +1127,46 @@ def test_bare_python_checksum_assertion_under_tests():
     line = "                         '" + 'a' * 64 + "')"
     guard.commits(_added('tests/test_pins.py', line), 'b' * 40, 'a' * 40,
                   item_exists=lambda _: False)
+
+
+def test_commit_lint_is_worktree_scoped_and_reads_the_index(tmp_path, publication_policy, monkeypatch):
+    from shantytown import job_commit
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.org")):
+        assert git("-C", shared, "config", key, value).returncode == 0
+    assert git("-C", shared, "commit", "--allow-empty", "-m", "base").returncode == 0
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    assert job_commit.install(job, public=True) == "installed"
+    assert job_commit.install(job, public=True) == "installed"
+
+    def commit(ws, message):
+        return git("-C", ws, "commit", "--allow-empty", "-m", message)
+
+    private = "node.example.test"
+    assert commit(shared, private).returncode == 0
+    result = commit(job, private)
+    assert result.returncode and "internal-host" in result.stderr and private not in result.stderr
+    source = job / "source"
+    source.write_text("# " + private + "\n")
+    assert git("-C", job, "add", "source").returncode == 0
+    source.write_text("clean\n")
+    result = commit(job, "fix: repair")
+    assert result.returncode and "internal-host" in result.stderr and private not in result.stderr
+    assert git("-C", job, "add", "source").returncode == 0
+    result = commit(job, "fix: repair")
+    assert result.returncode == 0, result.stderr
+
+
+def test_foreign_commit_hook_is_preserved(tmp_path):
+    from shantytown import job_commit
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    assert git("-C", shared, "-c", "user.name=Example", "-c", "user.email=test@example.org",
+               "commit", "--allow-empty", "-m", "base").returncode == 0
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    hook = shared / ".git/hooks/commit-msg"
+    hook.write_text("foreign")
+    assert "preserved" in job_commit.install(job, public=True)
+    assert hook.read_text() == "foreign"

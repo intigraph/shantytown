@@ -558,3 +558,31 @@ def test_profile_claim_and_progress_with_readonly_controller_state(tmp_path, mon
     body.write_text('sandbox progress verified')
     assert work_item.command(Namespace(item=item.id, item_action='comment',
         dry_run=False, file=body), tracker)['comment'] == 'verified'
+
+
+def test_teardown_removes_only_owned_rules(tmp_path, monkeypatch):
+    from shantytown import codex_daemon
+    monkeypatch.setattr(codex_daemon, "runtime_home", lambda name: tmp_path)
+    path = eph.write_codex_job_rules(REC, tmp_path, unattended=False)
+    rec = dict(REC, codex_rules=str(path))
+    monkeypatch.setattr(eph, "_try_remove_workspace", lambda *a, **kw: "absent")
+    out = eph._teardown_io(tmp_path, rec["name"], rec, git=None)
+    assert out["codex_rules_teardown"] == "removed"
+    assert not path.exists()
+    eph.write_codex_job_rules(dict(REC, pr=76), tmp_path, unattended=False)
+    assert eph.remove_codex_job_rules(rec).startswith("retained")
+    assert path.exists()
+    path.rename(tmp_path / "other")
+    path.symlink_to(tmp_path / "other")
+    assert eph.remove_codex_job_rules(rec).startswith("retained")
+    assert path.is_symlink()
+
+
+def test_new_pr_does_not_strand_the_original_task_rules(tmp_path, monkeypatch):
+    from shantytown import codex_daemon
+    monkeypatch.setattr(codex_daemon, "runtime_home", lambda name: tmp_path)
+    rec = dict(REC, job="task", pr=None)
+    path = eph.write_codex_job_rules(rec, tmp_path, unattended=False)
+    rec.update(codex_rules=str(path), codex_rules_sha256=eph.kit_settings_sha256(path), pr=75)
+    assert eph.remove_codex_job_rules(rec) == "removed"
+    assert not path.exists()

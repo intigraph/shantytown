@@ -715,6 +715,30 @@ def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str |
     return None
 
 
+def change_requests(records):
+    """Index completed reviews by item and forge PR, including hand reviews."""
+    history = {}
+    for rec in records:
+        result = rec.get("result")
+        if (rec.get("job") != "review" or not isinstance(result, dict)
+                or result.get("verdict") != "request-changes"):
+            continue
+        if rec.get("item"):
+            history.setdefault(rec["item"], []).append(rec)
+        if rec.get("repo") and rec.get("pr"):
+            history.setdefault(scope(rec), []).append(rec)
+    return history
+
+
+def change_rounds(history, item, target=None):
+    # Replaying a report for one head is not another round. Keep all summaries
+    # independently so two reviewers of that head can both inform the repair.
+    def count(rows):
+        return len({(r.get("forge") or "github", r.get("repo"), r.get("pr"),
+                     r.get("head") or r["name"]) for r in rows})
+    return max(count(history.get(item, ())), count(history.get(target, ())))
+
+
 def review_rounds(root) -> dict[tuple[str, int], set[str]]:
     """(repo, pr) -> the heads the drain admitted a review for. One round per
     head: re-admitting the same head (a crash replay) is not a new round. Only

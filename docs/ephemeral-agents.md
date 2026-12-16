@@ -871,9 +871,13 @@ before any retry.
   failed escalation stays pending and retries on the next drain without spawning.
   Settlement follows durable escalation; retries use the same notification key. A
   capped PR does not land by itself; a human reviews, fixes or merges it. A
-  merge event for an approved head is never capped. Only drain-admitted reviews
-  count, so a review spawned by hand is not a round, and re-admitting the same
-  head is not a new round either.
+  merge event for an approved head is never capped. The drain counts each admitted head once.
+  A separate limit stops automatic reviews and repairs after three distinct
+  heads receive REQUEST-CHANGES on the item or forge PR. This includes manual
+  review results and archived jobs. The pool skips capped items and queued
+  jobs recheck the limit at admission. The result goes to the lead with the
+  administrator as fallback. A manual repair remains available and receives
+  the prior review summaries for the PR as untrusted data.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug. `--dry-run` prints the spawns and settles nothing.
 
@@ -2207,6 +2211,19 @@ prove complete green before execution and read back the merge and exact-main
 CI. The handoff includes `--expected-head` with the job's pin; require the native
 helper version that implements this option. This remains a handoff rather than
 an automatic merge. Operator holds and deployment safeguards still apply.
+
+### Commit checks in source worktrees
+
+For attended source jobs in linked Git worktrees, the launcher installs a
+`commit-msg` hook in the standard hooks directory. Only marked job gitdirs
+activate it. The hook checks the commit message and staged additions with
+the publication scanner. Correct flagged text and commit again. A custom
+hooks path or an existing foreign hook is preserved and the launcher reports
+the missing early check. Publication independently checks the committed range.
+
+Teardown removes the attended Codex rules file only when its recorded location
+and contents still match the job. A changed file or symlink is retained and
+the cleanup outcome is recorded in the ledger.
 
 ### Publishing an existing-PR task repair
 
