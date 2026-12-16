@@ -1755,6 +1755,24 @@ def write_codex_job_rules(rec: dict, home: Path, *, unattended: bool) -> Path | 
     return path
 
 
+def remove_codex_job_rules(rec: dict) -> str:
+    """A recycled name must not inherit permissions for the previous job."""
+    from .codex_daemon import runtime_home
+    try:
+        home = runtime_home(rec["name"])
+        path = home / "rules" / CODEX_RULES_FILE
+        if (str(path) != rec["codex_rules"] or home.is_symlink()
+                or path.parent.is_symlink() or path.is_symlink()):
+            return "retained: unexpected rules path"
+        expected = codex_job_rules(rec, unattended=False)
+        if not expected or not path.is_file() or path.read_bytes() != expected.encode():
+            return "retained: missing or changed rules"
+        path.unlink()
+        return "removed"
+    except (OSError, ValueError) as error:
+        return "cleanup unknown: " + type(error).__name__
+
+
 def attended_review(rec: dict) -> bool:
     """A review that runs on the attended allowlist: st posts its comment."""
     return (rec.get("job") == "review" and not rec.get("uid_binding")
@@ -4608,6 +4626,8 @@ def _teardown_lock(root, name: str):
 def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     """Remove a frozen job's destinations. Runs WITHOUT the ledger lock."""
     out = {"workspace_teardown": _try_remove_workspace(rec, root, git=git)}
+    if rec.get("codex_rules"):
+        out["codex_rules_teardown"] = remove_codex_job_rules(rec)
     if rec.get("codex_trust_config"):
         out["codex_trust_teardown"] = untrust_codex_workspace(rec)
     results = []

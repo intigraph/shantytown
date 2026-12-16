@@ -3198,11 +3198,10 @@ def _refuse_gaming(a, status) -> int:
     The remedy is indented under the refusal, the way `st agent harness` already prints
     one, so the two read as a single answer instead of a rule and a shrug.
     """
-    print(f"  refused: {status.refusal}", file=sys.stderr)
+    rc = _launch_refused(a, status.refusal)
     for line in status.override_lines(getattr(a, "invocation", "")):
         print(f"           {line}", file=sys.stderr)
-    a._startup_failure = _bounded_cause(status.refusal, _LAUNCH_REFUSAL_LEDGER_MAX)
-    return REFUSED
+    return rc
 
 
 def _bounded_cause(exc: BaseException | str, limit: int = 400) -> str:
@@ -6310,6 +6309,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
                                               unattended=unattended)
             rec["codex_rules"] = str(rules) if rules else None
+            if rules:
+                save_launch()  # Sandbox provisioning can fail before the next ledger write.
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None
@@ -6402,11 +6403,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if _spawn_governor_refusal(a, probe) != '':
                     raise eph.Refused('controller governor did not admit the review')
             except Exception as error:
-                _spawn_end(a, rec['name'], 'failed', 'controller final launch refused',
+                rc = _launch_refused(a, f"controller launch recheck failed ({type(error).__name__})")
+                _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
-                print('  refused: controller launch recheck failed (' +
-                      type(error).__name__ + ')', file=sys.stderr)
-                return REFUSED
+                return rc
         rc = _launch(a, card, panes, _runtime(a, panes))
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         if rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -6428,7 +6428,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).
-            why = getattr(a, "_startup_failure", "") or "see the spawner's stderr"
+            why = getattr(a, "_startup_failure", "") or "UNKNOWN: launcher returned no cause"
             _spawn_end(a, rec["name"], "failed", f"launch refused ({why})",
                        "launch refused", detached=False)
             return REFUSED
@@ -8588,7 +8588,7 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
     if gaming.held and not _administrator_launch(a, card) and not _despite_hold(a):
         return _refuse_gaming(a, gaming)
     if card is None:
-        return REFUSED
+        return _launch_refused(a, "launch card unavailable")
     if dry_run:
         return _launch_locked(a, card, panes, runtime, dry_run=True,
             window_restore=window_restore, reuse_session=reuse_session)
@@ -8608,14 +8608,12 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
         except (OSError, ValueError, TypeError, AttributeError):
             pending = True
         if pending:
-            print('  refused: stopped-owner release outcome UNKNOWN; reconcile its '
-                  'retained revision/marker before launching this owner', file=sys.stderr)
-            return REFUSED
+            return _launch_refused(a, 'stopped-owner release outcome UNKNOWN; reconcile its '
+                                   'retained revision/marker before launching this owner')
     from . import fleet_governor as fg
     cfg, err = config.load_or_default(Path(a.root))
     if err:
-        print('  refused: ' + str(err), file=sys.stderr)
-        return REFUSED
+        return _launch_refused(a, err)
     if getattr(a, '_cycle_admission_locked', False):
         return _launch_admitted(a, card, panes, runtime, dry_run=dry_run,
                                 window_restore=window_restore,
