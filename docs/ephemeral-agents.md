@@ -2741,6 +2741,30 @@ publish capability, broader job scope or exemption from downstream guards.
 An operator repairing the readiness check itself can therefore record that slice
 without silently disabling the publication or credential policy.
 
+### Already-landed items
+
+A fresh task spawn, a queue drain of a task ticket and an enqueue all refuse when
+the item's newest finished task job reported `done` by its own report and
+published nothing: no verified publication, no branch checkpoint and an end
+publication of `no-work`. That job checked the item and found nothing to change,
+and the next job almost always finds the same: in the ledger to 2026-12-16 the run
+after such a report again reported already landed or no change in 11 of 12 cases.
+A retry is not checked; it names its job deliberately.
+
+A crew comment on the item after that report lifts the hold, as it does for a
+blocked report: it is a new instruction. An unreadable comment history lifts
+nothing. `--despite-landed REASON` overrides; the reason is recorded in the job's
+`preflight_overrides`, and queued tickets keep it. The refusal quotes the report's
+first line and says whether the commits it cites are ancestors of
+`origin/HEAD` in the shared checkout, or that this is UNKNOWN.
+
+Two weaker signals were measured and are deliberately not refusals. A commit on the
+default branch naming the item was followed by real work in 71 of 82 runs, and a
+merged PR from an earlier job on the item in about 16 of 20, because many items
+land in several slices. The check does not close the item either: a read-only job
+can report `done` on an item whose acceptance must stay open, and the Seeds close
+path verifies its own reason. Closing stays with the lead the refusal names.
+
 ### Measuring refusal reduction
 
 Compare the first natural verdict cohort after installation with the recorded

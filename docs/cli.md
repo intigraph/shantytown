@@ -1031,8 +1031,8 @@ request rates or the one-hour acceptance target.
 
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
-`--despite-credential`, `--despite-publication`, `--despite-governor`, and
-`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+`--despite-credential`, `--despite-publication`, `--despite-governor`,
+`--despite-red-base` and `--despite-landed`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
 
