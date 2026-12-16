@@ -197,8 +197,10 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             failing = ('checks UNKNOWN' if names is None else
                        ', '.join(bounded(n, 40) for n in names[:5])
                        + (f' +{len(names) - 5}' if len(names) > 5 else ''))
-            matched = [j for j in jobs if (j.get('repo'), j.get('pr'), j.get('head'),
-                       j.get('job'), j.get('forge', 'github')) ==
+            # A manual job can share the head while this event is still queued.
+            matched = [j for j in jobs if j.get('request_id') == eid
+                       and (j.get('repo'), j.get('pr'), j.get('head'),
+                            j.get('job'), j.get('forge', 'github')) ==
                        (ev['repo'], ev['pr'], ev['head'], ev['job'], ev.get('forge', 'github'))]
             if matched and outcome.get('outcome') == 'admitted':
                 job = matched[-1]['name']

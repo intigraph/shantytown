@@ -767,7 +767,8 @@ PR head on the same forge. A new head can trigger another notice. Each notice
 is keyed by event ID. A failed delivery is recorded and
 retried once on the next drain. Notices include up to five failing check names,
 the spawn outcome and a short event identifier. If admission succeeded but no job
-name is available yet, the notice says `admitted (name UNKNOWN)`. An unavailable status read says
+record matches the event ID yet, the notice says `admitted (name UNKNOWN)`.
+An unavailable status read says
 `checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
 `SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
 

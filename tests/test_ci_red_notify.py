@@ -136,7 +136,7 @@ def test_successful_retry_stops(harness):
 def test_spawn_outcome_does_not_silence_red(harness, outcome):
     root, ev, _, options, notices, _ = harness
     pe.settle(root, ev, outcome, 2, 'review cap')
-    options['jobs'] = [dict(name='eph-task-123abc', reports_to='lead',
+    options['jobs'] = [dict(name='eph-task-123abc', reports_to='lead', request_id=ev['event_id'],
                             repo=ev['repo'], pr=7, head=HEAD, job='task', forge='forgejo')]
     run(harness)
     assert ('job eph-task-123abc' if outcome == 'admitted' else 'refused: review cap') in notices[0][1]
@@ -227,6 +227,18 @@ def test_notice_waits_for_outcome_and_uses_resolved_item(harness, state):
     assert '| job refused: pool capped |' in notices[0][1]
 
 
+@pytest.mark.parametrize('launched', [True, False])
+def test_admission_ignores_unrelated_jobs_on_the_same_head(harness, launched):
+    root, ev, _, options, notices, _ = harness
+    pe.settle(root, ev, 'admitted', 2, 'ci-red')
+    if launched:
+        options['jobs'].append(dict(ev, name='eph-task-111aaa', request_id=ev['event_id']))
+    options['jobs'].append(dict(ev, name='eph-task-999zzz', request_id=None))
+    run(harness)
+    expected = 'eph-task-111aaa' if launched else 'admitted (name UNKNOWN)'
+    assert f'| job {expected} |' in notices[0][1]
+
+
 def test_admission_without_job_record_is_not_a_refusal(harness):
     root, ev, _, _, notices, _ = harness
     pe.settle(root, ev, 'admitted', 2, 'ci-red')
@@ -303,7 +315,7 @@ def test_unsettled_triage_does_not_claim_the_task_notice(harness):
     triage = dict(task, job='triage', event_id=pe.event_id('org/project', 7, HEAD, 'triage'))
     pe.settle(root, triage, 'spawning', 2)
     pe.settle(root, task, 'admitted', 3)
-    options['jobs'] = [dict(task, name='eph-task-example')]
+    options['jobs'] = [dict(task, name='eph-task-example', request_id=task['event_id'])]
     run(harness, [triage, task])
     assert len(notices) == 1
     assert '| job eph-task-example |' in notices[0][1]
