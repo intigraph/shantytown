@@ -2959,8 +2959,10 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
    Read through `st agent spawn --read pr|pr-comments|review-comments|reviews`, `--read ci-runs --read-id <exact-full-PR-head-SHA>` for bounded run/job discovery, then `--read commit|ci-run|ci-log --read-id <id>`
    (inline review comments are `review-comments`); direct `gh api` is forbidden.
-2. Work ONLY in your own source worktree, already at the leased PR head. Fetch origin
-   and merge the current base branch into this branch to resolve conflicts; never rebase or force-push.
+2. Work ONLY in your own source worktree, already at the leased PR head. If the PR reads
+   mergeable, do not merge the base branch: it adds nothing the forge cannot merge itself.
+   Only when it conflicts, fetch origin and merge the current base branch into this branch
+   to resolve conflicts; never rebase or force-push.
    Resolve conflicted paths by editing them or with `git restore --ours --worktree -- <paths>`
    (or `--theirs`), then `git add` and commit the merge. Do not switch branches.
    Fix red checks and address standing change requests. Run focused tests before publishing.
@@ -3168,7 +3170,8 @@ def prompt(rec: dict) -> str:
                    "Work in this worktree on any branch except main. "
                    "The controller has already checked out that head before provisioning. "
                    "Do not switch or check out another head: head-move-needs-controller. "
-                   "You may fetch origin and merge the current base branch into this branch, "
+                   "If the PR reads mergeable, do not merge the base branch. Only when it "
+                   "conflicts, fetch origin and merge the current base branch into this branch, "
                    "resolve conflicts, and commit a descendant of the leased PR head. "
                    "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
                    "(or `--theirs`), then `git add` and commit; no branch switch is needed. "

@@ -1159,6 +1159,46 @@ def test_commit_lint_is_worktree_scoped_and_reads_the_index(tmp_path, publicatio
     assert result.returncode == 0, result.stderr
 
 
+def test_commit_lint_judges_a_merge_by_its_own_additions(tmp_path, publication_policy, monkeypatch):
+    from shantytown import job_commit
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.org")):
+        assert git("-C", shared, "config", key, value).returncode == 0
+    assert git("-C", shared, "commit", "--allow-empty", "-m", "base").returncode == 0
+    main = git("-C", shared, "branch", "--show-current").stdout.strip()
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    assert job_commit.install(job, public=True) == "installed"
+    (job / "own").write_text("clean\n")
+    assert git("-C", job, "add", "own").returncode == 0
+    assert git("-C", job, "commit", "-m", "fix: own work").returncode == 0
+
+    def upstream(name, text):
+        (shared / name).write_text(text)
+        assert git("-C", shared, "add", name).returncode == 0
+        assert git("-C", shared, "commit", "-m", "upstream").returncode == 0
+
+    private = "node.example.test"
+    # Main's history already carries the token: merging it forward adds nothing.
+    upstream("CHANGELOG.md", "intro\n* fixed on " + private + "\n")
+    result = git("-C", job, "merge", "--no-edit", main)
+    assert result.returncode == 0, result.stderr
+    assert git("-C", job, "rev-parse", "HEAD^2").returncode == 0
+
+    # A line the merge itself introduces is the job's own and still refuses.
+    upstream("CHANGELOG.md", "intro\n* fixed on " + private + "\n* more\n")
+    assert git("-C", job, "merge", "--no-commit", "--no-ff", main).returncode == 0
+    (job / "CHANGELOG.md").write_text("intro\n* fixed on " + private + "\n* more\nsee " + private + "\n")
+    assert git("-C", job, "add", "CHANGELOG.md").returncode == 0
+    result = git("-C", job, "commit", "--no-edit")
+    assert result.returncode and "internal-host at 1:5" in result.stderr and private not in result.stderr
+    (job / "CHANGELOG.md").write_text("intro\n* fixed on " + private + "\n* more\n")
+    assert git("-C", job, "add", "CHANGELOG.md").returncode == 0
+    result = git("-C", job, "commit", "--no-edit")
+    assert result.returncode == 0, result.stderr
+
+
 def test_foreign_commit_hook_is_preserved(tmp_path):
     from shantytown import job_commit
     shared, job = tmp_path / "shared", tmp_path / "job"
