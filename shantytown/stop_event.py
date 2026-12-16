@@ -386,9 +386,16 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
             if _ephemeral_bounds(root, me, _my_context_k(reg, panes, me)) == 'unproved':
                 return 1
         return 0
+    recovered = ""
     if root is not None:
-        from .stop_failure import clear_recovered
-        clear_recovered(root, me)
+        from .stop_failure import clear_recovered, state as failure_state
+        if failure_state(root, me) == "safeguard-blocked" and payload is None:
+            # The session_id tells a /cleared conversation from the blocked one.
+            from . import stop_outcome
+            payload = stop_outcome.read_payload()
+        recovered = clear_recovered(root, me, payload)
+        if recovered:
+            print(f"stop_event: {recovered}", file=sys.stderr)
     try:
         from .routing_identity import with_remote_lead
         reg = with_remote_lead(reg, me, root)
@@ -409,6 +416,8 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
         _plate_of(root, me) if root is not None else (None, "?", []))
     outcome = {"label": "unavailable"}
     detail = routing.detail or None
+    if recovered:
+        detail = f"{detail}; {recovered}" if detail else recovered
     if root is not None and item:
         from . import stop_outcome
         command = deployment_default(root, "SHANTY_STOP_JEV_COMMAND")

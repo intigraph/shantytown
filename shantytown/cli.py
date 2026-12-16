@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-five grouped commands: fifty-three, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-six grouped commands: fifty-four, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -6,6 +6,7 @@
             · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush|reclassify] · grant [show|assign|clear|stats|replay]
     agent → new · spawn [--ephemeral|--list|--stop|--retry|--report|--reap|--drain] · stop · harness · account · cycle [--self|--allow-loss] · advise [--related|--decision]
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
+            · failure <agent> [--clear --reason]
     fleet → start [--mode] · tend [--install|--status|--reauth|--target]
             · roles [--check|set|band|sync] · init · hold gaming [--clear|--status|--probe]
             · halt [--set --reason [--until|--resume-below]|--clear|--status]
@@ -36,6 +37,14 @@ The count is thirty-three LEAVES: the six verbs plus the twenty-seven grouped
 commands, i.e. everything that runs a handler. A group runs nothing and earns
 no slot; it is a namespace, and the discipline this file argues is about what
 gets a handler.
+
+`agent failure` earned the fifty-fourth slot (the operator 2026-12-16: "It doesn't seem
+like you're getting stop events or alerts. Please investigate and fix."). A safeguard
+StopFailure hold on the administrator suppressed every delivery to it for 33 hours: the
+hold waits for administrator review, nothing could clear it but a hand `mv`, and the
+administrator cannot review itself. It is a command and not a flag on `stop` or `input`
+because it is the reviewed WRITE that ends a safety hold, gated on who reviews and
+leaving a receipt; nothing else touches the stop-failure store.
 
 `work directive` earned the forty-ninth slot (aegis-za4f.20, the operator 2026-11-27: "Ya good
 idea! Do that for auto directives / St is the right place fkr it too"). st captures
@@ -2629,6 +2638,13 @@ def build_parser() -> argparse.ArgumentParser:
     from .memory_cli import configure as configure_memory
     configure_memory(leaf("memory", help="explicit crew file-memory transport; no native root replacement"))
 
+    fl = leaf("failure", help="review a StopFailure hold: show it, or --clear it with a receipt")
+    fl.add_argument("agent", help="whose StopFailure record")
+    fl.add_argument("--clear", action="store_true",
+                    help="retire the hold (administrator or operator, never the held agent)")
+    fl.add_argument("--reason", help="why the hold may end; required with --clear")
+    fl.add_argument("--json", action="store_true", help="print the record or receipt as JSON")
+
     cx = leaf("context", help="what code should I be looking at?")
     cx.add_argument("query", nargs="+")
     cx.add_argument("-b", "--budget", type=int, default=5)
@@ -3315,6 +3331,8 @@ def _run_command(a) -> int:
     if a.cmd == "memory":
         from .memory_cli import command
         return command(a)
+    if a.cmd == "failure":
+        return _cmd_failure(a)
     # Gate replacement operations before they stop a live session. The shared
     # launch seam remains guarded too for internal callers and restore paths.
     if a.cmd in {"new", "start", "cycle"} and not _despite_hold(a) and not _administrator_launch(a):
@@ -16541,6 +16559,7 @@ def _safeguard_reports(a, agents, rep, panes):
         return message.id
     from .stop_failure import state as failure_state, reconcile
     log = lambda text: print("  " + text, file=sys.stderr)
+    _page_operator_for_holds(a, rep.findings, administrator, log)
     primary, fallback = [], []
     for finding in rep.findings:
         if (finding.verdict == SAFEGUARD_BLOCKED
@@ -16550,6 +16569,108 @@ def _safeguard_reports(a, agents, rep, panes):
         else:
             fallback.append(finding)
     return primary + safeguard.report(a.root, fallback, agents, panes, _plate(a), deliver, log)
+
+
+def _failure_reviewer(a, held: str) -> tuple[str | None, str]:
+    """Who may end a safety hold: the administrator or the operator, never the
+    held agent itself and never a job. Returns (reviewer, refusal)."""
+    from .tier import find_administrator
+    if (job := _enclosing_job(a)):
+        return None, f"this process runs inside ephemeral job {job}"
+    caller = (_me(a) or "").strip()
+    if not caller:
+        # A shell with no crew identity is the operator's own terminal.
+        operator = _deployment_default(a, "SHANTY_OPERATOR") or ""
+        return f"operator:{operator}" if operator else "operator", ""
+    if caller == held:
+        return None, (f"{held} cannot review its own hold; the administrator or "
+                      "the operator clears it")
+    if caller in _operator_names(a):
+        return f"operator:{caller}", ""
+    try:
+        card = _registry(a).get(caller)
+    except LookupError:
+        return None, f"{caller} is neither a crew card nor a declared operator"
+    if card.role == "administrator" or caller == find_administrator(_registry(a)):
+        return caller, ""
+    return None, f"{caller} is a {card.role}; only the administrator or the operator clears a hold"
+
+
+def _cmd_failure(a) -> int:
+    """st agent failure <agent> [--clear --reason TEXT] — the reviewed end of a
+    StopFailure hold. Before this, the only way out was a hand `mv` of the
+    record, and the administrator's own hold had no reviewer at all."""
+    from . import stop_failure
+    path = stop_failure._path(a.root, a.agent)
+    if not a.clear:
+        verdict = stop_failure.state(a.root, a.agent)
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            record = None
+        except (OSError, ValueError) as e:
+            record = {"unreadable": f"{type(e).__name__}: {e}"}
+        if a.json:
+            print(json.dumps({"agent": a.agent, "state": verdict, "record": record}, sort_keys=True))
+        elif record is None:
+            print(f"{a.agent}: no StopFailure record")
+        else:
+            held = "holds every delivery" if verdict == "safeguard-blocked" else "holds nothing"
+            print(f"{a.agent}: {verdict or 'retired by relaunch'} ({held}); "
+                  f"requests={','.join(record.get('requests', [])) or 'UNKNOWN'}; record {path}")
+        return OK
+    if not (a.reason or "").strip():
+        print("  refused: --clear needs --reason", file=sys.stderr)
+        return REFUSED
+    reviewer, refusal = _failure_reviewer(a, a.agent)
+    if refusal:
+        print(f"  refused: {refusal}", file=sys.stderr)
+        return REFUSED
+    try:
+        receipt = stop_failure.clear(a.root, a.agent, reason=a.reason, by=reviewer)
+    except LookupError as e:
+        print(f"  {e}; nothing to clear", file=sys.stderr)
+        return REFUSED
+    if a.json:
+        print(json.dumps(receipt, sort_keys=True))
+    else:
+        print(f"cleared {receipt['verdict']} on {a.agent} by {reviewer} at "
+              f"{receipt['cleared_at']}: {receipt['reason']}")
+        print(f"  receipt: {receipt['record']} (and receipts.jsonl beside it); "
+              "deliveries resume on the next tend pass")
+    return OK
+
+
+def _page_operator_for_holds(a, findings, administrator, log) -> list[str]:
+    """A hold whose notice nobody can read reaches the operator (see
+    stop_failure.page_operator). A missing operator is loud, never silent."""
+    from . import stop_failure
+    from .tend import SAFEGUARD_BLOCKED
+    operator = _deployment_default(a, "SHANTY_OPERATOR") or next(iter(sorted(_operator_names(a))), "")
+    paged = []
+    for finding in findings:
+        if finding.verdict != SAFEGUARD_BLOCKED:
+            continue
+        since = stop_failure.held_since(a.root, finding.agent)
+        if since is None:
+            continue
+        if not operator:
+            if (finding.agent == administrator
+                    or time.time() - since >= stop_failure.PAGE_AFTER):
+                log(f"⚠ safeguard hold on {finding.agent} needs the operator, and no operator "
+                    "is declared (SHANTY_OPERATOR or [inbox] operators): page UNKNOWN")
+            continue
+        def deliver(text):
+            message = _inbox(a, default="beads").deliver(operator, text, frm="st-tend")
+            return getattr(message, "id", None)
+        try:
+            if stop_failure.page_operator(a.root, finding.agent, administrator=administrator,
+                                          deliver=deliver):
+                paged.append(finding.agent)
+                log(f"paged operator {operator}: safeguard hold on {finding.agent}")
+        except Exception as e:  # noqa: BLE001 — one failed page must not stop the rest
+            log(f"⚠ operator page for {finding.agent} UNKNOWN ({type(e).__name__}: {e})")
+    return paged
 
 
 def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
@@ -20105,7 +20226,10 @@ def _tend_once(a, quiet: bool = False) -> int:
         from .refill import from_cli as refill_from_cli
         _fleet_sweep("auto-refill", lambda: refill_from_cli(a, reg, panes, runtime, cfg, log=_log))
 
-        _sweep("safeguard-report", lambda: _safeguard_reports(a, agents, rep, panes))
+        # Mandatory: an operator page that waits on the sweep budget is the
+        # silence this sweep exists to end.
+        _sweep("safeguard-report", lambda: _safeguard_reports(a, agents, rep, panes),
+               must_run=True)
         _fleet_sweep("stopped-owner", _stopped_owner_deadlines)
         _fleet_sweep("priority-advisory", _priority_report)
         def _role_ranking_report():
