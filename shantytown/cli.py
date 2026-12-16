@@ -4352,7 +4352,7 @@ def _request_forge(req, policy=None, *, cfg=None):
 
 
 def _spawn_drop_landed_resume(rec, *, cfg=None):
-    """Forget a resumed draft PR that is no longer open, so the job starts fresh.
+    """Drop closed drafts, requiring a reason to start fresh after a merge.
 
     task_checkpoint.resume() adopts the latest earlier job's published PR for
     the same item without reading its state. Once that PR merged or closed,
@@ -6338,12 +6338,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         rec['task_publish_first'] = policy.task_publish_first
         if eph.source_job(rec) and rec.get('pr') and not uid_launch:
             _spawn_drop_landed_resume(rec, cfg=cfg)
-        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
+        if eph.source_job(rec) and rec.get('pr') and (not uid_launch or req.job == "task"):
             check_task = req.job == "task" and not preflight_overrides.get("landed")
-            rec['publication_binding'] = _spawn_task_publication_binding(
+            binding = _spawn_task_publication_binding(
                 rec, cfg=cfg, task_args=a if check_task else None)
-            if adopted_pr is not None:
-                rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+            # Protected jobs still need the admission check, but their signed
+            # request must not acquire a controller publication lease.
+            if not uid_launch:
+                rec['publication_binding'] = binding
+                if adopted_pr is not None:
+                    rec["pr_adoption"] = dict(adopted_pr, binding=binding)
         if no_pr:
             rec["no_pr"] = True
         # From checkout onwards, never infer that launch had no effects.

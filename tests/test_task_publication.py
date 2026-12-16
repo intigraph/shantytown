@@ -873,6 +873,29 @@ def test_task_refuses_landed_or_approved_pr(store, repair, monkeypatch, capsys, 
     assert rec.get('pr') == (None if case == 'merged' else 7)
 
 
+def test_unattended_task_refuses_approved_explicit_pr(store, repair, monkeypatch, capsys):
+    from shantytown import cli, job_launch
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    head = info['head']['sha']
+    (root / 'shantytown.toml').write_text(
+        '[ephemeral]\nunattended = true\nunattended_uid_ready = true\nrequire_verified_identity = true\n')
+    monkeypatch.setattr(job_launch, 'select', lambda *args, **kwargs: (
+        {'principal': 'eph-task-123abc', 'uid': 10002, 'workspace': str(root / 'job')}, 'a' * 64))
+
+    def gh(path):
+        if '/comments?' in path:
+            return [dict(author_association='MEMBER', body=f'APPROVE at head {head}')]
+        return {'full_name': 'o/n'} if path == 'repos/o/n' else info
+
+    monkeypatch.setattr(cli, '_gh_json', gh)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--pr', '7', '--item', 'it-1') == cli.REFUSED
+    assert 'approved head' in capsys.readouterr().err
+    assert not launched and not eph.records(root)
+
+
 def test_task_ignores_stale_or_withdrawn_approvals(repair):
     from shantytown import cli
     rec, _, info, *_ = repair
