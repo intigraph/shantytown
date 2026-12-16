@@ -2283,6 +2283,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
+    sp.add_argument("--despite-landed", default=None, metavar="REASON",
+                    help="launch a task job although the item's last task job reported "
+                         "done without publishing anything and nobody has commented "
+                         "since; the reason is recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="pin a harness (otherwise balance Claude and Codex, breaking ties by job)")
@@ -6055,6 +6059,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         graph_ctx["comments"] = current_comments(lambda: _tracker(a), req.item)
         from .job_context import lead_comments, render_lead_comments
         snapshot = getattr(a, "_spawn_item_snapshot", None)
+        if req.job == "task" and not a.retry:
+            # Checked for a drained ticket too: the job that found the item
+            # already landed may have ended after the ticket was queued. The
+            # override travels with the ticket in its preflight overrides.
+            landed = eph.landed_result(a.root, req.item, time.time())
+            if landed is not None and not preflight_overrides.get("landed"):
+                checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+                ancestors = eph.cited_ancestors((landed.get("result") or {}).get("summary") or "",
+                                                checkout)
+                why = eph.landed_refusal(req.item, landed, graph_ctx.get("comments"),
+                                         None, time.time(), ancestors=ancestors)
+                if why:
+                    raise eph.Refused(why)
         assignee = getattr(snapshot, "assignee", None)
         try:
             lead = files.get(assignee) if assignee else None

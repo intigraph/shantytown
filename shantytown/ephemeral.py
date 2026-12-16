@@ -420,6 +420,114 @@ def _comment_time(value) -> float | None:
         return None
 
 
+def _crew_comment_after(comments: dict | None, ended: float) -> bool:
+    """True when a crew member (not a job, not a pool notice) commented after `ended`.
+
+    That comment is a human disposition: a re-scope or a new instruction. An
+    unreadable comment history proves nothing, so it returns False."""
+    for row in (comments or {}).get("rows") or []:
+        author = str(row.get("author") or "").rsplit("/", 1)[-1]
+        # The controller posts recruitment notices under a crew identity.
+        if str(row.get("gist") or row.get("text") or "").lstrip().startswith("[pool] recruited"):
+            continue
+        when = _comment_time(row.get("when"))
+        if author and not is_ephemeral_name(author) and when is not None and when > ended:
+            return True
+    return False
+
+
+def landed_result(root, item: str, now: float) -> dict | None:
+    """The newest finished task job on `item` that reported done and published nothing.
+
+    Such a job checked the item and found nothing left to change. Over the
+    ledger to 2026-12-16, the next task job after one of these reported
+    already landed or no change again in 11 of 12 cases. Two weaker signals were
+    measured and rejected: a commit on the default branch naming the item was
+    followed by real work in 71 of 82 runs, and a merged PR from an earlier job
+    on the item in about 16 of 20 (multi-slice items). Refusing on those would
+    hold legitimate follow-up work, so they are not evidence here."""
+    best = None
+    for rec in records(root, include_archive=True,
+                       where=lambda row: row.get("job") == "task" and row.get("item") == item):
+        result = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        ended = rec.get("ended_at")
+        publication = rec.get("publication")
+        end_state = (rec.get("end_publication") or {}).get("state")
+        if (rec.get("job") != "task" or rec.get("item") != item or rec.get("state") != DONE
+                or result.get("verdict") != "done" or result.get("cause") != "report"
+                or result.get("delivered_with_residuals")
+                # A published or pushed head is a change, however small.
+                or publication or rec.get("branch_checkpoint")
+                or end_state not in (None, "no-work")
+                or not isinstance(ended, (int, float)) or ended > now):
+            continue
+        if best is None or ended > best["ended_at"]:
+            best = rec
+    return best
+
+
+_CITED_SHA = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])")
+
+
+def cited_ancestors(summary: str, checkout, *, run=subprocess.run, limit: int = 8) -> list[str] | None:
+    """Commits the summary cites that are ancestors of the checkout's origin default branch.
+
+    Returns full SHAs, [] when none verify, or None when the default branch is
+    unreadable (UNKNOWN). This only strengthens the refusal text; a refusal
+    never depends on it, because a job may cite no commit at all."""
+    if not checkout:
+        return None
+
+    def git(*args):
+        return run(["git", "-C", str(checkout), *args], capture_output=True, text=True, timeout=10)
+
+    try:
+        base = git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}")
+        if base.returncode or not _SHA.fullmatch(base.stdout.strip()):
+            return None
+        base = base.stdout.strip()
+        found = []
+        for short in list(dict.fromkeys(_CITED_SHA.findall(summary or "")))[:limit]:
+            full = git("rev-parse", "--verify", "--quiet", short + "^{commit}")
+            sha = full.stdout.strip()
+            if full.returncode or not _SHA.fullmatch(sha) or sha in found:
+                continue
+            if git("merge-base", "--is-ancestor", sha, base).returncode == 0:
+                found.append(sha)
+        return found
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def landed_refusal(item: str, prior: dict | None, comments: dict | None,
+                   despite: str | None, now: float, *,
+                   ancestors: list[str] | None = None) -> str | None:
+    """Why a fresh task spawn on `item` must not launch because it already landed, or None.
+
+    `prior` is landed_result(). A crew comment after that report is a new
+    instruction and lifts the hold; --despite-landed REASON is the override."""
+    if prior is None or (despite or "").strip():
+        return None
+    name, ended = prior["name"], prior["ended_at"]
+    if _crew_comment_after(comments, ended):
+        return None
+    summary = str((prior.get("result") or {}).get("summary") or "").strip()
+    first = (summary.splitlines() or ["(no summary)"])[0][:300]
+    hours = max(0.0, (now - ended) / 3600)
+    if ancestors:
+        evidence = ("; the commit(s) it cites are ancestors of origin's default branch: "
+                    + ", ".join(sha[:12] for sha in ancestors[:5]))
+    elif ancestors is None:
+        evidence = "; whether the commits it cites are on the default branch is UNKNOWN"
+    else:
+        evidence = ""
+    return (f"{item}: {name} reported done {hours:.1f} h ago and published nothing, and "
+            f"nobody has commented on the item since{evidence}. Its report: \"{first}\". "
+            f"Another job would find the same; nothing was launched or queued. Close the "
+            f"item if it is finished, comment with what is left, or re-run with: "
+            f"--despite-landed REASON")
+
+
 def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
                          after_report: str | None, now: float) -> str | None:
     """Why a fresh task spawn on `item` must not launch, or None.
@@ -435,14 +543,8 @@ def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
             return None
         return (f"--after-report names {after_report.strip()!r}, but the blocked report on "
                 f"{item} is {name}; nothing was launched. Re-run with: --after-report {name}")
-    for row in (comments or {}).get("rows") or []:
-        author = str(row.get("author") or "").rsplit("/", 1)[-1]
-        # The controller posts recruitment notices under a crew identity.
-        if str(row.get("gist") or row.get("text") or "").lstrip().startswith("[pool] recruited"):
-            continue
-        when = _comment_time(row.get("when"))
-        if author and not is_ephemeral_name(author) and when is not None and when > ended:
-            return None
+    if _crew_comment_after(comments, ended):
+        return None
     summary = str((prior.get("result") or {}).get("summary") or "").strip()
     first = (summary.splitlines() or ["(no summary)"])[0][:300]
     minutes = max(0, int((now - ended) // 60))
