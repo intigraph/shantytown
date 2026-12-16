@@ -252,7 +252,7 @@ def _command(args, tracker):
         from .sd import SdTracker
         if isinstance(tracker, SdTracker) and getattr(tracker, "quipu", None):
             from .seeds_item import read_item
-            item = read_item(tracker, args.item)
+            item = read_item(tracker, args.item, display=True)
         else:
             item = exact(tracker, args.item)
         result = asdict(item)

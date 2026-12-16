@@ -347,6 +347,8 @@ The graph comes from the verified `sd where` result. Local stores and a positive
 identified legacy revision ledger retain the SDK adapter. A failed format probe,
 malformed field, ambiguous graph membership, truncated response or exhausted
 field/byte budget remains UNKNOWN; it does not authorize a hydration fallback.
+For remote `st work item show`, the item query checks both graphs for a legacy
+revision in the same request, avoiding a separate schema query and watermark.
 The projection sends the SDK's caller-declared attribution headers when present.
 
 Producer capacity admission supports an optional `capacity_read(id)` observation
