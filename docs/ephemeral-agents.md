@@ -1334,7 +1334,9 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   job's DONE ending opens its PR, the controller records the same fact for that
   job. Both paths read back the author from the configured verdict graph and
   store the result in the publication receipt. With no graph configured, the
-  note names the configuration root. A missing node ID, write failure or
+  note names the configuration root. GitHub PRs are keyed by their node ID;
+  Forgejo returns none, so a Forgejo PR is keyed by forge, repository and
+  number. A GitHub reply without a node ID, a write failure or an
   unverified author leaves the PR open. The job prints an error and warns in
   its ending summary that auto-merge will refuse. Transport errors report
   the failed step and HTTP status when available. The summary replaces

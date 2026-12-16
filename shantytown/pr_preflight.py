@@ -832,7 +832,20 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
                                              item_exists=item_exists))
     return {**review, "created": result["html_url"], "number": result["number"],
             "lineage": lineage_receipts,
-            "node_id": result.get("node_id") if isinstance(result.get("node_id"), str) else None}
+            "node_id": created_node(api, repo, result)}
+
+
+def created_node(api, repo, result):
+    """The key authorship is recorded under. A GitHub reply carries node_id;
+    a Forgejo reply has none, so key on (forge, repo, number). A GitHub reply
+    without node_id stays None and fails loudly as malformed."""
+    node = result.get("node_id")
+    if isinstance(node, str) and node:
+        return node
+    if isinstance(api, ForgejoAPI):
+        from .gate_verdict import forgejo_pr_node
+        return forgejo_pr_node(repo, result["number"])
+    return None
 
 
 def authorship_error(stage, error):

@@ -23,6 +23,7 @@ from shantytown import cli, config  # noqa: E402
 from shantytown import ephemeral as eph  # noqa: E402
 from shantytown import gate_verdict as gv  # noqa: E402
 from shantytown import pr_preflight  # noqa: E402
+from test_pr_preflight import candidate  # noqa: E402,F401
 
 HEAD = "a" * 40
 NODE = "PR_kwDOExample42"
@@ -460,6 +461,32 @@ def test_st_repo_pr_records_authored_by_agent_for_chaski(q):
     assert q.knots[-1][1] == GRAPH
     gv.write_authorship(quipu=q, graph=GRAPH, node_id=NODE, agent="other")
     assert gv.author_agent(q, NODE, graph=GRAPH) is None     # two authors: none (fail closed)
+
+
+def test_forgejo_create_without_node_id_records_authorship(q, candidate):
+    """Forgejo's create reply has no node_id; authorship used to fail every
+    Forgejo publication with "create result missing node_id"."""
+    from test_forgejo_publication import Forgejo, REPO
+    api = Forgejo()
+    result = pr_preflight.run(".", REPO, "main", "project-new", "Body", "Title", [],
+                              create=True, api=api)
+    node = gv.forgejo_pr_node(REPO, 99)
+    assert result["node_id"] == node
+    note = pr_preflight.record_authorship(result, actor="lex", quipu=q,
+                                          policy=config.Ephemeral(verdict_graph=GRAPH))
+    assert note.startswith("recorded ") and "authoredByAgent lex" in note
+    assert gv.author_agent(q, node, graph=GRAPH) == "lex"
+    # Keyed per repository and number: another PR has no author from this write.
+    assert gv.author_agent(q, gv.forgejo_pr_node(REPO, 98), graph=GRAPH) is None
+
+
+def test_github_create_without_node_id_still_fails_loudly(q):
+    """The Forgejo fallback must not hide a genuinely malformed GitHub reply."""
+    assert pr_preflight.created_node(lambda *a: None, "o/n", {"number": 5}) is None
+    note = pr_preflight.record_authorship({"created": "u", "number": 5, "node_id": None},
+                                          actor="lex", quipu=q, repo="o/n",
+                                          policy=config.Ephemeral(verdict_graph=GRAPH))
+    assert note == "NOT recorded: create result missing node_id" and q.knots == []
 
 
 def test_authorship_is_off_by_default_and_needs_an_agent(q, tmp_path, capsys):
