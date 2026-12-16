@@ -576,3 +576,13 @@ def test_teardown_removes_only_owned_rules(tmp_path, monkeypatch):
     path.symlink_to(tmp_path / "other")
     assert eph.remove_codex_job_rules(rec).startswith("retained")
     assert path.is_symlink()
+
+
+def test_new_pr_does_not_strand_the_original_task_rules(tmp_path, monkeypatch):
+    from shantytown import codex_daemon
+    monkeypatch.setattr(codex_daemon, "runtime_home", lambda name: tmp_path)
+    rec = dict(REC, job="task", pr=None)
+    path = eph.write_codex_job_rules(rec, tmp_path, unattended=False)
+    rec.update(codex_rules=str(path), codex_rules_sha256=eph.kit_settings_sha256(path), pr=75)
+    assert eph.remove_codex_job_rules(rec) == "removed"
+    assert not path.exists()

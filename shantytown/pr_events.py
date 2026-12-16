@@ -719,7 +719,9 @@ def change_requests(records):
     """Index completed reviews by item and forge PR, including hand reviews."""
     history = {}
     for rec in records:
-        if rec.get("job") != "review" or (rec.get("result") or {}).get("verdict") != "request-changes":
+        result = rec.get("result")
+        if (rec.get("job") != "review" or not isinstance(result, dict)
+                or result.get("verdict") != "request-changes"):
             continue
         if rec.get("item"):
             history.setdefault(rec["item"], []).append(rec)

@@ -1775,8 +1775,12 @@ def remove_codex_job_rules(rec: dict) -> str:
         if (str(path) != rec["codex_rules"] or home.is_symlink()
                 or path.parent.is_symlink() or path.is_symlink()):
             return "retained: unexpected rules path"
-        expected = codex_job_rules(rec, unattended=False)
-        if not expected or not path.is_file() or path.read_bytes() != expected.encode():
+        # A new task can acquire a PR before teardown, changing its rule set.
+        expected = rec.get("codex_rules_sha256")
+        if not expected:
+            body = codex_job_rules(rec, unattended=False)
+            expected = hashlib.sha256(body.encode()).hexdigest() if body else None
+        if not expected or not path.is_file() or kit_settings_sha256(path) != expected:
             return "retained: missing or changed rules"
         path.unlink()
         return "removed"
@@ -2979,11 +2983,12 @@ def public_source(rec: dict) -> bool:
             remote = None
         else:
             remote = parse_remote(result.stdout.strip()) if result.returncode == 0 else None
-        if remote and remote[0].lower() not in _GITHUB_HOSTS:
-            public = rec["repo"].lower() in publication_text.policy().publication_public_forgejo_repos
-        elif remote:
+        if remote:
             try:
-                public = publication_text.public_target(github, rec["repo"])
+                if remote[0].lower() not in _GITHUB_HOSTS:
+                    public = rec["repo"].lower() in publication_text.policy().publication_public_forgejo_repos
+                else:
+                    public = publication_text.public_target(github, rec["repo"])
             except publication_text.Refused:
                 pass
     return public

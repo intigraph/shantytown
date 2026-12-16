@@ -6098,13 +6098,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                          or (ticket or {}).get("requester") == pool_requester
                          or recruitment is not None or recruiter_scope is not None)
             findings = []
-            if req.job in ("task", "triage", "review") and (automatic or req.pr):
+            if req.job in ("task", "triage", "review") and (automatic or req.pr or req.job == "task"):
                 target = pe.scope(vars(req)) if req.pr else None
                 reviews = eph.review_history(a.root, {req.item}, {target})
                 if automatic and pe.change_rounds(reviews, req.item, target) >= pe.MAX_REVIEW_ROUNDS:
                     raise eph.Refused("review cap reached; lead intervention required")
                 if req.job in ("task", "triage"):
-                    findings = reviews.get(target or req.item, [])
+                    findings = [r for r in reviews.get(target or req.item, [])
+                                if r.get("repo") == req.repo and (r.get("forge") or "github") == req.forge]
             if auto and not unattended:
                 req = routed(req)
             try:
@@ -6326,6 +6327,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                                               unattended=unattended)
             rec["codex_rules"] = str(rules) if rules else None
             if rules:
+                rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
                 save_launch()  # Sandbox provisioning can fail before the next ledger write.
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
@@ -6387,12 +6389,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             try:
                 _ensure_job_role_settings(a.root, card)
             except Exception as e:  # noqa: BLE001 -- the ledger exists: end it, never strand it
-                _spawn_end(a, rec["name"], "failed",
-                           f"role settings not emitted: {type(e).__name__}: {e}",
+                rc = _launch_refused(a, f"role settings not emitted: {type(e).__name__}: {e}")
+                _spawn_end(a, rec["name"], "failed", a._startup_failure,
                            "launch refused", detached=False)
-                print(f"  refused: {rec['name']}: role settings not emitted ({e})",
-                      file=sys.stderr)
-                return REFUSED
+                return rc
         panes = _panes(a)
         if (rec.get("harness") == "codex" and not rec.get("uid_binding")
                 and not rec.get("codex_trust_config")):
@@ -6410,11 +6410,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["codex_trust_config"] = trust_config
                     eph.write(a.root, rec)
             except (eph.Refused, OSError) as e:
-                _spawn_end(a, rec["name"], "failed", f"codex trust not recorded: {e}",
+                rc = _launch_refused(a, f"codex trust not recorded: {e}")
+                _spawn_end(a, rec["name"], "failed", a._startup_failure,
                            "launch refused", detached=False)
-                print(f"  refused: {rec['name']}: codex trust not recorded ({e})",
-                      file=sys.stderr)
-                return REFUSED
+                return rc
         a._startup_delivered = False
         a._startup_failure = ""
         a._startup_unverified = False
@@ -6453,7 +6452,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             why = getattr(a, "_startup_failure", "") or "UNKNOWN: launcher returned no cause"
             _spawn_end(a, rec["name"], "failed", f"launch refused ({why})",
                        "launch refused", detached=False)
-            return REFUSED
+            return rc
         if not a._startup_delivered:
             # A pane that never received its job would idle at turn 0 until the
             # deadline. End it now and say so; never leave an unfed agent up.
@@ -6511,8 +6510,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         eph.unreserve(a.root, owned["name"])
         elif owned and not a.dry_run:
             end_launch = (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING
+        rc = _launch_refused(a, e)
         if end_launch:
-            _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
+            _spawn_end(a, owned["name"], "failed", a._startup_failure, "launch refused",
                        detached=False, drain=False)
         ticket = getattr(a, "_ticket", None)
         if isinstance(e, eph.NameTaken) and ticket is not None:
@@ -6522,8 +6522,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             with eph.lock(a.root):
                 eph.release(a.root, ticket["id"])
             a._ticket_kept = str(e)
-        print(f"  refused: {e}", file=sys.stderr)
-        return REFUSED
+        return rc
 
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
@@ -6907,9 +6906,11 @@ def _drain_events(a, discovery=None) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
-        targets = {pe.scope(e) for e in events if e.get("pr")}
-        items = {e.get("item") for e in events}
-        history = eph.review_history(a.root, items, targets)
+        pending_prs = [e for e in events if e["event_id"] not in done and e.get("pr")
+                       and e["job"] in ("review", "task", "triage") and not pe.is_thread(e)]
+        targets = {pe.scope(e) for e in pending_prs}
+        items = {e["item"] for e in pending_prs}
+        history = eph.review_history(a.root, items, targets) if targets else {}
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
         ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}

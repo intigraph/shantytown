@@ -1772,3 +1772,19 @@ def test_third_change_request_routes_result_to_lead(store):
                card_of=lambda name: SimpleNamespace(role=name, reports_to="lead"), is_up=lambda c: True)
     assert events[0]["to"] == "lead"
     assert "lead intervention" in events[0]["detail"]
+
+
+def test_queued_repair_rechecks_later_review_results(store, tmp_path, monkeypatch, capsys):
+    root, _, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    events = _write(tmp_path / "ev.jsonl", _ev(item="it-2", pr=8), _ev())
+    assert _st(root, "--drain-events", str(events)) == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket["automatic_pr"] and ticket["item"] == "it-1"
+    for n, head in enumerate(_review_rounds(3)):
+        _requested(root, n, head)
+    _end_jobs(root)
+    _st(root, "--drain")
+    captured = capsys.readouterr()
+    assert "review cap reached" in captured.out + captured.err
+    assert len(launched) == 1
