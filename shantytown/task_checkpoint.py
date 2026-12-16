@@ -326,7 +326,7 @@ def _reconcile_branch(rec, api, saved):
                           'reconcile that PR instead of opening another')
 
 
-def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
+def publish(rec, head, *, api, git=eph._git, verdict=None, summary='', root=None):
     """Use the existing publication gates, including metadata and remote read-back.
 
     Only a DONE verdict opens a PR, ready for review with the job's own title.
@@ -397,7 +397,22 @@ def publish(rec, head, *, api, git=eph._git, verdict=None, summary=''):
     receipt = {**binding, 'verified': True, 'url': result['created']}
     if redacted:
         receipt['redacted'] = redacted
+    if note := record_author(root, rec, result):
+        receipt['authorship'] = note
     return {**receipt, 'final': True} if final else receipt
+
+
+def record_author(root, rec, result):
+    """Declare the job as the author agent of the PR the controller opened for it.
+
+    `st repo pr` records this fact when a job opens its own PR. The ending path
+    opened PRs without it, so every review of such a PR found no author agent
+    and could never arm auto-merge. Best-effort: the PR exists either way.
+    """
+    try:
+        return preflight.record_authorship(result, root=root, actor=rec['name'])
+    except Exception as error:  # noqa: BLE001 - a missing fact is reported, never fatal
+        return f'authorship NOT recorded: {type(error).__name__}'
 
 
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):
@@ -428,7 +443,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 rec['pr'] = receipt['pr']
                 rec['publication_binding'] = {key: receipt[key] for key in ('repo', 'pr', 'branch', 'head')}
             with (api_context() if api_context else nullcontext(api)) as request:
-                receipt = publish(rec, head, api=request, verdict=verdict, summary=summary)
+                receipt = publish(rec, head, api=request, verdict=verdict, summary=summary,
+                                  root=root)
+            authorship = receipt.pop('authorship', None)
             rec['publication'] = receipt
             if receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -442,6 +459,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 outcome['final'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
+            if authorship:
+                outcome['authorship'] = authorship
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
     saved = rec.get('branch_checkpoint') or {}

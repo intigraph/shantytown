@@ -498,6 +498,31 @@ def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatc
         source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
 
 
+@pytest.mark.parametrize('failure', [None, 'quipu down'])
+def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkeypatch, failure):
+    """A review can only arm auto-merge when the PR names its author agent.
+    The ending opened PRs without that fact, so every approval stranded."""
+    root, _, rec = source
+    seen = []
+
+    def record(result, *, root=None, actor=None, **kw):
+        seen.append((root, actor))
+        if failure:
+            raise OSError(failure)
+        return f'recorded PR authoredByAgent {actor}'
+    monkeypatch.setattr(checkpoint.preflight, 'record_authorship', record)
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, 'github', True, 'project-new', None, ('private', 'clean'), done=True)
+    saved = eph.read(root, rec['name'])
+    assert seen == [(root, rec['name'])]
+    assert saved['end_publication']['state'] == 'published'
+    assert saved['end_publication']['authorship'] == (
+        'authorship NOT recorded: OSError' if failure else
+        f"recorded PR authoredByAgent {rec['name']}")
+    # The strict publication receipt never carries the note.
+    assert 'authorship' not in saved['publication']
+
+
 def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public'):
     """A job PR already published as the WIP draft, at the tested head."""
     from types import SimpleNamespace

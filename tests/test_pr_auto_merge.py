@@ -469,6 +469,37 @@ def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, t
         assert len(f.calls) == 1
 
 
+@pytest.mark.parametrize("fault,why", [
+    ("unknown-author", "the PR has no recorded author agent"),
+    ("author", "the reviewer is the PR's author agent"),
+    ("missing-head", "the review job was launched without a pinned head"),
+    ("other-head", "the reported head is not the review job's pinned head"),
+    ("fork", "the PR head or base is outside the repository"),
+    ("other-pr", "the report is not this PR's review job"),
+])
+def test_attended_refusal_names_the_missing_proof(monkeypatch, tmp_path, fault, why):
+    """Two stranded approvals refused for different reasons with one message."""
+    from shantytown import gate_verdict as gv
+    f = Forge()
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: {"approved": False})
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews"), None))
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **k:
+                        None if fault == "unknown-author" else "author-agent")
+    job = dict(job="review", repo="o/n", pr=7, name="reviewer-agent", head=HEAD)
+    if fault == "author": job["name"] = "Author-Agent"
+    if fault == "missing-head": job["head"] = None
+    if fault == "other-head": job["head"] = "b" * 40
+    if fault == "fork": f.info["head"]["repo"]["full_name"] = "outside/n"
+    if fault == "other-pr": job["pr"] = 8
+    with pytest.raises(eph.Refused) as refused:
+        cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=object(),
+            review_reader=lambda *a, **k: [{"mode": "non-author"}])
+    assert str(refused.value) == "non-author exact-head review job is unproved: " + why
+    assert not f.calls
+
+
 @pytest.mark.parametrize("failure", ["gate query incomplete", "verify failed", None])
 def test_attended_report_refuses_unknown_veto_read(monkeypatch, tmp_path, failure):
     from shantytown import gate_verdict as gv
