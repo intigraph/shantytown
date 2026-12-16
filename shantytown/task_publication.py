@@ -90,7 +90,12 @@ def pr_exclusion(text):
     return found.group(0) if found else None
 
 
-def linked_pr(repo, texts, *, gh, host="github.com"):
+def refuse_landed_pr(repo, number, evidence):
+    raise eph.Refused(f"{repo}#{number} {evidence}; nothing launched. "
+                      "For deliberate follow-up work pass --despite-landed REASON")
+
+
+def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False):
     """Resolve explicit PR links, never bare issue numbers or nearest matches.
 
     A link to a PR in another repository or forge is not this job's PR, so it
@@ -112,6 +117,8 @@ def linked_pr(repo, texts, *, gh, host="github.com"):
                 or ((info.get('base') or {}).get('repo') or {}).get('full_name') != repo
                 or info.get('state') not in ('open', 'closed')):
             raise eph.Refused('linked PR identity/state unproved')
+        if info.get('merged') is True and not despite_landed:
+            refuse_landed_pr(repo, number, 'already merged')
         if info['state'] == 'open':
             opened.append(number)
     if len(opened) > 1:

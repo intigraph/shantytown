@@ -2332,7 +2332,9 @@ The `--timeout` limit applies separately to preparation and checks for each chec
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
-once; closed PRs are ignored. Several open PRs refuse implicit adoption; use
+once. Closed, unmerged PRs are ignored. A merged link or approval of the
+current open head holds the task unless the launcher gives
+`--despite-landed REASON`. Several open PRs refuse implicit adoption. Use
 `--pr N` to select deliberately. A link to a PR in another repository or forge
 is not this job's PR: it is skipped and the task starts a fresh branch. An
 unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
@@ -2824,12 +2826,18 @@ nothing. `--despite-landed REASON` overrides; the reason is recorded in the job'
 first line and says whether the commits it cites are ancestors of
 `origin/HEAD` in the shared checkout, or that this is UNKNOWN.
 
-Two weaker signals were measured and are deliberately not refusals. A commit on the
-default branch naming the item was followed by real work in 71 of 82 runs, and a
-merged PR from an earlier job on the item in about 16 of 20, because many items
-land in several slices. The check does not close the item either: a read-only job
-can report `done` on an item whose acceptance must stay open, and the Seeds close
-path verifies its own reason. Closing stays with the lead the refusal names.
+A task also refuses a merged PR found through item links or a resumed
+publication, and an open PR with approval on its current head. The latter
+check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
+comments, verified signed approvals and native reviews. An old head's approval
+does not count. Unreadable review history is UNKNOWN. A closed, unmerged PR
+does not hold new work.
+
+Use `--despite-landed REASON` for a follow-up slice. This does not make a
+closed PR writable. Omit `--pr` to start fresh after a merge. The existing
+`--no-pr` mode skips link adoption and resume for main-only work.
+A commit mentioning the item alone does not block launch. The check leaves
+closure to the lead because a single merge may cover only part of the item.
 
 ### Measuring refusal reduction
 

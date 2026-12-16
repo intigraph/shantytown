@@ -2284,9 +2284,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
     sp.add_argument("--despite-landed", default=None, metavar="REASON",
-                    help="launch a task job although the item's last task job reported "
-                         "done without publishing anything and nobody has commented "
-                         "since; the reason is recorded on the job")
+                    help="record a reason to work past a no-change report, merged PR "
+                         "or approval of the current PR head")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="pin a harness (otherwise balance Claude and Codex, breaking ties by job)")
@@ -4353,7 +4352,7 @@ def _request_forge(req, policy=None, *, cfg=None):
 
 
 def _spawn_drop_landed_resume(rec, *, cfg=None):
-    """Forget a resumed draft PR that is no longer open, so the job starts fresh.
+    """Drop closed drafts, requiring a reason to start fresh after a merge.
 
     task_checkpoint.resume() adopts the latest earlier job's published PR for
     the same item without reading its state. Once that PR merged or closed,
@@ -4371,20 +4370,63 @@ def _spawn_drop_landed_resume(rec, *, cfg=None):
         raise Refused(binding_read_failure(error)) from error
     if (isinstance(info, dict) and info.get('number') == rec['pr']
             and (info.get('state') == 'closed' or info.get('merged') is True)):
+        if (info.get('merged') is True and rec.get('job') == 'task'
+                and not rec.get('preflight_overrides', {}).get('landed')):
+            from .task_publication import refuse_landed_pr
+            refuse_landed_pr(rec['repo'], rec['pr'], 'already merged')
         rec['resume_skipped'] = {'pr': rec.pop('pr'), 'from': rec.pop('resumed_from'),
                                  'reason': 'merged' if info.get('merged') else 'closed'}
 
 
-def _spawn_task_publication_binding(rec, *, cfg=None):
-    from .task_publication import pr_binding, binding_read_failure
+def _spawn_task_approval(a, rec, info, api):
+    """Only a verdict on the live head can hold a repair job."""
+    import subprocess
+    from .pr_events import approved_at_head
+    repo, pr, head = rec['repo'], rec['pr'], info['head']['sha']
+    forgejo = rec.get('forge') == 'forgejo'
+    page = 'limit=50' if forgejo else 'per_page=100'
+
+    def history(path):
+        try:
+            rows = api(f"repos/{repo}/{path}?{page}")
+            if (isinstance(rows, list) and len(rows) < (50 if forgejo else 100)
+                    and all(isinstance(row, dict) for row in rows)):
+                return rows
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            pass
+        print(f"  note: {repo}#{pr} {path} approval evidence UNKNOWN", file=sys.stderr)
+        return []
+
+    if approved_at_head(history(f'issues/{pr}/comments'), head):
+        return True
+    if not forgejo and info.get('node_id'):
+        verdict = _spawn_verdict_approval(a, repo, pr, info['node_id'], head)
+        if verdict and verdict.get('approved') and not verdict.get('blocking'):
+            return True
+    author = (info.get('user') or {}).get('login')
+    latest = {}
+    for row in history(f'pulls/{pr}/reviews'):
+        login = (row.get('user') or {}).get('login')
+        if login and login != author and row.get('state') in (
+                'APPROVED', 'CHANGES_REQUESTED', 'REQUEST_CHANGES', 'DISMISSED'):
+            latest[login] = row
+    return any(row['state'] == 'APPROVED' and not row.get('dismissed')
+               and row.get('commit_id') == head for row in latest.values())
+
+
+def _spawn_task_publication_binding(rec, *, cfg=None, task_args=None):
+    from .task_publication import pr_binding, binding_read_failure, refuse_landed_pr
     from .ephemeral import Refused
     try:
-        info = _spawn_api(rec, cfg)(f"repos/{rec['repo']}/pulls/{rec['pr']}")
+        api = _spawn_api(rec, cfg)
+        info = api(f"repos/{rec['repo']}/pulls/{rec['pr']}")
     except (RuntimeError, ValueError, OSError) as error:
         raise Refused(binding_read_failure(error)) from error
     binding = pr_binding(rec['repo'], rec['pr'], info, forge=rec.get('forge', 'github'))
     if rec.get('head') and rec['head'] != binding['head']:
         raise Refused('task PR head moved; nothing launched')
+    if task_args is not None and _spawn_task_approval(task_args, rec, info, api):
+        refuse_landed_pr(rec['repo'], rec['pr'], f"has an approved head {binding['head'][:12]}")
     return binding
 
 
@@ -4726,7 +4768,8 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
     remote = parse_remote(git_origin(checkout) or "") if checkout else None
     host = remote[0] if remote else "github.com"
-    number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host)
+    number = linked_pr(req.repo, texts, gh=_spawn_api({"forge": req.forge}, cfg), host=host,
+                       despite_landed=bool(a._spawn_preflight_overrides.get("landed")))
     if number is None:
         return req, None
     sources = [label for label, text in labelled if number in pr_links(req.repo, text, host)]
@@ -6519,10 +6562,16 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         rec['task_publish_first'] = policy.task_publish_first
         if eph.source_job(rec) and rec.get('pr') and not uid_launch:
             _spawn_drop_landed_resume(rec, cfg=cfg)
-        if eph.source_job(rec) and rec.get('pr') and not uid_launch:
-            rec['publication_binding'] = _spawn_task_publication_binding(rec, cfg=cfg)
-            if adopted_pr is not None:
-                rec["pr_adoption"] = dict(adopted_pr, binding=rec["publication_binding"])
+        if eph.source_job(rec) and rec.get('pr') and (not uid_launch or req.job == "task"):
+            check_task = req.job == "task" and not preflight_overrides.get("landed")
+            binding = _spawn_task_publication_binding(
+                rec, cfg=cfg, task_args=a if check_task else None)
+            # Protected jobs still need the admission check, but their signed
+            # request must not acquire a controller publication lease.
+            if not uid_launch:
+                rec['publication_binding'] = binding
+                if adopted_pr is not None:
+                    rec["pr_adoption"] = dict(adopted_pr, binding=binding)
         if no_pr:
             rec["no_pr"] = True
         # From checkout onwards, never infer that launch had no effects.
