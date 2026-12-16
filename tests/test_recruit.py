@@ -776,3 +776,79 @@ def test_no_read_attempt_keeps_original_ready_sample(tmp_path, outcome):
     assert "st_eph_pool_ready_candidates 10\n" in body
     assert f"st_eph_pool_ready_timestamp_seconds {NOW}\n" in body
     assert 'st_eph_pool_skipped{reason="held"} 1' in body
+
+
+# --- forge resolution ------------------------------------------------------------
+#
+# The forge_by_repo mapping is optional: the launch resolves an unmapped repo's
+# forge from its checkout origin. The recruit read every unmapped repo's PRs
+# from GitHub instead, so a self-hosted repo answered 404 and all its ready work
+# sat as pr-unknown while the pool reported nothing to recruit.
+
+def test_an_unmapped_self_hosted_repo_is_read_and_recruited_on_its_own_forge(tmp_path):
+    asked = []
+
+    def heads(repo):
+        asked.append(repo)
+        return []
+    out, _ = fill(tmp_path, [row("a", labels=["repo:o/m"]), row("b")], heads=heads,
+                  forge_token=True, forge_of=lambda repo: "forgejo" if repo == "o/m" else "github")
+    by_item = {t["item"]: t for t in eph.tickets(tmp_path)}
+    assert sorted(by_item) == ["a", "b"] and sorted(asked) == ["o/m", "o/n"]
+    assert by_item["a"]["forge"] == "forgejo" and by_item["b"]["forge"] == "github"
+    assert out.skipped == {}
+
+
+@pytest.mark.parametrize("answer", [None, "gitlab", RuntimeError("probe failed")])
+def test_an_unresolved_forge_is_unknown_and_its_pr_list_is_not_guessed(tmp_path, answer):
+    asked = []
+
+    def forge_of(repo):
+        if repo != "o/m":
+            return "github"
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def heads(repo):
+        asked.append(repo)
+        return []
+    out, _ = fill(tmp_path, [row("a", labels=["repo:o/m"]), row("b")], heads=heads,
+                  forge_of=forge_of)
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
+    assert asked == ["o/n"] and out.skipped == {"pr-unknown": 1}
+
+
+def test_a_resolved_self_hosted_repo_still_needs_a_forge_token(tmp_path):
+    out, _ = fill(tmp_path, [row("a", labels=["repo:o/m"])], forge_of=lambda repo: "forgejo")
+    assert eph.tickets(tmp_path) == [] and out.skipped == {"forge-token": 1}
+
+
+def test_the_recruit_resolves_forges_as_the_launch_does(monkeypatch):
+    resolved, reads = [], []
+
+    def request_forge(req, policy=None, *, cfg=None):
+        resolved.append(req.repo)
+        if req.repo == "o/bad":
+            raise eph.Refused("forge checkout repository mismatch")
+        return "forgejo" if req.repo == "o/self" else "github"
+    monkeypatch.setattr(cli, "_request_forge", request_forge)
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg: lambda path: reads.append(
+        (rec["forge"], path)) or [{"head": {"ref": "wt/x"}}])
+    forge_of, pr_heads = cli._recruit_forge_reader(policy(), None)
+    assert pr_heads("o/self") == ["wt/x"] and pr_heads("o/gh") == ["wt/x"]
+    assert pr_heads("o/bad") is None and forge_of("o/bad") is None
+    assert [forge for forge, _ in reads] == ["forgejo", "github"]
+    # One resolution per repo per fill: the probe can be a remote read.
+    assert sorted(resolved) == ["o/bad", "o/gh", "o/self"]
+
+
+def test_the_job_forge_credential_counts_as_a_forge_token(monkeypatch):
+    for name in ("SHANTY_FORGE_TOKEN", "SHANTY_FORGE_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    class Cfg:
+        credentials = [{"name": "SHANTY_FORGE_TOKEN_FILE", "deliver": "file", "to": ["crew", "jobs"]}]
+    assert cli._recruit_forge_token(policy(), Cfg()) is True
+    Cfg.credentials = []
+    assert cli._recruit_forge_token(policy(), Cfg()) is False

@@ -7324,18 +7324,16 @@ def _drain_ready_context(a, ctx: dict) -> dict:
             raise ValueError("malformed ready answer")
         forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
                             if forge == "forgejo")
-        token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
-                     or getattr(policy, "forge_token_ref", None))
-
-        def pr_heads(repo):
-            return _open_pr_heads(repo, forgejo)
+        has_credential = _recruit_forge_token(policy, cfg)
+        forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
         # Only the rows an event names need a PR list; the State is per drain.
         named = set(ctx.get("_items", ()))
         state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
                                      pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
-                                     forgejo=forgejo, forge_token=token,
-                                     max_priority=policy.recruit_max_priority)
+                                     forgejo=forgejo, forge_token=has_credential,
+                                     max_priority=policy.recruit_max_priority, forge_of=forge_of)
+        forgejo = state.forgejo
         registry = FilesRegistry(Path(a.root) / "crew")
         panes = _panes(a)
         stopped = {card.name for card in registry.all().exact()
@@ -7713,6 +7711,37 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         wake(to, f"[st spawn queue] {message}")
 
 
+def _recruit_forge_reader(policy, cfg):
+    """forge_of(repo) and pr_heads(repo) for a recruit, sharing one answer per repo.
+
+    The forge comes from the same resolution the launch applies (mapping, then
+    checkout origin, then the self-hosted API probe), so the pool cannot read a
+    Forgejo repo's PRs from GitHub, get 404 and hold all its work as UNKNOWN.
+    A resolution that refuses is UNKNOWN (None), never a guess."""
+    from . import ephemeral as eph
+
+    @functools.cache
+    def forge_of(repo):
+        try:
+            return _request_forge(eph.Request("task", "pool", repo=repo), policy, cfg=cfg)
+        except eph.Refused:
+            return None
+
+    def pr_heads(repo):
+        forge = forge_of(repo)
+        if forge is None:
+            return None
+        return _open_pr_heads(repo, frozenset({repo}) if forge == "forgejo" else frozenset(),
+                              api=_spawn_api({"forge": forge}, cfg))
+
+    return forge_of, pr_heads
+
+
+def _recruit_forge_token(policy, cfg) -> bool:
+    return bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                or getattr(policy, "forge_token_ref", None) or _spawn_forge_files(cfg))
+
+
 def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     """Fill free pool slots from ranked ready work (shantytown/recruit.py).
 
@@ -7740,8 +7769,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
                         if forge == "forgejo")
 
-    def pr_heads(repo):
-        return _open_pr_heads(repo, forgejo)
+    forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
     def disk_hold():
         from . import disk as disk_mod
@@ -7752,14 +7780,13 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
             free = recruit_mod.free_slots(a.root, policy)
         print(f"would recruit into {max(0, free)} free slot(s) from ranked ready work")
         return OK
-    token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
-                 or getattr(policy, "forge_token_ref", None))
+    has_credential = _recruit_forge_token(policy, cfg)
     result = recruit_mod.fill(
         a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
         balance=_spawn_balance(a, cfg),
-        focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=token,
+        focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=has_credential,
         disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),
-        log=lambda line: print(f"  {line}", file=sys.stderr))
+        log=lambda line: print(f"  {line}", file=sys.stderr), forge_of=forge_of)
     print(f"  {result.line()}")
     if result.queued and source != "drain":
         eph.kick_drain(a.root)
