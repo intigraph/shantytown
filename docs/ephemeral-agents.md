@@ -219,6 +219,13 @@ when known. Unavailable revision/transaction values remain `null`; a later
 watermark is never substituted for the transaction of that read. The
 controller's harness session is never stamped onto the job's plate.
 
+On a Seeds board that item read is the launch's only one: a single
+`sd show --all-comments`. Its complete comment list serves implicit PR
+adoption, the newest and lead comments in the prompt, and the grant's seed,
+projected exactly as their separate reads returned them. A folded, capped or
+malformed comment list is never taken as the whole family; those readers then
+make their own read, as before.
+
 A later `st anchor` resolves a live job's ledger item with one exact tracker
 read, rather than looking for work owned by the ephemeral name. The permanent
 worker keeps ownership. Ended/expired jobs and missing/closed items clear the
