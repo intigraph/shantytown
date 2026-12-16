@@ -979,3 +979,107 @@ def test_tree_status_refuses_work_without_listing_ignored_files(repo, work, refu
     if not refused:
         assert reason == ''
     assert statuses and all('--ignored' not in a for a in statuses)
+
+
+def _project_kit(primary, tree, skills_src, *, instructions=True):
+    """What provisioning leaves in a job tree: skill links outside the tree,
+    the tooling receipt naming them (both excluded, as deployments do), and
+    untracked instruction files holding only the tooling block."""
+    from shantytown.tooling import BEGIN, END
+    exclude = Path(git('-C', primary, 'rev-parse', '--path-format=absolute',
+                       '--git-common-dir')) / 'info' / 'exclude'
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text('/.agents/\n/.claude/skills/\n/.shantytown-tooling.json\n')
+    skills = {}
+    for name in ('bobbin', 'quipu'):
+        src = skills_src / name
+        src.mkdir(parents=True)
+        (src / 'SKILL.md').write_text('skill\n')
+        skills[name] = str(src)
+        for harness in ('.claude', '.agents'):
+            (tree / harness / 'skills').mkdir(parents=True, exist_ok=True)
+            (tree / harness / 'skills' / name).symlink_to(src, target_is_directory=True)
+    (tree / '.shantytown-tooling.json').write_text(json.dumps({'skills': skills}) + '\n')
+    if instructions:
+        block = f'{BEGIN}\n## Crew tooling\n{END}\n'
+        (tree / 'AGENTS.md').write_text(block)
+        (tree / 'CLAUDE.md').write_text(block)
+
+
+def test_ended_clean_tree_with_projected_kit_links_is_reaped(repo):
+    """Every ended job tree carries st's projected skill links; refusing them
+    as nested links kept every clean tree and freed nothing."""
+    root, primary, tree = repo
+    skills_src = tree.parent / 'skills-src'
+    _project_kit(primary, tree, skills_src)
+    assert c.tree_refusal(tree) == ''
+
+    rows = sweep(repo)
+
+    assert not tree.exists(), rows
+    row = next(r for r in rows if r['path'] == str(tree))
+    assert row['reason'] == 'clean remote-backed worktree' and row['bytes'] > 0
+    # Links are removed, never followed: the shared sources survive.
+    assert (skills_src / 'bobbin' / 'SKILL.md').read_text() == 'skill\n'
+    assert (skills_src / 'quipu' / 'SKILL.md').read_text() == 'skill\n'
+
+
+@pytest.mark.parametrize('case', ['foreign-link', 'retargeted-kit-link', 'no-receipt'])
+def test_links_the_receipt_does_not_prove_still_refuse(repo, case):
+    root, primary, tree = repo
+    skills_src = tree.parent / 'skills-src'
+    _project_kit(primary, tree, skills_src)
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (outside / 'valuable').write_text('do not follow or delete')
+    if case == 'foreign-link':
+        # Beside the proven kit links, inside the kit's own directory.
+        (tree / '.agents' / 'lib64').symlink_to(outside, target_is_directory=True)
+    elif case == 'retargeted-kit-link':
+        link = tree / '.claude' / 'skills' / 'quipu'
+        link.unlink()
+        link.symlink_to(outside, target_is_directory=True)
+    else:
+        (tree / '.shantytown-tooling.json').unlink()
+
+    links = c.projected_skill_links(tree)
+    with pytest.raises(ValueError, match='nested link or filesystem'):
+        c.allocated(tree, links)
+    rows = sweep(repo)
+
+    assert tree.is_dir()
+    assert (outside / 'valuable').read_text() == 'do not follow or delete'
+    row = next(r for r in rows if r['path'] == str(tree))
+    assert row['bytes'] == 0
+    assert row['reason'] == 'allocation refused: ValueError: nested link or filesystem'
+
+
+def test_allocated_counts_proven_links_without_following_them(repo):
+    _, primary, tree = repo
+    skills_src = tree.parent / 'skills-src'
+    _project_kit(primary, tree, skills_src, instructions=False)
+    (skills_src / 'bobbin' / 'large').write_bytes(b'x' * (1 << 20))
+    links = c.projected_skill_links(tree)
+    assert links == {tree / h / 'skills' / n for h in ('.claude', '.agents')
+                     for n in ('bobbin', 'quipu')}
+    with pytest.raises(ValueError, match='nested link or filesystem'):
+        c.allocated(tree)
+    assert c.allocated(tree, links) < (1 << 20)
+
+
+@pytest.mark.parametrize('content, refused', [
+    ('block', False),
+    ('block-plus-work', True),
+    ('other', True),
+])
+def test_untracked_instruction_files_are_kit_only_as_the_bare_tooling_block(repo, content, refused):
+    from shantytown.tooling import BEGIN, END
+    _, _, tree = repo
+    block = f'{BEGIN}\n## Crew tooling\n{END}\n'
+    text = {'block': block, 'block-plus-work': 'notes\n' + block, 'other': 'notes\n'}[content]
+    (tree / 'CLAUDE.md').write_text(text)
+    (tree / 'AGENTS.md').write_text(block)
+    reason = c.tree_refusal(tree)
+    assert (reason == 'dirty or untracked work, or unreadable status') is refused
+    if not refused:
+        assert reason == ''
