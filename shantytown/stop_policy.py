@@ -536,7 +536,7 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
     def queue_reader(*, owners):
         nonlocal queue
         if queue is None:
-            queue = stop_queue(root, reg, sorted(set(owners) | {me}), me)
+            queue = feed_mod.queue_state(root, reg, owners=sorted(set(owners) | {me}))
         return queue
 
     try:
@@ -600,38 +600,6 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
         log = wake_log if wake_log is not None else WakeLog(root)
         inp.minutes_quiet = log.minutes_since(me, now or time.time())
     return inp
-
-
-def _queue_rows(value):
-    if (not isinstance(value, list) or len(value) != 2
-            or not all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
-                       for rows in value)):
-        raise ValueError("cached stop queue is malformed")
-    return value
-
-
-def stop_queue(root, reg, owners, me):
-    """The stop's one board read (ready, active), within the stale tier.
-
-    The run() scope admits board answers up to its stale ttl (300 s for the
-    administrator), but an owner projection never used that tier: on a busy
-    board each stop restarted it, three field queries of about 240 KB each
-    plus the candidate read, and the stop hook fires on every turn end.
-    Within the ttl this answer is reused across stops. The stopping agent's
-    own writes through st invalidate it, so its next stop reads the board
-    again; other agents' changes are what the ttl admits. With no stale_ok()
-    scope the read stays exact.
-    """
-    from pathlib import Path
-    from .seeds_read_cache import stale_lookup
-    parts = ["stop-queue-v1", str(Path(root).resolve()), list(owners)]
-    hit, publish = stale_lookup(parts, _queue_rows, agent=me)
-    if hit is not None:
-        return hit[0], hit[1]
-    ready, active = feed_mod.queue_state(root, reg, owners=owners)
-    if publish is not None:
-        publish([list(ready), list(active)])
-    return ready, active
 
 
 def ephemeral_free_slots(root) -> int:

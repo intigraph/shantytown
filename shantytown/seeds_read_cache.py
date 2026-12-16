@@ -215,29 +215,22 @@ def _stale_fence_age() -> float:
     return min(ttl, _cap())
 
 
-def stale_lookup(parts, validate, *, ttl=None, owner_display=False, agent=None):
+def stale_lookup(parts, validate, *, ttl=None, owner_display=False):
     """(hit, publish) for one bounded-staleness key; (None, None) when off.
 
     `publish(result)` stores a fresh answer only if no write bumped the
-    generation since this lookup. With `agent`, only that agent's own writes
-    through st invalidate the answer: other agents' board changes are what
-    the ttl already admits, and the host-wide generation moves with every one
-    of them, so a busy host never reused an answer.
+    generation since this lookup.
     """
     ttl = _STALE_TTL.get() if ttl is None else ttl
     if (ttl <= 0 or _DIRECT_READS.get() or _PROJECTION.get() is not None
             or _READ_SNAPSHOT.get()[0] or os.environ.get("ST_SEEDS_READ_CACHE") == "0"
             or stale_ttl() <= 0):
         return None, None
-    if agent is not None and (owner_display or not isinstance(agent, str) or not agent):
-        return None, None
-    key = hashlib.sha256(json.dumps(["stale-v1", *parts]
-                                    + ([["agent", agent]] if agent else [])).encode()).hexdigest()
-    name = (_agent_generation_name(agent) if agent
-            else _OWNER_GENERATION if owner_display else _GENERATION)
+    key = hashlib.sha256(json.dumps(["stale-v1", *parts]).encode()).hexdigest()
+    name = _OWNER_GENERATION if owner_display else _GENERATION
 
     def current_generation(directory):
-        return _generation(directory, name)
+        return (_generation(directory, name) if owner_display else _generation(directory))
 
     try:
         directory = _directory()
