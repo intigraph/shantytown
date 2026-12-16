@@ -127,8 +127,9 @@ def bounded(value, limit):
     return ' '.join(str(value).split()).encode('utf-8')[:limit].decode('utf-8', errors='ignore')
 
 
-def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver):
-    """Run once under the PR-event lock after admission, including prior failures."""
+def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver,
+          retries=True, skip=()):
+    """Run under the PR-event lock. Only the final pass picks up orphan retries."""
     ledger = pe._ledger(root)
     notices, outcomes = {}, {}
     for row in ledger:
@@ -139,7 +140,7 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
     candidates = {e['event_id']: e for e in events if e.get('reason') == 'ci-red'
                   and not pe.is_main_red(e)}
     candidates.update({eid: r['event'] for eid, r in notices.items()
-                       if r['outcome'] == 'notify-failed' and r['attempts'] < 2})
+                       if retries and r['outcome'] == 'notify-failed' and r['attempts'] < 2})
 
     def red_head(ev):
         return (ev.get('forge', 'github'), ev['repo'], ev['pr'], ev['head'])
@@ -157,6 +158,8 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             stream.write(json.dumps(row, sort_keys=True) + '\n')
 
     for eid, ev in candidates.items():
+        if eid in skip:
+            continue
         previous = notices.get(eid, {})
         if previous and (previous['outcome'] != 'notify-failed' or previous['attempts'] >= 2):
             continue

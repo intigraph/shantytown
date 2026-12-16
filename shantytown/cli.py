@@ -7173,6 +7173,7 @@ def _drain_events(a, discovery=None) -> int:
                           if j.get("job") == "triage" and pe.terminal_triage(j)}
         capped_heads = pe.blocked_triage_caps(jobs) | terminal_heads
         settled = pe.settled(a.root)
+        newly_capped = set()
         for repair in repairs:
             if (repair["repo"], repair["pr"], repair["head"]) not in capped_heads:
                 continue
@@ -7184,6 +7185,7 @@ def _drain_events(a, discovery=None) -> int:
                 print(f"  capped triage {repair['repo']}#{repair['pr']}: {detail}")
                 if not a.dry_run:
                     pe.settle(a.root, repair, "capped", time.time(), detail)
+                    newly_capped.add(eid)
             settled[eid] = dict(repair, outcome="capped")
         retryable = pe.blocked_triages(a.root, jobs) & {
             r["event_id"] for r in repairs}
@@ -7222,12 +7224,32 @@ def _drain_events(a, discovery=None) -> int:
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
         ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
-        seen = set()
-        for ev in events:
+        notify = not a.dry_run and (
+            _deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() in ("1", "true", "yes")
+        handled = set()
+
+        def admissions():
+            nonlocal rc
+            # Discovery and head selection must see the original chronology.
+            # Once selected, red events needn't wait behind unrelated launches.
+            ordered = sorted(events, key=lambda e: e.get("reason") != "ci-red") if notify else events
+            seen = set()
+            for event in ordered:
+                event_id = event["event_id"]
+                if event_id in seen:
+                    continue
+                seen.add(event_id)
+                yield event
+                # Resume after every admission path, including a hold or refusal.
+                # Historical settlements share one ledger scan at the end.
+                if (notify and event.get("reason") == "ci-red"
+                        and (event_id not in done or event_id in newly_capped)):
+                    handled.add(event_id)
+                    if not _drain_ci_red_notices(a, [event], final=False):
+                        rc = CANNOT_TELL
+
+        for ev in admissions():
             eid = ev["event_id"]
-            if eid in seen:
-                continue
-            seen.add(eid)
             if eid in done:
                 if ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
@@ -7518,8 +7540,8 @@ def _drain_events(a, discovery=None) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
-        # One pass keeps failed deliveries pending until the next drain.
-        if not _drain_ci_red_notices(a, events):
+        # A failure in this pass only becomes eligible on the next drain.
+        if notify and not _drain_ci_red_notices(a, events, skip=handled):
             rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
@@ -7532,12 +7554,10 @@ def _drain_events(a, discovery=None) -> int:
     return rc
 
 
-def _drain_ci_red_notices(a, events) -> bool:
+def _drain_ci_red_notices(a, events, *, final=True, skip=()) -> bool:
     """Durable CI RED owner notices when SHANTY_CI_RED_NOTIFY is
     on. False when the notice state is UNKNOWN (the drain then exits 2)."""
     from . import ephemeral as eph
-    if a.dry_run or (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() not in ("1", "true", "yes"):
-        return True
     from . import ci_red_notify
     try:
         fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
@@ -7548,7 +7568,10 @@ def _drain_ci_red_notices(a, events) -> bool:
         ci_red_notify.drain(
             a.root, events, registry=_registry(a), jobs=eph.records(a.root),
             assignee=lambda item: _tracker(a).get(item).assignee,
-            fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver)
+            fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver,
+            retries=final, skip=skip)
+        if not final:
+            return True
         for line in ci_red_notify.itemless_digest(
                 a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
                 deliver=deliver):
