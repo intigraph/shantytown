@@ -410,9 +410,11 @@ def record_author(root, rec, result):
     and could never arm auto-merge. Best-effort: the PR exists either way.
     """
     try:
-        return preflight.record_authorship(result, root=root, actor=rec['name'])
+        return preflight.record_authorship(result, root=root, actor=rec['name'],
+                                            repo=rec['repo'], loud=True)
     except Exception as error:  # noqa: BLE001 - a missing fact is reported, never fatal
-        return f'authorship NOT recorded: {type(error).__name__}'
+        return preflight.authorship_failure(rec['repo'], result.get('number', '?'),
+                                            f'{type(error).__name__}: {error}', loud=True)
 
 
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):
@@ -445,7 +447,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             with (api_context() if api_context else nullcontext(api)) as request:
                 receipt = publish(rec, head, api=request, verdict=verdict, summary=summary,
                                   root=root)
-            authorship = receipt.pop('authorship', None)
+            prior = rec.get('publication') or {}
+            if prior.get('authorship') and prior.get('pr') == receipt.get('pr'):
+                receipt.setdefault('authorship', prior['authorship'])
             rec['publication'] = receipt
             if receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -459,8 +463,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 outcome['final'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
-            if authorship:
-                outcome['authorship'] = authorship
+        if receipt.get('authorship'):
+            outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
     saved = rec.get('branch_checkpoint') or {}
@@ -483,6 +487,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
+    if (note := outcome.get('authorship', '')).startswith('NOT recorded:'):
+        where += f'; authorship {note}; auto-merge will refuse'
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
 
 

@@ -519,10 +519,21 @@ def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkey
     assert seen == [(root, rec['name'])]
     assert saved['end_publication']['state'] == 'published'
     assert saved['end_publication']['authorship'] == (
-        'authorship NOT recorded: OSError' if failure else
+        'NOT recorded: OSError: quipu down' if failure else
         f"recorded PR authoredByAgent {rec['name']}")
-    # The strict publication receipt never carries the note.
-    assert 'authorship' not in saved['publication']
+    assert saved['publication']['authorship'] == saved['end_publication']['authorship']
+
+
+def test_done_missing_node_warns_without_retracting_pr(source, monkeypatch, capsys):
+    root, _, rec = source
+    (root / 'shantytown.toml').write_text('[ephemeral]\nverdict_graph = "urn:test:verdicts"\n')
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, 'github', True, 'project-new', None, ('private', 'clean'), done=True)
+    saved = eph.read(root, rec['name'])
+    note = 'NOT recorded: create result missing node_id'
+    assert 'ERROR authorship NOT recorded for owner/repo#7: create result missing node_id' in capsys.readouterr().err
+    assert saved['publication']['authorship'] == saved['end_publication']['authorship'] == note
+    assert f'authorship {note}; auto-merge will refuse' in saved['result']['summary']
 
 
 def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public'):

@@ -48,6 +48,8 @@ def summary(rec, evidence):
         head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')
+    if ending.get('authorship', '').startswith('NOT recorded:'):
+        parts.append('Authorship NOT recorded, auto-merge will refuse.')
     pointer = f" Evidence: {evidence}."
     if len(pointer) > 400:
         raise ValueError('evidence identifier exceeds receipt budget')
