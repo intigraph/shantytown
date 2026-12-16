@@ -241,9 +241,75 @@ store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 
+## The operator (`[operator]`)
+
+Shantytown names no person in its source. Every label, title prefix and
+matcher that refers to the human who runs a deployment is derived from one
+handle, `name` (default `operator`):
+
+```toml
+[operator]
+name = "operator"            # lowercase handle
+notes_prefix = "operator"    # item-note fields; defaults to name
+repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
+vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namespace spellings
+```
+
+`vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
+Quechua facts may still use. Reads accept them as the canonical namespace
+(`https://w3id.org/intigraph/quechua/ns#`); nothing is written under them and
+stored facts are never rewritten. Without aliases, Quechua reads use the canonical namespace.
+For episodes and rulings, `st-context` also checks the deployment ontology.
+It lists the predicates checked and counts duplicate links only once before
+applying each section's limit.
+
+**Breaking upgrade: legacy vocabulary is no longer read by default.** Earlier
+releases always read one hard-coded earlier namespace for `blockedOn`,
+`Directive`/`aboutWorkItem`/`trackedBy` and the job catalogue's `sourceKind`,
+`owner` and `enabled`. That namespace is now read only when it is listed in
+`vocabulary_aliases`. A deployment whose stored facts still use it loses those
+facts on upgrade: legacy blocker edges stop holding work back, so blocked work
+reappears in ready lists and haul; directives linked only under it drop out of
+ranking and `st-context`; and a job catalogue spelled in it is refused. Before
+installing this release on such a deployment:
+
+1. Add the earlier namespace to `[operator] vocabulary_aliases` in
+   `shantytown.toml`. An older st refuses the unknown key, so install first and
+   add the key immediately after, before the next tend or haul runs.
+2. Reload the stored rank queries (see below).
+3. Run `st ops doctor`. Its `STORED BLOCKER VOCABULARY` row reads which
+   `blockedOn` spellings the tracker graphs actually hold and exits 1, naming
+   each one, when a spelling is neither canonical nor listed in
+   `vocabulary_aliases`; it exits 2 when the store cannot be read. A missing
+   alias otherwise looks exactly like "no blockers".
+
+The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
+the `directive_label` parameter. Reload the stored queries before installing a
+shantytown that passes it.
+
+Two release identities are repository settings, not source:
+`SHANTY_SHARE_REPOSITORY` (environment, default the project's repository) names
+where the repository share is published, and the repository variable
+`HOMEBREW_TAP_REPO` names the tap that `release.yml` notifies (unset: no
+notification; the tap reconciles on its own schedule).
+
+| Derived from `name` | Default |
+|---|---|
+| ASK labels | `needs-operator`, `decision-operator` (plus `blocked:human`, `desk`, `decision-needed`) |
+| Human-blocked labels | `blocked:needs-operator`, `needs-operator-decision` |
+| ASK title prefix (case-insensitive) | `ASK operator` |
+| Directive label and directive IRI prefix | `operator-directive`, `<ontology>operator-directive-` |
+| Ruling line read by the Stop reminder | `[from operator] operator ruling: ...` |
+| Person recorded by `cy record decision --by` | `person-operator` |
+
+`notes_prefix` names the ask provenance fields the gate backstop reads
+(`<prefix>_quote`, `<prefix>_source`, `<prefix>_ask_at`) and its notices
+(`<PREFIX> ASK NOT STARTED ...`). A deployment that already uses other
+spellings sets them here, never in source. Unknown keys are refused.
+
 ## Gate backstop recipients (`[escalation]`)
 
-The gate backstop sends stalled-gate notices and a Steve ask that has not been
+The gate backstop sends stalled-gate notices and an operator ask that has not been
 started to the administrator. The administrator is the one crew card whose role
 is `administrator`. On a host whose `[host] name` is set, only that host's cards
 and cards with no host count. If two cards hold the role, the backstop refuses:

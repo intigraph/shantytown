@@ -1,8 +1,9 @@
 """Revalidate the dependency and activity before admitting a chase task."""
 from datetime import datetime, timedelta, timezone
+from . import operator_policy
 
 SOURCE = "chaski:stale-blocker"
-EXCLUDED = {"hold", "held", "blocked", "parked", "decision", "external", "needs-stiwi",
+EXCLUDED = {"hold", "held", "blocked", "parked", "decision", "external",
             "desk", "desk-card", "decision-needed", "gate", "human"}
 
 
@@ -23,6 +24,15 @@ def _detail(adapter, item):
     return row
 
 
+def _held(label):
+    """Whole configured operator labels first: a prefix rule alone misses
+    decision-<name> and blocked:needs-<name>."""
+    value = label.strip().lower()
+    policy = operator_policy.current()
+    human = policy.ask_labels | {policy.blocked_label, policy.needs_decision_label}
+    return value in human or value.split(":")[0] in EXCLUDED
+
+
 def check(adapter, event, ready, now=None):
     """Return the drain's (disposition, reason), or None to continue."""
     now = now or datetime.now(timezone.utc)
@@ -37,8 +47,8 @@ def check(adapter, event, ready, now=None):
         if (row["revision"] != event["revision"] or row["status"] != "open"
                 or row["issue_type"] not in {"task", "bug", "feature", "chore"}
                 or row["defer_until"] or row["lane"] == "later"
-                or row["title"].strip().lower().startswith("ask stiwi")
-                or any(v.strip().lower().split(":")[0] in EXCLUDED for v in row["labels"])
+                or row["title"].strip().lower().startswith(operator_policy.current().ask_title_prefix)
+                or any(_held(v) for v in row["labels"])
                 or any(d["dependency_type"] == "blocks" and d["status"] != "closed" for d in row["dependencies"])):
             return "superseded", "blocker no longer eligible"
         if row["assignee"] != ready["assignee"] or set(row["labels"]) != set(ready["labels"]):

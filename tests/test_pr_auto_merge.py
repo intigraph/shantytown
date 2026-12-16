@@ -119,10 +119,15 @@ def test_dry_run_never_calls_effect_or_readback():
     assert f.calls == []
 
 
-@pytest.mark.parametrize('repo', ['intigraph/quipu', 'scbrown/quipu'])
+@pytest.mark.parametrize('repo', ['intigraph/quipu', 'legacy-owner/quipu'])
 @pytest.mark.parametrize('path', ['scripts/ci/change-class.py', 'ci/change-classes.yml'])
 @pytest.mark.parametrize('rename', [False, True])
-def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(repo, path, rename):
+def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(repo, path, rename, monkeypatch):
+    # A renamed repository is recognised through the deployment's
+    # [operator] repository_aliases, never a name built into source.
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, '_load', lambda root=None: (config.OperatorPolicy(
+        repository_aliases=(('legacy-owner/quipu', 'intigraph/quipu'),)), None))
     f = Forge(); f.info.update(changed_files=1)
     f.info['base']['sha'] = 'b'*40
     files = [{'filename': 'docs/moved.md' if rename else path,
@@ -135,6 +140,49 @@ def test_quipu_classifier_authority_cannot_arm_even_with_approval_or_none_mode(r
         auto.arm(repo, 7, HEAD, gh=gh, run=f.run, review_mode='none',
                  verdict={'approved': True}, dry_run=True)
     assert not f.calls
+
+
+def _classifier_pr(repo):
+    f = Forge(); f.info.update(changed_files=1)
+    f.info['base']['sha'] = 'b'*40
+    files = [{'filename': 'ci/change-classes.yml', 'status': 'modified'}]
+
+    def gh(endpoint):
+        if '/files?' in endpoint: return files
+        return f.gh(endpoint.replace('repos/'+repo, 'repos/o/n'))
+    return f, gh
+
+
+def test_alias_mapping_the_protected_repo_elsewhere_cannot_unprotect_it(monkeypatch):
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, '_load', lambda root=None: (config.OperatorPolicy(
+        repository_aliases=(('intigraph/quipu', 'other/repo'),)), None))
+    f, gh = _classifier_pr('intigraph/quipu')
+    with pytest.raises(eph.Refused, match='classifier'):
+        auto.arm('intigraph/quipu', 7, HEAD, gh=gh, run=f.run, review_mode='none',
+                 verdict={'approved': True}, dry_run=True)
+    assert not f.calls
+
+
+@pytest.mark.parametrize('repo', ['intigraph/quipu', 'legacy-owner/quipu', 'o/n'])
+def test_unreadable_operator_policy_refuses_auto_arm_with_zero_effects(repo, monkeypatch, tmp_path):
+    from shantytown import config, operator_policy
+    (tmp_path / 'shantytown.toml').write_text('[operator]\nname = "Not A Handle"\n')
+    cfg, error = config.load_or_default(tmp_path)
+    assert error is not None
+    monkeypatch.setattr(operator_policy, '_load', lambda root=None: (cfg.operator, error))
+    f, gh = _classifier_pr(repo)
+    with pytest.raises(eph.Refused, match='operator policy UNKNOWN'):
+        auto.arm(repo, 7, HEAD, gh=gh, run=f.run, review_mode='none',
+                 verdict={'approved': True}, dry_run=False)
+    assert not f.calls
+
+
+def test_absent_config_keeps_neutral_defaults_for_auto_arm(monkeypatch, tmp_path):
+    from shantytown import operator_policy
+    monkeypatch.undo()
+    operator_policy._CACHE.clear()
+    assert operator_policy.checked(tmp_path).repository_aliases == ()
 
 
 @pytest.mark.parametrize('fault', ['none', 'missing-count', 'bool-count', 'large', 'partial',

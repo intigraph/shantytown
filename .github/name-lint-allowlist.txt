@@ -1,0 +1,5 @@
+# Paths the deployment-configured name lint skips (scripts/lint-names.py).
+# Release notes and the docs book quote tracker text and operator rulings
+# verbatim; product source, scripts and tests are always scanned.
+CHANGELOG.md
+docs/*

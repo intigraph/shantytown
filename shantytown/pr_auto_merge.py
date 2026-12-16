@@ -7,6 +7,7 @@ import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
+from . import operator_policy
 from .pr_drain_budget import Exhausted
 
 class ReviewRequired(eph.Refused):
@@ -95,9 +96,20 @@ def admission_policy(repo, info, *, gh):
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
 
 
+QUIPU_REPO = "intigraph/quipu"
+
+
 def quipu_ci_authority(repo, pr, head, info, gh):
     """Classifier inputs control required CI; approval cannot authorize auto-arm."""
-    if repo.casefold() not in {"intigraph/quipu", "scbrown/quipu"}:
+    try:
+        policy = operator_policy.checked()
+    except operator_policy.Unreadable as exc:
+        # Defaults would drop a renamed repository's protection silently.
+        raise eph.Refused(str(exc)) from None
+    # The protected slug is matched directly as well as through aliases, so an
+    # alias that maps it elsewhere cannot unprotect it.
+    if (repo.casefold() != QUIPU_REPO
+            and policy.canonical_repo(repo).casefold() != QUIPU_REPO):
         return
     count = info.get("changed_files")
     base = (info.get("base") or {}).get("sha")

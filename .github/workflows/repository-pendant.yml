@@ -14,6 +14,9 @@ jobs:
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
+      # A fork names its own share repository here; unset means the project's
+      # canonical repository.
+      SHANTY_SHARE_REPOSITORY: ${{ vars.SHANTY_SHARE_REPOSITORY }}
     steps:
       # repository_dispatch uses the default branch, so the verifier comes from
       # reviewed source, not a ref or shell expression supplied by the event.

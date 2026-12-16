@@ -157,10 +157,15 @@ def test_native_legacy_marker_retains_explicit_fallback(native):
 
 
 @pytest.mark.parametrize("state,visible", [('"open"', False), ('"closed"', True)])
-def test_native_technical_blocker_controls_active_haul(native, state, visible):
+@pytest.mark.parametrize("namespace", [seeds_plate.QUECHUA, "https://example.test/old#"])
+def test_native_technical_blocker_controls_active_haul(native, state, visible, namespace, monkeypatch):
+    from shantytown import config, operator_policy
+    if namespace != seeds_plate.QUECHUA:
+        policy = config.OperatorPolicy(vocabulary_aliases=(namespace,))
+        monkeypatch.setattr(operator_policy, "current", lambda: policy)
     load, tracker, _ = native
     load("dependency", owner='"other"', status=state)
-    load("waiting", extra=f'<{N}item/waiting> <https://scbrown.github.io/quechua/ns#blockedOn> <{N}item/dependency> .')
+    load("waiting", extra=f'<{N}item/waiting> <{namespace}blockedOn> <{N}item/dependency> .')
     rows = tracker().haul_active_rows("tim").exact()
     assert ("waiting" in {row["id"] for row in rows}) is visible
 
