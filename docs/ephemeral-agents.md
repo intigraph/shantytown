@@ -2212,6 +2212,19 @@ CI. The handoff includes `--expected-head` with the job's pin; require the nativ
 helper version that implements this option. This remains a handoff rather than
 an automatic merge. Operator holds and deployment safeguards still apply.
 
+### Commit checks in source worktrees
+
+For attended source jobs in linked Git worktrees, the launcher installs a
+`commit-msg` hook in the standard hooks directory. Only marked job gitdirs
+activate it. The hook checks the commit message and staged additions with
+the publication scanner. Correct flagged text and commit again. A custom
+hooks path or an existing foreign hook is preserved and the launcher reports
+the missing early check. Publication independently checks the committed range.
+
+Teardown removes the attended Codex rules file only when its recorded location
+and contents still match the job. A changed file or symlink is retained and
+the cleanup outcome is recorded in the ledger.
+
 ### Publishing an existing-PR task repair
 
 Task PR titles use `type(scope): description` without a tracker ID. For public

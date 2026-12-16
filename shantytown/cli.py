@@ -6348,6 +6348,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     kit_unavailable=unavailable, kit_error=kit_error,
                     kit_source=kit_source):
                 raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+        if rec.get("worktree_of") and eph.source_job(rec) and not uid_launch:
+            from . import job_commit
+            rec["publication_public"] = eph.public_source(rec)
+            rec["commit_lint"] = job_commit.install(rec["workspace"], public=rec["publication_public"])
+            if rec["commit_lint"] != "installed":
+                print(f"  commit lint unavailable: {rec['commit_lint']}", file=sys.stderr)
         # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
         # report and a teardown, including a launch that is refused.
         if recruitment is not None:

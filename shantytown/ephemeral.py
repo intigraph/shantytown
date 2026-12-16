@@ -2960,7 +2960,9 @@ def validation_command() -> str:
     return f"{shlex.quote(sys.executable)} -m shantytown.job_validation"
 
 
-def task_pr_metadata(rec: dict) -> str:
+def public_source(rec: dict) -> bool:
+    if "publication_public" in rec:
+        return rec["publication_public"]
     from . import publication_text
     from .forgejo import parse_remote
     from .pr_preflight import github
@@ -2978,13 +2980,17 @@ def task_pr_metadata(rec: dict) -> str:
         else:
             remote = parse_remote(result.stdout.strip()) if result.returncode == 0 else None
         if remote and remote[0].lower() not in _GITHUB_HOSTS:
-            public = False
+            public = rec["repo"].lower() in publication_text.policy().publication_public_forgejo_repos
         elif remote:
             try:
                 public = publication_text.public_target(github, rec["repo"])
             except publication_text.Refused:
                 pass
-    if public:
+    return public
+
+
+def task_pr_metadata(rec: dict) -> str:
+    if public_source(rec):
         return ("PUBLIC METADATA: Keep tracker IDs, crew names, private operational details "
                 "and digests out of commit messages, added source comments, PR titles and bodies. "
                 "If --publish refuses with configured-tracker-id, repair only your OWN "

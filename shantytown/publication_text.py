@@ -451,6 +451,20 @@ def commits(read, base, head, *, item_exists=None, public=True):
         raise Refused("publication refused: delta-unreadable") from None
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+
+
+def staged(read, message, *, public):
+    """Use Git's index (including an alternate index for a partial commit)."""
+    item_exists = item_checker()
+    scan([("commit message", message)], item_exists=item_exists, public=public)
+    patch = read("diff", "--cached", "--unified=0", "--no-ext-diff", "--no-textconv", "--no-renames")
+    # The empty revision makes post-image reads use :path from the same index.
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+
+
+def _scan_patch(read, patch, head, *, item_exists, public):
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
     workflow = False
