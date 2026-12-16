@@ -76,6 +76,60 @@ def test_alert_hint_refuses_conflicting_fields(bad):
         pe.parse(json.dumps(_alert_hint() | bad))
 
 
+@pytest.mark.parametrize('case', ['fire', 'queued', 'acked', 'stale', 'wrong-owner',
+                                  'wrong-graph', 'duplicate', 'unsafe', 'early'])
+def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
+    import time
+    from types import SimpleNamespace
+
+    root, _, launched, _, _ = codex_store
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('triage = "codex"\n')
+    tracker = cli._tracker(cli._parse_args(['--root', str(root), 'agent', 'spawn', '--list']))
+    item = SimpleNamespace(id='it-1', status='open', assignee='other' if case == 'wrong-owner' else 'ops',
+                           revision=3, priority=2, issue_type='task')
+    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(graph='board'), raising=False)
+    monkeypatch.setattr(tracker, 'get', lambda _: item)
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    (root / 'alert-intents').mkdir(mode=0o700)
+    event = _alert_hint()
+    identity = event['alert_identity']
+    row = dict(kind=identity['fingerprint_kind'], fingerprint=identity['fingerprint'],
+               startsAt=identity['onset_utc'], item='it-1', keeper='ops', active=True,
+               sre_action='investigate', firing=True, ack_state='known', acked=case == 'acked',
+               ack_window_s=10**10 if case == 'early' else 60, suppressed=False,
+               adopted=False, test=False, canary=False)
+    now = time.time_ns()
+    generation = dict(graph='other' if case == 'wrong-graph' else 'board', complete=True,
+                      alerts=[row, row] if case == 'duplicate' else [row],
+                      observed_ns=now - (601 * 10**9 if case == 'stale' else 0))
+    path = root / 'investigate-alert.json'
+    path.write_text(json.dumps(generation))
+    path.chmod(0o666 if case == 'unsafe' else 0o600)
+    action = dict(event, reason='investigate-alert', item='it-1', observed_ns=now,
+                  alert_identity=[row['kind'], row['fingerprint'], row['startsAt']])
+    stream = _write(tmp_path / 'events', action, dict(action, revision=2))
+    args = ('--drain-events', str(stream), '--investigate-alerts')
+    if case not in ('fire', 'queued'):
+        assert _st(root, *args) == cli.CANNOT_TELL
+        assert not launched and not eph.tickets(root)
+        return
+    if case == 'queued':
+        original = eph.routing
+        monkeypatch.setattr(eph, 'routing', lambda p: dict(original(p), cap=0))
+        assert _st(root, *args) == cli.OK
+        assert len(eph.tickets(root)) == 1 and not launched
+        monkeypatch.setattr(eph, 'routing', original)
+        assert _st(root, '--drain') == cli.OK
+        assert not launched
+    for _ in range(2):
+        assert _st(root, *args) == cli.OK
+    job, = eph.records(root)
+    assert job['request_id'] == action['event_id']
+    assert job['recruit']['requester'] == 'chaski'
+    assert len(launched) == 1 and not eph.tickets(root)
+
+
 def test_disabled_alerts_never_touch_forge_or_settle(store, tmp_path, monkeypatch, capsys):
     from shantytown import pr_triage
     root, _, launched = store
@@ -1757,57 +1811,3 @@ def test_hand_spawn_has_no_chase_attribution(store, monkeypatch):
     assert len(launched) == 1
     assert "source" not in job and "source" not in (job.get("recruit") or {})
     assert not job.get("request_id")
-
-
-@pytest.mark.parametrize('case', ['fire', 'queued', 'acked', 'stale', 'wrong-owner',
-                                  'wrong-graph', 'duplicate', 'unsafe', 'early'])
-def test_investigate_action_drain(codex_store, monkeypatch, tmp_path, case):
-    import time
-    from types import SimpleNamespace
-
-    root, _, launched, _, _ = codex_store
-    with (root / 'shantytown.toml').open('a') as config:
-        config.write('triage = "codex"\n')
-    tracker = cli._tracker(cli._parse_args(['--root', str(root), 'agent', 'spawn', '--list']))
-    item = SimpleNamespace(id='it-1', status='open', assignee='other' if case == 'wrong-owner' else 'ops',
-                           revision=3, priority=2, issue_type='task')
-    monkeypatch.setattr(tracker, 'prove_store', lambda: SimpleNamespace(graph='board'), raising=False)
-    monkeypatch.setattr(tracker, 'get', lambda _: item)
-    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
-    (root / 'alert-intents').mkdir(mode=0o700)
-    event = _alert_hint()
-    identity = event['alert_identity']
-    row = dict(kind=identity['fingerprint_kind'], fingerprint=identity['fingerprint'],
-               startsAt=identity['onset_utc'], item='it-1', keeper='ops', active=True,
-               sre_action='investigate', firing=True, ack_state='known', acked=case == 'acked',
-               ack_window_s=10**10 if case == 'early' else 60, suppressed=False,
-               adopted=False, test=False, canary=False)
-    now = time.time_ns()
-    generation = dict(graph='other' if case == 'wrong-graph' else 'board', complete=True,
-                      alerts=[row, row] if case == 'duplicate' else [row],
-                      observed_ns=now - (601 * 10**9 if case == 'stale' else 0))
-    path = root / 'investigate-alert.json'
-    path.write_text(json.dumps(generation))
-    path.chmod(0o666 if case == 'unsafe' else 0o600)
-    action = dict(event, reason='investigate-alert', item='it-1', observed_ns=now,
-                  alert_identity=[row['kind'], row['fingerprint'], row['startsAt']])
-    stream = _write(tmp_path / 'events', action, dict(action, revision=2))
-    args = ('--drain-events', str(stream), '--investigate-alerts')
-    if case not in ('fire', 'queued'):
-        assert _st(root, *args) == cli.CANNOT_TELL
-        assert not launched and not eph.tickets(root)
-        return
-    if case == 'queued':
-        original = eph.routing
-        monkeypatch.setattr(eph, 'routing', lambda p: dict(original(p), cap=0))
-        assert _st(root, *args) == cli.OK
-        assert len(eph.tickets(root)) == 1 and not launched
-        monkeypatch.setattr(eph, 'routing', original)
-        assert _st(root, '--drain') == cli.OK
-        assert not launched
-    for _ in range(2):
-        assert _st(root, *args) == cli.OK
-    job, = eph.records(root)
-    assert job['request_id'] == action['event_id']
-    assert job['recruit']['requester'] == 'chaski'
-    assert len(launched) == 1 and not eph.tickets(root)

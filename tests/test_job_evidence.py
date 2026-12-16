@@ -175,31 +175,6 @@ def test_alert_child_checks_stored_parent_on_seeds(monkeypatch, parent):
     assert calls == [('show', 'work-1.1', '--json')]
 
 
-@pytest.mark.parametrize('repo_size, oversized', [(105, False), (200, False), (200, True)])
-def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_path, repo_size, oversized):
-    rec = _rec(tmp_path, spawned_by='worker', publication={
-        'repo': 'org/' + 'r' * repo_size, 'pr': 42, 'head': 'a' * 40})
-    child = 'run-' + 'x' * (600 if oversized else 365)
-    events, comments, ended = [], [], []
-    _, problems = eph.finish(
-        tmp_path, rec['name'], 'done', 'complete', 'report',
-        persist_event=lambda **kw: events.append(kw),
-        comment=lambda item, body: comments.append(body),
-        create_evidence=lambda record, body: child,
-        schedule_teardown=ended.append, now=NOW)
-    assert ended == [rec['name']]
-    [event] = events
-    assert event['rose'] and len(event['detail']) <= 600
-    if oversized:
-        assert problems and not comments
-        assert 'UNKNOWN' in event['detail']
-    else:
-        assert not problems
-        assert len(comments) == 1 and event['detail'].endswith(comments[0])
-        assert '#42' in comments[0] and 'a' * 40 in comments[0]
-        assert comments[0].endswith(f'Evidence: {child}.')
-
-
 @pytest.mark.parametrize('case', [
     'no-reservation', 'no-writer', 'moved', 'open', 'assigned', 'wrong-episode',
     'wrong-report', 'missing-child', 'unreadable', 'valid',
@@ -284,3 +259,28 @@ def test_alert_finish_replay(tmp_path, monkeypatch, case):
         assert [len(c['body']) for c in comments] == []
         assert len(errors) == 2 and all('evidence UNKNOWN' in e for e in errors)
         assert len(events) == 2 and all('evidence UNKNOWN' in e and len(e) <= 600 for e in events)
+
+
+@pytest.mark.parametrize('repo_size, oversized', [(105, False), (200, False), (200, True)])
+def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_path, repo_size, oversized):
+    rec = _rec(tmp_path, spawned_by='worker', publication={
+        'repo': 'org/' + 'r' * repo_size, 'pr': 42, 'head': 'a' * 40})
+    child = 'run-' + 'x' * (600 if oversized else 365)
+    events, comments, ended = [], [], []
+    _, problems = eph.finish(
+        tmp_path, rec['name'], 'done', 'complete', 'report',
+        persist_event=lambda **kw: events.append(kw),
+        comment=lambda item, body: comments.append(body),
+        create_evidence=lambda record, body: child,
+        schedule_teardown=ended.append, now=NOW)
+    assert ended == [rec['name']]
+    [event] = events
+    assert event['rose'] and len(event['detail']) <= 600
+    if oversized:
+        assert problems and not comments
+        assert 'UNKNOWN' in event['detail']
+    else:
+        assert not problems
+        assert len(comments) == 1 and event['detail'].endswith(comments[0])
+        assert '#42' in comments[0] and 'a' * 40 in comments[0]
+        assert comments[0].endswith(f'Evidence: {child}.')

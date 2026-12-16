@@ -4473,10 +4473,8 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     if wake is not None:
         wake = _wake_once(root, name, wake)
     evidence_problems = []
-    from .job_evidence import deliver, requires_alert_evidence
-    if create_evidence is None and requires_alert_evidence(rec):
-        evidence_problems.append("report evidence UNKNOWN (missing writer)")
-    elif create_evidence is not None:
+    if create_evidence is not None:
+        from .job_evidence import deliver
         try:
             rec = deliver(root, name, create=create_evidence, comment=comment)
         except Exception as error:
@@ -4485,6 +4483,10 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     problems = evidence_problems + notify(rec, persist_event=persist_event, comment=comment,
                       card_of=card_of, is_up=is_up, wake=wake,
                       assignee_of=assignee_of)
+    if create_evidence is None:
+        from .job_evidence import requires_alert_evidence
+        if requires_alert_evidence(rec):
+            problems.append("report evidence UNKNOWN (missing writer)")
     schedule_teardown(name)
     return rec, problems
 
