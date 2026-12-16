@@ -183,19 +183,23 @@ def command(args, tracker):
 
 
 def _command(args, tracker):
+    add = getattr(args, "add_label", None) or ()
+    remove = getattr(args, "remove_label", None) or ()
+    expected_revision = getattr(args, "if_revision", None)
+    if add or remove or expected_revision is not None:
+        from .files import FilesTracker
+        from .sd import SdTracker
+        if args.item_action != "update" or not isinstance(tracker, (SdTracker, FilesTracker)):
+            raise ValueError("each label edit or --if-revision requires update on the Seeds backend or files; "
+                             "no unguarded fallback")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+            raise ValueError("--if-revision must be a nonnegative integer")
     if args.item_action == "review-reservation":
         from .review_reservation import command as reserve
         return reserve(args, tracker)
     if any(getattr(args, name, None) for name in (
             "reviewer", "inherit_from", "replace_reviewer", "contributor")):
         raise ValueError("reviewer flags require the review-reservation action")
-    expected_revision = getattr(args, "if_revision", None)
-    if expected_revision is not None:
-        from .sd import SdTracker
-        if args.item_action != "update" or not isinstance(tracker, SdTracker):
-            raise ValueError("--if-revision requires update on the Seeds backend; no unguarded fallback")
-        if type(expected_revision) is not int or expected_revision < 0:
-            raise ValueError("--if-revision must be a nonnegative integer")
     if args.item_action in ("rescope", "ack"):
         from .sd import SdTracker
         if not isinstance(tracker, SdTracker):
@@ -310,6 +314,16 @@ def _command(args, tracker):
             path = getattr(args, key + "_file", None)
             if path:
                 fields[key] = _body(path)
+        if add or remove:
+            from .work_labels import change
+            from .br import UpdateConflict
+            if type(item.revision) is not int or item.revision < 1:
+                raise ValueError("label update revision UNKNOWN")
+            if expected_revision is not None and expected_revision != item.revision:
+                raise UpdateConflict(dict(code="CONFLICT", message="item revision changed",
+                                          details=dict(expected=expected_revision, actual=item.revision)))
+            expected_revision = item.revision
+            fields["labels"] = change(item.labels, add, remove)
         if not fields:
             raise ValueError("update requires explicit fields")
         if fields.get("status") == "closed":
@@ -406,7 +420,12 @@ def _command(args, tracker):
             queue_comment = record or queue_comment
         elif override_reason is not None:
             raise ValueError("--queue-override applies only when the queue policy is enforce")
-    if owner and active(prospective, owner):
+    labels_only = fields.keys() == {"labels"}
+    if labels_only and fields["labels"] == item.labels:
+        return {"id": item.id, "fields": fields, "result": "planned" if args.dry_run else "verified"}
+    # An ordinary label edit consumes no new slot. Removing a wait can
+    # reactivate the item and still needs normal capacity admission.
+    if owner and active(prospective, owner) and not (labels_only and active(asdict(item), owner)):
         ensure_room(tracker, owner, item, candidate=prospective)
     if not args.dry_run:
         from .br import BrTracker
@@ -424,7 +443,12 @@ def _command(args, tracker):
             if session:
                 options["session"] = session
         phase("SUBMIT")
-        tracker.update(item.id, **options, **fields)
+        updates = fields.copy()
+        if "labels" in updates and isinstance(tracker, SdTracker):
+            desired = set(updates.pop("labels"))
+            updates["add_labels"] = sorted(desired - set(item.labels))
+            updates["remove_labels"] = sorted(set(item.labels) - desired)
+        tracker.update(item.id, **options, **updates)
         phase("READBACK")
         after = exact(tracker, item.id)
         for key, value in fields.items():
@@ -433,6 +457,8 @@ def _command(args, tracker):
             # Missing evidence and other falsey values must still fail readback.
             if (key == "assignee" and value == "" and actual is None
                     and not getattr(after, "assignee_missing", False)):
+                continue
+            if key == "labels" and sorted(actual) == sorted(value):
                 continue
             if actual != value:
                 raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")

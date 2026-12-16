@@ -282,3 +282,31 @@ def test_an_item_comment_without_a_job_keeps_the_process_actor(monkeypatch):
     tracker, seen = _sd_writes(monkeypatch)
     cli._spawn_item_comment(None)('work-1', 'queue ticket expired')
     assert seen == [('comments', None)]
+
+
+@pytest.mark.parametrize('cause', ['report', 'died', 'launch refused'])
+def test_every_ending_writes_the_result_under_the_job_not_the_controller(
+        tmp_path, monkeypatch, cause):
+    # A summary was once authored by the lead whose process ended the job:
+    # every ending, whoever's process runs it, must name the job on its writes.
+    tracker, seen = _sd_writes(monkeypatch)
+    monkeypatch.setenv('SHANTY_AGENT', 'lead-process')
+    rec = _rec(tmp_path)
+    legs = {}
+
+    def finish(root, name, verdict, summary, cause, **kw):
+        legs.update(kw)
+        return eph.read(root, name), []
+
+    monkeypatch.setattr(eph, 'finish', finish)
+    monkeypatch.setattr(cli, '_panes', lambda a: None)
+    monkeypatch.setattr(cli, '_spawn_result_route', lambda *a: (None, None, None))
+    monkeypatch.setattr(cli, '_spawn_lane_release', lambda *a: '')
+    monkeypatch.setattr(cli, '_spawn_release_assignee', lambda *a: '')
+    cli._spawn_end(SimpleNamespace(root=tmp_path), rec['name'], 'done', 'result', cause,
+                   detached=True, drain=False)
+    legs['create_evidence'](rec, 'full result')
+    legs['comment'](rec['item'], 'Ephemeral task: DONE.')
+    assert [verb for verb, _ in seen] == ['create', 'comments']
+    assert all(actor == rec['name'] for _, actor in seen)
+    assert getattr(tracker, 'declared_actor', None) is None

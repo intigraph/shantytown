@@ -331,8 +331,10 @@ def tree_refusal(tree, run=git, *, fetch=True):
     from .fleet_storage import own_stash
     if own_stash(Path(tree), run):
         return 'stash present or unreadable'
-    state = run('-C', tree, 'status', '--porcelain', '--ignored', '--untracked-files=all')
-    if state.returncode or any(not line.startswith('!! ') for line in state.stdout.splitlines()):
+    # No --ignored: ignored files never refused a tree, and listing them one by
+    # one walked every .venv, ~2s per ended tree, twice per removal.
+    state = run('-C', tree, 'status', '--porcelain', '--untracked-files=all')
+    if state.returncode or state.stdout.strip():
         return 'dirty or untracked work, or unreadable status'
     peers = run('-C', tree, 'remote')
     if peers.returncode or not peers.stdout.strip():

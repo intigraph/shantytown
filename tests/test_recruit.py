@@ -6,6 +6,7 @@ import pytest
 
 from shantytown import cli
 from shantytown import ephemeral as eph
+from shantytown import governor_balance as gb
 from shantytown import recruit
 from shantytown.config import Ephemeral
 
@@ -52,6 +53,10 @@ def test_rank_keeps_priority_then_seeds_rank_inside_a_tier():
     ({"labels": ["repo:o/n", "feed:held"]}, {}, "held"),
     ({"labels": ["repo:o/n", "blocked:human"]}, {}, "blocked"),
     ({"status": "blocked"}, {}, "blocked"),
+    ({"labels": ["repo:o/n", "human-blocked"]}, {}, "blocked"),
+    ({"labels": ["repo:o/n", "acceptance-window:open"]}, {}, "blocked"),
+    ({"title": "Release: unmerged dependency"}, {}, "blocked"),
+    ({"title": "Smoke test: pending install"}, {}, "blocked"),
     ({"labels": ["repo:o/n", "parked"]}, {}, "parked"),
     ({"title": "later #parked"}, {}, "parked"),
     ({"labels": ["repo:o/n", "decision-needed"]}, {}, "decision-needed"),
@@ -77,19 +82,75 @@ def test_an_eligible_row_has_no_skip_reason():
     assert recruit.skip_reason(row("x"), state(forgejo=frozenset({"o/n"}), forge_token=True)) is None
 
 
-def test_harness_claude_first_then_codex_only_for_p0_p1():
-    refused = set()
-    assert recruit.harness_for({"priority": 2}, lambda h: True, refused) == "claude"
-    no_claude = lambda h: h != "claude"
-    refused = set()
-    assert recruit.harness_for({"priority": 1}, no_claude, refused) == "codex"
-    assert recruit.harness_for({"priority": 2}, no_claude, refused) is None
+@pytest.mark.parametrize("verdict", [gb.BALANCED, gb.REFRESH, gb.UNRATED])
+def test_fill_balances_each_reservation(tmp_path, verdict):
     asked = []
-    refused = set()
-    for p in (0, 1):
-        recruit.harness_for({"priority": p}, lambda h: asked.append(h) or False, refused)
-    # A refusal ends the fill for that harness: each governor is asked once.
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(7)], pol=policy(max_agents=7),
+                  admits=lambda h: asked.append(h) or True, balance=gb.Balance(verdict))
+    assert [t["harness"] for t in out.queued] == ["codex", "claude"] * 3 + ["codex"]
     assert asked == ["claude", "codex"]
+
+
+def test_named_account_preference_only_routes_default_accounts(monkeypatch):
+    from types import SimpleNamespace
+
+    account = SimpleNamespace(harness="claude", default=True)
+    cfg = SimpleNamespace(accounts={"standard": account})
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    assert cli._spawn_balance(None, cfg).prefer == "claude"
+    account.default = False
+    assert cli._spawn_balance(None, cfg) is None
+
+
+def test_ready_event_counts_previous_tickets_and_live_jobs(tmp_path):
+    pol = policy(max_agents=4)
+    eph.write(tmp_path, dict(name="eph-task-aaaaaa", state=eph.LIVE,
+                             item="busy", job="task", harness="codex"))
+    for item, verdict, expected in [
+            ("a", gb.Balance(gb.REFRESH), "claude"),
+            ("b", gb.Balance(gb.PREFER, "codex"), "codex"),
+            ("c", gb.Balance(gb.BALANCED), "claude")]:
+        event = dict(item=item, event_id=item, revision="v1")
+        ticket, why = recruit.enqueue_ready_work(tmp_path, pol, event, row(item),
+                                                  admits=lambda h: True, balance=verdict)
+        assert ticket and ticket["harness"] == expected, why
+
+
+def test_preference_stops_at_cap(tmp_path):
+    pol = policy(max_agents=4, max_agents_by_harness={"claude": 2})
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(4)], pol=pol,
+                  balance=gb.Balance(gb.PREFER, "base"))
+    assert [t["harness"] for t in out.queued] == ["claude", "claude", "codex", "codex"]
+
+
+def test_relative_load_and_configured_tie(tmp_path):
+    pol = policy(max_agents=5, max_agents_by_harness={"claude": 2, "codex": 6},
+                 harness_by_job={"task": "claude"})
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(5)], pol=pol)
+    assert [t["harness"] for t in out.queued] == ["claude", "codex", "codex", "codex", "claude"]
+
+
+def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
+    root, _, launched = store
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    for item in ("it-1", "it-2"):
+        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
+    assert [card.harness for card in launched] == ["codex", "claude"]
+
+
+@pytest.mark.parametrize("refused, override, expected", [
+    ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
+def test_spawn_balance(store, monkeypatch, refused, override, expected):
+    root, _, _ = store
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_spawn_governor_refusal",
+                        lambda a, card: "held" if card.harness == refused else "")
+    args = ["--harness", override] if override else []
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+               *args) == cli.OK
+    assert [r["harness"] for r in eph.live(root)] == [expected]
 
 
 # --- fill ------------------------------------------------------------------------
@@ -98,7 +159,7 @@ def policy(**changes):
     return Ephemeral(**{"max_agents": 2, "recruit": True, **changes})
 
 
-def fill(root, rows, *, pol=None, admits=lambda h: True, heads=lambda repo: [], **kw):
+def fill(root, rows, *, pol=None, now=NOW, admits=lambda h: True, heads=lambda repo: [], **kw):
     reads = []
 
     def read_ready():
@@ -107,7 +168,7 @@ def fill(root, rows, *, pol=None, admits=lambda h: True, heads=lambda repo: [], 
             raise rows
         return rows
     out = recruit.fill(root, pol or policy(), read_ready=read_ready, admits=admits,
-                       pr_heads=heads, now=NOW, log=lambda line: None, **kw)
+                       pr_heads=heads, now=now, log=lambda line: None, **kw)
     return out, reads
 
 
@@ -117,8 +178,50 @@ def test_fill_queues_ranked_work_into_free_slots_as_pool_tickets(tmp_path):
     ts = eph.tickets(tmp_path)
     assert sorted(t["item"] for t in ts) == ["b", "c"]
     assert {t["requester"] for t in ts} == {"pool"}
-    assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {("task", "o/n", "claude")}
+    assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {
+        ("task", "o/n", "claude"), ("task", "o/n", "codex")}
     assert "2 of 2 free slot(s) filled" in out.line()
+
+
+def test_gated_ready_work_leaves_the_slot_for_actionable_work(tmp_path):
+    # Human-only root resize, release dependency, alert observation and
+    # post-install verification can all appear in the ready snapshot.
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "unchanged", "blocked", NOW - 7 * 3600))
+    gated = [
+        row("verify", title="Release verification: waiting for acceptance"),
+        row("accept", title="Awaiting acceptance"),
+        row("wait", labels=["repo:o/n", "waiting-for-acceptance"]),
+        row("await", labels=["repo:o/n", "awaiting-acceptance"]),
+        row("resize", title="Resize hypervisor root", blocker_kind="human"),
+        row("release", title="Ship release", open_blockers=["unmerged-fix"]),
+        row("observe", title="Verify pool alert: 24h acceptance window still open"),
+        row("smoke", title="Smoke test", labels=["repo:o/n", "install:pending"]),
+    ]
+    eligible = row("fix", priority=3, title="Fix installer after acceptance window closed")
+    unchanged = row("unchanged", updated_at="2026-12-01T00:00:00Z", revision=1)
+    out, _ = fill(tmp_path, gated + [unchanged, eligible], pol=policy(max_agents=1))
+    assert out.skipped == {"blocked": len(gated), "blocked-reported": 1}
+    snapshot = recruit.snapshot(tmp_path, [unchanged], pr_heads=lambda repo: [], now=NOW)
+    event = {"item": "unchanged", "revision": 1}
+    assert recruit.ready_work_check(event, [unchanged], snapshot, set()) == (
+        "pending", "blocked-reported")
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["fix"]
+    assert recruit.ready_work_check(
+        {"item": "fix", "revision": 1}, [dict(eligible, revision=1)], state(), set()) is None
+    for item in gated:
+        event = {"item": item["id"], "revision": 1}
+        assert recruit.ready_work_check(event, [dict(item, revision=1)], state(), set()) == (
+            "superseded", "blocked")
+
+
+def test_unreadable_dependencies_keep_the_event_pending():
+    item = row("release", revision=1, unreadable_deps=1)
+    event = {"item": "release", "revision": 1}
+    assert recruit.rank([item], state()) == []
+    assert recruit.ready_work_check(event, [item], state(), set()) == (
+        "pending", "dependencies-unknown")
+    item.update(unreadable_deps=0, open_blockers=[])
+    assert recruit.ready_work_check(event, [item], state(), set()) is None
 
 
 def test_a_full_pool_reads_nothing(tmp_path):
@@ -149,8 +252,10 @@ def test_disk_floor_holds_the_fill(tmp_path):
 def test_governor_refusals_are_the_brake(tmp_path):
     out, _ = fill(tmp_path, [row("a", priority=2), row("b", priority=1)],
                   admits=lambda h: h == "codex")
-    assert [(t["item"], t["harness"]) for t in eph.tickets(tmp_path)] == [("b", "codex")]
-    eph.settle(tmp_path, eph.tickets(tmp_path)[0]["id"])
+    assert sorted((t["item"], t["harness"]) for t in eph.tickets(tmp_path)) == [
+        ("a", "codex"), ("b", "codex")]
+    for ticket in eph.tickets(tmp_path):
+        eph.settle(tmp_path, ticket["id"])
     out, _ = fill(tmp_path, [row("a", priority=0)], admits=lambda h: False)
     assert eph.tickets(tmp_path) == [] and "refused claude, codex" in out.line()
 
@@ -158,7 +263,8 @@ def test_governor_refusals_are_the_brake(tmp_path):
 def test_a_harness_cap_moves_work_to_the_fallback_or_stops(tmp_path):
     pol = policy(max_agents_by_harness={"claude": 0})
     fill(tmp_path, [row("a", priority=2), row("b", priority=0)], pol=pol)
-    assert [(t["item"], t["harness"]) for t in eph.tickets(tmp_path)] == [("b", "codex")]
+    assert sorted((t["item"], t["harness"]) for t in eph.tickets(tmp_path)) == [
+        ("a", "codex"), ("b", "codex")]
 
 
 def test_live_and_queued_items_are_not_recruited_twice(tmp_path):
@@ -379,12 +485,47 @@ def finished(name, item, verdict, ended, job="task"):
             "ended_at": ended, "result": {"verdict": verdict}}
 
 
-def test_a_recent_blocked_report_cools_its_item_and_an_old_one_does_not(tmp_path):
-    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 60))
-    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked",
-                                 NOW - recruit.BACKOFF_S - 60))
+@pytest.mark.parametrize("updated, expected", [
+    (None, []), ("invalid", []), ("2027-01-15T08:00:00Z", ["b"]),
+])
+def test_cleared_retry_requires_cooldown_and_later_item_update(tmp_path, updated, expected):
+    recent = NOW - 60
+    earlier = NOW - recruit.BACKOFF_S - 60.125
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", recent))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "b", "blocked", earlier))
     assert recruit.cooling(tmp_path, NOW) == {"a"}
-    fill(tmp_path, [row("a"), row("b")], pol=policy(max_agents=2))
+    fill(tmp_path, [
+        row("a", updated_at=updated, labels=["repo:o/n", f"retry-after:eph-task-aaaaaa:{recent}"]),
+        row("b", updated_at=updated, labels=["repo:o/n", f"retry-after:eph-task-bbbbbb:{earlier}"]),
+    ])
+    assert [t["item"] for t in eph.tickets(tmp_path)] == expected
+
+
+def test_prelabelled_task_needs_report_specific_clearance_after_typo_edit(tmp_path):
+    name = "eph-task-bbbbbb"
+    running = row("a", labels=["repo:o/n", f"retry-after:{name}"], revision=2)
+    ended = NOW - 7 * 3600
+    eph.write(tmp_path, finished(name, "a", "blocked", ended))
+    edited = dict(running, title="Corrected spelling", revision=3, updated_at="2027-01-15T08:00:00Z")
+    snapshot = recruit.snapshot(tmp_path, [edited], pr_heads=lambda repo: [], now=NOW)
+    event = {"item": "a", "revision": 3}
+    assert recruit.ready_work_check(event, [edited], snapshot, set()) == (
+        "pending", "blocked-reported")
+    cleared = dict(edited, labels=["repo:o/n", f"retry-after:{name}:{ended}"], revision=4)
+    assert recruit.ready_work_check(dict(event, revision=4), [cleared], snapshot, set()) is None
+
+
+@pytest.mark.parametrize("extra", [
+    [], ["retry-after:eph-task-bbbbbb"], [f"retry-after:eph-task-aaaaaa:{NOW - 9 * 3600}"],
+    [f"retry-after:eph-task-bbbbbb:{NOW - 9 * 3600}"],
+])
+def test_title_edit_or_stale_clearance_cannot_retry_latest_block(tmp_path, extra):
+    eph.write(tmp_path, finished("eph-task-aaaaaa", "a", "blocked", NOW - 9 * 3600))
+    eph.write(tmp_path, finished("eph-task-bbbbbb", "a", "blocked", NOW - 7 * 3600))
+    edited = row("a", title="Corrected spelling", updated_at="2027-01-15T08:00:00Z",
+                 revision=3, labels=["repo:o/n", *extra])
+    out, _ = fill(tmp_path, [edited, row("b", priority=3)], pol=policy(max_agents=1))
+    assert out.skipped == {"blocked-reported": 1}
     assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
 
 
@@ -535,3 +676,103 @@ def test_the_drain_stops_at_the_first_busy_admission_refusal(tmp_path, monkeypat
     # The refused ticket did not stay claimed: it is dropped with its reason.
     left = {t["item"]: t for t in eph.tickets(tmp_path)}
     assert calls[0] not in left and len(left) == 2
+
+
+def test_priority_ceiling_only_limits_auto_recruitment(store):
+    from shantytown import config
+    root, _, launched = store
+    path = root / "shantytown.toml"
+    assert config.load(root).ephemeral.recruit_max_priority is None
+    path.write_text(path.read_text().replace("recruit = false", "recruit = true")
+                    + "[ephemeral.pool]\nrecruit_max_priority = 0\n")
+    policy = config.load(root).ephemeral
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+               "--item", "explicit", "--priority", "1") == cli.OK
+    assert len(launched) == 1
+    rows = [row(f"work-{p}", priority=p) for p in range(5)]
+    from dataclasses import replace
+    fill(root, rows, pol=replace(policy, max_agents=6))
+    assert [t["item"] for t in eph.tickets(root)] == ["work-0"]
+
+
+@pytest.mark.parametrize("value", ["true", "-1", "5", '"0"'])
+def test_invalid_recruit_priority_ceiling(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        f"[ephemeral.pool]\nrecruit_max_priority = {value}\n")
+    with pytest.raises(config.ConfigError, match="recruit_max_priority"):
+        config.load(tmp_path)
+
+
+def test_review_reserve_applies_to_ranked_and_event_recruits(tmp_path):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 2\n[ephemeral.pool]\nreserve = 1\n")
+    pol = config.load(tmp_path).ephemeral
+    out, _ = fill(tmp_path, [row("a"), row("b")], pol=pol)
+    assert len(out.queued) == 1
+    assert pol.max_agents == 2
+    assert recruit.enqueue_ready_work(
+        tmp_path, pol, {"item": "c", "event_id": "event", "revision": 1},
+        row("c"), admits=lambda h: True) == (None, "pool full")
+    assert recruit.target(policy(recruit_reserve=3)) == 0
+
+
+@pytest.mark.parametrize("value", ["true", "-1", "1.5"])
+def test_invalid_review_reserve(tmp_path, value):
+    from shantytown import config
+    (tmp_path / "shantytown.toml").write_text(f"[ephemeral.pool]\nreserve = {value}\n")
+    with pytest.raises(config.ConfigError, match="ephemeral.pool.reserve"):
+        config.load(tmp_path)
+
+
+def test_pool_metrics_separate_live_jobs_from_queued_and_unknown(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents = 5\n[ephemeral.pool]\nreserve = 1\n")
+    eph.set_pool(tmp_path, actor=None, now=NOW, size=4)
+    eph.write(tmp_path, {"name": "eph-task-abcdef", "state": eph.LIVE, "item": "running"})
+    assert "ready_candidates" not in recruit.metrics(tmp_path)
+    fill(tmp_path, [row("held", labels=["hold"]), row("a")])
+    body = recruit.metrics(tmp_path)
+    assert "st_eph_pool_live 1\n" in body
+    assert "st_eph_pool_target 3\n" in body
+    assert "st_eph_pool_ready_candidates 1\n" in body
+    assert 'st_eph_pool_skipped{reason="held"} 1' in body
+    fill(tmp_path, [], pol=policy(max_agents=4))
+    assert "st_eph_pool_ready_candidates 0\n" in recruit.metrics(tmp_path)
+    fill(tmp_path, ValueError(), pol=policy(max_agents=4))
+    body = recruit.metrics(tmp_path)
+    assert "ready_candidates" not in body
+    assert 'st_eph_pool_recruit_total{outcome="queued"} 1' in body
+    assert 'st_eph_pool_recruit_total{outcome="unknown"} 1' in body
+
+
+def test_corrupt_observation_does_not_block_recruitment_or_live_metrics(tmp_path):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 2\n")
+    eph.ledger_dir(tmp_path).mkdir()
+    (eph.ledger_dir(tmp_path) / "recruit.json").write_text("{")
+    out, _ = fill(tmp_path, [row("a")])
+    assert len(out.queued) == 1
+    body = recruit.metrics(tmp_path)
+    assert "st_eph_pool_live 0" in body
+    assert "UNKNOWN" in body and "ready_candidates" not in body
+
+
+@pytest.mark.parametrize("outcome", ["full", "held"])
+def test_no_read_attempt_keeps_original_ready_sample(tmp_path, outcome):
+    (tmp_path / "shantytown.toml").write_text("[ephemeral]\nmax_agents = 8\nrecruit = true\n")
+    for suffix in "abcde":
+        eph.write(tmp_path, {"name": "eph-task-" + suffix * 6, "state": eph.LIVE, "item": suffix})
+    pol = policy(max_agents=8)
+    rows = [row(f"ready-{i}") for i in range(10)] + [row("held", labels=["hold"])]
+    out, _ = fill(tmp_path, rows, pol=pol, admits=lambda h: outcome == "full")
+    assert len(out.queued) == (3 if outcome == "full" else 0)
+
+    _, reads = fill(tmp_path, [], pol=pol, now=NOW + 1800, disk_hold=lambda: "below floor")
+    assert not reads
+    body = recruit.metrics(tmp_path)
+    assert f'st_eph_pool_recruit_total{{outcome="{outcome}"}} 1' in body
+    assert "st_eph_pool_live 5\n" in body
+    assert "st_eph_pool_ready_candidates 10\n" in body
+    assert f"st_eph_pool_ready_timestamp_seconds {NOW}\n" in body
+    assert 'st_eph_pool_skipped{reason="held"} 1' in body

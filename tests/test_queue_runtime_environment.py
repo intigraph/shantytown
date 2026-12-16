@@ -75,3 +75,17 @@ def test_teardown_names_the_ended_job_even_without_agent_environment(tmp_path, m
     monkeypatch.setattr(eph, 'kick_drain', lambda root, **kw: calls.append(kw))
     assert eph.main(['teardown', '--root', str(tmp_path), 'eph-task-abcdef']) == 0
     assert calls == [{'source': 'eph-task-abcdef'}]
+
+
+def test_pre_move_job_scratch_is_still_recognised_as_legacy(tmp_path, monkeypatch):
+    rec = _rec(tmp_path, harness='codex', workspace=str(tmp_path / 'source-job'))
+    rec.pop('controller_runtime_env', None)
+    eph.write(tmp_path, rec)
+    _queued(tmp_path)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    old = (tmp_path / 'source-job').absolute() / '.work' / 'job-env' / 'run'
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(old))
+    calls = []
+    monkeypatch.setattr(eph.subprocess, 'Popen', lambda *a, **kw: calls.append(kw))
+    assert eph.kick_drain(tmp_path) is False
+    assert calls == []

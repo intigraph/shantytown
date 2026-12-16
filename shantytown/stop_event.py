@@ -1423,6 +1423,13 @@ def _main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
     root = _root(argv)
+    # A HALTED FLEET IS NOT WOKEN (aegis-c3wr). `send` still records the stop so
+    # nothing is lost; `drain` and `haul` are the paths that re-woke a stopped
+    # administrator and fed a halted lead. They resume when the halt lifts.
+    if mode in ("drain", "haul"):
+        from . import halt
+        if halt.active(root) is not None:
+            return 0
     reg = FilesRegistry(root / "crew")
     events = FilesEvents(root / "events")
     panes = Tmux(socket=declared_socket(root))
@@ -1455,6 +1462,18 @@ def _dispatch(mode, reg, events, panes, me, root) -> int:
         try:
             from . import config
             cfg, _error = config.load_or_default(root)
+            # A failed reminder must not skip the independent spec boundary.
+            if cfg.overdue_enabled and getattr(cfg, "overdue_external_unlocks", False):
+                try:
+                    from .lapsed_blocks import digest
+                    if not _ceiling_took_the_stop(root, me)[0]:
+                        owner = None if reg.get(me).role == "administrator" else me
+                        reminder, _ = digest(root, owner=owner, stop=True)
+                        if reminder:
+                            print(json.dumps({"decision": "block", "reason": reminder}))
+                            return 0
+                except Exception as error:
+                    print(f"lapsed blocks UNKNOWN: {type(error).__name__}", file=sys.stderr)
             if cfg.overdue_enabled and cfg.overdue_spec_changes:
                 if _ceiling_took_the_stop(root,me)[0]:
                     return 0

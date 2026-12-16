@@ -60,7 +60,7 @@ def test_rules_written_owner_only_and_never_widened(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert eph.write_codex_job_rules(REC, tmp_path, unattended=False) == path
     path.write_text('prefix_rule(pattern=["gh"], decision="allow")\n')
-    with pytest.raises(eph.Refused, match="not widening"):
+    with pytest.raises(eph.NameTaken, match="not widening"):
         eph.write_codex_job_rules(REC, tmp_path, unattended=False)
 
 

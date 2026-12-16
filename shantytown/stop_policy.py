@@ -809,6 +809,9 @@ def run(root, me: str, **kw) -> int:
     """Gather, decide, emit. Returns the process exit code (always 0 — a stop hook
     that exits non-zero is a stop hook that breaks the agent)."""
     import time
+    from . import halt
+    if halt.active(root, now=kw.get("now")) is not None:
+        return 0  # aegis-c3wr: no Rule Zero wakes while the fleet is halted
     try:
         reg = kw.get("reg") or FilesRegistry(root / "crew")
         try:

@@ -107,6 +107,14 @@ class LaneWait(OverCap):
         self.not_before = not_before
 
 
+class NameTaken(Refused):
+    """The job's name already owns another job's Codex state.
+
+    Refused for this launch, but not for the work: a queued ticket goes back
+    to the queue, and its next launch gets a fresh name because new_name skips
+    a name whose runtime home exists."""
+
+
 # --- naming + the ledger ------------------------------------------------------
 
 def is_ephemeral_name(name: str | None) -> bool:
@@ -129,7 +137,11 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
              *, root=None, names: tuple = ()) -> str:
     """Choose under the spawn lock; the caller writes the ledger before unlocking."""
     if not names:
-        return f"{PREFIX}{job}-{token()}"
+        for _ in range(8):
+            name = f"{PREFIX}{job}-{token()}"
+            if not _runtime_home_taken(name):
+                return name
+        raise Refused(f"no free {job} job name: every candidate has a Codex runtime home")
     if root is None:
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
@@ -140,9 +152,28 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
     while True:
         for short in names:
             name = f"{PREFIX}{job}-{short}" + (f"-{suffix}" if suffix > 1 else "")
-            if name not in used:
+            # A requeued attempt can still own a mini journal awaiting recovery.
+            if (name not in used and not (Path(root) / "minis" / name).exists()
+                    and not _runtime_home_taken(name)):
                 return name
         suffix += 1
+
+
+def _runtime_home_taken(name: str) -> bool:
+    """A Codex daemon home already exists for `name`.
+
+    The home lives under the per-user runtime directory, keyed by job name
+    only, while the ledger is per root: a second root with the same name list,
+    or a launch whose receipt was later removed, leaves a home with another
+    job's rules in it. Reusing that name refused the new launch with "already
+    exists with other rules" and the drain dropped its ticket. Such a name
+    stays retired while its home exists, which also keeps the file as evidence.
+    """
+    from .codex_daemon import runtime_home
+    try:
+        return os.path.lexists(runtime_home(name))
+    except ValueError:
+        return False
 
 
 def ledger_dir(root) -> Path:
@@ -395,6 +426,9 @@ def after_report_refusal(item: str, prior: dict | None, comments: dict | None,
                 f"{item} is {name}; nothing was launched. Re-run with: --after-report {name}")
     for row in (comments or {}).get("rows") or []:
         author = str(row.get("author") or "").rsplit("/", 1)[-1]
+        # The controller posts recruitment notices under a crew identity.
+        if str(row.get("gist") or row.get("text") or "").lstrip().startswith("[pool] recruited"):
+            continue
         when = _comment_time(row.get("when"))
         if author and not is_ephemeral_name(author) and when is not None and when > ended:
             return None
@@ -623,13 +657,47 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
             f"(st go <item> <agent>) instead")
 
 
-def harness_for(req: Request, policy, *, profile=None) -> str:
+BALANCE_HARNESSES = ("claude", "codex")
+
+
+def harness_rooms(policy, live, queued):
+    """Count tickets as reservations so a burst cannot all pick the same slot."""
+    room = {h: harness_cap(policy, h) for h in BALANCE_HARNESSES}
+    for record in (*live, *queued):
+        harness = record.get("harness")
+        if harness in room:
+            room[harness] -= 1
+    return room
+
+
+def harness_profile(job):
     try:
-        profile = profile or job_profiles.resolve(req.job)
+        return job_profiles.resolve(job)
     except job_profiles.ProfileUnavailable as error:
         raise Refused(str(error)) from error
-    return req.harness or (getattr(policy, "harness_by_job", {}) or {}).get(
-        req.job, profile["harness"])
+
+
+def harness_for(req: Request, policy, *, profile=None, room=None, balance=None,
+                admitted=None) -> str:
+    profile = profile or harness_profile(req.job)
+    default = (getattr(policy, "harness_by_job", {}) or {}).get(req.job, profile["harness"])
+    if req.harness or room is None or default not in BALANCE_HARNESSES:
+        return req.harness or default
+
+    return balanced_harness(policy, default, room, admitted, balance)
+
+
+def balanced_harness(policy, default, room, admitted, balance):
+    # A direct spawn can still queue when full. Keep a positive-cap lane
+    # for that ticket and leave the final refusal to launch admission.
+    enabled = [h for h in BALANCE_HARNESSES if harness_cap(policy, h) > 0]
+    candidates = [h for h in enabled if admitted is None or h in admitted] or enabled
+    available = [h for h in candidates if room[h] > 0] or candidates
+    preferred = balance.prefer if balance is not None and balance.actionable else None
+    if preferred == "base":
+        preferred = "claude"
+    return min(available, default=default, key=lambda h: (
+        h != preferred, -room[h] / harness_cap(policy, h), h != default))
 
 
 def model_for(harness: str, policy) -> str | None:
@@ -1255,8 +1323,12 @@ def _drain_environment(root, source=None) -> dict | None:
                 else:
                     env[key] = value
         else:
-            scratch = codex_job_tool_env(rec or {}).get("XDG_RUNTIME_DIR")
-            if rec is None or scratch and env.get("XDG_RUNTIME_DIR") == scratch:
+            scratch = {codex_job_tool_env(rec or {}).get("XDG_RUNTIME_DIR")}
+            if (rec or {}).get("workspace"):
+                # Jobs launched before the runtime dir moved to /tmp/stj-*.
+                scratch.add(str(Path(rec["workspace"]).absolute() / ".work" / "job-env" / "run"))
+            scratch.discard(None)
+            if rec is None or env.get("XDG_RUNTIME_DIR") in scratch:
                 # Legacy jobs have no controller snapshot. Keep tickets queued
                 # for the existing controller drain; never guess a bus address.
                 return None
@@ -1368,6 +1440,10 @@ def pool_path(root) -> Path:
 
 
 def pool_state(root) -> dict:
+    return _with_halt(root, _pool_file_state(root))
+
+
+def _pool_file_state(root) -> dict:
     out = {"size": None, "paused": False, "draining": False}
     try:
         raw = json.loads(pool_path(root).read_text())
@@ -1383,9 +1459,17 @@ def pool_state(root) -> dict:
     return out
 
 
+def _with_halt(root, out: dict) -> dict:
+    from . import halt
+    rec = halt.active(root)
+    if rec is not None:
+        out["halted"] = rec.get("reason") or "fleet halted"
+    return out
+
+
 def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
     """Caller holds lock(). `size=None` returns the pool to the config's cap."""
-    state = {**pool_state(root), **changes}
+    state = {**_pool_file_state(root), **changes}
     if "size" in changes:
         state.update(size_by=actor or "operator", size_at=now)
     if "paused" in changes or "draining" in changes:
@@ -1409,6 +1493,10 @@ def pooled(policy, pool: dict):
 
 def pool_refusal(pool: dict) -> str:
     who = f" by {pool.get('by', 'operator')}"
+    if pool.get("halted"):
+        # aegis-c3wr: the halt outranks pause and drain; it lifts on its own.
+        return (f"ephemeral pool is held by the fleet halt ({pool['halted']}): "
+                "nothing launches until the halt lifts (`st fleet halt --status`)")
     if pool.get("draining"):
         return (f"ephemeral pool is draining{who}: no new work admitted, live jobs finish; "
                 "`st agent spawn --pool resume` reopens it")
@@ -1659,7 +1747,7 @@ def write_codex_job_rules(rec: dict, home: Path, *, unattended: bool) -> Path | 
     if path.exists():
         if path.read_text() == body:
             return path
-        raise Refused(f"{path} already exists with other rules; not widening a job's permissions")
+        raise NameTaken(f"{path} already exists with other rules; not widening a job's permissions")
     rules.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as fh:
@@ -2216,7 +2304,54 @@ def codex_job_tool_env(rec: dict) -> dict:
     env = {key: str(base / leaf) for key, leaf in JOB_TOOL_ENV.items()}
     if short := job_tmpdir(rec):
         env["TMPDIR"] = str(short)
+        # systemd 259 reaches the user manager only through
+        # $XDG_RUNTIME_DIR/systemd/private and ignores DBUS_SESSION_BUS_ADDRESS
+        # for --user. Under the worktree that socket path passed AF_UNIX's
+        # 108-byte limit, so `systemd-run --user --scope -p MemoryMax=...`
+        # failed with E2BIG and memory-capped rehearsals could not run as jobs.
+        env["XDG_RUNTIME_DIR"] = str(short / JOB_RUNTIME_LEAF)
     return env
+
+
+#: The short tool-shell runtime dir, inside the job's private /tmp/stj-* dir.
+JOB_RUNTIME_LEAF = "run"
+#: Entries linked from the job runtime dir to the controller's real one, so the
+#: user manager and session bus stay reachable while everything else a tool
+#: writes under XDG_RUNTIME_DIR stays job-local.
+JOB_RUNTIME_LINKS = ("bus", "systemd")
+
+
+def controller_runtime_dir() -> Path:
+    return Path("/run/user") / str(os.getuid())
+
+
+def make_job_runtime_dir(rec: dict, real: Path | None = None) -> None:
+    """Create <job tmpdir>/run (0700) with bus and systemd linked to the real runtime dir."""
+    short = job_tmpdir(rec)
+    if short is None:
+        return
+    make_job_tmpdir(rec)
+    real = Path(real or controller_runtime_dir())
+    parent = os.open(str(short), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = _private_dir_at(parent, JOB_RUNTIME_LEAF)
+    finally:
+        os.close(parent)
+    try:
+        for name in JOB_RUNTIME_LINKS:
+            target = str(real / name)
+            try:
+                if os.readlink(name, dir_fd=fd) == target:
+                    continue
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                raise Refused(f"job runtime entry {name!r} is not a link st owns "
+                              f"({error.strerror}); refusing to launch") from None
+            os.symlink(target, name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 #: A path GIT_SSH_COMMAND can carry unquoted: git runs that value through a shell.
@@ -2384,6 +2519,7 @@ def write_codex_job_sandbox(rec: dict, home: Path, *, unattended: bool,
     if env := codex_job_tool_env(rec):
         make_job_tool_dirs(rec["workspace"], JOB_TOOL_ENV.values())
         make_job_tmpdir(rec)
+        make_job_runtime_dir(rec)
         write_codex_job_ssh(rec)
     path = Path(home) / CODEX_SANDBOX_FILE
     for p in (Path(home), path):
@@ -2413,7 +2549,8 @@ _SANDBOX_ARG = re.compile(r'sandbox_mode="workspace-write"|sandbox_workspace_wri
                           r'|shell_environment_policy\.set\.(?:XDG_RUNTIME_DIR|ANSIBLE_LOCAL_TEMP'
                           r'|ANSIBLE_REMOTE_TEMP|ANSIBLE_HOME|npm_config_cache|UV_CACHE_DIR|CARGO_HOME|GOCACHE|TMPDIR)="/[A-Za-z0-9_./-]+/\.work/job-env/'
                           r'(?:run|ansible-local|ansible-remote|ansible-home|npm-cache|uv-cache|cargo|go-cache|tmp)"'
-                          r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"')
+                          r'|shell_environment_policy\.set\.TMPDIR="/tmp/stj-[0-9a-f]{16}"'
+                          r'|shell_environment_policy\.set\.XDG_RUNTIME_DIR="/tmp/stj-[0-9a-f]{16}/run"')
 
 
 def codex_job_build_args() -> list:
@@ -2569,6 +2706,13 @@ BLOCKED is for red CI you cannot fix, a policy refusal of a required action, or 
 advisory task-order UNKNOWN never maps to BLOCKED. Required publication binding and
 identity checks remain gates; this guidance grants no additional permissions.
 """
+
+
+_STACK_BOUNDARY_REVIEW = """For Quipu stack repositories, read the target repository's boundary map row in Quipu.
+Compare added artifacts with stackBoundaryOwns and dependencies with stackMayDependOn.
+Read dependency edges as optional so a repository with no allowed dependencies still returns its ownership row.
+REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, connectors, queries or data paths to a repo the map doesn't give them to, or that adds a dependency edge the map doesn't allow. Cite the map row. This rule is in force in every round, including round 4 and later.
+If the relevant row is unavailable, report the evidence gap as UNKNOWN. Never invent a citation."""
 
 
 _JOBS = {
@@ -2920,6 +3064,8 @@ Report once through the guarded report command when the cycle is complete."""
 Record the exact head. Inspect commit files, patches and authors; incomplete evidence or self-authorship means blocked.
 Never push, merge or edit the branch. Report once with --head <reviewed-sha> and --verdict approve|request-changes.
 The controller posts the verdict. Landing uses the native forge helper, which independently verifies readiness."""
+    if rec["job"] == "review":
+        job_prompt += "\n\n" + _STACK_BOUNDARY_REVIEW
     custom = job_verdicts(rec) != VERDICTS
     if custom:
         job_prompt += (f"\nThis job's configured verdicts are {fields['verdicts']}; they replace "
@@ -4487,12 +4633,22 @@ def _teardown_io(root, name: str, rec: dict, *, git) -> dict:
     return out
 
 
-def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None) -> dict:
+def teardown(root, name: str, *, kill_session, git=_git, now: float | None = None,
+             requeue: dict | None = None, session_exists=None) -> dict:
     """Card first, then pane, then worktree. In that order so a tend pass that
     lands mid-teardown finds no card for the dead pane and cannot respawn it."""
     rec = read(root, name)
     if rec is None:
         raise Refused(f"no ledger entry for {name}")
+    if requeue is not None:
+        # Keep the slot and item claimed until the ticket replaces the
+        # reservation. An uncertain stop must never become a failed result.
+        with lock(root):
+            rec = read(root, name)
+            if not rec or rec.get("state") != LAUNCHING or rec.get("result"):
+                raise Refused("launch reservation changed before requeue")
+            rec["state"] = ENDING
+            write(root, rec)
     if 'uid_binding' in rec:
         from . import job_launch
         # No pane/tree observation can establish termination of a separate UID.
@@ -4512,6 +4668,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         kill_session(f"st-{name}")
     except Exception:  # noqa: BLE001 — an already-dead session is the goal state
         pass
+    if requeue is not None and (session_exists is None or session_exists(f"st-{name}")):
+        raise Refused("failed launch teardown is unproved; no replacement queued")
     # The report ends the run from inside the job's pane, after the result is
     # recorded; a pane killed mid-ending left the run open (ledger `claimed`,
     # shuttle `worked`). With the pane gone nothing else can race it, so end it
@@ -4535,6 +4693,17 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
                 snapshot["state"] = ENDING
                 write(root, snapshot)
         done = _teardown_io(root, name, snapshot, git=git)
+        # Replacing the reservation frees the name for immediate reuse. Finish
+        # all name-based cleanup first, or we could unlink a successor's lock.
+        from .task_order_projection import retire
+        try:
+            retire(root, name)
+        except (OSError, ValueError):
+            pass  # ENDING already prevents projection publication.
+        try:
+            (ledger_dir(root) / f".run-{name}.lock").unlink()
+        except OSError:
+            pass
         # Commit: merge the results into a fresh read, so a field another writer
         # set meanwhile (a recorded result, a delivery) is kept.
         with lock(root):
@@ -4543,18 +4712,15 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
             rec["state"] = DONE
             rec["settings_teardown"] = retire_settings(root, rec)
             rec["torn_down_at"] = time.time() if now is None else now
-            write(root, rec)
-    from .task_order_projection import retire
-    try:
-        retire(root, name)
-    except (OSError, ValueError):
-        pass  # Terminal ledger already prevents reads; cleanup is best effort.
-    # Review of #758: run locks were never removed and piled up in the ledger
-    # dir. The run has ended by now; a late step would only recreate it.
-    try:
-        (ledger_dir(root) / f".run-{name}.lock").unlink()
-    except OSError:
-        pass
+            if requeue is None or rec.get("result"):
+                write(root, rec)
+            else:
+                # No DONE record between the reservation and its replacement.
+                # A concurrent pool fill must see one owner throughout.
+                enqueue(root, requeue)
+                _path(root, name).unlink()
+    if requeue is not None and rec.get("result"):
+        raise Refused("job ended during teardown; no replacement queued")
     return rec
 
 
@@ -4578,6 +4744,11 @@ def _wake_once(root, name: str, wake):
             return True           # already woken by the first ending; not a fault
         return wake(to, text)
     return once
+
+
+def launch_requeued(result: dict) -> bool:
+    # The launch attempt failed, but the outstanding ticket still owns the work.
+    return result.get("cause") == "launch requeued" and result.get("verdict") == "failed"
 
 
 def finish(root, name: str, verdict: str, summary: str, cause: str, *,
@@ -4647,6 +4818,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
     rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
     # The run ends on the RECORDED result: a second ending keeps the first story.
     run_end(root, name, rec["result"]["verdict"])
+    if launch_requeued(rec["result"]):
+        schedule_teardown(name)
+        return rec, []
     if wake is not None:
         wake = _wake_once(root, name, wake)
     evidence_problems = []
