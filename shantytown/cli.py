@@ -4517,17 +4517,38 @@ def _spawn_base_ci(req, *, cfg=None):
         return None
 
 
+def _spawn_reader(a):
+    """ONE tracker for a launch's item reads, so its store proof and its item
+    read are shared rather than repeated by each reader."""
+    tracker = getattr(a, "_spawn_shared_tracker", None)
+    if tracker is None:
+        tracker = a._spawn_shared_tracker = _tracker(a)
+    return tracker
+
+
 def _spawn_item_context(a, item) -> str:
     """The job's item, bounded, for its prompt; "" when unreadable (the prompt
-    then says UNKNOWN). The job itself cannot read it from its sandbox."""
+    then says UNKNOWN). The job itself cannot read it from its sandbox.
+
+    On sd this is the launch's ONE item read: `a._spawn_item_shown` keeps the
+    raw row, whose complete comment list serves PR adoption, the current and
+    lead comments and the grant. Those used to be four more reads."""
     from . import ephemeral as eph
-    from .work_item import exact
-    a._spawn_item_snapshot = None
+    from .work_item import exact, opaque_id
+    a._spawn_item_snapshot = a._spawn_item_shown = None
     try:
-        found = exact(_tracker(a), item)
+        tracker = _spawn_reader(a)
+        if callable(getattr(tracker, "show_with_comments", None)):
+            found, raw = tracker.show_with_comments(opaque_id(item))
+            if found.id != item:
+                raise ValueError("tracker answered a different work item ID")
+            a._spawn_item_shown = (found, raw)
+        else:
+            found = exact(tracker, item)
         a._spawn_item_snapshot = found
         return eph.item_context(found)
     except Exception:  # noqa: BLE001 — unreadable is reported as UNKNOWN in the prompt
+        a._spawn_item_snapshot = a._spawn_item_shown = None
         return ""
 
 
@@ -4545,7 +4566,11 @@ def _spawn_adopt_task_pr(a, req, brief, *, cfg=None):
     labelled = [("the brief", brief), ("the description", description), ("the notes", notes)]
     texts = [brief, description, notes]
     try:
-        rows = _comments(_tracker(a), req.item)
+        from .job_context import complete_comments
+        shown = getattr(a, "_spawn_item_shown", None)
+        rows = complete_comments(shown[1]) if shown else None
+        if rows is None:
+            rows = _comments(_spawn_reader(a), req.item)
         bodies = [_comment_body(row) for row in rows]
         if any(body is None for body in bodies):
             raise ValueError("malformed comment")
@@ -6035,7 +6060,11 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         from .job_context import collect as collect_job_context
         graph_ctx = collect_job_context(a.root, req.item, getattr(a, "quipu_node", []))
         from .job_context import current_comments
-        graph_ctx["comments"] = current_comments(lambda: _tracker(a), req.item)
+        shown = getattr(a, "_spawn_item_shown", None)
+        # Only an sd launch has a raw row; other trackers keep the old call.
+        shown_row = {"snapshot": shown[1]} if shown else {}
+        graph_ctx["comments"] = current_comments(lambda: _spawn_reader(a), req.item,
+                                                 **shown_row)
         from .job_context import lead_comments, render_lead_comments
         snapshot = getattr(a, "_spawn_item_snapshot", None)
         assignee = getattr(snapshot, "assignee", None)
@@ -6046,8 +6075,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if not item_ctx:
             item_ctx = "UNKNOWN: st could not read the item at spawn (this is not an empty item)."
         item_ctx += render_lead_comments(lead_comments(
-            lambda: _tracker(a), req.item,
-            [assignee, getattr(lead, "reports_to", None), admin]))
+            lambda: _spawn_reader(a), req.item,
+            [assignee, getattr(lead, "reports_to", None), admin], **shown_row))
         _spawn_floor_reap(a, policy)
         with eph.lock(a.root):
             if workflow is not None:
@@ -6263,7 +6292,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if a.dry_run:
             from .grants import bind_job
             bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None),
-                     tracker=_tracker(a), persist=False, admins=_grant_admins(a))
+                     tracker=_spawn_reader(a), persist=False, admins=_grant_admins(a),
+                     shown=getattr(a, "_spawn_item_shown", None))
             if recruiter_scope is not None and a.json:
                 print(json.dumps({'schema': 'shantytown.recruitment-plan/v1', 'live': False,
                                   'controller_handoff': 'gated', 'principal': recruiter_scope.principal,
@@ -6341,8 +6371,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             except Exception as error:
                 raise eph.Refused('controller final admission unproved (' + type(error).__name__ + ')') from None
         from .grants import bind_job
-        bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_tracker(a),
-                 admins=_grant_admins(a))
+        bind_job(a.root, rec, getattr(a, "_spawn_item_snapshot", None), tracker=_spawn_reader(a),
+                 admins=_grant_admins(a), shown=getattr(a, "_spawn_item_shown", None))
         # Publish before any harness starts. Never borrow the dispatcher's
         # session; an unknown job session stays explicitly unscoped.
         snapshot = getattr(a, "_spawn_item_snapshot", None)

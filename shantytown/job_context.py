@@ -115,8 +115,44 @@ def collect(root, item, nodes=(), *, ask=None, clock=time.monotonic):
     return result
 
 
-def current_comments(tracker, item, timeout=2):
-    """Newest exact-item comments, separately scoped to the proven board graph."""
+def complete_comments(raw):
+    """The raw `sd show --all-comments` row's comments, only when complete.
+
+    A folded, capped or malformed list returns None, so a caller reads the
+    comments itself instead of treating a partial family as the whole one.
+    """
+    if not isinstance(raw, dict) or raw.get("comments_folded") or raw.get("comments_omitted"):
+        return None
+    rows = raw.get("comments")
+    if (not isinstance(rows, list) or type(raw.get("comments_total")) is not int
+            or raw["comments_total"] != len(rows)
+            or any(not isinstance(row, dict) or type(row.get("id")) is not int
+                   or not isinstance(row.get("text"), str) for row in rows)):
+        return None
+    return rows
+
+
+def _newest(rows):
+    # The comment id is its schema:position, so this is the stored order.
+    return sorted(rows, key=lambda row: row["id"], reverse=True)
+
+
+def _comment_row(row, text_column, text):
+    """One comment as the graph query projects it; unbound columns stay absent."""
+    from .seeds_plate import SEEDS
+    author = row.get("author")
+    cells = {"position": row["id"], "when": row.get("created_at"),
+             "author": SEEDS + "principal/" + author if isinstance(author, str) and author else None,
+             text_column: text}
+    return {k: v for k, v in cells.items() if v is not None}
+
+
+def current_comments(tracker, item, timeout=2, *, snapshot=None):
+    """Newest exact-item comments, separately scoped to the proven board graph.
+
+    `snapshot` is the spawn's raw `sd show --all-comments` row: when its
+    comment list is complete it answers here, without a separate query.
+    """
     result = {"state": "UNKNOWN", "rows": []}
     try:
         from . import work_context
@@ -125,13 +161,18 @@ def current_comments(tracker, item, timeout=2):
         proof = tracker.prove_store()
         iri = SEEDS + "item/" + item
         result["graph"], result["item"] = proof.graph, iri
-        response = _query(proof, work_context.comments_query(proof.graph, iri, 4), timeout,
-                          verbose=True)
-        rows = response["rows"]
-        if not isinstance(rows, list) or response.get("truncated"):
-            raise ValueError("comment read incomplete")
-        result["rows"] = [{k: work_context._value(v) for k, v in row.items()}
-                          for row in rows[:3]]
+        shown = complete_comments(snapshot) if (snapshot or {}).get("id") == item else None
+        if shown is not None:
+            rows = [_comment_row(row, "gist", row["text"][:work_context.GIST])
+                    for row in _newest(shown)[:4]]
+        else:
+            response = _query(proof, work_context.comments_query(proof.graph, iri, 4), timeout,
+                              verbose=True)
+            rows = response["rows"]
+            if not isinstance(rows, list) or response.get("truncated"):
+                raise ValueError("comment read incomplete")
+            rows = [{k: work_context._value(v) for k, v in row.items()} for row in rows]
+        result["rows"] = rows[:3]
         result["state"] = "PARTIAL" if rows else "UNKNOWN"
         result["coverage"] = "newest three comment snippets, not all current rulings"
     except Exception as exc:
@@ -142,8 +183,12 @@ def current_comments(tracker, item, timeout=2):
 LEAD_COMMENT_BYTES = 2400
 
 
-def lead_comments(tracker, item, authors, timeout=2):
-    """One exact-board read: filter authors before the newest-three bound."""
+def lead_comments(tracker, item, authors, timeout=2, *, snapshot=None):
+    """One exact-board read: filter authors before the newest-three bound.
+
+    A complete `snapshot` comment list (see current_comments) answers without
+    the query; the rows are projected exactly as the query would return them.
+    """
     try:
         from . import work_context as wc
         from .seeds_plate import SEEDS, _query
@@ -152,6 +197,16 @@ def lead_comments(tracker, item, authors, timeout=2):
             raise ValueError("lead identity unknown")
         tracker = tracker() if callable(tracker) else tracker
         proof = tracker.prove_store()
+        shown = complete_comments(snapshot) if (snapshot or {}).get("id") == item else None
+        if shown is not None:
+            rows = []
+            for row in _newest([row for row in shown if row.get("author") in authors])[:3]:
+                clean = _comment_row(row, "text", row["text"][:LEAD_COMMENT_BYTES + 1])
+                raw = clean["text"].encode()
+                clean["text"] = raw[:LEAD_COMMENT_BYTES].decode("utf-8", errors="ignore")
+                clean["text_truncated"] = len(raw) > LEAD_COMMENT_BYTES
+                rows.append(clean)
+            return {"state": "PARTIAL", "rows": rows, "graph": proof.graph}
         # Principal identifiers are escaped as RDF literals, never query syntax.
         matches = " || ".join("STR(?author) = " + json.dumps(SEEDS + "principal/" + a)
                               for a in authors)
