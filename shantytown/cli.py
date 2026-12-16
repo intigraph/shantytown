@@ -6811,10 +6811,6 @@ def _drain_events(a, discovery=None) -> int:
         events = repairs + [e for e in events if pe.is_main_red(e) or pe.is_thread(e) or pe.is_ready_work(e) or
                             (e.get("forge") == "forgejo" or (e["repo"], e["pr"]) not in repairing and
                              not (e['job'] == 'triage' and e['reason'] == 'ci-red'))]
-        # The owner's CI RED notice goes out BEFORE any spawn (aegis-fh6.6):
-        # a slow or refused launch must not delay or lose it.
-        if not _drain_ci_red_notices(a, events, before_spawn=True):
-            rc = CANNOT_TELL
         done = settled
         refused = pe.first_refused(a.root)
         tried = pe.attempted(a.root)
@@ -7117,8 +7113,8 @@ def _drain_events(a, discovery=None) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
-        # After the spawns: retries and anything the first pass left.
-        if not _drain_ci_red_notices(a, events, before_spawn=False):
+        # One pass keeps failed deliveries pending until the next drain.
+        if not _drain_ci_red_notices(a, events):
             rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"
     print(f"  pr events: {verb} {counts['admitted']}, superseded {counts['superseded']}, "
@@ -7131,8 +7127,8 @@ def _drain_events(a, discovery=None) -> int:
     return rc
 
 
-def _drain_ci_red_notices(a, events, *, before_spawn) -> bool:
-    """Durable CI RED owner notices (aegis-za4f.25) when SHANTY_CI_RED_NOTIFY is
+def _drain_ci_red_notices(a, events) -> bool:
+    """Durable CI RED owner notices when SHANTY_CI_RED_NOTIFY is
     on. False when the notice state is UNKNOWN (the drain then exits 2)."""
     from . import ephemeral as eph
     if a.dry_run or (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() not in ("1", "true", "yes"):
@@ -7147,14 +7143,11 @@ def _drain_ci_red_notices(a, events, *, before_spawn) -> bool:
         ci_red_notify.drain(
             a.root, events, registry=_registry(a), jobs=eph.records(a.root),
             assignee=lambda item: _tracker(a).get(item).assignee,
-            fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver,
-            before_spawn=before_spawn)
-        if not before_spawn:
-            # The item-less digest runs once per drain, after the spawns (as on main).
-            for line in ci_red_notify.itemless_digest(
-                    a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
-                    deliver=deliver):
-                print("  " + line)
+            fallbacks=fallbacks, api_for=_lifecycle_api, deliver=deliver)
+        for line in ci_red_notify.itemless_digest(
+                a.root, time.time(), registry=_registry(a), fallbacks=fallbacks,
+                deliver=deliver):
+            print("  " + line)
     except (ValueError, OSError, RuntimeError) as error:
         print(f"  CI RED notification UNKNOWN: {error}", file=sys.stderr)
         return False

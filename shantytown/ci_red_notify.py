@@ -127,16 +127,8 @@ def bounded(value, limit):
     return ' '.join(str(value).split()).encode('utf-8')[:limit].decode('utf-8', errors='ignore')
 
 
-def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver,
-          before_spawn=False):
-    """Caller holds the PR-event lock. Failed delivery gets one later attempt.
-
-    before_spawn=True is the notice pass the event drain runs BEFORE any job
-    spawn (aegis-fh6.6): it needs no spawn outcome, so a slow or refused launch
-    cannot delay the owner's notice (owen measured 0/12 within 120 s, median
-    316 s, quipu#1617 at 3387 s, while notices waited on launches). The job
-    field then says the spawn is a separate step. The later pass, after the
-    spawns, only retries failed deliveries and events the first pass left."""
+def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver):
+    """Run once under the PR-event lock after admission, including prior failures."""
     ledger = pe._ledger(root)
     notices, outcomes = {}, {}
     for row in ledger:
@@ -169,7 +161,7 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
         if previous and (previous['outcome'] != 'notify-failed' or previous['attempts'] >= 2):
             continue
         outcome = outcomes.get(eid, {})
-        if not before_spawn and (not outcome or outcome.get('outcome') == 'spawning'):
+        if not outcome or outcome.get('outcome') in ('spawning', 'preflight-deferred'):
             continue
         if outcome.get('outcome') == 'superseded':
             record(ev, 'superseded')
@@ -186,6 +178,9 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
                 continue
             if (info.get('head') or {}).get('sha') != ev['head']:
                 raise ValueError('head UNKNOWN')
+            # Admission can resolve a missing item from the PR or job record.
+            if outcome.get('item'):
+                ev = dict(ev, item=outcome['item'])
             owner = recipient(ev, info, registry=registry, jobs=jobs,
                               read=lambda n: eph.read(root, n),
                               assignee=assignee, fallbacks=fallbacks)
@@ -202,13 +197,16 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             failing = ('checks UNKNOWN' if names is None else
                        ', '.join(bounded(n, 40) for n in names[:5])
                        + (f' +{len(names) - 5}' if len(names) > 5 else ''))
-            matched = [j for j in jobs if (j.get('repo'), j.get('pr'), j.get('head'),
-                       j.get('job'), j.get('forge', 'github')) ==
+            # A manual job can share the head while this event is still queued.
+            matched = [j for j in jobs if j.get('request_id') == eid
+                       and (j.get('repo'), j.get('pr'), j.get('head'),
+                            j.get('job'), j.get('forge', 'github')) ==
                        (ev['repo'], ev['pr'], ev['head'], ev['job'], ev.get('forge', 'github'))]
             if matched and outcome.get('outcome') == 'admitted':
                 job = matched[-1]['name']
-            elif outcome.get('outcome') in (None, 'spawning'):
-                job = 'pending (spawned separately)'
+            elif outcome['outcome'] == 'admitted':
+                # A queued admission has no ephemeral name yet.
+                job = 'admitted (name UNKNOWN)'
             else:
                 job = 'refused: ' + bounded(outcome.get('detail') or outcome['outcome'], 70)
             text = (f"CI RED {ev['repo']}#{ev['pr']} head {ev['head'][:12]}: failing {failing}"
