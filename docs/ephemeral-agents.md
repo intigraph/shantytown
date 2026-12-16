@@ -1107,7 +1107,7 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-lifetime_minutes = 60       # hard deadline per job; 0 = unlimited
+# lifetime_minutes = 60     # optional global override, 0 disables the deadline
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
@@ -2525,6 +2525,17 @@ declared test dependencies (for shantytown, pyshacl) are present without changin
 job's Python.
 
 ## Per-repository job bounds (aegis-js1)
+
+Local deadlines default to one hour for review and merge, two hours for
+triage and six hours for task jobs. Registry profiles supply their own defaults.
+An explicit global lifetime overrides these defaults.
+
+The reaper also ends a live job as failed with cause `idle timeout` after
+30 minutes without a completed turn or a write to a nonempty job transcript.
+The clock starts at spawn. With no readable transcript, only completed turns
+reset it. This check remains active even with the deadline disabled. A long
+silent command can therefore time out. Publish-first tasks follow the usual
+checkpoint path before teardown, pushing unfinished work without opening a PR.
 
 `[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
 `[ephemeral.repo_limits."<owner>/<name>".<job>]` overrides those bounds for one

@@ -5698,3 +5698,46 @@ def test_spawn_preserves_replaced_launching_record(store, monkeypatch, capsys, s
     assert not launched and not (root / "crew" / f"{replacement['name']}.json").exists()
     if stage != "refusal":
         assert "reservation changed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mailbox", [False, True])
+def test_only_new_turns_restart_idle_window(tmp_path, mailbox):
+    rec = _rec(tmp_path, state=eph.LIVE, uid_binding={'uid': 51001, 'sha256': 'a' * 64})
+    name = rec["name"]
+    if mailbox:
+        state = {'version': 1, **rec['uid_binding'], 'turns': {'b' * 64: 1}, 'result': None}
+        eph.apply_mailbox(tmp_path, name, state, NOW + 100)
+        eph.apply_mailbox(tmp_path, name, state, NOW + 1800)
+    else:
+        eph.on_stop(tmp_path, name, None, NOW + 100)
+    ended = []
+    for elapsed, dry in [(1899, False), (1900, True), (1900, False)]:
+        assert not ended
+        lines = eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a),
+                         now=NOW + elapsed, dry_run=dry)
+        assert bool(lines) == (elapsed == 1900)
+    assert ended == [(name, "failed", "idle timeout")]
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_transcript_activity_protects_long_first_turn(tmp_path, monkeypatch, harness):
+    from shantytown.stats import _claude_project_dir
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    ws = str(tmp_path / "workspace")
+    rec = _rec(tmp_path, state=eph.LIVE, workspace=ws, harness=harness)
+    if harness == "codex":
+        base = tmp_path / "settings/codex" / f"agent-{rec['name']}" / "sessions/2026/01/01"
+    else:
+        base = tmp_path / ".claude/projects" / _claude_project_dir(ws)
+    base.mkdir(parents=True)
+    path = base / "session.jsonl"
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": ws}}) + "\n")
+    os.utime(path, (NOW + 500, NOW + 500))
+    ended = []
+    for elapsed in (2299, 2300):
+        assert not ended
+        eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a),
+                 now=NOW + elapsed)
+    assert ended == [(rec["name"], "failed", "idle timeout")]

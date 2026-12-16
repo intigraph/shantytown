@@ -117,7 +117,7 @@ def test_prompts_describe_only_enabled_bounds(harness, deadline, turns):
     assert ("1970-01-01T00:26 UTC" in text) == (deadline is not None)
 
 
-def test_unlimited_job_survives_reaping_but_dead_pane_still_ends(tmp_path):
+def test_unlimited_job_still_subject_to_idle_and_dead_pane_checks(tmp_path):
     policy = _load(tmp_path, "[ephemeral]\nlifetime_minutes = 0\nmax_turns = 0\n")
     rec = eph.plan(eph.Request(job="task", item="work-1", repo="owner/repo"),
                    root=tmp_path, policy=policy, actor=None, administrator="boss",
@@ -125,7 +125,8 @@ def test_unlimited_job_survives_reaping_but_dead_pane_still_ends(tmp_path):
     rec["state"] = eph.LIVE
     eph.write(tmp_path, rec)
     ended = []
-    assert eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a), now=10**10) == []
+    eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a), now=2800)
+    assert ended.pop() == (rec["name"], "failed", "idle timeout")
     assert "no deadline" in " ".join(eph.render([rec], 10**10))
     eph.reap(tmp_path, pane_alive=lambda _: False, end=lambda *a: ended.append(a), now=10**10)
     assert ended == [(rec["name"], "failed", "died")]

@@ -951,7 +951,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
     try:
-        profile = job_profiles.resolve(req.job) if job_profiles.enabled() else None
+        registry = job_profiles.enabled()
+        profile = job_profiles.resolve(req.job)
     except job_profiles.ProfileUnavailable as error:
         raise Refused(str(error)) from error
     harness = harness_for(req, policy, profile=profile)
@@ -989,9 +990,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     bounds.update(((getattr(policy, "repo_limits", {}) or {}).get(req.repo or "", {}) or {})
                   .get(req.job, {}))
     declared = getattr(policy, "declared_bounds", ())
-    seconds = (profile["seconds"] if profile and "lifetime_minutes" not in declared
+    seconds = (profile["seconds"] if "lifetime_minutes" not in declared
                and policy.lifetime_minutes == 60 else policy.lifetime_minutes * 60)
-    turns = (profile["turns"] if profile and "max_turns" not in declared
+    turns = (profile["turns"] if "max_turns" not in declared
              and policy.max_turns == 40 else policy.max_turns)
     seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
     max_turns = bounds.get("max_turns", turns)
@@ -1023,7 +1024,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
                     (req.repo, req.pr, req.head) and j.get("repair_bundle")]
         if previous:
             record["resume_repair"] = max(previous, key=lambda j: j["spawned_at"])["repair_bundle"]
-    if profile is not None:
+    if registry:
         record["agent_type"] = profile
     if prefixes := (getattr(policy, "repo_limits", {}).get(req.repo or "", {})
                     .get("writable_tracked", [])):
@@ -3929,6 +3930,7 @@ def on_stop(root, name: str, context_k: float | None, now: float) -> str:
         if rec is None or rec.get("state") not in (LAUNCHING, LIVE):
             return ""
         rec["turns"] = int(rec.get("turns", 0)) + 1
+        rec["last_turn_at"] = now
         write(root, rec)
     if rec["deadline"] is not None and now >= rec["deadline"]:
         return "timeout"
@@ -3957,6 +3959,8 @@ def apply_mailbox(root, name, state, now):
         if type(prior) is not int or prior < 0 or count < prior:
             raise Refused('job mailbox turn counter regressed')
         rec['turns'] = int(rec.get('turns', 0)) + count - prior
+        if count > prior:  # Re-reading the same mailbox is not progress.
+            rec['last_turn_at'] = now
         rec['uid_mailbox_turns'] = count
         contexts = [value for value in state['turns'].values() if value is not None]
         context = max(contexts, default=0)
@@ -5054,9 +5058,27 @@ def detached_teardown(root, name: str, delay: float = 2.0) -> None:
 #: as blocked (aegis-e579 B). Nobody answers an unattended job; without this it
 #: idles to its deadline. Several reap ticks, so one slow frame cannot end it.
 PROMPT_WAIT_S = 300
+IDLE_TIMEOUT_S = 30 * 60
+
 #: The approval footers, read off live panes: Codex 0.161's command approval
 #: and Claude Code's tool-permission prompt.
 APPROVAL_MARKERS = ("Press enter to confirm or esc to cancel", "Do you want to proceed?")
+
+
+def _idle(root, rec, now):
+    from .job_usage import recent_transcript
+
+    cutoff = now - IDLE_TIMEOUT_S
+    if rec.get("last_turn_at", rec["spawned_at"]) > cutoff:
+        return False
+    # A single tool-heavy turn can run for hours without a Stop hook.
+    if recent_transcript(rec, root, cutoff):
+        return False
+    # The sweep snapshot can predate a Stop or even an entire job ending.
+    current = read(root, rec["name"])
+    return bool(current and current["state"] == LIVE
+                and current["spawned_at"] == rec["spawned_at"]
+                and current.get("last_turn_at", current["spawned_at"]) <= cutoff)
 
 
 def awaiting_approval(screen: str) -> bool:
@@ -5321,6 +5343,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                 _prompt_clock(root, name, now)
             elif waiting is False and since is not None and not dry_run:
                 _prompt_clock(root, name, None)
+        if not cause and rec["state"] == LIVE and _idle(root, rec, now):
+            cause = "idle timeout"
         if not cause:
             continue
         if not dry_run:
