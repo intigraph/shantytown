@@ -487,8 +487,6 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
-    if (note := outcome.get('authorship', '')).startswith('NOT recorded:'):
-        where += f'; authorship {note}; auto-merge will refuse'
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
 
 

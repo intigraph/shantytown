@@ -310,3 +310,21 @@ def test_every_ending_writes_the_result_under_the_job_not_the_controller(
     assert [verb for verb, _ in seen] == ['create', 'comments']
     assert all(actor == rec['name'] for _, actor in seen)
     assert getattr(tracker, 'declared_actor', None) is None
+
+def test_missing_evidence_still_warns_of_authorship_failure(tmp_path):
+    rec = _rec(tmp_path, job='task', repo='example/project', pr=7)
+    rec['publication'] = {'repo': rec['repo'], 'pr': 7, 'head': 'a' * 40,
+                          'authorship': 'NOT recorded: missing node_id'}
+    eph.write(tmp_path, rec)
+    events = []
+
+    def unavailable(*args):
+        raise TimeoutError('no acknowledgement')
+
+    saved, _ = eph.finish(tmp_path, rec['name'], 'done', 'complete', 'report',
+                          persist_event=lambda **event: events.append(event),
+                          comment=unavailable, create_evidence=unavailable,
+                          schedule_teardown=lambda name: None, now=NOW)
+    assert 'authorship NOT recorded: missing node_id' in saved['result']['summary']
+    assert 'auto-merge will refuse' in events[0]['detail']
+    assert 'evidence UNKNOWN' in events[0]['detail']

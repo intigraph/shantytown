@@ -29,6 +29,17 @@ NEVER_RAN = ("launch refused", "launch failed")
 NEVER_RAN_NOTE = "{cause} before start; the job never ran; result recorded by the st controller."
 
 
+AUTHOR_WARNING = 'Authorship NOT recorded, auto-merge will refuse.'
+
+
+def authorship_failure(rec):
+    for field in ('end_publication', 'publication'):
+        note = (rec.get(field) or {}).get('authorship')
+        if isinstance(note, str) and note.startswith('NOT recorded:'):
+            return note
+    return None
+
+
 def summary(rec, evidence):
     result = rec['result']
     ending = rec.get('end_publication') or {}
@@ -48,8 +59,8 @@ def summary(rec, evidence):
         head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')
-    if ending.get('authorship', '').startswith('NOT recorded:'):
-        parts.append('Authorship NOT recorded, auto-merge will refuse.')
+    if authorship_failure(rec):
+        parts.append(AUTHOR_WARNING)
     pointer = f" Evidence: {evidence}."
     if len(pointer) > 400:
         raise ValueError('evidence identifier exceeds receipt budget')

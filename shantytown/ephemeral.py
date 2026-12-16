@@ -4379,6 +4379,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
+    from .job_evidence import AUTHOR_WARNING, authorship_failure
+    if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
+        text = AUTHOR_WARNING + " " + text
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     if rec.get("review_capped"):
@@ -5003,6 +5006,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+        from .job_evidence import authorship_failure
+        if current and (failure := authorship_failure(current)):
+            summary += f'\nauthorship {failure}; auto-merge will refuse'
     if residuals:
         verdict = "done"
     rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
