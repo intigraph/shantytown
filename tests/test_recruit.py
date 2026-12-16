@@ -6,6 +6,7 @@ import pytest
 
 from shantytown import cli
 from shantytown import ephemeral as eph
+from shantytown import governor_balance as gb
 from shantytown import recruit
 from shantytown.config import Ephemeral
 
@@ -81,19 +82,40 @@ def test_an_eligible_row_has_no_skip_reason():
     assert recruit.skip_reason(row("x"), state(forgejo=frozenset({"o/n"}), forge_token=True)) is None
 
 
-def test_harness_claude_first_then_codex_only_for_p0_p1():
-    refused = set()
-    assert recruit.harness_for({"priority": 2}, lambda h: True, refused) == "claude"
-    no_claude = lambda h: h != "claude"
-    refused = set()
-    assert recruit.harness_for({"priority": 1}, no_claude, refused) == "codex"
-    assert recruit.harness_for({"priority": 2}, no_claude, refused) is None
+@pytest.mark.parametrize("verdict", [gb.BALANCED, gb.REFRESH, gb.UNRATED])
+def test_fill_balances_each_reservation(tmp_path, verdict):
     asked = []
-    refused = set()
-    for p in (0, 1):
-        recruit.harness_for({"priority": p}, lambda h: asked.append(h) or False, refused)
-    # A refusal ends the fill for that harness: each governor is asked once.
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(7)], pol=policy(max_agents=7),
+                  admits=lambda h: asked.append(h) or True, balance=gb.Balance(verdict))
+    assert [t["harness"] for t in out.queued] == ["codex", "claude"] * 3 + ["codex"]
     assert asked == ["claude", "codex"]
+
+
+def test_preference_stops_at_cap(tmp_path):
+    pol = policy(max_agents=4, max_agents_by_harness={"claude": 2})
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(4)], pol=pol,
+                  balance=gb.Balance(gb.PREFER, "base"))
+    assert [t["harness"] for t in out.queued] == ["claude", "claude", "codex", "codex"]
+
+
+def test_relative_load_and_configured_tie(tmp_path):
+    pol = policy(max_agents=5, max_agents_by_harness={"claude": 2, "codex": 6},
+                 harness_by_job={"task": "claude"})
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(5)], pol=pol)
+    assert [t["harness"] for t in out.queued] == ["claude", "codex", "codex", "codex", "claude"]
+
+
+@pytest.mark.parametrize("refused, override, expected", [
+    ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
+def test_spawn_balance(store, monkeypatch, refused, override, expected):
+    root, _, _ = store
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_spawn_governor_refusal",
+                        lambda a, card: "held" if card.harness == refused else "")
+    args = ["--harness", override] if override else []
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+               *args) == cli.OK
+    assert [r["harness"] for r in eph.live(root)] == [expected]
 
 
 # --- fill ------------------------------------------------------------------------
@@ -121,7 +143,8 @@ def test_fill_queues_ranked_work_into_free_slots_as_pool_tickets(tmp_path):
     ts = eph.tickets(tmp_path)
     assert sorted(t["item"] for t in ts) == ["b", "c"]
     assert {t["requester"] for t in ts} == {"pool"}
-    assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {("task", "o/n", "claude")}
+    assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {
+        ("task", "o/n", "claude"), ("task", "o/n", "codex")}
     assert "2 of 2 free slot(s) filled" in out.line()
 
 
@@ -194,8 +217,10 @@ def test_disk_floor_holds_the_fill(tmp_path):
 def test_governor_refusals_are_the_brake(tmp_path):
     out, _ = fill(tmp_path, [row("a", priority=2), row("b", priority=1)],
                   admits=lambda h: h == "codex")
-    assert [(t["item"], t["harness"]) for t in eph.tickets(tmp_path)] == [("b", "codex")]
-    eph.settle(tmp_path, eph.tickets(tmp_path)[0]["id"])
+    assert sorted((t["item"], t["harness"]) for t in eph.tickets(tmp_path)) == [
+        ("a", "codex"), ("b", "codex")]
+    for ticket in eph.tickets(tmp_path):
+        eph.settle(tmp_path, ticket["id"])
     out, _ = fill(tmp_path, [row("a", priority=0)], admits=lambda h: False)
     assert eph.tickets(tmp_path) == [] and "refused claude, codex" in out.line()
 
@@ -203,7 +228,8 @@ def test_governor_refusals_are_the_brake(tmp_path):
 def test_a_harness_cap_moves_work_to_the_fallback_or_stops(tmp_path):
     pol = policy(max_agents_by_harness={"claude": 0})
     fill(tmp_path, [row("a", priority=2), row("b", priority=0)], pol=pol)
-    assert [(t["item"], t["harness"]) for t in eph.tickets(tmp_path)] == [("b", "codex")]
+    assert sorted((t["item"], t["harness"]) for t in eph.tickets(tmp_path)) == [
+        ("a", "codex"), ("b", "codex")]
 
 
 def test_live_and_queued_items_are_not_recruited_twice(tmp_path):

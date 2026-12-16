@@ -414,9 +414,13 @@ retry refused for a sibling job leaves the original running. A retry of a job
 launched with `--despite-live` carries that reason over, since the slice it
 was launched beside is still live.
 
-Every PR-lifecycle job (review, merge, triage, task) defaults to codex
-(aegis-87h). `--harness` overrides the default. `[ephemeral.harness_by_job]`
-changes the defaults per deployment.
+`--harness` pins a job to the requested harness. Otherwise, spawn and pool
+recruitment favor the governor’s preferred lane when it admits the job and
+has room. With no usable preference (balanced, stale or unrated readings),
+they choose the smaller fraction of occupied slots, counting live jobs and
+queued tickets against each harness cap. `[ephemeral.harness_by_job]` breaks
+ties, defaulting to Codex. A job configured for another harness outside
+the Claude and Codex pair stays on that harness.
 
 `[ephemeral.model_by_harness]` names the model a job runs on each harness
 (aegis-jsp0). Spawn copies it onto the job card, so the launch passes `--model`
@@ -631,8 +635,8 @@ apply. A title edit alone or a label for a previous report cannot release
 the block. The pool’s own `[pool] recruited` comments also cannot clear
 the manual spawn guard.
 
-**Harness.** Claude while its governor admits and its harness cap has room;
-otherwise Codex for P0 and P1 work. A refusal ends that fill for that harness.
+**Harness.** All eligible priorities use the same balancing rule as spawn.
+Every ticket consumes room immediately for the next pick in that fill.
 Governor probes run outside the ledger lock; harness capacity is recounted
 under the enqueue lock and admission is checked again at launch.
 The governor and the disk floor are the only brakes: there is no override flag
