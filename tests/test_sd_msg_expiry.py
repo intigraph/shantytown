@@ -70,3 +70,31 @@ def test_an_error_that_only_echoes_the_flag_still_refuses():
     else:
         raise AssertionError("an echoed flag is not an older sd")
     assert len(calls) == 1
+
+
+def test_known_receipt_is_one_point_read_across_every_window():
+    row = {"id": "msg-1", "to": "wu", "text": "[m] body", "read_at": None}
+    tracker, calls = _tracker([_ok(row)])
+    assert tracker.message_receipt("msg-1").exact() == row
+    assert calls == [["msg", "show", "msg-1", "--all-windows", "--json"]]
+
+
+def test_only_sds_own_not_found_answer_is_an_absent_receipt():
+    missing = SimpleNamespace(returncode=3, stderr="sd: no message msg-1",
+                              stdout=json.dumps({"error": {"code": "NOT_FOUND"}}))
+    tracker, _ = _tracker([missing])
+    assert tracker.message_receipt("msg-1").exact() is None
+
+
+def test_any_other_receipt_failure_is_unknown_not_absent():
+    import pytest
+    for failed in (SimpleNamespace(returncode=1, stdout="", stderr="timed out"),
+                   SimpleNamespace(returncode=3, stdout="not json", stderr=""),
+                   SimpleNamespace(returncode=3, stdout=json.dumps({"error": {"code": "UNAVAILABLE"}}),
+                                   stderr="")):
+        tracker, _ = _tracker([failed])
+        with pytest.raises(RuntimeError):
+            tracker.message_receipt("msg-1")
+    tracker, _ = _tracker([_ok({"id": "msg-2", "to": "wu", "text": "x"})])
+    with pytest.raises(RuntimeError):
+        tracker.message_receipt("msg-1")
