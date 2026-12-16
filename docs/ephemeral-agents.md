@@ -41,6 +41,35 @@ A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
+### Who may arm, and what a change request does on the forge
+
+Only the reviewed-head path arms. Inside an ephemeral job, `st` refuses to arm
+unless the caller is a review job making its own approve report. A task job
+never arms any PR, including its own. Every identity source is checked: the
+verified principal, `SHANTY_AGENT`, and the workspace or pane the process runs
+in. A job with no ledger entry is refused as well. Claude task jobs also get
+`gh pr merge`, `gh pr review` and `gh api` added to the denies in their
+`settings.local.json` after provisioning. Their provisioned allowlist is kept.
+Codex task rules already forbid these commands.
+
+A `request-changes` report from a review job makes the verdict binding on
+GitHub. A verdict comment and a signed record alone did not stop branch
+protection. `st` posts a real `REQUEST_CHANGES` review at the reviewed head and
+reads it back. It then disarms auto-merge and dequeues the PR at its current
+head, also with read-back. GitHub refuses a `REQUEST_CHANGES` review on a PR
+opened by the same account, so with a shared token the review can fail. The
+disarm still runs, and the report states both outcomes. A later approve report
+at a newer head dismisses `st`'s own change reviews on older heads before
+arming, with read-back. A human's review is never dismissed, and neither is a
+change review at the approved head.
+
+Arming re-reads the veto immediately before the forge mutation, including
+before a queue jump. That means the signed verdicts and the GitHub reviews and
+verdict comments. A signed `changes` record at this head refuses. So does a
+reviewer's latest GitHub review requesting changes, or a change request at any
+head with no later approve at this head. An unreadable signed source, when one
+is configured, is UNKNOWN and refuses.
+
 Add the `hold` label when you post blocking review comments, including reviews
 from the shared GitHub login. Remove it only after the blocking findings are
 resolved. `hold` and `do-not-merge` prevent admission even in review-mode-none
