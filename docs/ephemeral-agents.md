@@ -630,6 +630,19 @@ when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
 
+**Forge.** Each repository's forge is resolved the way the launch resolves it:
+the `[ephemeral.forge_by_repo]` mapping, then the shared checkout's origin, then
+the configured self-hosted API probe. Its open PRs are read from that forge with
+the job forge credential, so an unmapped Forgejo repository is recruited rather
+than read from GitHub and held as `pr-unknown`. A resolution that refuses is
+UNKNOWN, and that repository's items are skipped as `pr-unknown`.
+
+**The stop hook.** While recruitment is on, free ephemeral slots are the pool's
+to fill. The administrator's P0-plate stop rank no longer counts them as
+capacity, so it does not ask for a hand spawn into a slot the pool fills itself.
+The rank still counts free crew and the administrator's own slots. With
+`recruit = false`, the slots count as before.
+
 Both ranked fills and ready-work events check the current ready row for
 human asks, blocker kinds and open dependencies. Unreadable dependencies
 keep an event pending. For prerequisites outside the dependency graph,

@@ -537,3 +537,51 @@ def test_focus_epic_p0_precedes_higher_rank_off_focus():
             dict(id='inside', title='inside', status='open', priority=0, rank=9, parent='focus')]
     plate, _, _ = p0_plate(rows, [], 'admin', focus_epics=('focus',))
     assert [r.id for r in plate] == ['inside', 'outside']
+
+
+# --- a recruiting pool fills its own slots -----------------------------------
+#
+# With [ephemeral] recruit on, the pool fills free slots from ranked ready work.
+# Counting those slots as the administrator's capacity told it to hand-spawn
+# unassigned P0s the pool had already declined for a stated reason.
+
+POOL = sp.Capacity(ephemeral_slots=2, pool_recruits=True)
+
+
+def test_a_recruiting_pool_does_not_ask_the_administrator_to_hand_spawn():
+    v = sp.decide(_inp(p0_plate=[_p0(1, owner="")], capacity=POOL))
+    assert not v.block and v.by != sp.BY_P0_PLATE
+    assert "ephemeral" not in v.reason
+
+
+def test_a_recruiting_pool_still_leaves_crew_and_own_slots_to_the_administrator():
+    crew = sp.Capacity(free_crew=("lex",), ephemeral_slots=2, pool_recruits=True)
+    v = sp.decide(_inp(p0_plate=[_p0(1, owner="")], capacity=crew))
+    assert v.block and "free crew: lex" in v.reason and "ephemeral" not in v.reason
+    own = sp.Capacity(self_slots=1, ephemeral_slots=2, pool_recruits=True)
+    v = sp.decide(_inp(p0_plate=[_p0(1)], capacity=own))
+    assert v.block and v.by == sp.BY_P0_PLATE
+
+
+def test_pool_slot_churn_does_not_re_arm_a_crew_block():
+    plate = [_p0(1, owner="")]
+    first = _inp(p0_plate=plate, capacity=sp.Capacity(free_crew=("lex",), ephemeral_slots=1,
+                                                       pool_recruits=True))
+    later = _inp(p0_plate=plate, capacity=sp.Capacity(free_crew=("lex",), ephemeral_slots=3,
+                                                       pool_recruits=True))
+    assert sp.p0_state(first) == sp.p0_state(later)
+
+
+def test_gather_reads_the_recruit_switch(tmp_path, monkeypatch):
+    _gate(monkeypatch)
+    monkeypatch.setattr(sp, "ephemeral_free_slots", lambda root: 2)
+    reader = lambda: ([_row(1)], [])                       # noqa: E731
+    seen = {}
+    for text, expected in (("", True), ("[ephemeral]\nrecruit = false\n", False)):
+        (tmp_path / "shantytown.toml").write_text("[fleet]\nmax_load_per_core = 0\n" + text)
+        inp = sp.gather(tmp_path, "hammond", reg=_Reg(), panes=object(),
+                        runtime=object(), events=_Events(), p0_reader=reader)
+        seen[expected] = (inp.capacity.pool_recruits, sp.decide(inp).by)
+    assert seen[True] == (True, sp.BY_NOTHING)
+    # Switched off, the slots are the administrator's to fill again.
+    assert seen[False] == (False, sp.BY_P0_PLATE)
