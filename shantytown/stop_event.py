@@ -56,7 +56,7 @@ from . import workflow
 from .answer import CouldNotLook, PartialAnswer
 from .deployment import deployment_default, resolve_root
 from .events import FilesEvents, StopEvent
-from .inbox import is_deploy_operation, is_anchor, is_decision, is_message
+from .inbox import is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
 from .ask_visibility import is_ask
 from .files import FilesRegistry, FilesTracker, plate as files_plate
 from .policy import NullRanker, PolicyRanker
@@ -73,8 +73,9 @@ from .tmux import Tmux, declared_socket
 # emitted from every Stop hook.  Without a rate limit a standing drain anchor
 # turns ordinary turn boundaries into coordinator churn (six stops in 70s,
 # aegis-nvz3s).  The first prompt is always immediate; subsequent prompts for
-# the *same* anchor back off exponentially.  A new anchor is a new piece of
-# work and starts fresh.
+# the same (anchor, item revision) back off exponentially. A changed item
+# may carry a new ruling or evidence and must resume immediately. The existing
+# owner projection supplies the revision; no exact item read is added.
 HAUL_RESUME_INITIAL_BACKOFF_S = 60.0
 HAUL_RESUME_MAX_BACKOFF_S = 15 * 60.0
 
@@ -84,18 +85,19 @@ def _haul_resume_marker(root: Path, agent: str) -> Path:
 
 
 def _allow_haul_resume(root: Path | None, agent: str, nid: str,
-                       now: float | None = None) -> bool:
+                       now: float | None = None, *, revision: int | None = None) -> bool:
     """Whether this active anchor may emit a continuation prompt now.
 
     The marker is advisory only: unreadable state, a failed write, or a test
     with no root all allow the prompt.  A limiter must never strand a Codex
     worker merely because its small local state file is unavailable.
     """
-    if root is None:
+    if root is None or type(revision) is not int or revision < 1:
         return True
     try:
         d = json.loads(_haul_resume_marker(root, agent).read_text(encoding="utf-8"))
-        if d.get("anchor") != nid:
+        if (d.get("anchor") != nid or type(d.get("revision")) is not int
+                or d["revision"] != revision):
             return True
         last = float(d["at"])
         prompts = max(1, int(d.get("prompts", 1)))
@@ -111,25 +113,49 @@ def _allow_haul_resume(root: Path | None, agent: str, nid: str,
 
 
 def _mark_haul_resume(root: Path | None, agent: str, nid: str,
-                      now: float | None = None) -> None:
+                      now: float | None = None, *, revision: int | None = None) -> None:
     """Best-effort record of an emitted resume prompt; never blocks the hook."""
-    if root is None:
+    if root is None or type(revision) is not int or revision < 1:
         return
     try:
         p = _haul_resume_marker(root, agent)
         prompts = 1
         try:
             old = json.loads(p.read_text(encoding="utf-8"))
-            if old.get("anchor") == nid:
+            if (old.get("anchor") == nid and type(old.get("revision")) is int
+                    and old["revision"] == revision):
                 prompts = max(1, int(old.get("prompts", 1))) + 1
         except Exception:                # noqa: BLE001
             pass
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"anchor": nid,
+        p.write_text(json.dumps({"anchor": nid, "revision": revision,
                                  "at": time.time() if now is None else now,
                                  "prompts": prompts}), encoding="utf-8")
     except Exception:                    # noqa: BLE001
         pass
+
+
+def _haul_resume_waiting(root, agent, tracker):
+    """Skip full active-item hydration only with a fresh matching revision."""
+    reader = getattr(tracker, "haul_resume_revision", None)
+    if root is None or not callable(reader):
+        return False
+    try:
+        marker = json.loads(_haul_resume_marker(root, agent).read_text(encoding="utf-8"))
+        anchor, revision = marker["anchor"], marker["revision"]
+        if not isinstance(anchor, str) or type(revision) is not int or revision < 0:
+            return False
+        # A due prompt already needs the full readiness read. Do not pay for a
+        # revision probe when it cannot save that read.
+        if _allow_haul_resume(root, agent, anchor, revision=revision):
+            return False
+        current = reader(anchor)
+        if type(current) is not int or current != revision:
+            return False
+        _ceiling_took_the_stop(root, agent, anchor)
+        return True
+    except Exception:  # Unreadable advisory state must not suppress continuation.
+        return False
 
 
 def _root(argv: list[str]) -> Path:
@@ -360,9 +386,16 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
             if _ephemeral_bounds(root, me, _my_context_k(reg, panes, me)) == 'unproved':
                 return 1
         return 0
+    recovered = ""
     if root is not None:
-        from .stop_failure import clear_recovered
-        clear_recovered(root, me)
+        from .stop_failure import clear_recovered, state as failure_state
+        if failure_state(root, me) == "safeguard-blocked" and payload is None:
+            # The session_id tells a /cleared conversation from the blocked one.
+            from . import stop_outcome
+            payload = stop_outcome.read_payload()
+        recovered = clear_recovered(root, me, payload)
+        if recovered:
+            print(f"stop_event: {recovered}", file=sys.stderr)
     try:
         from .routing_identity import with_remote_lead
         reg = with_remote_lead(reg, me, root)
@@ -383,6 +416,8 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
         _plate_of(root, me) if root is not None else (None, "?", []))
     outcome = {"label": "unavailable"}
     detail = routing.detail or None
+    if recovered:
+        detail = f"{detail}; {recovered}" if detail else recovered
     if root is not None and item:
         from . import stop_outcome
         command = deployment_default(root, "SHANTY_STOP_JEV_COMMAND")
@@ -415,6 +450,23 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
     ev = events.persist(to=routing.to, frm=me, reason=reason, rose=routing.rose,
                         shells=shells, item=item, item_status=item_status,
                         context_k=context_k, detail=detail)
+    if root is not None:
+        try:
+            from .lead_dream import produce
+            created = produce(root, reg, me, ev.id)
+            if created:
+                print(f"lead-stop dream queued: {created}", file=sys.stderr)
+        except Exception as error:
+            # Losing a proposal opportunity must not lose the durable stop.
+            print(f"lead-stop dream UNKNOWN: {type(error).__name__}", file=sys.stderr)
+        try:
+            from .sprint_boundary import run as sprint_boundary
+            produced = sprint_boundary(root, reg)
+            if produced:
+                print(f"sprint-boundary reports queued: {produced}", file=sys.stderr)
+        except Exception as error:
+            # The sprint report is an opportunity; the durable stop must not depend on it.
+            print(f"sprint-boundary UNKNOWN: {type(error).__name__}", file=sys.stderr)
     if outcome["label"] == "finished-unclosed":
         try:
             if stop_outcome.close_prompt(root, me, item, payload):
@@ -516,7 +568,7 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
 
 # --- the HAUL advance (the sequenced-worker self-feed) -----------------------
 
-# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (Stiwi's call,
+# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (the operator's call,
 # on the design bead). Deliberately NOT derived from triage's 400k
 # CYCLE_THRESHOLD_K — the two lines answer different questions. 400k is the
 # NEW-work dispatch wall: past it, an agent must cycle before TAKING work. A
@@ -597,10 +649,10 @@ def _bd_json(args: list[str], cwd: str | None, root=None, reg=None) -> list[dict
     return json.loads(r.stdout)
 
 
-def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None) -> list[dict]:
+def _haul_active(me: str, cwd: str | None, root=None, reg=None, *, held_asks=None, tracker=None) -> list[dict]:
     if root is not None:
         from .feed_check import _br_tracker
-        tracker = _br_tracker(root, reg)
+        tracker = tracker if tracker is not None else _br_tracker(root, reg)
         project = getattr(tracker, "haul_active_rows", None)
         if project is not None:
             rows = project(me)
@@ -643,10 +695,11 @@ def _assigned_to(me: str, beads: list[dict]) -> list[dict]:
     for b in beads:
         assignee = b.get("assignee") or ""
         if (assignee.split("/")[-1] == me
-                and not is_message(b.get("title", ""))
+                and not is_board_message(b.get("title", ""))
                 and not is_ask(b)
                 and not is_decision(b.get("labels"))
                 and not is_anchor(b.get("labels"))
+                and not is_unfeedable(b.get("title", ""), b.get("labels"))
                 and not is_deploy_operation(b)):
             out.append(b)
     return out
@@ -786,7 +839,14 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         # Resume only this owner's anchors: global SDK hydration made every
         # stop pay for other workers' active work (aegis-dnw).
         held_asks = []
-        active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks)
+        from .feed_check import _br_tracker
+        tracker = _br_tracker(root, reg) if root is not None else None
+        if harness_name == "codex" and _haul_resume_waiting(root, me, tracker):
+            return 0
+        active = _haul_active(me, cwd, root=root, reg=reg, held_asks=held_asks,
+                              tracker=tracker)
+        from .frozen import eligible
+        active = eligible(active, root=root)
         from .quiet_waits import ready as quiet_wait_ready
         active = quiet_wait_ready(active, root=root,
                                   log=lambda text: print(text, file=sys.stderr))
@@ -818,9 +878,9 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
             rid = resume.get("id", "?")
             if _ceiling_took_the_stop(root, me, rid)[0]:
                 return 0
-            if not _allow_haul_resume(root, me, rid):
+            if not _allow_haul_resume(root, me, rid, revision=resume.get("revision")):
                 return 0
-            _mark_haul_resume(root, me, rid)
+            _mark_haul_resume(root, me, rid, revision=resume.get("revision"))
             title = resume.get("title") or ""
             from .tracker_examples import for_deployment
             examples = for_deployment(root, reg)
@@ -830,6 +890,7 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         mine = []
         if resume is None:
             all_ready = _bd_json(["ready", "--limit", "0"], cwd, root=root, reg=reg)
+            all_ready = eligible(all_ready, root=root)
             mine = _assigned_to(me, all_ready)
             if not mine:
                 asks = held_asks + _owned_asks(me, all_ready)
@@ -880,32 +941,27 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         claimed_by_rank = False
         # aegis-n1z9: the first automatic slice runs only AFTER the old anchor
         # ended and all session/context gates passed. It never preempts an
-        # active anchor, keeper scope, or a background process. Deployment
-        # enables it only after publishing the versioned stored query.
+        # active anchor or keeper scope. Background shells do not hold the turn.
+        # Deployment enables it only after publishing the versioned stored query.
         if (card.role == "worker"
                 and deployment_default(root, "SHANTY_BACKLOG_PICKUP") == "1"):
-            if _my_shells(reg, panes, me) == 0:
-                from .backlog_rank import next_after_anchor
-                from .feed_check import _br_tracker, startable_here
-                from .sd import SdTracker
-                tracker = _br_tracker(root, reg)
-                if not isinstance(tracker, SdTracker):
-                    raise RuntimeError("ranked pickup requires a proven Seeds adapter")
-                verdict = haul_governor_verdict(root, card)
-                def admit_ranked(rows):
-                    return admitted_haul(startable_here(root, reg, rows), card, verdict,
-                        lambda msg: print(msg, file=sys.stderr), root=root)
-                choice, claimed_by_rank = next_after_anchor(
-                    root, all_ready, mine, owner=me, board=tracker.prove_store().graph,
-                    read_current=tracker.stranded_read, claim=tracker.claim_ranked_pickup,
-                    admit=admit_ranked)
-                if choice is None:
-                    return 0
-                nxt = choice
-            else:
-                print("haul rank: background custody UNKNOWN/active; existing queue retained",
-                      file=sys.stderr)
+            from .backlog_rank import next_after_anchor
+            from .feed_check import _br_tracker, startable_here
+            from .sd import SdTracker
+            tracker = _br_tracker(root, reg)
+            if not isinstance(tracker, SdTracker):
+                raise RuntimeError("ranked pickup requires a proven Seeds adapter")
+            verdict = haul_governor_verdict(root, card)
+            def admit_ranked(rows):
+                return admitted_haul(startable_here(root, reg, rows), card, verdict,
+                    lambda msg: print(msg, file=sys.stderr), root=root)
+            choice, claimed_by_rank = next_after_anchor(
+                root, all_ready, mine, owner=me, board=tracker.prove_store().graph,
+                read_current=tracker.stranded_read, claim=tracker.claim_ranked_pickup,
+                admit=admit_ranked)
+            if choice is None:
                 return 0
+            nxt = choice
         from . import priority_advisory as pa
         try:
             advisory = pa.advice(all_ready, nxt, pa.down_agents(reg, panes))
@@ -1139,14 +1195,9 @@ def _compose_reason(events: list[StopEvent], verdicts: dict, now: float,
     for name in sorted(latest):
         e = latest[name]
         tag = f" (ROSE: {e.reason})" if e.rose else (f" [{e.reason}]" if e.reason else "")
-        # The shell count is the difference between "its turn ended" and "it is
-        # finished" (aegis-q73g). Said in the destination's own words, because
-        # the destination is the one about to book the item as done. Taken from
-        # the LATEST event only: an earlier count is a fact about an earlier turn,
-        # and re-asserting it here would report a shell that has since exited.
+        # Shell custody is informational, never a reason to leave a prompt idle.
         if e.shells:
-            tag += (f" — STILL RUNNING {e.shells} background shell(s): its TURN "
-                    f"ended, its WORK may not have")
+            tag += f" — {e.shells} background shell(s) running"
         # PAST THE CYCLE THRESHOLD (aegis-h562), from the latest event's own
         # reading. The difference between "gennaro stopped" and "gennaro stopped as
         # a wall": a destination that hands the next item to a past-threshold agent
@@ -1273,7 +1324,8 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
         # would put a working agent in the admin's free-to-dispatch column.
         extra = _compose_workflow(reg, panes, plate, rank,
                                   [e for e in got if not is_governance(e.reason)], me,
-                                  stood_down=stood_down, stopped=stopped, now=now)
+                                  stood_down=stood_down, stopped=stopped, now=now,
+                                  verdicts=verdicts)
         if extra:
             reason = reason + "\n\n" + extra
     payload = json.dumps({"decision": "block", "reason": reason})
@@ -1295,7 +1347,7 @@ def _drain(events: FilesEvents, me: str, reg=None, panes=None,
 
 def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
                       stood_down: bool = False, stopped=None,
-                      now: float | None = None) -> str:
+                      now: float | None = None, verdicts: dict | None = None) -> str:
     """Admin-only: a prioritized workflow over fleet state, appended to the drained
     stop events. Returns '' for a non-admin, or when nothing is actionable. NEVER
     raises — a down ranker degrades to the rule-based order; the hook must idle or
@@ -1305,13 +1357,26 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             return ""
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
+    # A short roster is still worth prioritizing, but it must SAY it is short: the
+    # workflow below has no other way to show that crew members are missing from it.
     try:
-        agents = [a for a in reg.all().exact() if a.name != me]   # never prioritize itself
-    except (OSError, PartialAnswer):
+        roster = reg.all()
+        try:
+            cards = roster.exact()
+        except PartialAnswer:
+            cards = roster.at_least()
+            print(f"  note: crew roster is PARTIAL ({roster.note() or 'capped read'}); "
+                  "this workflow covers only the cards that were read", file=sys.stderr)
+        agents = [a for a in cards if a.name != me]   # never prioritize itself
+    except OSError as exc:
         agents = []                               # no crew dir -> events-only workflow
+        print(f"  note: crew registry UNREADABLE ({type(exc).__name__}); "
+              "this workflow covers events only", file=sys.stderr)
     candidates = workflow.classify(agents, panes, plate,
                                    stopped=stopped, now=now)
-    candidates = workflow.fold_events(candidates, events)
+    candidates = workflow.fold_events(
+        candidates, events, ready={name for name, state in (verdicts or {}).items()
+                                   if state == triage.IDLE})
     try:
         # `at_least()`, not `exact()`: a partial weighting is USABLE here — the
         # rule-based order still stands underneath it and an unweighed candidate
@@ -1330,7 +1395,8 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    with declared_command("haul" if args and args[0] == "haul" else "stop_event"):
+    from .inbox_snapshot import observation
+    with observation(), declared_command("haul" if args and args[0] == "haul" else "stop_event"):
         return _main(args)
 
 
@@ -1366,12 +1432,31 @@ def _main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
     root = _root(argv)
+    # A HALTED FLEET IS NOT WOKEN (aegis-c3wr). `send` still records the stop so
+    # nothing is lost; `drain` and `haul` are the paths that re-woke a stopped
+    # administrator and fed a halted lead. They resume when the halt lifts.
+    if mode in ("drain", "haul"):
+        from . import halt
+        if halt.active(root) is not None:
+            return 0
     reg = FilesRegistry(root / "crew")
     events = FilesEvents(root / "events")
     panes = Tmux(socket=declared_socket(root))
     me = _stop_identity(reg, panes, me_env)
     if me is None:
         return 1
+    # n0wc: every Stop runs send, haul and (leads) drain as separate processes,
+    # and each read the owner plate with exact projections: about 10 /query per
+    # stop, about 20 s each when Quipu read dispatch is saturated. Inside the
+    # hook scope, complete owner projections are shared for at most the stale
+    # TTL (own writes invalidate) and each read gets one attempt: an
+    # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
+    from .owner_display_cache import hook_reads
+    with hook_reads():
+        return _dispatch(mode, reg, events, panes, me, root)
+
+
+def _dispatch(mode, reg, events, panes, me, root) -> int:
     if mode == "send":
         result = _send(reg, events, panes, me, root)
         from . import agent_hold
@@ -1386,6 +1471,18 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             from . import config
             cfg, _error = config.load_or_default(root)
+            # A failed reminder must not skip the independent spec boundary.
+            if cfg.overdue_enabled and getattr(cfg, "overdue_external_unlocks", False):
+                try:
+                    from .lapsed_blocks import digest
+                    if not _ceiling_took_the_stop(root, me)[0]:
+                        owner = None if reg.get(me).role == "administrator" else me
+                        reminder, _ = digest(root, owner=owner, stop=True)
+                        if reminder:
+                            print(json.dumps({"decision": "block", "reason": reminder}))
+                            return 0
+                except Exception as error:
+                    print(f"lapsed blocks UNKNOWN: {type(error).__name__}", file=sys.stderr)
             if cfg.overdue_enabled and cfg.overdue_spec_changes:
                 if _ceiling_took_the_stop(root,me)[0]:
                     return 0

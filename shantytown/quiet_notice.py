@@ -76,13 +76,10 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
         build_unknown = tuple(getattr(status, 'build_unknown', ()))
         # A builds-only hold is a transition crew must hear about (cargo will be
         # refused), and its end is a lift, but it never starts the long-hold page.
-        # An UNKNOWN builds-only detector also renders HEAVY BUILDS HELD, so it is its
-        # own key: folded into clear, builds:media -> media UNKNOWN recorded a held
-        # message under a clear key, and the later real lift was never announced.
         key = ('held:' + ','.join(reasons) if status.held else
                'unknown' if status.state == 'unknown' else
                'builds:' + ','.join(builds) if builds else
-               'builds-unknown:' + ','.join(build_unknown) if build_unknown else 'clear')
+               'clear')
         old = data.get('key', data.get('legacy_held'))
         if key != old or 'key' not in data:
             data['held_since'] = (data.get('held_since', now)

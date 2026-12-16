@@ -8,11 +8,19 @@ pins it to exit 2 (could-not-tell); this proves the CLI honors that.
 """
 from __future__ import annotations
 import json
+
+import pytest
 from pathlib import Path
 
 import shantytown.cli as cli
 from shantytown.cli import main, OK, REFUSED, CANNOT_TELL
 from test_dispatch_binding import ReceivingPanes as NullPanes
+
+
+@pytest.fixture(autouse=True)
+def isolated_capacity_lock(tmp_path, monkeypatch):
+    # Dispatch locks must not write to the operator's real home during tests.
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
 
 
 def _root(tmp_path: Path) -> Path:
@@ -144,3 +152,31 @@ def test_hint_unknown_preserves_one_verified_dispatch(tmp_path, monkeypatch, cap
     output = capsys.readouterr().out
     assert output.count('sent to pane') == 1
     assert 'UNKNOWN' in output
+
+
+@pytest.mark.parametrize('revision,tx', [(17, 42), (None, None)])
+def test_dispatch_publishes_snapshot(tmp_path, monkeypatch, revision, tx):
+    from shantytown.dispatch import Dispatcher
+    from shantytown.protocols import WorkItem
+    from shantytown import plate_publish
+    root = _root(tmp_path)
+    monkeypatch.setattr(cli, 'Tmux', lambda *a, **k: NullPanes(screen=''))
+    go = Dispatcher.go
+    def dispatched(self, *args, **kwargs):
+        plan = go(self, *args, **kwargs)
+        plan.binding_item = WorkItem(plan.item_id, revision=revision, tx=tx)
+        return plan
+    monkeypatch.setattr(Dispatcher, 'go', dispatched)
+    assert main(['--root', str(root), 'go', 'item-1', 'ellie']) == OK
+    data = json.loads(plate_publish.plate_path(root, 'ellie').read_text())
+    assert (data['source'], data['revision'], data['tx']) == ('dispatch', revision, tx)
+    assert data['session'] is None
+    assert plate_publish.read(root, 'ellie') == 'item-1'
+
+
+def test_dispatch_plate_write_failure_keeps_success(tmp_path, monkeypatch, capsys):
+    root = _root(tmp_path)
+    monkeypatch.setattr(cli, 'Tmux', lambda *a, **k: NullPanes(screen=''))
+    monkeypatch.setattr(cli.plate_publish, 'publish_id', lambda *a, **k: False)
+    assert main(['--root', str(root), 'go', 'item-1', 'ellie']) == OK
+    assert 'item-1 -> ellie' in capsys.readouterr().out

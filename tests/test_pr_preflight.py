@@ -26,11 +26,17 @@ class Forge:
     def __init__(self, rows=()):
         self.rows = list(rows)
         self.writes = []
+        self.comments = []
         self.list_calls = 0
         self.race = None
         self.lost_response = False
 
     def __call__(self, path, body=None):
+        if "/issues/99/comments" in path:
+            self.comments.append(body)
+            return {}
+        if path.startswith(f"repos/{REPO}/labels?"):
+            return []
         if body is not None:
             self.writes.append(body)
             if self.lost_response:
@@ -38,12 +44,12 @@ class Forge:
             return {"number": 99, "html_url": "https://github.com/example/project/pull/99",
                     "head": {"sha": HEAD}, "base": {"sha": BASE}}
         if path == f"repos/{REPO}":
-            return {"id": 123, "full_name": REPO}
+            return {"id": 123, "full_name": REPO, "visibility": "private"}
         parsed = urlsplit(path)
         tail = parsed.path.removeprefix(f"repos/{REPO}/")
         query = parse_qs(parsed.query)
-        if tail.startswith("commits/"):
-            return {"sha": HEAD if tail == "commits/feature" else BASE}
+        if tail.startswith("git/ref/heads/"):
+            return {"object": {"sha": HEAD if tail == "git/ref/heads/feature" else BASE}}
         if tail == "pulls":
             self.list_calls += 1
             if self.list_calls == 2 and self.race:
@@ -60,6 +66,9 @@ class Forge:
 
 @pytest.fixture
 def candidate(monkeypatch):
+    # These API orchestration cases use synthetic SHAs and no source checkout.
+    # Real commit scanning is exercised by the scratch and publication suites.
+    monkeypatch.setattr("shantytown.publication_text.commits", lambda *a, **kw: None)
     value = {"head": HEAD, "head_ref": "feature", "base": BASE,
              "base_ref": "main", "files": ["src/shared.py"]}
     monkeypatch.setattr(p, "candidate", lambda *a: deepcopy(value))
@@ -123,7 +132,7 @@ def test_repository_identity_race_refuses_before_post(candidate, changed):
         nonlocal reads
         if path == f"repos/{REPO}":
             reads += 1
-            return {"id": 123, "full_name": REPO} if reads == 1 else changed
+            return {"id": 123, "full_name": REPO, "visibility": "private"} if reads == 1 else changed
         return forge(path, body)
     with pytest.raises(p.Refused):
         p.run("unused", REPO, "main", "project-new", "body", "title", [],
@@ -167,10 +176,10 @@ def test_overlap_independent_exact_head_and_reason_are_recorded(candidate):
     {"number": 1, "head": OTHER, "action": "absorb", "reason": "Copies and closes prior work"},
     {"number": 1, "head": OTHER, "action": "stack", "reason": "Stacks on existing work"},
 ])
-def test_unresolved_or_invalid_overlap_creates_draft(candidate, decision):
+def test_unresolved_or_invalid_overlap_creates_ready(candidate, decision):
     forge = Forge([pull()])
     result = create(forge, [decision] if decision else [])
-    assert len(forge.writes) == 1 and forge.writes[0]['draft'] is True
+    assert len(forge.writes) == 1 and forge.writes[0]['draft'] is False
     assert result['overlaps'][0]['number'] == 1
     assert 'Advisory: PR #1' in forge.writes[0]['body']
 
@@ -191,7 +200,7 @@ def test_incomplete_files_refuses_before_write(candidate):
     row = pull(); row["changed_files"] = 2
     forge = Forge([row])
     result = create(forge)
-    assert len(forge.writes) == 1 and result['draft']
+    assert len(forge.writes) == 1 and result['draft'] is False
     assert result['inventory_complete'] is False
     assert 'UNKNOWN' in forge.writes[0]['body']
 
@@ -201,7 +210,7 @@ def test_renamed_old_path_is_an_overlap(candidate):
     forge = Forge([row])
     result = create(forge)
     assert result['overlaps'][0]['files'] == ['src/shared.py']
-    assert len(forge.writes) == 1 and forge.writes[0]['draft']
+    assert len(forge.writes) == 1 and forge.writes[0]['draft'] is False
 
 
 def test_complete_pagination_and_bound():
@@ -232,7 +241,7 @@ def test_pr_head_changes_during_file_read():
 def test_dry_run_exercises_gates_but_never_posts(candidate):
     forge = Forge([pull()])
     preview = create(forge, dry_run=True)
-    assert preview['would_create'] and preview['draft']
+    assert preview['would_create'] and preview['draft'] is False
     result = create(Forge(), dry_run=True)
     assert result["would_create"]
     assert "Bead: project-new" in result["body"]
@@ -265,7 +274,7 @@ def test_candidate_real_git_and_unpushed_negative(tmp_path):
     git("commit", "-qam", "change"); head = git("rev-parse", "HEAD")
     git("remote", "add", "origin", "https://github.com/example/project.git")
     def api(path):
-        return {"sha": head if path.endswith("feature") else base}
+        return {"object": {"sha": head if path.endswith("feature") else base}}
     result = p.candidate(tmp_path, REPO, "main", api)
     assert result["files"] == ["file.py"] and result["head"] == head
     with pytest.raises(p.Refused, match="exact candidate"):
@@ -319,7 +328,7 @@ def test_missing_file_name_is_not_a_disjoint_result(candidate):
     row = pull(); row['file_rows'] = [{}]
     forge = Forge([row])
     result = create(forge)
-    assert result['inventory_complete'] is False and result['draft']
+    assert result['inventory_complete'] is False and result['draft'] is False
     assert 'UNKNOWN' in forge.writes[0]['body']
 
 
@@ -348,7 +357,7 @@ def test_candidate_race_during_recheck_refuses(candidate, monkeypatch):
 def test_malformed_metadata_never_becomes_a_disjoint_pass(candidate, mutate):
     row = pull(); mutate(row); forge = Forge([row])
     result = create(forge)
-    assert result['inventory_complete'] is False and result['draft']
+    assert result['inventory_complete'] is False and result['draft'] is False
     assert len(forge.writes) == 1
 
 
@@ -420,7 +429,7 @@ def test_title_branch_or_generic_bot_cannot_hide_overlap(candidate, user, ref):
     row = pull(); row['user'] = user; row['head']['ref'] = ref
     row['title'] = 'chore: release'
     forge = Forge([row]); result = create(forge)
-    assert len(result['overlaps']) == 1 and forge.writes[0]['draft']
+    assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is False
 
 
 def test_cli_create_overlap_no_disposition_is_success(candidate, monkeypatch, tmp_path, capsys):
@@ -433,7 +442,7 @@ def test_cli_create_overlap_no_disposition_is_success(candidate, monkeypatch, tm
                '--body-file', str(body)])
     output = json.loads(capsys.readouterr().out)
     assert rc == 0 and output['created'] and len(forge.writes) == 1
-    assert forge.writes[0]['draft'] is True
+    assert forge.writes[0]['draft'] is False
     assert 'Advisory: PR #1' in forge.writes[0]['body']
 
 
@@ -453,7 +462,7 @@ def test_optional_unreadable_dispositions_do_not_block_creation(candidate, tmp_p
     result = p.run(
         'unused', REPO, 'main', 'project-new', 'Concrete change', 'Title',
         p.read_dispositions(tmp_path/'missing'), create=True, api=forge)
-    assert result['created'] and forge.writes[0]['draft']
+    assert result['created'] and forge.writes[0]['draft'] is False
 
 
 @pytest.mark.parametrize('ref,title', [
@@ -476,4 +485,220 @@ def test_generated_branch_or_title_alone_does_not_exclude(candidate, ref, title)
     row = pull(); row.update(user={'login': 'operator', 'type': 'User'}, title=title)
     row['head']['ref'] = ref
     forge = Forge([row]); result = create(forge)
-    assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is True
+    assert len(result['overlaps']) == 1 and forge.writes[0]['draft'] is False
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("label", [False, True])
+def test_overlap_annotations(candidate, monkeypatch, public, label):
+    from shantytown import publication_text
+    forge = Forge([pull(bead="project-new")])
+    annotations = []
+    scans = []
+    monkeypatch.setattr(publication_text, "commits", lambda *a, **kw: None)
+    monkeypatch.setattr(publication_text, "scan", lambda texts, **kw: scans.extend(texts))
+    def api(path, body=None):
+        if path == f"repos/{REPO}" and public:
+            return {"id": 123, "full_name": REPO, "visibility": "public"}
+        if path.startswith(f"repos/{REPO}/labels?"):
+            return [{"id": 7, "name": "overlap"}] if label else []
+        if path.startswith(f"repos/{REPO}/issues/99/"):
+            annotations.append((path, body))
+            return {}
+        return forge(path, body)
+    result = create(api)
+    assert result["draft"] is False and forge.writes[0]["draft"] is False
+    comment = annotations[0][1]["body"]
+    assert f"PR #1 @ {OTHER}" in comment and "src/shared.py" in comment
+    assert "dispositions" in comment
+    if public:
+        assert "project-new" not in comment
+        assert "families" not in comment and result["inventory_digest"] not in comment
+        assert ("PR overlap comment", comment) in scans
+    assert len(annotations) == (2 if label else 1)
+    if label:
+        assert annotations[1][1] == {"labels": ["overlap"]}
+    else:
+        assert any("label" in w and "absent" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize("failure", ["comment", "labels", "scan"])
+def test_annotation_failure_keeps_verified_create(candidate, monkeypatch, failure):
+    from shantytown import publication_text
+    forge = Forge([pull()])
+    monkeypatch.setattr(publication_text, "commits", lambda *a, **kw: None)
+    original_scan = publication_text.scan
+    def scan(texts, **kw):
+        if failure == "scan" and texts[0][0] == "PR overlap comment":
+            raise publication_text.Refused("unsafe comment")
+        return original_scan(texts, **kw)
+    monkeypatch.setattr(publication_text, "scan", scan)
+    def api(path, body=None):
+        if path == f"repos/{REPO}":
+            return {"id": 123, "full_name": REPO, "visibility": "public"}
+        if "/comments" in path and failure == "comment":
+            raise p.Refused("comment unavailable")
+        if "/labels" in path:
+            raise p.Refused("labels unavailable")
+        return forge(path, body)
+    result = create(api)
+    assert result["created"] and result["draft"] is False
+    assert any("comment" in w for w in result["warnings"]) == (failure != "labels")
+    assert any("label" in w for w in result["warnings"])
+
+
+def test_explicit_draft_preserved(candidate):
+    forge = Forge([pull()])
+    assert create(forge, draft=True)["draft"] is True
+    assert forge.writes[0]["draft"] is True
+
+
+def test_unsafe_overlap_path_is_not_published(candidate, tmp_path, monkeypatch):
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(
+        "[publication.denylist]\ninternal-host = 'node[.]example[.]test'\n")
+    monkeypatch.setattr("shantytown.cli._default_root", lambda: root)
+    candidate["files"] = ["config/node.example.test"]
+    forge = Forge([pull(files=("config/node.example.test",))])
+    result = create(forge)
+    assert result["created"] and result["draft"] is False
+    assert forge.comments == []
+    assert any("Overlap comment not recorded" in w for w in result["warnings"])
+
+
+@pytest.mark.parametrize('error_type', [p.GitHubError, p.ForgejoError])
+def test_api_errors_use_neutral_text_without_losing_evidence(error_type):
+    error = error_type('GET', 'repos/example/project', 1, 403, 'permission denied')
+    assert str(error) == ('forge API failed: GET repos/example/project -> exit 1, '
+                          'HTTP 403; stderr: permission denied; outcome unverified')
+    assert error.detail()['http_status'] == 403
+
+
+@pytest.mark.parametrize("forgejo", [False, True])
+@pytest.mark.parametrize("status", [None, 404, 422, 403])
+@pytest.mark.parametrize("failed_ref", ["topic/fix", "main"])
+def test_candidate_branch_resolution(monkeypatch, tmp_path, forgejo, status, failed_ref):
+    calls = []
+    class FakeForgejo(p.ForgejoAPI):
+        def __init__(self):
+            pass
+        def __call__(self, path):
+            return request(path)
+    def request(path):
+        calls.append(path)
+        endpoint = "branches" if forgejo else "git/ref/heads"
+        assert path.startswith(f"repos/{REPO}/{endpoint}/")
+        if path.endswith(("topic%2Ffix" if forgejo else "topic/fix") if failed_ref == "topic/fix" else "/main") and status:
+            error = p.ForgejoError if forgejo else p.GitHubError
+            raise error("GET", path, 1, status, "rejected")
+        sha = HEAD if path.endswith("topic%2Ffix" if forgejo else "topic/fix") else BASE
+        return {"commit": {"id": sha}} if forgejo else {"object": {"sha": sha}}
+    monkeypatch.setattr(p, "verify_origin", lambda *a: None)
+    monkeypatch.setattr(p, "require_clean_source", lambda *a: None)
+    def git(checkout, *args):
+        return {"symbolic-ref": "topic/fix", "rev-parse": HEAD,
+                "diff": "file.py\0"}.get(args[0], "")
+    monkeypatch.setattr(p, "git", git)
+    api = FakeForgejo() if forgejo else request
+    if status:
+        absent = status == 404 or (not forgejo and status == 422)
+        if absent:
+            with pytest.raises(p.Refused, match=f"forge has no branch {failed_ref}"):
+                p.candidate(tmp_path, REPO, "main", api)
+        else:
+            with pytest.raises(p.GitHubError) as error:
+                p.candidate(tmp_path, REPO, "main", api)
+            assert error.value.status == status
+    else:
+        result = p.candidate(tmp_path, REPO, "main", api)
+        assert result["head"] == HEAD and result["base"] == BASE
+        assert result["files"] == ["file.py"]
+        assert calls[-1].endswith("/main")
+
+@pytest.mark.parametrize('create_request', [True, False])
+def test_missing_branch_is_pushed_before_creation_preflight(candidate, monkeypatch, create_request):
+    calls = []
+    def read_candidate(*args):
+        calls.append('candidate')
+        if calls.count('candidate') == 1:
+            raise p.MissingBranch('feature')
+        return deepcopy(candidate)
+    monkeypatch.setattr(p, 'candidate', read_candidate)
+    monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: calls.append('guard'))
+    def git(checkout, *args):
+        calls.append(args[0])
+        return {'rev-parse': HEAD, 'symbolic-ref': 'feature',
+                'remote': 'https://example.test/example/project.git',
+                'ls-remote': f'{HEAD}\trefs/heads/feature'}.get(args[0], '')
+    monkeypatch.setattr(p, 'git', git)
+    forge = Forge()
+    if create_request:
+        result = create(forge)
+        assert result['created']
+        assert calls.index('guard') < calls.index('push') < calls.index('ls-remote')
+        assert calls.index('ls-remote') < len(calls) - 1
+    else:
+        with pytest.raises(p.MissingBranch):
+            p.run('.', REPO, 'main', 'project-new', '', '', [], api=forge)
+        assert calls == ['candidate']
+
+@pytest.mark.parametrize('remote', ['', f'{BASE}\trefs/heads/feature'])
+def test_create_never_continues_after_mismatched_push_readback(candidate, monkeypatch, remote):
+    monkeypatch.setattr(p, 'candidate', lambda *a: (_ for _ in ()).throw(p.MissingBranch('feature')))
+    monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: None)
+    monkeypatch.setattr(p, 'git', lambda tree, *args: {
+        'symbolic-ref': 'feature', 'rev-parse': HEAD,
+        'remote': 'https://example.test/example/project.git', 'ls-remote': remote,
+    }.get(args[0], ''))
+    forge = Forge()
+    with pytest.raises(p.Refused, match='remote SHA unverified'):
+        create(forge)
+    assert not forge.writes
+
+
+def test_github_malformed_create_reply_reads_back_verified_pr(candidate):
+    class LostBody(Forge):
+        def __call__(self, path, body=None):
+            result = super().__call__(path, body)
+            if body is not None and path.endswith('/pulls'):
+                self.rows = [dict(result, state='open')]
+                self.rows[0]['head'].update(ref='feature', repo={'full_name': REPO})
+                return None
+            return result
+    forge = LostBody()
+    result = create(forge)
+    assert result['created'] == f'https://github.com/{REPO}/pull/99'
+    assert len(forge.writes) == 1
+
+
+@pytest.mark.parametrize("status", [404, 422, 403])
+@pytest.mark.parametrize("remote", [
+    "", f"{HEAD}\trefs/heads/topic/fix", f"{OTHER}\trefs/heads/topic/fix",
+    f"{HEAD}\trefs/heads/other", "malformed",
+])
+def test_candidate_api_lag_uses_only_exact_remote_branch(monkeypatch, tmp_path, status, remote):
+    reads = []
+    monkeypatch.setattr(p, "verify_origin", lambda *a: None)
+    monkeypatch.setattr(p, "require_clean_source", lambda *a: None)
+
+    def git(checkout, *args):
+        reads.append(args)
+        return {"symbolic-ref": "topic/fix", "rev-parse": HEAD,
+                "diff": "file.py\0", "ls-remote": remote}.get(args[0], "")
+
+    def api(path):
+        if path.endswith("/main"):
+            return {"object": {"sha": BASE}}
+        assert path == f"repos/{REPO}/git/ref/heads/topic/fix"
+        raise p.GitHubError("GET", path, 1, status, "unavailable")
+
+    monkeypatch.setattr(p, "git", git)
+    if status != 403 and remote == f"{HEAD}\trefs/heads/topic/fix":
+        assert p.candidate(tmp_path, REPO, "main", api)["head"] == HEAD
+    else:
+        with pytest.raises(p.Refused):
+            p.candidate(tmp_path, REPO, "main", api)
+    probes = [args for args in reads if args[0] == "ls-remote"]
+    assert probes == ([] if status == 403 else [
+        ("ls-remote", "--heads", "origin", "refs/heads/topic/fix")])

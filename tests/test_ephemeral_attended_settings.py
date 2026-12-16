@@ -30,6 +30,7 @@ def test_review_rules_are_bound_to_the_exact_pr_and_worktree(tmp_path):
         "Read(./**)",
         "Bash(gh pr view 7 --repo o/n:*)", "Bash(gh pr checks 7 --repo o/n:*)",
         "Bash(gh pr diff 7 --repo o/n:*)",
+        "Bash(st agent stats --begin-task it-1)",
         "Bash(st agent spawn --report:*)"]
 
 

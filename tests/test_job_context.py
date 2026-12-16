@@ -126,3 +126,39 @@ def test_typed_timestamp_facts_do_not_turn_a_real_episode_into_unknown(configure
     assert result["state"] == "PARTIAL"
     assert result["nodes"][0]["facts"][0]["value"] == "2026-11-22T00:00:00Z"
     assert result["nodes"][0]["facts"][0]["datatype"].endswith("dateTime")
+
+
+def test_lead_comments_filter_before_bound_and_keep_newer_text(monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import seeds_plate
+    tracker = SimpleNamespace(prove_store=lambda: SimpleNamespace(graph="https://example.invalid/board"))
+    def query(proof, query, timeout, **kw):
+        assert 'FILTER(STR(?author)' in query
+        assert 'principal/lead' in query and 'principal/admin' in query
+        assert 'ORDER BY DESC(?position) LIMIT 3' in query
+        assert 'SUBSTR(STR(?body), 1, 2401)' in query
+        return answer([{"position": "12", "author": "lead", "text": "New ruling after old notes"},
+                       {"position": "11", "text": "é" * 3000}])
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    comments = context.lead_comments(tracker, "item-1", ["lead", "admin"])
+    assert comments["rows"][0]["text"] == "New ruling after old notes"
+    assert len(comments["rows"][1]["text"].encode()) == context.LEAD_COMMENT_BYTES
+    assert comments["rows"][1]["text_truncated"]
+    rec = dict(name="eph-task-a1b2c3", job="task", item="item-1", repo="example/repo",
+               pr=None, head=None, administrator="admin", deadline=1, max_turns=40,
+               worktree_of="example/repo", item_context="Old notes" + context.render_lead_comments(comments))
+    for harness in ("codex", "opencode"):
+        shown = eph.prompt(dict(rec, harness=harness))
+        assert "New ruling after old notes" in shown
+        assert "supersede older item notes" in shown
+        assert "advisory task-order UNKNOWN never maps to BLOCKED" in shown
+        assert "refused OPTIONAL read" in shown
+        assert "one-shot reads only, never a loop" in shown
+
+
+def test_lead_comment_failure_is_unknown(monkeypatch):
+    from types import SimpleNamespace
+    def fail():
+        raise TimeoutError()
+    result = context.lead_comments(SimpleNamespace(prove_store=fail), "item-1", ["lead"])
+    assert result == {"state": "UNKNOWN", "rows": [], "reason": "TimeoutError"}

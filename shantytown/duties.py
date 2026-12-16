@@ -254,13 +254,21 @@ class Duties:
         return result
 
     def tick(self, *, observe, live, administrator, ensure_issue, notify,
-             now=None, release=False, max_actions=10, host=None, resolve_issue=None):
+             now=None, release=False, max_actions=10, host=None, resolve_issue=None, census_only=False):
         """One bounded pass, stable per-duty repair identity, no new scheduler."""
         now = time.time() if now is None else now
         if not math.isfinite(now) or now < 0 or not 1 <= max_actions <= 20:
             raise ValueError('invalid duty sweep bound')
         with self.locked():
             registry = self.load()
+            if census_only:
+                # Include current local bindings without refreshing the registry
+                # or changing repair history while launch admission is denied.
+                from .duty_discovery import job_bindings
+                release = False
+                registry['entries'] = [r for r in registry['entries']
+                                       if r.get('producer') != 'local-jobs'] + job_bindings(self.root.parent, host)
+                validate(registry)
             statepath = self.root / 'attention.json'
             states = _read(statepath) if statepath.exists() else {}
             if not isinstance(states, dict) or len(states) > MAX_ROWS:
@@ -407,7 +415,8 @@ class Duties:
                         result.append((ident, 'duty page UNKNOWN'))
                 result.append((ident, 'repair ' + previous['repair']))
                 write_json_atomic(statepath, states)
-            write_json_atomic(statepath, states)
+            if not census_only:
+                write_json_atomic(statepath, states)
             write_json_atomic(self.root / 'report.json', report)
             return result
 

@@ -21,6 +21,7 @@
   - [Second host setup](second-host.md)
 - [Configuration](configuration.md)
   - [Configuration source](config-source.md)
+  - [Provider-neutral configuration migration](migration/provider-neutral-config.md)
 - [The CLI](cli.md)
   - [Starting a session](cli-session.md)
   - [Dispatch and intake](cli-dispatch.md)
@@ -52,6 +53,7 @@
 
 - [Vision](vision.md)
 - [Design](design.md)
+- [Dispatch with per-agent minis (design)](per-agent-minis.md)
 - [Agent card](agent-card.md)
 - [Adapters](adapters.md)
 - [Integrations](integrations.md)
@@ -99,6 +101,7 @@
 
 # Jobs and reviews
 
+- [Pinned job definitions in Quipu](job-definition-registry.md)
 - [One declared occurrence](single-occurrence-jobs.md)
 - [Read-only alert triage job](alert-triage-job.md)
 - [Job slots](job-slots.md)
@@ -119,6 +122,7 @@
 - [Shared Seeds projection reads](seeds-read-cache.md)
 - [Read attribution at tracker boundaries](read-attribution.md)
 - [Stable vocabulary readers](stable-vocabulary-readers.md)
+- [Crew lane vocabulary and delivery](crew-lanes.md)
 - [Former-name contracts](compatibility/legacy-name-contracts.md)
 
 # Releases and repository knowledge

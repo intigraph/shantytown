@@ -45,6 +45,8 @@ def test_multi_batch_candidate_scan_pays_one_watermark_not_one_fence_per_batch(s
 
 
 def _tracker(monkeypatch, seen):
+    from shantytown import haul_snapshot
+    monkeypatch.setattr(haul_snapshot, "read", lambda proof, owner, timeout, fetch: fetch())
     tracker = object.__new__(SdTracker)
     tracker.timeout = 1
     tracker.prove_store = lambda: PROOF
@@ -92,7 +94,6 @@ def test_candidate_scan_obeys_the_stale_rollback(monkeypatch):
 def test_claim_readiness_proof_is_exact_even_inside_stale_ok(monkeypatch):
     seen = []
     tracker = _tracker(monkeypatch, seen)
-    monkeypatch.setattr(plate_capacity, "assignment_lock", lambda *args: nullcontext())
     monkeypatch.setattr(plate_capacity, "ensure_room", lambda *args, **kwargs: None)
     row = dict(_row("ready"), assignee=None, revision=2)
     tracker._bd_for = lambda *args: SimpleNamespace(returncode=4)

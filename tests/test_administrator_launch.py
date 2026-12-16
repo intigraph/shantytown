@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from shantytown import cli, config, fleet_governor as fg, gaming, tend
+from shantytown import cli, config, fleet_governor as fg, tend
 from shantytown.protocols import Agent
 from shantytown.files import FilesRegistry
 from shantytown.tmux import NullPanes
@@ -23,9 +23,9 @@ def roster(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('cmd', ['new', 'cycle', 'start'])
-def test_ordinary_admin_command_passes_gaming_worker_still_refuses(roster, monkeypatch, cmd):
+def test_ordinary_admin_command_passes_gaming_worker_still_refuses(roster, monkeypatch, cmd, full_gaming_hold):
     a, reg, admin, worker = roster
-    gaming.manual(a.root)
+    full_gaming_hold(a.root)
     calls = []
     monkeypatch.setattr(cli, '_cmd_' + cmd, lambda a: calls.append(a.agent) or 0)
     monkeypatch.setattr(cli, '_start_roster', lambda a, c, agents:
@@ -99,11 +99,12 @@ def test_admin_lock_is_local_even_when_peer_authority_is_down(roster, monkeypatc
     calls = []
     monkeypatch.setattr(fg, 'admission_lock', lambda *args, **kw: calls.append((args, kw)))
     cfg = SimpleNamespace(host_name='here', host_peers={'peer': object()},
-                          host_admission_owner='peer', accounts={})
+                          host_admission_owner='peer', host_admission_hold_seconds=45, accounts={})
     cli._launch_admission_lock(a, admin, cfg)
     cli._launch_admission_lock(a, worker, cfg)
     assert calls[0] == ((a.root, None, {}), {'local_required': True})
     assert calls[1][0][2] == cfg.host_peers and calls[1][1]['owner'] == 'peer'
+    assert calls[1][1]['hold_seconds'] == 45
 
 
 def test_local_admin_launch_lock_prevents_concurrent_entry(roster):
@@ -139,9 +140,9 @@ def test_tend_target_exempts_only_verified_admin_and_counts_live_admin(roster):
     assert report.findings[0].verdict == tend.BELOW_TARGET
 
 
-def test_shared_launcher_combined_gaming_and_full_account(roster, monkeypatch, capsys):
+def test_shared_launcher_combined_gaming_and_full_account(roster, monkeypatch, capsys, full_gaming_hold):
     a, reg, admin, worker = roster
-    gaming.manual(a.root)
+    full_gaming_hold(a.root)
     # Reaching this provider must remain an actual error, never hidden as quota.
     runtime = SimpleNamespace(compose=lambda c: 'fixture command')
     monkeypatch.setattr(cli, '_window_launch_gate', lambda a: None)
@@ -155,7 +156,7 @@ def test_shared_launcher_combined_gaming_and_full_account(roster, monkeypatch, c
     assert cli._launch(a, admin, NullPanes(live=set()), runtime, dry_run=True) == cli.REFUSED
 
 
-def test_tend_recovers_admin_while_worker_peer_authority_unavailable(tmp_path, monkeypatch, capsys):
+def test_tend_recovers_admin_while_worker_peer_authority_unavailable(tmp_path, monkeypatch, capsys, full_gaming_hold):
     import contextlib
     from test_tend import _Args, _Panes, _roster
     root = _roster(tmp_path, {'operator': {'role': 'administrator', 'pane': 'p-admin'},
@@ -163,7 +164,7 @@ def test_tend_recovers_admin_while_worker_peer_authority_unavailable(tmp_path, m
     (root / 'shantytown.toml').write_text(
         '[host]\nname="desktop"\nadmission_owner="peer"\n'
         '[host.peers.peer]\nssh="user@example.test"\nroot="/fixture"\n')
-    gaming.manual(root)
+    full_gaming_hold(root)
     monkeypatch.setattr(cli, 'Tmux', lambda *args, **kw: _Panes(live=set()))
     monkeypatch.setattr(fg, 'collect', lambda peers: [(None, 'peer unreachable')])
     original = fg.admission_lock
@@ -181,11 +182,11 @@ def test_tend_recovers_admin_while_worker_peer_authority_unavailable(tmp_path, m
     assert not list((root / 'governor').glob('state*.json'))
 
 
-def test_exempt_admin_still_cannot_clobber_existing_session(roster, monkeypatch):
+def test_exempt_admin_still_cannot_clobber_existing_session(roster, monkeypatch, full_gaming_hold):
     a, reg, admin, worker = roster
     admin = replace(admin, harness='claude')
     reg.set(admin)
-    gaming.manual(a.root)
+    full_gaming_hold(a.root)
     monkeypatch.setattr(cli, '_window_launch_gate', lambda a: None)
     monkeypatch.setattr(cli, 'ensure_workspace', lambda card: None)
     monkeypatch.setattr(cli, 'provision_ws', lambda *args, **kw: [])

@@ -197,7 +197,7 @@ across the shared and ephemeral graphs, with existing row caps and exact-answer
 checks. It never hydrates full item bodies as a fallback. Unknown occupancy
 cannot prove that a worker is free: automatic feeding pauses and Rule Zero does
 not block an administrator's stop on that claim. Files and configured legacy
-Beads readers retain owner-scoped reads; unconfigured legacy and Forgejo
+Beads readers retain owner-scoped reads; unconfigured legacy and self-hosted forge
 deployments retain their existing feed behavior. This filter changes no pane,
 stop intent, item status, priority, explicit dispatch or account-governor rule.
 

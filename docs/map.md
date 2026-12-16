@@ -21,6 +21,7 @@ every chapter; this page routes by task.
 | Create and launch a first crew | [Getting started](getting-started.md) |
 | Run one crew on more than one host | [A crew across hosts](multi-host.md), then [new host](new-host.md) and [second host](second-host.md) |
 | Configure accounts, backends and controls | [Configuration](configuration.md), [configuration source](config-source.md) |
+| Upgrade deprecated deployment keys | [Provider-neutral configuration migration](migration/provider-neutral-config.md) |
 | Every command and exit code | [The CLI](cli.md), [`st prime`](prime.md) |
 | One group of commands in depth | The pages under [The CLI](cli.md#where-each-command-is-described): sessions, dispatch, work items, crews, stops, messages, supervision, tooling and pushes |
 | Choose agent programs and models | [Harnesses](harnesses.md), [local models](local-models.md), [work classes](work-class-routing.md) |
@@ -33,6 +34,7 @@ every chapter; this page routes by task.
 |---|---|
 | Send messages and dispatch items | [Routing](routing.md), [tour](tour.md) |
 | Run a short-lived agent for one job | [Ephemeral agents](ephemeral-agents.md) |
+| Resolve pinned job definitions and plan the Quipu cutover | [Job definition registry](job-definition-registry.md) |
 | Inspect templates, bindings and grant observations | [Observe-only job grants](grants.md) |
 | Declare a routine or react to an event | [Jobs](jobs.md), [workflows](workflows.md), [one occurrence](single-occurrence-jobs.md) |
 | Use one agent for everyday tasks | [Everyday work](everyday-work.md) |
@@ -65,6 +67,7 @@ every chapter; this page routes by task.
 | need | read |
 |---|---|
 | Why it is built this way | [Vision](vision.md), [design](design.md) |
+| Plan dispatch, merge-back and recovery with per-agent stores | [Per-agent minis](per-agent-minis.md) |
 | Delivery and safety choices | [Stop policy](stop-policy-spec.md), [MCP containment](mcp-containment.md), [private-key checks](private-key-checks.md) |
 | Messages and handoffs | [Message graph](message-graph.md), [handoff envelope](handoff-envelope.md), [browser handoffs](inbox-bridge.md) |
 
@@ -74,6 +77,9 @@ every chapter; this page routes by task.
 the [repository share](repository-share.md) describe what a release publishes.
 
 ## Evidence records
+
+[Crew lane vocabulary and delivery](crew-lanes.md) records the P1 schema,
+stored query contract and governed installation gates.
 
 The directories `docs/demos/`, `docs/probes/` and `docs/pr-demos/` in the
 [repository](https://github.com/intigraph/shantytown/tree/main/docs) hold

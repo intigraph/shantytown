@@ -3,7 +3,7 @@ ESCALATE to its lead when it persists. A PreToolUse hook:
 
     python -m shantytown.untracked --root <dir>
 
-Stiwi's directive (aegis-fv2zc): *if a NON-ADMIN crew member is working WITHOUT a
+the operator's directive (aegis-fv2zc): *if a NON-ADMIN crew member is working WITHOUT a
 bead on its hook, st should TELL them; if it continues, ESCALATE to the admin (or
 their reports_to / lead).*
 
@@ -58,6 +58,12 @@ from pathlib import Path
 # new hook within a minute, and long enough that a fast edit loop is not paying
 # a 306KB store dump per keystroke.
 POLL_S = 60.0
+
+# Most plate reads only confirm that work is still assigned. After the
+# short poll interval, reuse that answer while the agent's own write
+# generation is unchanged and readable. Another agent's reassignment can
+# go unnoticed until the longer interval expires.
+HOOKED_POLL_S = 600.0
 
 # At most one warning per this window. Without it a worker doing legitimate setup
 # gets the same paragraph 50 times in one turn, and the ONLY thing an agent can
@@ -197,7 +203,8 @@ class Governor:
         strikes. Two different facts lived in one file; only one of them ends
         with the stretch.
         """
-        self._save(me, {"checked_at": led.get("checked_at", now), "hooked": True})
+        keep = {k: led[k] for k in ("generation", "via") if k in led}
+        self._save(me, {"checked_at": led.get("checked_at", now), "hooked": True, **keep})
 
     # --- the check -----------------------------------------------------------
 
@@ -260,24 +267,46 @@ class Governor:
         """Is something on this agent's hook? True / False / None = COULD NOT LOOK.
 
         Three answers, deliberately, and the third is the whole reason this
-        returns an optional bool instead of a bool. Polled: the cached answer
-        stands for POLL_S. A raised read has its own bounded backoff;
-        it never replaces the last known verdict with a guess.
+        returns an optional bool instead of a bool. Only a confirmed plate
+        assignment can outlive POLL_S. A raised read has its own backoff and
+        never replaces the last known verdict with a guess.
         """
         failed_at = led.get("read_failed_at")
         if failed_at is not None and 0 <= now - float(failed_at) < POLL_S:
             return None
-        fresh = now - float(led.get("checked_at") or 0.0) < POLL_S
-        if fresh and "hooked" in led:
-            return bool(led["hooked"])
+        from .seeds_read_cache import agent_generation
+        generation = agent_generation(me)
+        age = now - float(led.get("checked_at") or 0.0)
+        if "hooked" in led and 0 <= age:
+            if age < POLL_S:
+                return bool(led["hooked"])
+            if (led["hooked"] and led.get("via") == "plate" and age < HOOKED_POLL_S
+                    and generation is not None and led.get("generation") == generation):
+                return True
         try:
-            item = self.plate(me)
+            from .ephemeral import ENDING, LAUNCHING, LIVE, is_ephemeral_name, read
+            # Delegated jobs keep their item on the spawn receipt; the lead can
+            # remain its assignee. Assignment alone falsely pages every such job.
+            rec = read(self.root, me) if is_ephemeral_name(me) else None
+            bound = (rec is not None
+                     and rec.get("name") == me
+                     and rec.get("state") in (LAUNCHING, LIVE, ENDING)
+                     and isinstance(rec.get("item"), str)
+                     and bool(rec["item"].strip()))
+            hooked = bound or self.plate(me) is not None
+            # Only the plate costs a store read; a spawn binding is a local
+            # file and keeps the short poll, so a finished job warns promptly.
+            via = "spawn" if bound else "plate"
         except Exception:
             led["read_failed_at"] = now
             return None
         led.pop("read_failed_at", None)
         led["checked_at"] = now
-        led["hooked"] = item is not None
+        led["hooked"] = hooked
+        # Read BEFORE the plate: a write that lands during the read moves the
+        # generation and prevents reuse beyond the short poll interval.
+        led["generation"] = generation
+        led["via"] = via
         return led["hooked"]
 
     def _escalate(self, me: str, card, strikes: int, elapsed: float) -> Verdict:

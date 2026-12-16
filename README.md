@@ -143,7 +143,7 @@ connect Quipu, Seeds, Bobbin or Yupana, see
 - **An agent program:** at least one installed and signed in. Claude Code is the
   default; Codex and OpenCode are supported, and Antigravity is experimental.
 - **A tracker:** the built-in files tracker needs nothing. beads, `br`, Seeds
-  and Forgejo issues are the other choices; see
+  and self-hosted forge issues are the other choices; see
   [Adapters](https://intigraph.github.io/shantytown/adapters.html).
 - **Quipu is optional.** Scheduled routines are the exception: a routine is
   declared in Quipu for Chaski to fire, and that path is still being completed.
@@ -151,7 +151,8 @@ connect Quipu, Seeds, Bobbin or Yupana, see
   current state.
 
 Installing Shantytown gives agents no credentials and changes no approval
-settings. Review both before you leave a crew unattended.
+settings. Review both before you leave a crew unattended. Operators can configure
+[generic credential delivery](docs/credentials.md) for crew and job launches.
 
 ## What's next
 

@@ -14,7 +14,7 @@ import stat
 from pathlib import Path
 
 from .actor_identity import IdentityError
-from .gate_verdict import AEGIS
+from .deployment_values import ontology_base
 
 MAX_BYTES = 512 * 1024
 MAX_TURNS = 4096
@@ -25,7 +25,8 @@ def payload(value):
         raise IdentityError('invalid job message')
     if value['kind'] == 'report':
         if (set(value) not in ({'kind', 'verdict', 'summary'}, {'kind', 'verdict', 'summary', 'review'})
-                or value['verdict'] not in ('approve', 'request-changes', 'merged', 'blocked', 'done', 'failed', 'enqueued')
+                or not isinstance(value['verdict'], str)
+                or not re.fullmatch(r'[a-z][a-z-]{0,63}', value['verdict'])
                 or not isinstance(value['summary'], str) or len(value['summary']) > 1500
                 or '\0' in value['summary']):
             raise IdentityError('invalid job result')
@@ -34,8 +35,9 @@ def payload(value):
             if (not isinstance(proof, dict) or set(proof) != {'record', 'head', 'signer'}
                     or any(not isinstance(v, str) or len(v) > 256 for v in proof.values())
                     or not re.fullmatch(r'[0-9a-f]{40}', proof['head'])
-                    or not re.fullmatch(re.escape(AEGIS) + r'gate_approval\.[0-9a-f]{32}', proof['record'])
-                    or not re.fullmatch(r'st-job-verifier\.eph-review-[0-9a-f]{6}', proof['signer'])):
+                    or not re.fullmatch(re.escape(ontology_base()) + r'gate_approval\.[0-9a-f]{32}', proof['record'])
+                    or not proof['signer'].startswith('st-job-verifier.')
+                    or not _is_job_name(proof['signer'][len('st-job-verifier.'):], 'review')):
                 raise IdentityError('invalid job review proof reference')
     else:
         if (set(value) != {'kind', 'token', 'context_k'}
@@ -125,3 +127,9 @@ def submit(base, spec, digest, value, *, trust, owner=0):
             # automatic deletion/retry can manufacture an acknowledged result.
             raise
     return state
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

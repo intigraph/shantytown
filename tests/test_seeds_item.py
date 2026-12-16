@@ -69,7 +69,7 @@ def test_all_display_fields_and_dependency_classification(monkeypatch):
         "rank": None, "due_at": None, "created_at": None,
         "labels": ("blocked:external",), "revision": None, "agent_context": None, "lane": None,
         "issue_type": None, "unblocks": None, "default": None, "expires_at": None,
-        "tx": None,
+        "tx": None, "assignee_missing": False,
     }
     assert len(calls) == 1
     assert "LIMIT 10000" in calls[0] and "schema.org/parentItem" not in calls[0]
@@ -81,6 +81,30 @@ def test_ephemeral_item_and_cross_graph_blocker(monkeypatch):
     source += rows(target)
     value, _ = tracker(monkeypatch, source)
     assert seeds_item.read_item(value, "test-one").open_blockers == ("test-blocker",)
+
+
+@pytest.mark.parametrize("lane", ["now", "next", "later", "triage", "icebox"])
+def test_native_lanes_read_without_warning(monkeypatch, capsys, lane):
+    value, _ = tracker(monkeypatch, rows(**{seeds_item.SEEDS + "ontology/lane": lane}))
+    assert seeds_item.read_item(value, "test-one").lane == lane
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("lane,kind", [
+    ("future-lane", seeds_item.XSD + "string"),
+    ("now", seeds_item.XSD + "integer"),
+    ("icebox", seeds_item.UNREPORTED),
+])
+def test_unreadable_lane_warns_once_and_preserves_item(monkeypatch, capsys, lane, kind):
+    payload = rows(**{seeds_item.SEEDS + "ontology/lane": lane})
+    payload[-1]["kind"] = kind
+    value, _ = tracker(monkeypatch, payload + [payload[-1]])
+    item = seeds_item.read_item(value, "test-one")
+    assert item.lane is None
+    assert item.title == "positive item" and item.status == "open"
+    warning = capsys.readouterr().err
+    assert len(warning.splitlines()) == 1
+    assert "test-one" in warning and repr(lane) in warning and "UNKNOWN" in warning
 
 
 @pytest.mark.parametrize("mutation", [
@@ -322,3 +346,29 @@ def test_ask_metadata_is_preserved_by_exact_projection(monkeypatch):
     item = seeds_item.read_item(value, "test-one")
     assert (item.issue_type, item.unblocks, item.default, item.expires_at) == (
         "ask", "test-linked", "Keep the existing choice", "2026-12-01T00:00:00Z")
+
+
+@pytest.mark.parametrize("graph", [GRAPH, GRAPH + "#seeds-ephemeral"])
+def test_display_detects_legacy_elsewhere_on_board_in_one_query(monkeypatch, graph):
+    from rdflib import Dataset, Literal, URIRef
+
+    store = Dataset()
+    legacy = URIRef(seeds_item.LEGACY)
+    for number in range(3):
+        store.graph(URIRef(graph)).add((URIRef(f"urn:other:{number}"), legacy, Literal(1)))
+    value, _ = tracker(monkeypatch, [])
+    value._native_projection = None
+    expected = SimpleNamespace(id="test-one")
+    monkeypatch.setattr(value, "get", lambda key: expected)
+    calls = []
+
+    def query(proof, text, timeout, *, verbose):
+        calls.append(text)
+        result = [{str(k): str(v) for k, v in row.asdict().items()}
+                  for row in store.query(text)]
+        assert len(result) == 1
+        return {"rows": result}
+
+    monkeypatch.setattr(seeds_item, "_query", query)
+    assert seeds_item.read_item(value, "test-one", display=True) is expected
+    assert len(calls) == 1

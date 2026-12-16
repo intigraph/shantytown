@@ -166,8 +166,100 @@ def test_new_refusal_does_not_replace_undelivered_evidence(tmp_path):
     requests.request('worker', 'third')
     push = Mock(return_value='worker')
     notifier = notify.CycleBlockedNotifier(tmp_path, None, None, push=push)
-    assert notifier.deliver_withdrawn(requests) == ['worker', 'worker']
-    assert requests.refusal_notifications() == {}
+    assert notifier.deliver_withdrawn(requests) == ['worker']
+    assert len(requests.refusal_notifications()) == 1
     assert requests.pending()['worker']['checkpoint'] == 'third'
-    assert push.call_count == 2
+    assert push.call_count == 1
     assert 'same reason' in push.call_args.args[-1]
+
+
+def test_tend_rate_limits_repeated_terminal_notice_without_losing_it(tmp_path,monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from shantytown import cli
+    from tests.test_tend import _Args,_Panes,_roster
+    from shantytown import notify
+    _roster(tmp_path,{'worker':{'role':'worker','pane':'p-worker'}})
+    monkeypatch.setattr(cli,'Tmux',lambda *a,**kw:_Panes(live={'p-worker'}))
+    now=[time.time()]
+    monkeypatch.setattr(notify.time,'time',lambda:now[0])
+    requests=cycle.Requests(tmp_path)
+    push=Mock(return_value='worker');real=notify.CycleBlockedNotifier
+    monkeypatch.setattr(notify,'CycleBlockedNotifier',lambda *a:real(*a,push=push))
+    def refuse(checkpoint):
+        requests.request('worker',checkpoint)
+        requests.mark_refused('worker','dirty workspace',[SimpleNamespace(path='/work/dirty')])
+    refuse('first');cli._tend_once(_Args(tmp_path,backend='files'))
+    assert push.call_count==1 and not requests.pending()
+    now[0]+=1
+    refuse('second');cli._tend_once(_Args(tmp_path,backend='files'))
+    assert push.call_count==1 and len(requests.refusal_notifications())==1
+    now[0]+=1798
+    cli._tend_once(_Args(tmp_path,backend='files'))
+    assert push.call_count==1
+    now[0]+=1
+    cli._tend_once(_Args(tmp_path,backend='files'))
+    assert push.call_count==2 and requests.refusal_notifications()=={}
+    assert "git -C /work/dirty status" in push.call_args.args[-1]
+
+
+def test_unknown_fetch_retries_on_next_natural_tend_tick(tmp_path,monkeypatch):
+    import subprocess
+    from shantytown import cli
+    from tests.test_tend import _Args,_Panes,_roster
+    _roster(tmp_path,{'worker':{'role':'worker','pane':'p-worker'}})
+    monkeypatch.setattr(cli,'Tmux',lambda *a,**kw:_Panes(live={'p-worker'}))
+    requests=cycle.Requests(tmp_path);requests.request('worker','checkpoint')
+    calls=[]
+    def timeout(*a,**kw):
+        calls.append(1);raise subprocess.TimeoutExpired(['git','fetch'],.2)
+    monkeypatch.setattr(cli,'_agent_trees',timeout)
+    for expected in (1,2):
+        cli._tend_once(_Args(tmp_path,backend='files'))
+        assert len(calls)==expected
+        record=requests.pending()['worker']
+        assert record['refused'] is None
+        assert record['observation']['kind']=='unknown'
+        assert requests.refusal_notifications()=={}
+
+
+def test_real_refusal_remains_distinct_and_terminal(tmp_path):
+    requests=cycle.Requests(tmp_path);requests.request('worker','checkpoint')
+    requests.mark_refused('worker','explicit policy refusal')
+    assert requests.pending()['worker']['refused']['kind']=='refused'
+    assert requests.withdraw_refused()['worker']['checkpoint']=='checkpoint'
+    assert requests.pending()=={}
+
+
+def test_withdrawn_missing_checkpoint_gives_one_complete_retry(tmp_path):
+    from shantytown import handoff_text, notify
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'automatic snapshot', 'task-1', auto=True,
+                     settings_stale=True, no_in_place=True)
+    gate = cycle.DurableGate('worker', 'task-1', '2026-01-01T00:00:00Z', False)
+    requests.mark_refused('worker', gate.render())
+    requests.withdraw_refused()
+    push = Mock(return_value='worker')
+    notifier = notify.CycleBlockedNotifier(tmp_path, None, None, push=push)
+    assert notifier.deliver_withdrawn(requests) == ['worker']
+    message = push.call_args.args[-1]
+    assert 'withdrawn' in message and 'no durable handoff on task-1' in message
+    assert handoff_text.CHECKPOINT_TEMPLATE in message
+    assert message.count('st agent cycle ') == 1
+    assert 'st agent cycle --self --checkpoint-file <notes> --checkpoint-bead task-1' in message
+    assert '--quipu-node <existing-node>' in message and '--no-in-place' in message
+    assert 'end your turn' in message
+    for wrong in ('--dry-run', 'st work item comment', ' -r ', '--allow-loss'):
+        assert wrong not in message
+    assert not requests.pending() and not requests.refusal_notifications()
+
+
+@pytest.mark.parametrize('item, paths', [('other', []), ('task-1', ['/work/dirty'])])
+def test_checkpoint_recipe_does_not_hide_other_blockers(tmp_path, item, paths):
+    from shantytown import notify
+    gate = cycle.DurableGate('worker', 'task-1', 'launch', False)
+    notifier = notify.CycleBlockedNotifier(tmp_path, None, None)
+    message = notifier._withdrawn_message('worker', {'checkpoint_bead': item},
+                                          gate.render(), paths)
+    assert gate.render() in message
+    assert ('st repo push' if paths else '--dry-run') in message

@@ -1,6 +1,6 @@
 """The nudge that arrives ONE STEP BEFORE the cycle prompt (aegis-902vnu).
 
-Stiwi, 2026-09-03: "you should be handing off before compaction same with all st
+The operator, 2026-09-03: "you should be handing off before compaction same with all st
 agents". Claude Code fires a PreCompact hook at the true boundary and
 shantytown.precompact writes a checkpoint there. **Codex has no such event.** On
 that harness the only warning is this sweep — and a warning that arrives AT the

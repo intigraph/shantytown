@@ -1,0 +1,598 @@
+"""Ended homes must disappear only after verifiable session custody."""
+import hashlib
+
+import pytest
+
+from shantytown import ephemeral as eph
+
+
+def home(root):
+    path = root / 'settings/codex/agent-eph-task-abcdef'
+    (path / 'sessions/2026').mkdir(parents=True)
+    (path / 'sessions/2026/run.jsonl').write_text('{"session":"retained"}\n')
+    (path / 'auth.json').write_text('private')
+    (path / 'config.toml').write_text('config')
+    return path
+
+
+def record():
+    return dict(name='eph-task-abcdef', state=eph.DONE, harness='codex')
+
+
+@pytest.mark.parametrize('name', ['eph-task-abcdef', 'eph-task-raptor', 'eph-task-raptor-2'])
+def test_terminal_retirement_removes_credentials_and_preserves_history(codex_process_namespace, tmp_path, name):
+    original = home(tmp_path)
+    path = original.with_name(f'agent-{name}')
+    original.rename(path)
+    rec = dict(record(), name=name)
+    data = (path / 'sessions/2026/run.jsonl').read_bytes()
+    assert eph.retire_settings(tmp_path, rec) == 'retired'
+    assert not path.exists()
+    archive = tmp_path / f'history/codex/{name}'
+    assert (archive / 'sessions/2026/run.jsonl').read_bytes() == data
+    assert not (archive / 'auth.json').exists()
+    import json
+    manifest = json.loads((archive / 'manifest.json').read_text())
+    assert manifest['sessions']['sessions/2026/run.jsonl'] == hashlib.sha256(data).hexdigest()
+    assert eph.retire_settings(tmp_path, rec) == 'none'
+
+
+@pytest.mark.parametrize('state', [eph.LIVE, eph.ENDING, eph.LAUNCHING])
+def test_unproven_termination_keeps_home(tmp_path, state):
+    path = home(tmp_path)
+    assert eph.retire_settings(tmp_path, dict(record(), state=state)).startswith('kept')
+    assert (path / 'auth.json').exists()
+
+
+def test_card_and_dry_run_keep_home(codex_process_namespace, tmp_path):
+    path = home(tmp_path)
+    assert eph.retire_settings(tmp_path, record(), dry_run=True) == 'would retire'
+    assert not (tmp_path / 'history').exists()
+    card = tmp_path / 'crew/eph-task-abcdef.json'
+    card.parent.mkdir()
+    card.write_text('{}')
+    assert eph.retire_settings(tmp_path, record()).startswith('kept')
+    assert path.exists()
+
+
+@pytest.mark.parametrize('fault', ['holder', 'unknown', 'late-holder', 'copy', 'conflict', 'link', 'mutate'])
+def test_custody_failures_keep_credentials_and_source(tmp_path, monkeypatch, fault):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    calls = []
+
+    def observe():
+        calls.append(1)
+        if fault == 'unknown':
+            raise retention.Refused('unknown')
+        if fault == 'holder' or (fault == 'late-holder' and len(calls) == 3):
+            return {str(path)}
+        if fault == 'mutate' and len(calls) == 2:
+            (path / 'sessions/2026/run.jsonl').write_text('late write')
+        return set()
+
+    if fault == 'copy':
+        monkeypatch.setattr(retention.shutil, 'copyfileobj', lambda *a: (_ for _ in ()).throw(OSError()))
+    if fault == 'conflict':
+        target = tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/run.jsonl'
+        target.parent.mkdir(parents=True)
+        target.write_text('older archive')
+    if fault == 'link':
+        (path / 'external').symlink_to(tmp_path)
+    assert retention.retire(tmp_path, record()['name'], observe=observe).startswith('kept')
+    assert (path / 'auth.json').read_text() == 'private'
+    assert (path / 'sessions/2026/run.jsonl').exists()
+
+
+def test_open_session_is_a_live_holder(codex_process_namespace, tmp_path):
+    path = home(tmp_path)
+    with (path / 'sessions/2026/run.jsonl').open():
+        assert eph.retire_settings(tmp_path, record()).startswith('kept')
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+
+
+def test_reaper_retries_and_metrics_measure_remaining_homes(tmp_path, monkeypatch):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    eph.write(tmp_path, record())
+    monkeypatch.setattr(retention, 'readers', lambda: {str(path)})
+    args = dict(pane_alive=lambda _: True, end=lambda *a: None, now=0)
+    assert any('kept' in line for line in eph.reap(tmp_path, **args))
+    before = retention.metrics(tmp_path)
+    assert 'unreaped_trees 1\n' in before
+    assert f'unreaped_bytes {sum(p.stat().st_blocks * 512 for p in path.rglob("*") if p.is_file())}\n' in before
+    monkeypatch.setattr(retention, 'readers', lambda: set())
+    assert any('retired' in line for line in eph.reap(tmp_path, **args))
+    assert 'unreaped_trees 0\n' in retention.metrics(tmp_path)
+    assert not path.exists()
+    path.parent.rmdir()
+    path.parent.symlink_to(tmp_path)
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+
+
+def test_interrupted_detach_is_recovered_and_counted(codex_process_namespace, tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    detached = path.with_name('.retiring-' + path.name)
+    path.rename(detached)
+    assert 'unreaped_trees 1\n' in retention.metrics(tmp_path)
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+    assert not detached.exists() and not path.exists()
+
+
+def test_idle_process_environment_holds_home(codex_process_namespace, tmp_path):
+    import os
+    import subprocess
+    import sys
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    child = subprocess.Popen([sys.executable, '-c', 'import sys; print("ready", flush=True); sys.stdin.read()'],
+                             env=dict(os.environ, CODEX_HOME=str(path)),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline() == b'ready\n'
+        (codex_process_namespace / str(child.pid)).symlink_to(f'/proc/{child.pid}')
+        assert str(path) in retention.readers()
+        assert eph.retire_settings(tmp_path, record()).startswith('kept')
+    finally:
+        child.communicate(timeout=5)
+    assert eph.retire_settings(tmp_path, record()) == 'retired'
+
+
+@pytest.mark.parametrize('missing_credentials', [False, True])
+def test_provisioned_auth_link_is_counted_and_retired(tmp_path, monkeypatch, missing_credentials):
+    from shantytown.harness import CodexHarness
+    from shantytown import ephemeral_codex_retention as retention
+
+    operator_home = tmp_path / 'operator-codex'
+    operator_home.mkdir()
+    credential = operator_home / 'auth.json'
+    credential.write_text('operator secret')
+    monkeypatch.setenv('CODEX_HOME', str(operator_home))
+    path = home(tmp_path)
+    CodexHarness().provision(str(path / 'config.toml'))
+    assert (path / 'auth.json').is_symlink()
+    assert (path / 'auth.json').readlink() == credential
+    if missing_credentials:
+        credential.unlink()
+    data = (path / 'sessions/2026/run.jsonl').read_bytes()
+    allocated = sum(p.lstat().st_blocks * 512 for p in path.rglob('*')
+                    if p.is_file() and not p.is_symlink())
+    assert retention.metrics(tmp_path) == (
+        'shantytown_ephemeral_codex_census_complete 1\n'
+        'shantytown_ephemeral_codex_unreaped_trees 1\n'
+        f'shantytown_ephemeral_codex_unreaped_bytes {allocated}\n')
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+    assert not path.exists()
+    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    assert (archive / 'sessions/2026/run.jsonl').read_bytes() == data
+    import json
+    manifest = json.loads((archive / 'manifest.json').read_text())
+    assert manifest['sessions'] == {'sessions/2026/run.jsonl': hashlib.sha256(data).hexdigest()}
+    assert not (archive / 'auth.json').exists()
+    if missing_credentials:
+        assert not credential.exists()
+    else:
+        assert credential.read_text() == 'operator secret'
+    assert 'unreaped_trees 0\n' in retention.metrics(tmp_path)
+
+
+def test_session_symlink_still_refuses_archive_and_removal(tmp_path):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    outside = tmp_path / 'outside.jsonl'
+    outside.write_text('external session')
+    (path / 'sessions/linked.jsonl').symlink_to(outside)
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()).startswith('kept')
+    assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    assert not (tmp_path / 'history').exists()
+    assert outside.read_text() == 'external session'
+    assert path.exists()
+
+
+ARG0_NAMES = ('apply_patch', 'applypatch', 'codex-linux-sandbox', 'codex-execve-wrapper')
+
+
+def arg0_links(path, target):
+    directory = path / 'tmp/arg0/codex-arg0fixture'
+    directory.mkdir(parents=True)
+    for name in ARG0_NAMES:
+        (directory / name).symlink_to(target)
+    return directory
+
+
+@pytest.mark.parametrize('profile', ['worker', 'lead'])
+def test_sdk_arg0_links_retire_without_touching_target(tmp_path, profile):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / f'{profile}/packages/standalone/releases/0.161.0-test/bin/codex'
+    target.parent.mkdir(parents=True)
+    target.write_text('shared SDK executable')
+    before = target.stat()
+    arg0_links(path, target)
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+    assert not path.exists()
+    assert target.stat() == before
+    assert target.read_text() == 'shared SDK executable'
+    archive = tmp_path / 'history/codex/eph-task-abcdef'
+    assert not (archive / 'tmp').exists()
+    assert (archive / 'sessions/2026/run.jsonl').is_file()
+
+
+@pytest.mark.parametrize('profile', ['worker', 'lead'])
+@pytest.mark.parametrize('fault', ['unknown-name', 'outside-arg0', 'foreign-target', 'undeclared-profile',
+                                 'relative', 'dot', 'parent', 'leaf', 'nested-release',
+                                 'empty-release', 'empty-suffix', 'directory-link',
+                                 'fifo', 'hardlink'])
+def test_unapproved_arg0_links_keep_home(tmp_path, fault, profile):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / f'{profile}/packages/standalone/releases/0.161.0-test/bin/codex'
+    directory = arg0_links(path, target)
+    if fault == 'unknown-name':
+        (directory / 'unknown').symlink_to(target)
+    elif fault == 'outside-arg0':
+        (path / 'tmp/apply_patch').symlink_to(target)
+    elif fault == 'empty-suffix':
+        directory.rename(directory.with_name('codex-arg0'))
+    elif fault == 'directory-link':
+        directory.rename(path / 'sdk-links')
+        directory.symlink_to(path / 'sdk-links', target_is_directory=True)
+    elif fault == 'fifo':
+        import os
+        os.mkfifo(directory / 'apply_patch-fifo')
+    elif fault == 'hardlink':
+        import os
+        os.link(path / 'config.toml', directory / 'hardlinked-config')
+    else:
+        (directory / 'apply_patch').unlink()
+        targets = {
+            'foreign-target': str(tmp_path / 'foreign/codex'),
+            'undeclared-profile': str(path.parent / 'unknown/packages/standalone/releases/v/bin/codex'),
+            'relative': '../../worker/packages/standalone/releases/v/bin/codex',
+            'dot': str(target.parent) + '/./codex',
+            'parent': str(target.parent) + '/../bin/codex',
+            'leaf': str(target.with_name('other')),
+            'nested-release': str(target.parent.parent) + '/nested/bin/codex',
+            'empty-release': str(path.parent / 'worker/packages/standalone/releases/bin/codex'),
+        }
+        (directory / 'apply_patch').symlink_to(targets[fault])
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()).startswith('kept')
+    assert path.exists()
+    assert not (tmp_path / 'history').exists()
+
+
+@pytest.mark.parametrize('profile', ['worker', 'lead'])
+def test_arg0_snapshot_never_inspects_even_missing_targets(tmp_path, monkeypatch, profile):
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    target = path.parent / f'{profile}/packages/standalone/releases/missing/bin/codex'
+    arg0_links(path, target)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('snapshot followed a symlink')
+
+    real_stat = Path.stat
+
+    def stat_without_following(self, *, follow_symlinks=True):
+        # Python < 3.14 implements Path.lstat() as stat(follow_symlinks=False).
+        if follow_symlinks:
+            raise AssertionError('snapshot followed a symlink')
+        return real_stat(self, follow_symlinks=False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', stat_without_following)
+        patch.setattr(Path, 'resolve', forbidden)
+        patch.setattr(retention.os, 'walk', forbidden)
+        rows = retention.snapshot(path)
+    import stat
+    assert sum(stat.S_ISLNK(row[3]) for row in rows) == 4
+    assert retention.retire(tmp_path, record()['name'], observe=lambda: set()) == 'retired'
+
+
+@pytest.mark.parametrize('scan', [2, 3])
+def test_new_session_during_final_holder_scans_keeps_home(tmp_path, scan):
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    calls = 0
+
+    def observe():
+        nonlocal calls
+        calls += 1
+        current = path if path.exists() else path.with_name('.retiring-' + path.name)
+        if calls == scan:
+            (current / 'sessions/2026/late.jsonl').write_text('unarchived session')
+        return set()
+
+    assert retention.retire(tmp_path, record()['name'], observe=observe).startswith('kept')
+    assert (path / 'sessions/2026/late.jsonl').read_text() == 'unarchived session'
+    assert (path / 'auth.json').read_text() == 'private'
+    assert not path.with_name('.retiring-' + path.name).exists()
+    assert not (tmp_path / 'history/codex/eph-task-abcdef/sessions/2026/late.jsonl').exists()
+
+
+@pytest.mark.parametrize('fault', ['missing', 'denied'])
+def test_uninspectable_process_keeps_home(tmp_path, codex_process_namespace, fault):
+    path = home(tmp_path)
+    # A still-present same-UID process with missing inspection data is UNKNOWN.
+    process = codex_process_namespace / '999999999'
+    process.mkdir()
+    if fault == 'denied':
+        (process / 'exe').symlink_to('/test-python')
+        (process / 'maps').write_text('')
+        (process / 'maps').chmod(0)
+        # The denial, not a missing entry, is under test; its start time is
+        # unreadable too (no stat), so the home stays custody-uncertain.
+        (process / 'fd').mkdir()
+        (process / 'cwd').symlink_to('/fixture/cwd')
+        (process / 'environ').write_bytes(b'')
+    expected = 'incomplete' if fault == 'missing' else 'unavailable'
+    assert f'inspection {expected}' in eph.retire_settings(tmp_path, record())
+    assert (path / 'auth.json').read_text() == 'private'
+    assert not (tmp_path / 'history').exists()
+
+
+@pytest.mark.parametrize("condition", ["exact", "other-name", "wrong-parent", "missing-identity"])
+def test_protected_user_manager_identity_and_holder_paths(tmp_path, monkeypatch, condition):
+    import os
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+    from shantytown import codex_retention as shared
+    proc = tmp_path / "proc"
+    current = proc / str(os.getpid())
+    manager = proc / str(os.getpid() + 100000)
+    for process in (current, manager):
+        (process / "fd").mkdir(parents=True)
+        (process / "exe").symlink_to("/fixture/exe")
+        (process / "maps").write_text("")
+        (process / "cwd").symlink_to("/fixture/cwd")
+        (process / "environ").write_bytes(b"")
+    (manager / "comm").write_bytes(b"other\n" if condition == "other-name" else b"systemd\n")
+    (manager / "cmdline").write_bytes(b"/usr/lib/systemd/systemd\0--user\0")
+    (manager / "status").write_bytes(b"PPid:\t2\n" if condition == "wrong-parent" else b"PPid:\t1\n")
+    if condition == "missing-identity":
+        (manager / "cmdline").unlink()
+    path = home(tmp_path)
+    (manager / "fd/10").symlink_to(path / "sessions/2026/run.jsonl")
+    readlink = os.readlink
+    read_bytes = Path.read_bytes
+    def link(entry, *args, **kwargs):
+        if entry in (manager / "exe", manager / "cwd"):
+            raise PermissionError(13, "PRIVATE payload", "/PRIVATE/target")
+        return readlink(entry, *args, **kwargs)
+    def read(entry, *args, **kwargs):
+        if entry == manager / "environ":
+            raise PermissionError(13, "PRIVATE environment")
+        return read_bytes(entry, *args, **kwargs)
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(retention, "process_paths", lambda *_a, **k: shared.process_paths(proc, **k))
+    if condition != "exact":
+        with pytest.raises(retention.Refused, match="operation=exe-readlink") as error:
+            retention.readers(proc)
+        assert "PRIVATE" not in str(error.value)
+        return
+    paths = retention.readers(proc)
+    assert str(path / "sessions/2026/run.jsonl") in paths
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: paths).startswith("kept")
+    assert path.exists()  # readable manager fd still prevents retirement
+    (manager / "fd/10").unlink()
+    assert retention.readers(proc) == {"/fixture/exe", "/fixture/cwd"}
+
+
+@pytest.mark.parametrize("operation", ["cwd-readlink", "environ-read"])
+def test_unknown_holder_permission_error_still_keeps_home(tmp_path, monkeypatch, operation):
+    import os
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+    proc = tmp_path / "proc"
+    process = proc / str(os.getpid())
+    process.mkdir(parents=True)
+    (process / "cwd").symlink_to("/fixture/cwd")
+    (process / "environ").write_bytes(b"")
+    monkeypatch.setattr(retention, "process_paths", lambda *_a, **_k: set())
+    original_link, original_read = os.readlink, Path.read_bytes
+    def link(entry, *args, **kwargs):
+        if entry == process / "cwd" and operation == "cwd-readlink":
+            raise PermissionError(13, "PRIVATE payload")
+        return original_link(entry, *args, **kwargs)
+    def read(entry, *args, **kwargs):
+        if entry == process / "environ" and operation == "environ-read":
+            raise PermissionError(13, "PRIVATE payload")
+        return original_read(entry, *args, **kwargs)
+    monkeypatch.setattr(os, "readlink", link)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    with pytest.raises(retention.Refused) as error:
+        retention.readers(proc)
+    assert str(error.value) == (f"live process inspection unavailable: operation={operation} "
+                                f"pid={process.name} errno=13")
+    path = home(tmp_path)
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: retention.readers(proc)).startswith("kept")
+    assert path.exists()
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'socket', 'fifo'])
+def test_unknown_home_entry_reports_type_without_private_path(tmp_path, monkeypatch, kind):
+    import os
+    import socket
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    entry = path / 'PRIVATE-entry'
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        if kind == 'symlink':
+            entry.symlink_to(tmp_path / 'PRIVATE-target')
+        elif kind == 'socket':
+            monkeypatch.chdir(path)
+            sock.bind(entry.name)
+        else:
+            os.mkfifo(entry)
+        result = retention.retire(tmp_path, record()['name'], observe=lambda: set())
+        assert f'non-regular home entry: type={kind}' in result
+        assert 'PRIVATE' not in result
+        assert (path / 'auth.json').exists()
+        assert retention.metrics(tmp_path) == 'shantytown_ephemeral_codex_census_complete 0\n'
+    finally:
+        sock.close()
+
+
+# aegis-6av (sattler ruling D): an unreadable process that started before an
+# ended job's home was created cannot hold that home.
+def _fake_process(proc, pid, start_ticks, state="S"):
+    import os
+    process = proc / str(pid)
+    (process / "fd").mkdir(parents=True)
+    (process / "stat").write_text(f"{pid} (proc) {state} 1 " + " ".join(["0"] * 17)
+                                  + f" {start_ticks} 0 0\n")
+    return process
+
+
+def _btime(proc, boot):
+    (proc / "stat").write_text(f"cpu 0 0 0\nbtime {boot}\n")
+
+
+@pytest.mark.parametrize("references_home", [False, True])
+def test_non_utf8_mapped_path_preserves_home_custody(tmp_path, references_home):
+    import os
+
+    from shantytown import ephemeral_codex_retention as retention
+
+    path = home(tmp_path)
+    proc = tmp_path / "proc"
+    process = _fake_process(proc, os.getpid(), 0)
+    (process / "exe").symlink_to("/fixture/exe")
+    (process / "cwd").symlink_to("/fixture/cwd")
+    (process / "environ").write_bytes(b"")
+    prefix = os.fsencode(path) if references_home else b"/unrelated"
+    mapped = prefix + b"/library-\xff.so"
+    (process / "maps").write_bytes(b"1000-2000 r--p 00000000 00:00 1 " + mapped + b"\n")
+
+    observed = retention.readers(proc)
+    assert os.fsdecode(mapped) in observed
+    result = retention.retire(tmp_path, record()["name"], observe=lambda: observed)
+    assert path.exists() is references_home
+    assert result.startswith("kept" if references_home else "retired")
+
+
+@pytest.mark.parametrize("state, dead", [("Z", True), ("X", True), ("S", False)])
+def test_process_stat_accepts_non_utf8_names(tmp_path, state, dead):
+    from shantytown import codex_retention
+    _btime(tmp_path, 1000)
+    process = _fake_process(tmp_path, 4242, 0, state=state)
+    status = process / "stat"
+    status.write_bytes(status.read_bytes().replace(b"(proc)", b"(private\xff ) name)"))
+    assert codex_retention.exited(process) is dead
+    assert codex_retention.process_start(process) == 1000.0
+
+
+@pytest.mark.parametrize("started_offset, kept", [
+    (-3600, False), (-3, False), (-2, True), (-1, True), (60, True),
+])
+def test_unreadable_process_holds_only_homes_born_before_it_started(tmp_path, monkeypatch,
+                                                                     started_offset, kept):
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    birth = 1_800_000_000
+    hz = os.sysconf("SC_CLK_TCK")
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    _btime(proc, birth - 10_000)
+    _fake_process(proc, 4242, (10_000 + started_offset) * hz)
+    observed = retention.Readers(set(), {4242: retention.process_start(proc / "4242")},
+                                 {4242: ("exe-readlink", 13)})
+    monkeypatch.setattr(retention, "home_birth", lambda _path: birth)
+    result = retention.retire(tmp_path, record()["name"], observe=lambda: observed)
+    if kept:
+        assert result == ("kept (Codex home custody uncertain: live process inspection "
+                          "unavailable: operation=exe-readlink pid=4242 errno=13 "
+                          "(started after home creation))")
+        assert path.exists()
+    else:
+        assert result == "retired"
+        assert not path.exists()
+
+
+def test_unknown_home_birth_keeps_the_home_when_any_process_is_unreadable(tmp_path, monkeypatch):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    observed = retention.Readers(set(), {7: 1.0}, {7: ("maps-read", 13)})
+    monkeypatch.setattr(retention, "home_birth", lambda _path: None)
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: observed) == (
+        "kept (Codex home custody uncertain: live process inspection unavailable: "
+        "operation=maps-read pid=7 errno=13 (home birth time unknown))")
+    assert path.exists()
+
+
+def test_a_readable_reference_still_holds_regardless_of_start_times(tmp_path, monkeypatch):
+    from shantytown import ephemeral_codex_retention as retention
+    path = home(tmp_path)
+    observed = retention.Readers({str(path / "sessions")}, {}, {})
+    monkeypatch.setattr(retention, "home_birth", lambda _path: 1)
+    assert retention.retire(tmp_path, record()["name"], observe=lambda: observed).startswith("kept")
+    assert path.exists()
+
+
+def test_home_birth_reads_the_filesystem_and_treats_zero_as_unknown(tmp_path, monkeypatch):
+    import subprocess
+    from shantytown import ephemeral_codex_retention as retention
+    birth = retention.home_birth(tmp_path)
+    assert birth is None or birth > 0
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "0\n", ""))
+    assert retention.home_birth(tmp_path) is None
+    def fail(*a, **k):
+        raise subprocess.CalledProcessError(1, a)
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert retention.home_birth(tmp_path) is None
+
+
+def test_readers_records_denied_processes_with_their_start_time(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    from shantytown import ephemeral_codex_retention as retention
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    _btime(proc, 1000)
+    hz = os.sysconf("SC_CLK_TCK")
+    me = _fake_process(proc, os.getpid(), 5 * hz)
+    (me / "exe").symlink_to("/fixture/executable")
+    (me / "maps").write_text("")
+    (me / "cwd").symlink_to("/fixture/cwd")
+    (me / "environ").write_bytes(b"")
+    other = _fake_process(proc, os.getpid() + 100000, 7 * hz)
+    for name in ("exe", "cwd"):
+        (other / name).symlink_to(f"/fixture/{name}")
+    (other / "maps").write_text("")
+    (other / "environ").write_bytes(b"")
+    original = os.readlink
+    def link(entry, *args, **kwargs):
+        if Path(entry).parent == other:
+            raise PermissionError(13, "PRIVATE payload")
+        return original(entry, *args, **kwargs)
+    monkeypatch.setattr(os, "readlink", link)
+    observed = retention.readers(proc)
+    assert observed.started == {int(other.name): 1007.0}
+    assert observed.denied[int(other.name)] == ("exe-readlink", 13)
+    assert "PRIVATE" not in repr(observed.denied)
+
+
+def test_a_zombie_holds_nothing_but_a_vanishing_live_process_still_refuses(tmp_path, monkeypatch):
+    import os
+    from shantytown import codex_retention
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    _btime(proc, 1000)
+    me = _fake_process(proc, os.getpid(), 1)
+    (me / "exe").symlink_to("/fixture/executable")
+    (me / "maps").write_text("")
+    zombie = _fake_process(proc, os.getpid() + 100000, 1, state="Z")  # no exe: ENOENT
+    assert codex_retention.process_paths(proc) == {"/fixture/executable"}
+    (zombie / "stat").write_text((zombie / "stat").read_text().replace(" Z ", " S "))
+    with pytest.raises(codex_retention.Refused, match="incomplete"):
+        codex_retention.process_paths(proc)

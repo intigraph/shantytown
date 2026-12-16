@@ -1,10 +1,20 @@
-"""Controller-built reads for an attended task's own PR; never accept API paths."""
+"""Controller-built PR and main-red reads; never accept API paths."""
 import re
 import subprocess
 
 from . import ephemeral as eph
 
-KINDS = ('pr', 'pr-comments', 'reviews', 'commit', 'ci-log')
+CI_REQUEST_BYTES = 1024 * 1024
+CI_TOTAL_BYTES = 4 * CI_REQUEST_BYTES
+CI_REQUEST_SECONDS = 15
+CI_PAGE_SIZE = 100
+CI_MAX_PAGES = 3
+FORGE_TASK_MAX_PAGES = 100
+CI_RETRY_DELAYS = (1, 3)
+CI_STDERR_BYTES = 2048
+CI_SUCCESS_JOB_LIMIT = 50
+
+KINDS = ('pr', 'pr-comments', 'review-comments', 'reviews', 'commit', 'ci-runs', 'ci-run', 'ci-log', 'pr-diff', 'pr-commits', 'pr-status')
 
 
 def get(path):
@@ -16,39 +26,152 @@ def get(path):
     return result.stdout
 
 
-def read(rec, kind, identifier=None, *, request=get):
+def main_red_binding(rec):
+    """Validate the producer wire event, rather than trusting a reason label."""
+    import json
+    from . import pr_events as pe
+    if not rec or 'pr' not in rec or rec['pr'] is not None or 'main_red_event' not in rec:
+        return None
+    try:
+        event = pe.parse(json.dumps(rec['main_red_event']))
+    except (ValueError, TypeError):
+        return None
+    if (not pe.is_main_red(event) or event['repo'] != rec.get('repo')
+            or event['head'] != rec.get('head')):
+        return None
+    return event
+
+
+def main_red_run(run, repo, head, branch):
+    return (run.get('head_sha') == head
+            and (run.get('repository') or {}).get('full_name') == repo
+            and (run.get('head_repository') or {}).get('full_name') == repo
+            and run.get('event') == 'push' and run.get('head_branch') == branch)
+
+
+def pr_run(run, repo, pr, head, branch):
+    """Push CI has no PR association; prove its exact PR branch as well as SHA."""
+    if (not isinstance(run, dict) or run.get('head_sha') != head
+            or (run.get('repository') or {}).get('full_name') != repo
+            or (run.get('head_repository') or {}).get('full_name') != repo):
+        return False
+    associations = run.get('pull_requests')
+    if not isinstance(associations, list):
+        return False
+    if associations:
+        return any(isinstance(row, dict) and row.get('number') == pr for row in associations)
+    # Empty association alone proves nothing: another branch can share this SHA.
+    return (run.get('event') == 'push' and isinstance(branch, str) and bool(branch)
+            and run.get('head_branch') == branch)
+
+
+def read(rec, kind, identifier=None, *, request=get, root=None):
     """Bind every request to fresh forge evidence, including the CI job's run."""
     import json
-    if (not rec or not eph.source_job(rec) or rec.get('uid_binding')
+    event = main_red_binding(rec)
+    if (not rec or not (eph.source_job(rec) or rec.get('forge') == 'forgejo' and eph.attended_review(rec)) or rec.get('uid_binding')
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
             or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', str(rec.get('repo', '')))
-            or type(rec.get('pr')) is not int or rec['pr'] < 1):
+            or not (event or type(rec.get('pr')) is int and rec['pr'] >= 1)):
         raise eph.Refused('read requires a live attended source job bound to its own PR')
     if kind not in KINDS:
         raise eph.Refused('unknown job read kind')
-    if kind == 'ci-log':
+    if event and kind not in ('ci-runs', 'ci-run', 'ci-log', 'commit'):
+        raise eph.Refused('no PR on a main-red binding')
+    if kind in ('ci-log', 'ci-run'):
         if not re.fullmatch(r'[1-9][0-9]*', identifier or ''):
-            raise eph.Refused('ci-log requires a numeric job id')
-    elif kind == 'commit':
+            raise eph.Refused(f'{kind} requires a numeric id')
+    elif kind in ('commit', 'ci-runs'):
         if not eph._SHA.fullmatch(identifier or ''):
-            raise eph.Refused('commit requires a full PR head SHA')
+            raise eph.Refused(f'{kind} requires a full main-red head SHA' if event else
+                              f'{kind} requires a full PR head SHA')
     elif identifier is not None:
         raise eph.Refused('this read takes no identifier')
+    if rec.get('forge', 'github') == 'forgejo':
+        if event:
+            raise eph.Refused('forge action-run identity is not admitted')
+        if request is get:
+            from .forge_lifecycle import api
+            forge = api(rec, None)
+            request = lambda path: (forge(path, raw=True) if path.endswith('.diff') else json.dumps(forge(path)))
+    elif rec.get('forge', 'github') != 'github':
+        raise eph.Refused('unknown job forge')
+    if kind == 'ci-runs' and rec.get('forge') != 'forgejo':
+        transport = bounded_get if request is get else request
+        budget = CI_TOTAL_BYTES
+
+        def request(path):
+            nonlocal budget
+            raw = project_metadata(path, transport(path))
+            size = len(raw.encode('utf-8'))
+            if size > CI_REQUEST_BYTES:
+                raise eph.Refused('CI discovery transport byte bound exhausted; response UNKNOWN')
+            budget -= size
+            if budget < 0:
+                raise eph.Refused('CI discovery byte bound exhausted; response UNKNOWN')
+            return raw
     repo, pr = rec['repo'], rec['pr']
     prefix = f'repos/{repo}'
-    body = request(f'{prefix}/pulls/{pr}')
-    info = json.loads(body)
-    head = info.get('head') or {}
-    if (info.get('number') != pr or (info.get('base', {}).get('repo') or {}).get('full_name') != repo
-            or (head.get('repo') or {}).get('full_name') != repo
-            or not eph._SHA.fullmatch(head.get('sha') or '')):
-        raise eph.Refused('PR repository/head binding is unproved; forks are not admitted')
+    if event:
+        head = {'sha': rec['head']}
+    else:
+        body = request(f'{prefix}/pulls/{pr}')
+        info = json.loads(body)
+        head = info.get('head') or {}
+        if (info.get('number') != pr or (info.get('base', {}).get('repo') or {}).get('full_name') != repo
+                or (head.get('repo') or {}).get('full_name') != repo
+                or not eph._SHA.fullmatch(head.get('sha') or '')):
+            raise eph.Refused('PR repository/head binding is unproved; forks are not admitted')
+        if rec.get('pr_from_receipt') and head.get('ref') != (rec.get('publication_binding') or {}).get('branch'):
+            # A PR number adopted from the job's own receipt must still be on
+            # the job's own branch at the forge.
+            raise eph.Refused('PR head ref is not this job\'s own published branch')
+    if rec.get('forge') == 'forgejo' and kind in ('ci-run', 'ci-log'):
+        return forge_ci(rec, kind, identifier, head, request, root=root)
+    if kind == 'ci-runs':
+        if identifier != head['sha']:
+            raise eph.Refused('CI discovery is not the main-red head' if event else
+                              'CI discovery is not the current job PR head')
+        if rec.get('forge') == 'forgejo':
+            status = json.loads(request(f'{prefix}/commits/{identifier}/status'))
+            if (not isinstance(status, dict) or status.get('sha') != identifier
+                    or status.get('state') not in ('pending', 'success', 'failure', 'error', 'warning')
+                    or not isinstance(status.get('statuses'), list)):
+                raise eph.Refused('forge combined status identity/state is unproved')
+            fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
+            if (fresh.get("head") != head
+                    or (fresh.get("base", {}).get("repo") or {}).get("full_name") != repo):
+                raise eph.Refused("PR head moved during forge status read")
+            return json.dumps(status)
+        return discover(prefix, repo, pr, identifier, request, branch=event['branch'] if event else None,
+                        pr_branch=head.get('ref') if not event else None)
     if kind == 'pr':
         return body
+    if kind in ('pr-diff', 'pr-commits', 'pr-status'):
+        if rec.get('forge') != 'forgejo':
+            raise eph.Refused('native PR evidence requires a self-hosted forge job')
+        path = {'pr-diff': f'{prefix}/pulls/{pr}.diff',
+                'pr-commits': f'{prefix}/pulls/{pr}/commits?limit=100',
+                'pr-status': f'{prefix}/commits/{head["sha"]}/status'}[kind]
+        return request(path)
     if kind == 'commit':
         if identifier != head['sha']:
-            raise eph.Refused('commit is not the current job PR head')
-        path = f'{prefix}/commits/{identifier}'
+            raise eph.Refused('commit is not the main-red head' if event else
+                              'commit is not the current job PR head')
+        endpoint = 'git/commits' if rec.get('forge') == 'forgejo' else 'commits'
+        path = f'{prefix}/{endpoint}/{identifier}'
+    elif kind == 'ci-run':
+        # The run's job list (to find a job id for ci-log), only for a run of
+        # this repository at the bound head.
+        run = json.loads(request(f'{prefix}/actions/runs/{identifier}'))
+        if (run.get('id') != int(identifier) or run.get('head_sha') != head['sha']
+                or (run.get('repository') or {}).get('full_name') != repo
+                or (run.get('head_repository') or {}).get('full_name') != repo
+                or (not main_red_run(run, repo, head['sha'], event['branch']) if event else
+                    not pr_run(run, repo, pr, head['sha'], head.get('ref')))):
+            raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
+                              'CI run is not bound to this repository and PR head')
+        path = f'{prefix}/actions/runs/{identifier}/jobs'
     elif kind == 'ci-log':
         job = json.loads(request(f'{prefix}/actions/jobs/{identifier}'))
         run_id = job.get('run_id')
@@ -59,10 +182,441 @@ def read(rec, kind, identifier=None, *, request=get):
                 or job.get('head_sha') != head['sha']
                 or (run.get('repository') or {}).get('full_name') != repo
                 or (run.get('head_repository') or {}).get('full_name') != repo
-                or not any(p.get('number') == pr for p in run.get('pull_requests', []))):
-            raise eph.Refused('CI run is not bound to this repository and PR head')
+                or (not main_red_run(run, repo, head['sha'], event['branch']) if event else
+                    not pr_run(run, repo, pr, head['sha'], head.get('ref')))):
+            raise eph.Refused('CI run is not bound to this repository and main-red head/branch' if event else
+                              'CI run is not bound to this repository and PR head')
         path = f'{prefix}/actions/jobs/{identifier}/logs'
+    elif kind == 'review-comments' and rec.get('forge') == 'forgejo':
+        return forge_review_comments(prefix, pr, request)
     else:
-        path = (f'{prefix}/issues/{pr}/comments' if kind == 'pr-comments'
-                else f'{prefix}/pulls/{pr}/reviews')
+        # review-comments: the inline review comments on the job's OWN PR
+        # PR-triage jobs need it to answer standing inline review findings.
+        path = {'pr-comments': f'{prefix}/issues/{pr}/comments',
+                'review-comments': f'{prefix}/pulls/{pr}/comments',
+                'reviews': f'{prefix}/pulls/{pr}/reviews'}[kind]
     return request(path)
+
+
+def forge_review_comments(prefix, pr, request):
+    """Forgejo has no pulls/{n}/comments; its 404 left review jobs blind.
+
+    Inline comments hang off each review, so collect them review by review and
+    refuse a page that is malformed or a comment bound to another review.
+    """
+    import json
+
+    def load(path):
+        try:
+            return json.loads(request(path))
+        except (ValueError, TypeError):
+            raise eph.Refused('forge review comments malformed; response UNKNOWN') from None
+
+    reviews = []
+    for number in range(1, CI_MAX_PAGES + 1):
+        page = load(f'{prefix}/pulls/{pr}/reviews?limit=50&page={number}')
+        if not isinstance(page, list) or len(page) > 50:
+            raise eph.Refused('forge reviews malformed; response UNKNOWN')
+        reviews.extend(page)
+        if len(page) < 50:
+            break
+    else:
+        raise eph.Refused('forge review page bound exhausted; response UNKNOWN')
+    comments = []
+    for review in reviews:
+        rid = review.get('id') if isinstance(review, dict) else None
+        if type(rid) is not int or rid < 1:
+            raise eph.Refused('forge review identity unproved; response UNKNOWN')
+        rows = load(f'{prefix}/pulls/{pr}/reviews/{rid}/comments')
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or row.get('pull_request_review_id') != rid
+                for row in rows):
+            raise eph.Refused('forge review comment is not bound to its review')
+        comments.extend(rows)
+    return json.dumps(comments)
+
+
+def forge_ci(rec, kind, identifier, head, request, *, root=None):
+    """Forge task IDs are log identities, not GitHub job IDs."""
+    import json
+    repo, pr = rec['repo'], rec['pr']
+    prefix = f'repos/{repo}'
+    budget = CI_TOTAL_BYTES
+
+    def load(path):
+        nonlocal budget
+        raw = request(path)
+        size = len(raw.encode('utf-8'))
+        budget -= size
+        if size > CI_REQUEST_BYTES or budget < 0:
+            raise eph.Refused('forge CI byte bound exhausted; response UNKNOWN')
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            raise eph.Refused('forge CI malformed; response UNKNOWN') from None
+
+    def bind(run):
+        if (not isinstance(run, dict) or type(run.get('id')) is not int
+                or run['id'] < 1 or run.get('commit_sha') != head['sha']
+                or not isinstance(run.get('repository'), dict)
+                or run['repository'].get('full_name') != repo
+                or (run.get('trigger_event') or run.get('event')) not in ('push', 'pull_request', 'pull_request_target')
+                or ((run.get('trigger_event') or run.get('event')) != 'push'
+                    and run.get('prettyref') != f'#{pr}')
+                or run.get('is_fork_pull_request') is not False
+                or type(run.get('index_in_repo')) is not int):
+            raise eph.Refused('forge CI run is not bound to this repository and PR head')
+        return run
+
+    def find_run(field, value):
+        # The repository/head lookup admits push CI on the current PR head
+        # without relying on PR display references as an identity proof.
+        for number in range(1, CI_MAX_PAGES + 1):
+            runs = load(f'{prefix}/actions/runs?head_sha={head["sha"]}&limit=50&page={number}')
+            rows = runs.get('workflow_runs') if isinstance(runs, dict) else None
+            if not isinstance(rows, list) or len(rows) > 50:
+                raise eph.Refused('forge CI runs malformed; response UNKNOWN')
+            matches = [row for row in rows if isinstance(row, dict)
+                       and type(row.get(field)) is int and row[field] == value]
+            if matches:
+                if len(matches) != 1:
+                    raise eph.Refused('forge CI run identity is ambiguous; response UNKNOWN')
+                return bind(matches[0])
+            if len(rows) < 50:
+                raise eph.Refused('forge CI task is not in the bound run')
+        raise eph.Refused('forge CI run page bound exhausted; response UNKNOWN')
+
+    run = find_run('id', int(identifier)) if kind == 'ci-run' else None
+    selected = []
+    previous = None
+    total = None
+    complete = False
+    grew = False
+    for number in range(1, FORGE_TASK_MAX_PAGES + 1):
+        body = load(f'{prefix}/actions/tasks?limit=50&page={number}')
+        tasks = body.get('workflow_runs') if isinstance(body, dict) else None
+        observed = body.get('total_count') if isinstance(body, dict) else None
+        if (not isinstance(tasks, list) or type(observed) is not int or observed < 0
+                or total is not None and observed < total
+                or len(tasks) != min(50, max(0, observed - 50 * (number - 1)))):
+            raise eph.Refused('forge CI tasks malformed; response UNKNOWN')
+        grew |= total is not None and observed > total
+        total = observed
+        older = False
+        page_previous = None
+        floor = previous
+        for task in tasks:
+            if (not isinstance(task, dict) or type(task.get('id')) is not int
+                    or task['id'] < 1 or page_previous is not None and task['id'] >= page_previous
+                    or type(task.get('run_number')) is not int):
+                raise eph.Refused('forge CI task ordering unproved; response UNKNOWN')
+            page_previous = task['id']
+            # New dispatches shift offsets, repeating IDs from earlier pages.
+            if floor is not None and task['id'] >= floor:
+                continue
+            previous = task['id']
+            matches = (task['run_number'] == run['index_in_repo'] if run else task['id'] == int(identifier))
+            if matches:
+                if task.get('head_sha') != head['sha']:
+                    raise eph.Refused('forge CI task head mismatch')
+                selected.append(task)
+            older |= run is None and task['id'] < int(identifier)
+        # Reruns interleave run numbers in task-ID order, so only an exhausted
+        # collection proves the complete job list for a run.
+        if 50 * (number - 1) + len(tasks) == total:
+            complete = not grew
+            break
+        if run is None and (selected or older):
+            break
+    else:
+        if run is None or not selected:
+            raise eph.Refused('forge CI task page bound exhausted; response UNKNOWN')
+    if not selected:
+        raise eph.Refused('forge CI task is not in the bound run')
+    if run is None:
+        task = selected[0]
+        run = find_run('index_in_repo', task['run_number'])
+    fresh = load(f'{prefix}/pulls/{pr}')
+    if (not isinstance(fresh, dict) or fresh.get('number') != pr or fresh.get('head') != head
+            or (fresh.get('base', {}).get('repo') or {}).get('full_name') != repo):
+        raise eph.Refused('PR head moved during forge CI read; response UNKNOWN')
+    if kind == 'ci-log':
+        return forge_log(repo, identifier, root=root)
+    result = {key: run.get(key) for key in ('id', 'index_in_repo', 'commit_sha', 'status', 'workflow_id')}
+    result['complete'] = complete
+    result['jobs'] = [{key: task.get(key) for key in ('id', 'name', 'status')} for task in selected]
+    return json.dumps(result)
+
+
+def forge_log(repo, identifier, *, root=None):
+    """Drain only bounded stdout; reader diagnostics never cross the boundary."""
+    import os
+    import selectors
+    import time
+    from .deployment import deployment_default
+    reader = deployment_default(root or os.environ.get('SHANTY_ROOT'), 'SHANTY_FORGE_LOG_READER')
+    if not reader:
+        raise eph.Refused('forge log reader is not declared')
+    if not os.path.isabs(reader) or not os.access(reader, os.X_OK) or not os.path.isfile(reader):
+        raise eph.Refused('forge log reader is not an absolute executable')
+    child = None
+    try:
+        deadline = time.monotonic() + CI_REQUEST_SECONDS
+        child = subprocess.Popen([reader, repo, identifier], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        data = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(reader, CI_REQUEST_SECONDS)
+                part = os.read(child.stdout.fileno(), 8192)
+                if not part:
+                    selector.unregister(child.stdout)
+                data.extend(part)
+                if len(data) > CI_REQUEST_BYTES:
+                    raise eph.Refused('forge CI log byte bound exhausted; response UNKNOWN')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(reader, CI_REQUEST_SECONDS)
+        if child.wait(timeout=remaining):
+            raise eph.Refused('CI log unavailable or not yet flushed; response UNKNOWN')
+        return data.decode('utf-8', errors='replace')
+    except (OSError, subprocess.TimeoutExpired):
+        raise eph.Refused('CI log unavailable or not yet flushed; response UNKNOWN') from None
+    finally:
+        if child is not None:
+            child.stdout.close()
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+
+def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
+    """Bounded pages per collection; exhausted bounds are UNKNOWN, never absence.
+
+    Run metadata must prove the PR or main-red binding before job metadata is read.
+    Only selected metadata is returned: logs and arbitrary URLs are not reads.
+    """
+    import json
+
+    def page(path, key):
+        rows = []
+        total = None
+        identities = set()
+        cap = CI_PAGE_SIZE * CI_MAX_PAGES
+        for number in range(1, CI_MAX_PAGES + 1):
+            raw = request(f'{path}&per_page={CI_PAGE_SIZE}&page={number}')
+            try:
+                body = json.loads(raw)
+            except (ValueError, TypeError):
+                raise eph.Refused('CI discovery malformed; response UNKNOWN') from None
+            batch = body.get(key) if isinstance(body, dict) else None
+            observed = body.get('total_count') if isinstance(body, dict) else None
+            if type(observed) is int and observed > cap:
+                raise eph.Refused(f'CI discovery pagination cap {cap} exceeded: '
+                                  f'total_count {observed}; response UNKNOWN')
+            if (not isinstance(batch, list) or type(observed) is not int or observed < 0
+                    or (total is not None and observed != total)
+                    or len(batch) != min(CI_PAGE_SIZE, observed - len(rows))):
+                raise eph.Refused('CI discovery pagination incomplete; response UNKNOWN')
+            total = observed
+            for row in batch:
+                identity = numeric(row.get('id') if isinstance(row, dict) else None)
+                if identity in identities:
+                    raise eph.Refused('CI discovery pagination duplicate identity; response UNKNOWN')
+                identities.add(identity)
+            rows.extend(batch)
+            if len(rows) == total:
+                return rows
+        raise eph.Refused('CI discovery pagination incomplete; response UNKNOWN')
+
+    def numeric(value):
+        if type(value) is not int or value < 1:
+            raise eph.Refused('CI discovery identity unproved; response UNKNOWN')
+        return value
+
+    def label(value):
+        if value is not None and (not isinstance(value, str) or len(value) > 256):
+            raise eph.Refused('CI discovery metadata malformed; response UNKNOWN')
+        return value
+
+    query = f'{prefix}/actions/runs?head_sha={head}'
+    if branch is not None:
+        query += '&event=push'
+    runs = page(query, 'workflow_runs')
+    output = []
+    for run in runs:
+        if branch is not None:
+            if not isinstance(run, dict) or not main_red_run(run, repo, head, branch):
+                continue
+        elif not pr_run(run, repo, pr, head, pr_branch):
+            raise eph.Refused('CI discovery run is not bound to this repository and PR head')
+        run_id = numeric(run.get('id'))
+        jobs = page(f'{prefix}/actions/runs/{run_id}/jobs?filter=latest', 'jobs')
+        projected = []
+        for job in jobs:
+            if (not isinstance(job, dict) or job.get('run_id') != run_id
+                    or job.get('head_sha') != head):
+                raise eph.Refused('CI discovery job is not bound to this run and PR head')
+            projected.append({key: numeric(job.get(key)) if key == 'id' else label(job.get(key))
+                              for key in ('id', 'name', 'status', 'conclusion')})
+        output.append({'id': run_id, 'head_sha': head,
+                       'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
+                       'jobs': projected})
+    result = {'head_sha': head, 'complete': True, 'runs': output}
+    # Large matrices spend the reader budget on checks that still need attention.
+    if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
+        omitted = 0
+        for run in output:
+            kept = [job for job in run['jobs']
+                    if job['status'] != 'completed' or job['conclusion'] != 'success']
+            omitted += len(run['jobs']) - len(kept)
+            run['jobs'] = kept
+        result.update(complete=not omitted, truncated=bool(omitted),
+                      omitted_successful_jobs=omitted)
+    if branch is not None:
+        return json.dumps(result)
+    # A concurrent head change invalidates the entire result.
+    fresh = json.loads(request(f'{prefix}/pulls/{pr}'))
+    if (fresh.get('number') != pr or (fresh.get('head') or {}).get('sha') != head
+            or pr_branch is not None and (fresh.get('head') or {}).get('ref') != pr_branch
+            or ((fresh.get('head') or {}).get('repo') or {}).get('full_name') != repo
+            or ((fresh.get('base') or {}).get('repo') or {}).get('full_name') != repo):
+        raise eph.Refused('PR head changed during CI discovery; response UNKNOWN')
+    return json.dumps(result)
+
+
+def metadata_fields(path):
+    if '/actions/runs?' in path:
+        return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
+                                 'pull_requests', 'event', 'head_branch', 'status', 'conclusion')
+    if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
+        return 'jobs', ('id', 'run_id', 'head_sha', 'name', 'status', 'conclusion')
+    return None, ()
+
+
+def project_metadata(path, raw):
+    """Apply the transport projection to injected readers as well."""
+    import json
+    key, fields = metadata_fields(path)
+    if key is None:
+        return raw
+    try:
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(body, dict) or not isinstance(body.get(key), list):
+        return raw
+    rows = []
+    for row in body[key]:
+        if isinstance(row, dict):
+            row = {field: row.get(field) for field in fields}
+            for field in ('repository', 'head_repository'):
+                if isinstance(row.get(field), dict):
+                    row[field] = {'full_name': row[field].get('full_name')}
+            if isinstance(row.get('pull_requests'), list):
+                row['pull_requests'] = [
+                    {'number': pr.get('number')} if isinstance(pr, dict) else pr
+                    for pr in row['pull_requests']]
+        rows.append(row)
+    return json.dumps({'total_count': body.get('total_count'), key: rows})
+
+
+def bounded_get(path):
+    """Bound all attempts by one wall deadline; admit only a successful body."""
+    import time
+    if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
+        kind = 'run jobs'
+    elif re.search(r'/actions/runs/[^/?]+(?:\?|$)', path):
+        kind = 'run'
+    elif re.search(r'/actions/runs(?:\?|$)', path):
+        kind = 'runs list'
+    elif re.search(r'/pulls/[^/?]+(?:\?|$)', path):
+        kind = 'pull'
+    else:
+        kind = 'request'
+    deadline = time.monotonic() + CI_REQUEST_SECONDS
+    for attempt in range(3):
+        if time.monotonic() >= deadline:
+            raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN')
+        code, data, diagnostic = _bounded_attempt(path, deadline, kind)
+        if not code:
+            try:
+                return data.decode('utf-8')
+            except UnicodeError:
+                raise eph.Refused(f'CI discovery {kind} transport malformed; response UNKNOWN') from None
+        status = re.search(r'\(HTTP ([0-9]{3})\)', diagnostic)
+        status = int(status[1]) if status else None
+        reset = 'connection reset by peer' in diagnostic.lower()
+        # Arbitrary gh stderr can carry tokens and credentialed URLs. Project only
+        # allowlisted classifications, never the raw diagnostic or request path.
+        reason = f'HTTP {status}' if status else 'connection reset' if reset else 'HTTP status UNKNOWN'
+        if attempt == 2 or not (status == 429 or status and 500 <= status <= 599
+                                or status is None and reset):
+            raise eph.Refused(f'CI discovery {kind} transport failed ({reason}); response UNKNOWN')
+        delay = CI_RETRY_DELAYS[attempt]
+        if time.monotonic() + delay >= deadline:
+            raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN')
+        time.sleep(delay)
+
+
+def _bounded_attempt(path, deadline, kind):
+    """Drain both pipes without letting diagnostics block stdout or grow memory."""
+    import os
+    import selectors
+    import time
+    argv = ['gh', 'api', '--method', 'GET', path]
+    key, fields = metadata_fields(path)
+    if key:
+        # Project before stdout capture so verbose steps cannot exhaust the pipe cap.
+        selected = ','.join(fields)
+        if key == 'workflow_runs':
+            selected = selected.replace('head_repository', 'head_repository: (.head_repository | {full_name})')
+            selected = selected.replace(',repository,', ',repository: (.repository | {full_name}),')
+            selected = selected.replace('pull_requests', 'pull_requests: [.pull_requests[] | {number}]')
+        projection = '{total_count, ' + key + ': [.' + key + '[] | {' + selected + '}]}'
+        argv.extend(['--jq', projection])
+    try:
+        child = subprocess.Popen(argv,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        raise eph.Refused(f'CI discovery {kind} transport unavailable; response UNKNOWN') from None
+    data, diagnostic = bytearray(), bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            selector.register(child.stderr, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                events = selector.select(remaining)
+                if not events:
+                    raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+                for key, _ in events:
+                    part = os.read(key.fileobj.fileno(), 8192)
+                    if not part:
+                        selector.unregister(key.fileobj)
+                    elif key.fileobj is child.stdout:
+                        data.extend(part)
+                        if len(data) > CI_REQUEST_BYTES:
+                            raise eph.Refused(f'CI discovery {kind} transport byte bound exhausted; response UNKNOWN')
+                    else:
+                        diagnostic.extend(part[:max(0, CI_STDERR_BYTES - len(diagnostic))])
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('gh', CI_REQUEST_SECONDS)
+        code = child.wait(timeout=remaining)
+        return code, data, ' '.join(diagnostic.decode('utf-8', errors='replace').split())
+    except subprocess.TimeoutExpired:
+        raise eph.Refused(f'CI discovery {kind} transport deadline exhausted; response UNKNOWN') from None
+    except OSError:
+        raise eph.Refused(f'CI discovery {kind} transport failed (HTTP status UNKNOWN); response UNKNOWN') from None
+    finally:
+        child.stdout.close()
+        child.stderr.close()
+        if child.poll() is None:
+            child.kill()
+        child.wait()

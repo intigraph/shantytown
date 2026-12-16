@@ -247,7 +247,7 @@ def test_a_card_with_no_pane_is_refused_not_invented(tmp_path, monkeypatch, caps
 
 
 def test_bare_attach_starts_a_DOWN_administrator(tmp_path, monkeypatch):
-    """THE BOOTSTRAP CASE (Stiwi's first priority): a cold host. `st attach` with
+    """THE BOOTSTRAP CASE (the operator's first priority): a cold host. `st attach` with
     no argument resolves the administrator from the registry — liveness is not part
     of that resolution — starts it, and hands over the terminal. One command."""
     crew = tmp_path / "crew"; crew.mkdir()

@@ -7,6 +7,7 @@ signer's transitions verify — with a tampered signature shown failing.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
 import subprocess
@@ -16,6 +17,31 @@ import pytest
 
 from shantytown import ephemeral as eph
 from shantytown import job_runs as jr
+
+
+@pytest.fixture(autouse=True)
+def published_definitions(monkeypatch):
+    """Registry fixture rather than production-embedded transition dictionaries."""
+    monkeypatch.setenv('SHANTY_JOB_DEFINITIONS', 'quipu')
+    monkeypatch.setenv('SHANTY_ONTO_NS', 'http://aegis.gastown.local/ontology/')
+    from rdflib import Dataset
+    from shantytown.agent_types import JOBS_GRAPH
+    from shantytown import gate_verdict
+    graph = Dataset()
+    graph.graph(JOBS_GRAPH).parse(Path(__file__).parent / 'fixtures/job-definitions/agent-types.ttl',
+                                 format='turtle')
+    def query(self, sparql):
+        return [{str(k):str(v) for k,v in row.asdict().items()}
+                for row in graph.query(sparql)]
+    monkeypatch.setattr(gate_verdict.Quipu, 'query', query)
+    def resolve(kind, *, expected=None):
+        name = jr.job_definitions.NAMES.get(kind, jr.job_definitions.NAMES['task'])
+        raw = json.loads((Path(__file__).parent / 'fixtures/job-definitions' / (name + '.json')).read_text())
+        digest = hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+        if expected is not None and expected != digest:
+            raise jr.job_definitions.DefinitionUnavailable('pinned digest mismatch')
+        return raw, digest
+    monkeypatch.setattr(jr.job_definitions, 'resolve', resolve)
 
 
 class FakeSigner:
@@ -152,7 +178,8 @@ class Recorder:
         return subprocess.CompletedProcess(argv, rc, "", err)
 
 
-def test_registered_key_signer_never_generates_or_passes_a_key():
+def test_registered_key_signer_never_generates_or_passes_a_key(monkeypatch):
+    monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
     run = Recorder()
     s = jr.RegisteredKeySigner(identity="sattler", binary="shuttle", run=run)
     s.start(jr.TASK, "eph-task-abc123")
@@ -163,7 +190,19 @@ def test_registered_key_signer_never_generates_or_passes_a_key():
         assert argv[argv.index("--agent") + 1] == "sattler"   # never an eph-* identity
 
 
-def test_registered_key_signer_defines_once_on_an_unknown_workflow():
+@pytest.mark.parametrize("job", ["task", "review", "merge", "triage"])
+def test_published_start_requires_the_ledger_pin_without_local_retry(job):
+    run = Recorder([(1, "unknown workflow")])
+    rec = _rec(job)
+    entry = jr.begin(rec, jr.RegisteredKeySigner(identity="admin", run=run))
+    assert entry["state"] is None and "unknown workflow" in entry["error"]
+    assert run.argv == [["shuttle", "--require-existing-keys", "start", entry["definition"],
+                         rec["name"], "--agent", "admin", "--version", entry["definition_version"],
+                         "--digest", entry["definition_digest"]]]
+
+
+def test_registered_key_signer_defines_once_on_an_unknown_workflow(monkeypatch):
+    monkeypatch.setenv("SHANTY_JOB_DEFINITIONS", "local")
     run = Recorder([(1, "shuttle: unknown workflow 'st-ephemeral-task-v1'"), (0, ""), (0, "")])
     jr.RegisteredKeySigner(identity="sattler", run=run).start(jr.TASK, "eph-task-abc123")
     assert [a[2] for a in run.argv] == ["start", "define", "start"]
@@ -173,6 +212,20 @@ def test_registered_key_signer_surfaces_a_refusal():
     run = Recorder([(1, "existing key must be an owned regular 0600 file")])
     with pytest.raises(jr.RunRefused, match="0600"):
         jr.RegisteredKeySigner(identity="sattler", run=run).advance("r", "claim")
+
+
+def test_registered_key_signer_reads_shuttle_status():
+    def run(argv, **kw):
+        out = "eph-task-abc123\tst-ephemeral-task-v1\tworked\topen\t2 events\n"
+        return subprocess.CompletedProcess(argv, 0, out, "")
+    assert jr.RegisteredKeySigner(identity="sattler", run=run).status("eph-task-abc123") == "worked"
+
+
+def test_registered_key_signer_refuses_an_unreadable_status():
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 0, "other-run\tdef\tworked\n", "")
+    with pytest.raises(jr.RunRefused, match="unreadable"):
+        jr.RegisteredKeySigner(identity="sattler", run=run).status("eph-task-abc123")
 
 
 def test_each_shuttle_call_is_bounded_and_the_signer_has_a_total_budget():
@@ -362,6 +415,23 @@ print(json.dumps({"n": len(events), "ok": ok}))
 """
 
 
+# Keep the real CLI, state, digest checks and signer. Only the registry
+# transport is offline, so a test can never query a deployment.
+_OFFLINE_SHUTTLE = """
+import json, sys
+from shuttle import cli, definitions
+raw = json.loads(sys.argv.pop(1))
+definitions._read = lambda iri: raw
+sys.exit(cli.main())
+"""
+
+
+def _offline_run(argv, **kw):
+    raw, _ = jr.job_definitions.resolve("task")
+    return jr._run([_shuttle_python(), "-I", "-c", _OFFLINE_SHUTTLE,
+                    json.dumps(raw), *argv[1:]], **kw)
+
+
 @pytest.mark.skipif(_shuttle_python() is None, reason="shuttle CLI not installed")
 def test_real_shuttle_run_verifies_for_the_registered_key_signer(tmp_path, monkeypatch):
     state, keys = tmp_path / "state", tmp_path / "keys"
@@ -369,13 +439,24 @@ def test_real_shuttle_run_verifies_for_the_registered_key_signer(tmp_path, monke
     monkeypatch.setenv("SHUTTLE_KEY_DIR", str(keys))   # a test key, never the crew's
     subprocess.run(["shuttle", "keys", "init", "admin"], check=True,
                    capture_output=True, timeout=60)
-    s = jr.RegisteredKeySigner(identity="admin", binary=shutil.which("shuttle"))
-    rec = dict(_rec(), administrator="admin")
+    s = jr.RegisteredKeySigner(identity="admin", binary=shutil.which("shuttle"), run=_offline_run)
+    # Even with a same-name workflow in the local store, a definition
+    # changed between resolution and start must refuse without a start.
+    s.define(jr.TASK)
+    raw, _ = jr.job_definitions.resolve("task")
+    with pytest.raises(jr.RunRefused, match="digest mismatch"):
+        s.start(dict(raw, note="different published content"), "stale-run")
+    rec = dict(_rec(), administrator="admin", workflow_run="urn:shuttle:run:recruit")
     rec["shuttle_run"] = jr.begin(rec, s)
     assert rec["shuttle_run"]["error"] is None
     jr.step(rec, "claim", s)
     assert jr.end(rec, "done", s)["state"] == "reported"
     log = next(state.glob("*.jsonl"))
+    starts = [e for e in map(json.loads, log.read_text().splitlines()) if e["type"] == "start"]
+    start, = starts
+    for field in ("definition_version", "definition_digest"):
+        assert start[field] == rec["shuttle_run"][field]
+    assert rec["shuttle_run"]["wasInformedBy"] == rec["workflow_run"]
 
     def verify(tamper):
         out = subprocess.run([_shuttle_python(), "-I", "-c", _VERIFY, str(log), str(keys),
@@ -399,13 +480,15 @@ def test_real_shuttle_refuses_an_unregistered_signer_and_mints_no_key(tmp_path, 
     keys.mkdir()
     monkeypatch.setenv("SHUTTLE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("SHUTTLE_KEY_DIR", str(keys))
-    s = jr.RegisteredKeySigner(identity="eph-task-abc123", binary=shutil.which("shuttle"))
+    s = jr.RegisteredKeySigner(identity="eph-task-abc123", binary=shutil.which("shuttle"), run=_offline_run)
     rec = dict(_rec(), administrator="eph-task-abc123")
     rec["shuttle_run"] = jr.begin(rec, s)
-    # Review of #758: without these, a refused START left state None and step()
-    # raised "no started run", passing without the key ever being asked for.
-    assert rec["shuttle_run"]["error"] is None and rec["shuttle_run"]["state"] == "spawned"
-    with pytest.raises(jr.RunRefused, match="signing key"):
+    # Released Shuttle 0.10 signs START too. Assert its concrete key refusal,
+    # rather than accepting a later "no started run" as evidence of key custody.
+    assert 'start refused:' in rec['shuttle_run']['error']
+    assert 'signing key' in rec['shuttle_run']['error']
+    assert rec['shuttle_run']['state'] is None
+    with pytest.raises(jr.RunRefused, match="no started run.*signing key"):
         jr.step(rec, "claim", s)
-    assert rec["shuttle_run"]["state"] == "spawned"
+    assert rec["shuttle_run"]["state"] is None
     assert list(keys.iterdir()) == []

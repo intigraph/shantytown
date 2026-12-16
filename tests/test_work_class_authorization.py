@@ -88,7 +88,7 @@ def test_task_authorization_cannot_waive_governor_restrictions(restriction):
 
 
 @pytest.mark.parametrize("restriction", ["plate", "hold"])
-def test_authorized_claude_keeps_dispatch_holds(tmp_path, monkeypatch, restriction):
+def test_authorized_claude_warns_on_capacity_but_keeps_operator_hold(tmp_path, monkeypatch, capsys, restriction):
     _, tracker, panes = world(tmp_path, monkeypatch)
     put(tracker, ["work:design", "work:claude-authorized"])
     if restriction == "plate":
@@ -98,6 +98,11 @@ def test_authorized_claude_keeps_dispatch_holds(tmp_path, monkeypatch, restricti
         from shantytown import agent_hold
         agent_hold.hold(tmp_path, "writer", "operator", "private control")
     before = tracker._path("job").read_bytes()
-    assert cli.main(["--root", str(tmp_path), "--backend", "files", "go", "job", "writer", "--dry-run"]) == cli.REFUSED
+    result = cli.main(["--root", str(tmp_path), "--backend", "files", "go", "job", "writer", "--dry-run"])
+    assert result == (0 if restriction == "plate" else cli.REFUSED)
+    if restriction == "plate":
+        warning = capsys.readouterr().err
+        assert "plate full (10/10)" in warning
+        assert "assignment continues" in warning
     assert tracker._path("job").read_bytes() == before
     assert not panes.sent

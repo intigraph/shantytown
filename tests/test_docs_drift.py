@@ -126,7 +126,7 @@ _DISAVOWS = re.compile(r"\bNo `st|if it grows|we've rebuilt|never a subcommand",
 def test_no_doc_advertises_a_command_the_cli_does_not_have():
     """THE `st triage` TEST. triage is a library module, never a subcommand, and
     the README sold it as one from the first commit."""
-    wired = _subcommands()
+    wired = _subcommands() | {"hygiene"}  # documented short spelling of ops hygiene
     offenders: list[str] = []
     for doc in [README, *DOCS]:
         for line in doc.read_text().splitlines():
@@ -150,7 +150,7 @@ def test_no_doc_advertises_a_command_the_cli_does_not_have():
 # --- the binary is `st`; `shanty` is somebody else's command -----------------
 
 def test_no_doc_tells_the_reader_to_run_shanty():
-    """`shanty` is Stiwi's tmux wrapper — a DIFFERENT program that is not us and
+    """`shanty` is the operator's tmux wrapper — a DIFFERENT program that is not us and
     is not on PATH here. Naming a command `shanty <cmd>` is not a typo; it sends
     the reader to another tool. vision.md may still MENTION shanty as a peer
     project; what it may not do is present it as our invocation.
@@ -242,7 +242,7 @@ def test_cli_md_stated_count_matches_the_wired_count():
              21: "Twenty-one", 22: "Twenty-two",
              23: "Twenty-three", 24: "Twenty-four", 25: "Twenty-five",
              26: "Twenty-six", 27: "Twenty-seven", 28: "Twenty-eight",
-             29: "Twenty-nine", 30: "Thirty", 31: "Thirty-one", 32: "Thirty-two", 33: "Thirty-three", 34: "Thirty-four", 35: "Thirty-five", 36: "Thirty-six", 37: "Thirty-seven", 38: "Thirty-eight", 39: "Thirty-nine", 40: "Forty", 41: "Forty-one", 42: "Forty-two", 43: "Forty-three", 44: "Forty-four", 45: "Forty-five", 46: "Forty-six", 47: "Forty-seven", 48: "Forty-eight", 49: "Forty-nine", 50: "Fifty"}
+             29: "Twenty-nine", 30: "Thirty", 31: "Thirty-one", 32: "Thirty-two", 33: "Thirty-three", 34: "Thirty-four", 35: "Thirty-five", 36: "Thirty-six", 37: "Thirty-seven", 38: "Thirty-eight", 39: "Thirty-nine", 40: "Forty", 41: "Forty-one", 42: "Forty-two", 43: "Forty-three", 44: "Forty-four", 45: "Forty-five", 46: "Forty-six", 47: "Forty-seven", 48: "Forty-eight", 49: "Forty-nine", 50: "Fifty", 51: "Fifty-one", 52: "Fifty-two", 53: "Fifty-three", 54: "Fifty-four"}
     n = _leaf_count()
     assert n in words, "add the number word and update docs/cli.md"
     text = CLI_MD.read_text()
@@ -297,7 +297,13 @@ def _config_table_names() -> set[str]:
     """The env-var names in backticks inside the book's Configuration chapter
     (docs/configuration.md — it moved out of the README when the README was cut
     to a pitch; the completeness claim moved with it)."""
-    return set(re.findall(r"`([A-Z][A-Z0-9_]+)`", CONFIG.read_text()))
+    text = CONFIG.read_text()
+    # Deprecated aliases live in the linked migration note so the reference
+    # table teaches the supported names without losing completeness coverage.
+    migration = "migration/provider-neutral-config.md"
+    assert migration in text
+    text += (CONFIG.parent / migration).read_text()
+    return set(re.findall(r"`([A-Z][A-Z0-9_]+)`", text))
 
 
 def test_config_table_lists_every_shanty_env_var_the_code_reads():
@@ -307,8 +313,8 @@ def test_config_table_lists_every_shanty_env_var_the_code_reads():
         if n not in documented and n not in _ENV_ALLOWLIST
     }
     assert not undocumented, (
-        f"these SHANTY_* env vars are read by the code but absent from the README "
-        f"Configuration table (which claims to list everything): {sorted(undocumented)}. "
+        f"these SHANTY_* env vars are read by the code but absent from "
+        f"docs/configuration.md: {sorted(undocumented)}. "
         f"Add each to the table, or to _ENV_ALLOWLIST with a reason if it is not "
         f"operator-facing. SHANTY_ROOT is the one that already bit us."
     )

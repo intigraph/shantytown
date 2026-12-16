@@ -82,8 +82,9 @@ def test_current_outside_releases_refuses_without_selecting_a_fallback(tmp_path,
     assert (durable / 'releases' / 'other').is_dir()
 
 
-def test_current_repair_preserves_a_busy_native_installer_lock(tmp_path, disk):
+def test_current_repair_preserves_a_busy_native_installer_lock(tmp_path, disk, monkeypatch):
     import fcntl
+    monkeypatch.setattr(packages, 'LOCK_WAIT_S', 0.2)
     home, durable = tmp_path / 'runtime', tmp_path / 'disk' / 'daemon'
     packages.prepare(home, durable)
     release = durable / 'releases' / 'version'
@@ -678,3 +679,25 @@ def test_partial_seed_publication_never_switches_or_overwrites_original(tmp_path
         packages.migrate_stopped(home, durable)
     assert entries() == partial
     assert packages.manifest(old) == expected
+
+
+def test_current_repair_waits_for_a_briefly_held_installer_lock(tmp_path, disk):
+    # A card launching while another card repoints the shared daemon package
+    # used to refuse at once (LOCK_NB), so its chained bootstrap never ran.
+    import fcntl
+    import threading
+    home, durable = tmp_path / 'runtime', tmp_path / 'disk' / 'daemon'
+    packages.prepare(home, durable)
+    release = durable / 'releases' / 'version'
+    release.mkdir(parents=True)
+    current = durable / 'current'
+    current.symlink_to(release)
+    installer = (durable / 'install.lock').open('a+b')
+    fcntl.flock(installer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    release_later = threading.Timer(0.3, installer.close)
+    release_later.start()
+    try:
+        packages.prepare(home, durable)
+    finally:
+        release_later.join()
+    assert os.readlink(current) == 'releases/version'

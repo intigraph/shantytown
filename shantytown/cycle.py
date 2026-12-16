@@ -412,12 +412,12 @@ def assess(agent: str, trees, checkpoint: str, staleness,
             # could-not-tell (None) keeps gating.
             if s.unpushed and not s.dirty:
                 if custody is not None:
+                    receipt = None
                     try:
                         receipt = custody(tree)
-                    except ValueError as error:
-                        risks.append(TreeRisk(str(tree), unpushed=s.unpushed,
-                                              note=str(error)))
-                        continue
+                    except (OSError, ValueError) as error:
+                        custody_notices.append(
+                            f"bundle custody warning for {tree}: {error}; ordinary Git loss guard retained")
                     if receipt:
                         custody_notices.append(receipt)
                         continue
@@ -478,7 +478,7 @@ def checkpoint_since(comments, who: str, since) -> bool:
     borrows the harness-neutral policy rather than inventing a parallel one.
 
     ANY comment by the agent counts, not only a marked one. The directive
-    (Stiwi 2026-09-03) asks for a handoff written by the agent; a gate that
+    (the operator 2026-09-03) asks for a handoff written by the agent; a gate that
     accepted only its own machine-written marker would refuse the exact behaviour
     it exists to produce.
 
@@ -505,7 +505,7 @@ def checkpoint_since(comments, who: str, since) -> bool:
 @dataclass
 class DurableGate:
     """Is there a DURABLE handoff on the held bead, written since the last
-    relaunch? (aegis-902vnu, Stiwi 2026-09-03: "you should be handing off before
+    relaunch? (aegis-902vnu, the operator 2026-09-03: "you should be handing off before
     compaction same with all st agents".)
 
     Separate from `assess`'s checkpoint gate, and the difference is the whole
@@ -576,7 +576,7 @@ def stuck_after() -> float:
     judges it by its pane (up/down), and marks the request stale in its JSON.
 
     A request is consumed by `st fleet tend`. On a host where nothing consumes
-    it (measured: the MacBook, 00:33Z to past 02:55Z on 2026-09-30) it used to
+    it (measured: the second host, 00:33Z to past 02:55Z on 2026-09-30) it used to
     read as a cycle in flight FOREVER, and `st fleet watch` treats a cycle in
     flight as cannot-tell, so the peer administrator became unwatchable.
     Seconds, from $SHANTY_CYCLE_STUCK_AFTER; a bad value falls back to 30 min."""
@@ -712,6 +712,46 @@ class Requests:
             self._save(data)
             return True
 
+    def shell_idle_pass(self, agent: str, reason: str, *, advance=False) -> bool:
+        """Finite grace for a soft clear only; never mint a cycle request.
+
+        One quiet pass for known shells, two for unknown Codex ownership. The
+        locked final boundary reads the counter without advancing it.
+        """
+        with self._locked():
+            data = self._load()
+            record = data.get(agent)
+            if not isinstance(record, dict) or record.get('no_in_place'):
+                return False
+            prior = record.get('shell_idle') or {}
+            count = prior.get('passes', 0) if prior.get('reason') == reason else 0
+            if type(count) is not int or count < 0:
+                return False
+            if advance:
+                count = min(count + 1, 3)
+                record['shell_idle'] = {'reason': reason, 'passes': count}
+                self._save(data)
+            needed = 3 if 'zero is not visible' in reason else 2
+            return count >= needed
+
+    def mark_unknown(self, agent: str, reason: str) -> bool:
+        """Keep indeterminate observations pending for the next natural tick.
+
+        No retry loop or second scheduling map; a prior genuine refusal is
+        never erased by a later failed observation (awy c25).
+        """
+        with self._locked():
+            data = self._load()
+            record = data.get(agent)
+            if agent not in data:
+                return False
+            if not isinstance(record, dict):
+                record = {'checkpoint': str(record), 'checkpoint_bead': '', 'quipu_nodes': []}
+            record['observation'] = {'kind': 'unknown', 'reason': reason, 'at': time.time()}
+            data[agent] = record
+            self._save(data)
+            return True
+
     def mark_refused(self, agent: str, reason: str, risks=()) -> bool:
         """Record WHY a pending cycle did not happen (aegis-7xptd5).
 
@@ -737,7 +777,7 @@ class Requests:
                 record = {"checkpoint": str(data[agent]), "checkpoint_bead": "",
                           "quipu_nodes": []}
             paths = [getattr(r, "path", "") or "" for r in risks]
-            record["refused"] = {"reason": reason,
+            record["refused"] = {"kind": "refused", "reason": reason,
                                  "paths": [p for p in paths if p],
                                  "at": time.time()}
             data[agent] = record
@@ -887,7 +927,7 @@ def requires_checkpoint_bead(role: str, checkpoint_bead: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# HOW a cycle is performed. Three mechanisms, one policy (Stiwi, 2026-09-21).
+# HOW a cycle is performed. Three mechanisms, one policy (the operator, 2026-09-21).
 # ---------------------------------------------------------------------------
 #
 # Until now there was exactly one: stop the session, start a new one. It is the
@@ -896,7 +936,7 @@ def requires_checkpoint_bead(role: str, checkpoint_bead: str) -> bool:
 # prompt, whose only problem is that its conversation is too long.
 #
 # It also had a cost nobody had named: `kill_session` DETACHES EVERY ATTACHED
-# CLIENT. A cycle therefore ejected the human watching it. Stiwi, verbatim:
+# CLIENT. A cycle therefore ejected the human watching it. The operator, verbatim:
 # "it kicked me out of claude code and i had to reattach". Two of the three
 # mechanisms below fix that outright, because neither destroys the session.
 #

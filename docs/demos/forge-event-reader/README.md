@@ -1,6 +1,6 @@
 # Forge event reader before and after
 
-This is an offline library demonstration. The same synthetic Forgejo responses
+This is an offline library demonstration. The same synthetic self-hosted forge responses
 are evaluated by base `a2afbdf4660908757245f349b826d5707c6e22f9` and the candidate
 reader in this checkout. No forge, tracker, credential or installed service is
 accessed.

@@ -45,6 +45,7 @@ def test_unchanged_digest_log_suppressed_hourly_but_change_logs_now(tmp_path, mo
         clock[0]=1000+offset
         assert sweep()==[]
     assert len(logs)==1
+    assert "directive links UNKNOWN" in logs[0]
     assert not pushes, "P1 mismatches must not be reintroduced as pages"
     clock[0]=4600
     sweep()

@@ -104,6 +104,9 @@ def test_codex_remote_control_is_explicit_and_attaches_to_managed_daemon(tmp_pat
         "XDG_DATA_HOME", Path.home() / ".local" / "share")) / "shantytown" / "codex" / "packages" / "app-server-daemon"
     if __import__("sys").platform.startswith("linux"):
         assert f"-m shantytown.codex_packages --home {daemon_home} --durable {durable}" in launch
+        # The daemon, not the TUI, talks to OpenAI: its launch must carry the
+        # role's standalone release so a TUI-only upgrade cannot pass as one.
+        assert f"--durable {durable} --standalone {cfg.parent / 'packages' / 'standalone'}" in launch
         assert launch.index("codex remote-control stop") < launch.index("-m shantytown.codex_packages")
         assert launch.index("-m shantytown.codex_packages") < launch.index("-m shantytown.codex_ready")
         assert "--migrate-stopped" in launch
@@ -294,12 +297,76 @@ def test_codex_remote_control_repairs_stale_current_pointer(tmp_path, stale_targ
     assert current.readlink() == expected
     assert (current / "codex").is_file()
     assert "codex remote-control start" in launch
-    assert f"ln -sfn {expected} {current}" in launch
+    assert harness_mod.codex_current_link_setup(str(expected), current) in launch
     daemon_standalone = (Path(os.environ.get("XDG_RUNTIME_DIR", Path.home() / ".cache")) /
                          "shantytown/codex/ellie/packages/standalone")
     assert f"ln -sfn {standalone / 'releases'} {daemon_standalone / 'releases'}" in launch
-    assert f"ln -sfn {expected} {daemon_standalone / 'current'}" in launch
+    assert harness_mod.codex_current_link_setup(str(expected), daemon_standalone / 'current') in launch
     assert f"{cfg.parent / 'packages'} {daemon_standalone.parent}" not in launch
+
+
+@pytest.fixture
+def short_codex_runtime():
+    import tempfile
+    # Unix sockets have a 107-byte path limit, even in the guarded test root.
+    with tempfile.TemporaryDirectory(prefix="wc-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+def test_codex_launch_preserves_identical_current_links(tmp_path, monkeypatch, short_codex_runtime):
+    """Execute both launch-emitted pointer commands without starting a daemon."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(short_codex_runtime))
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text('[env]\nSHANTY_REMOTE_CONTROL = "true"\n')
+    cfg = root / "settings/codex/worker/config.toml"
+    standalone = cfg.parent / "packages/standalone"
+    target = "releases/0.161.0-test"
+    binary = standalone / target / "codex"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("")
+    role_current = standalone / "current"
+    role_current.symlink_to(target)
+    daemon_current = short_codex_runtime / "shantytown/codex/fixture/packages/standalone/current"
+    daemon_current.parent.mkdir(parents=True)
+    daemon_current.symlink_to(target)
+    links = (role_current, daemon_current)
+    metadata = lambda p: (p.lstat().st_ino, p.lstat().st_mtime_ns, p.lstat().st_ctime_ns)
+    before = [metadata(p) for p in links]
+    launch = CODEX.launch(Agent(name="fixture", role="worker"), str(cfg), root=root)
+    for link in links:
+        command = harness_mod.codex_current_link_setup(target, link)
+        assert command in launch
+        subprocess.run(["sh", "-c", command], check=True)
+    assert [metadata(p) for p in links] == before
+    assert [os.readlink(p) for p in links] == [target, target]
+
+
+@pytest.mark.parametrize("old_target", [None, "releases/old", "/missing/absolute"])
+def test_codex_current_link_replacement_is_atomic(tmp_path, monkeypatch, old_target):
+    import shlex
+    current = tmp_path / "current with spaces"
+    if old_target is not None:
+        current.symlink_to(old_target)
+    target = "releases/new with 'quotes'"
+    argv = shlex.split(harness_mod.codex_current_link_setup(target, current))
+    replace = os.replace
+    observed = []
+
+    def checked_replace(source, destination):
+        assert destination == current
+        assert os.readlink(source) == target
+        if old_target is not None:
+            assert os.readlink(current) == old_target
+        observed.append(source)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", checked_replace)
+    monkeypatch.setattr("sys.argv", argv[2:])
+    exec(compile(argv[2], "<launch-current-link>", "exec"), {})
+    assert len(observed) == 1
+    assert os.readlink(current) == target
+    assert list(tmp_path.iterdir()) == [current]
 
 
 def test_codex_path_shim_survives_card_runtime_cleanup(tmp_path):
@@ -1386,7 +1453,7 @@ def _render_mcp(monkeypatch, value, existing=None):
 
 
 def test_a_named_server_is_pre_approved(monkeypatch):
-    d = _render_mcp(monkeypatch, "homelab bobbin forgejo agent")
+    d = _render_mcp(monkeypatch, "homelab bobbin example_forge agent")
     assert d["mcp_servers"]["homelab"]["default_tools_approval_mode"] == "approve"
 
 
@@ -1404,7 +1471,7 @@ def test_an_unnamed_server_is_left_alone(monkeypatch):
     """playwright drives a real browser and is deliberately not on the fleet's
     list; the narrowing has to be visible in the rendered file, not just in the
     deployment's intent."""
-    pw = _render_mcp(monkeypatch, "homelab bobbin forgejo agent")["mcp_servers"]["playwright"]
+    pw = _render_mcp(monkeypatch, "homelab bobbin example_forge agent")["mcp_servers"]["playwright"]
     assert "default_tools_approval_mode" not in pw
 
 
@@ -1421,7 +1488,7 @@ def test_unset_emits_nothing_and_changes_nothing(monkeypatch):
 
 
 def test_commas_and_spaces_both_separate(monkeypatch):
-    d = _render_mcp(monkeypatch, "homelab,bobbin, forgejo")
+    d = _render_mcp(monkeypatch, "homelab,bobbin, example_forge")
     assert d["mcp_servers"]["homelab"]["default_tools_approval_mode"] == "approve"
 
 
@@ -1456,7 +1523,7 @@ args = ["-y", "playwright-mcp"]
 def test_dropping_a_server_from_the_list_REVOKES_its_approval(monkeypatch):
     """The narrowing case. Re-emitting with homelab absent must remove the key
     it was previously granted, or the setting is a one-way latch."""
-    d = _render_mcp(monkeypatch, "bobbin forgejo", existing=_MCP_ALREADY_APPROVED)
+    d = _render_mcp(monkeypatch, "bobbin example_forge", existing=_MCP_ALREADY_APPROVED)
     assert "default_tools_approval_mode" not in d["mcp_servers"]["homelab"]
 
 

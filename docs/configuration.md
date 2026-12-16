@@ -32,6 +32,14 @@ ssh  = "me@laptop.example"     # `st inbox <agent>` relays here when the agent l
 root = "/opt/st/.shanty"
 ```
 
+Remote admission holds expire after 120 seconds, or earlier when the launcher's
+stdin closes. Set `[host] admission_hold_seconds` to a positive integer number of
+seconds to change this census-to-launch budget. SSH keepalives detect broken
+connections; the caller checks the helper and its deadline before creating a
+session and before starting the runtime, refusing with “admission lost” if the
+hold has ended. The owner's local governor census reports an active lock past
+its recorded bound (or an unknown hold age). Local admission locking is unchanged.
+
 An escalation poller can declare `[escalation_poller] carrier_enabled = true`
 to opt into carrier records. This field defaults to `false`, accepts only a TOML
 boolean, and has no environment override. The producer must read this root's
@@ -40,8 +48,16 @@ configuration; schema support alone does not activate a producer.
 Those are the tables most deployments touch. The parser accepts these others, and each is
 explained in the place named here:
 
+For repositories with committed skill generators,
+`[ephemeral.repo_limits."owner/repository"] writable_tracked = [".agents/skills/"]`
+opts attended Codex source jobs into writes to existing committed skill files.
+The default is empty; new files and other agent configuration remain protected.
+See [tracked skill generator output](ephemeral-agents.md#tracked-skill-generator-output)
+for the restrictions.
+
 | table | what it controls | explained in |
 |---|---|---|
+| `[triage]` | Set `recipient_role = "planner"` to send new-seed batches and unranked reminders to the first matching registry card. Use a built-in role or declare a custom role under `[roles.planner]`; a card in that tree position wins, otherwise the first card that stacks the role in its `roles` set (so a lead can take it without losing its lead position). Remove the key to restore `administrator`. Missing or unreachable recipients leave delivery pending without forwarding to the administrator. | [Ranking action lists](cli-supervision.md#ranking-action-lists) |
 | `[fleet]`, `[modes.<name>]`, `[admin_wake_budget]` | stand-down, load limits, named crew sets, administrator wake limits | the [example file](shantytown.toml.example) |
 | `[governor]` and its tiers, `[session_budget]` | holds on provider usage, per-session ceilings | the example file |
 | `[harness]`, `[model]` | which agent program and model a card runs | the example file, [Harnesses](harnesses.md) |
@@ -50,9 +66,10 @@ explained in the place named here:
 | `[accounts.<name>]` | named provider accounts | [Named accounts](#named-accounts) below |
 | `[jobs]` | where declared jobs live | [Scheduled jobs](#scheduled-jobs-jobs) below, [Jobs](jobs.md) |
 | `[ephemeral]` | limits on one-job agents | the example file, [Ephemeral agents](ephemeral-agents.md) |
-| `[inbox]` | where durable messages are stored | the example file, [Message graph](message-graph.md) |
+| `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
+| `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
 | `[keep_current]` | the fetch deadline `st agent cycle` allows for each work tree | [The CLI](cli.md) |
 | `[cycle_advice]` | keep-or-cycle advice at a handoff | the example file, [Cycle advice](cycle-advice.md) |
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
@@ -96,6 +113,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_CREW_COUNT_TTL` | seconds `st crew --count` reuses its last successful `busy/total` answer (cached under the store's `.shanty/cache/crew-count`). Its only consumer is a status bar, and each fresh answer is a crew-wide plate read. `0` disables the cache; an UNKNOWN answer is never cached. | `300` |
 | `SHANTY_MODEL` | Launch-generated provenance: exact resolved card/role/fleet model carried to client and tools; absent selection clears inherited metadata. Configure selection through cards or `[model]`, not this carrier. | resolved model; else unset |
 | `SHANTY_AGENT` | who you are, so `st anchor` needs no argument | — |
+| `SHANTY_TASK` | Launch-generated request attribution, mirrored to `QUIPU_TASK` for stack clients. Ephemeral jobs use `eph-<kind>-<item>`; crew panes use their card role. | generated at launch |
 | `SHANTY_TEND_SWEEP_BUDGET_S` | seconds a `st fleet tend` pass may spend on the BEST-EFFORT sweeps that follow respawn (aegis-qwadc). Spending it SKIPS the next sweep; it never interrupts one in flight, because a wall-clock kill lands mid-write. Respawn runs before any of them and is never shed. Raise it on a deployment with slow notifiers; a recurring deferral is a slow store, not failing supervision. | `120` |
 | `SHANTY_CYCLE_REFUSED_RETRY_S` | legacy refusal backoff interval, retained for compatibility; tend now archives and withdraws refused requests within one tick instead of retrying them. A new request is required. | `1800` |
 | `SHANTY_HOSTMEM_FLOOR_GIB` | a ONE-RUN override of `[hostmem] floor_gib`, the physical admission floor (aegis-do672). `0` disables the brake for this invocation. It exists because the alternative an operator reaches for under a brake they need to get past is commenting out the table — which disarms it for everyone and stays disarmed. | the `[hostmem]` table |
@@ -104,7 +122,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_PANE_HIGH_GIB` | `MemoryHigh` on the same scope — the THROTTLE line, where a pane is slowed rather than killed. Defaults to the same value as `SHANTY_PANE_MAX_GIB`, i.e. no throttle band, because a band is only useful when you have measured where the workload actually sits. A value above `MAX` is clamped to it rather than refused: a throttle that can never fire before the kill is meaningless, and a misconfigured pair should still get a working ceiling. | `SHANTY_PANE_MAX_GIB` |
 | `SHANTY_PANE_SWAP_MAX` | `MemorySwapMax` on the scope. `0` — no swap — is deliberate and is a HYPOTHESIS, not a settled default: a capped scope with swap to thrash into grinds against its limit and raises pressure on the whole user slice, which is how a correctly-capped pane still got a bystander killed. With no swap it is killed promptly instead. On a host carrying resident swap use that trades a short hard failure for a long soft one, so raise it if panes start dying that used to survive. | `0` |
 | `SHANTY_REGISTRY` | default identity registry: `files` (generated cards), `quipu` (graph), or `toml` (hand-authored crew configuration). Explicit `--registry` wins; otherwise `[env]` in `<root>/shantytown.toml` takes precedence over the ambient environment. Invalid declared values refuse instead of silently selecting files. This setting does not change the tracker backend. | `files` |
-| `SHANTY_BACKEND` | the deployment's default tracker backend (`files`\|`beads`\|`br`\|`seeds`\|`forgejo`) when `--backend` is not given. Set it ONCE (under `[env]` in `<root>/shantytown.toml`, or the env) on a fleet whose plates live in a shared tracker and every plain `st anchor`/`st crew` call — including the status-bar segment and the session picker, which by design pass no flags — resolves the real tracker instead of rendering an empty files plate. An unrecognized value refuses; it never silently means files. Explicit `--backend` always wins. | per-command (`files`; `inbox -d` → `beads`) |
+| `SHANTY_BACKEND` | the deployment's default tracker backend (`files`, `beads`, `br`, `seeds`, or the self-hosted forge adapter; see [adapter selectors](migration/provider-neutral-config.md#adapter-identifiers)) when `--backend` is not given. Set it ONCE (under `[env]` in `<root>/shantytown.toml`, or the env) on a fleet whose plates live in a shared tracker and every plain `st anchor`/`st crew` call — including the status-bar segment and the session picker, which by design pass no flags — resolves the real tracker instead of rendering an empty files plate. An unrecognized value refuses; it never silently means files. Explicit `--backend` always wins. | per-command (`files`; `inbox -d` → `beads`) |
 | `SHANTY_BEADS_REPO` | the bead store directory for `--backend beads` when `--repo` is not given (bd's `-C`). Same one-time deployment setting as `SHANTY_BACKEND`; explicit `--repo` wins, and unset falls back to the `.beads` walk-up. | the `.beads` walk-up |
 | `SHANTY_BR_REPO` | the SQLite+JSONL store directory for `--backend br` when `--repo` is not given. Explicit `--repo` wins; when unset, the beads repo setting and then the `.beads` walk-up remain compatible migration fallbacks. | migration fallback |
 | `SHANTY_CREATE_JEV_COMMAND` | quoted argv for Camayoc's Jev MCP server, used by agent-only create duplicate advisories; missing configuration produces a visible skip | — |
@@ -146,6 +164,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_GRAPH_CONTEXT` | how hard `st go` and `st agent cycle` insist on graph context: `advise` (default) warns and RECORDS the gap, `require` refuses a dispatch that names neither a `--quipu-node` nor a `--no-graph-context` reason. Advise is the default because this landed on a fleet whose scripts and crons already call `st go`, and a flag that refuses every existing caller the day it ships is a fleet-stopping change dressed as a measurement — so the ledger measures the habit first and the flip is one line once the callers carry it. Independent of the mode: a node the graph positively does NOT hold is refused either way (a wrong claim, not an absent one), while a graph that cannot be reached never refuses. Read the numbers with `st agent stats --graph`. | `advise` |
 | `SHANTY_ENTITY_LINK` | the graph-node SUGGESTION for work that names none (aegis-4hhqoe.12): `write` (default) suggests and records the link as an inferred, quarantined `aegis:about`; `suggest` only prints it; `off` asks nothing. When `st go` names no `--quipu-node`, and when a resume brief carries no node, st runs camayoc `scripts/entity_link.py` (quipu `/search`, then one Jev choice with none-of-these) and SHOWS the result as a suggestion. It is never added to the dispatch's nodes: citing it with `--quipu-node` is the agent's act, and `st agent stats --graph` reads that act as accepted/rejected, the live precision. Any failure (no camayoc at `CAMAYOC_SOURCE`, default `~/.local/share/camayoc-src/camayoc`, no Jev key, a timeout) is "no suggestion" and never blocks a dispatch. | `write` |
 | `SHANTY_JOB_RUNS` | whether each ephemeral job is one Shuttle workflow run (aegis-za4f.19.1): `shuttle` (default) starts a run at spawn, claims it on delivery and ends it on the report, signing with the administrator's EXISTING registered key (`--require-existing-keys`; no per-job key); `none` records no run. A host with no `shuttle` on PATH records why on the ledger's `shuttle_run` and the job still runs. See docs/ephemeral-agents.md. | `shuttle` |
+| `SHANTY_RECORD_JOB_RUNS` | Off by default. Set to `1` on the finishing controller to [publish finished Shuttle runs](finished-job-runs.md) through Camayoc. Requires access to the signed run ledger and a `cy record workflow-run` version that accepts the jobs pack’s `st:` AgentTypes. An unconfirmed write logs a warning and job teardown continues. | unset |
 | `SHANTY_STALL_MIN` | minutes an idle worker may hold an in_progress item with zero pane/item/shell change before tend acts on the neglected anchor. At this threshold tend NUDGES the agent itself to close-or-release it (self-heal); the coordinator is only escalated to if that goes unanswered. Default 15 — ~30 consecutive unchanged 30s passes: far above prompt-render lag, far below the measured hours-long parked failure. The same threshold applies to LEADS: a lead idle on an in_progress item while holding ready work, unchanged for this long and not waiting on a live ephemeral job it spawned, raises one notice per stall episode to the administrator (aegis-0dh5). Ready items are counted after the same governor admission the haul applies, and decision/blocked-labelled anchors are excluded, so a lead whose held work is all parked raises nothing; neither does a lead stall with no ready work. Separately, every stop-time haul wake (worker or lead) now leads with `you hold N ready item(s): <ids>`, where N includes the item that stop claims. | `15` |
 | `SHANTY_STALL_ESCALATE_MIN` | minutes a still-frozen anchor waits AFTER the self-heal nudge before tend escalates it to the coordinator (aegis-es1tt). Default = `SHANTY_STALL_MIN`: the agent gets the same grace to act on the nudge that it got to be noticed. Any progress in the window re-arms the episode, so an agent that acts is never escalated; a decision/blocked-labelled anchor is never nudged or escalated at all. | `SHANTY_STALL_MIN` |
 | `SHANTY_GOVERNOR_WAKE` | **set by `st`, not by you** — the window name (`five_hour`\|`seven_day`) on the tend pass a governor reset-wake timer started. tend prints it when a tier is released, so the log says whether the crew came back via the one-shot wake or via the ordinary five-minute pass. Setting it by hand only mislabels a line; it changes no decision, because the timer never decides anything — it schedules a READING, and the reading releases the tier. Unset = an ordinary pass. | unset |
@@ -193,9 +212,17 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_SELF_CYCLE_SERVE` | `0`/`off`/`false`/`no` stops `st agent cycle --self` from starting its detached single-agent waiter (aegis-oj2z7m), leaving the request to `st fleet tend`. The waiter performs the request at the agent's next idle turn and gives up after 20 minutes. | on |
 | `SHANTY_CHECKPOINT_JEV_COMMAND` | installed Jev MCP server command for checkpoint-only handoff quality advice before cycling. Five-second judge deadline; one rewrite opportunity per launch below measured cycle depth; unknown or saturated depth proceeds. Usually set in `[env]`. | `SHANTY_CREATE_JEV_COMMAND`, otherwise UNKNOWN advice |
 | `SHANTY_ESCALATE_COMMAND` | the human-escalation command `st fleet watch` runs when a peer administrator stays down past `--escalate-after` or a repair fails (aegis-az0a40). Invoked as `<command> -s <severity> "<description>"`; its exit code is the verdict (0 paged, 1 fallback attempted, 2 nobody paged). Usually set in `[env]`. Unset = the watch alerts and repairs but says `escalation NOT CONFIGURED` and pages nobody. | — |
+| `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
-| `SHANTY_FORGEJO_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend forgejo` (issues as work items; pair with `SHANTY_FORGEJO_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
-| `SHANTY_FORGEJO_TOKEN` | API token for `--backend forgejo` (issue read/write on the repo) | — |
+| `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
+| `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
+| `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
+| `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
+| `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
+| `SHANTY_FORGE_TOKEN_FILE` | API token in a readable 0600 regular file. For Forgejo spawn reads, a jobs declaration with `deliver = "file"` supplies a private file for each request and uses the forge URL from deployment `[env]`. This also covers queue drains. Otherwise `SHANTY_FORGE_TOKEN` takes precedence. | unset |
+| `SHANTY_SECRET_COMMAND` | Secret resolver command template containing `{reference}`; no shell is used. | unset |
+| `SHANTY_FORGE_AUTH_ERROR` | Internal job-launch failure marker; self-hosted forge readers refuse the PR step when reference resolution failed. | unset |
 | `SHANTY_REACTOR_URL` | reactor, if you use it as an event source | `http://localhost:8075` |
 | `SHANTY_CANONICAL_SOURCE` | the checkout a fleet deploy must be built from, for `st ops doctor`'s self-check. Unset and not in a git checkout → the check is `CANNOT_TELL`, never OK. | the MAIN working tree of the running package's checkout (a linked worktree resolves to its primary, never itself) |
 
@@ -205,6 +232,41 @@ error, it just stops new facts from joining the old ones.
 CLI graph clients refuse before sending a request when the namespace is missing
 or is the documentation example. Local commands still work without a namespace.
 Library clients outside a CLI invocation retain the warned example fallback.
+
+Operator prompt capture defaults to administrators. Set `operator_capture = true`
+under `[agents.<name>]` to capture prompts typed into another agent’s pane, or
+`false` to disable capture for an administrator. Explicit values override the role
+default. Claude and Codex launches materialize per-agent settings from the local
+store configuration, including on peer hosts; configure the receiving store and
+relaunch the pane after changing this setting. Prompts spool locally before the
+existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
+
+## Gate backstop recipients (`[escalation]`)
+
+The gate backstop sends stalled-gate notices and a Steve ask that has not been
+started to the administrator. The administrator is the one crew card whose role
+is `administrator`. On a host whose `[host] name` is set, only that host's cards
+and cards with no host count. If two cards hold the role, the backstop refuses:
+it delivers nothing, logs the error naming both, and keeps its ledger.
+`st work defer` refuses its administrator-reason path the same way.
+
+An ask still not started after the administrator's notice goes to a second
+recipient, `[escalation] human_proxy`:
+
+```toml
+[escalation]
+human_proxy = "agent-name"   # one agent name
+```
+
+- Key absent from a config that loads: there is no second hop. The ask stays with
+  the administrator, and every use logs `[escalation] human_proxy is not configured;
+  the second hop is skipped`. There is no built-in recipient name.
+- Config that does not load (for example `human_proxy = 42`): the second hop is
+  refused, nothing is delivered and the ledger does not advance.
+
+**Upgrade order:** install the st release that knows this key first, then add the
+key. An older st refuses unknown top-level keys, so adding the key earlier
+breaks its config load.
 
 ## Scheduled jobs (`[jobs]`)
 
@@ -245,7 +307,7 @@ provider model or carry the previous provider's explicit model across.
 [accounts.primary]
 harness = "claude"
 model = "operator-selected-model"
-credential_ref = "infisical:PRIMARY_NATIVE_AUTH"
+credential_ref = "secret:PRIMARY_NATIVE_AUTH"
 default = true
 [accounts.primary.governor]
 source = "textfile"
@@ -295,9 +357,12 @@ stop an agent in that account before relaunching. `--despite-hold` overrides onl
 the gaming/quiet-time hold. It does not override account capacity, FULL STOP,
 a frozen account or unknown fleet admission. No spend override is provided.
 
-Credential references support `infisical:KEY`, `env:VARIABLE`, and an absolute
-`file:` path. Infisical must be installed and authenticated by the operator; its
-output is captured and never logged. Infisical/environment values contain the
+Credential references support `secret:KEY`, `env:VARIABLE`, and an absolute
+`file:` path. Configure `[env] SHANTY_SECRET_COMMAND` as a command template,
+for example `"example-secret get {reference}"`. It is split into arguments without
+a shell; each `{reference}` is replaced by the reference key. An absent command
+or missing placeholder refuses resolution. Output is captured and never logged.
+Secret/environment values contain the
 harness's native credential JSON object. They bootstrap a private profile once,
 then preserve native refreshes. To rotate the reference, change its key or path;
 the profile identity includes the reference. A file reference links to the
@@ -325,7 +390,12 @@ establish that a real subscription or its native refresh works.
 (default 50% when context monitoring is declared);
 `context_window` supplies capacity when the transcript does not report it. Role
 and agent overrides use the existing `context_by_role` and `context_by_agent`
-tables. A threshold crossing produces a visible hook instruction to checkpoint
+tables. `[session_budget.context_by_harness.<harness>]` declares only a
+`context_window` for every agent whose card resolves to that harness (card, role,
+fleet default, as launched), including agents named at launch. For capacity, a
+window declared in the agent's or role's own table wins, then the harness window,
+then the fleet `context_window`; thresholds still come from fleet, role and agent.
+A threshold crossing produces a visible hook instruction to checkpoint
 and request `st agent cycle --self --checkpoint-file <notes-file>`.
 `context_hard_pct` sets a separate handoff line (default 75%, configurable above
 the target and at most 80%). At that line every Stop instructs handoff before
@@ -392,7 +462,138 @@ absolute `review_enqueue_command` when enabled. See [attended review reports
 and enqueue](attended-review-enqueue.md) for enrollment, the ordinary native
 adapter, refusal behavior and the separate protected-job policy contract.
 
+### Deployment credential names
+
+Credential launch helpers use the installed Python package even when the pane
+starts in a checkout containing an older copy of shantytown. The target checkout
+does not supply the credential introducer's modules.
+
+Use `[ephemeral] forge_token_ref` and `[env] SHANTY_FORGE_URL`,
+`SHANTY_FORGE_HOST_ALIASES`, `SHANTY_FORGE_TOKEN`, `SHANTY_FORGE_TOKEN_FILE`,
+and `SHANTY_FORGE_AUTH_ERROR`. The previous provider-specific names and secret
+reference scheme remain read aliases for one release and log a one-line
+deprecation naming their replacement. Neutral names take precedence.
+Self-hosted forge lifecycle reads use the same neutral URL setting and alias resolver.
+Declare SSH/web host aliases explicitly in st configuration, for example:
+
+```toml
+[env]
+SHANTY_FORGE_URL = "https://api.example"
+SHANTY_FORGE_HOST_ALIASES = "git.example,ssh.example"
+```
+
+Declare `[env] SHANTY_FORGE_LOG_READER` as an absolute executable path to enable
+Forgejo `ci-log` reads. The controller invokes `[reader, "owner/repo", "task_id"]`
+without a shell, after binding the task and run to the fresh job PR head.
+Exit 0 means the complete log is on stdout; nonzero means unavailable or not yet
+flushed (UNKNOWN). Stderr is discarded. Execution is limited to 15 seconds and
+1 MiB of stdout; exceeding either bound refuses with UNKNOWN. The reader runs
+in the controller, never in the job. Forgejo `ci-run` returns bound run metadata
+and task IDs for subsequent `ci-log` reads. Its `complete` flag is true only
+when the task collection was exhausted without growth during the scan. Bounded
+scans with matching tasks return `complete: false`; zero matches at the page
+bound refuse as UNKNOWN. New dispatches may shift page offsets; repeated task
+IDs are skipped, while decreasing totals and malformed pages refuse. Main-red Forgejo reads stay refused.
+
+Task publication preflight accepts the configured API hostname and these exact
+aliases as one Forgejo identity. Hostnames are case-insensitive; list no schemes,
+ports or wildcards (a web remote may still include its port). Owner and repository
+must still match exactly. Undeclared hosts refuse, and GitHub verification is
+unchanged. API requests and credentials always stay on `SHANTY_FORGE_URL`.
+`[ephemeral.forge_by_repo]` maps quoted `"owner/name"` keys to `"github"` or
+`"forgejo"` for review, triage and task PR jobs. Unknown kinds and checkout
+mismatches refuse before launch. Forgejo metadata, publication leases and
+publication rechecks use the configured API URL and credentials. In-repository
+Forgejo heads establish internal ownership; GitHub retains its author-association
+check. Drafts and holds still refuse triage. Without a mapping, dispatch uses the
+checkout origin, or probes the configured self-hosted API when no checkout exists;
+only a confirmed repository 404 permits fallback to GitHub.
+
+See the [provider-neutral configuration migration](migration/provider-neutral-config.md)
+for the deprecated spellings and upgrade steps.
+
+`[env] SHANTY_ONTO_NS` supplies the exact instance ontology base, including its
+final slash or hash. Gate verdicts, recruitment and compatibility readers use
+that same base. The default is `http://shantytown.example/ontology/` on these paths.
+`[env] SHANTY_DARK_AGENTS` supplies excluded agent names separated by spaces or
+commas; the default excludes nobody. Declare deployment exclusions explicitly.
+
+### Foreground protection on an offload peer
+
+Set `[ephemeral] foreground_signal` to an absolute local heartbeat path only
+on a [shared offload host](multi-host.md#single-job-offload-peer). This requires
+`max_agents = 1` (or `0` to disable launches). Runtime pool overrides cannot
+raise this limit. Other peers retain normal pool sizing and launch behavior.
+
+### Agent names
+
+`[ephemeral] names` is an optional ordered list of unique names matching
+`[a-z][a-z0-9]{1,15}` (2–16 lowercase letters or digits, starting with a letter).
+An omitted or empty list keeps the default six-digit random hex token.
+For example:
+
+```toml
+[ephemeral]
+names = ["rex", "raptor", "trike", "brachio", "dilo", "galli", "compy",
+         "para", "stego", "ptera", "spino", "pachy", "ankylo", "cory",
+         "cerato", "mamen", "edmo", "apato"]
+```
+
+A task takes `eph-task-rex`, then `eph-task-raptor`, in list order. Once all
+base names are taken, allocation tries the list with `-2`, then `-3`, and so on.
+Each job kind allocates independently. Every existing ledger filename reserves
+its identity, including completed and unreadable records, until retention removes
+it. Allocation and the ledger write share the existing spawn admission lock.
+The full `eph-<job>-<name>` identity remains in panes, inbox senders and comments.
+Explicit controller-bound identities retain their assigned names.
+
 ### Release bot authors
+
+`[ephemeral] forge_token_ref` optionally names a credential reference such as
+`secret:EXAMPLE_TOKEN`, `env:EXAMPLE_TOKEN` or `file:/example/token`.
+Literal credential values are rejected. Self-hosted forge jobs resolve the reference at
+launch through the account credential resolver into that job's process environment.
+Tmux launches resolve under the controller identity before isolation, then pass
+the credential through `execve` environment only. The isolated job need not read
+the controller's job record, configuration or credential helper.
+GitHub jobs and ordinary crew launches receive no projected credential. Resolution
+failure leaves the coding job running, but refuses self-hosted forge PR API operations with
+a non-secret error. Missing or unreadable job records and credential-helper startup
+failures also leave the coding command running; inherited job credentials are
+removed before resolution. The interactive launch shell retains job control so
+tmux sees the agent as the foreground program, including account preparation
+commands. Protected UID launches resolve as the admitted controller,
+using its private secret-manager configuration, never as root. Environment references
+must be available to the resolver; protected launches use a minimal environment.
+Codex ephemeral launches disable shell snapshots to prevent environment capture.
+Any job token is readable by the job: pair it with branch protection so it can open
+PRs without pushing the default branch. Configure and verify that protection before
+enabling the reference.
+
+`[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
+branch after their first committed focused validation passes, preserve unfinished
+source as that pushed branch at every ending, and resume the most recent pushed
+branch or published PR for the same item and repository. Unfinished work never
+opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
+selection. Publication refusals retain their gates and local work is kept.
+
+`[ephemeral] recruit` defaults to `true`: the pool fills its own
+free slots from ranked ready work: a job ending, a slot releasing, a queue drain
+that ends with room, or `st agent spawn --recruit` queues one `task` ticket per
+free slot, and the normal drain launches them. Picks follow directive-linked
+work, then `[fleet] focus_epics`, then lanes Now, Next, unlaned and Later, in
+rank order within each. Held, blocked, parked, decision-gated and assigned items,
+items a job or ticket already holds, items with an open PR whose head names them,
+and items with no single `repo:owner/name` label are skipped. Claude takes the
+work while its governor admits; Codex takes P0 and P1 work when Claude is
+refused. Set `recruit = false` in `[ephemeral]` to switch recruitment off.
+In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
+Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
+The same table accepts `reserve`, a nonnegative number of slots withheld from
+automatic task recruitment for reviews (default 0). At or above the effective
+pool size it stops new automatic task recruitment.
+Explicit launches and existing tickets are unaffected. See
+[Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
 `["github-actions[bot]", "release-please[bot]", "release-plz[bot]"]`. It accepts
@@ -401,3 +602,202 @@ at most 16 entries, each matching the full pattern `[\w-]+\[bot\]` (a literal
 configuration. An empty list disables the release-author exception. These
 identities still require the same-repository release branch and version-only
 content checks described in [Ephemeral agents](ephemeral-agents.md).
+
+
+### Public publication text policy
+
+Before publishing to a proven public GitHub or Forgejo target, job-authored PR titles, bodies and
+branch commit messages and added hunks are checked from the unique merge base.
+First-parent traversal excludes merge commits and imported history; inherited
+content is not scanned. Git's binary file summaries are skipped; binary assets
+are not forced through text decoding. An unreadable delta refuses with
+`delta-unreadable`. Repairs to existing PRs check new commits
+and report pre-existing title/body hits as `WARNING` entries in the publication
+record, with class and field only. Existing metadata is not rewritten. Target visibility is read live; unreadable visibility
+refuses publication before a first branch push or PR mutation. Forgejo visibility
+requires matching repository identity and explicit private/internal booleans;
+conflicting visibility refuses. A Forgejo repository is internal unless
+`publication.public_forgejo_repos` names it: a forge on a LAN host reports
+`private = false` for repositories only the estate can reach, so that flag
+alone does not prove world visibility. GitHub visibility is read as reported.
+Private and internal repositories skip every configured denylist class, whatever
+its name, because those classes name estate-internal detail, and they skip the
+bare tracker-item proof and the opaque digest check: an operational digest is
+private detail only when the world can read it. Generic private-key and token
+checks still apply on every target. Public repositories enforce every class.
+
+Added hunks admit 64-hex release checksums in `sha256`, `checksum` or
+`*_sha256` fields when an `artifact`, `file`, `url`, `tag`, `ref` or `version`
+field (or a release URL) occurs on the same or immediately adjacent line in
+that hunk. Fields ending in `_sha256`, `_sha` or `_digest` need no nearby
+artifact evidence, unless the field name contains `token`, `secret`, `key`,
+`password`, `credential` or `auth`. Content-addressed IRIs also admit a digest
+immediately after `-`, `:` or `/`: angle-bracketed IRIs with a scheme, URNs
+and HTTP(S) URLs must contain no whitespace. Bare digests and credential
+fields remain refused. This exception applies only to the built-in digest class;
+configured denylist patterns and PR metadata checks remain enforced.
+
+Configure deployment-specific names in `.shanty/shantytown.toml`:
+
+```toml
+[publication]
+# Optional: prove bare mixed letter/digit four-character tokens with exact tracker reads.
+item_prefix = "example-"
+# Optional: Forgejo repositories (owner/name) that are world-public.
+public_forgejo_repos = ["example/project"]
+
+[publication.denylist]
+item-id = '\bexample-[a-z0-9]+(?:\.[a-z0-9]+)*\b'
+internal-host = '\b[a-z0-9.-]+\.example\.test\b'
+internal-path = '/example/private(?:/|\b)'
+```
+
+The denylist maps class names (lowercase letters, digits and hyphens, starting
+with a letter) to Python regular expressions. Patterns are case sensitive unless
+they include `(?i)`. Configure child identifier shapes as needed. An optional
+`item_prefix` enables exact tracker proof for bare four-character candidates;
+unreadable proof refuses publication and lookups are cached per attempt.
+Hyphenated words and paths such as `fixtures/named-sprites.pxl` are not bare
+item candidates. Full identifiers are matched by configured prefix patterns.
+
+Without a denylist or item prefix, only the built-in generic 64-hex digest check
+runs. Short commit SHAs remain allowed. Deployment names have no built-in defaults.
+In added `.github/workflows/*.yml` and `*.yaml` content, a 64-hex value assigned
+to a variable containing `SHA256`, or passed by `echo` to `sha256sum -c` or
+`--check`, is treated as a public checksum. Other digests, including ones in
+comments or PR metadata, still refuse. Configured denylist patterns still apply
+to checksum lines. In added source content, standalone `--sha256 HEX` lines
+(optionally ending in a continuation backslash) and
+`printf '%s  %s\n' HEX "path" | sha256sum --check` (optionally with `--status`)
+also admit the checksum. A standalone Rust `assert_eq!` comparing
+`format!("{:x}", Sha256::digest(...))` with an expected checksum string admits
+that literal when the complete assertion is in the same added hunk. A change
+to only a quoted checksum line (optionally followed by a comma) is also admitted
+when its exact position in the committed post-image is the expected argument
+of that complete assertion. Unreadable post-images grant no exception. These
+exceptions do not apply to commit messages or PR metadata; other assignments,
+prose, comments and configured denylist matches still refuse.
+Added lines in a file under a directory named `tests` (at any depth, such as
+`tests/vectors.json` or `crates/core/tests/vectors.rs`) may carry 64-hex values,
+so shared SHA-256 test vectors can publish. The same value in any other file, a
+commit message or PR metadata still refuses, and credential, private-key and
+configured denylist classes still apply under `tests`.
+In an added file named `Cargo.lock` (in any directory), a line that is exactly
+`checksum = "<64 lowercase hex>"` is admitted, so dependency changes can publish.
+Any other line shape in `Cargo.lock`, the same line in any other file, a commit
+message or PR metadata still refuses, and credential, private-key and configured
+denylist classes still apply to `Cargo.lock`.
+Added `docs/compatibility/legacy-name-contracts.json` entries can carry reproducible
+SHA-256 line hashes. The committed document must have exactly `version: 1` and
+`files`, whose relative paths contain `reason` and `lines` hash/count mappings.
+Each hash and positive occurrence count is recomputed from that commit's source
+lines. Duplicate keys, invalid schemas, missing source or mismatched counts grant
+no exception. Only hash keys on standalone inventory entry lines are exempt;
+other token classes and configured patterns still apply. Imported history and
+previously refused jobs are not replayed.
+
+Invalid or unreadable policy refuses publication. Refusals report token
+classes and line/column positions without echoing matched values. Configured
+classes appear with a `configured-` prefix; they cannot replace the digest check.
+
+
+### Crew credential references and isolated launch environment
+
+Each server entry in `provision/crew-credentials.json` may set `credential_ref`
+to `secret:EXAMPLE_TOKEN` or `file:/example/token`. The existing
+`token_sha256` pin is checked against the resolved token before materialization.
+Secret references use `[env] SHANTY_SECRET_COMMAND` as described above; without
+that command, resolution reports that `SHANTY_SECRET_COMMAND` is not configured.
+Any login or token exchange belongs in the deployment's resolver command.
+Resolver output is captured, and failed reads retain the existing shared fallback.
+
+For one release, entries without `credential_ref` resolve their existing `key`
+as `secret:KEY`, emitting one deprecation line naming `credential_ref` per read.
+Migration: deployments using the former secret-manager bootstrap must move its login
+and retrieval into their configured secret command; the home dotfile is no longer
+read by the launcher.
+
+```toml
+[launch]
+forbidden_env_prefixes = ["SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_"]
+```
+
+This list replaces the default prefixes shown above. Add deployment-specific
+prefixes here. Isolated launches still apply their positive environment allowlist
+after filtering prefixes; configuring an empty list does not forward extra variables.
+
+`[fleet] focus_epics = ["project-one", "project-two"]` selects the epic focus
+set for the administrator ranking digest and ready-P0 stop nudge. An empty or
+omitted array selects open epics in the board's `now` and `next` lanes. Membership
+follows parent links, including nested children; IDs are never inferred from names.
+The digest shows open/closed child counts, the subset explicitly labelled
+`critical-path` (configurable as `[fleet] critical_path_label`), and elapsed whole days since each epic's creation (UNKNOWN when
+unreadable). Closed, blocked and deferred children are included by the bounded
+native ranking projection; exceeding its budget remains UNKNOWN.
+When no children carry the marker, the critical path is reported as
+`not marked (UNKNOWN)` rather than zero. Mark direct or nested children using the
+tracker's native label operation; prose comments do not define the critical path.
+`hooked` work and `next` items outside every focus epic are counted as OFF-FOCUS,
+except P0 incidents, directive-linked P0 items, and ops upkeep (the `ops` lane or
+`[fleet] ops_lane_label`, default `lane:ops`). Outside-focus `in_progress` items
+are instead counted as `in progress, finishing`, so finishing existing work does
+not look like a new focus violation. Each category shows a total and owner counts
+sorted by descending count, with up to five example IDs per owner. The focus section
+shows at most ten focus epics and ten owners per category (35 lines maximum),
+with omitted counts disclosed; totals include omitted owners. These are advisory
+observations of current board state, not a historical dispatch audit or an admission
+gate. Ready P0 items within focus precede other P0 items in the stop nudge while
+retaining their existing order within each group.
+
+`ST_EPH_WORKSPACE_KEEPER` sets the responsible keeper label on private
+workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
+
+CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`.
+The PR-event drain sends notices once admission finishes, including refusals
+and caps. A slow launch can delay delivery. The durable inbox uses the same
+backend as `st inbox -d`.
+The recipient is the item's crew assignee (an ephemeral assignee resolves to its
+job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
+`[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
+slugs to configured leads, for example `'{"example/project":"lead"}'`.
+Without a proven recipient the event ledger records `owner UNKNOWN`.
+
+The first successful notice covers both triage and task events for the same
+PR head on the same forge. A new head can trigger another notice. Each notice
+is keyed by event ID. A failed delivery is recorded and
+retried once on the next drain. Notices include up to five failing check names,
+the spawn outcome and a short event identifier. If admission succeeded but no job
+record matches the event ID yet, the notice says `admitted (name UNKNOWN)`.
+An unavailable status read says
+`checks UNKNOWN`; an unproved or superseded PR head suppresses delivery. Disable
+`SHANTY_CI_RED_NOTIFY` to roll back; inbox receipts and the event ledger remain.
+
+### Ephemeral mini proposals
+
+`[ephemeral.mini]` defaults to disabled. Its `enabled` boolean is the enrollment
+switch. When enabled, `owner` names the protected Quipu owner-map key,
+`directory` names that owner's absolute mini directory, `writable` is a nonempty
+list of exact graph IRIs and `references` is an optional disjoint list of
+same-owner reference graph IRIs. `merge` accepts `"atomic"` (the default bound
+mini lifecycle) or `"held"` (standalone UNBOUND proposals, with empty references).
+Held mode verifies and retains the final local head without merging or retiring;
+a verified hold does not change the job verdict. Duplicate members and unsupported settings
+refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)
+for custody, receipt verification and rollout gates. Isolated UID jobs refuse
+mini enrollment until protected projection is available.
+
+### Repository hygiene
+
+```toml
+[hygiene]
+roots = ["/srv/projects"]
+forgejo_hosts = ["forge.example.org"]
+exemptions = ["/srv/projects/scratch", "/srv/projects/*/generated/*"]
+```
+
+`st hygiene` uses these roots plus agent workspaces unless explicit paths are
+provided. Paths in `roots` expand `~`; use absolute paths for predictable timer
+invocations. `forgejo_hosts` lists trusted Forgejo hostnames, without scheme or
+port; GitHub-only remotes do not meet the policy. No host is guessed from a URL's
+name. With remotes present and no configured hosts, classification is UNKNOWN.
+Exemptions are globs against absolute paths; they are not read from dotfiles.

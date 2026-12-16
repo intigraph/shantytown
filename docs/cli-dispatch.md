@@ -242,7 +242,12 @@ st go project-item ada --reconcile --receipt RECEIPT_ID
 
 `execution_authorized` requires current scope and native assignment proof.
 Missing submission, assignment, or local persistence is named separately; an
-unreadable native proof remains UNKNOWN. A native commit whose local receipt
+unreadable native proof remains UNKNOWN. A failed native assignment read
+reports `native_reason=NativeAssignmentUnproven`, the bounded store
+error in `native_detail`, and a `recovery` instruction. Restore refused read
+access and inspect the exact revision and dispatch transition comment before
+reconciling again; changed scope needs operator resolution. An assignee alone
+does not authorize execution. A native commit whose local receipt
 write was interrupted can still be proven by read-back. Repeating the original
 `go` then repairs local persistence without a second send or claim. A pending
 unverified send refuses replay until its retained transport evidence is
@@ -302,7 +307,9 @@ refuses before creation. Native lane caps remain authoritative under races.
 Seeds currently lacks `create --lane`: a failed or uncertain follow-on write
 prints the created ID and returns UNKNOWN. Reconcile that ID; repeating create
 would duplicate the request. Successful intake requires verified lane/rank and
-a complete post-write queue observation. Dry runs perform no writes.
+a complete post-write queue observation showing the same ID and rank in Next.
+If the two reads disagree, the command withholds the position and reports the
+created ID for reconciliation. Dry runs perform no writes.
 
 With enforcement on, fresh `st go` refuses anything outside Now or behind the
 head of the target's ranked plate. Existing active custody retains precedence;
@@ -376,7 +383,7 @@ remain UNKNOWN, not zero. Current revisions, owners, dates and statuses must
 match the query witnesses before selection.
 
 The selected unowned item is claimed with a revision guard, the ordinary plate
-capacity lock/check, fresh dependency readiness and verified owner read-back.
+capacity warning, fresh dependency readiness and verified owner read-back.
 The old assigned queue remains intact. A conflict retains admitted old work;
 an indeterminate claim stops pickup for reconciliation. No active anchor is
 preempted, no other live owner's item is taken, and background or unreadable
@@ -391,42 +398,13 @@ promote dependency priorities, cull deferred work, manufacture due dates or
 switch an unfinished active anchor. Those decisions remain visible work.
 The default path and non-Seeds deployments retain their existing behavior.
 
-Ordinary assignments are capped at ten active work items per crew member. Open, hooked,
-in-progress and blocked tasks count; closed, tombstoned and deferred work,
-future-dated deferrals, messages and permanent records do not. `st crew`
-shows `plate: N/10`, and its JSON rows expose `plate_size` and `plate_cap`.
-An unreadable count is UNKNOWN (`null` in JSON), never zero. A full refusal lists
-the exact `counted_ids`, including blocked work that is absent from the visible
-ready plate. Closing inbox messages or repooling excluded alarm records does
-not free a work slot. Admission reads fresh owner membership; it never borrows
-the frozen observation used to render a crew report.
+Ordinary assignments above ten active work items emit a warning with the
+observed count and item IDs. `st go`, haul, task creation and job claims keep
+the requested assignment. An unreadable capacity observation warns UNKNOWN
+and continues; backend ownership, readiness and write verification still apply.
+Capacity takes no local assignment lock and grants no sandbox writable root.
+`st crew` continues to show `plate: N/10` with UNKNOWN counts represented as null.
 
-ASK-class records waiting on Stiwi also use no work slot: the shared ASK labels,
-an `ASK Stiwi` title prefix, or a structured `blocked:human` blocker identify
-them. They stay owned and visible, and the no-deferral rule still applies.
-Ordinary external dependencies and unknown classifications still count.
-Label names come from comma-separated strings, lists of strings, or name records;
-malformed top-level maps and scalar values do not grant a capacity exemption.
-Turning an ASK record into ordinary active work requires fresh capacity.
-
-`st go` refuses a new ordinary assignment at capacity before sending or updating the
-item. `st task --assignee` at capacity still creates the requested work item,
-prints its ID, leaves it unassigned in the pool and returns refusal. An
-unknown count refuses without creating anything. Dry runs make no writes.
-The exact-ID work update path applies the same gate to assignment and
-reactivation. Haul/feed may resume an already-owned active item at ten because
-that does not add a slot; existing overfull plates are not silently repooled.
-
-The ten-item limit applies to every priority, including P0 and inherited P0
-blockers. Urgency changes queue order; it does not grant another work slot.
-Rebalance existing work before assigning another item. Historical overflow
-journals are retained unchanged; new assignments do not append to them.
-
-Cooperating assignment commands on one host serialize admission and mutation.
-The configured owner reader must cover all selected stores; partial reads
-refuse. This is not an atomic cross-host backend limit: direct tracker writes
-and independent writers on another host require a backend admission contract
-or a single assignment writer. No force or hold override grants a cap exception.
 
 ## Hold automatic feeds while staying live
 
@@ -474,7 +452,7 @@ the stop without claiming new work; it does not retry through a global issue
 listing. Proven legacy boards retain the existing CLI path. The global ready-work
 priority advisory is unchanged.
 
-Both haul triggers honour a current deliberate-stop stamp and a gaming hold before
+Both haul triggers honour a current deliberate-stop stamp and a full gaming hold before
 claiming or resuming work. A held pass spends neither delivery dedup nor the resume
 backoff. Release the hold through the existing lifecycle or gaming controls.
 

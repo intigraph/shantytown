@@ -209,6 +209,18 @@ references, and removes MCP definitions retired from the manifest. Native Codex
 approval policy remains controlled by the existing deployment approval setting.
 The unrelated settings and hook trust ledger survive.
 
+Ephemeral source jobs check repository trust files before provisioning, then
+verify the complete kit before creating a runtime session. When a repository
+tracks `.mcp.json`, provisioning preserves it and writes the job kit to
+`.shantytown-mcp.json`. Only the initial check permits that shadow file to be
+absent; the final check requires its recorded digest and selected servers.
+MCP refusals name the full selected path and distinguish filesystem errors (with
+errno), invalid JSON, and invalid document or server-map types. Content refusals
+include the SHA256 of the exact bytes parsed. Provisioning attests consent settings
+for task, review, merge and triage jobs across harnesses; allowlist reapplication
+verifies that attestation before replacing permissions and recording its own bytes.
+A refused launch settles its ledger record and tears down its owned workspace.
+
 `st ops doctor` reads one fresh source snapshot per report and compares actual
 configuration values, skill destinations, and instruction content against it.
 Matching server names alone cannot pass a changed endpoint. Missing, rejected,
@@ -336,6 +348,10 @@ run the TUI but cannot start Remote Control. If that managed payload is missing,
 `st` warns with its expected path and launches local Codex without Remote Control.
 This lets a new host start workers even when it inherits an enabled relay setting.
 The warning also appears during `st agent new <agent> --dry-run`.
+
+Launch leaves an identical standalone `current` symlink untouched, preserving
+its inode and timestamps. A changed pointer is replaced atomically using a
+temporary symlink beside it, for both the role and per-card daemon homes.
 
 For discovery and phone enrollment of an **existing** crew server, use the
 [phone access runbook](android-crew-sessions.md). It distinguishes explicit card
@@ -628,6 +644,33 @@ success or failure. Removing the runtime home then leaves the shared release
 resolvable. A missing, external or RAM-backed selected release refuses; no
 fallback release is selected and no payload is deleted.
 
+The TUI and the daemon run different packages. The pane's TUI runs the role's
+`<CODEX_HOME>/packages/standalone/current`. The daemon, which talks to OpenAI
+and owns the model list, runs the shared daemon package's `current`. Upgrading
+only the standalone package therefore upgrades only the client. Before
+`remote-control start`, the readiness wrapper therefore carries the shared
+daemon package forward to the role's standalone release. It refuses a standalone
+release that is not a user-owned directory or that sits on tmpfs or ramfs. It
+copies that release into a private staging directory beside the package and
+verifies the copy by manifest without holding the native installer lock, because
+copying and hashing a release can take seconds. It takes the lock only to
+recheck the selected release, rename the verified copy into the shared
+`releases/` and repoint `current`. Provisioning and upgrades that find the lock
+held wait up to 60 seconds for it before refusing, so a card launched during
+another card's upgrade waits for it to finish.
+The upgrade only moves forward. A
+role whose standalone is older never downgrades the package shared with other
+roles. An existing release of the same name with different bytes is refused and
+preserved. A refused or busy upgrade keeps the old release, prints
+`codex release: daemon package upgrade refused: ...` and still starts the card.
+A running daemon keeps the release it was started from until its next start.
+`st crew` reads each live daemon's release from `/proc/<pid>/exe`. It warns about
+any daemon whose release differs from its role's standalone `current`, and it
+reports UNKNOWN if the process scan fails or either release is unreadable.
+If the daemon is older, use `st agent cycle <agent>` to restart it. If the
+TUI is older, upgrade the role's standalone package. Cycling the daemon
+cannot downgrade the shared package.
+
 On Linux, provisioning refuses a destination on tmpfs or ramfs, an unknown
 mount, an unexpected package link, or a destination with foreign ownership or
 nonprivate permissions. Existing real package directories migrate only after the normal sanctioned
@@ -765,8 +808,29 @@ change; a non-author crew reviewer must validate and record the native review.
 Review-fix execution, named account switching, and unattended review authority
 are not enabled by this initial adapter.
 
+Codex crew launches wait up to 60 seconds for an idle, empty composer.
+The dim welcome suggestion and warning count can remain visible. Launch
+success requires an observed submission. Durable local inbox sends keep
+the pointer unread unless the observed submission matches the pane and body.
+
 Codex live delivery uses Tab to queue during a turn, including when a tall
 composer hides `Working` but the current model footer still advertises
 `tab to queue message`. Idle composers use Enter. A quoted hint in message
 text does not authorize Tab. Queue observation preserves pending custody;
 it is not a delivered-message receipt.
+
+Claude and Codex launch commands replace the launch shell with the agent after
+workspace, account and daemon preparation. This keeps the agent visible as the
+pane foreground process through credential and identity-isolation wrappers;
+resolved forge credentials still travel only in the execution environment.
+
+Crew launches export the card role in `SHANTY_TASK` and `QUIPU_TASK`, and
+the card name in `QUIPU_AGENT`. Ephemeral launches use their job kind and item
+as the task label. Child tools inherit these request attribution labels.
+
+The transcript Stop worker drains diagnostics into private `history/worker.log`
+segments. The current segment and `worker.log.1` each hold at most 2 MiB;
+concurrent workers share that budget. Rotation bounds diagnostics during a
+noisy capture, rather than waiting for another stop. An oversized existing
+segment retains only its newest 2 MiB when the next diagnostic arrives.
+Transcript JSONL, manifests and `hook.log` are outside this diagnostic limit.

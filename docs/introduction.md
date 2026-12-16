@@ -80,7 +80,7 @@ Release 0.22 supports:
   ([a crew across hosts](multi-host.md));
 - four agent programs: Claude Code, Codex, OpenCode and, experimentally,
   Antigravity ([harnesses](harnesses.md));
-- five trackers: files, beads, `br`, Seeds and Forgejo issues
+- five trackers: files, beads, `br`, Seeds and self-hosted forge issues
   ([adapters](adapters.md));
 - short-lived supervised agents for one review, merge, triage or task
   ([ephemeral agents](ephemeral-agents.md));

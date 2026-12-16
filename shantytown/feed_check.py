@@ -46,7 +46,7 @@ import sys
 from pathlib import Path
 
 from .answer import Answer
-from .inbox import OperationClaimRefused, is_deploy_operation, is_anchor, is_decision, is_message, is_unfeedable
+from .inbox import OperationClaimRefused, is_deploy_operation, is_anchor, is_decision, is_board_message, is_unfeedable
 from .ask_visibility import is_ask
 from . import handoff_text
 
@@ -64,13 +64,13 @@ def _root(argv: list[str]) -> Path:
     return resolve_root()[0]
 
 
-_DEFAULT_DARK = "arnold dearing ellie goldblum ian malcolm maldoon sentinel"
+_DEFAULT_DARK = ""
 
 
-def dark_agents() -> set[str]:
+def dark_agents(root=None) -> set[str]:
     """The gastown-dark crew: agents that route NO stop event to this coordinator
     and strand any bead dispatched to them. Override via SHANTY_DARK_AGENTS (space-
-    or comma-separated); the default mirrors the crew operating file.
+    or comma-separated); deployments must explicitly declare exclusions.
 
     WHY A NAME DENYLIST AND NOT THE `send`-WIRING GATE (measured 2026-07-23, sattler).
     The wiring gate below excludes an agent that carries no `send` direction — but a
@@ -82,7 +82,8 @@ def dark_agents() -> set[str]:
     They rendered `idle`, tripped Rule Zero on every coordinator stop, and a dispatch
     to one stranded the bead in_progress on a pane with no live consumer (8 beads
     stranded before this fix). A name denylist is the only respawn-proof exclusion."""
-    raw = os.environ.get("SHANTY_DARK_AGENTS", _DEFAULT_DARK)
+    from .deployment import deployment_default
+    raw = deployment_default(root, "SHANTY_DARK_AGENTS") or _DEFAULT_DARK
     return {n for n in raw.replace(",", " ").split() if n}
 
 
@@ -171,7 +172,7 @@ def free_feedable_workers(reg, panes, runtime, root=None, roles=("worker",)) -> 
     from .tend import is_retired
     from .ephemeral import is_ephemeral_name
 
-    dark = dark_agents()
+    dark = dark_agents(root)
     stamped = st_launched_agents(root) if root is not None else None
     out = []
     for ag in reg.all().exact():
@@ -399,7 +400,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
     """Of the ready beads, those the COORDINATOR has to hand out: the UNASSIGNED
     ones, only.
 
-    THE THREAD REINTERPRETATION (aegis-wjgt groundwork, Stiwi's call): an
+    THE THREAD REINTERPRETATION (aegis-wjgt groundwork, the operator's call): an
     assigned bead is its worker's OWN QUEUE, not coordinator-dispatch material.
     This used to also count beads assigned to a free worker — which made the
     coordinator the delivery mechanism for work the worker already owned (N
@@ -423,7 +424,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
         # they never reach the rest of this loop. Re-pooling CLEARS an assignee
         # while leaving the bead ready (see hauls' docstring), and an unassigned
         # message would then be offered to a worker as dispatchable work. This is
-        # also the single-predicate discipline is_message exists for — the haul
+        # also the single-predicate discipline is_board_message exists for — the haul
         # advance, hauls() and this function are meant to agree about what a
         # worker may be handed, and this one was the odd path out.
         if (is_deploy_operation(b) or b.get("assignee")
@@ -431,7 +432,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
                 or any(str(label).strip().lower().startswith("parked:")
                        or str(label).strip().lower() == "feed:manual"
                        for label in (b.get("labels") or []))
-                or is_message(b.get("title", ""))
+                or is_board_message(b.get("title", ""))
                 or is_ask(b) or is_decision(b.get("labels"))
                 or is_unfeedable(b.get("title", ""), b.get("labels"))):
             continue
@@ -455,7 +456,7 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
     unread `inbox:` items read as "its next work is already determined" — it
     vanished from the coordinator's free list and got dispatched nothing, while
     the gate that exists to stop the fleet going idle counted it as busy. Same
-    predicate as the plate readers and the haul advance (inbox.is_message).
+    predicate as the plate readers and the haul advance (inbox.is_board_message).
 
     IN_PROGRESS ITEMS COME FIRST, and they were previously absent ENTIRELY
     (aegis-ap4gm). An item the worker ALREADY STARTED is the strongest possible
@@ -475,8 +476,9 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
         # whose only ready item is a decision-needed bead has NO real queue, so
         # it must stay on the coordinator's feedable free list rather than read
         # as self-feeding (aegis-2og7d) — the same reasoning as messages above.
-        if (is_deploy_operation(b) or not assignee or is_message(b.get("title", ""))
-                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))):
+        if (is_deploy_operation(b) or not assignee or is_board_message(b.get("title", ""))
+                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))
+                or is_unfeedable(b.get("title", ""), b.get("labels"))):
             continue
         name = assignee.split("/")[-1]
         if not name:
@@ -548,7 +550,7 @@ def held_reason(free: list[str], held: list[tuple[str, str, str]]) -> str:
     the coordinator cannot tell them apart from silence, and the one it will
     assume is the one that makes it act.
 
-    IT DOES NOT FORBID THE PRIORITY BUMP (ruled by Stiwi on aegis-diasw, which
+    IT DOES NOT FORBID THE PRIORITY BUMP (ruled by the operator on aegis-diasw, which
     withdrew the decision that would have removed the escape hatch from `st go`).
     The hatch is legitimate BECAUSE the bump is recorded — bd history carries
     priority per revision with timestamps, so an inflation is visible and
@@ -654,8 +656,9 @@ def worker_governor_admissions(root, reg, workers):
 
 def admitted_haul(beads, card, verdict, log, *, root=None):
     """Keep refused work queued; both haul triggers use dispatch's own rule."""
+    from .frozen import eligible
     admitted = []
-    for bead in beads:
+    for bead in eligible(beads, root=root, log=log):
         item = _Item(bead)
         if verdict is not None and verdict.admit_class:
             from .work_class import read_item
@@ -683,7 +686,8 @@ def startable_here(root, reg, rows):
     held = {job["item"] for job in ephemeral.live(root) if job.get("item")}
     peers = set(cfg.host_peers)
     out = []
-    for row in rows:
+    from .frozen import eligible
+    for row in eligible(rows, root=root):
         if row.get("id") in held or peers.intersection(row.get("labels") or []):
             continue
         owner = str(row.get("assignee") or "").rsplit("/", 1)[-1]
@@ -825,6 +829,17 @@ class TrackerAdapter:
         else:
             value = self._legacy("bd", "ready", "--json", "--limit", "0")
         return Answer.complete_read(value, how=f"{self.kind} ready --limit 0")
+
+    def recruitment_ready(self) -> Answer[list[dict]]:
+        """Complete ready snapshot with the plate reader's directive evidence."""
+        rows = self.ready().exact()
+        annotate = getattr(self.tracker, "directive_rows", None)
+        if callable(annotate):
+            rows = annotate(rows)
+        else:
+            from .directive_rank import annotate
+            rows = annotate(rows, None)
+        return Answer.complete_read(rows, how="directive-annotated ready snapshot")
 
     def active(self) -> Answer[list[dict]]:
         if self.tracker is not None:

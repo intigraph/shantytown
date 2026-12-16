@@ -1,5 +1,6 @@
 """Discover repair work during the existing PR event drain, never in a new loop."""
 import json
+import sys
 
 from datetime import datetime, timezone
 
@@ -10,13 +11,43 @@ from .pr_preflight import Refused
 MAX_PAGES = 10
 PAGE_SIZE = 100
 OLD_AFTER_S = 24 * 3600
-RED = {"failure", "error", "timed_out", "cancelled", "action_required", "startup_failure"}
+RED = {"failure", "timed_out", "action_required"}
+# A merge-queue entry in any of these states is GitHub's to land or eject.
+# A repair job would only refuse to move the enqueued head (each one did, at a
+# full job launch), so discovery skips it. An ejected PR (UNMERGEABLE, or no
+# entry) is repair work again.
+QUEUED = {"QUEUED", "AWAITING_CHECKS", "MERGEABLE", "LOCKED"}
+QUEUE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid isInMergeQueue mergeQueueEntry { state } } } }"""
 
 
-def eligible(info, repo):
+def queue_state(repo, pr, head, *, gh):
+    """The live merge-queue state of this exact head, or None when not queued.
+
+    Raises ValueError when the answer cannot prove either: the caller reports
+    UNKNOWN and recruits nothing for this PR.
+    """
+    owner, name = repo.split("/", 1)
+    data = gh("graphql", "-F", f"owner={owner}", "-F", f"name={name}",
+              "-F", f"number={pr}", "-f", f"query={QUEUE_QUERY}")
+    node = (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not isinstance(node, dict) or node.get("headRefOid") != head \
+            or type(node.get("isInMergeQueue")) is not bool:
+        raise ValueError(f"PR #{pr} merge-queue state is unproved")
+    if not node["isInMergeQueue"]:
+        return None
+    state = (node.get("mergeQueueEntry") or {}).get("state")
+    if not isinstance(state, str):
+        raise ValueError(f"PR #{pr} merge-queue entry is unproved")
+    return state
+
+
+def eligible(info, repo, *, forge="github"):
     """Only internal, open, non-held PRs with an in-repository head are repairable."""
     return (info.get("state") == "open" and not info.get("merged")
-            and not info.get("draft") and info.get("author_association") in eph.INSIDE
+            and not info.get("draft") and forge in ("github", "forgejo")
+            and (forge == "forgejo" or info.get("author_association") in eph.INSIDE)
             and (info.get("head", {}).get("repo") or {}).get("full_name") == repo
             and (info.get("base", {}).get("repo") or {}).get("full_name") == repo
             and not {x.get("name") for x in info.get("labels", [])} & {"hold", "do-not-merge"})
@@ -65,15 +96,36 @@ def discover(events, *, gh, now):
                     if not eph._SHA.fullmatch(head or ""):
                         raise ValueError(f"PR #{pr} head is unproved")
                     why = reason(info, now)
+                    failing = []
                     if why in (None, "pr-old"):
                         status = gh(f"repos/{repo}/commits/{head}/status")
-                        checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
-                        if (status.get("state") in RED or any(
-                                c.get("conclusion") in RED for c in checks.get("check_runs", []))):
+                        checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
+                        runs = checks.get("check_runs")
+                        if (not isinstance(runs, list) or type(checks.get("total_count")) is not int
+                                or checks['total_count'] != len(runs) or len(runs) > 100):
+                            raise ValueError(f"PR #{pr} latest-check coverage is incomplete")
+                        if any(not isinstance(c, dict) for c in runs):
+                            raise ValueError(f"PR #{pr} latest checks are malformed")
+                        failing = sorted({"check:" + c['name'] for c in runs
+                                          if c.get('head_sha') == head and c.get('status') == 'completed'
+                                          and c.get('conclusion') in RED and isinstance(c.get('name'), str)
+                                          and c['name']})
+                        if status.get("state") in {"failure", "error"}:
+                            failing.extend(sorted({"status:" + s['context'] for s in status.get('statuses', [])
+                                                   if s.get('state') in {'failure', 'error'} and s.get('context')})
+                                           or ['status:combined'])
+                        if failing:
                             why = "ci-red"
-                        elif checks.get("total_count", 0) > 100:
-                            problems.append(f"{repo}#{pr}: check coverage UNKNOWN (over 100 checks)")
                     if why is None:
+                        continue
+                    try:
+                        queued = queue_state(repo, pr, head, gh=gh)
+                    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
+                        problems.append(f"{repo}#{pr}: merge-queue state UNKNOWN ({exc}); no triage")
+                        continue
+                    if queued in QUEUED:
+                        print(f"  events: skip triage {repo}#{pr}@{head[:8]} ({why}): "
+                              f"in merge queue ({queued})", file=sys.stderr)
                         continue
                     try:
                         item = primary(info.get("body"))
@@ -82,6 +134,8 @@ def discover(events, *, gh, now):
                     ev = dict(event_id=pe.event_id(repo, pr, head, "triage"), repo=repo,
                               pr=pr, head=head, job="triage", item=item, reason=why,
                               observed_at=datetime.fromtimestamp(now, timezone.utc).isoformat())
+                    if why == "ci-red":
+                        ev.update(failing=failing, event_id=pe.triage_id(repo, pr, head, failing))
                     found.append(pe.parse(json.dumps(ev)))
                 if len(rows) < PAGE_SIZE:
                     break

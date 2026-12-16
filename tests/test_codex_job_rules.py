@@ -60,7 +60,7 @@ def test_rules_written_owner_only_and_never_widened(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert eph.write_codex_job_rules(REC, tmp_path, unattended=False) == path
     path.write_text('prefix_rule(pattern=["gh"], decision="allow")\n')
-    with pytest.raises(eph.Refused, match="not widening"):
+    with pytest.raises(eph.NameTaken, match="not widening"):
         eph.write_codex_job_rules(REC, tmp_path, unattended=False)
 
 
@@ -242,7 +242,11 @@ def test_sandbox_file_round_trips_and_is_never_widened(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert (tmp_path / "c" / "shantytown" / "read-budget-v1").is_dir()
     args = eph.codex_daemon_sandbox_args(TASK["name"], home)
-    assert args == eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / "c")
+    assert args == (eph.codex_job_build_args()
+                    + ["-c", "features.shell_snapshot=false",
+                       "-c", "features.shell_snapshot_v2=false"]
+                    + eph.codex_job_sandbox(
+                        TASK, unattended=False, cache_home=tmp_path / "c"))
     # Another card never reads it, and a crew name never reads anything.
     with pytest.raises(eph.Refused):
         eph.codex_daemon_sandbox_args("eph-task-ffffff", home)  # the file names another job
@@ -266,11 +270,13 @@ def test_a_tampered_sandbox_file_refuses_rather_than_widens(tmp_path, bad):
         eph.codex_daemon_sandbox_args(TASK["name"], home)
 
 
-def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path):
+def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path, monkeypatch):
     """aegis-za4f. MEASURED 2026-11-25 (eph-task-450024): from inside a linked
     worktree Codex keeps <common>/worktrees/<name> read-only even under a
     writable common dir, so `git add` could not create index.lock. The gitdir
     must be named explicitly."""
+    # Operator scratch roots are independent of the linked-worktree gitdir contract.
+    monkeypatch.setattr(eph, "codex_task_scratch_roots", lambda: [])
     repo = tmp_path / "repo"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
@@ -283,7 +289,7 @@ def test_a_linked_worktree_job_also_gets_its_own_gitdir_as_a_root(tmp_path):
                        .split("=", 1)[1])
     common = str((repo / ".git").resolve())
     assert roots[1] == common
-    assert roots[2].startswith(common + "/worktrees/") and len(roots) == 3
+    assert roots[2].startswith(common + "/worktrees/") and len(roots) == 4
 
 
 OWN = dict(TASK, item="aegis-x1")
@@ -296,7 +302,11 @@ def test_task_job_rules_allow_the_exact_read_of_its_own_item():
     # command (`st work item show <own item>`) stopped on an approval prompt.
     body = eph.codex_job_rules(OWN, unattended=False)
     assert OWN_READ in body
-    assert body.count('decision="allow"') == 2
+    # The first task declaration now precedes the item read (aegis-ssx5.6.12).
+    assert ('prefix_rule(pattern=["st", "agent", "stats", "--begin-task", "aegis-x1"], '
+            'decision="allow", justification="st job: declare its own session task")') in body
+    assert '["st", "agent", "spawn", "--report"], decision="allow"' in body
+    assert body.count('decision="allow"') == 3
     assert '"*"' not in body and "aegis-x1*" not in body
 
 
@@ -465,3 +475,114 @@ def test_unattended_or_non_task_jobs_never_read_scratch_roots(tmp_path, monkeypa
     assert eph.codex_job_sandbox(TASK, unattended=True, cache_home=tmp_path) is None
     assert eph.codex_job_sandbox(dict(TASK, job="review", repo="a/b", pr=1),
                                  unattended=False, cache_home=tmp_path) is None
+
+
+def test_sandbox_has_no_capacity_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path / 'operator'))
+    eph.write_codex_job_sandbox(TASK, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / 'cache')
+    assert 'plate-capacity' not in str(args)
+    assert not (Path.home() / '.local/state/shantytown/plate-capacity').exists()
+
+
+def test_real_sandbox_claim_progress_and_comment(tmp_path, monkeypatch):
+    if not _bwrap_ok():
+        pytest.skip('no working Codex sandbox here')
+    import sys
+    monkeypatch.setenv('HOME', str(tmp_path / 'operator'))
+    ws = tmp_path / 'workspace'
+    ws.mkdir()
+    rec = dict(TASK)
+    eph.write_codex_job_sandbox(rec, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    args = eph.codex_job_sandbox(rec, unattended=False, cache_home=tmp_path / 'cache')
+    # Exclude temporary parents so the negative control cannot inherit write
+    # access through /tmp rather than the profile's exact lock-file grant.
+    args += ['-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
+             '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true']
+    script = '''
+from argparse import Namespace
+from pathlib import Path
+import sys
+sys.path.insert(0, SOURCE)
+from shantytown.files import FilesTracker
+from shantytown import work_item, plate_capacity
+tracker = FilesTracker(Path.cwd() / 'items')
+item = tracker.create('sandbox claim')
+plate_capacity.guard_producers(tracker, lambda *args: None)
+result = work_item.command(Namespace(item=item.id, item_action='update', dry_run=False,
+    assignee=OWNER, status='in_progress'), tracker)
+assert result['result'] == 'verified'
+assert tracker.get(item.id).assignee == OWNER
+assert tracker.get(item.id).status == 'in_progress'
+body = Path('comment.txt')
+body.write_text('sandbox progress verified')
+result = work_item.command(Namespace(item=item.id, item_action='comment', dry_run=False,
+    file=body), tracker)
+assert result['comment'] == 'verified'
+'''.replace('OWNER', repr(rec['name'])).replace('SOURCE', repr(str(Path(eph.__file__).resolve().parent.parent)))
+    base = [_codex(), 'sandbox', *args, '--', sys.executable, '-c', script]
+    fixed = subprocess.run(base, cwd=ws, capture_output=True, text=True, timeout=60)
+    assert fixed.returncode == 0, fixed.stderr
+
+
+def test_profile_claim_and_progress_with_readonly_controller_state(tmp_path, monkeypatch):
+    import errno
+    from argparse import Namespace
+    from shantytown import work_item, plate_capacity
+    from shantytown.files import FilesTracker
+    monkeypatch.setenv('HOME', str(tmp_path / 'operator'))
+    eph.write_codex_job_sandbox(TASK, tmp_path / 'daemon', unattended=False,
+                                cache_home=tmp_path / 'cache')
+    args = eph.codex_job_sandbox(TASK, unattended=False, cache_home=tmp_path / 'cache')
+    roots = json.loads(next(a.split('=', 1)[1] for a in args
+                            if a.startswith('sandbox_workspace_write.writable_roots=')))
+    lock_root = Path.home() / '.local/state/shantytown/plate-capacity'
+    assert 'plate-capacity' not in str(roots)
+    original = Path.open
+    def sandbox_open(path, *args, **kwargs):
+        if path == lock_root or lock_root in path.parents:
+            raise OSError(errno.EROFS, 'Read-only file system', str(path))
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', sandbox_open)
+    tracker = FilesTracker(tmp_path / 'items')
+    item = tracker.create('sandbox claim')
+    plate_capacity.guard_producers(tracker, lambda *args: None)
+    claim = Namespace(item=item.id, item_action='update', dry_run=False,
+                      assignee=TASK['name'], status='in_progress')
+    assert work_item.command(claim, tracker)['result'] == 'verified'
+    assert tracker.get(item.id).assignee == TASK['name']
+    assert tracker.get(item.id).status == 'in_progress'
+    body = tmp_path / 'comment.txt'
+    body.write_text('sandbox progress verified')
+    assert work_item.command(Namespace(item=item.id, item_action='comment',
+        dry_run=False, file=body), tracker)['comment'] == 'verified'
+
+
+def test_teardown_removes_only_owned_rules(tmp_path, monkeypatch):
+    from shantytown import codex_daemon
+    monkeypatch.setattr(codex_daemon, "runtime_home", lambda name: tmp_path)
+    path = eph.write_codex_job_rules(REC, tmp_path, unattended=False)
+    rec = dict(REC, codex_rules=str(path))
+    monkeypatch.setattr(eph, "_try_remove_workspace", lambda *a, **kw: "absent")
+    out = eph._teardown_io(tmp_path, rec["name"], rec, git=None)
+    assert out["codex_rules_teardown"] == "removed"
+    assert not path.exists()
+    eph.write_codex_job_rules(dict(REC, pr=76), tmp_path, unattended=False)
+    assert eph.remove_codex_job_rules(rec).startswith("retained")
+    assert path.exists()
+    path.rename(tmp_path / "other")
+    path.symlink_to(tmp_path / "other")
+    assert eph.remove_codex_job_rules(rec).startswith("retained")
+    assert path.is_symlink()
+
+
+def test_new_pr_does_not_strand_the_original_task_rules(tmp_path, monkeypatch):
+    from shantytown import codex_daemon
+    monkeypatch.setattr(codex_daemon, "runtime_home", lambda name: tmp_path)
+    rec = dict(REC, job="task", pr=None)
+    path = eph.write_codex_job_rules(rec, tmp_path, unattended=False)
+    rec.update(codex_rules=str(path), codex_rules_sha256=eph.kit_settings_sha256(path), pr=75)
+    assert eph.remove_codex_job_rules(rec) == "removed"
+    assert not path.exists()

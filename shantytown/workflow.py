@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable
 
+from .ephemeral import is_ephemeral_name
 from .tmux import shell_foreground
 from .protocols import Agent, Panes, WorkItem
 
@@ -46,6 +47,7 @@ class AgentState(Enum):
     STOPPED = "stopped"     # has a pane, pane is down
     PLATE_UNKNOWN = "plate-unknown"  # reader failed; never capacity
     IDLE = "idle"           # pane up, empty plate
+    TURN_ENDED = "turn-ended"  # fresh prompt verdict on a routed stop
     WORKING = "working"     # pane up, holding a plate item
     NO_PANE = "no-pane"     # no pane on the card — cannot tell
     RETIRED = "retired"     # the CARD says deliberately stopped — down BY INTENT
@@ -53,6 +55,12 @@ class AgentState(Enum):
                             # Down by intent, but UNLIKE retired it may come back —
                             # tend still respawns it. So it is reported as a fact,
                             # never demanded as a fix.
+    EPHEMERAL = "ephemeral" # an ephemeral job. Its work is the JOB, never a
+                            # tracker plate, so "no plate" says nothing about
+                            # whether it is busy. Its lifecycle belongs to the
+                            # job ledger (bounds, reap, ephemeral-result), not
+                            # to this list: never "assign work", never
+                            # "re-dispatch".
 
 
 @dataclass
@@ -69,6 +77,7 @@ class Candidate:
     why: str = ""                     # ranker's note
     stopped_ago: float | None = None  # seconds since `st agent stop` (STOPPED_BY_OPERATOR)
     plate_unknown: bool = False       # independent of physical pane/retirement state
+    plate_error: str = ""             # why the plate read failed, short
 
 
 @dataclass
@@ -92,7 +101,9 @@ class PrioritizedWorkflow:
         notes = [n for n in (self._stood_down_note(), self._deliberate_note()) if n]
         if self.unknown:
             notes.append("  PLATE UNKNOWN — " + ", ".join(
-                f"{c.agent} ({c.state.value})" for c in self.unknown)
+                f"{c.agent} ({c.state.value}"
+                + (f": {c.plate_error}" if c.plate_error else "") + ")"
+                for c in self.unknown)
                          + "; tracker read failed, capacity unverified")
         if not self.steps:
             return "\n".join(notes)        # may be '' — then no lines at all
@@ -166,14 +177,22 @@ def classify(
     """
     out: list[Candidate] = []
     for a in agents:
-        failed = False
+        failed, why = False, ""
         try:
             item = plate(a.name) if plate else None
-        except Exception:  # an unreadable plate must not claim spare capacity
+        except Exception as error:  # an unreadable plate must not claim spare capacity
             item, failed = None, True
+            why = " ".join(str(error).split())[:80]
         ago = None
         if a.retired:
             state = AgentState.RETIRED
+        elif is_ephemeral_name(a.name):
+            # Measured 2026-11-26 and 2026-12-02: every live ephemeral read
+            # "IDLE, empty plate" while it was mid tool call, because a job never
+            # holds a plate. Two working jobs were --retry'd on that signal and
+            # lost their progress. A job's end arrives as ephemeral-result, and
+            # `st agent spawn --reap` owns dead or expired jobs.
+            state = AgentState.EPHEMERAL
         elif a.pane is None:
             state = AgentState.NO_PANE
         elif not panes.exists(a.pane) or shell_foreground(panes, a.pane):
@@ -190,11 +209,12 @@ def classify(
         else:
             state = AgentState.WORKING
         out.append(Candidate(agent=a.name, role=a.role, state=state, item=item,
-                             stopped_ago=ago, plate_unknown=failed))
+                             stopped_ago=ago, plate_unknown=failed, plate_error=why))
     return out
 
 
-def fold_events(candidates: list[Candidate], events) -> list[Candidate]:
+def fold_events(candidates: list[Candidate], events, *,
+                ready: set[str] | None = None) -> list[Candidate]:
     """Attach each drained StopEvent's reason/rise to its candidate. A stop from
     an agent absent from the crew listing (no card) is added as a STOPPED
     candidate rather than dropped — the admin still sees it."""
@@ -206,6 +226,12 @@ def fold_events(candidates: list[Candidate], events) -> list[Candidate]:
             c = Candidate(agent=e.frm, role="worker", state=AgentState.STOPPED)
             by_name[e.frm] = c
             out.append(c)
+        # A held item is not evidence of an active turn (aegis-gib7).
+        # Only a fresh prompt verdict grants continuation; unknown/busy panes
+        # and deliberate stops retain their existing state.
+        if (e.frm in (ready or set())
+                and c.state in (AgentState.WORKING, AgentState.IDLE)):
+            c.state = AgentState.TURN_ENDED
         c.stop_reason = e.reason
         c.rose = e.rose or c.rose
     return out
@@ -254,9 +280,9 @@ def _tier(c: Candidate) -> int:
         return _OMIT        # pane down is a fact, but redispatch needs a complete plate
     if c.state == AgentState.STOPPED:
         return 1
-    if c.state == AgentState.IDLE:
+    if c.state in (AgentState.IDLE, AgentState.TURN_ENDED):
         return 2
-    return _OMIT            # WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR —
+    return _OMIT            # WORKING / NO_PANE / RETIRED / STOPPED_BY_OPERATOR / EPHEMERAL —
                             # nothing to DO about any of them right now
 
 
@@ -265,6 +291,8 @@ def _action(c: Candidate) -> str:
         return "decide"
     if c.state == AgentState.STOPPED:
         return "re-dispatch"
+    if c.state == AgentState.TURN_ENDED:
+        return f"continue {c.item.id}" if c.item else "assign work"
     if c.state == AgentState.IDLE:
         return "assign work"
     return "review"

@@ -2,7 +2,7 @@
 
 The operator provisions the reference; this module never creates an account or
 logs in. Native authentication refreshes stay in an account-specific private
-profile. An Infisical/environment reference bootstraps that profile once, so a
+profile. A secret/environment reference bootstraps that profile once, so a
 later launch does not overwrite a token the harness has refreshed.
 """
 from __future__ import annotations
@@ -42,7 +42,10 @@ def available(root, account):
         return Path(reference).is_file()
     if kind == 'env':
         return bool(os.environ.get(reference))
-    return kind == 'infisical' and shutil.which('infisical') is not None
+    command = secret_command(root)
+    return (kind in {'secret', 'infisical'} and bool(command)
+            and any('{reference}' in arg for arg in command)
+            and shutil.which(command[0]) is not None)
 
 
 def _private_directory(path):
@@ -71,6 +74,44 @@ def _profile_lock(path):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def secret_command(root=None, environ=None):
+    from .config import load
+    env = os.environ if environ is None else environ
+    declared = load(root).env if root is not None else {}
+    command = declared.get('SHANTY_SECRET_COMMAND', env.get('SHANTY_SECRET_COMMAND'))
+    return shlex.split(command) if command else []
+
+
+def resolve_reference(ref, *, run=subprocess.run, environ=None, root=None):
+    """Read a reference without persisting it or exposing resolver diagnostics."""
+    from .accounts import validate_credential_ref
+    validate_credential_ref(ref, 'credential reference')
+    env = os.environ if environ is None else environ
+    kind, reference = ref.split(':', 1)
+    try:
+        if kind == 'file':
+            payload = Path(reference).read_text()
+        elif kind == 'env':
+            payload = env.get(reference, '')
+        else:
+            if kind == 'infisical':
+                from .deployment_values import deprecated
+                deprecated('infisical:', 'secret:')
+            command = secret_command(root, environ)
+            if not command or not any('{reference}' in arg for arg in command):
+                raise AccountError('secret command not configured; set SHANTY_SECRET_COMMAND with {reference}')
+            result = run([arg.replace('{reference}', reference) for arg in command],
+                         capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode != 0:
+                raise AccountError('account credential resolver refused the reference')
+            payload = result.stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise AccountError('account credential resolver is unavailable') from None
+    if not payload or len(payload.encode()) > 1024 * 1024:
+        raise AccountError('account credential payload is missing or too large')
+    return payload
+
+
 def initialize(root, account, *, run=subprocess.run, environ=None):
     """Resolve once, under a lock. Fail closed without printing resolver output."""
     env = os.environ if environ is None else environ
@@ -96,19 +137,7 @@ def initialize(root, account, *, run=subprocess.run, environ=None):
             return home
         if destination.is_symlink():
             raise AccountError('account credential projection is an unexpected symlink')
-        if kind == 'env':
-            payload = env.get(reference, '')
-        elif kind == 'infisical':
-            try:
-                result = run(['infisical', 'secrets', 'get', reference, '--plain'],
-                             capture_output=True, text=True, timeout=15, check=False)
-            except (OSError, subprocess.SubprocessError):
-                raise AccountError('account credential resolver is unavailable') from None
-            if result.returncode != 0:
-                raise AccountError('account credential resolver refused the reference')
-            payload = result.stdout
-        else:
-            raise AccountError('unsupported account credential reference')
+        payload = resolve_reference(account.credential_ref, run=run, environ=env, root=root)
         # Native files are JSON objects, not API-key command-line arguments.
         if not payload or len(payload.encode()) > 1024 * 1024:
             raise AccountError('account credential payload is missing or too large')
@@ -183,15 +212,14 @@ def wrap(card, launch, root):
                           '--root', str(Path(root).resolve()), '--account', account.name])
     # Ambient API keys or another account's config directory must never win over
     # the selected subscription. All values here are identity/path references.
-    command = ['env']
-    for name in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY',
-                 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
-        command += ['-u', name]
-    command += ['SHANTY_ACCOUNT=' + account.name]
+    command = [shlex.join(['unset', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'ANTHROPIC_API_KEY',
+                          'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME'])]
+    command += [shlex.join(['export', 'SHANTY_ACCOUNT=' + account.name])]
     if account.harness == 'claude':
-        command += ['CLAUDE_CONFIG_DIR=' + str(profile(root, account))]
-    command += ['/bin/sh', '-c', launch]
-    return prepare + ' && ' + shlex.join(command)
+        command += [shlex.join(['export', 'CLAUDE_CONFIG_DIR=' + str(profile(root, account))])]
+    # Keep the interactive shell's job control through account preparation too;
+    # an env -> sh wrapper otherwise hides the agent from tmux's foreground check.
+    return prepare + ' && { ' + '; '.join(command) + '; ' + launch + '\n}'
 
 
 def main(argv=None):

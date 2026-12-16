@@ -1,6 +1,6 @@
 """inbox — messages addressed to an agent. A THIRD type, kept OFF the plate.
 
-Stiwi, 2026-07-19: *"an inbox concept we can map to beads or other ticket
+The operator, 2026-07-19: *"an inbox concept we can map to beads or other ticket
 modules."* So the concept is a PROTOCOL with two implementations, selected by the
 same `--backend {files,beads}` switch the tracker already uses. There is no second
 selection mechanism, and there is no hardcoded store.
@@ -46,6 +46,7 @@ import os
 import hashlib
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
@@ -90,6 +91,28 @@ def is_message(title: str) -> bool:
     return t.startswith(MESSAGE_PREFIXES)
 
 
+_legacy_inbox_policy = ContextVar("st_legacy_inbox_policy", default=True)
+
+
+@contextmanager
+def legacy_inbox_policy(enabled: bool):
+    """One command's selected configuration; library callers keep seed guards."""
+    token = _legacy_inbox_policy.set(enabled)
+    try:
+        yield
+    finally:
+        _legacy_inbox_policy.reset(token)
+
+
+def legacy_inbox_enabled() -> bool:
+    return _legacy_inbox_policy.get()
+
+
+def is_board_message(title: str, labels=()) -> bool:
+    marked = is_message(title) or any(str(label).lower() == "inbox" for label in (labels or ()))
+    return marked and legacy_inbox_enabled()
+
+
 # Labels that mean a HUMAN DECISION gates this bead's completion — it is not an
 # implementer's to run. The vocabulary is fragmented in the store (all four are
 # in live use), so match the FAMILY, not one spelling; a canonicalization is a
@@ -106,7 +129,7 @@ def is_decision(labels) -> bool:
     A third kind of thing that must never be auto-fed to a worker with "execute
     and close" — the same class of mistake as putting a message on a plate, one
     level up. aegis-2og7d: the haul advance fed two one-way-door forge-token
-    revokes on Stiwi's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
+    revokes on the operator's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
     harding) each with "read it and execute; close it when done", during the
     live apz9 approval-forging incident. Both agents held; the trap only has to
     win once. Executing revokes a production credential on a human's identity
@@ -741,7 +764,7 @@ class TrackerInbox:
                 note = (f" NOTE: {len(body)} chars but {typed_size} BYTES "
                         f"(non-ASCII) — the cap counts bytes, so trimming to "
                         f"{budget} chars is not enough.")
-            # SHORTENED (aegis-x6yoq). Stiwi: "can we shorten this ticket in file
+            # SHORTENED (aegis-x6yoq). The operator: "can we shorten this ticket in file
             # warning text its hilariously long and fires all the time." It fires on
             # every over-cap durable send, and the sender already knows what an inbox
             # is — what they need is the number and the way out, not the design
@@ -883,12 +906,15 @@ class MessageGraphInbox:
 
     Reading unions the legacy inbox seeds (still closed by mark_read, exactly as
     before) with window messages (marked read by an append-only `sd msg read`;
-    nothing is closed or deleted). Message ids tell the two apart: windows use
+    nothing is closed or deleted). Set legacy_read=False after the seed cohort
+    drains to remove aggregate legacy reads and fallback marker scans. Exact
+    retained seed receipt lookups remain available. Message ids distinguish them: windows use
     `msg-…`, seeds use the board prefix. Rollback is the config flip back to
     "seed"; window messages stay readable with `sd msg list`.
     """
 
-    def __init__(self, legacy: "TrackerInbox", tracker):
+    def __init__(self, legacy: "TrackerInbox", tracker, *, legacy_read: bool = True):
+        self._legacy_read = legacy_read
         self._legacy = legacy
         self._tracker = tracker
 
@@ -918,6 +944,8 @@ class MessageGraphInbox:
         return self._send(to, body, frm, key)
 
     def _send(self, to, body, frm, key):
+        from .inbox_snapshot import invalidate
+        invalidate()
         v = self._tracker.send_message(to, body, key=key, frm=frm).exact()
         return Message(id=v["id"], to=to, body=body, frm=frm, read=v.get("read_at") is not None)
 
@@ -939,7 +967,7 @@ class MessageGraphInbox:
             raise RuntimeError("ambiguous durable delivery: multiple receipts")
         if matches:
             return matches[0]
-        return self._legacy.find_delivery(me, marker)
+        return self._legacy.find_delivery(me, marker) if self._legacy_read else None
 
     def find_delivery_receipt(self, me: str, marker: str, receipt_id: str) -> Message | None:
         """Read an exact retained native receipt; never normalize a missing owner.
@@ -966,23 +994,70 @@ class MessageGraphInbox:
             raise RuntimeError("exact message recipient/marker UNKNOWN")
         return self._as_message(name, value)
 
+    def _unread_parts(self, me, *, include_legacy=True, counted=False):
+        from dataclasses import asdict
+        legacy_read = self._legacy_read and include_legacy
+        counted_native = counted and callable(getattr(self._tracker, "message_inbox", None))
+        def fetch():
+            native = getattr(self._tracker, 'message_inbox', None)
+            page = native(me.split('/')[-1]) if callable(native) else None
+            if page is not None and (counted or not page['has_more']):
+                window = [self._as_message(me.split('/')[-1], row) for row in page['messages']]
+                total, more = page['total'], page['has_more']
+            elif counted_native:
+                # aegis-n1lu: a counted read (the status bar's --count, the
+                # bounded list view) never falls back to the unbounded
+                # `sd msg list --all-windows`. Without `sd msg inbox` (an older
+                # sd) or after its 408, that listing outgrew quipu's 10 s query
+                # timeout and timed out on every status refresh. UNKNOWN instead.
+                raise RuntimeError('unread count UNKNOWN: bounded `sd msg inbox` is unavailable '
+                                   'or timed out; the unbounded message listing is not used for counts')
+            else:
+                window = self._window_unread(me)
+                total, more = len(window), False
+            result = {'legacy': [asdict(m) for m in self._legacy.unread(me)]
+                      if legacy_read else [], 'window': [asdict(m) for m in window]}
+            if counted_native:
+                result.update(total=total, has_more=more)
+            return result
+        reader = getattr(self._tracker, 'inbox_snapshot', None)
+        # A bounded snapshot must never satisfy an exhaustive unread reader.
+        if counted_native:
+            reader = getattr(self._tracker, 'counted_inbox_snapshot', None)
+        rows = reader(me, legacy_read, fetch) if callable(reader) else fetch()
+        parts = ([Message(**row) for row in rows['legacy']],
+                 [Message(**row) for row in rows['window']])
+        return (*parts, rows.get('total', len(parts[1])), rows.get('has_more', False)) if counted else parts
+
     def unread(self, me: str) -> list[Message]:
-        return self._legacy.unread(me) + self._window_unread(me)
+        legacy, window = self._unread_parts(me)
+        return legacy + window
 
     def unread_count(self, me: str) -> int:
-        return self._legacy.unread_count(me) + len(self._window_unread(me))
+        # Counting legacy mail must not hydrate its field-budgeted metadata.
+        total = self._legacy.unread_count(me) if self._legacy_read else 0
+        _, window, count, _ = self._unread_parts(me, include_legacy=False, counted=True)
+        return total + count
 
     def unread_view(self, me: str, *, limit=100, oldest_first=False):
-        total, legacy = self._legacy.unread_view(me, limit=limit, oldest_first=oldest_first)
-        window = self._window_unread(me)
+        # Legacy metadata has a whole-queue field budget; a page must keep
+        # using its counted bounded reader even when native rows are cached.
+        total, legacy = (self._legacy.unread_view(
+            me, limit=limit, oldest_first=oldest_first) if self._legacy_read else (0, []))
+        _, window, count, more = self._unread_parts(me, include_legacy=False, counted=True)
+        if more and (not oldest_first or limit > len(window)):
+            _, window = self._unread_parts(me, include_legacy=False)
+            count = len(window)
         if not oldest_first:
-            window = list(reversed(window))
+            window.reverse()
         merged = (legacy + window) if oldest_first else (window + legacy)
-        return total + len(window), merged[:limit]
+        return total + count, merged[:limit]
 
     def unread_selected(self, me: str, ids: list[str]) -> list[Message]:
         legacy_ids = [i for i in ids if not self._is_window(i)]
         wanted = {i for i in ids if self._is_window(i)}
+        if legacy_ids and not self._legacy_read:
+            raise RuntimeError("legacy inbox is drained; seed IDs cannot be selected")
         found = self._legacy.unread_selected(me, legacy_ids) if legacy_ids else []
         if wanted:
             found += [m for m in self._window_unread(me) if m.id in wanted]
@@ -1032,11 +1107,15 @@ class MessageGraphInbox:
         return window
 
     def mark_read(self, me: str, ids: list[str] | None = None) -> list[Message]:
+        from .inbox_snapshot import invalidate
+        invalidate()
         if ids is None:
             window = self._window_unread(me)
-            marked = self._legacy.mark_read(me, None)
+            marked = self._legacy.mark_read(me, None) if self._legacy_read else []
         else:
             legacy_ids = [i for i in ids if not self._is_window(i)]
+            if legacy_ids and not self._legacy_read:
+                raise RuntimeError("legacy inbox is drained; seed IDs cannot be marked read")
             wanted = [i for i in dict.fromkeys(ids) if self._is_window(i)]
             window = self._window_to_mark(me, wanted) if wanted else []
             marked = self._legacy.mark_read(me, legacy_ids) if legacy_ids else []

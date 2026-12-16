@@ -3,7 +3,7 @@
     <root>/shantytown.toml    (optional; absent means the built-in defaults)
 
 THE FILENAME IS `shantytown.toml`, NOT `shanty.toml`, for the same reason the
-binary is `st` and not `shanty` (cli.py's docstring): `shanty` is Stiwi's tmux
+binary is `st` and not `shanty` (cli.py's docstring): `shanty` is the operator's tmux
 command — a DIFFERENT program on the same operator's PATH and in the same
 workspaces. `shanty.toml` in a repo root is a file that program has every right
 to claim, and a config file two tools each believe they own is a config file that
@@ -61,10 +61,12 @@ from pathlib import Path
 import os
 
 from .answer import Answer
+from .hygiene import Policy as HygienePolicy, configuration as hygiene_configuration
 
 from . import governor as governor_mod
 from . import hostmem as hostmem_mod
 from . import quiet_detectors
+from . import halt as halt_mod
 from . import session_budget as session_budget_mod
 from .governor import Policy as GovernorPolicy, GovernorError
 from .hostmem import Limits as HostMemLimits
@@ -150,15 +152,32 @@ class Ephemeral:
     job, spend without limit and fan out unseen. Defaults are deliberately
     small; `max_agents = 0` turns spawning off. docs/ephemeral-agents.md.
     """
+    forge_by_repo: dict = field(default_factory=dict)
+    forge_token_ref: str | None = None
+    forgejo_token_ref: str | None = field(default=None, repr=False)
     max_agents: int = 2
+    foreground_signal: str | None = field(default=None, kw_only=True)
+    names: tuple = ()
+    # An explicitly configured class-default value must still beat a pack default.
+    declared_bounds: tuple = field(default=(), kw_only=True)
     lifetime_minutes: int = 60
     max_turns: int = 40
     max_context_k: int = 300
+    queue_jump_label: str | None = "critical-path"
+    queue_jump_priority: int | None = 0
     merge_spacing_minutes: int = 10
     release_bots: tuple = ("github-actions[bot]", "release-please[bot]", "release-plz[bot]")
     # None = inherit the administrator card's `dangerous` posture.
     unattended: bool | None = None
     require_verified_identity: bool = False
+    task_publish_first: bool = True
+    # The pool recruits task jobs from ranked ready work when a slot frees
+    # (shantytown/recruit.py). On by default (aegis-dj67): the governor and the
+    # disk floor are the brakes, and `recruit = false` is the off switch.
+    recruit: bool = True
+    recruit_max_priority: int | None = None
+    recruit_reserve: int = 0
+    mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
     # Independent activation gate for the signed controller launch bridge.
     recruitment_launch_ready: bool = False
@@ -188,6 +207,12 @@ class Ephemeral:
     # to read, edit, test and open a PR. aegis-za4f.3 adds "max_concurrent":
     # live jobs of that type at once; over it a spawn queues like any over-cap.
     limits: dict = field(default_factory=dict)
+    # aegis-js1 cause 4: per-repository overrides of the per-job bounds,
+    # {"owner/name": {job: {"lifetime_minutes": n, "max_turns": n}}}. quipu's
+    # full `just check` outlasts a 40-turn task bound, so four quipu task jobs
+    # stopped before publishing. A repo or job with no entry keeps `limits`.
+    # Each repo may also opt in to committed skill files with writable_tracked.
+    repo_limits: dict = field(default_factory=dict)
     # aegis-za4f.3: a ticket queued longer than this is reported to the
     # administrator and on its item, once, by the tend reap sweep. It stays
     # queued: the TTL makes a stuck queue visible, it never discards work. 0 = off.
@@ -206,6 +231,12 @@ class Ephemeral:
     # chaski-github-work prefix for `lane release` when a merge job ends unmerged;
     # empty = leave it to chaski's lease.
     lane_release: tuple = ()
+
+    def __post_init__(self):
+        if self.forgejo_token_ref is not None and self.forge_token_ref is None:
+            from .deployment_values import deprecated
+            deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')
+            object.__setattr__(self, 'forge_token_ref', self.forgejo_token_ref)
 
 
 @dataclass(frozen=True)
@@ -234,6 +265,9 @@ class Fleet:
     # stop policy's P0-plate rank (aegis-c01c.1). 0 = the administrator never
     # starts work itself; only crew and ephemeral slots count as capacity.
     admin_self_slots: int = 1
+    focus_epics: tuple[str, ...] = ()
+    critical_path_label: str = "critical-path"
+    ops_lane_label: str = "lane:ops"
 
 
 @dataclass(frozen=True)
@@ -267,16 +301,28 @@ class Config:
     jobs_timed_files: str = "refuse"
     # Activation belongs to the producer's declared config, never ambient env.
     escalation_poller_carrier_enabled: bool = False
+    # [escalation] human_proxy: the agent a gate-backstop ask goes to after the
+    # administrator's delivery (aegis-oo2). None = the deployment never said.
+    escalation_human_proxy: str | None = None
+    publication_denylist: dict[str, str] = field(default_factory=dict)
+    publication_item_prefix: str = ""
+    publication_public_forgejo_repos: tuple[str, ...] = ()
+    haul_frozen_items: tuple[str, ...] = ()
+    haul_frozen_labels: tuple[str, ...] = ("hold", "ceremony", "revision-pinned")
+    haul_frozen_label_prefixes: tuple[str, ...] = ("hold:", "ceremony:", "revision-pinned:")
     mode: str = DEFAULT_MODE
     modes: dict[str, list[str]] = field(default_factory=lambda: dict(BUILTIN_MODES))
     hibernate: Hibernate = field(default_factory=Hibernate)
+    triage_recipient_role: str = "administrator"
     admin_wake_budget: AdminWakeBudget = field(default_factory=AdminWakeBudget)
     fleet: Fleet = field(default_factory=Fleet)
     # [crew.<name>] — identity declared IN THIS FILE (GitHub #11). Empty means the
     # file declares no crew, which is the normal case: cards or the graph own it.
     crew: dict[str, Agent] = field(default_factory=dict)
+    launch_forbidden_env_prefixes: tuple[str, ...] = ("SUDO_", "SSH_", "QUIPU_", "SEEDS_", "AWS_")
     accounts: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
+    hygiene: HygienePolicy = field(default_factory=HygienePolicy)
     # [env] — this deployment's plumbing, folded in from env.json (aegis-8calr).
     # KEYS ARE NOT VALIDATED, deliberately, and it is the one table here that
     # isn't: the set is open by construction (a deployment's own guard path, a
@@ -285,17 +331,19 @@ class Config:
     # because every one of them is also settable as an environment variable —
     # that is what a launcher can carry into a pane.
     env: dict[str, str] = field(default_factory=dict)
+    credentials: tuple[dict, ...] = field(default_factory=tuple, repr=False)
     # [tmux] socket — folded in from settings/tmux-socket (aegis-8calr).
     tmux_socket: str | None = None
     # [host] — WHICH RIG HOST this deployment is, and how to reach its peers
     # (aegis-5du1bz). `name` is the deployment's own host name as the graph and
-    # the cards spell it (vati, macbookair-stiwi); DECLARED, never hostname(1),
+    # the cards spell it (the worker host, another host); DECLARED, never hostname(1),
     # for the same reason as the tmux socket: an inferred identity changes
     # meaning with the machine you happen to run on, and this one decides which
     # cards `roles sync` is allowed to write. None = single-host deployment,
     # which is every deployment written before this existed.
     host_name: str | None = None
     host_admission_owner: str | None = None
+    host_admission_hold_seconds: int = 120
     # [host] peer_census_max_age (seconds): a peer's remembered census older
     # than this is advisory only and never holds local launches (aegis-lfeg).
     host_peer_census_max_age: int = 6 * 60 * 60
@@ -323,6 +371,8 @@ class Config:
     # default-off-by-omission rule as the governor.
     session_budget: SessionLimits = field(default_factory=SessionLimits)
     quiet_time: quiet_detectors.Policy = field(default_factory=quiet_detectors.Policy)
+    # [halt] — the automatic fleet halt (aegis-c3wr). Absent means manual only.
+    halt: halt_mod.Policy = field(default_factory=halt_mod.Policy)
     # [hostmem] — the PHYSICAL brake (aegis-do672). A third axis beside the usage
     # governor and the per-session ceiling: tokens are refilled by waiting, RAM is
     # refilled by something finishing, and a governor that can only see the first
@@ -340,6 +390,8 @@ class Config:
     # per-week message windows, and readers union the legacy seeds with them.
     # Rollback is setting it back to "seed"; window messages stay readable.
     inbox_store: str = "seed"
+    # Disable only after the open legacy inbox cohort has drained.
+    inbox_legacy_read: bool = True
     # [inbox] operators: the human operator names (aegis-vpy). A crew or job
     # process can never SIGN as one of these: `[from <operator>]` carries an
     # authority no agent has, so the name is attributable only through the
@@ -355,6 +407,7 @@ class Config:
     # rule the trait model uses, because it is the same question ("who decided
     # this, and how narrowly?"). Empty means every card answers for itself, which
     # is every deployment that predates this table.
+    operator_capture_by_agent: dict[str, bool] = field(default_factory=dict)
     harness_default: str | None = None
     harness_by_role: dict[str, str] = field(default_factory=dict)
     harness_required_by_role: dict[str, str] = field(default_factory=dict)
@@ -373,7 +426,7 @@ class Config:
     # reads as applied).
     model_default: str | None = None
     model_by_role: dict[str, str] = field(default_factory=dict)
-    # WHERE AN AGENT GOES WHEN ITS MODEL IS OUT OF BUDGET (Stiwi 2026-09-21:
+    # WHERE AN AGENT GOES WHEN ITS MODEL IS OUT OF BUDGET (the operator 2026-09-21:
     # "we hit fable limits. we need to support this in st"). A usage limit is
     # not an outage and not an expired login: the account is fine, the agent is
     # fine, and ONE model is unavailable for a while. Nothing in st could say
@@ -471,20 +524,21 @@ def load_or_default(root) -> tuple[Config, str | None]:
 
 # --- parsing ----------------------------------------------------------------
 
-_TOP_KEYS = {"startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
+_TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
-             "ephemeral", "inbox", "escalation_poller"}
+             "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene"}
 _HARNESS_KEYS = {"default", "by_role", "required_by_role"}
 _MODEL_KEYS = {"default", "by_role", "fallback", "fallback_by_role"}
 _STARTUP_KEYS = {"mode"}
 _HIB_KEYS = {"enabled", "max_quiet_minutes"}
 _TMUX_KEYS = {"socket"}
 _HOST_KEYS = {"name", "peers", "min_sync_version", "admission_owner",
-              "peer_census_max_age"}
+              "peer_census_max_age", "admission_hold_seconds"}
 _HOST_PEER_KEYS = {"ssh", "root"}
-_DREAM_KEYS = {"enabled", "interval_minutes", "min_headroom_pct", "domains"}
+_DREAM_KEYS = {"lead_stop", "priority", "lanes", "class_label", "enabled", "interval_minutes", "min_headroom_pct", "domains", "sprint"}
+_SPRINT_KEYS = {"enabled", "provider", "window", "pct", "length_hours", "lanes", "administrator"}
 _CYCLE_ADVICE_KEYS = set(CycleAdvicePolicy.__dataclass_fields__)
 
 
@@ -507,6 +561,16 @@ def _resolve(data: dict, path: Path) -> Config:
     if not isinstance(data, dict):            # tomllib cannot produce this; be explicit
         raise ConfigError(f"{path}: top level must be a table")
     _refuse_unknown(path, "top level", data, _TOP_KEYS)
+
+    capture_agents = {}
+    for name, spec in _table(path, data, "agents").items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name) or not isinstance(spec, dict):
+            raise ConfigError(f"{path}: [agents.<name>] requires a valid agent name and table")
+        _refuse_unknown(path, f"agents.{name}", spec, {"operator_capture"})
+        if "operator_capture" in spec:
+            if type(spec["operator_capture"]) is not bool:
+                raise ConfigError(f"{path}: agents.{name}.operator_capture must be boolean")
+            capture_agents[name] = spec["operator_capture"]
 
     startup = _table(path, data, "startup")
     _refuse_unknown(path, "startup", startup, _STARTUP_KEYS)
@@ -532,6 +596,13 @@ def _resolve(data: dict, path: Path) -> Config:
     # against what `[roles.*]` declares (GitHub #37). No ordering hazard: both
     # tables come out of the same already-parsed `data`.
     declared_roles = _roles(path, _table(path, data, "roles"))
+    from .tier import VALID_ROLES
+    triage = _table(path, data, "triage")
+    _refuse_unknown(path, "triage", triage, {"recipient_role"})
+    recipient = triage.get("recipient_role", "administrator")
+    if (not isinstance(recipient, str) or not recipient.strip()
+            or recipient not in set(VALID_ROLES) | set(declared_roles)):
+        raise ConfigError(f"{path}: [triage] recipient_role must be a built-in or declared role")
     harness_default, harness_by_role, harness_required_by_role = _harness(
         path, _table(path, data, "harness"), declared=set(declared_roles))
     (model_default, model_by_role,
@@ -554,12 +625,60 @@ def _resolve(data: dict, path: Path) -> Config:
     spec_changes = overdue.get("spec_changes",False)
     if type(spec_changes) is not bool:
         raise ConfigError(f"{path}: overdue.spec_changes must be boolean")
-    return Config(mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
+    publication = _table(path, data, "publication")
+    _refuse_unknown(path, "publication", publication, {"denylist", "item_prefix", "public_forgejo_repos"})
+    denylist = _table(path, publication, "denylist")
+    for kind, pattern in denylist.items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", kind) or not isinstance(pattern, str) or not pattern:
+            raise ConfigError("publication.denylist requires safe class names and nonempty regex strings")
+        try:
+            re.compile(pattern)
+        except re.error:
+            raise ConfigError("publication.denylist contains an invalid regex") from None
+    prefix = publication.get("item_prefix", "")
+    if not isinstance(prefix, str) or (prefix and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9-]*-", prefix)):
+        raise ConfigError("publication.item_prefix must be empty or an identifier prefix ending in a hyphen")
+    public_forgejo = publication.get("public_forgejo_repos", [])
+    if (not isinstance(public_forgejo, list)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value)
+                   for value in public_forgejo)):
+        raise ConfigError("publication.public_forgejo_repos must be a list of owner/name repositories")
+    launch = _table(path, data, "launch")
+    _refuse_unknown(path, "launch", launch, {"forbidden_env_prefixes"})
+    prefixes = launch.get("forbidden_env_prefixes", list(Config().launch_forbidden_env_prefixes))
+    if (not isinstance(prefixes, list)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)
+                   for value in prefixes)):
+        raise ConfigError(f"{path}: launch.forbidden_env_prefixes must be a list of nonempty environment prefixes")
+    haul = _table(path, data, "haul")
+    _refuse_unknown(path, "haul", haul, {"frozen_items", "frozen_labels", "frozen_label_prefixes"})
+    items = haul.get("frozen_items", [])
+    if (not isinstance(items, list)
+            or any(not isinstance(value, str)
+                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+                   for value in items)):
+        raise ConfigError(f"{path}: haul.frozen_items must be a list of item identifiers")
+    frozen = {"haul_frozen_items": tuple(items)}
+    for key in ("frozen_labels", "frozen_label_prefixes"):
+        values = haul.get(key, list(getattr(Config(), "haul_" + key)))
+        if (not isinstance(values, list)
+                or any(not isinstance(value, str) or not value.strip() or value != value.strip()
+                       for value in values)):
+            raise ConfigError(f"{path}: haul.{key} must be a list of nonempty labels")
+        frozen["haul_" + key] = tuple(values)
+    try:
+        hygiene = hygiene_configuration(_table(path, data, "hygiene"))
+    except ValueError as error:
+        raise ConfigError(f"{path}: {error}") from error
+    return Config(hygiene=hygiene, **frozen, operator_capture_by_agent=capture_agents, launch_forbidden_env_prefixes=tuple(prefixes), publication_denylist=denylist, publication_item_prefix=prefix,
+                  publication_public_forgejo_repos=tuple(value.lower() for value in public_forgejo),
+                  mode=mode, modes=modes, overdue_spec_changes=spec_changes, overdue_enabled=overdue_enabled,
                   jobs_scheduler=_jobs_scheduler(path, _table(path, data, "jobs")),
                   jobs_graph=_jobs_graph(path, _table(path, data, "jobs")),
                   jobs_timed_files=_jobs_timed_files(path, _table(path, data, "jobs")),
                   escalation_poller_carrier_enabled=_escalation_poller(
                       path, _table(path, data, "escalation_poller")),
+                  escalation_human_proxy=_escalation(path, _table(path, data, "escalation")),
                   overdue_external_unlocks=external_unlocks,
                   accounts=_accounts(path, _table(path, data, "accounts")),
                   memory=_memory(path, _table(path, data, "memory")),
@@ -572,13 +691,16 @@ def _resolve(data: dict, path: Path) -> Config:
                   model_fallback=model_fallback,
                   model_fallback_by_role=model_fallback_by_role,
                   hibernate=_hibernate(path, _table(path, data, "hibernate")),
+                  triage_recipient_role=recipient,
                   admin_wake_budget=_admin_wake_budget(path, _table(path, data, "admin_wake_budget")),
                   fleet=_fleet(path, _table(path, data, "fleet")),
                   crew=_crew(path, _table(path, data, "crew"),
                              declared=set(declared_roles)),
                   env=_env(path, _table(path, data, "env")),
+                  credentials=_credentials(path, data.get("credentials", [])),
                   tmux_socket=_tmux_socket(path, _table(path, data, "tmux")),
                   host_name=_host_name(path, _table(path, data, "host")),
+                  host_admission_hold_seconds=_host_admission_hold_seconds(path, _table(path, data, "host")),
                   host_admission_owner=_host_admission_owner(path, _table(path, data, "host")),
                   host_peer_census_max_age=_host_census_max_age(path, _table(path, data, "host")),
                   host_min_sync_version=_host_sync_version(path, _table(path, data, "host")),
@@ -587,6 +709,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   precedence=_precedence(path, _table(path, data, "precedence")),
                   governor=_governor(path, _table(path, data, "governor")),
                   quiet_time=_quiet_time(path, _table(path, data, "quiet_time")),
+                  halt=_halt(path, _table(path, data, "halt")),
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
@@ -594,11 +717,22 @@ def _resolve(data: dict, path: Path) -> Config:
                   cycle_advice=_cycle_advice(path, _table(path, data, "cycle_advice")),
                   ephemeral=_ephemeral(path, _table(path, data, "ephemeral")),
                   inbox_store=_inbox_store(path, _table(path, data, "inbox")),
+                  inbox_legacy_read=_inbox_legacy_read(path, _table(path, data, "inbox")),
                   inbox_operators=_inbox_operators(path, _table(path, data, "inbox")),
                   path=path)
 
 
 INBOX_STORES = ("seed", "message-graph")
+
+
+def _escalation(path: Path, tbl: dict) -> str | None:
+    _refuse_unknown(path, "escalation", tbl, {"human_proxy"})
+    proxy = tbl.get("human_proxy")
+    if proxy is None:
+        return None
+    if type(proxy) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", proxy):
+        raise ConfigError(f"{path}: escalation.human_proxy must be one agent name")
+    return proxy
 
 
 def _escalation_poller(path: Path, tbl: dict) -> bool:
@@ -610,12 +744,21 @@ def _escalation_poller(path: Path, tbl: dict) -> bool:
 
 
 def _inbox_store(path: Path, tbl: dict) -> str:
-    _refuse_unknown(path, "inbox", tbl, {"store", "operators"})
+    _refuse_unknown(path, "inbox", tbl, {"store", "operators", "legacy_read"})
     store = tbl.get("store", "seed")
     if store not in INBOX_STORES:
         raise ConfigError(f"{path}: inbox.store must be one of {', '.join(INBOX_STORES)}, "
                           f"not {store!r}")
     return store
+
+
+def _inbox_legacy_read(path: Path, tbl: dict) -> bool:
+    enabled = tbl.get("legacy_read", True)
+    if type(enabled) is not bool:
+        raise ConfigError(f"{path}: inbox.legacy_read must be boolean")
+    if not enabled and tbl.get("store", "seed") != "message-graph":
+        raise ConfigError(f"{path}: inbox.legacy_read=false requires message-graph")
+    return enabled
 
 
 def _inbox_operators(path: Path, tbl: dict) -> tuple[str, ...]:
@@ -666,9 +809,64 @@ def _dream(path: Path, tbl: dict) -> DreamPolicy:
     if (not isinstance(domains, list) or not domains
             or any(not isinstance(x, str) or not x.strip() for x in domains)):
         raise ConfigError(f"{path}: dream.domains must be a non-empty string array")
-    return DreamPolicy(enabled=enabled, interval_minutes=interval,
+    lead_stop = tbl.get("lead_stop", False)
+    priority = tbl.get("priority", 1)
+    lanes = tbl.get("lanes", {})
+    if type(lead_stop) is not bool:
+        raise ConfigError(f"{path}: dream.lead_stop must be a boolean")
+    if type(priority) is not int or not 0 <= priority <= 4:
+        raise ConfigError(f"{path}: dream.priority must be 0-4")
+    if not isinstance(lanes, dict):
+        raise ConfigError(f"{path}: dream.lanes must be a table")
+    rotations = {}
+    for name, lane in lanes.items():
+        if not isinstance(lane, dict) or set(lane) != {"domains"}:
+            raise ConfigError(f"{path}: dream.lanes.{name} requires only domains")
+        rotation = lane["domains"]
+        if (not isinstance(rotation, list) or not rotation
+                or any(not isinstance(x, str) or not x.strip() for x in rotation)):
+            raise ConfigError(f"{path}: dream.lanes.{name}.domains must be a non-empty string array")
+        rotations[name] = tuple(x.strip() for x in rotation)
+    label = tbl.get("class_label", DreamPolicy.class_label)
+    if not isinstance(label, str) or not label.strip() or "," in label:
+        raise ConfigError(f"{path}: dream.class_label must be a non-empty single label")
+    return DreamPolicy(lead_stop=lead_stop, priority=priority, lanes=rotations,
+                       class_label=label.strip(), enabled=enabled, interval_minutes=interval,
                        min_headroom_pct=headroom,
-                       domains=tuple(x.strip() for x in domains))
+                       domains=tuple(x.strip() for x in domains),
+                       sprint=_dream_sprint(path, tbl.get("sprint", {})))
+
+
+def _dream_sprint(path: Path, tbl) -> "SprintPolicy":
+    from .dream import SprintPolicy
+    if not isinstance(tbl, dict):
+        raise ConfigError(f"{path}: dream.sprint must be a table")
+    _refuse_unknown(path, "dream.sprint", tbl, _SPRINT_KEYS)
+    d = SprintPolicy()
+    enabled = tbl.get("enabled", d.enabled)
+    pct = tbl.get("pct", d.pct)
+    length = tbl.get("length_hours", d.length_hours)
+    lanes = tbl.get("lanes", list(d.lanes))
+    if type(enabled) is not bool:
+        raise ConfigError(f"{path}: dream.sprint.enabled must be a boolean")
+    for key in ("provider", "window"):
+        value = tbl.get(key, getattr(d, key))
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{path}: dream.sprint.{key} must be a non-empty string")
+    admin = tbl.get("administrator", d.administrator)
+    if not isinstance(admin, str):
+        raise ConfigError(f"{path}: dream.sprint.administrator must be a string")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 < pct <= 100:
+        raise ConfigError(f"{path}: dream.sprint.pct must be a number in (0, 100]")
+    if type(length) is not int or length < 1:
+        raise ConfigError(f"{path}: dream.sprint.length_hours must be a positive integer")
+    if (not isinstance(lanes, list)
+            or any(not isinstance(x, str) or not x.strip() for x in lanes)):
+        raise ConfigError(f"{path}: dream.sprint.lanes must be a string array")
+    return SprintPolicy(enabled=enabled, provider=tbl.get("provider", d.provider).strip(),
+                        window=tbl.get("window", d.window).strip(), pct=float(pct),
+                        length_hours=length, lanes=tuple(x.strip() for x in lanes),
+                        administrator=admin.strip())
 
 
 def _cycle_advice(path: Path, tbl: dict) -> CycleAdvicePolicy:
@@ -1044,6 +1242,13 @@ def _host_admission_owner(path: Path, tbl: dict) -> str | None:
     return owner
 
 
+def _host_admission_hold_seconds(path: Path, tbl: dict) -> int:
+    value = tbl.get("admission_hold_seconds", 120)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ConfigError(f"{path}: [host] admission_hold_seconds must be a positive integer number of seconds")
+    return value
+
+
 def _host_census_max_age(path: Path, tbl: dict) -> int:
     value = tbl.get("peer_census_max_age", 6 * 60 * 60)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -1055,8 +1260,8 @@ def _host_census_max_age(path: Path, tbl: dict) -> int:
 def _host_peers(path: Path, tbl: dict) -> dict:
     """[host.peers.<name>] — how to reach each OTHER host's st (aegis-5du1bz).
 
-        [host.peers.macbookair-stiwi]
-        ssh  = "stiwi@mac.example"
+        [host.peers.example]
+        ssh  = "operator@host.example"
         root = "/opt/st/.shanty"
 
     Both keys are required: the relay is `ssh <ssh> st --root <root> inbox …`,
@@ -1265,34 +1470,90 @@ class TomlRegistry:
             f"source of truth.")
 
 
-_FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots"}
+_FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epics",
+               "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
-                   "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits",
+                   "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
-                   "disk_floor_gb", "disk_path", "release_bots"}
+                   "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
 EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
 
 
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     _refuse_unknown(path, "ephemeral", tbl, _EPHEMERAL_KEYS)
-    values = {}
+    values = {"declared_bounds": tuple(k for k in ("lifetime_minutes", "max_turns") if k in tbl)}
+    from .mini_dispatch import configuration
+    try:
+        values['mini'] = configuration(tbl.get('mini', {}))
+    except ValueError as error:
+        raise ConfigError(f'{path}: ephemeral.{error}') from error
+    publish_first = tbl.get('task_publish_first', True)
+    if type(publish_first) is not bool:
+        raise ConfigError(f'{path}: ephemeral.task_publish_first must be true or false')
+    values['task_publish_first'] = publish_first
+    recruit = tbl.get('recruit', True)
+    if type(recruit) is not bool:
+        raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
+    values['recruit'] = recruit
+    pool = _table(path, tbl, "pool")
+    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve"})
+    reserve = pool.get("reserve", 0)
+    if type(reserve) is not int or reserve < 0:
+        raise ConfigError(f"{path}: ephemeral.pool.reserve must be a nonnegative integer")
+    values["recruit_reserve"] = reserve
+    if "recruit_max_priority" in pool:
+        ceiling = pool["recruit_max_priority"]
+        if type(ceiling) is not int or not 0 <= ceiling <= 4:
+            raise ConfigError(f"{path}: ephemeral.pool.recruit_max_priority must be 0..4")
+        values["recruit_max_priority"] = ceiling
+    if 'forgejo_token_ref' in tbl:
+        from .deployment_values import deprecated
+        deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')
+    ref = tbl.get('forge_token_ref', tbl.get('forgejo_token_ref'))
+    if ref is not None:
+        from .accounts import validate_credential_ref, AccountError
+        try:
+            validate_credential_ref(ref, 'ephemeral.forge_token_ref')
+        except AccountError as error:
+            raise ConfigError(f'{path}: {error}') from None
+    forges = tbl.get('forge_by_repo', {})
+    if (not isinstance(forges, dict) or any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            or kind not in ('github', 'forgejo') for repo, kind in forges.items())):
+        raise ConfigError(f"{path}: ephemeral.forge_by_repo requires owner/name = github or forgejo")
+    values['forge_by_repo'] = dict(forges)
+    values['forge_token_ref'] = ref
+    values['forgejo_token_ref'] = ref
     for key in ("max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                 "merge_spacing_minutes", "queue_ttl_minutes", "disk_floor_gb"):
         value = tbl.get(key, getattr(Ephemeral, key))
-        # max_agents and spacing may be 0 (off / no gap), and a zero queue TTL
-        # means no TTL; a zero lifetime or budget would end every job at its
-        # first stop, which is a typo.
+        # Zero disables the selected lifetime or turn limit; context stays bounded.
         floor = 0 if key in ("max_agents", "merge_spacing_minutes", "queue_ttl_minutes",
-                             "disk_floor_gb") else 1
+                             "disk_floor_gb", "lifetime_minutes", "max_turns") else 1
         if isinstance(value, bool) or not isinstance(value, int) or value < floor:
             raise ConfigError(f"{path}: ephemeral.{key} must be an integer >= {floor}, "
                               f"got {value!r}")
         values[key] = value
+    if "foreground_signal" in tbl:
+        signal = tbl["foreground_signal"]
+        if not isinstance(signal, str) or not Path(signal).is_absolute():
+            raise ConfigError(f"{path}: ephemeral.foreground_signal needs an absolute path")
+        if values["max_agents"] > 1:
+            raise ConfigError(f"{path}: foreground offload requires max_agents = 1 or 0")
+        values["foreground_signal"] = signal
+    names = tbl.get("names", [])
+    if (not isinstance(names, list)
+            or any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9]{1,15}", n)
+                   for n in names)
+            or len(set(names)) != len(names)):
+        raise ConfigError(f"{path}: ephemeral.names must be a list of unique names "
+                          "matching [a-z][a-z0-9]{1,15}")
+    values["names"] = tuple(names)
     bots = tbl.get("release_bots", list(Ephemeral.release_bots))
     if (not isinstance(bots, list) or len(bots) > 16
             or any(not isinstance(b, str) or not re.fullmatch(r"[\w-]+\[bot\]", b) for b in bots)):
@@ -1316,6 +1577,17 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     recruitment_ready = tbl.get("recruitment_launch_ready", False)
     if type(recruitment_ready) is not bool:
         raise ConfigError(f"{path}: ephemeral.recruitment_launch_ready must be true or false")
+    jump_label = tbl.get('queue_jump_label', 'critical-path')
+    jump_priority = tbl.get('queue_jump_priority', 0)
+    if jump_priority == '':
+        jump_priority = None
+    if (jump_label is not None and (not isinstance(jump_label, str)
+            or len(jump_label) > 100 or any(c in jump_label for c in '\r\n\0'))):
+        raise ConfigError(f"{path}: ephemeral.queue_jump_label must be a label or empty")
+    if jump_priority is not None and (type(jump_priority) is not int or not 0 <= jump_priority <= 4):
+        raise ConfigError(f"{path}: ephemeral.queue_jump_priority must be 0..4 or empty")
+    values['queue_jump_label'] = jump_label
+    values['queue_jump_priority'] = jump_priority
     enqueue_enabled = tbl.get("review_enqueue_enabled", False)
     enqueue_command = tbl.get("review_enqueue_command", [])
     if type(enqueue_enabled) is not bool:
@@ -1373,11 +1645,41 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
         _refuse_unknown(path, f"ephemeral.limits.{job}", bounds,
                         {"lifetime_minutes", "max_turns", "max_concurrent"})
         for key, value in bounds.items():
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            floor = 1 if key == "max_concurrent" else 0
+            if isinstance(value, bool) or not isinstance(value, int) or value < floor:
                 raise ConfigError(f"{path}: ephemeral.limits.{job}.{key} must be an "
-                                  f"integer >= 1, got {value!r}")
+                                  f"integer >= {floor}, got {value!r}")
         parsed_limits[job] = dict(bounds)
     values["limits"] = parsed_limits
+    repo_limits = tbl.get("repo_limits", {})
+    if not isinstance(repo_limits, dict):
+        raise ConfigError(f"{path}: [ephemeral.repo_limits] must be a table")
+    parsed_repo_limits = {}
+    for repo, jobs in repo_limits.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not isinstance(jobs, dict):
+            raise ConfigError(f"{path}: [ephemeral.repo_limits] keys are \"owner/name\" tables, got {repo!r}")
+        _refuse_unknown(path, f"ephemeral.repo_limits.{repo}", jobs,
+                        set(EPHEMERAL_JOBS) | {"writable_tracked"})
+        parsed_repo_limits[repo] = {}
+        if "writable_tracked" in jobs:
+            from .job_writable_tracked import validate_prefixes
+            try:
+                parsed_repo_limits[repo]["writable_tracked"] = validate_prefixes(jobs["writable_tracked"])
+            except ValueError as exc:
+                raise ConfigError(f"{path}: ephemeral.repo_limits.{repo}.writable_tracked: {exc}") from exc
+        for job, bounds in jobs.items():
+            if job == "writable_tracked":
+                continue
+            if not isinstance(bounds, dict):
+                raise ConfigError(f"{path}: [ephemeral.repo_limits.\"{repo}\".{job}] must be a table")
+            _refuse_unknown(path, f"ephemeral.repo_limits.{repo}.{job}", bounds,
+                            {"lifetime_minutes", "max_turns"})
+            for key, value in bounds.items():
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ConfigError(f"{path}: ephemeral.repo_limits.{repo}.{job}.{key} must be an "
+                                      f"integer >= 0, got {value!r}")
+            parsed_repo_limits[repo][job] = dict(bounds)
+    values["repo_limits"] = parsed_repo_limits
     by_harness = tbl.get("max_agents_by_harness", {})
     if not isinstance(by_harness, dict):
         raise ConfigError(f"{path}: [ephemeral.max_agents_by_harness] must be a table")
@@ -1428,8 +1730,17 @@ def _fleet(path: Path, tbl: dict) -> Fleet:
         raise ConfigError(f"{path}: fleet.admin_self_slots must be a "
                           f"non-negative integer (0 = the administrator never "
                           f"starts work itself), got {slots!r}")
+    focus = tbl.get("focus_epics", [])
+    if not isinstance(focus, list) or any(not isinstance(x, str) or not x.strip() for x in focus):
+        raise ConfigError(f"{path}: fleet.focus_epics must be an array of nonempty item IDs")
+    labels = {}
+    for key in ('critical_path_label', 'ops_lane_label'):
+        value = tbl.get(key, getattr(Fleet, key))
+        if not isinstance(value, str) or not value.strip():
+            raise ConfigError(f"{path}: fleet.{key} must be a nonempty label")
+        labels[key] = value
     return Fleet(stood_down=down, max_load_per_core=float(load),
-                 admin_self_slots=slots)
+                 admin_self_slots=slots, focus_epics=tuple(dict.fromkeys(focus)), **labels)
 
 
 def _hibernate(path: Path, tbl: dict) -> Hibernate:
@@ -1524,8 +1835,25 @@ def _quiet_time(path: Path, tbl: dict) -> quiet_detectors.Policy:
         raise ConfigError(f"{path}: {exc}") from exc
 
 
+def _halt(path: Path, tbl: dict) -> halt_mod.Policy:
+    try:
+        return halt_mod.parse(tbl)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
 def _admin_wake_budget(path, tbl):
     try:
         return parse_admin_wake_budget(tbl)
     except (ValueError, TypeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _credentials(path, rows):
+    from .credentials import validate
+    try:
+        return validate(rows)
+    except ValueError:
+        raise ConfigError(f"{path}: invalid [[credentials]] declaration; expected unique env names, "
+                          "source=file:/absolute/path|env:NAME|command:argv, "
+                          "deliver=env|file, to=[crew,jobs]") from None

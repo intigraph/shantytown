@@ -11,7 +11,7 @@ The installer puts `st` in `~/.local/bin`. Pinned releases, pipx and a source in
 You need Python 3.11+, `tmux`, and at least one agent program installed and signed in: Claude Code
 is the default, and [Harnesses](harnesses.md) covers Codex, OpenCode and the others. A tracker
 backend is optional. The files tracker needs nothing at all; `beads`, its Rust port `br`, Seeds and
-a Forgejo issue tracker plug in with `--backend` or one line of `[env]`.
+a self-hosted forge issue tracker plug in with `--backend` or one line of `[env]`.
 
 
 ## First run — `st fleet init` asks, and you have a town

@@ -9,6 +9,14 @@ import pytest
 from shantytown import cli, config, gaming, quiet_detectors as detectors, quiet_time as quiet
 
 
+STEAM = """
+[[quiet_time.detector]]
+name = "gaming"
+kind = "steam"
+"""
+FULL_GAMING = STEAM + 'effect = "full"\n'
+
+
 def configure(root, extra=''):
     (root / 'shantytown.toml').write_text('''
 [[quiet_time.detector]]
@@ -54,7 +62,7 @@ def test_continuous_entry_grace_exit_staleness_and_config_change(tmp_path):
 
 
 def test_one_lift_cannot_cancel_other_hold_or_hide_unknown(tmp_path):
-    configure(tmp_path)
+    configure(tmp_path, FULL_GAMING)
     proc = tmp_path / 'proc'
     process(proc, 1, 'Plex')
     gaming.manual(tmp_path)
@@ -407,22 +415,61 @@ def test_builds_only_hold_refuses_heavy_builds_naming_the_hold(tmp_path, monkeyp
     assert 'aegis_quiet_time_build_hold_active 0' in quiet.metrics(lifted)
 
 
-def test_unknown_builds_only_detector_fails_builds_closed_not_launches(tmp_path, monkeypatch, capsys):
+def test_unknown_builds_only_detector_fails_open_with_diagnostics(tmp_path, monkeypatch, capsys):
     configure(tmp_path, BUILDS_ONLY)
     monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status('clear', observed=1000))
     status = quiet.read(tmp_path, now=1000)        # media never probed: UNKNOWN
     assert status.state == 'clear' and not status.held and not status.launch_unknown
-    assert status.builds_held and 'UNKNOWN' in status.build_refusal
-    assert 'aegis_quiet_time_build_hold_active 1' in quiet.metrics(status)
+    assert not status.builds_held and not status.build_refusal
+    assert 'UNKNOWN detectors: media' in status.render()
+    assert 'aegis_quiet_time_build_hold_active 0' in quiet.metrics(status)
     monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
-    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 0
     from shantytown.feed_check import governor_admits
     gate = governor_admits(tmp_path)
     assert gate is None or not gate(None)
 
 
+@pytest.mark.parametrize('effect', [None, '', BUILDS_ONLY])
+def test_gaming_defers_builds_but_admits_work(tmp_path, monkeypatch, capsys, effect):
+    from types import SimpleNamespace
+    from shantytown.feed_check import governor_admits
+    from shantytown.protocols import Agent
+    from shantytown.tmux import NullPanes
+
+    if effect is not None:
+        configure(tmp_path, BUILDS_ONLY + STEAM + effect)
+    (tmp_path / 'gaming').mkdir()
+    (tmp_path / 'gaming/enabled').touch()
+    proc = tmp_path / 'proc'
+    monkeypatch.setattr(gaming.gaming_activity, 'gpu_busy', lambda: None)
+    process(proc, 1, 'fossilize_replay')
+    shader = quiet.probe(tmp_path, proc=proc)
+    assert shader.throttled and shader.builds_held and not shader.held
+    assert 'crew CPU throttled' in shader.render()
+    process(proc, 2, 'reaper', 'SteamLaunch', 'AppId=42')
+    status = quiet.probe(tmp_path, proc=proc)
+    assert status.build_reasons == ('gaming',)
+    assert not status.throttled and not status.held and not status.refusal
+    assert 'aegis_quiet_time_hold_active 0' in quiet.metrics(status)
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--status']) == 1
+    output = capsys.readouterr().out
+    assert 'HEAVY BUILDS HELD — gaming' in output and 'GOVERNOR HOLD' not in output
+    args = SimpleNamespace(root=tmp_path)
+    assert cli._dispatch_gate(args) is None
+    worker = Agent(name='eph-task-abcdef', role='worker', pane='p-worker', harness='claude')
+    runtime = SimpleNamespace(compose=lambda card: 'fixture command')
+    assert cli._launch(args, worker, NullPanes(), runtime, dry_run=True) == cli.OK
+    assert 'would launch in p-worker' in capsys.readouterr().out
+    monkeypatch.setattr(cli, '_cmd_new', lambda a: 0)
+    assert cli.main(['--root', str(tmp_path), 'new', 'worker']) == 0
+    gate = governor_admits(tmp_path)
+    assert gate is None or not gate(None)
+
+
 def test_gaming_keeps_full_hold_alongside_builds_only_media(tmp_path, monkeypatch, capsys):
-    configure(tmp_path, BUILDS_ONLY)
+    configure(tmp_path, BUILDS_ONLY + FULL_GAMING)
     quiet.manual(tmp_path, 'media')
     gaming.manual(tmp_path)
     status = quiet.read(tmp_path)
@@ -436,8 +483,6 @@ def test_gaming_keeps_full_hold_alongside_builds_only_media(tmp_path, monkeypatc
 @pytest.mark.parametrize('extra, message', [
     ('effect = "quiet"\n', 'effect must be one of'),
     ('effect = 1\n', 'effect must be one of'),
-    ('\n[[quiet_time.detector]]\nname = "gaming"\nkind = "steam"\neffect = "no-heavy-builds"\n',
-     'gaming.effect must be full'),
 ])
 def test_effect_is_validated(tmp_path, extra, message):
     configure(tmp_path, extra)
@@ -445,10 +490,10 @@ def test_effect_is_validated(tmp_path, extra, message):
         config.load(tmp_path)
 
 
-def test_effect_defaults_full_and_does_not_invalidate_observations(tmp_path):
+def test_effect_defaults_by_kind_and_does_not_invalidate_observations(tmp_path):
     configure(tmp_path)
     assert {s.name: s.effect for s in config.load(tmp_path).quiet_time.detectors} == {
-        'gaming': 'full', 'media': 'full'}
+        'gaming': 'no-heavy-builds', 'media': 'full'}
     spec = config.load(tmp_path).quiet_time.detectors[1]
     import dataclasses
     assert quiet.fingerprint(spec) == quiet.fingerprint(dataclasses.replace(spec, effect='no-heavy-builds'))
@@ -477,8 +522,7 @@ def test_builds_only_hold_and_its_lift_are_announced(tmp_path):
 
 
 def test_builds_only_unknown_has_its_own_notice_key_and_lift(tmp_path):
-    # builds:media -> media UNKNOWN renders HEAVY BUILDS HELD; recording it as
-    # "clear" would swallow the real lift that follows.
+    # UNKNOWN without a retained cooldown lifts the build hold immediately.
     from shantytown import quiet_notice
     class Reg:
         def all(self):
@@ -496,8 +540,9 @@ def test_builds_only_unknown_has_its_own_notice_key_and_lift(tmp_path):
     sweep(quiet.Status((gaming_clear, ('media', quiet.Observation('manual'))), effects), 1)
     sweep(quiet.Status((gaming_clear, ('media', quiet.Observation('unknown'))), effects), 2)
     data = json.loads(path.read_text())
-    assert data['key'] == 'builds-unknown:media'
-    assert data['message'].startswith('QUIET-TIME HEAVY BUILDS HELD')
+    assert data['key'] == 'clear'
+    assert data['message'].startswith('QUIET-TIME HOLD LIFTED')
+    assert 'UNKNOWN detectors: media' in data['message']
     sweep(quiet.Status((gaming_clear, ('media', quiet.Observation('clear'))), effects), 3)
     data = json.loads(path.read_text())
     assert data['key'] == 'clear' and data['message'].startswith('QUIET-TIME HOLD LIFTED')
@@ -531,3 +576,94 @@ def test_launch_hold_series_keeps_its_unlabelled_meaning(tmp_path):
         'aegis_quiet_time_hold_active 0']
     assert 'aegis_quiet_time_build_hold_active 1' in lines
     assert 'aegis_quiet_time_detector_active{reason="media"} 1' in lines
+
+
+@pytest.mark.parametrize('initial', [False, True])
+def test_failed_media_keeps_last_good_and_bounded_failure_history(tmp_path, monkeypatch, initial):
+    spec = http_spec(effect='no-heavy-builds', grace=0, lift_delay=120)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(initial))
+    first = quiet._probe(tmp_path, spec, tmp_path, 1000)
+    assert first.held == initial
+    def fail(*args):
+        raise TimeoutError('http://secret.invalid/token private body')
+    monkeypatch.setitem(detectors.READERS, 'http_json', fail)
+    for now in range(1001, 1021):
+        value = quiet._probe(tmp_path, spec, tmp_path, now)
+        status = quiet.Status((('media', value),), (('media', 'no-heavy-builds'),))
+        assert status.builds_held == initial
+        assert 'UNKNOWN detectors: media' in status.render()
+        assert 'aegis_quiet_time_probe_ok{reason="media"} 0' in quiet.metrics(status)
+    assert quiet._read(tmp_path, spec, 1119).held == initial
+    assert not quiet._read(tmp_path, spec, 1120).held
+    assert not quiet._probe(tmp_path, spec, tmp_path, 1300).held
+    path = quiet.folder(tmp_path, 'media') / 'state.json'
+    data = json.loads(path.read_text())
+    assert data['last_good'] == dict(state='active' if initial else 'clear', since=1000 if initial else 0, observed=1000)
+    assert len(data['failures']) == 16
+    assert data['failures'][-1] == dict(observed=1300, error='http_json observation failed (TimeoutError)')
+    assert 'secret' not in path.read_text() and 'private' not in path.read_text()
+
+
+def test_full_effect_unknown_still_fails_open_without_retained_media_hold(tmp_path, monkeypatch):
+    spec = http_spec(grace=0, lift_delay=120)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(True))
+    quiet._probe(tmp_path, spec, tmp_path, 1000)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(None, error='sample unavailable'))
+    value = quiet._probe(tmp_path, spec, tmp_path, 1001)
+    status = quiet.Status((('gaming', gaming.Status('unknown')), ('media', value)))
+    assert status.launch_unknown and not status.held and not status.builds_held
+
+
+def test_failed_media_after_ending_uses_last_good_observation(tmp_path, monkeypatch):
+    spec = http_spec(effect='no-heavy-builds', grace=0, lift_delay=120)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(True))
+    quiet._probe(tmp_path, spec, tmp_path, 1000)
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(False))
+    assert quiet._probe(tmp_path, spec, tmp_path, 1010).state == 'ending'
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(None, error='sample unavailable'))
+    assert quiet._probe(tmp_path, spec, tmp_path, 1129).held
+    assert not quiet._probe(tmp_path, spec, tmp_path, 1130).held
+    monkeypatch.setitem(detectors.READERS, 'http_json', lambda *a: detectors.Signal(False))
+    assert quiet._probe(tmp_path, spec, tmp_path, 1131).state == 'clear'
+    data = json.loads((quiet.folder(tmp_path, 'media') / 'state.json').read_text())
+    assert data['last_good']['state'] == 'clear' and len(data['failures']) == 2
+
+
+def test_launch_status_ignores_builds_only_hold_but_builds_status_defers(tmp_path, monkeypatch):
+    # A media builds-only hold made `hold gaming --status` exit 1, which deferred
+    # deploys that only need launch safety. Each consumer now reads its own gate.
+    configure(tmp_path, BUILDS_ONLY)
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status('clear', observed=1000))
+    quiet.manual(tmp_path, 'media')
+    for kind in ('gaming', 'all', 'media'):
+        root = ['--root', str(tmp_path), 'hold', kind]
+        assert cli.main([*root, '--launch-status']) == 0
+        assert cli.main([*root, '--builds-status']) == 1
+        assert cli.main([*root, '--status']) == 1  # legacy aggregate unchanged
+    quiet.manual(tmp_path, 'media', clear=True)
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--builds-status']) == 0
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--launch-status']) == 0
+
+
+def test_full_hold_fails_both_launch_and_builds_status(tmp_path, monkeypatch):
+    configure(tmp_path)  # media defaults to a full hold
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status('clear', observed=1000))
+    quiet.manual(tmp_path, 'media')
+    for flag in ('--launch-status', '--builds-status', '--status'):
+        assert cli.main(['--root', str(tmp_path), 'hold', 'gaming', flag]) == 1
+    # Read-only: neither flag creates or clears a manual hold.
+    assert (quiet.folder(tmp_path, 'media') / 'manual').exists()
+    assert not (quiet.folder(tmp_path, 'gaming') / 'manual').exists()
+
+
+@pytest.mark.parametrize('state, launch, builds', [('shader', 0, 1), ('unknown', 2, 2)])
+def test_launch_status_shader_and_unknown(tmp_path, monkeypatch, state, launch, builds):
+    configure(tmp_path)
+    monkeypatch.setattr(cli, '_warn_if_no_store', lambda a: None)
+    monkeypatch.setattr(gaming, 'read', lambda *a, **k: gaming.Status(state, observed=1000))
+    monkeypatch.setattr(quiet, '_read', lambda *a, **k: quiet.Observation(
+        'clear' if state == 'shader' else 'unknown'))
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--launch-status']) == launch
+    assert cli.main(['--root', str(tmp_path), 'hold', 'all', '--builds-status']) == builds

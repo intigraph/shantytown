@@ -1,12 +1,12 @@
 [project]
 name = "shantytown"
-version = "0.23.0"
+version = "0.51.2"
 description = "A small harness for running a crew of coding agents."
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Steve Brown", email = "scbrown3@gmail.com" }]
-dependencies = ["cryptography>=46,<47"]
+dependencies = ["cryptography>=50.0.0,<51"]
 
 # Declared for TWO reasons, both of which broke a deploy tonight:
 #  1. A top-level assets/ dir gives setuptools' flat-layout auto-discovery two
@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 packages = ["shantytown"]
 
 [project.optional-dependencies]
-test = ["pytest", "rdflib>=7.1,<8", "PyYAML>=6,<7", "pyshacl>=0.30,<1"]
+test = ["pytest", "pytest-timeout>=2.3,<3", "pytest-xdist>=3.6,<4", "rdflib>=7.1,<8", "PyYAML>=6,<7", "pyshacl>=0.30,<1"]
 
 [project.scripts]
 st = "shantytown.cli:main"
@@ -32,6 +32,8 @@ st-context = "shantytown.work_context_command:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+timeout = 120
+timeout_method = "thread"
 pythonpath = ["."]
 
 [tool.setuptools.package-data]

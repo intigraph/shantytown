@@ -36,54 +36,36 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
+from . import job_definitions, job_run_compat
 
 #: Versioned names: a changed lifecycle is a NEW definition. Re-defining the
 #: same name would let one run's history fold against another's edges.
-TASK = {
-    "name": "st-ephemeral-task-v1",
-    "initial": "spawned",
-    "terminal": ["reported", "failed"],
-    "transitions": [
-        {"step": "claim", "from": "spawned", "to": "claimed"},
-        {"step": "work", "from": "claimed", "to": "worked"},
-        {"step": "open-pr", "from": "worked", "to": "pr-open"},
-        {"step": "report", "from": "claimed", "to": "reported"},
-        {"step": "report", "from": "worked", "to": "reported"},
-        {"step": "report", "from": "pr-open", "to": "reported"},
-        {"step": "fail", "from": "spawned", "to": "failed"},
-        {"step": "fail", "from": "claimed", "to": "failed"},
-        {"step": "fail", "from": "worked", "to": "failed"},
-        {"step": "fail", "from": "pr-open", "to": "failed"},
-    ],
-}
-REVIEW = {
-    "name": "st-ephemeral-review-v1",
-    "initial": "spawned",
-    "terminal": ["enqueued", "reported", "changes-requested", "rejected", "failed"],
-    "transitions": [
-        {"step": "claim", "from": "spawned", "to": "claimed"},
-        {"step": "approve", "from": "claimed", "to": "approved"},
-        {"step": "request-changes", "from": "claimed", "to": "changes-requested"},
-        {"step": "reject", "from": "claimed", "to": "rejected"},
-        {"step": "enqueue", "from": "approved", "to": "enqueued"},
-        # Approved but not enqueued by this job (no merge queue on the repo):
-        # the run still ends, and says it ended short of the queue.
-        {"step": "report", "from": "approved", "to": "reported"},
-        {"step": "fail", "from": "spawned", "to": "failed"},
-        {"step": "fail", "from": "claimed", "to": "failed"},
-        {"step": "fail", "from": "approved", "to": "failed"},
-    ],
-}
-DEFINITIONS = {d["name"]: d for d in (TASK, REVIEW)}
+TASK = job_run_compat.TASK
+REVIEW = job_run_compat.REVIEW
+CODE_CHANGE = {'name': job_definitions.NAMES['code-change']}
 
 
 class RunRefused(Exception):
     """A transition the definition or the signer does not allow. Message = why."""
 
 
+def quipu_definitions_enabled():
+    mode = os.environ.get('SHANTY_JOB_DEFINITIONS', 'local')
+    if mode not in ('local', 'quipu'):
+        raise RunRefused('unknown job definition source; expected local or quipu')
+    return mode == 'quipu'
+
+
 def definition_for(job: str | None) -> dict:
     """Review jobs end on a verdict; every other job kind is the task shape."""
-    return REVIEW if job == "review" else TASK
+    if job not in ('task', 'review', 'merge', 'triage'):
+        raise RunRefused(f'unknown job kind {job!r}')
+    if not quipu_definitions_enabled():
+        return REVIEW if job == 'review' else TASK
+    try:
+        return job_definitions.resolve(job)[0]
+    except job_definitions.DefinitionUnavailable as exc:
+        raise RunRefused(str(exc)) from exc
 
 
 def next_state(defn: dict, current: str, step: str) -> str:
@@ -110,7 +92,7 @@ def ending_steps(defn: dict, current: str, verdict: str, *, pr: bool = False) ->
     """
     if current in defn["terminal"]:
         return []
-    if defn is REVIEW:
+    if defn['name'] == REVIEW['name']:
         path = {"approve": ["approve", "report"],
                 "request-changes": ["request-changes"],
                 "reject": ["reject"]}.get(verdict)
@@ -202,6 +184,13 @@ class RegisteredKeySigner:
             os.unlink(f.name)
 
     def start(self, defn: dict, run: str) -> None:
+        if quipu_definitions_enabled():
+            # A name alone can select an unrelated local workflow. Shuttle
+            # must check the same content and persist the pin on its start.
+            self._call("start", defn["name"], run, "--agent", self.identity,
+                       "--version", defn["version"], "--digest",
+                       job_definitions.definition_digest(defn))
+            return
         try:
             self._call("start", defn["name"], run, "--agent", self.identity)
         except RunRefused as e:
@@ -216,6 +205,13 @@ class RegisteredKeySigner:
 
     def verify(self, run: str) -> str:
         return self._call("verify", run)
+
+    def status(self, run: str) -> str:
+        """Shuttle's own folded state for `run` (`run<TAB>def<TAB>state<TAB>...`)."""
+        fields = self._call("status", run).splitlines()[-1].split("\t")
+        if len(fields) < 3 or fields[0] != run:
+            raise RunRefused(f"unreadable shuttle status for {run}")
+        return fields[2]
 
 
 def signer_for(rec: dict) -> Signer | None:
@@ -241,24 +237,39 @@ def _entry(rec: dict) -> dict:
 
 def _definition(entry: dict) -> dict:
     """A stale or hand-edited ledger entry names no known definition: refuse."""
+    kind = next((k for k, name in job_definitions.NAMES.items() if name == entry.get('definition')), None)
+    if kind is None:
+        raise RunRefused(f"unknown run definition {entry.get('definition')!r}")
+    if not entry.get('definition_digest'):
+        if not quipu_definitions_enabled() and entry['definition'] in job_run_compat.DEFINITIONS:
+            return job_run_compat.DEFINITIONS[entry['definition']]
+        raise RunRefused('run has no known pinned definition; cannot infer a digest')
     try:
-        return DEFINITIONS[entry["definition"]]
-    except (KeyError, TypeError):
-        raise RunRefused(f"unknown run definition {entry.get('definition')!r}") from None
+        return job_definitions.resolve(kind, expected=entry['definition_digest'])[0]
+    except job_definitions.DefinitionUnavailable as exc:
+        raise RunRefused(str(exc)) from exc
 
 
 def begin(rec: dict, signer: Signer | None) -> dict:
     """Start the job's run. Returns the `shuttle_run` ledger entry to store."""
-    defn = definition_for(rec.get("job"))
-    entry = {"run": rec["name"], "definition": defn["name"], "state": None,
+    kind = rec.get('job')
+    entry = {"run": rec["name"], "definition": job_definitions.NAMES.get(kind, TASK['name']), "state": None,
              "signer": None, "steps": [], "error": None}
+    if rec.get("workflow_run"):
+        entry["wasInformedBy"] = rec["workflow_run"]
     if signer is None:
         entry["error"] = "no signer configured (SHANTY_JOB_RUNS=none or no shuttle/administrator)"
         return entry
     entry["signer"] = f"{type(signer).__name__}:{signer.identity}"
     try:
+        if quipu_definitions_enabled():
+            defn, digest = job_definitions.resolve(kind)
+            entry['definition_digest'] = digest
+            entry['definition_version'] = defn['version']
+        else:
+            defn = definition_for(kind)
         signer.start(defn, rec["name"])
-    except RunRefused as e:
+    except (RunRefused, job_definitions.DefinitionUnavailable) as e:
         entry["error"] = f"start refused: {e}"
         return entry
     entry["state"] = defn["initial"]
@@ -273,9 +284,18 @@ def step(rec: dict, name: str, signer: Signer | None) -> dict:
     if not entry.get("state"):
         raise RunRefused(f"job {rec.get('name')} has no started run"
                          + (f" ({entry['error']})" if entry.get("error") else ""))
-    defn = _definition(entry)
-    to_state = next_state(defn, entry["state"], name)
+    try:
+        defn = _definition(entry)
+        to_state = next_state(defn, entry["state"], name)
+    except RunRefused as exc:
+        entry['error'] = f'{name} refused: {exc}'
+        rec['shuttle_run'] = entry
+        raise
     if signer is None:
+        # Recorded, not only raised: an ending that silently stopped here left
+        # ledgers at `claimed` with no error, indistinguishable from a cut-off.
+        entry["error"] = f"{name} refused: no signer configured"
+        rec["shuttle_run"] = entry
         raise RunRefused("no signer configured")
     try:
         signer.advance(entry["run"], name)
@@ -290,9 +310,52 @@ def step(rec: dict, name: str, signer: Signer | None) -> dict:
     return entry
 
 
-def end(rec: dict, verdict: str, signer: Signer | None) -> dict:
+def _path_between(defn: dict, start: str, goal: str) -> list[str] | None:
+    """The steps from `start` to `goal` along the definition's edges, if any."""
+    frontier, seen = [(start, [])], {start}
+    while frontier:
+        state, path = frontier.pop(0)
+        if state == goal:
+            return path
+        for t in defn["transitions"]:
+            if t["from"] == state and t["to"] not in seen:
+                seen.add(t["to"])
+                frontier.append((t["to"], [*path, t["step"]]))
+    return None
+
+
+def resync(rec: dict, defn: dict, signer: Signer | None) -> None:
+    """Adopt shuttle's state when the ledger lags it.
+
+    The reporting process can be killed after shuttle signed a step and before
+    the ledger stored it; live ledgers sat at `claimed` while shuttle said
+    `worked` or `reported`, and re-signing `work` from the ledger's stale state
+    is refused by shuttle. Shuttle owns the truth, so a lagging entry catches
+    up along the definition's own edges. A signer without `status`, a read
+    failure or a state the edges cannot reach leaves the entry untouched.
+    """
+    entry = _entry(rec)
+    status = getattr(signer, "status", None)
+    if status is None or entry["state"] in defn["terminal"]:
+        return
+    try:
+        actual = status(entry["run"])
+    except RunRefused:
+        return
+    path = _path_between(defn, entry["state"], actual)
+    if not path:
+        return
+    entry["resynced_from"] = entry["state"]
+    entry["state"] = actual
+    entry["steps"] = [*entry.get("steps", []), *path]
+    rec["shuttle_run"] = entry
+
+
+def end(rec: dict, verdict: str, signer: Signer | None, on_step=None, *, on_terminal=None) -> dict:
     """Walk the run to a terminal state for this result. Stops at the first
-    refusal and leaves it on the entry; never raises (the job must still end)."""
+    refusal and leaves it on the entry; never raises (the job must still end).
+    `on_step(entry)` is called after each signed step so the caller can store
+    it at once: one store at the very end lost every step of a killed ending."""
     entry = _entry(rec)
     if not entry.get("state"):
         return entry
@@ -302,6 +365,10 @@ def end(rec: dict, verdict: str, signer: Signer | None) -> dict:
         entry["error"] = f"end refused: {e}"
         rec["shuttle_run"] = entry
         return entry
+    resync(rec, defn, signer)
+    entry = _entry(rec)
+    if on_step is not None and "resynced_from" in entry:
+        on_step(entry)
     # No job step reports "I opened a PR" to st yet, so a task's ending never
     # claims `open-pr` on the job's say-so; the edge exists for that wiring.
     for name in ending_steps(defn, entry["state"], verdict):
@@ -309,4 +376,9 @@ def end(rec: dict, verdict: str, signer: Signer | None) -> dict:
             step(rec, name, signer)
         except RunRefused:
             break
-    return _entry(rec)
+        if on_step is not None:
+            on_step(_entry(rec))
+    final = _entry(rec)
+    if on_terminal and final.get("state") in defn["terminal"] and not final.get("error"):
+        on_terminal(final)
+    return final

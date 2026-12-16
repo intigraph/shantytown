@@ -337,3 +337,10 @@ def test_status_inventory_page_bound_is_still_unknown():
         return [dict(id=page * 100 + i, context=str(page * 100 + i), status='success')
                 for i in range(50)]
     assert events.evaluate('ci-terminal', 'forgejo/example/project@' + SHA, read=read)[0] is None
+
+
+def test_reader_refuses_unknown_kind_before_transport(monkeypatch):
+    monkeypatch.setattr(events.subprocess, 'run', lambda *a, **k: pytest.fail('transport'))
+    monkeypatch.setattr(events.urllib.request, 'urlopen', lambda *a, **k: pytest.fail('transport'))
+    with pytest.raises(ValueError, match='unsupported forge kind'):
+        events.Reader()('unknown', 'example/project', 'pulls/1')

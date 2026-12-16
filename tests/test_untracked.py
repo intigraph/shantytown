@@ -17,7 +17,8 @@ from shantytown.files import FilesRegistry
 from shantytown.protocols import Agent, WorkItem
 from shantytown.tier import Reason
 from shantytown.untracked import (ESCALATE, ESCALATE_AFTER_S,
-                                  ESCALATE_AFTER_STRIKES, POLL_S, SILENT, WARN,
+                                  ESCALATE_AFTER_STRIKES, HOOKED_POLL_S, POLL_S,
+                                  SILENT, WARN,
                                   WARN_COOLDOWN_S, Governor, plate_reader)
 
 
@@ -50,6 +51,49 @@ def _gov(tmp_path, plate, *, clock=None, **who):
 EMPTY = lambda _who: None                                          # noqa: E731
 HELD = lambda who: WorkItem(id="st-1", title="real work",          # noqa: E731
                             status="in_progress", assignee=who)
+
+
+@pytest.mark.parametrize("state", ["launching", "live", "ending"])
+@pytest.mark.parametrize("plate", [EMPTY, lambda _who: _boom(_who)])
+def test_spawn_bound_work_is_hooked_without_an_assignment(tmp_path, state, plate):
+    from shantytown import ephemeral
+    name = "eph-task-abcdef"
+    ephemeral.write(tmp_path, {"name": name, "state": state, "item": "st-1"})
+    g = _gov(tmp_path, plate, **{name: ("worker", None)})
+    assert g.check(name).why == "work is on the hook"
+
+
+@pytest.mark.parametrize("record", [None, {"state": "done", "item": "st-1"},
+                                    {"state": "live", "item": None}])
+def test_unbound_or_finished_job_still_warns(tmp_path, record):
+    from shantytown import ephemeral
+    name = "eph-task-abcdef"
+    if record is not None:
+        ephemeral.write(tmp_path, dict(record, name=name))
+    g = _gov(tmp_path, EMPTY, **{name: ("worker", None)})
+    assert g.check(name).action == WARN
+
+
+def test_unreadable_spawn_binding_is_unknown(tmp_path):
+    name = "eph-task-abcdef"
+    directory = tmp_path / "ephemeral"
+    directory.mkdir()
+    (directory / f"{name}.json").write_text("{")
+    g = _gov(tmp_path, EMPTY, **{name: ("worker", None)})
+    assert g.check(name).why == "could not read the tracker"
+
+
+def test_finished_spawn_binding_expires_with_poll_cache(tmp_path):
+    from shantytown import ephemeral
+    name = "eph-task-abcdef"
+    record = {"name": name, "state": "live", "item": "st-1"}
+    ephemeral.write(tmp_path, record)
+    clock = _Clock()
+    g = _gov(tmp_path, EMPTY, clock=clock, **{name: ("worker", None)})
+    assert g.check(name).why == "work is on the hook"
+    ephemeral.write(tmp_path, dict(record, state="done"))
+    clock.advance(POLL_S + 1)
+    assert g.check(name).action == WARN
 
 
 def _boom(_who):
@@ -183,7 +227,9 @@ def test_an_escalated_stretch_that_ends_can_escalate_again(tmp_path):
     g.check("weaver")
 
     plate["fn"] = EMPTY                      # ...and a NEW stretch begins
-    clock.advance(POLL_S + 1)
+    # Emptied by someone else, not by weaver's own write: a hooked verdict
+    # stands for HOOKED_POLL_S.
+    clock.advance(HOOKED_POLL_S + 1)
     _grind(g, clock, ESCALATE_AFTER_STRIKES + 1, per)
     assert len(FilesEvents(tmp_path / "events").pending("sattler")) == 2
 
@@ -425,8 +471,90 @@ def test_failed_read_is_unknown_even_after_an_old_hooked_verdict(tmp_path):
     state = {"reader": HELD}
     g = _gov(tmp_path, lambda who: state["reader"](who), clock=clock)
     g.check("weaver")
-    clock.advance(POLL_S + 1)
+    clock.advance(HOOKED_POLL_S + 1)         # a hooked verdict's poll
     state["reader"] = _boom
     g.check("weaver")
     assert g._load("weaver")["hooked"] is True  # historical evidence retained
     assert ledger_activity(tmp_path, "weaver", now=clock())[0] == ACTIVITY_UNKNOWN
+
+
+# --- a hooked verdict is polled less often ------------------------
+
+def _hook_reads(answers):
+    """A plate reader that answers from `answers` in turn and counts calls."""
+    calls = []
+
+    def plate(who):
+        calls.append(who)
+        held = answers[min(len(calls), len(answers)) - 1]
+        return HELD(who) if held else None
+    return plate, calls
+
+
+def test_a_hooked_plate_is_reread_every_hooked_poll_not_every_poll(tmp_path):
+    plate, calls = _hook_reads([True])
+    clock = _Clock()
+    g = _gov(tmp_path, plate, clock=clock)
+    # Nine minutes of tool calls every 30 s read the plate once (a fixed
+    # horizon, not derived from the constant under test)...
+    for _ in range(18):
+        assert g.check("weaver").why == "work is on the hook"
+        clock.advance(30)
+    assert len(calls) == 1
+    # ...and the poll after ten minutes reads it again.
+    clock.t = 1_000_000.0 + 601
+    g.check("weaver")
+    assert len(calls) == 2
+
+
+def test_the_agent_s_own_write_rereads_and_an_emptied_hook_still_warns(tmp_path, monkeypatch):
+    """A close through st empties the hook. The first call at POLL_S
+    reads the plate again and warns, without waiting for HOOKED_POLL_S."""
+    from shantytown import seeds_read_cache
+    plate, calls = _hook_reads([True, False])
+    clock = _Clock()
+    g = _gov(tmp_path, plate, clock=clock)
+    assert g.check("weaver").why == "work is on the hook"
+    monkeypatch.setenv("SHANTY_AGENT", "weaver")
+    seeds_read_cache.invalidate_stale()
+    clock.advance(POLL_S - 1)
+    assert g.check("weaver").why == "work is on the hook" and len(calls) == 1
+    clock.advance(1)
+    assert g.check("weaver").action == WARN
+    assert len(calls) == 2
+
+
+def test_another_agent_s_write_does_not_reread(tmp_path, monkeypatch):
+    from shantytown import seeds_read_cache
+    plate, calls = _hook_reads([True])
+    clock = _Clock()
+    g = _gov(tmp_path, plate, clock=clock)
+    g.check("weaver")
+    clock.advance(POLL_S + 1)
+    monkeypatch.setenv("SHANTY_AGENT", "dearing")
+    seeds_read_cache.invalidate_stale()
+    seeds_read_cache.invalidate_stale(message_only=True)
+    g.check("weaver")
+    assert len(calls) == 1
+
+
+def test_an_unreadable_agent_generation_rereads_after_poll(tmp_path, monkeypatch):
+    from shantytown import seeds_read_cache
+    plate, calls = _hook_reads([True])
+    clock = _Clock()
+    g = _gov(tmp_path, plate, clock=clock)
+    g.check("weaver")
+    monkeypatch.setattr(seeds_read_cache, "agent_generation", lambda agent: None)
+    clock.advance(POLL_S + 1)
+    g.check("weaver")
+    assert len(calls) == 2
+
+
+def test_an_empty_hook_keeps_the_short_poll(tmp_path):
+    plate, calls = _hook_reads([False, True])
+    clock = _Clock()
+    g = _gov(tmp_path, plate, clock=clock)
+    assert g.check("weaver").action == WARN
+    clock.advance(POLL_S + 1)
+    assert g.check("weaver").why == "work is on the hook"
+    assert len(calls) == 2

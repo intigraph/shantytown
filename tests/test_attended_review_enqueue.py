@@ -63,7 +63,7 @@ def test_attended_signed_approval_uses_one_durable_attempt(custody, monkeypatch)
             quipu=q, gh=lambda _: forge(), action=action)
         assert result['state'] == 'queued'
     assert len(calls) == 1
-    assert calls[0]['candidate']['record'].startswith(gv.AEGIS)
+    assert calls[0]['candidate']['record'].startswith(gv.ontology_base())
     assert len(list(directory.glob('*.json'))) == 1
     print('two attended signed approvals, different timestamps -> one adapter call; queued')
 
@@ -123,7 +123,11 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     from test_pr_auto_merge import Forge
     native = Forge()
     native.info.update(forge(3))
+    # The legacy enqueue fixture omits repository identity; native auto-merge
+    # needs it to prove this approval targets an in-repository head.
+    native.info["head"]["repo"] = {"full_name": "o/n"}
     native.info["base"]["ref"] = "main"
+    native.info["base"]["sha"] = "c" * 40
     native.node.update(id=native.info['node_id'], number=3)
     real_auto = cli._spawn_auto_merge
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a, **kw:
@@ -139,14 +143,18 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     if fault != 'command-unset':
         text += '\nreview_enqueue_command = ' + json.dumps([sys.executable, "unused-legacy-adapter"])
     path.write_text(text + '\n')
-    monkeypatch.setattr(cli, '_gh_json', lambda path: (native.gh(path) if '/pulls/' not in path else native.reviews if '/reviews?' in path else native.info))
+    monkeypatch.setattr(cli, '_gh_json', lambda path: (native.gh(path) if '/pulls/' not in path else native.reviews if '/reviews?' in path
+                                                       else native.changed if path.endswith('/files?per_page=100&page=1')
+                                                       else [] if '/files?per_page=100&page=' in path else {**native.info, 'auto_merge': native.node['autoMergeRequest']}))
     if fault == 'command-unset':
         assert _st(root, '--ephemeral', '--job', 'review', '--item', 'it-1',
                    '--repo', 'o/n', '--pr', '3') == cli.REFUSED
         assert eph.records(root) == []
         return
     root, rec = _attended_review(store, monkeypatch)
-    if fault != 'off': assert rec['head'] == HEAD
+    # With enqueue off the launch still pins the open PR's head: an unpinned
+    # hand-spawned review used to approve a PR it could never arm.
+    assert rec['head'] == HEAD
     shared_mode = root.stat().st_mode
     # The CLI writes at the current clock. Keep this pre-existing review older,
     # so exact-record read-back does not correctly reject it as superseded.
@@ -178,7 +186,12 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     assert final['state'] == eph.ENDING and final['result']['verdict'] == 'approve'
     assert root.stat().st_mode == shared_mode
     # Signer trust is advisory for an exact-head internal non-author approval.
-    assert bool(native.calls) is (fault in (None, 'off', 'unsigned')), errors
-    if fault in (None, 'off', 'unsigned'):
+    # The enqueue flag no longer decides whether a review is bound to a head.
+    assert bool(native.calls) is (fault in (None, 'unsigned', 'off')), errors
+    if fault in (None, 'unsigned', 'off'):
         assert '--auto' in native.calls[0]
         assert 'auto-merge enabled' in final['result']['summary']
+        assert final['landing']['state'] == 'auto-merge'
+    if fault == 'wrong-head':
+        assert ('non-author exact-head review job is unproved: the reported head is not '
+                "the review job's pinned head") in final['result']['summary']

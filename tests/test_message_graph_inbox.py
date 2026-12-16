@@ -324,3 +324,73 @@ def test_delivery_lookups_include_expired_mail_so_old_keys_are_never_resent():
     assert box.find_delivery("wu", "MARK-1") == sent
     assert box.find_delivery_receipt("wu", "MARK-1", sent.id) == sent
     assert trk.expired_calls == [True, True]
+
+
+class ForbiddenLegacy:
+    def __getattr__(self, name):
+        raise AssertionError("drained inbox touched legacy reader: " + name)
+
+
+def test_drained_inbox_never_reads_or_marks_legacy_mail():
+    trk = FakeMsgTracker()
+    box = MessageGraphInbox(ForbiddenLegacy(), trk, legacy_read=False)
+    first = box.deliver("wu", "MARK-1 first", frm="grant")
+    second = box.deliver("wu", "second", frm="grant")
+    assert [m.id for m in box.unread("wu")] == [first.id, second.id]
+    assert box.unread_count("wu") == 2
+    total, view = box.unread_view("wu", limit=1, oldest_first=True)
+    assert total == 2 and [m.id for m in view] == [first.id]
+    assert [m.id for m in box.unread_selected("wu", [second.id])] == [second.id]
+    assert box.find_delivery("wu", "absent") is None
+    assert box.find_delivery("wu", "MARK-1").id == first.id
+    # Mixed input refuses before marking even the valid window message.
+    with pytest.raises(RuntimeError, match="drained"):
+        box.mark_read("wu", [first.id, "sd-old"])
+    with pytest.raises(RuntimeError, match="drained"):
+        box.unread_selected("wu", ["sd-old"])
+    assert trk.read_calls == []
+    assert {m.id for m in box.mark_read("wu")} == {first.id, second.id}
+    assert box.unread_count("wu") == 0
+
+
+def test_drained_inbox_keeps_partial_window_evidence_unknown(monkeypatch):
+    trk = FakeMsgTracker()
+    box = MessageGraphInbox(ForbiddenLegacy(), trk, legacy_read=False)
+    monkeypatch.setattr(trk, "list_messages", lambda *a, **k: Answer.capped(
+        [], how="truncated", caveat="budget"))
+    with pytest.raises(PartialAnswer):
+        box.unread_count("wu")
+    with pytest.raises(PartialAnswer):
+        box.mark_read("wu")
+
+
+def test_explicit_drain_configuration_and_board_predicates(tmp_path, monkeypatch):
+    from shantytown.inbox import is_board_message, is_message
+    from shantytown.seeds_plate import message_record_filter, _candidate_tail
+    from shantytown.plate_capacity import real_work
+    cfg, err = _cfg(tmp_path, '[env]\nSHANTY_BACKEND = "seeds"\n[inbox]\nstore = "message-graph"\nlegacy_read = false\n')
+    assert err is None and cfg.inbox_legacy_read is False
+    from shantytown.deployment import command_environment
+    # An ambient root must not override the explicitly selected command root.
+    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path / "other"))
+    with command_environment(tmp_path):
+        assert is_message("inbox: old receipt")  # receipt decoding is unchanged
+        assert not is_board_message("inbox: old receipt")
+        assert not is_board_message("work", ["inbox"])
+        assert message_record_filter() == ""
+        assert _candidate_tail(False, False, False) == ""
+        assert real_work({"title": "work", "labels": ["inbox", "mail", "inbox-body"]})
+    assert is_board_message("inbox: seed backend restored")
+    assert "FILTER NOT EXISTS" in message_record_filter()
+    with command_environment(tmp_path, backend="beads"):
+        assert is_board_message("inbox: explicit seed backend")
+        assert "FILTER NOT EXISTS" in message_record_filter()
+
+
+@pytest.mark.parametrize("text", [
+    '[inbox]\nlegacy_read = false\n',
+    '[inbox]\nstore = "message-graph"\nlegacy_read = "false"\n',
+])
+def test_invalid_drain_configuration_is_refused(tmp_path, text):
+    cfg, err = _cfg(tmp_path, text)
+    assert err and "legacy_read" in err

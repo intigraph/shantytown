@@ -1,6 +1,6 @@
 """EVERY send site is CLASSIFIED, and a new one cannot appear unclassified.
 
-aegis-5vxmz. Stiwi asked for the agent name on "all send keys". The obvious way
+aegis-5vxmz. The operator asked for the agent name on "all send keys". The obvious way
 to guarantee "all" is to prefix at the transport, where every send necessarily
 passes — and that is exactly what this repo must not do: two of the send sites
 carry a shell command line and a prompt answer, not prose (see
@@ -59,9 +59,11 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         ATTRIBUTED_HERE,
         "cycle prompt + haul feed/handoff into an agent's own pane. The chokepoint "
         "for those message composers, so a NEW tend message is signed by default."),
-    ("notify.py", "push_to_admin"): (
+    ("notify.py", "push_to_role"): (
         ATTRIBUTED_HERE,
-        "idle-fleet, blocked-stale and stalled escalations into the admin's pane."),
+        "idle-fleet, blocked-stale and stalled escalations into the admin's pane "
+        "(push_to_admin delegates here), and new-seed/unranked notices into the "
+        "[triage] recipient's pane."),
     ("notify.py", "deliver_backstop"): (
         ATTRIBUTED_HERE,
         "Steve-ask escalation to Hammond from the existing tend pass; "
@@ -75,13 +77,13 @@ INVENTORY: dict[tuple[str, str], tuple[str, str]] = {
         "runtime.trust_answer() — an ANSWER consumed by the folder-trust chooser "
         "during the post-launch live check, "
         "not a message. Signing it would answer a different question."),
-    ("cli.py", "_cmd_inbox"): (
+    ("cli.py", "_send_or_read_inbox"): (
         ATTRIBUTED_UPSTREAM,
-        "msg = attribute(msg, _me(a)) at the top of _cmd_inbox. Behaviour pinned by "
+        "msg = attribute(msg, sender) after sender verification in _send_or_read_inbox. Behaviour pinned by "
         "test_inbox.py::test_a_pane_message_names_its_sender and its control."),
     ("cli.py", "_inbox_durable"): (
         ATTRIBUTED_UPSTREAM,
-        "the same `msg` _cmd_inbox attributed, handed in as a parameter."),
+        "the same `msg` _send_or_read_inbox attributed, handed in as a parameter."),
     ("delivery.py", "supervise"): (
         ATTRIBUTED_UPSTREAM,
         "replays the exact retained pre-type body, preserving its original sender. "
@@ -177,7 +179,7 @@ def test_no_pane_send_site_is_unclassified():
     assert not new, (
         f"UNCLASSIFIED pane send site(s): {sorted(new)}. Every send-keys call types "
         f"at the same prompt the operator uses, so an unsigned one is "
-        f"indistinguishable from Stiwi (aegis-5vxmz). Wrap the text in "
+        f"indistinguishable from the operator (aegis-5vxmz). Wrap the text in "
         f"attribution.attribute(text, sender) and add it here as "
         f"{ATTRIBUTED_HERE!r} — or, if it carries a command line or a prompt "
         f"answer rather than prose, add it as {BARE!r} with the reason.")

@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from .answer import Answer
 from .owner_display_cache import shared_owner_display
 from .query_identity import read_headers, declared_read_operation, declared_query_identity
-from . import seeds_read_cache, seeds_push_read
+from . import seeds_read_cache, seeds_push_read, query_terms
 
 SCHEMA = "https://schema.org/"
 SEEDS = "https://seeds.local/"
@@ -33,6 +33,14 @@ def blocked_on_pattern(subject, target):
 
 
 MESSAGE_PATTERN = json.dumps(r"^\s*(inbox:|mail:)")
+
+
+def message_record_filter(subject: str = "?s") -> str:
+    from .inbox import legacy_inbox_enabled
+    if not legacy_inbox_enabled():
+        return ""
+    return (f"FILTER NOT EXISTS {{ {subject} <{SCHEMA}name> ?message . "
+            f"FILTER(REGEX(STR(?message), {MESSAGE_PATTERN})) }} ")
 
 
 def ask_record_filter(subject: str = "?s") -> str:
@@ -61,6 +69,7 @@ FIELDS = {
         ("specChangedAt", "spec_changed_at"), ("specSummary", "spec_summary"),
         ("specAckVersion", "spec_ack_version"), ("specAckActor", "spec_ack_actor"))},
     SCHEMA + "identifier": "id",
+    SCHEMA + "isPartOf": "parent",
     SCHEMA + "name": "title",
     SCHEMA + "agent": "assignee",
     SCHEMA + "dateModified": "updated_at",
@@ -69,9 +78,11 @@ FIELDS = {
     SEEDS + "ontology/agentContext": "agent_context",
     SEEDS + "ontology/status": "status",
     SEEDS + "ontology/priority": "priority",
+    SEEDS + "ontology/revision": "revision",
     SEEDS + "ontology/rank": "rank",
     SEEDS + "ontology/lane": "lane",
     SEEDS + "ontology/issueType": "issue_type",
+    SEEDS + "ontology/externalBlockerState": "external_blocker_state",
     SCHEMA + "scheduledTime": "defer_until",
     SEEDS + "ontology/deferUntil": "defer_until",
     "http://www.w3.org/2002/12/cal/ical#due": "due_at",
@@ -98,6 +109,14 @@ def _iri(value: str) -> str:
 
 
 def _query(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
+    from .tend_read_reuse import query as reuse_query
+    if verbose:
+        return _query_live(proof, query, timeout, verbose=True)
+    return reuse_query(proof, query, timeout,
+                       lambda: _query_live(proof, query, timeout))
+
+
+def _query_live(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
     timeout = seeds_read_cache.projection_timeout(timeout)
     if not seeds_read_cache.primary_reads_required() and seeds_push_read.enabled():
         if verbose:
@@ -124,17 +143,21 @@ def _query(proof, query: str, timeout: int, *, verbose: bool = False) -> dict:
 
 
 def typed_cells_query(proof, query: str, timeout: int, *, verbose: bool = True) -> dict:
-    """Declare an expanded, typed result read before choosing its transport.
-
-    Item identity cannot be reconstructed from the projection's compact cells.
-    This is a separate supported primary read, never recovery from a push
-    refusal and never evidence about the projection's execution time.
-    """
+    """Select one representation and transport before reading any rows."""
     if verbose is not True:
         raise ValueError("typed cells require the verbose wire representation")
     with declared_query_identity("st-typed-cells", operation="typed-cells"):
-        return _query_wire(proof, query, seeds_read_cache.projection_timeout(timeout),
-                           verbose=True, declared_agent="st-typed-cells")
+        timeout = seeds_read_cache.projection_timeout(timeout)
+        if query_terms.enabled():
+            if seeds_push_read.enabled():
+                if seeds_read_cache.primary_reads_required():
+                    raise ValueError("primary profiling unavailable on the projection")
+                result = seeds_push_read.read(proof, query, timeout, typed=True)
+            else:
+                result = _query_wire(proof, query, timeout, typed=True,
+                                     declared_agent="st-typed-cells")
+            return query_terms.validate(result)
+        return _query_wire(proof, query, timeout, verbose=True, declared_agent="st-typed-cells")
 
 
 def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True) -> dict:
@@ -147,7 +170,7 @@ def root_context_query(proof, query: str, timeout: int, *, verbose: bool = True)
 
 
 def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
-                declared_agent: str | None = None) -> dict:
+                declared_agent: str | None = None, typed=False) -> dict:
     headers = {"Content-Type": "application/json", "X-Quipu-Client": "seeds"}
     headers.update(read_headers())
     if declared_agent is not None:
@@ -156,6 +179,8 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
         # An inherited QUIPU_AGENT normally wins caller attribution. These two
         # explicit read contracts must remain separately measurable even then.
         headers["X-Quipu-Agent"] = declared_agent
+    if typed:
+        headers["Accept"] = query_terms.MEDIA
     payload = {"query": query}
     if verbose:
         payload["verbose"] = True
@@ -169,8 +194,11 @@ def _query_wire(proof, query: str, timeout: int, *, verbose: bool = False,
     with open_read(proof.quipu_url, request, timeout=timeout, opener=urlopen) as response:
         if response.status != 200:
             raise ValueError("plate query did not succeed")
-        body = response.read(8 * 1024 * 1024 + 1)
-        if len(body) > 8 * 1024 * 1024:
+        if typed and response.headers.get("Content-Type") != query_terms.MEDIA:
+            raise ValueError("typed projection media type mismatch")
+        limit = query_terms.LIMIT if typed else 8 * 1024 * 1024
+        body = response.read(limit + 1)
+        if len(body) > limit:
             raise ValueError("plate response byte budget reached")
         result = json.loads(body)
     return _validate_query(result, query)
@@ -348,8 +376,7 @@ def _candidate_tail(only_specs: bool, messages_only: bool, include_messages: boo
             + (f"?s <{SCHEMA}name> ?title . "
                f"FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) "
                if messages_only else "" if include_messages else
-               f"FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?title . "
-               f"FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) }} "))
+               message_record_filter()))
 
 
 def _owner_terms(agent: str) -> list[str]:
@@ -459,7 +486,21 @@ def _retry_owner_projection(function):
             raise ValueError("owner projection recovery allowance must be 3..8")
         budget = {"remaining": tokens,
                   "deadline": time.monotonic() + 3 * kwargs.get("timeout", 30)}
+        from .owner_display_cache import single_attempt
+        if single_attempt():
+            # n0wc: a Stop hook does not loop. It may restart ONCE after a
+            # moved watermark or store change (routine under fleet writes);
+            # an HTTP 408 narrowing restart is not retried, because restarting
+            # a read the store already timed out is what saturates Quipu.
+            # aegis-a5pr: the one-restart cap is its own counter. Setting the
+            # shared recovery tokens to 2 also left a Stop read exactly ONE
+            # entity repair, so a second concurrent write to any owner's item
+            # during a lead's roster read marked every plate UNKNOWN. Repairs
+            # keep the ordinary token allowance (and the time deadline).
+            budget["restarts"] = 1
+            budget["hook"] = True
         error = "projection changed"
+        moved = False
         while budget["remaining"]:
             budget["remaining"] -= 1
             try:
@@ -467,6 +508,16 @@ def _retry_owner_projection(function):
                     return function(*args, **kwargs)
             except seeds_read_cache.WatermarkMoved as changed:
                 error = str(changed)
+                timed_out = isinstance(changed, (CandidateReadTimeout, FieldReadTimeout))
+                moved = not timed_out
+                if budget.get("hook"):
+                    if (timed_out or budget["restarts"] <= 0 or isinstance(
+                            changed, seeds_read_cache.RepairBudgetExhausted)):
+                        # No restart after a store timeout, after the one
+                        # allowed restart, or when repairs used every token.
+                        budget["remaining"] = 0
+                    else:
+                        budget["restarts"] -= 1
                 if isinstance(changed, CandidateReadTimeout):
                     kwargs = {**kwargs, "candidate_batch_size": changed.batch_size}
                 if isinstance(changed, FieldReadTimeout):
@@ -483,6 +534,10 @@ def _retry_owner_projection(function):
                 if budget["remaining"] and not seeds_read_cache.projection_pause(budget):
                     budget["remaining"] = 0
                     error = "owner projection total time budget reached"
+                    moved = False
+        if moved:
+            from .owner_display_cache import CONSISTENCY_MOVED
+            error = f"{CONSISTENCY_MOVED}: {error}"
         return Answer.capped(
             [], how="Seeds owner projection; shared and ephemeral graphs",
             caveat=f"owner plate unreadable within shared retry/time budget: {error}")
@@ -588,9 +643,8 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                     f'<{SEEDS}ontology/status> "open" . '
                     f'FILTER NOT EXISTS {{ ?s <{SCHEMA}agent> ?owner . '
                     'FILTER(STR(?owner) != "") } '
-                    f'FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?title . '
-                    f'FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) }} }} '
-                    f'BIND({json.dumps(g)} AS ?graph) }}'
+                    + message_record_filter() + '} '
+                    + f'BIND({json.dumps(g)} AS ?graph) }}'
                 )
             if feed_owners is not None:
                 terms = [None] if feed_owners else []
@@ -674,6 +728,11 @@ def owner_rows(proof, agent: str | None, *, timeout: int = 30,
                              batch_size=field_batch_size, recover_timeouts=recovery_tokens > 3)
         if include_waits:
             field_options["fields"] = {**FIELDS, SEEDS + "ontology/notes": "notes"}
+        if active_only or plate_owners is not None or decision:
+            # Haul and crew plates need the native revision in the existing
+            # field read. Do not hydrate individual items to recover it.
+            field_options["fields"] = {**field_options.get("fields", FIELDS),
+                                       SCHEMA + "version": "revision"}
         grouped = _project_fields(proof, selected, graphs, timeout, **field_options)
         while True:
             try:
@@ -772,7 +831,8 @@ def ranking_rows(proof, *, timeout: int = 30,
 
     Cohorts, shared and ephemeral graphs, message titles excluded:
       - open, hooked and in_progress, any owner or none (plates and READY);
-      - blocked and deferred, ONLY unowned P0 (the digest's unowned-P0 line).
+      - blocked and deferred unowned P0 (the digest's unowned-P0 line);
+      - closed, blocked and deferred children (epic progress).
 
     Indexed shape (aegis-efa): every branch writes its selective constants
     (priority, status) BEFORE the type triple, because Quipu evaluates a
@@ -785,8 +845,7 @@ def ranking_rows(proof, *, timeout: int = 30,
         if type(max_rows) is not int or max_rows < 1:
             raise ValueError("invalid ranking row budget")
         graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
-        no_message = (f"FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?title . "
-                      f"FILTER(REGEX(STR(?title), {MESSAGE_PATTERN})) }} ")
+        no_message = message_record_filter()
         unowned = (f"FILTER NOT EXISTS {{ ?s <{SCHEMA}agent> ?owner . "
                    'FILTER(STR(?owner) != "") } ')
         branches = []
@@ -794,6 +853,12 @@ def ranking_rows(proof, *, timeout: int = 30,
             for status in RANKING_ACTIVE:
                 branches.append(
                     f"{{ GRAPH {_iri(g)} {{ ?s <{SEEDS}ontology/status> {json.dumps(status)} . "
+                    f"?s a <{SCHEMA}Action> . {no_message}}} "
+                    f"BIND({json.dumps(g)} AS ?graph) }}")
+            for status in ("closed", "blocked", "deferred"):
+                branches.append(
+                    f"{{ GRAPH {_iri(g)} {{ ?s <{SEEDS}ontology/status> {json.dumps(status)} . "
+                    f"?s <{SCHEMA}isPartOf> ?parent . "
                     f"?s a <{SCHEMA}Action> . {no_message}}} "
                     f"BIND({json.dumps(g)} AS ?graph) }}")
             for status in RANKING_WAITING:
@@ -832,7 +897,7 @@ def ranking_rows(proof, *, timeout: int = 30,
                 or not 0 <= row["priority"] <= 4
                 # A candidate whose fields now disagree with the cohort that
                 # selected it changed during the read: UNKNOWN, not dropped.
-                or not (status in RANKING_ACTIVE or (
+                or not (status in RANKING_ACTIVE or (row.get("parent") and status in ("closed", "blocked", "deferred")) or (
                     status in RANKING_WAITING and not owner and row["priority"] == 0))
             ):
                 raise ValueError("incomplete or changed ranking candidate")
@@ -843,23 +908,30 @@ def ranking_rows(proof, *, timeout: int = 30,
 
 
 @declared_read_operation("queue-rows")
-def queue_rows(proof, *, timeout=30):
-    """Only the two capped live lanes, at most 45 subjects; never a board scan."""
-    how = 'Seeds capped Now/Next queue; shared and ephemeral graphs'
+def queue_rows(proof, *, timeout=30, lanes=('now', 'next')):
+    """Only the capped live lanes asked for (both: at most 45 subjects); never a
+    board scan. A reorder within Now reads Now alone: Next's occupancy cannot
+    change Now's order, and an over-cap Next must not freeze it."""
+    from .queue_policy import LANE_CAPS
+    lanes = tuple(lanes)
+    if not lanes or any(lane not in LANE_CAPS for lane in lanes) or len(set(lanes)) != len(lanes):
+        raise ValueError(f'unknown queue lanes {lanes!r}')
+    budget = sum(LANE_CAPS[lane] for lane in lanes)
+    how = 'Seeds capped ' + '/'.join(lane.capitalize() for lane in lanes) + ' queue; shared and ephemeral graphs'
     try:
         graphs = (proof.graph, proof.graph + '#seeds-ephemeral')
         branches = []
         for graph in graphs:
-            for lane in ('now', 'next'):
+            for lane in lanes:
                 branches.append(
                     f'{{ GRAPH {_iri(graph)} {{ ?s <{SEEDS}ontology/lane> {json.dumps(lane)} . '
                     f'?s <{SEEDS}ontology/status> ?status . FILTER(?status != "closed") '
                     f'?s a <{SCHEMA}Action> ' + ask_record_filter() +
                     f'}} BIND({json.dumps(graph)} AS ?graph) }}')
         query = ('SELECT DISTINCT (STR(?s) AS ?subject) ?graph WHERE { '
-                 + ' UNION '.join(branches) + ' } LIMIT 46')
+                 + ' UNION '.join(branches) + f' }} LIMIT {budget + 1}')
         candidates = _query(proof, query, timeout)['rows']
-        if len(candidates) > 45:
+        if len(candidates) > budget:
             raise ValueError('live lane cap or candidate budget exceeded')
         selected = {}
         for candidate in candidates:
@@ -873,6 +945,8 @@ def queue_rows(proof, *, timeout=30):
             raise ValueError('queue fields incomplete')
         from .queue_policy import validate
         rows = validate(list(grouped.values()))
+        if any(row['lane'] not in lanes for row in rows):
+            raise ValueError('queue row outside the requested lanes')
         for subject, row in grouped.items():
             if subject != SEEDS + 'item/' + quote(row['id'], safe=''):
                 raise ValueError('queue subject changed')
@@ -944,6 +1018,12 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
         subjects[subject] = g
         row = grouped.setdefault(subject, {"labels": []})
         key = fields[p]
+        if key == "revision":
+            # Revision is advisory for prompt backoff, never admission. Missing,
+            # malformed or ambiguous versions must allow a prompt, not hide work.
+            revision = value if type(value) is int and 1 <= value <= 2**64 - 1 else None
+            row[key] = revision if key not in row or row[key] == revision else None
+            continue
         if isinstance(value, dict):
             if set(value) != {"datatype", "value"} or key not in (
                 "updated_at",
@@ -961,8 +1041,15 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
             from urllib.parse import unquote
 
             value = unquote(value[len(SEEDS + "principal/") :])
+        if key == "parent":
+            from urllib.parse import unquote
+            if not isinstance(value, str) or not value.startswith(SEEDS + "item/"):
+                raise ValueError("invalid parent item")
+            value = unquote(value[len(SEEDS + "item/"):])
         if key == "notes" and (not isinstance(value, str) or len(value) > 65536):
             raise ValueError("quiet-wait notes exceed bounded text shape")
+        if key == "external_blocker_state" and (not isinstance(value, str) or len(value) > 65536):
+            raise ValueError("native gate ledger exceeds bounded text shape")
         if key == "labels":
             if not isinstance(value, str):
                 raise ValueError("invalid label")
@@ -984,7 +1071,7 @@ def _project_fields(proof, selected, graphs, timeout, *, budget=10000, batch_siz
 # the server log. The halving below stays as the fallback if the limit drops.
 # Derived, not hand-set: cost = subjects x 2 graphs x (FIELDS + notes) x 6 + 4,
 # so adding a field (seeds:lane, aegis-6vto.4) cannot silently push the first
-# attempt over the limit again. 21 fields gave 16; 22 give 15.
+# attempt over the limit again.
 _STRUCTURAL_LIMIT = 4096
 DEFERRED_FIELD_BATCH = (_STRUCTURAL_LIMIT - 4) // (2 * (len(FIELDS) + 1) * 6)
 
@@ -1076,12 +1163,86 @@ def _retry_deferred_projection(function):
     return read
 
 
+SHED_RETRIES = 2  # per read, across all candidate queries
+
+
+def _shed_retry(call, deadline, retries, server):
+    """Run call(time_left); re-send it once quipu stops shedding (aegis-zknv).
+
+    A 429, or this host's busy gate refusing a background read because of one
+    (QuipuBusy), means the query never ran, so the same query re-sent returns
+    the same candidate set; certification still fences the snapshot. The wait
+    is the longer of the response's Retry-After and the recorded busy window;
+    it and the retry come out of the caller's deadline, never extending it. When
+    the retry would not fit, the refusal stands and the read stays UNKNOWN."""
+    from urllib.error import HTTPError
+
+    from . import quipu_busy
+    while True:
+        time_left = deadline - time.monotonic()
+        if time_left <= 0:
+            raise ValueError("deferral candidate time budget reached")
+        try:
+            return call(time_left)
+        except (HTTPError, quipu_busy.QuipuBusy) as error:
+            if isinstance(error, HTTPError) and error.code != 429:
+                raise
+            if retries["left"] <= 0:
+                raise
+            # The longer of the server's Retry-After and the recorded busy
+            # window. If the busy file could not be written, remaining() is 0;
+            # the response's own Retry-After (else quipu_busy's default) still
+            # holds, so a retry never lands inside the server's cooldown.
+            advertised = 0.0
+            if isinstance(error, HTTPError):
+                header = error.headers.get("Retry-After") if error.headers is not None else None
+                try:
+                    advertised = float(header) if header is not None else quipu_busy.DEFAULT_SECONDS
+                except (TypeError, ValueError):
+                    advertised = quipu_busy.DEFAULT_SECONDS
+            wait = max(advertised, quipu_busy.remaining(server), 0.0) + 0.05
+            # Leave room for the query itself, not just the wait. A wait that
+            # does not fit leaves the refusal standing: UNKNOWN, no retry.
+            if time.monotonic() + wait + 1.0 > deadline:
+                raise
+            retries["left"] -= 1
+            time.sleep(wait)
+
+
 @declared_read_operation("deferred-rows")
 @_retry_deferred_projection
 def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=None) -> Answer[list[dict]]:
     """Project evaluation fields; fresh full detail still gates every release."""
     how = "Seeds deferred and dated-open candidate fields; shared and ephemeral graphs"
     fields = {**FIELDS, SEEDS + "ontology/notes": "notes"}
+    # Selection, projection and certification share ONE caller deadline. Each
+    # used to start its own allowance, so a 30 s read ran 34.7 s
+    # and a blind sweep could not say which phase spent it. The trace is fixed
+    # shape: phase names, seconds and counts, never query text or bodies.
+    started = time.monotonic()
+    deadline = started + timeout
+    trace = {"phase": "select", "select": None, "queries": 0,
+             "project": None, "batches": 0, "certify": None}
+    mark = [started]
+
+    def finish(phase, following):
+        now = time.monotonic()
+        trace[phase] = now - mark[0]
+        trace["phase"] = following
+        mark[0] = now
+
+    def timings():
+        def seconds(key):
+            return "-" if trace[key] is None else f"{trace[key]:.2f}s"
+        return (f"select={seconds('select')}/{trace['queries']}q "
+                f"project={seconds('project')}/{trace['batches']}b "
+                f"certify={seconds('certify')} budget={timeout:.0f}s")
+
+    def left(phase):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"deferral {phase} time budget reached")
+        return remaining
     try:
         graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
         branches = []
@@ -1098,22 +1259,19 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     f'BIND({json.dumps(graph)} AS ?graph) }}'
                 )
         if include_asks:
+            # One notes scan per (graph, status) selects both asks (open, blocked,
+            # in_progress) and resume_when gates (open, blocked). Scanning the same
+            # notes twice cost about 3.6 of the 27.8 s budget (aegis-zknv).
             for graph in graphs:
                 for status in ("open", "blocked", "in_progress"):
+                    test = 'CONTAINS(?markerNotes, "steve_quote:")'
+                    if status != "in_progress":
+                        test += ' || CONTAINS(?markerNotes, "resume_when:")'
                     branches.append(
                         f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
                         f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
-                        f'<{SEEDS}ontology/notes> ?askNotes . '
-                        'FILTER(CONTAINS(?askNotes, "steve_quote:")) } '
-                        f'BIND({json.dumps(graph)} AS ?graph) }}')
-        if include_asks:
-            for graph in graphs:
-                for status in ("open", "blocked"):
-                    branches.append(
-                        f'{{ GRAPH {_iri(graph)} {{ ?s a <{SCHEMA}Action> ; '
-                        f'<{SEEDS}ontology/status> {json.dumps(status)} ; '
-                        f'<{SEEDS}ontology/notes> ?gateNotes . '
-                        'FILTER(CONTAINS(?gateNotes, "resume_when:")) } '
+                        f'<{SEEDS}ontology/notes> ?markerNotes . '
+                        f'FILTER({test}) }} '
                         f'BIND({json.dumps(graph)} AS ?graph) }}')
         if target_ids is not None:
             if not target_ids or len(target_ids) > 25:
@@ -1132,14 +1290,15 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
         # refuse the whole read; never hydrate a partially collected candidate set.
         groups = [branches] if target_ids is not None else [[branch] for branch in branches]
         candidates = []
-        deadline = time.monotonic() + timeout
+        retries = {"left": SHED_RETRIES}
         for group in groups:
-            time_left = deadline - time.monotonic()
-            if time_left <= 0:
-                raise ValueError("deferral candidate time budget reached")
+            left("candidate")
+            trace["queries"] += 1
             remaining = 10000 - len(candidates)
-            rows = _query(proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
-                          + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left)["rows"]
+            rows = _shed_retry(lambda time_left, remaining=remaining, group=group: _query(
+                proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
+                + " UNION ".join(group) + f" }} LIMIT {remaining}", time_left),
+                deadline, retries, proof.quipu_url)["rows"]
             if time.monotonic() >= deadline:
                 raise ValueError("deferral candidate time budget reached")
             candidates.extend(rows)
@@ -1154,6 +1313,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             if subject in selected and selected[subject] != graph:
                 raise ValueError("deferral candidate shadows another graph")
             selected[subject] = graph
+        finish("select", "project")
         grouped = {subject: {"labels": [], "notes": None, "assignee": None,
                              "defer_until": None} for subject in selected}
         pairs = list(selected.items())
@@ -1163,7 +1323,8 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             # The server may still refuse this batch's structural cost (a lower
             # limit, more fields). Halve only that explicit refusal; retain
             # both graphs and every field.
-            wire = _deferred_field_rows(proof, batch, graphs, fields, timeout)
+            trace["batches"] += 1
+            wire = _deferred_field_rows(proof, batch, graphs, fields, left("field"))
             total += len(wire)
             if len(wire) >= 10000 or total >= 100000:
                 raise ValueError("deferral field budget reached")
@@ -1199,8 +1360,11 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                         raise ValueError("ambiguous deferral field")
                     seen.add((subject, key))
                     row[key] = value
+        finish("project", "certify")
         seeds_read_cache.certify_projection(
-            proof.quipu_url, graphs, set(selected), DEFERRED_MEMBERSHIP, timeout, urlopen)
+            proof.quipu_url, graphs, set(selected), DEFERRED_MEMBERSHIP,
+            left("certification"), urlopen)
+        finish("certify", "validate")
         statuses = (("closed", "tombstone", "deferred", "open", "blocked", "in_progress")
                     if target_ids is not None else
                     ("deferred", "open", "blocked", "in_progress") if include_asks else
@@ -1221,11 +1385,17 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             return row["priority"], row["created_at"], row["id"]
         rows = [row for status in statuses
                 for row in sorted(grouped.values(), key=ranking) if row["status"] == status]
-        return Answer.complete_read(rows, how=how)
+        return Answer.complete_read(rows, how=f"{how}; {timings()}")
     except seeds_read_cache.WatermarkMoved:
         raise  # Restart all candidates and fields, never just the changed query.
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        return Answer.capped([], how=how, caveat=f"deferral candidates unreadable: {error}")
+        # Name the phase that was running and what each finished phase spent,
+        # so a blind sweep's log says where the budget went.
+        if trace["phase"] in ("select", "project", "certify"):
+            trace[trace["phase"]] = time.monotonic() - mark[0]
+        return Answer.capped([], how=how, caveat=(
+            f"deferral candidates unreadable: {error} "
+            f"[failed in {trace['phase']}; {timings()}]"))
 
 
 @declared_read_operation("unassigned-counts")
@@ -1262,6 +1432,142 @@ def unassigned_counts(proof, *, timeout: int = 30) -> tuple[int, int]:
     return tuple(counts)
 
 
+def _external_state_ready(value, now: str, *, edges=(), identifier=None) -> bool:
+    """Validate the supported Seeds ledger before computing gate readiness."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate external metadata key')
+            result[key] = value
+        return result
+
+    def uint(value):
+        return type(value) is int and 0 <= value <= 2**64 - 1
+
+    def optional_text(value):
+        return value is None or isinstance(value, str)
+
+    def instant(value):
+        # Support canonical dates and UTC instants only. Other XSD encodings
+        # need a matching parser, not a guess that the gate has lapsed.
+        if not isinstance(value, str) or not re.fullmatch(
+                r'\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d*[1-9])?Z)?', value):
+            return False
+        datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return True
+
+    try:
+        if not isinstance(value, str) or len(value.encode("utf-8")) > 65_536:
+            return False
+        ledger = json.loads(value, object_pairs_hook=unique_object)
+        if (not isinstance(ledger, dict) or type(ledger.get("version")) is not int
+                or ledger["version"] != 1
+                or set(ledger) - {"version", "blockers", "managed_status", "generation", "events", "gates"}
+                or type(ledger.get("managed_status")) is not bool
+                or not uint(ledger.get("generation"))
+                or not isinstance(ledger.get("events"), list)
+                or not isinstance(ledger.get("blockers"), dict)
+                or not isinstance(ledger.get("gates", []), list)):
+            return False
+        if set(edges) != set(ledger['blockers']):
+            return False
+        for iri, blocker in ledger['blockers'].items():
+            _iri(iri)
+            if (not isinstance(blocker, dict)
+                    or set(blocker) - {'iri', 'graph', 'ask', 'condition', 'state',
+                                      'observed_at', 'actor', 'created_at'}
+                    or blocker.get('iri') != iri
+                    or not isinstance(blocker.get('ask'), str)
+                    or len(blocker['ask'].encode('utf-8')) > 16_384
+                    or not all(isinstance(blocker.get(k), str) for k in ('condition', 'actor', 'created_at'))
+                    or not optional_text(blocker.get('observed_at'))
+                    or not optional_text(blocker.get('graph'))
+                    or blocker.get('state') != 'done'):
+                return False
+            if blocker.get('graph') is not None:
+                _iri(blocker['graph'])
+        event_ids = set()
+        for event in ledger['events']:
+            if (not isinstance(event, dict)
+                    or set(event) - {'event_id', 'issue_id', 'assignee', 'ready_generation', 'observed_at', 'receipt'}
+                    or not isinstance(event.get('event_id'), str)
+                    or event.get('issue_id') != identifier
+                    or not uint(event.get('ready_generation'))
+                    or event['ready_generation'] > ledger['generation']
+                    or not isinstance(event.get('observed_at'), str)
+                    or not optional_text(event.get('assignee'))
+                    or not optional_text(event.get('receipt'))
+                    or event['event_id'] != f"seeds:unlock:{identifier}:{event['ready_generation']}"
+                    or event['event_id'] in event_ids):
+                return False
+            event_ids.add(event['event_id'])
+        for gate in ledger.get("gates", []):
+            if (not isinstance(gate, dict)
+                    or set(gate) - {"who", "reason", "recheck_at", "actor", "created_at", "lapse_generation"}
+                    or not isinstance(gate.get("actor"), str)
+                    or not isinstance(gate.get("created_at"), str)):
+                return False
+            lapse = gate.get('lapse_generation')
+            if lapse is not None and (not uint(lapse) or lapse > ledger['generation']):
+                return False
+            due = gate.get("recheck_at")
+            if (not instant(due)
+                    or not isinstance(gate.get("who"), str) or not gate["who"].strip()
+                    or not isinstance(gate.get("reason"), str) or not gate["reason"].strip()
+                    or due > now):
+                return False
+        return True
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return False
+
+
+@declared_read_operation("capacity-waiting")
+def external_blocked_ids(proof, owner: str | None, rows: list[dict], *, timeout: int = 30) -> set[str]:
+    """Positive witnesses of open blockers outside this owner's plate.
+
+    Only explicit blocks edges and known nonterminal statuses count. Missing
+    targets/statuses remain counted work. DISTINCT bounds output by the input
+    IDs, independently of the number of blocking edges. No absence is promoted
+    into an external wait.
+    """
+    result = set()
+    for offset in range(0, len(rows), 125):
+        chunk = rows[offset:offset + 125]
+        expected = {r['id'] for r in chunk}
+        values = []
+        for row in chunk:
+            name = owner if owner is not None else row.get('assignee')
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError('external blocker owner UNKNOWN')
+            short = name.rstrip('/').rsplit('/', 1)[-1]
+            spellings = [name, short, SEEDS + 'principal/' + quote(name, safe=''),
+                         SEEDS + 'principal/' + quote(short, safe='')]
+            values.append('(' + _iri(SEEDS + 'item/' + quote(row['id'], safe=''))
+                          + ' ' + ' '.join(json.dumps(n) for n in spellings) + ')')
+        bindings = ' '.join(values)
+        branches = []
+        for graph in (proof.graph, proof.graph + '#seeds-ephemeral'):
+            branches.append(
+                '{ GRAPH ' + _iri(graph) + ' { VALUES (?s ?own ?short ?principal ?shortPrincipal) { ' + bindings + ' } '
+                f'?s a <{SCHEMA}Action> ; <{SCHEMA}identifier> ?id . '
+                + blocked_on_pattern('?s', '?blocker')
+                + f'?blocker a <{SCHEMA}Action> ; <{SEEDS}ontology/status> ?bs . '
+                + 'FILTER(?bs IN ("open","hooked","in_progress","blocked","deferred")) '
+                + 'FILTER NOT EXISTS { '
+                + f'?blocker <{SEEDS}ontology/status> ?otherStatus . FILTER(?otherStatus != ?bs) '
+                + '} '
+                + 'FILTER NOT EXISTS { '
+                + f'?blocker <{SCHEMA}agent> ?bo . FILTER(STR(?bo) IN (?own,?short,?principal,?shortPrincipal)) '
+                + '} } }')
+        wire = _query(proof, 'SELECT DISTINCT ?id WHERE { ' + ' UNION '.join(branches)
+                      + ' } LIMIT 126', timeout)['rows']
+        if len(wire) > len(expected) or any(r.get('id') not in expected for r in wire):
+            raise ValueError('invalid external blocker evidence')
+        result.update(r['id'] for r in wire)
+    return result
+
+
 @declared_read_operation("unblocked-ids")
 def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
     """SDK-native readiness test on already projected IDs, in bounded batches.
@@ -1270,6 +1576,7 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
     native blocks predicate participates; related/parent links do not gate it.
     """
     result = set()
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
     # A correlated NOT EXISTS costs seconds per batch on a real board (61gx).
     # Return eligibility and active-blocker evidence in one observation instead.
@@ -1294,10 +1601,13 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
                     'FILTER(?bs != "closed" && ?bs != "tombstone") ')
                 for evidence, extra in (("eligible", ""), ("blocked", blocker)):
                     branches.append(
-                        f"{{ GRAPH {_iri(graph)} {{ {candidate}{extra} }} "
+                        f"{{ GRAPH {_iri(graph)} {{ {candidate}{extra} "
+                        f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockerState> ?externalState }} "
+                        f"OPTIONAL {{ ?s <{SEEDS}ontology/externalBlockedOn> ?externalEdge . "
+                        "BIND(isIRI(?externalEdge) AS ?externalEdgeIsIri) } } "
                         f"BIND({json.dumps(graph)} AS ?graph) "
                         f"BIND({json.dumps(evidence)} AS ?evidence) }}")
-        query = "SELECT DISTINCT ?id ?graph ?evidence WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
+        query = "SELECT DISTINCT ?id ?graph ?evidence ?externalState ?externalEdge ?externalEdgeIsIri WHERE { " + " UNION ".join(branches) + " } LIMIT 1000"
         wire = _query(proof, query, timeout)["rows"]
         if len(wire) >= 1000 or any(
             not isinstance(r.get("id"), str) or r["id"] not in expected
@@ -1307,6 +1617,29 @@ def unblocked_ids(proof, rows: list[dict], *, timeout: int = 30) -> set[str]:
             raise ValueError("invalid readiness response")
         eligible = {(r["graph"], r["id"]) for r in wire if r["evidence"] == "eligible"}
         blocked = {(r["graph"], r["id"]) for r in wire if r["evidence"] == "blocked"}
+        declarations, edges, malformed_edges = {}, {}, set()
+        for row in wire:
+            key = (row['graph'], row['id'])
+            if 'externalState' in row:
+                declarations.setdefault(key, set()).add(row['externalState'])
+            if 'externalEdge' in row:
+                edge = row['externalEdge']
+                if not isinstance(edge, str) or row.get('externalEdgeIsIri') is not True:
+                    malformed_edges.add(key)
+                else:
+                    edges.setdefault(key, set()).add(edge)
+        # Evidence branches may repeat a declaration/edge. Aggregate the
+        # complete bounded graph/item set before comparing with ledger keys.
+        for key in eligible:
+            states = declarations.get(key, set())
+            if key in malformed_edges or len(states) > 1:
+                blocked.add(key)
+            elif states:
+                if not _external_state_ready(next(iter(states)), now,
+                                             edges=edges.get(key, set()), identifier=key[1]):
+                    blocked.add(key)
+            elif edges.get(key):
+                blocked.add(key)
         if not blocked <= eligible:
             raise ValueError("invalid readiness evidence")
         # A blocker in another graph must not suppress an eligible observation.
@@ -1330,9 +1663,7 @@ def ready_count(proof, *, timeout: int = 30, now=None) -> int:
             f'a <{SCHEMA}Action> ; <{SCHEMA}identifier> ?id . '
             f'OPTIONAL {{ ?s <{SCHEMA}scheduledTime> ?due }} '
             f'OPTIONAL {{ ?s <{SEEDS}ontology/deferUntil> ?legacy_due }} '
-            f'FILTER NOT EXISTS {{ ?s <{SCHEMA}name> ?message . '
-            f'FILTER(REGEX(STR(?message), {MESSAGE_PATTERN})) }} '
-            + ask_record_filter() + ops_record_filter() +
+            + message_record_filter() + ask_record_filter() + ops_record_filter() +
             'FILTER NOT EXISTS { ' + blocked_on_pattern('?s', '?blocker') +
             f'?blocker <{SEEDS}ontology/status> ?bs . ?s a <{SCHEMA}Action> . '
             'FILTER(?bs != "closed" && ?bs != "tombstone") } } '

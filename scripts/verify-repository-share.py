@@ -102,7 +102,38 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
     raise ValueError("repository pendant unverified after bounded trusted-producer wait; " + last_read)
 
 
+def verify_published_event(event):
+    """Validate the completion signal against the immutable tag and public bytes."""
+    if not isinstance(event, dict) or event.get("action") != publisher.PUBLISHED_EVENT:
+        raise ValueError("unexpected publication event")
+    repository = event.get("repository")
+    if not isinstance(repository, dict) or repository.get("full_name") != publisher.EVENT_REPOSITORY:
+        raise ValueError("unexpected event repository")
+    payload = event.get("client_payload")
+    if not isinstance(payload, dict) or payload.get("schema") != "quipu.repository-share-published/v1":
+        raise ValueError("invalid publication event schema")
+    tag, revision, archive_sha = (payload.get(key) for key in
+                                  ("release_tag", "source_revision", "archive_sha256"))
+    if (not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.-]+)?", tag)
+            or not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision)
+            or not isinstance(archive_sha, str) or not re.fullmatch("[0-9a-f]{64}", archive_sha)):
+        raise ValueError("invalid publication event identity")
+    actual = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "refs/tags/" + tag + "^{commit}"], text=True).strip()
+    if actual != revision:
+        raise ValueError("publication event does not match release tag")
+    # The trusted host has already read back the complete trio. Missing assets
+    # are a failure here, not another forty-minute producer wait.
+    proof = wait(tag, revision, attempts=1)
+    if proof["archive_sha256"] != archive_sha:
+        raise ValueError("publication event archive digest mismatch")
+    return proof
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) == 3 and sys.argv[1] == "--published-event":
+        print(json.dumps(verify_published_event(json.loads(Path(sys.argv[2]).read_text()))))
+    elif len(sys.argv) != 3:
         raise SystemExit("usage: verify-repository-share.py <release-tag> <exact-release-sha>")
-    print(json.dumps(wait(sys.argv[1], sys.argv[2])))
+    else:
+        print(json.dumps(wait(sys.argv[1], sys.argv[2])))

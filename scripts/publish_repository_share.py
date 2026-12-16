@@ -19,6 +19,8 @@ import tempfile
 sys.dont_write_bytecode = True
 
 REPOSITORY = "scbrown/shantytown"
+EVENT_REPOSITORY = "intigraph/shantytown"
+PUBLISHED_EVENT = "repository-pendant-published"
 MEMBERS = {"export.nt", "export.ttl", "payload.nq", "manifest.json", "manifest.ttl", "shapes.ttl", "queries.ttl", "alignments.ttl"}
 
 # Same ancillary byte bound as the native share contract. This source route
@@ -60,9 +62,9 @@ def alignment_provenance(stage):
     return {"alignments_sha256": digest}
 
 
-def command(args):
+def command(args, *, input=None):
     try:
-        return subprocess.run([str(v) for v in args], check=True, capture_output=True, text=True).stdout
+        return subprocess.run([str(v) for v in args], check=True, capture_output=True, text=True, input=input).stdout
     except subprocess.CalledProcessError as error:
         # Print the failing tool's own (bounded) stderr before re-raising. The
         # traceback alone names the command but not why it failed, and the
@@ -133,6 +135,27 @@ def held():
     except OSError as error:
         raise ValueError("cannot inspect publication hold") from error
     return True
+
+
+def notify_verified_publication(receipt, output):
+    """Signal completion, never a release-start guess about when assets will exist."""
+    payload = {
+        "event_type": PUBLISHED_EVENT,
+        "client_payload": {
+            "schema": "quipu.repository-share-published/v1",
+            "release_tag": receipt["release_tag"],
+            "source_revision": receipt["source_revision"],
+            "archive_sha256": receipt["archive_sha256"],
+        },
+    }
+    # Retain delivery before signalling. An uncertain POST must never cause an
+    # upload retry; recovery redispatches verification from this exact receipt.
+    with (output / "verification-event.started.json").open("x") as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+    command(["gh", "api", "--method", "POST",
+             "repos/" + EVENT_REPOSITORY + "/dispatches", "--input", "-"],
+            input=json.dumps(payload))
+    (output / "verification-event.accepted.json").write_text(json.dumps(payload, sort_keys=True) + "\n")
 
 
 def publish(tag, revision, output):
@@ -235,6 +258,7 @@ def publish(tag, revision, output):
             "asset_sha256": {name: digest(downloaded / name) for name in names},
         }
         (output / "delivery.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        notify_verified_publication(receipt, output)
         return receipt
 
 

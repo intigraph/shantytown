@@ -1,0 +1,569 @@
+"""Refuse private operational tokens before publishing forge metadata.
+
+# arming: library -- called by PR creation and both guarded push paths.
+"""
+from collections import Counter
+from functools import cache
+import hashlib
+import json
+from pathlib import PurePosixPath
+import re
+import subprocess
+from urllib.parse import quote
+
+
+class Refused(ValueError):
+    pass
+
+
+# Deployment names belong in configuration; only generic shapes are built in.
+_PATTERNS = {
+    "private-key": re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
+    "token": re.compile(r"(?i)\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|(?:secret|token|password|api_key)\s*[\"']?\s*[:=]\s*[\"']?[a-z0-9_+/=-]{16,})"),
+    "digest": re.compile(r"(?<![a-z0-9])[a-f0-9]{64}(?![a-z0-9])", re.I),
+}
+
+
+def policy():
+    from . import config
+    from .cli import _default_root
+    try:
+        return config.load(_default_root())
+    except (config.ConfigError, OSError):
+        raise Refused("publication refused: configuration unreadable") from None
+
+
+_BARE_ITEM = re.compile(r"(?<![\w-])(?=[a-z0-9]{4}\b)(?=[a-z0-9]*[a-z])(?=[a-z0-9]*[0-9])[a-z0-9]{4}(?![\w-]|\.[0-9])", re.I)
+
+
+def item_checker():
+    """One exact selected-tracker read per candidate per publication attempt."""
+    @cache
+    def exists(token):
+        prefix = policy().publication_item_prefix
+        if not prefix:
+            return False
+        from types import SimpleNamespace
+        from .cli import _default_root, _raw_tracker
+        from .tracker_result import ItemNotFound
+        # Resolve the store exactly as the CLI does. root=None made deployment
+        # config unreadable, so every candidate token refused as unreadable.
+        tracker = _raw_tracker(SimpleNamespace(root=_default_root()))
+        identifier = prefix + token
+        try:
+            # Native Seeds has a typed absence; legacy ambiguous misses refuse.
+            read = getattr(tracker, "defer_read", tracker.get)
+            item = read(identifier)
+        except ItemNotFound:
+            return False
+        if item.id != identifier:
+            raise ValueError("tracker identity unproved")
+        return True
+    return exists
+
+
+def public_target(api, repo, *, forge="github", configuration=None):
+    """GitHub: only a fresh explicit private/internal visibility exempts a target.
+
+    Forgejo: internal unless the deployment declares the repository public.
+    """
+    try:
+        info = api(f"repos/{repo}")
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+        raise Refused("publication refused: target visibility unreadable") from None
+    if forge == "forgejo":
+        if (not isinstance(info, dict) or info.get("full_name") != repo
+                or type(info.get("private")) is not bool
+                or type(info.get("internal")) is not bool):
+            raise Refused("publication refused: target visibility unreadable")
+        if "visibility" in info and info["visibility"] != (
+                "private" if info["private"] else "internal" if info["internal"] else "public"):
+            raise Refused("publication refused: target visibility unreadable")
+        if info["private"] or info["internal"]:
+            return False
+        # A Forgejo instance is usually on a LAN host, where "public" means
+        # visible inside the estate. Treating that flag as world-public refused
+        # an internal repository's commit for carrying a tracker id. Only a
+        # deployment declaration proves a Forgejo repository is world-public.
+        return repo.lower() in (configuration if configuration is not None else policy()).publication_public_forgejo_repos
+    if isinstance(info, dict) and info.get("full_name", repo) != repo:
+        raise Refused("publication refused: target visibility unreadable")
+    visibility = info.get("visibility") if isinstance(info, dict) else None
+    if not isinstance(visibility, str) or visibility not in {"public", "private", "internal"}:
+        raise Refused("publication refused: target visibility unreadable")
+    return visibility == "public"
+
+
+# Workflow release pins are public integrity values, unlike opaque digests in
+# metadata. Match the whole command and exempt only its checksum, not comments.
+_CHECKSUM_ASSIGNMENT = re.compile(
+    r"^\s*(?:-\s*)?[\w]*sha256[\w]*\s*[:=]\s*[\"']?"
+    r"([a-f0-9]{64})[\"']?\s*(?:#.*)?$", re.I)
+_CHECKSUM_VERIFY = re.compile(
+    r"^\s*(?:-\s*run:\s*)?echo\s+[\"']([a-f0-9]{64})\s+[^\"']+"
+    r"[\"']\s*\|\s*sha256sum\s+(?:-c|--check)(?:\s+-)?\s*$", re.I)
+_CHECKSUM_FLAG = re.compile(r"^\s*--sha256\s+([a-f0-9]{64})(?:\s+\\)?\s*$", re.I)
+_CHECKSUM_PRINTF = re.compile(
+    r"^\s*printf '%s  %s\\n' ([a-f0-9]{64}) \"[^\"\n]+\""
+    r"\s*\|\s*sha256sum --check(?: --status)?\s*$", re.I)
+
+
+# Structured release pins are public integrity data. Require a named checksum
+# field; generic checksum names also need nearby artifact evidence.
+_ARTIFACT_FIELD = re.compile(
+    r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
+    r'(?:artifact|file|url|tag|ref|version)["\']?\s*[:=]\s*[^\s#},]+', re.I)
+_RELEASE_URL = re.compile(r'^\s*https://[^\s/]+/[^\s]*releases/[^\s]+\s*$', re.I)
+_ARTIFACT_CHECKSUM = re.compile(
+    r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
+    r'(?P<key>sha256|checksum|[a-z][a-z0-9_]*_(?:sha256|sha|digest))["\']?\s*[:=]\s*'
+    r'["\']?(?P<digest>[a-f0-9]{64})["\']?(?=\s*(?:[,}#]|$))', re.I)
+
+
+def _artifact_checksums(text):
+    spans = set()
+    lines = text.split('\n')
+    offset = 0
+    for index, line in enumerate(lines):
+        nearby = lines[max(0, index - 1):index + 2]
+        # Comments cannot supply the evidence for admitting an opaque value.
+        artifact = any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
+                       or _RELEASE_URL.fullmatch(part) for part in nearby)
+        for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
+            if re.search(r'token|secret|key|password|credential|auth', pin['key'], re.I):
+                continue
+            if artifact or pin['key'].lower().endswith(('_sha256', '_sha', '_digest')):
+                spans.add((offset + pin.start('digest'), offset + pin.end('digest')))
+        offset += len(line) + 1
+    return spans
+
+
+# Consume angle brackets as a unit so malformed IRIs cannot admit URL suffixes.
+_CONTENT_IRI = re.compile(
+    r"<[^<>]*>|(?<![\w:])(?:urn:|https?://)[^\s<>\"'\\]+", re.I)
+
+
+def _iri_checksums(text):
+    spans = set()
+    for match in _CONTENT_IRI.finditer(text):
+        iri = match.group()
+        value = iri[1:-1] if iri.startswith('<') else iri
+        if re.search(r'\s', value) or not re.match(r'[a-z][a-z0-9+.-]*:', value, re.I):
+            continue
+        for digest in _PATTERNS['digest'].finditer(iri):
+            # '-' and ':' only: a hash after '/' is the shape of a secret path token
+            # (for example a webhook URL), so path segments keep refusing.
+            if digest.start() and iri[digest.start() - 1] in '-:':
+                spans.add((match.start() + digest.start(), match.start() + digest.end()))
+    return spans
+
+
+def _call_arguments(text, name):
+    """Parse one complete Rust call, preserving argument offsets in the input."""
+    opening = re.match(r"\s*" + re.escape(name) + r"\s*\(", text)
+    if not opening:
+        return None
+    stack = [')']
+    start = pos = opening.end()
+    arguments = []
+    while pos < len(text):
+        char = text[pos]
+        if text.startswith(('//', '/*'), pos):
+            return None
+        if char == '"':
+            string = re.match(r'"(?:[^"\\]|\\.)*"', text[pos:], re.S)
+            if not string:
+                return None
+            pos += string.end()
+            continue
+        if char in '([{':
+            stack.append({'(': ')', '[': ']', '{': '}'}[char])
+        elif char in ')]}':
+            if char != stack.pop():
+                return None
+            if not stack:
+                if text[pos + 1:].strip():
+                    return None
+                if text[start:pos].strip():
+                    arguments.append((start, pos))
+                return arguments
+        elif char == ',' and len(stack) == 1:
+            arguments.append((start, pos))
+            start = pos + 1
+        pos += 1
+    return None
+
+
+def _asserted_checksums(text):
+    """Only standalone, complete assertions prove an expected checksum literal.
+
+    Balancing calls keeps a nearby digest operation from blessing an unrelated
+    string, or a diagnostic message supplied as a third assertion argument.
+    """
+    spans = set()
+    tokens = re.finditer(
+        r'//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:[^"\\]|\\.)*(?:"|\Z)'
+        r'|(?P<assertion>^[ \t]*assert_eq!\s*\([\s\S]*?\)\s*;)', text, re.M)
+    for statement in tokens:
+        if statement.group().startswith('/*') and '/*' in statement.group()[2:]:
+            return set()
+        if statement.lastgroup != 'assertion':
+            continue
+        call = statement.group().rstrip().removesuffix(';')
+        args = _call_arguments(call, 'assert_eq!')
+        if not args or len(args) != 2:
+            continue
+        actual = call[slice(*args[0])]
+        formatted = _call_arguments(actual, 'format!')
+        if not formatted or len(formatted) != 2:
+            continue
+        if actual[slice(*formatted[0])].strip() != '"{:x}"':
+            continue
+        digest = _call_arguments(actual[slice(*formatted[1])], 'Sha256::digest')
+        if not digest or len(digest) != 1:
+            continue
+        expected = re.fullmatch(r'\s*"([a-f0-9]{64})"\s*', call[slice(*args[1])], re.I)
+        if expected:
+            offset = statement.start() + args[1][0]
+            spans.add((offset + expected.start(1), offset + expected.end(1)))
+    return spans
+
+
+# Every Cargo.lock dependency entry carries a public registry sha256, so a
+# dependency bump was refused as an opaque digest. Admit only the exact
+# lockfile line shape, and only in a file named Cargo.lock.
+_CARGO_LOCK_CHECKSUM = re.compile(r'checksum = "([a-f0-9]{64})"')
+
+
+_LOCKFILES = {"Cargo.lock": "cargo", "uv.lock": "hash", "poetry.lock": "hash"}
+
+
+def lockfile_kind(path):
+    """'cargo' or 'hash' for a repository lockfile path in any directory, else False.
+
+    aegis-n27d.8.2 G2 (sattler ruling): lockfile checksum fields are exempt
+    from the digest class. Every dependency change adds them, and they are
+    package hashes, not private digests."""
+    name = PurePosixPath(path)
+    if not path or path.startswith("/") or ".." in name.parts:
+        return False
+    return _LOCKFILES.get(name.name, False)
+
+
+def cargo_lock_path(path):
+    """A repository path whose file name is Cargo.lock, in any directory."""
+    return lockfile_kind(path) == "cargo"
+
+
+def test_path(path):
+    """A repository path inside a directory named tests, at any depth."""
+    parts = PurePosixPath(path).parts
+    return (bool(path) and not path.startswith("/") and ".." not in parts
+            and "tests" in parts[:-1])
+
+
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False, spans=False):
+    """Return token locations without retaining matched text.
+
+    With spans=True each hit is (field, kind, start, end) so redact() can
+    replace exactly what the guard would refuse."""
+    item_exists = item_exists or item_checker()
+    patterns = dict(_PATTERNS)
+    # Every configured denylist class names estate-internal detail, so none of
+    # them guards an internal target. A hardcoded allowlist of kinds let the
+    # deployed host-name and fleet-path classes refuse internal Forgejo repos.
+    # Built-in credential classes stay enforced on every target. The digest
+    # class guards opaque operational digests from public view only: enforcing
+    # it on a private Forgejo repository refused a finished job's tree, so the
+    # job's work never published. Visibility comes from public_target(), which
+    # reads the forge and treats an unreadable answer as a refusal.
+    # The policy is still read on internal targets: unreadable configuration
+    # refuses everywhere rather than passing silently.
+    if not public:
+        del patterns["digest"]
+    denylist = policy().publication_denylist
+    for kind, pattern in (denylist.items() if public else ()):
+        # Reusing a class must not weaken the built-in digest check.
+        patterns["configured-" + kind] = re.compile(pattern)
+    hits = []
+    for field, text in fields:
+        if not isinstance(text, str):
+            raise Refused("publication refused: text unreadable")
+        asserted = (_asserted_checksums(text) | _artifact_checksums(text) | _iri_checksums(text)
+                    if release_checksums else set())
+        for match in (_BARE_ITEM.finditer(text) if public else ()):
+            line = text.count("\n", 0, match.start()) + 1
+            column = match.start() - text.rfind("\n", 0, match.start())
+            try:
+                exists = item_exists(match.group().lower())
+                if not isinstance(exists, bool):
+                    raise ValueError("tracker result unproved")
+            except Exception:
+                raise Refused(f"publication refused: item-id at {field} {line}:{column}: tracker unreadable") from None
+            if exists:
+                hits.append((field, "item-id", match.start(), match.end()) if spans
+                            else (field, "item-id", line, column))
+        for kind, pattern in patterns.items():
+            # Shared cross-repo sha256 test vectors are public fixtures, not
+            # opaque operational digests; refusing them blocked every repo
+            # that pins the same vectors. Only the built-in digest class is
+            # relaxed: credentials and configured classes still refuse.
+            if kind == "digest" and test_vectors:
+                continue
+            for match in pattern.finditer(text):
+                if kind == 'digest' and release_checksums:
+                    if match.span() in asserted:
+                        continue
+                    start = text.rfind('\n', 0, match.start()) + 1
+                    end = text.find('\n', match.end())
+                    value = text[start:end if end >= 0 else len(text)]
+                    pin = _CHECKSUM_FLAG.fullmatch(value) or _CHECKSUM_PRINTF.fullmatch(value)
+                    if pin and pin.span(1) == (match.start() - start, match.end() - start):
+                        continue
+                if kind == "digest" and match.group() in content_digests:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    value = text[start:end if end >= 0 else len(text)]
+                    if re.fullmatch(r'\s*"[a-f0-9]{64}": [1-9][0-9]*,?\s*', value):
+                        continue
+                if kind == "digest" and lockfile_checksums == "hash":
+                    # uv.lock / poetry.lock: hash = "sha256:<hex>" fields only.
+                    if (text[max(0, match.start() - 15):match.start()] == 'hash = "sha256:'
+                            and text[match.end():match.end() + 1] == '"'):
+                        continue
+                elif kind == "digest" and lockfile_checksums:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    pin = _CARGO_LOCK_CHECKSUM.fullmatch(text[start:end if end >= 0 else len(text)])
+                    if pin and pin.span(1) == (match.start() - start, match.end() - start):
+                        continue
+                if kind == "digest" and workflow_checksums:
+                    start = text.rfind("\n", 0, match.start()) + 1
+                    end = text.find("\n", match.end())
+                    checksum_line = text[start:end if end >= 0 else len(text)]
+                    checksum = (_CHECKSUM_ASSIGNMENT.fullmatch(checksum_line)
+                                or _CHECKSUM_VERIFY.fullmatch(checksum_line))
+                    if checksum and checksum.span(1) == (match.start() - start, match.end() - start):
+                        continue
+                if spans:
+                    hits.append((field, kind, match.start(), match.end()))
+                    continue
+                line = text.count("\n", 0, match.start()) + 1
+                column = match.start() - text.rfind("\n", 0, match.start())
+                hits.append((field, kind, line, column))
+    return hits
+
+
+def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False):
+    hits = findings(fields, item_exists=item_exists, workflow_checksums=workflow_checksums,
+                    public=public, content_digests=content_digests, release_checksums=release_checksums, test_vectors=test_vectors)
+    if hits:
+        raise Refused("public publication refused: " + "; ".join(
+            f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
+
+
+REDACTED = "[redacted]"
+
+
+def redact(fields, *, item_exists=None, public=True):
+    """Replace every guarded token with a marker instead of refusing the text.
+
+    A DONE job's finished PR stayed a WIP placeholder because its summary named
+    a tracker item and the guard refused the whole body; the PR title lint then
+    failed every CI job. Metadata the job itself wrote is cheaper to sanitize
+    than to strand. Returns (fields, [(field, kind), ...]) and proves the result
+    with scan(), so a pattern redaction cannot remove still refuses."""
+    item_exists = item_exists or item_checker()
+    cleaned, removed = [], []
+    for field, text in fields:
+        hits = findings([(field, text)], item_exists=item_exists, public=public, spans=True)
+        merged = []
+        for _, kind, start, end in sorted(hits, key=lambda hit: hit[2]):
+            removed.append((field, kind))
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        for start, end in reversed(merged):
+            text = text[:start] + REDACTED + text[end:]
+        cleaned.append((field, text))
+    scan(cleaned, item_exists=item_exists, public=public)
+    return cleaned, removed
+
+
+_INVENTORY = "docs/compatibility/legacy-name-contracts.json"
+
+
+def inventory_digests(read, commit):
+    """Prove line hashes from committed bytes, never from a filename alone."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate inventory key")
+            result[key] = value
+        return result
+    try:
+        document = json.loads(read("show", f"{commit}:{_INVENTORY}"), object_pairs_hook=unique)
+        if set(document) != {"version", "files"} or type(document["version"]) is not int or document["version"] != 1:
+            return ()
+        if not isinstance(document["files"], dict):
+            return ()
+        allowed = set()
+        for path, entry in document["files"].items():
+            name = PurePosixPath(path)
+            if name.is_absolute() or ".." in name.parts or str(name) != path or path == _INVENTORY:
+                return ()
+            if (not isinstance(entry, dict) or set(entry) != {"reason", "lines"}
+                    or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                    or not isinstance(entry["lines"], dict)):
+                return ()
+            counts = Counter(hashlib.sha256(line.encode()).hexdigest()
+                             for line in read("show", f"{commit}:{path}").splitlines())
+            for digest, count in entry["lines"].items():
+                if (not re.fullmatch(r"[a-f0-9]{64}", digest) or type(count) is not int
+                        or count < 1 or counts[digest] != count):
+                    return ()
+                allowed.add(digest)
+        return allowed
+    except Exception:
+        return ()
+
+
+def commits(read, base, head, *, item_exists=None, public=True):
+    """Scan branch-authored messages and additions, excluding imported history."""
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
+    if not re.fullmatch(sha, base or "") or not re.fullmatch(sha, head or ""):
+        raise Refused("publication refused: commit range unproved")
+    try:
+        ancestor = read("merge-base", "--all", base, head).strip()
+        if not re.fullmatch(sha, ancestor):
+            raise ValueError("ambiguous or missing merge base")
+        span = ancestor + ".." + head
+        # Following all parents imports main's messages and additions through a
+        # merge-forward. Only the branch's non-merge commits introduce work.
+        options = ("--first-parent", "--no-merges")
+        messages = read("log", *options, "--format=%B%x00", span)
+        # Forcing text makes binary assets fail the caller's UTF-8 decode.
+        patch = read("log", *options, "--format=%H", "--patch", "--unified=0",
+                     "--no-ext-diff", "--no-textconv", "--no-renames", span)
+    except Exception:
+        raise Refused("publication refused: delta-unreadable") from None
+    scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
+         item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+
+
+def staged(read, message, *, public):
+    """Use Git's index (including an alternate index for a partial commit)."""
+    item_exists = item_checker()
+    scan([("commit message", message)], item_exists=item_exists, public=public)
+    patch = read("diff", "--cached", "--unified=0", "--no-ext-diff", "--no-textconv", "--no-renames")
+    # The empty revision makes post-image reads use :path from the same index.
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+
+
+def _scan_patch(read, patch, head, *, item_exists, public):
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
+    additions = []
+    in_hunk = False
+    workflow = False
+    path = ""
+    commit = head
+    new_line = 0
+    proven_literals = set()
+    post_images = {}
+
+    def prove_literal(value, number):
+        literal = re.fullmatch(r'\s*"([a-f0-9]{64})",?\s*', value, re.I)
+        if not literal:
+            return
+        key = (commit, path)
+        if key not in post_images:
+            try:
+                text = read("show", f"{commit}:{path}")
+                post_images[key] = (text.splitlines(keepends=True), _asserted_checksums(text))
+            except Exception:
+                post_images[key] = ([], set())
+        lines, spans = post_images[key]
+        if not 1 <= number <= len(lines) or lines[number - 1].rstrip('\r\n') != value:
+            return
+        offset = sum(map(len, lines[:number - 1]))
+        if (offset + literal.start(1), offset + literal.end(1)) in spans:
+            proven_literals.add((len(additions), literal.start(1) + 1))
+
+    def flush():
+        hits = findings([("added lines", "\n".join(additions))], item_exists=item_exists,
+             workflow_checksums=workflow, release_checksums=True, public=public, test_vectors=test_path(path),
+             lockfile_checksums=lockfile_kind(path),
+             content_digests=inventory_digests(read, commit) if path == _INVENTORY else ())
+        hits = [hit for hit in hits
+                if not (hit[1] == "digest" and (hit[2], hit[3]) in proven_literals)]
+        if hits:
+            raise Refused("public publication refused: " + "; ".join(
+                f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
+        additions.clear()
+        proven_literals.clear()
+
+    for line in patch.splitlines():
+        if re.fullmatch(sha, line):
+            flush()
+            commit = line
+            in_hunk = False
+        elif line.startswith("diff --git "):
+            flush()
+            in_hunk = False
+            workflow = False
+            path = ""
+        elif not in_hunk and line.startswith("+++ b/"):
+            path = line[6:]
+            workflow = (path.startswith(".github/workflows/")
+                        and path.endswith((".yml", ".yaml")))
+        elif line.startswith("@@ "):
+            flush()
+            hunk = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", line)
+            new_line = int(hunk[1]) if hunk else 0
+            in_hunk = True
+        elif in_hunk and line.startswith("+"):
+            additions.append(line[1:])
+            prove_literal(line[1:], new_line)
+            new_line += 1
+        elif in_hunk and line.startswith(" "):
+            new_line += 1
+    flush()
+
+
+def check_push(checkout, urls, src, dst, *, run):
+    """Check effective forge push destinations before any peer receives work."""
+    from .forgejo import parse_remote
+    from .pr_preflight import github, GitHubError
+
+    def read(*args):
+        rc, out = run(checkout, *args)
+        if rc:
+            raise Refused("publication refused: Git range read failed")
+        return out
+
+    item_exists = item_checker()
+    for url in urls:
+        parsed = parse_remote(url)
+        if not parsed or parsed[0].lower() not in ("github.com", "www.github.com"):
+            continue
+        repo = "/".join(parsed[1:])
+        public = public_target(github, repo)
+        head = read("rev-parse", "--verify", src + "^{commit}").strip()
+        try:
+            remote = github(f"repos/{repo}/commits/{quote(dst, safe='')}")
+        except GitHubError as error:
+            if error.status not in (404, 422):
+                raise Refused("publication refused: destination history unreadable") from None
+            info = github(f"repos/{repo}")
+            default = info.get("default_branch")
+            if not isinstance(default, str) or not default:
+                raise Refused("publication refused: destination history unreadable")
+            remote = github(f"repos/{repo}/commits/{quote(default, safe='')}")
+        base = remote.get("sha") if isinstance(remote, dict) else None
+        if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
+            raise Refused("publication refused: destination history unreadable")
+        read("fetch", "--no-tags", url, base)
+        commits(read, base, head, item_exists=item_exists, public=public)

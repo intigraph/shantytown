@@ -117,7 +117,7 @@ def test_crew_marks_an_idle_agent_that_still_owns_a_shell(tmp_path, monkeypatch,
     assert "idle+1sh" in out, "an idle agent's live shell was invisible"
     assert "still own live background shells: ellie(1)" in out
     assert "not a task that finished" in out
-    # Deliberately still free: whether a shell BLOCKS a dispatch is unruled
+    # Shell custody never blocks dispatch at a ready prompt (aegis-gib7).
     # (sattler declined to rule it). Visible, not decided.
     assert "2 free: ellie, ian" in out
 
@@ -151,16 +151,14 @@ def test_send_records_the_shells_the_agent_still_owned_at_stop(tmp_path, capsys)
     assert [e.shells for e in got] == [1]
 
 
-def test_drain_tells_the_destination_the_work_may_not_be_done(tmp_path, capsys):
-    """"ellie stopped" invites the administrator to book the item done. The whole
-    point of the field is that the destination is told otherwise, in the message
-    that reaches its model."""
+def test_drain_reports_shell_custody_without_implying_busy(tmp_path, capsys):
+    """Shell custody does not imply that the agent is busy (aegis-gib7)."""
     ev = FilesEvents(tmp_path / "events")
     ev.persist(to="maldoon", frm="ellie", reason=None, rose=False, shells=1)
     assert stop_event._drain(ev, "maldoon") == 0
     reason = json.loads(capsys.readouterr().out)["reason"]
-    assert "STILL RUNNING 1 background shell(s)" in reason
-    assert "its TURN ended, its WORK may not have" in reason
+    assert "1 background shell(s) running" in reason
+    assert "its WORK may not have" not in reason
 
 
 def test_a_clean_stop_says_nothing_extra(tmp_path, capsys):
@@ -192,3 +190,31 @@ def test_events_written_before_this_field_still_read(tmp_path):
          "delivered": False}))
     got = FilesEvents(root).drain("maldoon")
     assert len(got) == 1 and got[0].shells is None
+
+
+def test_prompt_stop_with_shell_is_actionable_but_mid_turn_is_not(tmp_path, capsys):
+    from shantytown.protocols import WorkItem
+    reg = _reg(tmp_path)
+    plate = lambda name: WorkItem("st-held", "held", "in_progress", name)
+    for screen, actionable in ((TURN_END, True), (LIVE_STATUS, False)):
+        ev = FilesEvents(tmp_path / ("idle-events" if actionable else "busy-events"))
+        ev.persist(to="maldoon", frm="ellie", reason=None, rose=False, shells=1)
+        panes = _Panes({"p-ellie": screen, "p-maldoon": IDLE_NO_SHELL})
+        stop_event._drain(ev, "maldoon", reg, panes, lambda text: "❯" in text,
+                          plate=plate)
+        out = capsys.readouterr().out
+        if actionable:
+            reason = json.loads(out)["reason"]
+            assert "continue st-held" in reason
+            assert "1 background shell(s) running" in reason
+        else:
+            assert not out
+
+
+def test_prompt_stop_with_shell_and_empty_plate_gets_work(tmp_path, capsys):
+    ev = FilesEvents(tmp_path / "events")
+    ev.persist(to="maldoon", frm="ellie", reason=None, rose=False, shells=1)
+    panes = _Panes({"p-ellie": TURN_END, "p-maldoon": IDLE_NO_SHELL})
+    stop_event._drain(ev, "maldoon", _reg(tmp_path), panes,
+                      lambda text: "❯" in text, plate=lambda name: None)
+    assert "assign work ellie" in json.loads(capsys.readouterr().out)["reason"]

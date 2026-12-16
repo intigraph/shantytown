@@ -72,7 +72,7 @@ def strays(sessions, known_panes, agent_names) -> list[tuple[str, str | None]]:
     """Live sessions no card claims, paired with the agent each one impersonates.
 
     Returns [(session, agent_or_None)], sorted. `agent` is set when the session's
-    LAST hyphen-segment is a roster name — `aegis-crew-goldblum` -> `goldblum` —
+    LAST hyphen-segment is a roster name — `historical incident-deployment` -> `deployment` —
     which is the shape a renaming leaves behind: same agents, same workspaces, a
     prefix nobody updated.
 
@@ -523,10 +523,53 @@ def find_administrator(registry: Registry) -> str | None:
     the router it describes is worse than no diagnostic (aegis-j1dzp). One
     function, so the claim and the behaviour cannot drift apart.
     """
-    for a in registry.all().exact():
-        if a.role == "administrator":
-            return a.name
-    return None
+    return find_role_recipient(registry, "administrator", stacked=False)
+
+
+class AmbiguousRole(LookupError):
+    """More than one card holds a role that must have exactly one holder."""
+
+
+def sole_role_holder(registry: Registry, role: str, *, host: str | None = None) -> str | None:
+    """The ONE card whose tree position is `role`, or None when no card holds it.
+
+    Unlike find_role_recipient this never picks the first match: two holders
+    (say one card per host) raise AmbiguousRole naming them. With `host`, only
+    cards on that host or with no host count, so each host's own holder wins.
+    """
+    names = sorted(a.name for a in registry.all().exact()
+                   if a.role == role and (host is None or getattr(a, "host", None) in (None, host)))
+    if len(names) > 1:
+        raise AmbiguousRole(f"{len(names)} cards hold role {role!r}: {', '.join(names)}; "
+                            f"refusing to pick one")
+    return names[0] if names else None
+
+
+def local_administrator(registry: Registry, root) -> str | None:
+    """THE eligibility rule for who administers this deployment (aegis-oo2):
+    the sole administrator card on the configured host (or with no host).
+    The gate backstop and the defer authority check both call this, so they
+    cannot disagree about who the administrator is."""
+    from .deployment import local_host
+    return sole_role_holder(registry, "administrator",
+                            host=local_host(root) if root is not None else None)
+
+
+def find_role_recipient(registry: Registry, role: str, *, stacked: bool = True) -> str | None:
+    """The single recipient for `role`, first matching card in registry order.
+
+    A card's tree position (`role`) wins; then, when `stacked`, a card that
+    holds `role` in its declared role set (`Agent.effective_roles`). A planner
+    role is a trait a lead stacks: the card keeps its lead position, its rules
+    and its hold exemptions. Matching the tree position alone would force the
+    card to give those up just to receive notices. The administrator lookup
+    passes stacked=False, so who counts as the administrator never changes.
+    """
+    cards = list(registry.all().exact())
+    exact = next((a.name for a in cards if a.role == role), None)
+    if exact or not stacked:
+        return exact
+    return next((a.name for a in cards if role in a.effective_roles()), None)
 
 
 # The old private name, kept because this module's own call sites are not the

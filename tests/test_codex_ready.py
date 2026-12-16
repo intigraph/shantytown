@@ -44,15 +44,40 @@ def test_malformed_and_sensitive_provider_output_is_not_repeated(tmp_path, capsy
     assert "PRIVATE" not in captured.out + captured.err
 
 
-def test_hung_command_is_bounded_and_reaped(tmp_path):
-    import time
-    cmd = command(tmp_path, "import os,time,pathlib\npathlib.Path(__file__+'.pid').write_text(str(os.getpid()))\ntime.sleep(60)\n")
-    begin = time.monotonic()
-    assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.01)
-    assert time.monotonic() - begin < 2
-    pid = int(Path(cmd[1]+'.pid').read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+def test_hung_command_is_bounded_and_reaped(tmp_path, monkeypatch):
+    cmd = command(tmp_path, "import time\ntime.sleep(60)\n")
+    original = subprocess.Popen
+    children = []
+    timeouts = []
+
+    def spawn(*args, **kwargs):
+        child = original(*args, **kwargs)
+        children.append(child)
+        wait = child.wait
+
+        def bounded_wait(timeout=None):
+            if timeout is not None:
+                timeouts.append(timeout)
+            # A missing kill must fail this test instead of waiting a minute.
+            return wait(timeout=2 if timeout is None else timeout)
+
+        monkeypatch.setattr(child, 'wait', bounded_wait)
+        return child
+
+    monkeypatch.setattr(codex_ready.subprocess, 'Popen', spawn)
+    try:
+        assert not codex_ready.wait_ready(cmd, timeout=.2, interval=.01)
+        # Check the wait budget independently of scheduler and spawn latency.
+        assert len(timeouts) == 1 and 0 < timeouts[0] <= .2 < 2
+        assert len(children) == 1 and children[0].returncode == -9
+        # Parent-side capture works even when timeout precedes child startup.
+        with pytest.raises(ProcessLookupError):
+            os.kill(children[0].pid, 0)
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 
 @pytest.mark.parametrize("stale_after_stop", [False, True])

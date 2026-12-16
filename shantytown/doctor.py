@@ -1,6 +1,6 @@
 """st ops doctor — what tools are here, what version, what's missing, what's stale.
 
-The out-of-box feature (Stiwi's ask: "I want `st` to facilitate
+The out-of-box feature (the operator's ask: "I want `st` to facilitate
 installing these other tools"). DETECT is the product; install is a flag. Detect
 is where the value measured out — "most users need to know the state far more
 often than they need a fresh install" — so this module earns its slot on the
@@ -23,6 +23,8 @@ exists:
     running a step.
 """
 from __future__ import annotations
+
+from .deployment_values import forge_value
 
 import json
 import os
@@ -255,7 +257,7 @@ def _fetch_latest(release: str | None, *, opener=urllib.request.urlopen) -> tupl
         return None, f"bad release spec {release!r}"
     # A self-hosted forge has no canonical hostname, so it is configurable and
     # the default is a local one. github is the only fixed endpoint here.
-    forge = (os.environ.get("SHANTY_FORGEJO_URL") or "http://localhost:3000").rstrip("/")
+    forge = (forge_value("URL", os.environ) or "http://localhost:3000").rstrip("/")
     url = {
         "github": f"https://api.github.com/repos/{slug}/releases/latest",
         "forgejo": f"{forge}/api/v1/repos/{slug}/releases/latest",

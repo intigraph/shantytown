@@ -13,7 +13,7 @@ import tempfile
 from .beads import (BeadsTracker, _PLATE_RANK, _priority, plate_key,
                     ready_ids_or_none, name_the_blocker)
 from .protocols import is_blocked
-from .inbox import OperationClaimRefused, is_deploy_operation, drop_parked, is_message, is_ops_record, is_unworkable
+from .inbox import OperationClaimRefused, is_deploy_operation, drop_parked, is_board_message, is_ops_record, is_unworkable
 from .protocols import BLOCKER_KIND_LABELS, WorkItem
 from .deferral_notes import MARKER_PREFIX, historical_notes, merge_deferral_notes
 
@@ -130,6 +130,9 @@ class BrTracker(BeadsTracker):
                 return
 
         args = ["update", item_id]
+        for operation in ("add", "remove"):
+            for label in fields.pop(operation + "_labels", ()):
+                args.append(f"--{operation}-label={label}")
         if replace_text:
             args.append("--force")
         if status is not None and status != "closed":
@@ -418,13 +421,19 @@ def plate_reader(tracker: BrTracker, *, require_complete: bool = False, owners=N
 
 
 def _select_plate(tracker, agent, seen, failures, read_ready, warn):
+    annotate = getattr(tracker, 'directive_rows', None)
+    if callable(annotate):
+        seen = annotate(seen)
+    else:
+        from .directive_rank import annotate
+        seen = annotate(seen, None)
     for note in failures:
         (warn or _warn_stderr)(note)
     mine = [
         row for row in seen
         if row.get("assignee") in (agent, agent.split("/")[-1])
         and row.get("status") != "closed"
-        and not is_message(row.get("title", ""))
+        and not is_board_message(row.get("title", ""))
         and not is_ops_record(row) and not is_ask(row)   # aegis-8dda.1
         and not is_unworkable(row)   # the ROW: deferral is a FIELD on br (aegis-vyc3aa)
     ]
@@ -445,12 +454,15 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
                                         row.get("id", ""), ready_ids, rank=row.get("rank"),
                                         due_at=row.get("due_at"),
                                         created_at=row.get("created_at"),
-                                        lane=row.get("lane")))
+                                        lane=row.get("lane"), directive=bool(row.get("directive_links"))))
     row = mine[0]
+    revision, tx = row.get("revision"), row.get("tx")
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),
                     status=row.get("status", "open"),
                     assignee=row.get("assignee"), priority=_priority(row),
-                    updated_at=row.get("updated_at"))
+                    updated_at=row.get("updated_at"),
+                    revision=revision if type(revision) is int and 1 <= revision < 2**64 else None,
+                    tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra
     # read, only in the case that would otherwise burn a whole turn.
     if is_blocked(row.get("status"), row.get("id", ""), ready_ids):

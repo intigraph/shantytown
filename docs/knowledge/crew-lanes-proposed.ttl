@@ -1,0 +1,51 @@
+@prefix a: <http://aegis.gastown.local/ontology/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+
+# R5-ruled fixture, not a live ingestion or a substitute for graph-extract.
+# Shares are floors, not caps; idle capacity flows to ready work.
+a:crew-lane-ops a a:CrewLane ;
+    rdfs:label "ops" ;
+    a:laneLead a:harding ;
+    a:laneSelectorLabel "lane:ops" ;
+    a:laneEpic a:aegis-g68w ;
+    a:priorityBand "normal" ;
+    a:minCapacityShare "0.20"^^xsd:decimal ;
+    a:laneExecutor "ephemeral-codex" ;
+    a:unattendedAfterHours 8 ;
+    prov:wasDerivedFrom a:om-20261202T052808Z-d7db7a99ff9659e9 .
+
+a:crew-lane-product a a:CrewLane ;
+    rdfs:label "product" ;
+    a:laneLead a:dearing ;
+    a:laneSelectorLabel "lane:product" ;
+    a:laneEpic a:aegis-a3v ;
+    a:priorityBand "milestone" ;
+    a:minCapacityShare "0.30"^^xsd:decimal ;
+    a:laneExecutor "ephemeral-codex" ;
+    a:unattendedAfterHours 8 ;
+    prov:wasDerivedFrom a:om-20261202T052808Z-d7db7a99ff9659e9 .
+
+a:crew-lane-command-center a a:CrewLane ;
+    rdfs:label "command-center" ;
+    a:laneLead a:owen ;
+    a:laneSelectorLabel "lane:command-center" ;
+    a:laneEpic a:aegis-edu ;
+    a:priorityBand "milestone" ;
+    a:minCapacityShare "0.15"^^xsd:decimal ;
+    a:laneExecutor "ephemeral-codex" ;
+    a:unattendedAfterHours 8 ;
+    prov:wasDerivedFrom a:om-20261202T052808Z-d7db7a99ff9659e9 .
+
+a:crew-lane-extras a a:CrewLane ;
+    rdfs:label "extras" ;
+    a:laneLead a:ellie ;
+    a:laneSelectorLabel "lane:extras" ;
+    a:laneEpic a:aegis-1agh ;
+    a:priorityBand "never-starved" ;
+    a:minCapacityShare "0.10"^^xsd:decimal ;
+    a:laneExecutor "ephemeral-codex" ;
+    a:unattendedAfterHours 8 ;
+    prov:wasDerivedFrom a:om-20261202T052808Z-d7db7a99ff9659e9 .
+

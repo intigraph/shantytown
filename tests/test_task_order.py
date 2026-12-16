@@ -185,3 +185,43 @@ def test_partial_capture_failure_cannot_leave_a_passing_scope(record, tmp_path, 
     monkeypatch.setattr(task_order, 'capture', broken)
     record('Bash', 'PreToolUse', call='broken')
     assert verdict(tmp_path) == 'UNKNOWN'
+
+
+def test_unreadable_store_is_unknown_without_exception(tmp_path, monkeypatch):
+    (tmp_path / 'stats.sqlite').touch()
+    def denied(*args, **kwargs):
+        raise sqlite3.OperationalError('sensitive filesystem path')
+    monkeypatch.setattr(sqlite3, 'connect', denied)
+    report = task_order.report(tmp_path)
+    assert report['status'] == 'UNKNOWN'
+    assert report['contexts'] == []
+    assert report['reason'] == 'task-order audit database was unreadable'
+    assert 'sensitive' not in str(report)
+
+
+def test_corrupt_store_is_unknown(tmp_path):
+    (tmp_path / 'stats.sqlite').write_bytes(b'not a database')
+    assert task_order.report(tmp_path)['status'] == 'UNKNOWN'
+
+
+def test_store_path_with_uri_delimiters(record, tmp_path):
+    boundary(record)
+    read(record)
+    action(record)
+    target = tmp_path / 'audit?#store'
+    target.mkdir()
+    import shutil
+    shutil.copy2(tmp_path / 'stats.sqlite', target / 'stats.sqlite')
+    assert task_order.report(target)['contexts'][0]['verdict'] == 'PASS'
+
+
+def test_late_read_failure_discards_partial_verdicts(tmp_path, monkeypatch):
+    (tmp_path / 'stats.sqlite').touch()
+    def partial(p, since, agent, base):
+        base['contexts'].append({'verdict': 'PASS'})
+        raise sqlite3.OperationalError('late read failed')
+    monkeypatch.setattr(task_order, '_report_store', partial)
+    report = task_order.report(tmp_path)
+    assert report['status'] == 'UNKNOWN'
+    assert report['contexts'] == []
+    assert report['strict_population']['population'] == 0

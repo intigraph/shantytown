@@ -163,7 +163,10 @@ def test_protected_ca_failures_refuse_before_sd(policy, pinned_config, fault):
 
 def test_job_exec_carries_protected_config_after_drop(policy, pinned_config, monkeypatch):
     from shantytown import job_launch
+    from shantytown import credentials
     import resource
+    # This synthetic spec tests identity/config forwarding, not source loading.
+    monkeypatch.setattr(credentials, 'protected_payloads', lambda spec: {})
     directory, _, _ = pinned_config
     monkeypatch.setattr(resource, 'getrlimit', lambda _: (1024, 1024))
     events = []
@@ -178,6 +181,7 @@ def test_job_exec_carries_protected_config_after_drop(policy, pinned_config, mon
     monkeypatch.setattr(job_launch.os, 'execve', execute)
     job_launch.execute(dict(home=str(policy.parent), username='_stjobs', principal='synthetic-owner',
                            root='/private/job', workspace=str(policy.parent),
+                           request={'job': 'task', 'item': 'sample-1'},
                            environment={}, argv=['/usr/bin/true']))
     assert events == ['drop', 'exec']
 
@@ -234,3 +238,38 @@ def test_store_proof_uses_the_same_protected_config(policy, pinned_config, monke
             location_source='--quipu', quipu_url='https://example.test', prefix='sd', graph='urn:fixture')))
     monkeypatch.setattr(sd.subprocess, 'run', run)
     assert tracker.prove_store().graph == 'urn:fixture'
+
+
+def test_launch_prefixes_are_configured(tmp_path, monkeypatch):
+    from shantytown import config, isolated_launch
+    monkeypatch.setattr(isolated_launch.os, 'geteuid', lambda: 0)
+    (tmp_path / 'shantytown.toml').write_text('[launch]\nforbidden_env_prefixes = ["PA"]\n')
+    cfg = config.load(tmp_path)
+    argv = isolated_launch.isolated_invocation(['/bin/true'], uid=51001, gid=51001,
+        home='/var/lib/shantytown/agents/crew-synthetic', principal='synthetic',
+        env={'PATH': '/usr/bin', 'LANG': 'C'},
+        forbidden_env_prefixes=cfg.launch_forbidden_env_prefixes)
+    assert 'PATH=/usr/bin' not in argv
+    assert 'LANG=C' in argv
+    assert config.Config().launch_forbidden_env_prefixes == ('SUDO_', 'SSH_', 'QUIPU_', 'SEEDS_', 'AWS_')
+
+
+@pytest.mark.parametrize('value', ['"PA"', '[""]', '[3]'])
+def test_launch_prefixes_refuse_invalid_config(tmp_path, value):
+    from shantytown import config
+    (tmp_path / 'shantytown.toml').write_text('[launch]\nforbidden_env_prefixes = ' + value)
+    with pytest.raises(config.ConfigError, match='launch.forbidden_env_prefixes'):
+        config.load(tmp_path)
+
+
+def test_protected_launch_reads_prefix_config(tmp_path, monkeypatch):
+    import shlex
+    from shantytown import isolated_launch
+    monkeypatch.setattr(isolated_launch.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(identity, '_policy', lambda *a, **k: {
+        'uid': 51001, 'principal': 'synthetic',
+        'home': '/var/lib/shantytown/agents/crew-synthetic'})
+    monkeypatch.setattr(identity, 'config_environment', lambda row: {})
+    (tmp_path / 'shantytown.toml').write_text('[launch]\nforbidden_env_prefixes = ["PATH"]\n')
+    argv = shlex.split(isolated_launch.wrap(SimpleNamespace(name='synthetic'), 'true', tmp_path))
+    assert not any(value.startswith('PATH=') for value in argv)

@@ -780,7 +780,10 @@ def test_metric_publisher_has_no_ambient_or_secret_diagnostic(monkeypatch, tmp_p
     assert duty_metrics.publish(tmp_path, now=1) is True
     assert calls == [('https://gateway.example', 'st_duties', 'fixture-host',
                      'census 0\nshantytown_item_census_complete 0\n'
-                     'shantytown_item_census_timestamp_seconds 1\n')]
+                     'shantytown_item_census_timestamp_seconds 1\n'
+                     'shantytown_ephemeral_codex_census_complete 1\n'
+                     'shantytown_ephemeral_codex_unreaped_trees 0\n'
+                     'shantytown_ephemeral_codex_unreaped_bytes 0\n')]
 
 
 def test_duty_scoped_to_another_host_is_counted_not_judged(setup, monkeypatch):
@@ -810,3 +813,45 @@ def test_duty_host_scope_must_be_a_valid_name():
                entries=[dict(record(), host='bad host!')])
     with pytest.raises(ValueError):
         validate(bad)
+
+
+def test_busy_admission_census_publishes_without_repairs(setup, monkeypatch):
+    from shantytown import duty_metrics
+
+    world = armed(setup, monkeypatch)
+    install(world, [record(), record("assigned", binding="registry")])
+    world.row.update(title="work", labels=[], status="open")
+    FilesStops(world.root / "stopped").record("worker", 0)
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY", "fixture")
+    monkeypatch.setattr(duty_metrics, "physical_hostname", lambda: "test-host")
+    pushes = []
+    monkeypatch.setattr(duty_metrics, "_push", lambda *args: pushes.append(args[-1]))
+    before = Duties(world.root).path.read_bytes()
+    for now in (1801, 3602):
+        sweep(world.root, world.registry, world.tracker, world.panes, None,
+              now=now, census_only=True)
+        for kind in ("duty", "item"):
+            assert f"shantytown_{kind}_census_timestamp_seconds {now}" in pushes[-1]
+            assert f"shantytown_{kind}_census_complete 1" in pushes[-1]
+    assert len(pushes) == 2
+    assert 'shantytown_orphaned_duties{kind="merge-queue"} 2' in pushes[-1]
+    assert not world.attempts and not world.resolutions
+    assert not world.inbox.unread("admin")
+    assert Duties(world.root).path.read_bytes() == before
+    assert not list(world.root.rglob("attention.json"))
+    assert not list(world.root.rglob("release-intents.json"))
+    monkeypatch.setattr(duty_metrics, "publish", lambda *a, **kw: False)
+    with pytest.raises(ValueError, match="publication"):
+        sweep(world.root, world.registry, world.tracker, world.panes, None,
+              now=3700, census_only=True)
+
+
+def test_busy_admission_missing_duty_inventory_does_not_claim_success(setup, monkeypatch):
+    from shantytown import duty_metrics
+    pushes = []
+    monkeypatch.setattr(duty_metrics, "publish", lambda root, now: pushes.append(now) or True)
+    with pytest.raises(ValueError, match="publication"):
+        sweep(setup.root, setup.registry, setup.tracker, setup.panes, None,
+              now=42, census_only=True)
+    assert pushes == [42]
+    assert "shantytown_duty_census_complete 0" in metrics(setup.root, now=42)

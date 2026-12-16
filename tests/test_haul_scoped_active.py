@@ -41,7 +41,8 @@ def test_only_legacy_backends_keep_existing_read(monkeypatch, tmp_path, tracker)
 
 
 def test_native_active_projection_observes_blocker_closure_each_pass(monkeypatch):
-    from shantytown import seeds_plate
+    from shantytown import seeds_plate, haul_snapshot
+    monkeypatch.setattr(haul_snapshot, "read", lambda proof, owner, timeout, fetch: fetch())
     from shantytown.sd import SdTracker
     from shantytown.answer import Answer
     rows = [{"id": "gated", "status": "in_progress"},

@@ -15,6 +15,14 @@ Only the existing fleet-owner sweep performs refill. Known local capacity can
 continue when a peer census fails, but coverage is reported as unknown. No new
 daemon, schedule or peer feeder is started.
 
+When no members are free and no dispatch intents are pending, refill returns
+before reading the candidate board. The tick explicitly records
+`skipped: no-free-members` and logs that board/lane metrics were skipped.
+It clears old queue/lane observations and omits the owned-queue idle metric;
+`st_refill_observation_known` remains zero because no board was observed.
+Pending intents still take the existing observation path even with no free
+members. Ranking proposals and dispatch reconciliation run as before.
+
 ## Uncertain outcomes
 
 `refill/state.json` reserves a worker and item before a dispatch. An indeterminate
@@ -174,7 +182,10 @@ remain separate from that source demonstration.
 
 ### Release terminal composer custody when native work is unheld
 
-An `orphaned` composer belongs to an ended session; a `dequeued` composer may
+An `orphaned` composer belongs to an ended session or a positively changed
+runtime within the same tmux session. Unknown runtime identities leave custody
+pending, and orphaning preserves the durable notice without resending its body
+across generations. A `dequeued` composer may
 have submitted **or discarded** its queued text. Neither state proves delivery.
 A separate explicit operator operation can release its refill reservation when
 a fresh exact read of the deployment's native tracker proves the item is

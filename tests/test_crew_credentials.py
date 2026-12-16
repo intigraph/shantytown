@@ -150,7 +150,7 @@ def test_actual_provision_writes_helper_only(configured, monkeypatch, tmp_path):
     (d / P.CONSENT_TEMPLATE).write_text("{}")
     ws = tmp_path / "workspace"
     ws.mkdir()
-    monkeypatch.setattr(C, "_fetch", lambda *args: token)
+    monkeypatch.setattr(C, "_fetch", lambda *args, **kwargs: token)
     got = P.provision(Agent(name="alice", workspace=str(ws)), root)
     assert got == ["probe"]
     persistent = (ws / ".mcp.json").read_text()
@@ -182,59 +182,38 @@ def test_runtime_directory_rejects_non_tmpfs_and_symlink(tmp_path, monkeypatch):
     assert not (tmp_path / "alice").exists()
 
 
-def test_real_http_fetch_pins_value_and_never_follows_redirect(configured, tmp_path, monkeypatch):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    import threading
+def test_reference_fetch_pins_value(configured, tmp_path):
     root, data, _, _, _, token = configured
     ref = data["agents"]["alice"]["servers"]["probe"]
-    home = tmp_path / "home"
-    (home / ".infisical").mkdir(parents=True)
-    bootstrap = home / ".infisical" / "credentials"
-    bootstrap.write_text("INFISICAL_CLIENT_ID=fixture-id\nINFISICAL_CLIENT_SECRET=fixture-secret\n")
-    bootstrap.chmod(0o600)
-    monkeypatch.setenv("HOME", str(home))
-    calls = []
-    class Handler(BaseHTTPRequestHandler):
-        redirect = False
-        def log_message(self, *args):
-            pass
-        def do_POST(self):
-            calls.append(("login", self.path))
-            assert self.path == "/api/v1/auth/universal-auth/login"
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert body == {"clientId": "fixture-id", "clientSecret": "fixture-secret"}
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps({"accessToken": "fixture-auth"}).encode())
-        def do_GET(self):
-            calls.append(("secret", self.path))
-            if self.redirect:
-                self.send_response(302)
-                self.send_header("Location", "/must-not-follow")
-                self.end_headers()
-                return
-            assert self.headers["Authorization"] == "Bearer fixture-auth"
-            assert "/v3/secrets/raw/" + ref["key"] + "?" in self.path
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps({"secret": {
-                "_id": "exact-id", "version": 1, "secretValue": token}}).encode())
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    data["server"] = "http://127.0.0.1:" + str(server.server_port)
-    try:
-        assert C._fetch(data, ref) == token
-        assert len(calls) == 2
-        Handler.redirect = True
-        with pytest.raises(Exception):
-            C._fetch(data, ref)
-        assert len(calls) == 4
-        assert all("/must-not-follow" not in path for _, path in calls)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+    credential = tmp_path / "token"
+    credential.write_text(token + "\n")
+    ref["credential_ref"] = "file:" + str(credential)
+    assert C._fetch(data, ref, root=root) == token
+    credential.write_text("different")
+    with pytest.raises(C.Unavailable, match="readback mismatch"):
+        C._fetch(data, ref, root=root)
+
+
+def test_missing_resolver_has_neutral_error(configured):
+    root, data, _, _, _, _ = configured
+    ref = data["agents"]["alice"]["servers"]["probe"]
+    ref["credential_ref"] = "secret:EXAMPLE_TOKEN"
+    with pytest.raises(C.Unavailable, match="not configured; set SHANTY_SECRET_COMMAND"):
+        C._fetch(data, ref, root=root)
+
+
+def test_legacy_key_uses_configured_resolver(configured, caplog):
+    import sys
+    root, data, _, _, _, token = configured
+    ref = data["agents"]["alice"]["servers"]["probe"]
+    resolver = root / "resolver.py"
+    resolver.write_text("import sys\nassert sys.argv[1] == " + repr(ref["key"]) +
+                        "\nprint(" + repr(token) + ")\n")
+    command = __import__('shlex').join([sys.executable, str(resolver), "{reference}"])
+    (root / "shantytown.toml").write_text('[env]\nSHANTY_SECRET_COMMAND = ' + json.dumps(command))
+    assert C._fetch(data, ref, root=root) == token
+    assert len(caplog.records) == 1
+    assert "credential_ref" in caplog.text
 
 
 def test_named_helper_refuses_shared_codex_role_config_before_fetch(configured, monkeypatch, tmp_path):
@@ -269,7 +248,7 @@ def test_actual_codex_provision_keeps_named_helper_in_independent_agent_config(c
     config = agent / "config.toml"
     config.write_text('model = "agent-fixture"\n')
     old_role = (role / "config.toml").read_bytes()
-    monkeypatch.setattr(C, "_fetch", lambda *args: token)
+    monkeypatch.setattr(C, "_fetch", lambda *args, **kwargs: token)
     P.provision(Agent(name="alice", workspace=str(ws), harness="codex"), root,
                 settings_path=str(config))
     got = tomllib.loads(config.read_text())["mcp_servers"]["probe"]

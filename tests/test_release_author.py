@@ -14,7 +14,7 @@ def pr():
     return {'head': {'sha': HEAD, 'ref': 'release-please--branches--main',
                      'repo': {'full_name': REPO}}, 'base': {'repo': {'full_name': REPO}},
             'user': {'type': 'Bot', 'login': 'github-actions[bot]'},
-            'state': 'open', 'draft': False, 'author_association': 'NONE', 'changed_files': 1}
+            'state': 'open', 'draft': False, 'author_association': 'NONE', 'changed_files': 1, 'labels': []}
 
 
 def document(path, line):

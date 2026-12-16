@@ -784,6 +784,10 @@ def test_launch_provisions_capture_against_selected_agent_settings(tmp_path, mon
 
 class CodexStartupPanes(NullPanes):
     """Only these startup fixtures model an adapter that observed a new turn."""
+    def capture(self, *args, **kwargs):
+        from test_codex_0177_composer import capture
+        return capture() if kwargs.get("attrs") else super().capture(*args, **kwargs)
+
     def send(self, pane, text, **kwargs):
         import hashlib
         from shantytown.protocols import SubmissionObserved
@@ -907,8 +911,8 @@ def test_codex_marker_without_anchor_or_submission_cannot_ack_mail(codex_startup
 
     class TailOnlyPanes(NullPanes):
         # A marker echo without the exact-body turn receipt is not delivery.
-        def capture(self, session, history=None):
-            return self.sent[-1][1].splitlines()[-1]
+        def capture(self, session, history=None, **kwargs):
+            return self.sent[-1][1].splitlines()[-1] if self.sent else "› "
 
     panes = TailOnlyPanes(screen=READY)
     cli._deliver_startup_inbox(args, card, panes, card.pane)
@@ -947,7 +951,9 @@ def test_codex_exact_startup_submission_survives_marker_scrolling_off(
         box.deliver(card.name, "startup mail must be acknowledged once")
 
     class WorkingTurnPanes(CodexStartupPanes):
-        def capture(self, session, history=None):
+        def capture(self, session, history=None, **kwargs):
+            if not self.sent:
+                return super().capture(session, **kwargs)
             # Natural launch: the complete 37k body reached its user turn,
             # then ordinary work displaced the marker from history=200.
             return "• Working on the requested task (esc to interrupt)\n›"
@@ -975,18 +981,20 @@ def test_other_adapter_still_requires_visible_complete_startup_marker(codex_star
 
 
 @pytest.mark.parametrize('frames,delivered', [
+    (['unknown', 'busy', 'idle'], True),
     (['busy', 'busy', 'idle'], True),
     (['foreign'], False),
     (['busy'], False),
     (['busy', 'foreign'], False),
     (['unknown'], False),
 ])
-def test_codex_ephemeral_waits_for_anchor_idle_before_job(
-        codex_startup, monkeypatch, frames, delivered):
+@pytest.mark.parametrize("job", [False, True])
+def test_codex_waits_for_anchor_idle_before_startup(
+        codex_startup, monkeypatch, frames, delivered, job):
     from dataclasses import replace
     from shantytown import ephemeral
     args, original, _ = codex_startup
-    card = replace(original, name='eph-review-abc123')
+    card = replace(original, name='eph-review-abc123') if job else original
     monkeypatch.setattr(ephemeral, 'read', lambda *a: {'name': card.name})
     monkeypatch.setattr(ephemeral, 'prompt', lambda rec: 'the exact job')
     monkeypatch.setattr(cli.time, 'sleep', lambda _: None)
@@ -1015,3 +1023,28 @@ def test_codex_ephemeral_waits_for_anchor_idle_before_job(
     assert pane.looks <= 121
     if not delivered:
         assert 'startup' in args._startup_failure
+
+
+def test_unverified_ephemeral_startup_records_failure_before_return(codex_startup, monkeypatch):
+    from dataclasses import replace
+    from shantytown import ephemeral
+    from shantytown.tmux import PaneSubmissionUnverified
+    from test_codex_submission import READY as codex_ready
+    args, original, _ = codex_startup
+    name = 'eph-task-abc123'
+    card = replace(original, name=name, pane='st-' + name)
+    ephemeral.write(args.root, {'name': name, 'spawned_at': 1, 'state': 'running'})
+    monkeypatch.setattr(cli, '_spawn_job_prompt', lambda rec: 'assigned work')
+    sent = []
+    class Panes:
+        def capture(self, *args, **kwargs):
+            return codex_ready
+        def send(self, *args, **kwargs):
+            sent.append(args[1])
+            raise PaneSubmissionUnverified('UNVERIFIED: typed input not observed')
+    assert cli._deliver_startup_inbox(args, card, Panes(), card.pane) is None
+    assert args._startup_unverified is True
+    diagnostic = ephemeral.read(args.root, name)['submission_unverified']
+    assert diagnostic['pane_tail'] is not None
+    assert diagnostic['prompt_chars'] == len(sent[0])
+    assert diagnostic['prompt_bytes'] == len(sent[0].encode('utf-8'))

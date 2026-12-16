@@ -103,3 +103,60 @@ def test_unregistered_publisher_skip_is_a_visible_notice():
     result = subprocess.run(["bash", "-c", step_script("Skip PyPI until the Trusted Publisher is registered")],
                             capture_output=True, text=True, check=True)
     assert result.stdout.startswith("::notice title=PyPI upload skipped::")
+
+
+@pytest.mark.parametrize("state,queued", [("true", True), ("false", False),
+                                         ("absent", False), ("error", False)])
+def test_release_queue_guard(tmp_path, state, queued):
+    fixture = tmp_path / "bin"
+    fixture.mkdir()
+    gh = fixture / "gh"
+    gh.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$CALL_LOG"\n'
+                  '[[ "$QUEUE_STATE" == error ]] && exit 1\n'
+                  '[[ "$QUEUE_STATE" == absent ]] && { echo false; exit 0; }\n'
+                  'echo "$QUEUE_STATE"\n')
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step_script("Check release PR merge queue")],
+        env=dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}",
+                 CALL_LOG=str(tmp_path / "calls"), QUEUE_STATE=state,
+                 GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="example/project"),
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0
+    assert output.read_text() == f"queued={str(queued).lower()}\n"
+    assert ("::notice" in result.stdout) == queued
+    assert ("::warning" in result.stdout) == (state == "error")
+    calls = (tmp_path / "calls").read_text()
+    assert calls.startswith("api\ngraphql\n")
+    assert "owner=example\n" in calls and "name=project\n" in calls
+    assert 'headRefName: "release-please--branches--main--components--shantytown"' in calls
+    assert 'baseRefName: "main"' in calls and "states: OPEN" in calls
+    assert "isInMergeQueue" in calls
+
+
+def test_release_action_skips_only_confirmed_queued_pr():
+    block = job_block("release-please")
+    assert "if: steps.release_queue.outputs.queued != 'true'" in block
+    assert block.index("id: release_queue") < block.index("id: release\n")
+    assert "releases_created: ${{ steps.release.outputs.releases_created }}" in block
+
+
+def test_pendant_verification_waits_for_completion_event_not_release():
+    import yaml
+
+    release = yaml.safe_load(WORKFLOW.read_text())
+    assert "repository-pendant" not in release["jobs"]
+    workflow = yaml.safe_load(WORKFLOW.with_name("repository-pendant.yml").read_text())
+    # PyYAML's YAML1.1 boolean key for `on` is used by the other workflow tests too.
+    assert workflow[True] == {"repository_dispatch": {"types": ["repository-pendant-published"]}}
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow["jobs"]["verify"]
+    assert job["timeout-minutes"] == 5
+    checkout, verify = job["steps"]
+    assert "ref" not in checkout["with"]  # Never execute an event-supplied ref.
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+    assert verify["run"] == 'python3 scripts/verify-repository-share.py --published-event "$GITHUB_EVENT_PATH"'
+    assert "${{" not in verify["run"]  # Payload is JSON data, never shell source.

@@ -1,6 +1,6 @@
 """The governor SPENDING a budget that is about to be destroyed (aegis-yegfx).
 
-Stiwi, 2026-08-04: *"we're about to have our 7 day limit reset. I want to build
+The operator, 2026-08-04: *"we're about to have our 7 day limit reset. I want to build
 in governor support for fully utilizing the limit before it resets."*
 
 WHAT WAS MEASURED THE MOMENT THIS WAS ASKED FOR, because the numbers are the
@@ -354,7 +354,7 @@ def test_burndown_is_reported_in_why(tmp_path):
 def test_the_same_threshold_in_two_windows_now_LOADS(tmp_path):
     """The dedupe was keyed on `at` alone while every tier has been window-
     qualified since aegis-59hao. So the one configuration an operator is most
-    likely to want — Stiwi's spoken 50/70/80/95 on BOTH budgets, which the
+    likely to want — the operator's spoken 50/70/80/95 on BOTH budgets, which the
     deployed config's own comment claims it has — raised "declares `at = 50`
     twice" and refused to load. That is what made aegis-yegfx finding 1's
     recommendation unconfigurable, and the 5-point offset on the weekly ladder

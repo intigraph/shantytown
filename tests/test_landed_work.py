@@ -221,8 +221,8 @@ def test_github_reader_is_bounded_and_keeps_auth_out_of_arguments(monkeypatch):
 def test_forgejo_credentials_are_origin_bound_and_redirects_disabled(monkeypatch, same_origin):
     import json
     captured = []
-    monkeypatch.setenv('SHANTY_FORGEJO_URL', 'http://forge.example' if same_origin else 'http://other.example')
-    monkeypatch.setenv('SHANTY_FORGEJO_TOKEN', 'fixture-only-token')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://forge.example' if same_origin else 'http://other.example')
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'fixture-only-token')
     class Response:
         def __enter__(self): return self
         def __exit__(self, *args): pass
@@ -377,3 +377,26 @@ def test_github_renamed_repository_is_bound_by_id(monkeypatch, wrong_id):
     rows = landed.read_merged_prs('git@github.com:old-owner/repo.git')
     assert list(rows) == ([] if wrong_id else [row])
     assert rows.repository == 'new-owner/repo'
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_exact_delta_batches_preserve_proof_and_failed_reads(merged, failed):
+    wt, _, _, base, head = merged
+    calls = []
+
+    def counting_run(repo, *args):
+        calls.append(args)
+        if failed and args[:2] == ('log', '--no-walk=unsorted'):
+            return 1, ''
+        return _git(repo, *args)
+
+    proof = landed.Proofs(wt, 'origin', counting_run)
+    proof.base_oid = head
+    proof.records = []
+    candidates = git(wt, 'rev-list', f'{base}..{head}').splitlines()
+    assert len(candidates) == 2
+    assert proof.clear(candidates)[0] == (set() if failed else set(candidates))
+    assert proof.clear(candidates)[0] == (set() if failed else set(candidates))
+    batches = [args for args in calls if args[:2] == ('log', '--no-walk=unsorted')]
+    assert len(batches) == 1
+    assert set(batches[0][-2:]) == set(candidates)

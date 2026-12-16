@@ -249,7 +249,7 @@ STACK_NAMES = re.compile(r"bobbin|quipu|yupana|desire.?path|camayoc|tambo|cabood
 
 
 def test_no_tool_names_in_the_bundle_code_path():
-    """Stiwi 2026-09-29: st offers GENERIC hook support; the tools configure
+    """The operator 2026-09-29: st offers GENERIC hook support; the tools configure
     themselves. A tool name in this path would be st taking on WHAT."""
     src = Path(hb.__file__).read_text()
     assert not STACK_NAMES.findall(src), STACK_NAMES.findall(src)
@@ -329,6 +329,44 @@ def test_a_per_agent_file_with_no_known_role_is_cannot_tell_not_skipped(root):
     res = hb.check(root, agent_roles={})
     assert [i["configured"] for i in res.items if "agent-ghost" in i["file"]] == ["unreadable"]
     assert res.exit_code == 2
+
+
+@pytest.mark.parametrize("harness,kind", [("codex", "task"), ("codex", "review"), ("claude", "triage")])
+@pytest.mark.parametrize("state", ["launching", "live", "ending", "done"])
+def test_hooks_check_resolves_ephemeral_worker_profile(root, monkeypatch, state, harness, kind):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral
+
+    monkeypatch.setattr(cli, "_registry", lambda a: SimpleNamespace(
+        all=lambda: SimpleNamespace(exact=lambda: [])))
+    register(root, bundle(roles=["worker"]))
+    name = f"eph-{kind}-abcdef"
+    path = emit_agent(root, harness, name, "worker")
+    ephemeral.write(root, dict(name=name, state=state, harness=harness,
+                               administrator="operator", workspace=str(root)))
+    roles, layers = cli._hooks_check_context(SimpleNamespace(root=root))
+    result = hb.check(root, agent_roles=roles, other_layers=layers)
+    assert result.exit_code == 0
+    assert any(i["file"] == str(path) and i["configured"] == "ok" for i in result.items)
+    path.write_text(path.read_text().replace(EXAMPLE_CMD, "lost-hook"))
+    assert hb.check(root, agent_roles=roles).exit_code == 1
+
+
+@pytest.mark.parametrize("receipt", [None, {"name": "eph-task-abcdef"},
+    {"name": "eph-task-abcdef", "state": "live", "harness": "claude"},
+    {"name": "eph-task-abcdef", "state": "live", "harness": "codex", "host": "elsewhere"}])
+def test_hooks_check_unproven_job_stays_unreadable(root, monkeypatch, receipt):
+    from types import SimpleNamespace
+    from shantytown import cli, ephemeral
+
+    monkeypatch.setattr(cli, "_registry", lambda a: SimpleNamespace(
+        all=lambda: SimpleNamespace(exact=lambda: [])))
+    register(root, bundle())
+    emit_agent(root, "codex", "eph-task-abcdef", "worker")
+    if receipt is not None:
+        ephemeral.write(root, dict(administrator="operator", workspace=str(root), **receipt))
+    roles, _ = cli._hooks_check_context(SimpleNamespace(root=root))
+    assert hb.check(root, agent_roles=roles).exit_code == 2
 
 
 def test_identical_text_in_another_layer_is_NOT_a_failure_but_is_noted(root, tmp_path):
@@ -839,7 +877,7 @@ def test_a_failed_emit_leaves_the_previous_role_file_intact(root, monkeypatch, h
 
 
 def test_atomic_emit_keeps_each_files_mode(root):
-    """Live vati, 2026-09-30: codex lead/worker config.toml are 0600, the rest 0664.
+    """Live alpha, 2026-09-30: codex lead/worker config.toml are 0600, the rest 0664.
     A rewrite must neither widen a private file nor narrow a shared one."""
     import os
     import stat
@@ -1058,7 +1096,7 @@ def test_a_hostless_card_is_not_use_on_a_named_host(root, tmp_path, monkeypatch)
     a = _in_use_args(root)
     hostless = SimpleNamespace(name="carol", host=None, harness="codex")
     pinned = SimpleNamespace(name="dana", host="mac", harness="codex")
-    elsewhere = SimpleNamespace(name="erin", host="vati", harness="codex")
+    elsewhere = SimpleNamespace(name="erin", host="alpha", harness="codex")
     assert cli._hooks_in_use(a, [hostless, elsewhere], [], now=10_000, local="mac") == {}
     assert cli._hooks_in_use(a, [pinned], [], now=10_000, local="mac") == {"codex": ["card: dana"]}
     assert cli._hooks_in_use(a, [hostless], [], now=10_000, local=None) == {"codex": ["card: carol"]}

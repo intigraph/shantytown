@@ -20,6 +20,16 @@ def payload(tmp_path, *, recipient="worker", source_kind=oc.SOURCE_KIND,
                         received_at=datetime(2026, 11, 28, tzinfo=timezone.utc),
                         writer=lambda *args: None)
     graph = Graph()
+    if source_kind == oc.MACHINE_KIND:
+        # Machine notices share the local spool, but must never reach the
+        # OperatorMessage shape as falsely attributed operator speech.
+        assert record.text == text
+        assert oc.load(tmp_path, record.key) == record
+        assert record.owed() == []
+        for statement in ("message", "directive", "tracked:fixture-item"):
+            with pytest.raises(oc.CaptureRefused, match="machine notices are local records"):
+                oc.turtle(str(A), record, statement)
+        return graph, URIRef(str(A) + record.key)
     for statement in ("message", "directive", "tracked:fixture-item"):
         graph.parse(data=oc.turtle(str(A), record, statement), format="turtle")
     return graph, URIRef(str(A) + record.key)
@@ -32,6 +42,9 @@ def payload(tmp_path, *, recipient="worker", source_kind=oc.SOURCE_KIND,
 def test_writer_conforms(tmp_path, recipient, source_kind, channel, text):
     graph, subject = payload(tmp_path, recipient=recipient, source_kind=source_kind,
                              channel=channel, text=text)
+    if source_kind == oc.MACHINE_KIND:
+        assert len(graph) == 0
+        return
     shapes = Graph().parse(SHAPES)
     assert (A.OperatorMessageShape, SH.targetClass, A.OperatorMessage) in shapes
     # A target miss would otherwise make every validation vacuously green.

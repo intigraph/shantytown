@@ -7,9 +7,11 @@ and outgoing dependency classification in one bounded observation instead.
 from __future__ import annotations
 
 import re
+import sys
 from datetime import datetime, timedelta
 from urllib.parse import quote, unquote
 
+from . import query_terms
 from .beads import _is_placeholder_dep
 from .protocols import WorkItem, blocker_kind, rank_order
 from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, _iri, typed_cells_query as _query
@@ -82,6 +84,9 @@ def _value(row):
     predicate, value, kind = row["p"], row["o"], row["kind"]
     if predicate not in WIRE_FIELDS:
         raise ValueError("unexpected item predicate")
+    if predicate == SEEDS + "ontology/lane":
+        return value if kind == XSD + "string" and value in (
+            'now', 'next', 'later', 'triage', 'icebox') else None
     if kind == UNREPORTED:
         raise ValueError(f"item field {predicate} has a type the store did not report")
     if predicate == TYPE or predicate in WIRE_EDGES or predicate == SEEDS + "ontology/unblocks":
@@ -111,9 +116,6 @@ def _value(row):
         if kind != XSD + "string":
             raise ValueError("item rank type unsupported")
         rank_order(value)
-    elif predicate == SEEDS + "ontology/lane":
-        if kind != XSD + "string" or value not in ('now', 'next', 'later'):
-            raise ValueError("item lane unreadable")
     elif predicate in (SCHEMA + "dateModified", SCHEMA + "scheduledTime",
                        SCHEMA + "dateCreated", "http://www.w3.org/2002/12/cal/ical#due"):
         if kind not in (XSD + "string", XSD + "dateTime", XSD + "date"):
@@ -140,6 +142,7 @@ ROW_KEYS = frozenset({"graph", "s", "p", "o", "kind"})
 
 def _subject_facts(rows, graphs, subject):
     found = {}
+    unreadable_lanes = set()
     for row in rows:
         if not isinstance(row, dict) or set(row) != ROW_KEYS:
             # Name the field: refusing a whole item anonymously sent the reader
@@ -155,9 +158,17 @@ def _subject_facts(rows, graphs, subject):
         if row["s"] == subject:
             facts = found.setdefault(row["graph"], {})
             predicate = BLOCKS if row["p"] in BLOCKED_ON else row["p"]
-            facts.setdefault(predicate, set()).add(_value(row))
+            value = _value(row)
+            if predicate == SEEDS + "ontology/lane" and value is None:
+                unreadable_lanes.add((row["o"], row["kind"]))
+            facts.setdefault(predicate, set()).add(value)
     if len(found) > 1:
         raise ValueError("item appears in both project graphs")
+    if unreadable_lanes:
+        # A display-only lane must not hide the rest of an otherwise readable item.
+        detail = ", ".join(f"{value!r} ({kind})" for value, kind in sorted(unreadable_lanes))
+        print(f"st: item {_target_id(subject)} lane unreadable: {detail}; lane UNKNOWN",
+              file=sys.stderr)
     return next(iter(found.values()), {})
 
 
@@ -171,12 +182,24 @@ def _target_id(subject):
     return identifier
 
 
-def _fields_query(graphs, subject):
+LEGACY = SEEDS + "ontology/revision"
+
+
+def _fields_query(graphs, subject, *, check_schema=False):
     source_fields = " || ".join(f"?p = {_iri(p)}" for p in WIRE_FIELDS)
     target_fields = " || ".join(f"?p = {_iri(p)}" for p in TARGET_FIELDS)
     edges = " || ".join(f"?edge = {_iri(p)}" for p in WIRE_EDGES)
     branches = []
     for graph in graphs:
+        if check_schema:
+            # Match the board-wide legacy ASK even when this item is absent.
+            # A single witness per graph keeps old ledgers within the row cap.
+            branches.append(
+                f"{{ SELECT ?graph ?s ?p ?value WHERE {{ "
+                f"GRAPH {_iri(graph)} {{ ?legacy {_iri(LEGACY)} ?revision }} "
+                f"BIND({_iri(graph)} AS ?graph) BIND({_iri(LEGACY)} AS ?s) "
+                f"BIND({_iri(LEGACY)} AS ?p) BIND({_iri(LEGACY)} AS ?value) "
+                f"}} LIMIT 1 }}")
         branches.append(
             f"{{ GRAPH {_iri(graph)} {{ {_iri(subject)} ?p ?value . "
             f"FILTER({source_fields}) }} BIND({_iri(subject)} AS ?s) "
@@ -191,6 +214,9 @@ def _fields_query(graphs, subject):
                 f"GRAPH {_iri(target_graph)} {{ ?s ?p ?value . }} FILTER({target_fields}) "
                 f"BIND({_iri(target_graph)} AS ?graph) }}"
             )
+    if query_terms.enabled():
+        return ("SELECT ?graph ?s ?p ?value WHERE { "
+                + " UNION ".join(branches) + f" }} LIMIT {CAP}")
     # Verbose JSON emits native integers and structured dates. Project lexical
     # strings and independent RDF kinds so a string
     # priority or literal dependency cannot impersonate an integer or IRI.
@@ -208,22 +234,34 @@ def _fields_query(graphs, subject):
             + " UNION ".join(branches) + f" }} LIMIT {CAP}")
 
 
-def read_item(tracker, identifier):
+def read_item(tracker, identifier, *, display=False):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier):
         raise ValueError("item ID must be an opaque identifier, not a path")
     # A positive old-format observation keeps its SDK adapter. An unreadable
     # native projection never authorizes hydration or an empty result.
-    if not tracker._use_remote_projection():
+    if not display and not tracker._use_remote_projection():
         return tracker.get(identifier)
     proof = tracker.prove_store()
+    if not proof.graph:
+        return tracker.get(identifier)
     graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
     subject = SEEDS + "item/" + quote(identifier, safe="")
     # /query's default flat formatter compacts IRI values to CURIEs. Machine
     # identity/predicate readers require the expanded wire representation.
-    rows = _query(proof, _fields_query(graphs, subject), tracker.timeout,
-                  verbose=True)["rows"]
+    query = _fields_query(graphs, subject, check_schema=display)
+    result = _query(proof, query, tracker.timeout, verbose=True)
+    if query_terms.enabled() and set(result["columns"]) != {"graph", "s", "p", "value"}:
+        raise ValueError("unexpected item projection columns")
+    rows = result["rows"]
     if len(rows) >= CAP:
         raise ValueError("item field row ceiling reached")
+    if query_terms.enabled():
+        rows = [query_terms.item_row(row) for row in rows]
+    if display and any(
+        {"graph": graph, "s": LEGACY, "p": LEGACY, "o": LEGACY, "kind": "iri"} in rows
+        for graph in graphs
+    ):
+        return tracker.get(identifier)
     facts = _subject_facts(rows, graphs, subject)
     if not facts:
         from .tracker_result import ItemNotFound

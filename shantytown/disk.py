@@ -1,6 +1,6 @@
 """Disk space as a governed resource (aegis-xa6w).
 
-2026-11-27 /srv/fleet held 55G free of 2.2T (98%) while worktrees drained up to
+2026-11-27 the storage volume held 55G free of 2.2T (98%) while worktrees drained up to
 -44 GB/h, and the only brake was a human pausing the ephemeral pool by hand.
 Every job provisions a worktree on that filesystem, so free space is a capacity
 the spawn gate must read, exactly like an account's usage budget.
@@ -110,7 +110,7 @@ def read(policy, root, *, usage=None) -> Reading:
 BUILD_CACHES = ("target",)
 
 
-def purge_build_caches(dest, *, git) -> list[str]:
+def purge_build_caches(dest, *, git, root=None, owner=None) -> list[str]:
     """Remove git-ignored build-cache dirs at the top of a worktree.
 
     Only a real directory (never a symlink) that git itself says is ignored and
@@ -119,6 +119,11 @@ def purge_build_caches(dest, *, git) -> list[str]:
     Returns the names removed."""
     import shutil as _shutil
     dest = Path(dest)
+    from .workspace_preservation import guard
+    if root is None or owner is None:
+        return []  # Retention observations need a durable monitoring destination.
+    if guard(root, owner, dest, run=git):
+        return []
     removed = []
     for name in BUILD_CACHES:
         cache = dest / name
@@ -133,6 +138,11 @@ def purge_build_caches(dest, *, git) -> list[str]:
         # An ignored target/ that is not cargo's is someone's output, not
         # debris: the same proof teardown demands (#765, aegis-g68w.32).
         if not ((cache / "CACHEDIR.TAG").is_file() or (dest / "Cargo.toml").is_file()):
+            continue
+        from .event_cleanup import in_use
+        if in_use(cache) is not False:
+            continue
+        if guard(root, owner, dest, run=git, attempt_rescue=False):
             continue
         _shutil.rmtree(cache, ignore_errors=True)
         if not cache.exists():

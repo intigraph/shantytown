@@ -37,8 +37,11 @@ def enabled(value):
     raise ValueError('queue policy UNKNOWN; choose off, observe or enforce')
 
 
+LANE_CAPS = {'now': 5, 'next': 40}
+
+
 def validate(rows):
-    if not isinstance(rows, list) or len(rows) > 45:
+    if not isinstance(rows, list) or len(rows) > sum(LANE_CAPS.values()):
         raise ValueError('queue coverage UNKNOWN or capped')
     seen = set()
     for row in rows:
@@ -49,7 +52,7 @@ def validate(rows):
             raise ValueError('queue identity, lane or lifecycle UNKNOWN')
         rank_order(row.get('rank'), row.get('due_at'), row.get('created_at'))
         seen.add(row['id'])
-    if sum(r['lane'] == 'now' for r in rows) > 5 or sum(r['lane'] == 'next' for r in rows) > 40:
+    if any(sum(r['lane'] == lane for r in rows) > cap for lane, cap in LANE_CAPS.items()):
         raise ValueError('queue cap exceeded; no inferred displacement')
     return rows
 
@@ -58,11 +61,20 @@ def key(row):
     return (*rank_order(row.get('rank'), row.get('due_at'), row.get('created_at')), row['id'])
 
 
+def require_lane_room(rows, lane):
+    """Check a validated snapshot before adding a member. Seeds still arbitrates races."""
+    members = [r for r in rows if r['lane'] == lane]
+    cap = LANE_CAPS[lane]
+    if len(members) >= cap:
+        candidates = ', '.join(r['id'] for r in sorted(members, key=key))
+        raise ValueError(f'{lane.title()} is full ({cap}); choose and record a displacement first '
+                         f'from: {candidates}')
+    return members
+
+
 def intake(rows):
     rows = validate(rows)
-    pending = [r for r in rows if r['lane'] == 'next']
-    if len(pending) >= 40:
-        raise ValueError('Next is full (40); choose and record a displacement first')
+    pending = require_lane_room(rows, 'next')
     ranks = [Decimal(r['rank']) for r in pending if r.get('rank') is not None]
     # An unranked predecessor would sort after every ranked new request. Do not
     # quietly jump it by assigning a plausible-looking new decimal.
@@ -95,6 +107,8 @@ def refusal(item, owner, rows):
                   and (r.get('assignee') or '').split('/')[-1] == owner.split('/')[-1]
                   and r.get('status') != 'closed']
     candidate = dict(vars(item))
+    prior = next((r for r in rows if r.get('id') == item.id), {})
+    candidate['directive_links'] = prior.get('directive_links')
     candidates = [r for r in candidates if r.get('id') != item.id] + [candidate]
     for row in candidates:
         if row.get('lane') not in ('now', 'next', 'later') or row.get('rank') is None:
@@ -102,7 +116,7 @@ def refusal(item, owner, rows):
         rank_order(row['rank'], row.get('due_at'), row.get('created_at'))
     top = min(candidates, key=lambda r: plate_key(r.get('status'), r.get('priority'),
         r['id'], rank=r.get('rank'), due_at=r.get('due_at'),
-        created_at=r.get('created_at'), lane=r.get('lane')))
+        created_at=r.get('created_at'), lane=r.get('lane'), directive=bool(r.get('directive_links'))))
     if top['id'] != item.id:
         return f"{item.id} is out of order; {top['id']} heads {owner}'s ranked plate"
     return ''
@@ -120,7 +134,7 @@ def _owner(row):
 
 
 def assignment_refusal(candidate, rows, owner):
-    """Stiwi 2026-11-16 (aegis-6vto.5): assigning unranked work, or work that
+    """The operator 2026-11-16 (aegis-6vto.5): assigning unranked work, or work that
     ranks below an unassigned ranked item on the board, needs a recorded override.
 
     ``rows`` is the complete capped Now/Next projection. An unreadable or
@@ -196,6 +210,12 @@ def promotion(quote, requester, urgent, *, expected_requester=None, displaced=()
         'requester': requester, 'urgent': True, 'displaced': list(displaced)}, sort_keys=True)
 
 
+def reorder(previous_rank, rank):
+    """Record both ranks for a move within Now."""
+    return json.dumps({'schema': 'queue-reorder/v1', 'lane': 'now',
+                       'previous_rank': previous_rank, 'rank': rank}, sort_keys=True)
+
+
 def stage(tracker, item, plan):
     """A created ID survives a failed lane CAS; callers print it, never retry."""
     before = tracker.get(item.id)
@@ -210,7 +230,7 @@ def stage(tracker, item, plan):
     rows = validate(tracker.queue_rows())
     pending = sorted((r for r in rows if r['lane'] == 'next'), key=key)
     matches = [i for i, row in enumerate(pending) if row['id'] == item.id]
-    if len(matches) != 1:
+    if len(matches) != 1 or pending[matches[0]].get('rank') != after.rank:
         raise RuntimeError('intake position coverage UNKNOWN; retain ID, no retry')
     return plan | {'position': matches[0] + 1,
                    'would_pause': [r['id'] for r in sorted(rows, key=key) if r['lane'] == 'now']}

@@ -97,6 +97,7 @@ def publish(
     item: Any | None,
     session: str | None = None,
     _now: float | None = None,
+    source: str | None = None,
 ) -> bool:
     """Write the agent's current work item. Returns True if it landed.
 
@@ -116,7 +117,10 @@ def publish(
     """
     item_id = getattr(item, "id", None) if item is not None else None
     title = getattr(item, "title", None) if item is not None else None
-    return publish_id(root, agent, item_id, session=session, _now=_now, title=title or None)
+    return publish_id(
+        root, agent, item_id, session=session, _now=_now, title=title or None,
+        source=source, revision=getattr(item, "revision", None),
+        tx=getattr(item, "tx", None))
 
 
 def publish_id(
@@ -129,6 +133,7 @@ def publish_id(
     source: str | None = None,
     revision: int | None = None,
     tx: int | None = None,
+    mini: dict | None = None,
 ) -> bool:
     """[`publish`] for a caller that holds an ID rather than a WorkItem.
 
@@ -151,6 +156,11 @@ def publish_id(
             payload["title"] = title
         if source is not None:
             payload.update(source=source, revision=revision, tx=tx)
+        if mini is not None:
+            if (mini.get('schema') != 'shantytown-mini-binding/v1'
+                    or mini.get('mode') != 'mini' or not mini.get('identity') or not mini.get('base')):
+                return False
+            payload['mini'] = mini
         path = plate_path(root, agent)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Same directory as the target: os.replace is only atomic within a

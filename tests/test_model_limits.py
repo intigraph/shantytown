@@ -1,6 +1,6 @@
 """An agent whose MODEL is out of budget is not idle, and not auth-dead either.
 
-Stiwi, 2026-09-21: "we hit fable limits. we need to support this in st".
+The operator, 2026-09-21: "we hit fable limits. we need to support this in st".
 
 A usage limit is the third kind of "the pane is up and nothing runs", and it is
 the only one of the three a supervisor can clear on its own:

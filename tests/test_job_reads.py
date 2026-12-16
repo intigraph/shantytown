@@ -32,8 +32,10 @@ def bound():
 
 @pytest.mark.parametrize('kind,identifier,suffix', [
     ('pr', None, 'pulls/7'), ('pr-comments', None, 'issues/7/comments'),
+    ('review-comments', None, 'pulls/7/comments'),
     ('reviews', None, 'pulls/7/reviews'), ('commit', SHA, 'commits/' + SHA),
     ('ci-log', '12', 'actions/jobs/12/logs'),
+    ('ci-run', '34', 'actions/runs/34/jobs'),
 ])
 def test_own_pr_reads(bound, kind, identifier, suffix):
     rec, _, calls, request = bound
@@ -153,3 +155,691 @@ def test_cli_refuses_cross_repo_override(tmp_path):
     root = tmp_path / 'controller'
     (root / 'crew').mkdir(parents=True)
     assert _st(root, '--read', 'pr', '--repo', 'other/repo') == cli.REFUSED
+
+
+@pytest.mark.parametrize('part,field,value', [
+    ('actions/runs/34', 'id', 35), ('actions/runs/34', 'head_sha', 'b' * 40),
+    ('actions/runs/34', 'repository', dict(full_name='other/repo')),
+    ('actions/runs/34', 'head_repository', dict(full_name='other/repo')),
+    ('actions/runs/34', 'pull_requests', [dict(number=8)]),
+])
+def test_unbound_ci_run_jobs_never_requested(bound, part, field, value):
+    rec, responses, calls, request = bound
+    responses['repos/owner/repo/' + part][field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-run', '34', request=request)
+    assert not any(p.endswith('/jobs') for p in calls)
+
+
+@pytest.mark.parametrize('kind,identifier', [
+    ('review-comments', '7'), ('review-comments', '--method=POST'),
+    ('ci-run', '34?repo=other/repo'), ('ci-run', '--method=POST'), ('ci-run', None),
+])
+def test_new_kinds_take_no_path_or_method(bound, kind, identifier):
+    rec, _, calls, request = bound
+    with pytest.raises(eph.Refused):
+        reads.read(rec, kind, identifier, request=request)
+    assert calls == []
+
+
+def test_pr_triage_names_bound_reads_and_keeps_direct_api_forbidden():
+    """Triage jobs reached for raw `gh api` when the prompt named no read verb."""
+    rec = dict(name='eph-triage-abc123', job='triage', harness='codex',
+               state=eph.LIVE, repo='owner/repo', pr=7)
+    rules = eph.codex_job_rules(rec, unattended=False)
+    assert '["st", "agent", "spawn", "--read"], decision="allow"' in rules
+    assert 'pattern=["gh", "api"], decision="forbidden"' in rules
+    assert 'review-comments' in eph._PR_TRIAGE and 'ci-run' in eph._PR_TRIAGE
+
+
+@pytest.fixture
+def discovery(bound):
+    rec, responses, calls, request = bound
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100&page=1'] = {
+        'total_count': 1, 'workflow_runs': [responses['repos/owner/repo/actions/runs/34']]}
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': 1, 'jobs': [dict(id=12, run_id=34, head_sha=SHA,
+                                      name='test', status='completed', conclusion='failure',
+                                      logs='DO NOT RETURN', arbitrary='SECRET')]}
+    return bound
+
+
+def test_exact_head_discovery_metadata_only(discovery):
+    rec, _, calls, request = discovery
+    body = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert body['complete'] and body['head_sha'] == SHA
+    assert body['runs'][0]['jobs'][0] == dict(id=12, name='test', status='completed', conclusion='failure')
+    assert not any(p.endswith('/logs') for p in calls)
+    assert 'SECRET' not in str(body)
+    assert calls[-1].endswith('/pulls/7')
+
+
+def test_discovery_foreign_requested_head(discovery):
+    rec, _, calls, request = discovery
+    with pytest.raises(eph.Refused, match='current job PR head'):
+        reads.read(rec, 'ci-runs', 'b'*40, request=request)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('collection', ['workflow_runs', 'jobs'])
+def test_discovery_pagination_bound(discovery, collection):
+    rec, responses, calls, request = discovery
+    key = next(k for k, v in responses.items() if isinstance(v, dict) and collection in v)
+    responses[key]['total_count'] = reads.CI_PAGE_SIZE * reads.CI_MAX_PAGES + 1
+    with pytest.raises(eph.Refused, match='cap 300 exceeded: total_count 301'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+    assert not any('&page=2' in p for p in calls)
+
+
+@pytest.mark.parametrize('field,value', [('head_sha', 'b'*40),
+    ('repository', {'full_name':'foreign/repo'}), ('pull_requests', [])])
+def test_discovery_foreign_run_before_jobs(discovery, field, value):
+    rec, responses, calls, request = discovery
+    responses['repos/owner/repo/actions/runs/34'][field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+    assert not any('/jobs?' in p for p in calls)
+
+
+def test_discovery_foreign_job(discovery):
+    rec, responses, _, request = discovery
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1']['jobs'][0]['head_sha']='b'*40
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+@pytest.mark.parametrize('wrong_head', [False, True])
+def test_discovery_forgejo_combined_status(discovery, wrong_head):
+    rec, responses, calls, request = discovery
+    status = dict(sha='b' * 40 if wrong_head else SHA, state='pending', statuses=[])
+    responses[f'repos/owner/repo/commits/{SHA}/status'] = status
+    if wrong_head:
+        with pytest.raises(eph.Refused, match='combined status'):
+            reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=request)
+    else:
+        assert json.loads(reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA,
+                                    request=request)) == status
+    assert not any('/actions/' in path for path in calls)
+
+
+def test_discovery_head_movement_invalidates_result(discovery):
+    rec, responses, calls, request = discovery
+    def moving(path):
+        if path.endswith('/pulls/7') and calls:
+            return json.dumps({'head': {'sha':'b'*40}})
+        return request(path)
+    with pytest.raises(eph.Refused, match='head changed'):
+        reads.read(rec, 'ci-runs', SHA, request=moving)
+
+
+@pytest.mark.parametrize('size', [1, 76_000, reads.CI_REQUEST_BYTES, reads.CI_REQUEST_BYTES + 1])
+def test_discovery_transport_bounds(monkeypatch, size):
+    payload = 'x' * size
+    import sys
+    original = subprocess.Popen
+    monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kw:
+                        original([sys.executable, '-c', f'import sys;sys.stdout.write("x" * {size})'], **kw))
+    if len(payload) > reads.CI_REQUEST_BYTES:
+        with pytest.raises(eph.Refused, match='byte bound'):
+            reads.bounded_get('fixed')
+    else:
+        assert reads.bounded_get('fixed') == payload
+
+
+def test_discovery_invalid_json_unknown(discovery):
+    rec, _, _, request = discovery
+    with pytest.raises(eph.Refused, match='malformed'):
+        reads.read(rec, 'ci-runs', SHA, request=lambda p: '{' if 'head_sha=' in p else request(p))
+
+
+def test_cli_discovery_kind(discovery, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, _, _, request = discovery
+    root = tmp_path / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(eph, 'read', lambda *a: rec)
+    original = reads.read
+    monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
+    assert _st(root, '--read', 'ci-runs', '--read-id', SHA) == cli.OK
+
+
+@pytest.mark.parametrize('collection,count,page_size', [
+    ('jobs', 39, 20), ('jobs', 201, 100), ('workflow_runs', 101, 100),
+])
+def test_discovery_complete_multiple_pages(discovery, monkeypatch, collection, count, page_size):
+    rec, responses, calls, request = discovery
+    monkeypatch.setattr(reads, 'CI_PAGE_SIZE', page_size)
+    run = responses['repos/owner/repo/actions/runs/34']
+    job = dict(id=12, run_id=34, head_sha=SHA, name='test')
+    if collection == 'workflow_runs':
+        rows = [dict(run, id=1000 + i) for i in range(count)]
+        for row in rows:
+            responses[f"repos/owner/repo/actions/runs/{row['id']}/jobs?filter=latest&per_page={page_size}&page=1"] = {
+                'total_count': 0, 'jobs': []}
+        path = f'repos/owner/repo/actions/runs?head_sha={SHA}'
+    else:
+        rows = [dict(job, id=1000 + i) for i in range(count)]
+        path = 'repos/owner/repo/actions/runs/34/jobs?filter=latest'
+        responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page={page_size}&page=1'] = {
+            'total_count': 1, 'workflow_runs': [run]}
+    for offset in range(0, count, page_size):
+        responses[f'{path}&per_page={page_size}&page={offset // page_size + 1}'] = {
+            'total_count': count, collection: rows[offset:offset + page_size]}
+    body = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    actual = body['runs'] if collection == 'workflow_runs' else body['runs'][0]['jobs']
+    assert body['complete'] and len(actual) == count
+    assert any('&page=2' in call for call in calls)
+
+
+def test_discovery_large_run_metadata(discovery):
+    rec, responses, _, request = discovery
+    responses['repos/owner/repo/actions/runs/34']['unused'] = 'x' * 76_000
+    assert json.loads(reads.read(rec, 'ci-runs', SHA, request=request))['complete']
+
+
+@pytest.mark.parametrize('fault', ['changed-total', 'duplicate', 'short-page'])
+def test_discovery_incomplete_pagination(discovery, monkeypatch, fault):
+    rec, responses, _, request = discovery
+    monkeypatch.setattr(reads, 'CI_PAGE_SIZE', 1)
+    path = 'repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=1'
+    job = dict(id=12, run_id=34, head_sha=SHA)
+    responses[f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=1&page=1'] = {
+        'total_count': 1, 'workflow_runs': [responses['repos/owner/repo/actions/runs/34']]}
+    responses[path + '&page=1'] = {'total_count': 2, 'jobs': [job]}
+    responses[path + '&page=2'] = {
+        'total_count': 3 if fault == 'changed-total' else 2,
+        'jobs': [] if fault == 'short-page' else [dict(job, id=12 if fault == 'duplicate' else 13)]}
+    with pytest.raises(eph.Refused, match='pagination'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+def test_discovery_total_budget_includes_pr_checks(discovery, monkeypatch):
+    rec, _, calls, request = discovery
+    # All individual responses fit; the final PR check exceeds the aggregate.
+    baseline = reads.read(rec, 'ci-runs', SHA, request=request)
+    assert json.loads(baseline)['complete']
+    total = sum(len(request(path).encode('utf-8')) for path in list(calls))
+    monkeypatch.setattr(reads, 'CI_TOTAL_BYTES', total - 1)
+    with pytest.raises(eph.Refused, match='byte bound'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+def test_discovery_transport_deadline(monkeypatch):
+    import sys
+    original = subprocess.Popen
+    monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.05)
+    monkeypatch.setattr(subprocess, 'Popen', lambda argv, **kw:
+                        original([sys.executable, '-c', 'import time; time.sleep(10)'], **kw))
+    with pytest.raises(eph.Refused, match='deadline'):
+        reads.bounded_get('fixed')
+
+
+@pytest.fixture
+def main_red(discovery):
+    from shantytown import pr_events as pe
+    rec, responses, calls, request = discovery
+    rec.update(pr=None, head=SHA, main_red_event=dict(
+        repo=rec['repo'], head=SHA, branch='main', pr=None, job='task',
+        reason='main-red', failing=['test'], red_at=None,
+        observed_at='2026-12-03T06:00:00Z',
+        event_id=pe.event_id(rec['repo'], 'main', SHA, 'task')))
+    responses['repos/owner/repo/actions/runs/34'].update(event='push', head_branch='main')
+    old = f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100&page=1'
+    responses[old.replace('&per_page', '&event=push&per_page')] = responses.pop(old)
+    return discovery
+
+
+@pytest.mark.parametrize('kind,identifier', [
+    ('ci-runs', SHA), ('commit', SHA), ('ci-run', '34'), ('ci-log', '12')])
+def test_main_red_reads(main_red, kind, identifier):
+    rec, _, calls, request = main_red
+    result = reads.read(rec, kind, identifier, request=request)
+    assert result
+    assert not any('/pulls/' in p for p in calls)
+    if kind == 'ci-runs':
+        assert json.loads(result)['runs'][0]['id'] == 34
+
+
+@pytest.mark.parametrize('kind', ['pr', 'pr-comments', 'review-comments', 'reviews'])
+def test_main_red_has_no_pr(main_red, kind):
+    rec, _, calls, request = main_red
+    with pytest.raises(eph.Refused, match='no PR on a main-red binding'):
+        reads.read(rec, kind, request=request)
+    assert calls == []
+
+
+@pytest.mark.parametrize('kind', ['commit', 'ci-runs'])
+def test_main_red_other_sha(main_red, kind):
+    rec, _, calls, request = main_red
+    with pytest.raises(eph.Refused, match='main-red head'):
+        reads.read(rec, kind, 'b' * 40, request=request)
+    assert calls == []
+
+
+@pytest.mark.parametrize('field,value', [('repo', 'other/repo'), ('head', 'b'*40),
+    ('event_id', '0'*64), ('reason', 'ci-red'), ('branch', '../main')])
+def test_main_red_invalid_event(main_red, field, value):
+    rec, _, calls, request = main_red
+    rec['main_red_event'][field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'commit', SHA, request=request)
+    assert calls == []
+
+
+@pytest.mark.parametrize('kind,identifier', [('ci-run', '34'), ('ci-log', '12'), ('ci-runs', SHA)])
+@pytest.mark.parametrize('field,value', [('head_branch', 'other'), ('event', 'pull_request'),
+    ('head_repository', {'full_name': 'fork/repo'}),
+    ('repository', {'full_name': 'other/repo'}), ('head_sha', 'b'*40)])
+def test_main_red_foreign_run(main_red, kind, identifier, field, value):
+    rec, responses, calls, request = main_red
+    responses['repos/owner/repo/actions/runs/34'][field] = value
+    if kind == 'ci-runs':
+        assert json.loads(reads.read(rec, kind, identifier, request=request))['runs'] == []
+    else:
+        with pytest.raises(eph.Refused, match='main-red head/branch'):
+            reads.read(rec, kind, identifier, request=request)
+    assert not any(p.endswith('/logs') or p.endswith('/jobs') or '/jobs?' in p for p in calls)
+
+
+def test_main_red_wrong_job_head(main_red):
+    rec, responses, calls, request = main_red
+    responses['repos/owner/repo/actions/jobs/12']['head_sha'] = 'b'*40
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-log', '12', request=request)
+    assert not any(p.endswith('/logs') for p in calls)
+
+
+def test_main_red_missing_event(main_red):
+    rec, _, calls, request = main_red
+    del rec['main_red_event']
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+    assert calls == []
+
+
+def test_main_red_codex_rules(main_red):
+    rec, _, _, _ = main_red
+    rules = eph.codex_job_rules(rec, unattended=False)
+    assert '["st", "agent", "spawn", "--read"], decision="allow"' in rules
+    assert '["gh", "api"], decision="forbidden"' in rules
+    assert '["st", "agent", "spawn", "--publish"], decision="allow"' not in rules
+    rec['main_red_event']['head'] = 'b'*40
+    assert '"--read"' not in eph.codex_job_rules(rec, unattended=False)
+
+
+@pytest.mark.parametrize('override', [dict(state=eph.DONE), dict(uid_binding={'uid': 1}),
+                                     dict(forge='forgejo'), dict(job='review')])
+def test_main_red_common_gates(main_red, override):
+    rec, _, calls, request = main_red
+    with pytest.raises(eph.Refused):
+        reads.read(dict(rec, **override), 'commit', SHA, request=request)
+    assert calls == []
+
+
+def test_main_red_discovery_bound(main_red):
+    rec, responses, _, request = main_red
+    key = next(k for k in responses if '&event=push' in k)
+    responses[key]['total_count'] = 301
+    with pytest.raises(eph.Refused, match='UNKNOWN'):
+        reads.read(rec, 'ci-runs', SHA, request=request)
+
+
+@pytest.mark.parametrize('field,value', [('repo', 'other/repo'), ('head', 'b'*40)])
+def test_main_red_valid_event_must_match_record(main_red, field, value):
+    rec, _, calls, request = main_red
+    rec[field] = value
+    with pytest.raises(eph.Refused):
+        reads.read(rec, 'commit', SHA, request=request)
+    assert calls == []
+
+
+@pytest.fixture
+def fake_discovery_gh(tmp_path, monkeypatch):
+    executable = tmp_path / 'gh'
+    counter = tmp_path / 'attempts'
+    monkeypatch.setenv('PATH', str(tmp_path))
+
+    def configure(statuses, diagnostic=''):
+        import sys
+        executable.write_text(
+            f'#!{sys.executable}\n'
+            'from pathlib import Path\nimport sys\n'
+            f'p = Path({str(counter)!r})\n'
+            'n = int(p.read_text()) if p.exists() else 0\n'
+            'p.write_text(str(n + 1))\n'
+            f'statuses = {statuses!r}\n'
+            'status = statuses[min(n, len(statuses) - 1)]\n'
+            f'sys.stderr.buffer.write({diagnostic!r}.encode() + '
+            'f"gh: Server Error (HTTP {status})".encode())\n'
+            'sys.stdout.write("discard" if status else "{}")\n'
+            'sys.exit(1 if status else 0)\n')
+        executable.chmod(0o755)
+        return counter
+    return configure
+
+
+@pytest.mark.parametrize('status', [502, 503, 429])
+def test_discovery_transient_retry(fake_discovery_gh, monkeypatch, status):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    counter = fake_discovery_gh([status, 0])
+    assert reads.bounded_get('repos/owner/repo/actions/runs?head_sha=x') == '{}'
+    assert counter.read_text() == '2'
+
+
+@pytest.mark.parametrize('path,kind', [
+    ('repos/owner/repo/actions/runs?head_sha=x', 'runs list'),
+    ('repos/owner/repo/actions/runs/1/jobs?filter=latest', 'run jobs'),
+    ('repos/owner/repo/actions/runs/1', 'run'),
+    ('repos/owner/repo/pulls/1', 'pull')])
+def test_discovery_retry_exhausted(fake_discovery_gh, monkeypatch, path, kind):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    counter = fake_discovery_gh([502])
+    with pytest.raises(eph.Refused, match=f'{kind}.*HTTP 502.*UNKNOWN'):
+        reads.bounded_get(path)
+    assert counter.read_text() == '3'
+
+
+def test_discovery_no_retry_404(fake_discovery_gh):
+    counter = fake_discovery_gh([404])
+    with pytest.raises(eph.Refused, match='HTTP 404.*UNKNOWN'):
+        reads.bounded_get('repos/owner/repo/pulls/1')
+    assert counter.read_text() == '1'
+
+
+def test_discovery_backoff_deadline(fake_discovery_gh, monkeypatch):
+    counter = fake_discovery_gh([502])
+    monkeypatch.setattr(reads, 'CI_REQUEST_SECONDS', 0.3)
+    with pytest.raises(eph.Refused, match='deadline.*UNKNOWN'):
+        reads.bounded_get('repos/owner/repo/pulls/1')
+    assert counter.read_text() == '1'
+
+
+def test_discovery_stderr_secret_free(fake_discovery_gh, monkeypatch):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    fake_discovery_gh([502], 'https://user:secret@example.com token=secret\n' + 'x' * 100_000)
+    with pytest.raises(eph.Refused) as error:
+        reads.bounded_get('repos/owner/repo/pulls/1')
+    assert 'secret' not in str(error.value)
+    assert '\n' not in str(error.value)
+    assert len(str(error.value).encode()) <= 2048
+
+
+def test_discovery_connection_reset_retry(fake_discovery_gh, monkeypatch):
+    monkeypatch.setattr(reads, 'CI_RETRY_DELAYS', (0, 0))
+    # A reset without a recognized HTTP status is the only non-HTTP retry class.
+    counter = fake_discovery_gh([-1, 0], 'read: connection reset by peer')
+    assert reads.bounded_get('repos/owner/repo/pulls/1') == '{}'
+    assert counter.read_text() == '2'
+
+
+def test_discovery_stderr_capture_bound(fake_discovery_gh):
+    import time
+    fake_discovery_gh([404], 'x' * 100_000)
+    code, _, diagnostic = reads._bounded_attempt('fixed', time.monotonic() + 5, 'request')
+    assert code == 1
+    assert len(diagnostic.encode()) == reads.CI_STDERR_BYTES
+
+
+def test_forgejo_commit_uses_git_endpoint(bound):
+    rec, _, calls, request = bound
+    reads.read(dict(rec, forge='forgejo'), 'commit', SHA, request=request)
+    assert calls[-1] == 'repos/owner/repo/git/commits/' + SHA
+
+
+def test_large_discovery_prioritizes_red_and_pending(discovery):
+    rec, responses, _, request = discovery
+    jobs = [dict(id=1000 + i, run_id=34, head_sha=SHA, name=f'test-{i}',
+                 status='completed', conclusion='success',
+                 steps=[{'output': 'x' * 20_000}]) for i in range(99)]
+    jobs[-2].update(conclusion='failure')
+    jobs[-1].update(status='queued', conclusion=None)
+    responses['repos/owner/repo/actions/runs/34/jobs?filter=latest&per_page=100&page=1'] = {
+        'total_count': len(jobs), 'jobs': jobs}
+    result = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert [j['id'] for j in result['runs'][0]['jobs']] == [1097, 1098]
+    assert result['truncated'] is True
+    assert result['omitted_successful_jobs'] == 97
+    assert result['complete'] is False
+
+
+def test_large_discovery_many_runs(discovery):
+    rec, responses, _, request = discovery
+    template = responses['repos/owner/repo/actions/runs/34']
+    runs = [dict(template, id=1000 + i, unused='x' * 20_000,
+                 repository=dict(full_name=rec['repo'], unused='x' * 20_000),
+                 head_repository=dict(full_name=rec['repo'], unused='x' * 20_000))
+            for i in range(101)]
+    path = f'repos/owner/repo/actions/runs?head_sha={SHA}&per_page=100'
+    for page, batch in enumerate((runs[:100], runs[100:]), 1):
+        responses[f'{path}&page={page}'] = {'total_count': len(runs), 'workflow_runs': batch}
+    for i, run in enumerate(runs):
+        job = dict(id=2000 + i, run_id=run['id'], head_sha=SHA, name=f'test-{i}',
+                   status='queued' if i == 100 else 'completed',
+                   conclusion='success' if i < 99 else 'failure')
+        responses[f"repos/owner/repo/actions/runs/{run['id']}/jobs?filter=latest&per_page=100&page=1"] = {
+            'total_count': 1, 'jobs': [job]}
+    result = json.loads(reads.read(rec, 'ci-runs', SHA, request=request))
+    assert [j['id'] for run in result['runs'] for j in run['jobs']] == [2099, 2100]
+    assert result['truncated'] and result['omitted_successful_jobs'] == 99
+
+
+def test_transport_projects_before_capture(monkeypatch):
+    import sys
+    original = subprocess.Popen
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append(argv)
+        return original([sys.executable, '-c', 'print("{}")'], **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', popen)
+    reads.bounded_get('repos/owner/repo/actions/runs/34/jobs?filter=latest')
+    assert calls[0][-2:] == ['--jq',
+        '{total_count, jobs: [.jobs[] | {id,run_id,head_sha,name,status,conclusion}]}']
+    assert calls[0][:4] == ['gh', 'api', '--method', 'GET']
+
+
+def test_forgejo_status_read_refuses_head_movement(discovery):
+    rec, responses, calls, request = discovery
+    responses[f'repos/owner/repo/commits/{SHA}/status'] = dict(
+        sha=SHA, state='success', statuses=[])
+    def moving(path):
+        raw = request(path)
+        if path.endswith('/status'):
+            responses['repos/owner/repo/pulls/7']['head']['sha'] = 'b' * 40
+        return raw
+    with pytest.raises(eph.Refused, match='head moved'):
+        reads.read(dict(rec, forge='forgejo'), 'ci-runs', SHA, request=moving)
+
+
+def _forge_reviews(responses, reviews, comments):
+    prefix = 'repos/owner/repo/pulls/7/reviews'
+    responses[f'{prefix}?limit=50&page=1'] = reviews
+    for rid, rows in comments.items():
+        responses[f'{prefix}/{rid}/comments'] = rows
+
+
+def test_forgejo_review_comments_collects_per_review(bound):
+    # Forgejo has no pulls/{n}/comments: the GitHub path 404s and blinds review jobs.
+    rec, responses, calls, request = bound
+    _forge_reviews(responses, [dict(id=3), dict(id=5)], {
+        3: [dict(id=30, pull_request_review_id=3, body='fix this')],
+        5: [dict(id=50, pull_request_review_id=5, body='and this')]})
+    result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
+    assert [c['id'] for c in result] == [30, 50]
+    assert 'repos/owner/repo/pulls/7/comments' not in calls
+
+
+@pytest.mark.parametrize('reviews,comments', [
+    ([dict(id=3)], {3: [dict(id=30, pull_request_review_id=4)]}),
+    ([dict(id='3')], {}),
+    ({'message': 'not found'}, {}),
+    ([dict(id=3)], {3: {'message': 'not found'}}),
+])
+def test_forgejo_review_comments_refuses_unbound(bound, reviews, comments):
+    rec, responses, _, request = bound
+    _forge_reviews(responses, reviews, comments)
+    with pytest.raises(eph.Refused):
+        reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request)
+
+
+def test_forgejo_review_comments_pages_reviews(bound):
+    rec, responses, _, request = bound
+    first = [dict(id=i) for i in range(1, 51)]
+    _forge_reviews(responses, first, {i: [] for i in range(1, 52)})
+    responses['repos/owner/repo/pulls/7/reviews?limit=50&page=2'] = [dict(id=51)]
+    responses['repos/owner/repo/pulls/7/reviews/51/comments'] = [
+        dict(id=510, pull_request_review_id=51)]
+    result = json.loads(reads.read(dict(rec, forge='forgejo'), 'review-comments', request=request))
+    assert [c['id'] for c in result] == [510]
+
+
+# --- a job reads its own draft's CI before the ledger shows the PR (aegis-n27d.8.2 C1) ---
+
+def _receipt(ws, name, *, pr=7, branch=None, job=None, repo='owner/repo'):
+    path = ws / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or name, 'publication': dict(
+        repo=repo, pr=pr, branch=branch or f'wt/{name}', head=SHA, verified=True)}))
+
+
+@pytest.fixture
+def drafted(bound, tmp_path):
+    rec, responses, calls, request = bound
+    rec = {**rec, 'pr': None, 'workspace': str(tmp_path / 'ws')}
+    responses['repos/owner/repo/pulls/7']['head']['ref'] = f"wt/{rec['name']}"
+    return rec, responses, calls, request, tmp_path / 'ws'
+
+
+def test_job_reads_its_own_drafts_ci_from_the_pending_receipt(drafted):
+    """Without a ledger PR, every read refused 'bound to its own PR', including the
+    job's own draft that it had just created."""
+    from shantytown import task_publication
+    rec, _, calls, request, ws = drafted
+    with pytest.raises(eph.Refused, match='bound to its own PR'):
+        reads.read(task_publication.adopt_pending_pr(rec), 'ci-run', '34', request=request)
+    _receipt(ws, rec['name'])
+    adopted = task_publication.adopt_pending_pr(rec)
+    reads.read(adopted, 'ci-run', '34', request=request)
+    assert calls[-1] == 'repos/owner/repo/actions/runs/34/jobs'
+    assert rec['pr'] is None                                   # the caller's record is not mutated
+
+
+@pytest.mark.parametrize('kw', [dict(job='eph-task-other1'), dict(branch='wt/eph-task-other1'),
+                                dict(repo='owner/other'), dict(pr=0)])
+def test_foreign_receipts_are_not_adopted(drafted, kw):
+    from shantytown import task_publication
+    rec, _, _, request, ws = drafted
+    _receipt(ws, rec['name'], **kw)
+    with pytest.raises(eph.Refused, match='bound to its own PR'):
+        reads.read(task_publication.adopt_pending_pr(rec), 'pr', request=request)
+
+
+def test_adopted_pr_must_still_be_on_the_jobs_branch_at_the_forge(drafted):
+    from shantytown import task_publication
+    rec, responses, calls, request, ws = drafted
+    _receipt(ws, rec['name'])
+    responses['repos/owner/repo/pulls/7']['head']['ref'] = 'someone-else'
+    with pytest.raises(eph.Refused, match="not this job's own published branch"):
+        reads.read(task_publication.adopt_pending_pr(rec), 'ci-run', '34', request=request)
+    assert calls == ['repos/owner/repo/pulls/7']               # nothing past the PR proof
+
+
+def test_a_ledger_pr_is_never_replaced_by_a_receipt(bound, tmp_path):
+    from shantytown import task_publication
+    rec, *_ = bound
+    rec = {**rec, 'workspace': str(tmp_path / 'ws')}
+    _receipt(tmp_path / 'ws', rec['name'], pr=99)
+    assert task_publication.adopt_pending_pr(rec) is rec
+
+
+def test_cli_read_adopts_the_jobs_own_draft(drafted, tmp_path, monkeypatch):
+    from shantytown import cli
+    from test_ephemeral import _st
+    rec, _, calls, request, ws = drafted
+    _receipt(ws, rec['name'])
+    root = tmp_path / 'controller'
+    (root / 'crew').mkdir(parents=True)
+    monkeypatch.setenv('SHANTY_AGENT', rec['name'])
+    monkeypatch.setattr(cli, '_spawn_inside', lambda *a, **k: rec['name'])
+    monkeypatch.setattr(cli, '_spawn_actor', lambda **k: rec['name'])
+    monkeypatch.setattr(eph, 'read', lambda *a: rec)
+    original = reads.read
+    monkeypatch.setattr(reads, 'read', lambda *a: original(*a, request=request))
+    assert _st(root, '--read', 'ci-run', '--read-id', '34') == cli.OK
+    assert calls[-1].endswith('/actions/runs/34/jobs')
+
+
+@pytest.fixture
+def own_push(discovery):
+    rec, responses, calls, request = discovery
+    head = responses['repos/owner/repo/pulls/7']['head']
+    head['ref'] = 'wt/eph-task-abc123'
+    run = responses['repos/owner/repo/actions/runs/34']
+    run.update(event='push', head_branch=head['ref'], pull_requests=[])
+    return rec, responses, calls, request
+
+
+# Fourteen fixture reads represent the incident's refusal count, not a live rate.
+PUSH_READS = [('ci-runs', SHA), ('ci-run', '34'), ('ci-log', '12')] * 4 + [
+    ('ci-runs', SHA), ('ci-run', '34')]
+
+
+def test_own_push_fourteen_read_refusal_count(own_push):
+    rec, _, _, request = own_push
+    refused = 0
+    for kind, identifier in PUSH_READS:
+        try:
+            reads.read(rec, kind, identifier, request=request)
+        except eph.Refused:
+            refused += 1
+    assert refused == 0, f'own-head push CI refused {refused}/14 reads (before: 14/14)'
+
+
+@pytest.mark.parametrize('kind,identifier', PUSH_READS[:3])
+@pytest.mark.parametrize('override', [
+    {'pull_requests': [{'number': 8}]}, {'head_sha': 'b' * 40},
+    {'head_branch': 'someone-else'}, {'event': 'workflow_dispatch'},
+    {'head_branch': None}, {'head_repository': {'full_name': 'other/repo'}},
+])
+def test_own_push_foreign_binding_refused_before_payload(own_push, kind, identifier, override):
+    rec, responses, calls, request = own_push
+    responses['repos/owner/repo/actions/runs/34'].update(override)
+    with pytest.raises(eph.Refused):
+        reads.read(rec, kind, identifier, request=request)
+    assert not any(p.endswith('/logs') or p.endswith('/jobs') or '/jobs?filter=' in p for p in calls)
+
+
+@pytest.mark.parametrize('kind,identifier', PUSH_READS[:3])
+def test_pending_draft_receipt_can_read_own_push(own_push, tmp_path, kind, identifier):
+    from shantytown import task_publication
+    rec, _, _, request = own_push
+    ws = tmp_path / 'ws'
+    rec = {**rec, 'pr': None, 'workspace': str(ws)}
+    _receipt(ws, rec['name'])
+    reads.read(task_publication.adopt_pending_pr(rec), kind, identifier, request=request)
+    assert rec['pr'] is None
+
+
+def test_own_push_branch_movement_invalidates_discovery(own_push):
+    rec, _, calls, request = own_push
+    count = 0
+
+    def moving(path):
+        nonlocal count
+        raw = request(path)
+        if path.endswith('/pulls/7'):
+            count += 1
+            if count == 2:
+                body = json.loads(raw)
+                body['head']['ref'] = 'someone-else'
+                return json.dumps(body)
+        return raw
+
+    with pytest.raises(eph.Refused, match='head changed'):
+        reads.read(rec, 'ci-runs', SHA, request=moving)
+    assert calls[-1].endswith('/pulls/7')

@@ -12,8 +12,6 @@ import shlex
 import stat
 import sys
 import tempfile
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 import warnings
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -81,7 +79,7 @@ def selection(root, agent):
         if name == "quipu-cli" and audience != "quipu":
             raise Unavailable("invalid CLI credential audience")
         expected += "_" + audience.replace("-", "_").upper()
-        if (set(ref) != {"audience", "project", "path", "key", "secret_id",
+        if (set(ref) - {"credential_ref"} != {"audience", "project", "path", "key", "secret_id",
                         "secret_version", "token_sha256", "shared_key"}
                 or ref["key"] != expected or ref["path"] != "/mcp-crew/" + agent
                 or not isinstance(ref["project"], str)
@@ -142,60 +140,22 @@ def _directory(agent, *, base=None):
     return base
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def _request(opener, url, *, body=None, token=None):
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = "Bearer " + token
-    request = Request(url, headers=headers,
-                      data=None if body is None else json.dumps(body).encode())
-    with opener.open(request, timeout=5) as response:
-        raw = response.read(LIMIT + 1)
-    if len(raw) > LIMIT:
-        raise Unavailable("credential response exceeds limit")
-    return json.loads(raw)
-
-
-def _fetch(data, ref):
-    server = data.get("server")
-    if not isinstance(server, str):
-        raise Unavailable("missing credential server")
-    url = urlsplit(server)
-    if (url.scheme not in ("http", "https") or not url.netloc
-            or url.username is not None or url.password is not None
-            or url.path not in ("", "/") or url.query or url.fragment
-            or any(c.isspace() for c in server)):
-        raise Unavailable("invalid credential server")
-    # Reuse the existing crew machine identity; never export it to the pane.
-    credentials = {}
-    for line in _private(Path.home() / ".infisical" / "credentials").decode().splitlines():
-        line = line.strip().removeprefix("export ")
-        key, sep, value = line.partition("=")
-        if sep and key in ("INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"):
-            parts = shlex.split(value)
-            if len(parts) != 1 or key in credentials:
-                raise Unavailable("invalid credential bootstrap")
-            credentials[key] = parts[0]
-    opener = build_opener(_NoRedirect)
-    base = server.rstrip("/") + "/api"
-    login = _request(opener, base + "/v1/auth/universal-auth/login", body={
-        "clientId": credentials["INFISICAL_CLIENT_ID"],
-        "clientSecret": credentials["INFISICAL_CLIENT_SECRET"]})
-    auth = _token(login["accessToken"])
-    query = urlencode({"workspaceId": ref["project"], "environment": "prod",
-                       "secretPath": ref["path"], "type": "shared"})
-    result = _request(opener, base + "/v3/secrets/raw/" + ref["key"] + "?" + query,
-                      token=auth)["secret"]
-    value = _token(result["secretValue"])
-    if (result.get("_id", result.get("id")) != ref["secret_id"]
-            or type(result.get("version")) is not int
-            or result["version"] != ref["secret_version"]
-            or not hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(),
-                                       ref["token_sha256"])):
+def _fetch(data, ref, *, root=None):
+    from .account_auth import resolve_reference
+    from .accounts import AccountError
+    reference = ref.get("credential_ref")
+    if reference is None:
+        from .deployment_values import deprecated
+        deprecated("crew credential key", "credential_ref")
+        reference = "secret:" + ref["key"]
+    if not isinstance(reference, str) or not reference.startswith(("secret:", "file:")):
+        raise Unavailable("credential_ref must use secret: or file:")
+    try:
+        value = _token(resolve_reference(reference, root=root).strip())
+    except AccountError as exc:
+        raise Unavailable(str(exc)) from None
+    if not hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(),
+                               ref["token_sha256"]):
         raise Unavailable("credential reference readback mismatch")
     return value
 
@@ -227,7 +187,7 @@ def project(servers, root, agent, harness, *, fetch=None, materialize=True):
             audience = ref["audience"]
             if audience not in fetched:
                 fetched[audience] = None  # A failed fetch is not resent for another entry.
-                fetched[audience] = _token((fetch or _fetch)(data, ref))
+                fetched[audience] = _token(fetch(data, ref) if fetch else _fetch(data, ref, root=root))
             value = _token(fetched[audience])
             if not hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(),
                                        ref["token_sha256"]):

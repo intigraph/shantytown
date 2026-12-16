@@ -247,8 +247,32 @@ def test_offhost_remote_refusal_is_reported_and_pointer_stays_open(
     ssh_result(monkeypatch, rc=2, err="  could not tell: pane shanty-bea is not there\n")
     assert durable(root, "bea", "ping") == OK
     out = capsys.readouterr().out
-    assert "off-host: not nudged (host host-b did not deliver live (exit 2)" in out
+    assert "off-host: not nudged (could not tell: pane shanty-bea is not there" in out
     assert "is not there" in out
+    assert len(open_messages(root)) == 1
+
+
+@pytest.mark.parametrize("rc,reason,expected", [
+    (1, "refused: pane shanty-bea is in a tmux mode (copy-mode scrollback): "
+     "NOT DELIVERED, nothing typed.",
+     "pane in copy-mode (a person is scrolling); agent live; message waits"),
+    (1, "refused: runtime has exited; pane is a login shell",
+     "refused: runtime has exited; pane is a login shell"),
+    (1, "refused: pane is showing the task list",
+     "refused: pane is showing the task list"),
+    (2, "could not tell: submission was not observed",
+     "could not tell: submission was not observed"),
+])
+def test_offhost_reason_precedes_trailing_remedy(
+        tmp_path, monkeypatch, capsys, rc, reason, expected):
+    root = two_admins(tmp_path, monkeypatch)
+    fake_panes(monkeypatch)
+    ssh_result(monkeypatch, rc=rc, err=f"  {reason}\n  remedy: retry later\n",
+               out="unrelated trailing output\n")
+    assert durable(root, "bea", "ping") == OK
+    out = capsys.readouterr().out
+    assert f"off-host: not nudged ({expected}; host host-b" in out
+    assert f"exit {rc}" in out
     assert len(open_messages(root)) == 1
 
 

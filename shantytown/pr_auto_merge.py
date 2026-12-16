@@ -1,4 +1,4 @@
-"""Review completion hands the CI wait to GitHub, without a merge agent."""
+"""Review completion hands the CI wait to forge, without a merge agent."""
 from __future__ import annotations
 
 import json
@@ -7,12 +7,17 @@ import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
+from .pr_drain_budget import Exhausted
+
+class ReviewRequired(eph.Refused):
+    """Admission needs a review job for the pinned head."""
+
 
 _QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { nameWithOwner pullRequest(number: $number) {
     id number baseRefName state merged mergedAt headRefOid mergeCommit { oid }
     autoMergeRequest { enabledAt } isInMergeQueue
-    mergeQueueEntry { id position enqueuedAt state }
+    mergeQueueEntry { id position enqueuedAt state jump }
   } }
 }"""
 
@@ -50,13 +55,15 @@ def observe(repo, pr, head, *, run, node_id, branch):
             or (not node["isInMergeQueue"] and entry is not None)):
         raise eph.Refused("auto-merge queue read-back is inconsistent")
     if node["isInMergeQueue"]:
+        if entry.get("state") == "UNMERGEABLE":
+            raise eph.Refused("auto-merge queue entry is UNMERGEABLE")
         return "enqueued", eph.merge_outcome(node, repo, pr, head)[1] + f"; entry {entry_id}"
     request = node.get("autoMergeRequest")
     if request is not None and (not isinstance(request, dict)
             or not isinstance(request.get("enabledAt"), str) or not request["enabledAt"]):
         raise eph.Refused("auto-merge enabled read-back is incomplete")
     if request is not None:
-        return "auto-merge", f"auto-merge enabled for {repo}#{pr}@{head}; waiting on GitHub requirements"
+        return "auto-merge", f"auto-merge enabled for {repo}#{pr}@{head}; waiting on forge requirements"
     return "unarmed", f"{repo}#{pr}@{head}: auto-merge is not enabled"
 
 
@@ -82,7 +89,7 @@ def admission_policy(repo, info, *, gh):
         # A ruleset-only setup needs a separately proved bypass policy, not a guess.
         if not checks or (protection.get("enforce_admins") or {}).get("enabled") is not True:
             raise eph.Refused("BLOCKED: no required checks enforced for admins and no merge queue; refusing optional-CI merge")
-    except eph.Refused:
+    except (eph.Refused, Exhausted):
         raise
     except Exception as exc:
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
@@ -124,8 +131,91 @@ def quipu_ci_authority(repo, pr, head, info, gh):
         raise eph.Refused("Quipu CI classifier input head/base binding moved")
 
 
+_WORKFLOW_DIRS = (".github/workflows/", ".forgejo/workflows/", ".gitea/workflows/")
+_ACTION_FILES = ("action.yml", "action.yaml")
+
+
+def is_workflow_definition(path):
+    """True for a CI workflow or a composite/JS action definition, at any depth."""
+    name = path.casefold()
+    return (any(name.startswith(d) or f"/{d}" in name for d in _WORKFLOW_DIRS)
+            or name.rsplit("/", 1)[-1] in _ACTION_FILES)
+
+
+def workflow_definition_guard(repo, pr, head, info, gh):
+    """Workflow definitions are never auto-merged (aegis-imr), in any repository.
+
+    The changed-file list must be complete and bound to the head that is armed;
+    an incomplete or moving list refuses, since it could hide a workflow change."""
+    count = info.get("changed_files")
+    base = (info.get("base") or {}).get("sha")
+    if (type(count) is not int or not 1 <= count <= 3000
+            or not isinstance(base, str) or not re.fullmatch('[0-9a-f]{40}', base)):
+        raise eph.Refused("workflow-definition guard: changed-file coverage is unproved")
+    names = []
+    page = 1
+    while len(names) < count:
+        files = gh(f"repos/{repo}/pulls/{pr}/files?per_page=100&page={page}")
+        if not isinstance(files, list) or not files:
+            raise eph.Refused("workflow-definition guard: changed-file coverage is incomplete")
+        for file in files:
+            name = file.get("filename") if isinstance(file, dict) else None
+            previous = file.get("previous_filename") if isinstance(file, dict) else None
+            if not isinstance(name, str) or not name:
+                raise eph.Refused("workflow-definition guard: changed-file coverage is malformed")
+            names.append(name)
+            if isinstance(previous, str) and previous:
+                names.append(previous)
+        page += 1
+        if page > 31:
+            raise eph.Refused("workflow-definition guard: changed-file coverage is unproved")
+    current = gh(f"repos/{repo}/pulls/{pr}")
+    if (current.get("head") or {}).get("sha") != head:
+        raise eph.Refused("workflow-definition guard: the PR head moved while reading files")
+    if (current.get("base") or {}).get("sha") != base:
+        raise eph.Refused("workflow-definition guard: the PR base moved while reading files")
+    hits = sorted({n for n in names if is_workflow_definition(n)})
+    if hits:
+        raise eph.Refused(
+            "workflow definition changes are never auto-merged (aegis-imr); land by hand "
+            "at complete green: " + ", ".join(hits[:5]) + (" ..." if len(hits) > 5 else ""))
+
+
+def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
+    """Remove stale admission only after proving the exact PR identity and head."""
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    node_id, branch = info.get("node_id"), (info.get("base") or {}).get("ref")
+    if (type(info.get("number")) is not int or info["number"] != pr
+            or not isinstance(node_id, str) or not node_id
+            or not isinstance(branch, str) or not branch):
+        raise eph.Refused("auto-merge target node/number/base is unproved")
+
+    def read_back():
+        return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+
+    state, line = read_back()
+    armed = state in {"auto-merge", "enqueued"}
+    if armed and dry_run:
+        raise eph.Refused(reason + "; would disarm auto-merge/queue")
+    if state == "enqueued":
+        run(["gh", "api", "graphql", "-f",
+             "query=mutation($id:ID!){dequeuePullRequest(input:{pullRequestId:$id}){clientMutationId}}",
+             "-f", f"id={node_id}"], capture_output=True, text=True, timeout=60)
+        # GraphQL may exit zero with errors; only read-back proves the mutation.
+        state, line = read_back()
+    if state == "auto-merge":
+        run(["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"],
+            capture_output=True, text=True, timeout=60)
+        state, line = read_back()
+    if armed and state != "unarmed":
+        raise eph.Refused(reason + " disarm is unproved; state: " + state)
+    return state, (f"disarmed stale auto-merge on new head {head}; {reason}"
+                   if armed else line)
+
+
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
-        run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None):
+        run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None,
+        queue_policy=None, priority=lambda: None):
     info = gh(f"repos/{repo}/pulls/{pr}")
     node_id = info.get("node_id")
     branch = (info.get("base") or {}).get("ref")
@@ -135,6 +225,15 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         raise eph.Refused("auto-merge target node/number/base is unproved")
     def read_back():
         return observe(repo, pr, head, run=run, node_id=node_id, branch=branch)
+    labels = info.get("labels")
+    held = isinstance(labels, list) and any(
+        isinstance(label, dict) and isinstance(label.get("name"), str)
+        and label["name"].casefold() in {"hold", "do-not-merge"} for label in labels)
+    if held:
+        state, _ = disarm(repo, pr, head, gh=gh, run=run, dry_run=dry_run,
+                          reason="merge hold")
+        raise eph.Refused("the PR has a merge hold; auto-merge is unarmed" if state == "unarmed"
+                          else "the PR has a merge hold; already merged")
     from .release_author import release_branch
     if release_branch(info):
         raise eph.Refused("release-automerge owns generated release branches; cx2 will not arm publication")
@@ -142,6 +241,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused("complete review history is unproved")
+    # st's own review verdicts are comments (seeds#468 merged past one).
+    comments = eph.pr_comments(gh, repo, pr)
     if info.get("merged") and (info.get("head") or {}).get("sha") == head:
         return read_back()
     from .release_author import DEFAULT_BOTS, release_identity, release_contents
@@ -158,10 +259,56 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
             raise eph.Refused("the PR head moved while reading release files")
         if (current.get("base") or {}).get("sha") != (info.get("base") or {}).get("sha"):
             raise eph.Refused("the PR base moved while reading release files")
+    from . import workflow_approval
+    try:
+        workflow_change = workflow_approval.workflow_files(repo, pr, info, gh, require=False)
+    except eph.Refused as error:
+        raise eph.Refused('workflow-definition guard: ' + str(error)) from error
+    if workflow_change:
+        if root is None:
+            workflow_definition_guard(repo, pr, head, info, gh)
+        return workflow_approval.awaiting(
+            root, repo, pr, head, gh=gh, verdict=lambda *args: verdict,
+            run=run, dry_run=dry_run)
+    workflow_definition_guard(repo, pr, head, info, gh)
     if why := eph.auto_merge_gate(head, info, reviews, verdict, review_mode,
-                                  repo=repo, release_files=release_files, release_bots=bots):
+                                  repo=repo, release_files=release_files, release_bots=bots,
+                                  comments=comments):
+        if why.startswith("no non-author APPROVE on the current head:"):
+            raise ReviewRequired(why)
         raise eph.Refused(why)
     admission_policy(repo, info, gh=gh)
+
+    def enable():
+        from . import queue_jump
+        if root is None or queue_policy is None or dry_run:
+            return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)
+        with queue_jump.lock(root, repo):
+            state, line = read_back()
+            if state != "unarmed":
+                return state, line
+            note = ""
+            if queue_jump.eligible(info, queue_policy, priority):
+                checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
+                checks = checks.get("check_runs", []) if isinstance(checks, dict) else []
+                status = gh(f"repos/{repo}/commits/{head}/status")
+                green = (isinstance(checks, list) and 0 < len(checks) < 100
+                         and all(c.get("status") == "completed"
+                         and c.get("conclusion") in {"success", "neutral", "skipped"}
+                         for c in eph.latest_check_runs(checks))
+                         and isinstance(status, dict) and status.get("state") == "success")
+                # Pending CI still belongs to GitHub's ordinary auto-merge wait.
+                if green:
+                    jumped, note = queue_jump.attempt(repo, head, info, run=run)
+                    if jumped or note == "jump refused; normal enqueue":
+                        state, line = read_back()
+                        if jumped and state not in {"enqueued", "merged"}:
+                            raise eph.Refused("jump admission unproved; no normal enqueue attempted")
+                        if state != "unarmed":
+                            return state, line + "; " + note
+            state, line = _enable(repo, pr, head, read_back=read_back, run=run, dry_run=False)
+            return state, line + ("; " + note if note else "")
+
     from . import serial_landing
     if repo.casefold() == serial_landing.REPO:
         if not dry_run:
@@ -170,9 +317,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                 return state, line  # reconcile only; no new arm is requested
         return serial_landing.admit(
             root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
-            perform=lambda: _enable(repo, pr, head, read_back=read_back, run=run,
-                                    dry_run=dry_run), dry_run=dry_run)
-    return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)
+            perform=enable, dry_run=dry_run)
+    return enable()
 
 
 def _enable(repo, pr, head, *, read_back, run, dry_run):
@@ -191,8 +337,36 @@ def _enable(repo, pr, head, *, read_back, run, dry_run):
         state, line = read_back()
         if state != "unarmed":
             return state, line + "; reconciled after nonzero command result"
-        raise eph.Refused("GitHub refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
+        raise eph.Refused("forge refused auto-merge: " + (r.stderr or r.stdout or "")[:200])
     state, line = read_back()
     if state == "unarmed":
         raise eph.Refused(line + "; exit 0 alone does not prove admission")
     return state, line
+
+
+def dropped_arm(repo, pr, head, *, gh):
+    """Require fresh ready/green evidence before reopening a settled admission.
+
+    The ordinary arm path still rechecks every gate and pins the mutation.
+    """
+    info = gh(f"repos/{repo}/pulls/{pr}")
+    labels = info.get("labels")
+    if (info.get("number") != pr or (info.get("head") or {}).get("sha") != head
+            or info.get("state") != "open" or info.get("draft") is not False
+            or info.get("merged") is True or "auto_merge" not in info
+            or info["auto_merge"] is not None or info.get("mergeable_state") != "clean"
+            or not isinstance(labels, list)
+            or any(not isinstance(x, dict) or not isinstance(x.get("name"), str)
+                   or x["name"].casefold() in {"hold", "do-not-merge"} for x in labels)):
+        return False
+    status = gh(f"repos/{repo}/commits/{head}/status")
+    checks = gh(f"repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100")
+    runs = checks.get("check_runs")
+    return (status.get("sha") == head
+            and (status.get("state") == "success" or status.get("total_count") == 0)
+            and isinstance(runs, list) and type(checks.get("total_count")) is int
+            and checks["total_count"] == len(runs) and len(runs) < 100
+            and bool(runs or status.get("total_count"))
+            and all(isinstance(c, dict) and c.get("head_sha") == head
+                    and c.get("status") == "completed"
+                    and c.get("conclusion") in {"success", "neutral", "skipped"} for c in runs))

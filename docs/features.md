@@ -26,7 +26,7 @@
   escalates what it can't; an unreachable lead does not swallow anything — the event RISES to the
   administrator with a reason, and is on disk before anyone reads it.
 - 🔌 **Pluggable trackers.** A tracker is three methods: get, update, create. Files, beads, `br`,
-  Seeds and Forgejo are available today; another backend uses the *same dispatch code*, proven by
+  Seeds and self-hosted forge are available today; another backend uses the *same dispatch code*, proven by
   swap tests rather than by an interface alone.
 - 🤖 **Bring your own agent program.** Claude Code is *a* harness, not the shape of the world.
   Codex, OpenCode and, experimentally, Antigravity (`agy`) ship too, and a crew can mix them: pick
@@ -71,7 +71,7 @@
   that host's own `st` over ssh (`[host.peers.<name>]`), or refuses by name when no peer is declared.
 - 🎛️ **A governor, not a scheduler.** `[governor]` tiers hold launches when a provider window is
   spent and release them when it resets; `[session_budget]` bounds hours, items and risk per
-  session; `st fleet hold gaming --set` pauses local launches while you use the box. All of it *asks*; none of
+  session; `st fleet hold gaming --set` defers heavy local builds by default while you use the box. All of it *asks*; none of
   it kills.
 - 🧠 **Context is measured, and handoff comes before compaction.** Occupancy is read from the harness
   with UNKNOWN as a real third state, hints are advisory, and the PreCompact hook checkpoints so the
@@ -130,8 +130,8 @@ scheduled specification notices.
 `st crew --governor` reports provider-window utilization, next thresholds,
 seconds until reset, live agent counts and the active priority floor. Policies
 can differ between Claude and Codex. Session budgets separately limit elapsed
-hours, completed items and admitted actions. Gaming holds pause launches,
-dispatch and respawns until the hold clears; current work is not killed.
+hours, completed items and admitted actions. Gaming holds defer heavy local builds by default.
+A full hold also pauses launches, dispatch and respawns.
 
 One configured deployment's read-only snapshot on 2026-11-08 reported:
 

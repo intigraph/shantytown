@@ -22,18 +22,21 @@ def setup_job(tmp_path, monkeypatch, *, state='live', item='fixture-seed'):
     return name
 
 
-def test_spawn_then_anchor_retains_live_job_seed(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('revision,tx', [(17, 42), (None, None)])
+def test_spawn_then_anchor_retains_live_job_seed(tmp_path, monkeypatch, capsys, revision, tx):
     name = setup_job(tmp_path, monkeypatch)
     calls = []
     def get(seed):
         calls.append(seed)
-        return WorkItem(seed, title='job seed', assignee='permanent-owner')
+        return WorkItem(seed, title='job seed', assignee='permanent-owner', revision=revision, tx=tx)
     monkeypatch.setattr(cli, '_tracker', lambda *a, **k: SimpleNamespace(get=get))
     assert cli.main(['--root', str(tmp_path), '--backend', 'files',
                      'anchor', name, '--json']) == 0
     assert json.loads(capsys.readouterr().out)['item']['id'] == 'fixture-seed'
     assert plate_publish.read(tmp_path, name) == 'fixture-seed'
     assert calls == ['fixture-seed']
+    data = json.loads(plate_publish.plate_path(tmp_path, name).read_text())
+    assert (data['source'], data['revision'], data['tx']) == ('anchor', revision, tx)
 
 
 @pytest.mark.parametrize('state,status', [('done', 'open'), ('ending', 'open'),
@@ -99,3 +102,13 @@ def test_root_without_controller_ledger_preserves_spawn_observation(tmp_path, mo
                      'anchor', name, '--json']) == cli.CANNOT_TELL
     assert 'UNKNOWN' in capsys.readouterr().err
     assert plate_publish.read(tmp_path, name) == 'fixture-seed'
+
+
+def test_anchor_plate_write_failure_keeps_output(tmp_path, monkeypatch, capsys):
+    name = setup_job(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, '_tracker', lambda *a, **k: SimpleNamespace(
+        get=lambda seed: WorkItem(seed, revision=17, tx=42)))
+    monkeypatch.setattr(plate_publish, 'publish_id', lambda *a, **k: False)
+    assert cli.main(['--root', str(tmp_path), '--backend', 'files',
+                     'anchor', name, '--json']) == 0
+    assert json.loads(capsys.readouterr().out)['item']['id'] == 'fixture-seed'

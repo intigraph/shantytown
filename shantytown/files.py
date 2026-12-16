@@ -14,7 +14,7 @@ from pathlib import Path
 from .answer import Answer
 from .deferral_notes import MARKER_PREFIX, merge_deferral_notes
 from .ask_visibility import is_ask
-from .inbox import is_message, is_unworkable
+from .inbox import is_board_message, is_unworkable
 from .protocols import (Agent, BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, plate_key)
 # The pane-naming policy lives with the tier that writes cards. Imported under a
@@ -304,6 +304,7 @@ class FilesTracker:
     """A work item is a json file. That's the whole tracker."""
 
     _structured_defer = True
+    _supports_closed_children = True
 
     def __init__(self, root: Path):
         # NO mkdir here. Constructing a tracker must not touch the disk.
@@ -346,6 +347,8 @@ class FilesTracker:
             rank=d.get("rank"), due_at=d.get("due_at"), created_at=d.get("created_at"),
             issue_type=d.get("issue_type"), unblocks=d.get("unblocks"),
             default=d.get("default"), expires_at=d.get("expires_at"),
+            open_blockers=tuple(d.get("open_blockers") or ()),
+            unreadable_deps=d.get("unreadable_deps", 0),
             blocker_kind=blocker_kind(d.get("labels")),
             labels=tuple(d.get("labels") or ()),
             defer_until=(d.get("defer_until") or None),
@@ -402,6 +405,11 @@ class FilesTracker:
         item_id = f"st-{n}"
         d = {"title": title, "status": "open", "revision": 1}
         d.update({k: v for k, v in fields.items() if v is not None})
+        # Producers pass labels as the comma string the sd/br CLIs take. Stored
+        # raw, get() turned "dream,dream-cycle" into one label per character, so
+        # a lead-stop dream cycle lost every label that identifies it as one.
+        if isinstance(d.get("labels"), str):
+            d["labels"] = [v.strip() for v in d["labels"].split(",") if v.strip()]
         write_json_atomic(self._path(item_id), d)
         return self.get(item_id)
 
@@ -444,7 +452,7 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
         # A MESSAGE is not work (inbox.py). The plate holds at most one item, so
         # a message that reached it would EVICT the agent's actual work. Shared
         # predicate with beads.plate — one judgment, both backends.
-        and not is_message(item.title)
+        and not is_board_message(item.title)
         # BLOCKED and DEFERRED are not workable — same exclusion, same reason,
         # same composed predicate as beads.plate. Either on a plate cycles the
         # agent AND makes it read as busy to the coordinator. Deferred is a
@@ -467,7 +475,8 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
     mine.sort(key=lambda it: plate_key(it.status, getattr(it, "priority", None),
                                        it.id, None, rank=it.rank,
                                        due_at=it.due_at, created_at=it.created_at,
-                                       lane=getattr(it, "lane", None)))
+                                       lane=getattr(it, "lane", None),
+                                       directive="stiwi-directive" in it.labels))
     return mine[0]
 
 

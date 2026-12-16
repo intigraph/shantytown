@@ -208,8 +208,23 @@ def bare_refusals(source: str) -> list[int]:
             and n.value.id == "REFUSED"]
 
 
-def test_no_refusal_in_launch_admitted_skips_the_recorder():
-    assert bare_refusals(inspect.getsource(cli._launch_admitted)) == []
+@pytest.mark.parametrize("fn", [cli._launch, cli._launch_locked, cli._launch_admitted])
+def test_no_launch_refusal_skips_the_recorder(fn):
+    assert bare_refusals(inspect.getsource(fn)) == []
+
+
+def test_early_launch_refusals(launch, monkeypatch):
+    from shantytown.stranded_work import StrandedWork
+    args = launch.args
+    card = SimpleNamespace(name="example")
+    assert cli._launch(args, None, None, None) == cli.REFUSED
+    assert "card unavailable" in args._startup_failure
+    monkeypatch.setattr(StrandedWork, "unresolved_release", lambda *a: True)
+    assert cli._launch_locked(args, card, None, None) == cli.REFUSED
+    assert "stopped-owner" in args._startup_failure
+    monkeypatch.setattr(cli.config, "load_or_default", lambda root: (None, "bad config"))
+    assert cli._launch_locked(args, card, None, None, dry_run=True) == cli.REFUSED
+    assert args._startup_failure == "bad config"
 
 
 def test_helpers_that_return_refusals_record_them():
@@ -232,3 +247,59 @@ def test_guard_fails_on_a_refusal_without_a_recorded_reason():
     new = old.replace('print(f"  refused: {e}", file=sys.stderr)\n            return REFUSED',
                       'return _launch_refused(a, e)')
     assert bare_refusals(new) == []
+
+
+# aegis-j550 (sattler ruling): an operator by_harness override that selects no MCP
+# servers is a deliberate empty kit and is admitted. Any other empty kit still
+# refuses (za4f D3).
+def _task_record(monkeypatch, toml, harness="opencode", tamper=False):
+    import json as _json
+    from shantytown import config, job_tools
+    import tempfile, pathlib
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "shantytown.toml").write_text(toml)
+    bound = job_tools.bind(config.load(d).ephemeral, "task", harness)
+    if tamper:
+        bound["resolved"]["mcp_servers"] = []
+        bound["resolved"]["skills"] = ["x"]
+    rec = {"name": "eph-task-abc123", "job": "task", "harness": harness, "jobspec": bound}
+    monkeypatch.setattr(eph, "read", lambda root, name: _json.loads(_json.dumps(rec)))
+    monkeypatch.setattr(cli, "provision_ws", lambda *a, **k: [])
+    return bound
+
+
+_KIT = '[ephemeral.jobs.task]\nmcp_servers = ["bobbin", "quipu-read"]\nskills = []\n'
+_EMPTY_OPENCODE = '[ephemeral.jobs.task.by_harness.opencode]\nmcp_servers = []\n'
+
+
+def test_an_explicit_empty_by_harness_kit_is_admitted(launch, monkeypatch, capsys):
+    bound = _task_record(monkeypatch, _KIT + _EMPTY_OPENCODE)
+    assert bound["selected_by"] == "by_harness.opencode"
+    # The pane start is the next seam after the kit guard: reaching it means admitted.
+    assert launch(panes=Panes("past the kit guard")) == cli.REFUSED
+    assert "provisioned 0 MCP server(s): the job's by_harness override selects none" \
+        in capsys.readouterr().out
+    assert "past the kit guard" in launch.args._startup_failure
+    assert "NO MCP servers" not in launch.args._startup_failure
+
+
+@pytest.mark.parametrize("toml,harness", [
+    # the job-wide table chose the empty kit: the za4f D3 accident
+    ('[ephemeral.jobs.task]\nmcp_servers = []\nskills = []\n', "opencode"),
+    # the override expects servers, but provisioning produced none
+    (_KIT + '[ephemeral.jobs.task.by_harness.opencode]\nmcp_servers = ["bobbin"]\n', "opencode"),
+    # the override belongs to another harness; this job got the job-wide kit
+    (_KIT + _EMPTY_OPENCODE, "claude"),
+    # the built-in opencode default is not an operator choice
+    ("", "opencode"),
+])
+def test_an_unexpectedly_empty_kit_still_refuses(launch, monkeypatch, capsys, toml, harness):
+    _task_record(monkeypatch, toml, harness)
+    _refused(launch, capsys, stderr_has="eph-task-abc123: task job resolved NO MCP servers",
+             ledger_has="task job resolved NO MCP servers")
+
+
+def test_a_tampered_by_harness_binding_still_refuses(launch, monkeypatch, capsys):
+    _task_record(monkeypatch, _KIT + _EMPTY_OPENCODE, tamper=True)
+    _refused(launch, capsys, stderr_has="eph-task-abc123: task job resolved NO MCP servers",
+             ledger_has="task job resolved NO MCP servers")

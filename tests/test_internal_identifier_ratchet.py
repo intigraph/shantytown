@@ -40,7 +40,7 @@ PKG = ROOT / "shantytown"
 # Generic by construction: none of these name a real host, network or person, so
 # this file does not reintroduce the thing it forbids.
 FORBIDDEN = {
-    # No "internal hostname" (.lan / .svc) class any more: Stiwi ruled 2026-09-24
+    # No "internal hostname" (.lan / .svc) class any more: the operator ruled 2026-09-24
     # that hostnames and crew names are fine in public repos, while secrets and
     # personal data are still scrubbed (quipu Directive
     # public-repos-allow-hostnames-and-crew-names; aegis-0mhzqo). The prompt class
@@ -54,7 +54,7 @@ FORBIDDEN = {
         r"/home/(?!(?:user|you|alice|bob|someone|example|x)/)[a-z][a-z0-9_-]*/"),
     # No "internal ticket id" class: bead ids are internal ids, not secrets, so a
     # bead id in a string literal is a readability matter for review, not a gate
-    # (sattler's ruling on aegis-0mhzqo, under Stiwi's 2026-09-24 ruling). A test
+    # (sattler's ruling on aegis-0mhzqo, under the operator's 2026-09-24 ruling). A test
     # ratchet cannot WARN, so the class is dropped rather than left blocking.
     # A BARE HOSTNAME HAS NO SUFFIX TO MATCH, so "internal hostname" above cannot
     # see one — and the fleet directive this file implements names a bare one as its

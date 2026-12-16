@@ -39,12 +39,25 @@
 # how a broken check reports green.
 set -uo pipefail
 
-PYTEST=${PYTEST:-"python3 -m pytest"}
+PYTEST=${PYTEST:-"python3 -m pytest --timeout=120 --timeout-method=thread"}
 # Overridable so --selftest can point the same logic at a synthetic suite.
 # Without this the disagreement paths below would never execute anywhere, and a
 # detector whose finding path has never run is not evidence of anything.
 ROOT=${ORDERCHECK_ROOT:-"$(cd "$(dirname "$0")/.." && pwd)"}
 TESTS=${ORDERCHECK_TESTS:-tests}
+# Each file retains its own interpreter; cap fan-out independently of xdist.
+JOBS=${ORDERCHECK_JOBS:-4}
+PHASE=${ORDERCHECK_PHASE:-all}
+SHARDS=${ORDERCHECK_SHARDS:-1}
+SHARD=${ORDERCHECK_SHARD:-0}
+case "$PHASE" in all|whole|alone|compare) ;; *) echo "CANNOT TELL: invalid phase" >&2; exit 2;; esac
+if ! [[ "$SHARDS" =~ ^[1-9][0-9]*$ && "$SHARD" =~ ^[0-9]+$ ]] || ((SHARD >= SHARDS)); then
+    echo "CANNOT TELL: invalid shard coordinates" >&2; exit 2
+fi
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "CANNOT TELL: ORDERCHECK_JOBS must be a positive integer." >&2
+    exit 2
+fi
 
 # ---------------------------------------------------------------- selftest --
 if [ "${1:-}" = "--selftest" ]; then
@@ -89,7 +102,24 @@ PY
     cat > "$tmp/test_g_clean.py" <<'PY'
 def test_always_passes(): assert True
 PY
-    out=$(ORDERCHECK_ROOT="$tmp" ORDERCHECK_TESTS=. "$0" 2>&1); rc=$?
+    if [ "${ORDERCHECK_SELFTEST_SPLIT:-0}" = 1 ]; then
+        mkdir "$tmp/results"
+        split_check() {
+            local phase shard
+            for phase in whole alone compare; do
+                if [ "$phase" = alone ]; then
+                    for shard in 0 1; do
+                        ORDERCHECK_ROOT="$tmp" ORDERCHECK_TESTS=. ORDERCHECK_PHASE=alone ORDERCHECK_SHARDS=2 ORDERCHECK_SHARD="$shard" ORDERCHECK_OUTDIR="$tmp/results" "$0" || return $?
+                    done
+                else
+                    ORDERCHECK_ROOT="$tmp" ORDERCHECK_TESTS=. ORDERCHECK_PHASE="$phase" ORDERCHECK_SHARDS=2 ORDERCHECK_OUTDIR="$tmp/results" "$0" || return $?
+                fi
+            done
+        }
+        out=$(split_check 2>&1); rc=$?
+    else
+        out=$(ORDERCHECK_ROOT="$tmp" ORDERCHECK_TESTS=. "$0" 2>&1); rc=$?
+    fi
     fail=0
     chk() { if printf '%s' "$out" | grep -q "$1"; then echo "  ok   $2"
             else echo "  FAIL $2"; fail=1; fi; }
@@ -114,8 +144,14 @@ fi
 
 # -------------------------------------------------------------------- main --
 cd "$ROOT" || exit 2
-outdir=$(mktemp -d)
-trap 'rm -rf "$outdir"' EXIT
+if [ "$PHASE" = all ]; then
+    outdir=$(mktemp -d)
+    trap 'rm -rf "$outdir"' EXIT
+else
+    outdir=${ORDERCHECK_OUTDIR:?split phases require ORDERCHECK_OUTDIR}
+    mkdir -p "$outdir"
+    outdir=$(cd "$outdir" && pwd)
+fi
 
 # Read the short-summary lines: we need the IDENTITY of each failure, and a
 # count cannot be diffed.
@@ -133,35 +169,84 @@ failure_trace() {
 }
 
 
+if [ "$PHASE" = all ] || [ "$PHASE" = whole ]; then
+phase_start=$SECONDS
 echo "== run W: the whole suite in one process =="
 # shellcheck disable=SC2086
 $PYTEST -q --tb=short -rfE "$TESTS" > "$outdir/whole.log" 2>&1
-if ! usable "$outdir/whole.log"; then
+rc=$?
+if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$outdir/whole.log"; then
     echo "CANNOT TELL: the whole-suite run produced no result line." >&2
-    tail -20 "$outdir/whole.log" >&2; exit 2
+    cat "$outdir/whole.log" >&2; exit 2
 fi
 failure_trace "$outdir/whole.log" "whole suite"
 ids_from "$outdir/whole.log" > "$outdir/whole.ids"
 tail -1 "$outdir/whole.log"
+echo "run W wall seconds: $((SECONDS-phase_start))"
+[ "$PHASE" = whole ] && exit 0
+fi
 
+if [ "$PHASE" = all ] || [ "$PHASE" = alone ]; then
 echo
+phase_start=$SECONDS
 echo "== run A: each test file alone =="
-files=$(ls "$TESTS"/test_*.py)
-n=$(echo "$files" | wc -l); i=0
-: > "$outdir/alone.ids"
-for f in $files; do
-    i=$((i+1))
-    # shellcheck disable=SC2086
-    $PYTEST -q --tb=short -rfE "$f" > "$outdir/one.log" 2>&1
-    if ! usable "$outdir/one.log"; then
-        echo "CANNOT TELL: $f produced no result line." >&2
-        tail -20 "$outdir/one.log" >&2; exit 2
-    fi
-    failure_trace "$outdir/one.log" "$f alone"
-    ids_from "$outdir/one.log" >> "$outdir/alone.ids"
-    printf '\r  %d/%d %-50s' "$i" "$n" "$f"
+all_files=("$TESTS"/test_*.py)
+files=()
+for i in "${!all_files[@]}"; do
+    if ((i % SHARDS == SHARD)); then files+=("${all_files[$i]}"); fi
 done
-printf '\r  %d/%d files run%-50s\n' "$n" "$n" ""
+n=${#files[@]}
+if ((n == 0)); then echo "CANNOT TELL: empty file shard" >&2; exit 2; fi
+# Disjoint logs prevent concurrent writers from losing findings. Disable the
+# shared pytest cache; tmp_path and runtime fixtures isolate each interpreter.
+run_file() {
+    local f=$1 log="$outdir/$(basename "$1").log"
+    # shellcheck disable=SC2086
+    $PYTEST -q -p no:cacheprovider --tb=short -rfE "$f" > "$log" 2>&1
+    local rc=$?
+    if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$log"; then
+        echo "CANNOT TELL: $f produced no usable result (exit $rc)." >&2
+        cat "$log" >&2
+        return 2
+    fi
+}
+export PYTEST outdir
+export -f run_file usable
+if ! printf '%s\0' "${files[@]}" | xargs -0 -n 1 -P "$JOBS" bash -c 'run_file "$1"' _; then
+    exit 2
+fi
+: > "$outdir/alone-$SHARD.ids"
+for f in "${files[@]}"; do
+    log="$outdir/$(basename "$f").log"
+    failure_trace "$log" "$f alone"
+    ids_from "$log" >> "$outdir/alone-$SHARD.ids"
+done
+printf '  %d/%d files run (%d parallel interpreters)\n' "$n" "$n" "$JOBS"
+sort -u "$outdir/alone-$SHARD.ids" -o "$outdir/alone-$SHARD.ids"
+# Publish coverage only after every interpreter produced a usable result.
+printf '%s\n' "${files[@]}" > "$outdir/alone-$SHARD.files"
+echo "run A shard $SHARD/$SHARDS wall seconds: $((SECONDS-phase_start))"
+[ "$PHASE" = alone ] && exit 0
+fi
+
+# Artifact transport must never turn a missing shard into a clean verdict.
+if ! usable "$outdir/whole.log" || [ ! -f "$outdir/whole.ids" ]; then
+    echo "CANNOT TELL: missing whole-suite result" >&2; exit 2
+fi
+: > "$outdir/alone.ids"
+: > "$outdir/covered.files"
+for ((shard=0; shard<SHARDS; shard++)); do
+    if [ ! -f "$outdir/alone-$shard.ids" ] || [ ! -s "$outdir/alone-$shard.files" ]; then
+        echo "CANNOT TELL: missing alone shard $shard" >&2; exit 2
+    fi
+    cat "$outdir/alone-$shard.ids" >> "$outdir/alone.ids"
+    cat "$outdir/alone-$shard.files" >> "$outdir/covered.files"
+done
+printf '%s\n' "$TESTS"/test_*.py | sort > "$outdir/expected.files"
+sort "$outdir/covered.files" -o "$outdir/covered.files"
+if ! diff -u "$outdir/expected.files" "$outdir/covered.files"; then
+    echo "CANNOT TELL: alone coverage is incomplete or duplicated" >&2; exit 2
+fi
 sort -u "$outdir/alone.ids" -o "$outdir/alone.ids"
 
 echo
@@ -190,8 +275,10 @@ if [ -n "$disagree" ]; then
     echo "== confirm: re-measuring $(printf '%s\n' "$disagree" | wc -l) disagreement(s) =="
     # shellcheck disable=SC2086
     $PYTEST -q --tb=short -rfE "$TESTS" > "$outdir/whole2.log" 2>&1
-    if ! usable "$outdir/whole2.log"; then
+    rc=$?
+    if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ] && [ "$rc" -ne 5 ]; } || ! usable "$outdir/whole2.log"; then
         echo "CANNOT TELL: the confirming whole-suite run produced no result line." >&2
+        cat "$outdir/whole2.log" >&2
         exit 2
     fi
     failure_trace "$outdir/whole2.log" "confirming whole suite"
@@ -201,8 +288,14 @@ if [ -n "$disagree" ]; then
         seen=""
         for confirm_round in 1 2 3; do
             # shellcheck disable=SC2086
-            if $PYTEST -q --tb=short "$id" > "$outdir/c.log" 2>&1
-            then seen="${seen}P"; else seen="${seen}F"; fi
+            $PYTEST -q --tb=short -rfE "$id" > "$outdir/c.log" 2>&1
+            rc=$?
+            if { [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; } || ! usable "$outdir/c.log"; then
+                echo "CANNOT TELL: $id confirmation produced no usable result." >&2
+                cat "$outdir/c.log" >&2
+                exit 2
+            fi
+            if [ "$rc" -eq 0 ]; then seen="${seen}P"; else seen="${seen}F"; fi
             failure_trace "$outdir/c.log" "$id confirmation $confirm_round"
         done
         w1=N; grep -qxF "$id" "$outdir/whole.ids"  && w1=Y

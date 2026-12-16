@@ -109,7 +109,7 @@ def wake_recipient(reg, panes, worker: str, message: str, *, catalog=None) -> st
         return None
     # ATTRIBUTED (aegis-5vxmz). This lands in a coordinator's pane in the
     # imperative — "⚠ <worker> is BLOCKED and needs you" — at the same prompt
-    # the operator types at. Unsigned, it reads as Stiwi telling them to go look.
+    # the operator types at. Unsigned, it reads as the operator telling them to go look.
     try:
         panes.send(recipient.pane, attribute(message, ST_TEND))
     except PaneNotAgent:
@@ -238,7 +238,7 @@ def _cycle_message(*, restart=False) -> str:
     # lost if it never fires.
     #
     # SHORTENED and moved to handoff_text (aegis-x6yoq). This was ~110 words and
-    # fires on a timer; Stiwi's ask was to cut the recurring pane essays. The
+    # fires on a timer; the operator's ask was to cut the recurring pane essays. The
     # rationale above is preserved HERE, in the code, and for agents it now lives
     # in `st ops help handoff` — written once and read on demand, rather than
     # re-pushed into every pane every few minutes. A message that long is skimmed,
@@ -583,7 +583,7 @@ class CycleBlockedNotifier:
     refusal goes only to tend's stderr. Measured 2026-09-01: six agents in that
     state at once, for over an hour, none of them told.
 
-    ONE line per refusal REASON, not per pass. tend runs every five minutes and a
+    ONE line per refusal REASON per thirty minutes, not per pass. tend runs every five minutes and a
     dirty tree stays dirty, so an un-deduped push would be twelve interruptions an
     hour telling an agent the same thing — which is how a channel stops being
     read. The ledger key is the refusal signature (reason + the blocking paths),
@@ -617,6 +617,43 @@ class CycleBlockedNotifier:
     def signature(reason: str, paths) -> str:
         return "|".join([str(reason)] + sorted(str(p) for p in (paths or [])))
 
+    @staticmethod
+    def remedy(agent, paths):
+        import shlex
+        if paths:
+            tree = shlex.quote(str(paths[0]))
+            return (f"Inspect `git -C {tree} status`, commit your changes, then "
+                    f"run `st repo push {tree}`. ")
+        return f"Inspect `st agent cycle {shlex.quote(agent)} --dry-run -r 'inspect refusal'`. "
+
+    def _withdrawn_message(self, agent, request, reason, paths):
+        # Only specialize the known DurableGate refusal for the same item.
+        # A reason-only retry cannot create the missing tracker comment.
+        item = request.get("checkpoint_bead")
+        if (not paths and isinstance(item, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item)
+                and reason.startswith(f"no durable handoff on {item} since this session launched ")):
+            from .handoff_text import CHECKPOINT_TEMPLATE, CYCLE_CMD
+            replace = " --no-in-place" if request.get("no_in_place") else ""
+            return (f"Cycle REFUSED and withdrawn. There is no durable handoff on {item} "
+                    "since launch. Fill in one notes file using this template.\n"
+                    f"{CHECKPOINT_TEMPLATE}\n"
+                    "Submit one NEW request. It posts the file for you.\n"
+                    f"`{CYCLE_CMD} --checkpoint-file <notes> --checkpoint-bead {item} "
+                    f"--quipu-node <existing-node>{replace}`\n"
+                    "Once accepted, end your turn so the idle waiter can run. "
+                    "Do not poll or reissue an accepted request.")
+
+        msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
+        if paths:
+            msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
+                    "Commit + `st repo push` in those trees. ")
+        msg += self.remedy(agent, paths)
+        msg += ("Keep working; after fixing the refusal, submit a NEW request with "
+                "`st agent cycle --self -r '<updated checkpoint>'`. "
+                "The withdrawn request will not be retried.")
+        return msg
+
     def deliver_withdrawn(self, requests) -> list[str]:
         """Retry terminal refusal delivery until the pane accepts it.
 
@@ -624,20 +661,25 @@ class CycleBlockedNotifier:
         delay this message, but must never keep a worker cycle-blocked.
         """
         told = []
+        ledger = self._load()
         for key, event in sorted(requests.refusal_notifications().items()):
             agent = event["agent"]
             refused = event["request"]["refused"]
             reason = str(refused.get("reason") or "no reason recorded")
             paths = refused.get("paths") or []
-            msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
-            if paths:
-                msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
-                        "Commit + `st repo push` in those trees. ")
-            msg += ("Keep working; after fixing the refusal, submit a NEW request with "
-                    "`st agent cycle --self -r '<updated checkpoint>'`. "
-                    "The withdrawn request will not be retried.")
+            sig = self.signature(reason, paths)
+            previous = ledger.get(agent)
+            sent_at = previous.get('sent_at') if isinstance(previous, dict) else None
+            if (isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool)
+                    and previous.get('signature') == sig
+                    and 0 <= time.time() - sent_at < 1800):
+                # Keep this event: suppressed is not delivered.
+                continue
+            msg = self._withdrawn_message(agent, event["request"], reason, paths)
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue
+            ledger[agent] = {'signature': sig, 'sent_at': time.time()}
+            self._save(ledger)
             requests.acknowledge_refusal(key)
             told.append(agent)
         return told
@@ -656,7 +698,11 @@ class CycleBlockedNotifier:
             live.add(agent)
             sig = self.signature(refused.get("reason", ""),
                                  refused.get("paths"))
-            if ledger.get(agent) == sig:
+            previous = ledger.get(agent)
+            sent_at = previous.get('sent_at') if isinstance(previous, dict) else None
+            if (isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool)
+                    and previous.get('signature') == sig
+                    and 0 <= time.time() - sent_at < 1800):
                 continue
             paths = refused.get("paths") or []
             if paths:
@@ -674,9 +720,10 @@ class CycleBlockedNotifier:
                        f"No tree blocks it; the request stays pending and is retried. "
                        f"`st agent cycle {agent} --cancel` withdraws it if a relaunch "
                        f"already served it or it cannot complete.")
+            msg += ' ' + self.remedy(agent, paths)
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue        # unreachable pane: retried next sweep, not swallowed
-            ledger[agent] = sig
+            ledger[agent] = {'signature': sig, 'sent_at': time.time()}
             told.append(agent)
         # RE-ARM on anything no longer refused — the request was served, cleared,
         # or re-made. Keeping the entry would silence the NEXT refusal.
@@ -763,12 +810,17 @@ def push_to_admin(reg, panes, message: str) -> str | None:
     part of the failure mode and would otherwise have to remember to sweep.
     Returns the admin name on a delivered push, None when there is no admin or its
     pane is unreachable (a failed push stays pending, never a silent success)."""
-    from .tier import _find_administrator
-    admin = _find_administrator(reg)
-    if not admin:
+    return push_to_role(reg, panes, message, role="administrator")
+
+
+def push_to_role(reg, panes, message: str, *, role: str) -> str | None:
+    """A failed delivery stays pending for the selected role alone."""
+    from .tier import find_role_recipient
+    recipient = find_role_recipient(reg, role)
+    if not recipient:
         return None
     try:
-        card = reg.get(admin)
+        card = reg.get(recipient)
     except LookupError:
         return None
     if not card.pane or not panes.exists(card.pane):
@@ -777,7 +829,7 @@ def push_to_admin(reg, panes, message: str) -> str | None:
         panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
     except PaneNotAgent:
         return None
-    return admin
+    return recipient
 
 
 class IdleFleetAlerter:
@@ -800,7 +852,9 @@ class IdleFleetAlerter:
     def __init__(self, root, reg, panes, runtime, *, push=push_to_admin,
                  bd_ready=None, bd_in_progress=None, context_k=None,
                  handoff_k=None, log=None, audit=None, input_preflight=None,
-                 turn_receipts=None, balance=None, verdict_for=None):
+                 turn_receipts=None, balance=None, verdict_for=None,
+                 unacked_threshold=2):
+        self._unacked_threshold = unacked_threshold
         self._verdict_for = verdict_for
         # WHICH LANE to feed first (aegis-03cstj). A CALLABLE, so the cost is paid
         # only when there is something to feed, and OPTIONAL so every existing
@@ -945,8 +999,14 @@ class IdleFleetAlerter:
         from .stop_event import _stood_down
         window_id = self._audit.begin()
         backend = feed_check.backend_kind(self._root, self._reg)
+        # Only Codex supplies matching turn receipts. Other harnesses must not
+        # accumulate false failures or pages from their legitimate deliveries.
+        receipt_workers = set()
         try:
-            unacked = self._audit.reconcile_turn_starts(self._turn_receipts())
+            receipt_workers = {card.name for card in self._reg.all().exact()
+                               if harness_mod.name_for(card, root=self._shanty_root) == 'codex'}
+            unacked = self._audit.reconcile_turn_starts(
+                self._turn_receipts(), receipt_workers=receipt_workers)
             for serve_id in unacked:
                 self._log(f"haul: serve {serve_id} is START_UNACKNOWLEDGED — "
                           "input was sent but no matching Codex turn began")
@@ -955,6 +1015,31 @@ class IdleFleetAlerter:
         if _stood_down(self._shanty_root):
             self._log("idle-fleet: fleet stood down — correctly not alerting")
             return []
+        current_items = {}
+
+        def item_current(worker, item):
+            """Check ownership once per distinct item per tick; None means unreadable."""
+            if item not in current_items:
+                try:
+                    current_items[item] = feed_check.bd_show(
+                        feed_check.bd_cwd(self._reg), item,
+                        root=self._shanty_root, reg=self._reg)
+                except Exception as exc:
+                    self._log(f"haul: recovery item {item} unavailable ({exc!r})")
+                    current_items[item] = None
+            row = current_items[item]
+            if row is None:
+                return None
+            return (row.get("status") in ("open", "in_progress")
+                    and (row.get("assignee") or "").split("/")[-1] == worker)
+        try:
+            recoveries = self._audit.recoveries(
+                window_id, threshold=self._unacked_threshold,
+                receipt_workers=receipt_workers, item_current=item_current,
+                page=lambda message: self._push(self._reg, self._panes, message))
+        except Exception as exc:
+            self._log(f"haul: recovery evidence unavailable ({exc!r})")
+            recoveries = {}
         from .idle_work import clear_panels
         clear_panels(self._root, self._reg, self._panes, self._log)
         try:
@@ -971,6 +1056,8 @@ class IdleFleetAlerter:
             self._audit.record(window_id, leg="anchor", backend=backend,
                                attempted=True, acted_on=True,
                                reason=f"read {len(active)} active item(s)")
+            from .frozen import eligible
+            active = eligible(active, root=self._shanty_root, log=self._log)
             active = [row for row in active if not is_ask(row)]
         except Exception as exc:      # noqa: BLE001
             self._audit.record(window_id, leg="anchor", backend=backend,
@@ -999,7 +1086,9 @@ class IdleFleetAlerter:
                 self._reg, self._panes, self._runtime, root=self._shanty_root)
         except Exception:                 # noqa: BLE001 — fail-open like `free`
             lead_haulers = []
-        observed_idle = sorted(set(free) | set(resumable) | set(lead_haulers))
+        from .ephemeral import is_ephemeral_name
+        observed_idle = sorted(w for w in set(free) | set(resumable) | set(lead_haulers)
+                               if not is_ephemeral_name(w))
         held = {w: reason for w in observed_idle
                 if (reason := feed_check.haul_hold_reason(self._shanty_root, w))}
         for worker, reason in held.items():
@@ -1024,7 +1113,8 @@ class IdleFleetAlerter:
         # so it retries next pass), never a block.
         try:
             self._ready_scope = observed_idle
-            ready_beads = self._bd_ready()
+            from .frozen import eligible
+            ready_beads = eligible(self._bd_ready(), root=self._shanty_root, log=self._log)
             self._audit.record(window_id, leg="feed", backend=backend,
                                attempted=True, acted_on=True,
                                reason=f"read {len(ready_beads)} ready item(s)")
@@ -1077,6 +1167,15 @@ class IdleFleetAlerter:
             candidates = ([retry_active[worker]] if worker in retry_active else
                           own_active if worker in resumable and own_active else
                           [bid for bid in queues.get(worker, ()) if bid not in own_active])
+            recovery = recoveries.get(worker)
+            if recovery and recovery['item'] in queues.get(worker, ()):
+                # Preserve the failed serve's item when normal ordering changes;
+                # live admission and pane guards still apply to its retry.
+                if recovery['item'] in own_active:
+                    retry_active[worker] = recovery['item']
+                else:
+                    retry_active.pop(worker, None)
+                candidates = [recovery['item']]
             if candidates:
                 heads[worker] = candidates[0]
         already -= {w for w, item in heads.items() if previous.get(w) != item}
@@ -1156,15 +1255,14 @@ class IdleFleetAlerter:
             except Exception:
                 open_anchors = None            # could not tell -> feed nobody
         for worker in hauling_newly:
-            beads = ([retry_active[worker]] if worker in retry_active
-                     else queues[worker])
+            beads = ([heads[worker]] if worker in heads else queues[worker])
             if open_anchors is None:
                 self._log(f"haul: {worker} idle with {len(beads)} queued but "
                           f"anchor state unreadable — not fed this pass")
                 continue
             own_active = [b for b in active
                           if (b.get("assignee") or "").split("/")[-1] == worker]
-            if worker in resumable and own_active:
+            if worker in resumable and own_active and worker not in recoveries:
                 from .tracker_examples import for_deployment
                 examples = for_deployment(self._root, self._reg)
                 bead = next((b for b in own_active
@@ -1315,6 +1413,8 @@ class IdleFleetAlerter:
                 acted_on=True,
                 serve_id=(serve_id if delivery_item else ""),
                 state=("input_sent" if delivery_item else ""),
+                retry_of=(recoveries.get(worker, {}).get("serve_id", "")
+                          if delivery_item == recoveries.get(worker, {}).get("item") else ""),
                 reason=("natural tend feed delivered" if delivery_item
                         else "handoff instruction delivered; no item fed"))
             self._log(f"haul: fed {worker} its next item ({feedable[0]}; "
@@ -1386,26 +1486,21 @@ def _idle_fleet_message(free: list[str], newly: list[str], ready,
 
 class StalledAlerter:
     """STALLED (aegis-e01l): an agent parked idle while HOLDING an in_progress
-    item, with no pane change, no item change and no running shell for the
+    item, with no pane change or item change for the
     whole threshold window — the weaver case: hours at a prompt holding
     aegis-u140 whose blocker had been resolved in a comment it never re-read.
     Every liveness check read fine because nothing measured PROGRESS.
 
     This is a PROGRESS-OVER-TIME reading, unlike NEGLECTED's point-in-time one:
     each pass snapshots (pane-text hash + sorted held-item ids) per worker and
-    compares against the stored episode. ANY change — pane text, held set, a
-    live background shell, or the pane simply not being idle — resets the
+    compares against the stored episode. ANY change — pane text, held set,
+    or the pane simply not being idle — resets the
     episode. Only a snapshot UNCHANGED at every observation for >= threshold
     minutes alerts, once per episode (re-armed by any progress).
 
-    THE DISCRIMINATOR (aegis-mt0r, both directions): a 30-min re-index with a
-    live shell reads NOT STALLED — the runtime chrome's shell count (a live
-    "· N shells ·") resets the clock. running_shells() returning None is NOT
-    treated as a shell: on an idle pane the indicator's absence means no
-    shells survive the turn, and treating cannot-see as progress would blind
-    the detector exactly like the turn-end-booked-as-task-end defect it
-    guards. Chrome that ticks (clocks etc.) makes the hash under-fire — the
-    safe direction — stated rather than hidden.
+    Background shells do not reset the idle clock (aegis-gib7): shell custody
+    survives a turn, but the agent at its prompt still needs to continue work.
+    Chrome that ticks can change the hash and delay detection.
 
     THRESHOLD, and why the number: default 15 minutes = ~30 consecutive
     unchanged 30s-pass observations. A working agent's pane changes on every
@@ -1526,10 +1621,9 @@ class StalledAlerter:
                     screen, self._runtime.shows_ready_ui(plain),
                     awaiting=asks_a_question(self._runtime, plain),
                     auth_dead=auth_expired(self._runtime, plain))
-                shells = triage_mod.running_shells(plain)
-                if state != triage_mod.IDLE or (shells is not None and shells > 0):
-                    store.pop(ag.name, None)   # busy/waiting/auth-dead, or a live
-                    continue                   # shell: that is progress, re-arm
+                if state != triage_mod.IDLE:
+                    store.pop(ag.name, None)
+                    continue
                 # Use this pass's per-card verdict, including floor exemptions;
                 # a base-lane reread could misclassify a mixed-provider fleet.
                 verdict = self._verdict_for(ag) if self._verdict_for else None
@@ -1617,6 +1711,22 @@ class StalledAlerter:
                 f"is working is invisible starvation.")
 
 
+def _read_failure_category(exc: BaseException) -> str:
+    """A fixed word for a failed read, safe to log where the message is not."""
+    import subprocess
+
+    from .answer import PartialAnswer
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout"
+    if isinstance(exc, PartialAnswer):
+        return "partial"
+    if isinstance(exc, (ConnectionError, OSError, subprocess.SubprocessError)):
+        return "unreachable"
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return "malformed"
+    return "other"
+
+
 class LeadStallAlerter:
     """A LEAD rendered `stalled` with READY work held raises ONE notice upward.
 
@@ -1693,7 +1803,14 @@ class LeadStallAlerter:
             active = list(self._in_progress())
             ready = list(self._ready())
             waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
-        except Exception:
+        except Exception as exc:
+            # Nothing is raised on a failed read, and nothing is recorded either, so
+            # the next good pass resumes every episode. Say so: a silent [] reads
+            # exactly like "no lead is stalled".
+            # Class and a fixed category only, never the message: an exception's
+            # text can carry a URL with credentials, a token or a private path.
+            self._log(f"lead-stall: work read FAILED ({type(exc).__name__}, {_read_failure_category(exc)}); "
+                      "stall state UNKNOWN this pass, no notice raised")
             return []
         store = self._load()
         now = self._now()
@@ -1755,8 +1872,7 @@ class LeadStallAlerter:
             screen, self._runtime.shows_ready_ui(plain),
             awaiting=asks_a_question(self._runtime, plain),
             auth_dead=auth_expired(self._runtime, plain))
-        shells = triage_mod.running_shells(plain)
-        if state != triage_mod.IDLE or (shells is not None and shells > 0):
+        if state != triage_mod.IDLE:
             store.pop(ag.name, None)
             return False
         key = hashlib.sha256((plain + "\n" + "|".join(anchors) + "\n"
@@ -1851,6 +1967,32 @@ def _blocked_kind(detail: dict) -> tuple[str, list[str]]:
     return ("work", open_ids) if open_ids else ("human", [])
 
 
+
+
+def backstop_administrator(root, reg):
+    """The sole card holding the administrator role on this host. Two holders
+    raise AmbiguousRole inside the sweep's guarded block, so nothing is
+    delivered and the ledger is retained."""
+    from .tier import local_administrator
+    return local_administrator(reg, root)
+
+
+def backstop_human_proxy(root, log):
+    """The configured second hop. A config that does not load raises, so the
+    guarded sweep delivers nothing and keeps its ledger. A config that loads
+    without the key has NO second hop: stage 2 is skipped and every use says so.
+    There is deliberately no built-in recipient name (aegis-oo2, aegis-srgm)."""
+    from .config import ConfigError, load_or_default
+    cfg, err = load_or_default(root)
+    if err:
+        raise ConfigError(f"gate-backstop human_proxy UNKNOWN: {err}")
+    proxy = cfg.escalation_human_proxy
+    if proxy is None:
+        log("gate-backstop: [escalation] human_proxy is not configured; "
+            "the second hop is skipped")
+    return proxy
+
+
 class DeferralAlerter:
     """Record lapsed/met deferrals; interrupt for urgent or unreadable findings.
 
@@ -1919,12 +2061,19 @@ class DeferralAlerter:
 
         store_error = False
         try:
+            measured = ""
             if self._read is not None:
                 rows = self._read()
             else:
                 reader = getattr(backend(), "backstop_rows", None)
-                rows = (reader() if callable(reader) else backend().deferred()).exact()
-            self._log(f"deferral-sweep: store read complete candidates={len(rows)}")
+                answer = reader() if callable(reader) else backend().deferred()
+                rows = answer.exact()
+                # The phase timings that clear tracker-store belong next to the
+                # ones that raised it; a failed read already carries them.
+                measured = f" ({str(answer.how)[:240]})"
+            self._log(f"deferral-sweep: store read complete candidates={len(rows)}{measured}")
+            from .frozen import eligible
+            rows = eligible(rows, root=self._root, log=self._log)
         except Exception as e:                       # FAIL OPEN
             self._log(f"deferral-sweep: could not read the store ({e!r})")
             rows, store_error = [], True
@@ -1975,8 +2124,9 @@ class DeferralAlerter:
 
         from .gate_backstop import Backstop
         delivery_errors = {}
+        administrator = human_proxy = None
         def deliver_backstop(recipient, text):
-            if recipient == "sattler":
+            if recipient == administrator:
                 return self._push(self._reg, self._panes, text)
             try:
                 card = self._reg.get(recipient)
@@ -1988,8 +2138,14 @@ class DeferralAlerter:
                 delivery_errors[recipient] = type(error).__name__[:64]
                 return None
         try:
+            def resolve_administrator():
+                nonlocal administrator
+                administrator = backstop_administrator(self._root, self._reg)
+                return administrator
             backstop_reported = ([] if store_error else Backstop(
-                self._root, now, deliver_backstop, self._log).run(
+                self._root, now, deliver_backstop, self._log,
+                administrator=resolve_administrator,
+                human_proxy=lambda: backstop_human_proxy(self._root, self._log)).run(
                     rows, show if self._show is not None else lambda identifier: backend().gate_detail(identifier),
                     lookup_many=None if self._show is not None else lambda identifiers: backend().gate_details(identifiers)))
         except Exception as exc:
@@ -2109,6 +2265,8 @@ class DeferralAlerter:
                 # The list is only a candidate set. Re-read the complete bead
                 # (including dependencies) and its condition before mutation.
                 detail = show(finding.bead)
+                if not eligible([detail], root=self._root, log=self._log):
+                    continue
                 if (detail.get("status") not in ("open", "deferred")
                         or (detail.get("status") == "open" and not detail.get("defer_until"))):
                     continue

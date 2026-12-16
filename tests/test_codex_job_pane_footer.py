@@ -48,7 +48,8 @@ def test_multi_word_model_label_with_warnings_row_is_a_footer():
 
 def test_initial_job_send_presses_enter_on_the_clipped_frame(monkeypatch):
     from tests.test_codex_submission import BUSY, READY, keys, transport
-    panes, calls = transport(monkeypatch, [READY, BUSY], typed_frame=clipped())
+    panes, calls = transport(monkeypatch, [READY, BUSY],
+                             typed_frame=[clipped()] * (tmux._CODEX_LAUNCH_STABLE_POLLS + 1))
     observed = panes.send('st-eph-review-000000', body())
     assert observed.pane == 'st-eph-review-000000'
     assert [c[-1] for c in keys(calls) if '-l' not in c] == ['Enter']

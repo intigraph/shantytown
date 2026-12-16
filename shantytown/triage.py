@@ -334,7 +334,7 @@ def codex_composer(screen: str) -> str | None:
     footers = [i for i in range(tail_start, len(lines))
                if re.search(r'\b(?:GPT-[\w.-]+|gpt-[\w.-]+|codex)\b', strip_attrs(lines[i]))]
     if not footers:
-        return None
+        return _codex_footerless_composer(lines)
     footer = footers[-1]
     # The model label can be several words ("GPT-6.1 Terra default"). An
     # 80-column job pane shows the warnings row instead of "? for shortcuts",
@@ -349,19 +349,72 @@ def codex_composer(screen: str) -> str | None:
                for row in lines[footer + 1:]):
         return None
     for start in range(footer - 1, max(-1, len(lines) - 81), -1):
-        raw = lines[start]
-        if not strip_attrs(raw).lstrip().startswith('›'):
-            continue
-        bold = False
-        for match in _SGR.finditer(raw[:raw.index('›')]):
-            for mode in _sgr_modes(match.group(1)):
-                if mode in {'0', '', '22'}:
-                    bold = False
-                elif mode == '1':
-                    bold = True
-        if bold:
-            return '\n'.join(lines[start:footer]).rstrip()
+        if _bold_codex_prompt(lines[start]):
+            return '\n'.join(lines[start:codex_body_end(lines, start, footer)]).rstrip()
     return None
+
+
+# A row that is nothing but box-drawing rule: Codex frame chrome, not input.
+_CODEX_RULE = re.compile(r'\s*─{20,}\s*')
+
+
+def _bold_codex_prompt(raw: str) -> bool:
+    """Is this row's `›` the bold glyph Codex paints on its live composer?"""
+    plain = strip_attrs(raw)
+    if not plain.lstrip().startswith('›'):
+        return False
+    bold = False
+    for match in _SGR.finditer(raw[:raw.index('›')]):
+        for mode in _sgr_modes(match.group(1)):
+            if mode in {'0', '', '22'}:
+                bold = False
+            elif mode == '1':
+                bold = True
+    return bold
+
+
+def _codex_footerless_composer(lines) -> str | None:
+    """The rule-framed composer when Codex has dropped its footer.
+
+    A held prompt taller than the pane leaves Codex 0.177 no room for the
+    model/shortcuts footer: the screen ends on the composer's lower grey rule.
+    A crew startup prompt sat unsubmitted that way for an hour while
+    `st agent input --show` printed NO-BOX, because the reader anchored only on
+    the footer. Without it, require the whole frame instead: the last row is a
+    rule, and the nearest bold `›` above it sits directly under another rule.
+    A bare rule, or a prompt glyph without the upper rule, stays NO-BOX.
+    """
+    if not lines or not _CODEX_RULE.fullmatch(strip_attrs(lines[-1])):
+        return None
+    bottom = len(lines) - 1
+    for start in range(bottom - 1, max(0, bottom - 81), -1):
+        if not strip_attrs(lines[start]).lstrip().startswith('›'):
+            continue
+        if not (_bold_codex_prompt(lines[start])
+                and _CODEX_RULE.fullmatch(strip_attrs(lines[start - 1]))):
+            return None
+        return '\n'.join(lines[start:codex_body_end(lines, start, len(lines))]).rstrip()
+    return None
+
+
+def codex_body_end(lines, start: int, footer: int) -> int:
+    """End of the composer body: drop the frame rows between it and the footer.
+
+    Codex 0.177.1 frames the composer with a full-width grey `────` rule
+    above AND below. The slice ran from the prompt to the footer, so the
+    lower rule came along as undimmed text and the bare placeholder
+    "› Ask Codex to do anything" read as QUEUED: every Codex crew pane was
+    refused by st go and inbox. Only TRAILING rule/blank rows are dropped,
+    never interior ones, so a typed body containing a rule line still shows
+    whatever follows it.
+    """
+    end = footer
+    while end > start + 1:
+        plain = strip_attrs(lines[end - 1])
+        if plain.strip() and not _CODEX_RULE.fullmatch(plain):
+            break
+        end -= 1
+    return end
 
 
 def _input_lines(screen):
@@ -401,7 +454,7 @@ def input_state(screen: str) -> str:
     prompt line sat above SEVEN rows of padding, fell outside the raw 8-line
     window, and this returned ABSENT — which work_state reads as
     box-does-not-apply and falls through to IDLE. Twelve deliberately-typed,
-    never-submitted commands (bd ready, dispatch verdicts, a relayed Stiwi
+    never-submitted commands (bd ready, dispatch verdicts, a relayed the operator
     decision) printed `idle` that way in one coordination session, each needing
     a hand pane-capture to even find.
     """
@@ -486,7 +539,7 @@ SATURATED = "saturated"       # PAST THE 400k CYCLE THRESHOLD — looks free, is
                               # ~1M context limit: past it, an agent must
                               # checkpoint its state to its bead and /clear before
                               # taking a new task. Naming it "% of limit" was a lie
-                              # (Stiwi's correction) — 400k is not the ceiling.
+                              # (the operator's correction) — 400k is not the ceiling.
 AUTH_DEAD = "auth-dead"       # the runtime's LOGIN EXPIRED (aegis-arma). The UI is
                               # up, the box is empty, and every API call fails —
                               # measured 2026-07-22: an operator re-login left all
@@ -618,12 +671,12 @@ def work_state(screen: str, ui_up: bool, awaiting: bool = False,
 
 CTX_HINT = re.compile(r"/clear to save ([0-9.]+)k tokens")
 CONTEXT_HIGH_TOKENS_K = 400.0
-# The CYCLE THRESHOLD (Stiwi, aegis-h562): past this many k tokens, an agent must
+# The CYCLE THRESHOLD (the operator, aegis-h562): past this many k tokens, an agent must
 # checkpoint state to its bead and /clear BEFORE taking a new task. It is NOT the
 # context limit (~1M) — it is the point at which cycling is cheaper than carrying
 # on, so displaying depth as "% of limit" against 400k was a lie and was removed.
 CYCLE_THRESHOLD_K = 400.0
-# THE PRE-HANDOFF LINE (aegis-902vnu, Stiwi 2026-09-03: "you should be handing
+# THE PRE-HANDOFF LINE (aegis-902vnu, the operator 2026-09-03: "you should be handing
 # off before compaction same with all st agents"). One step BELOW the cycle line,
 # and it exists for the harness that has no PreCompact hook.
 #
@@ -661,7 +714,7 @@ def saturated(screen: str, limit_k: float = CYCLE_THRESHOLD_K) -> bool:
 
     Named for the DECISION it drives: past 400k the agent must checkpoint state to
     its bead and /clear before taking a new task — unconditional on relatedness
-    (Stiwi's rule). It is NOT a claim about the ~1M context limit. A deep agent
+    (the operator's rule). It is NOT a claim about the ~1M context limit. A deep agent
     does not just go slow: it loses earlier context, re-derives settled decisions,
     and misses constraints stated hundreds of thousands of tokens ago. Piling on
     produces worse output, not merely later output — so cycle first.
@@ -722,12 +775,8 @@ def triage(panes, target: str, new_work: str) -> Decision:
         return Decision(Action.REFUSE, "safeguard-blocked: administrator review required",
                         {"pane": target})
     lines = len(screen.splitlines())
-    # Recorded on EVERY screen-based verdict, including the ones it does not
-    # change (aegis-q73g ask 1). Whether a live background shell should block a
-    # dispatch is a judgement nobody has ruled; that it must be VISIBLE is not.
-    # A NUDGE that silently declined to look at a running build is the same class
-    # of answer as a check that cannot fail — it reads clean either way, so the
-    # operator cannot tell which happened. `shells=None` says "not reported".
+    # Shell count is evidence of custody, not pane busyness (aegis-gib7).
+    # The prompt/spinner/input checks decide whether dispatch is safe.
     shells = running_shells(screen)
 
     # Report each marker from the same window its predicate judged on.
@@ -770,7 +819,7 @@ def triage(panes, target: str, new_work: str) -> Decision:
     # NUDGE never silently means "I couldn't see".
     tokens = context_tokens_k(screen)
     hi = context_high(screen)
-    # PAST THE CYCLE THRESHOLD -> CYCLE FIRST (Stiwi's rule, aegis-h562).
+    # PAST THE CYCLE THRESHOLD -> CYCLE FIRST (the operator's rule, aegis-h562).
     # UNCONDITIONAL on relatedness: past 400k, more work degrades the agent whether
     # or not it overlaps what it was doing, so there is no relatedness gate — an
     # earlier build gated on `unrelated` and a 687k agent handed RELATED work

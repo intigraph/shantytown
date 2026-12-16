@@ -36,10 +36,12 @@ THE RULES, and each is a refusal rather than a warning:
   established crew already keep it — and nowhere else.
 """
 from __future__ import annotations
+
 import json
 import os
 import re
 import shutil
+import subprocess
 import tomllib
 import tempfile
 from pathlib import Path
@@ -47,6 +49,8 @@ from pathlib import Path
 from .protocols import Agent
 from .files import write_text_atomic
 from . import tooling
+from .workspace_kit import mcp_path, protected
+from .kit_projection import record as record_projection
 
 
 class ProvisionError(RuntimeError):
@@ -236,10 +240,35 @@ def codex_skills_linked(ws) -> list[str]:
     return _runtime_linked(Path(ws).expanduser(), CODEX_SKILLS_RUNTIME)
 
 
+def _tracked_skill_paths(ws: Path) -> set[str] | None:
+    """Unknown ownership never authorizes replacing source with a projection."""
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(ws), 'ls-files', '-z', '--', '.agents', '.claude'],
+            capture_output=True, text=True, timeout=5,
+            env={**os.environ, 'LC_ALL': 'C'})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return set(result.stdout.split('\0')) - {''}
+    if result.returncode == 128 and result.stderr.startswith('fatal: not a git repository'):
+        return set()  # Non-repository workspaces also receive the kit.
+    return None
+
+
 def _link_skill_runtime(ws: Path, runtime: tuple[str, str]) -> None:
     dst = ws.joinpath(*runtime)
+    tracked = _tracked_skill_paths(ws)
+    if tracked is None:
+        return
     for src in _skill_sources(ws):
         link = dst / src.name
+        relative = link.relative_to(ws).as_posix()
+        # A tracked descendant OR ancestor (including a directory symlink) is
+        # repo source. Replacing it broke Camayoc's generated skill (78y8).
+        if any(path == relative or path.startswith(relative + '/')
+               or relative.startswith(path + '/') for path in tracked):
+            continue
         try:
             if (link.is_symlink() and os.readlink(link) == str(src)
                     and (link / "SKILL.md").is_file()):
@@ -505,7 +534,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         return ["tooling-source(unresolved credentials)"]
     gaps = []
     try:
-        if json.loads((ws / ".mcp.json").read_text()) != rendered:
+        if json.loads(mcp_path(ws, card.name).read_text()) != rendered:
             gaps.append("mcp(Quipu drift)")
     except (OSError, ValueError):
         gaps.append("mcp(unreadable)")
@@ -518,7 +547,8 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
                 valid = False
             if not valid:
                 gaps.append(f"{runtime[0]}-skills({name})")
-    gaps.extend(tooling.instruction_gaps(ws, manifest))
+    if not any(protected(card, ws / name) for name in ("AGENTS.md", "CLAUDE.md")):
+        gaps.extend(tooling.instruction_gaps(ws, manifest))
     try:
         if tooling.retired_links(ws, manifest):
             gaps.append("skills(retired in Quipu)")
@@ -556,7 +586,7 @@ def _manifest_gaps(card: Agent, root, manifest: tooling.Manifest, secrets=None) 
         # own job config gets that kit at launch compose, which refuses any
         # selected server that is missing (job_tools.prepare_settings). The
         # SHARED role file holds no kit by design (#802), so comparing it here
-        # refused every profiled opencode job (aegis-j550, measured on vati).
+        # refused every profiled opencode job (historical incident, measured on the worker host).
         pass
     elif card.harness == "opencode":
         from .opencode import config_path, translate_servers
@@ -601,7 +631,7 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         return _manifest_gaps(card, root, manifest)
     gaps = []
     want = expected_servers(root)
-    have = servers_in(ws / ".mcp.json")
+    have = servers_in(mcp_path(ws, card.name))
     if want and sorted(have) != sorted(want):
         gaps.append(f"mcp({','.join(sorted(set(want) - set(have))) or 'mismatch'})")
     if card.harness not in ("codex", "opencode", "agy") and not (ws / ".claude" / CONSENT_TEMPLATE).is_file():
@@ -625,7 +655,12 @@ def missing_kit(card: Agent, root, *, manifest=_UNREAD) -> list[str]:
         have = codex_servers_in(config) if config else []
         if expected_servers(root) and have != expected_servers(root):
             gaps.append("codex-mcp(uniformity)")
-        if not (ws / "AGENTS.md").is_file() or not (ws / "CLAUDE.md").is_file() or (ws / "AGENTS.md").resolve() != (ws / "CLAUDE.md").resolve():
+        owns_instructions = any(protected(card, ws / name)
+                                for name in ("AGENTS.md", "CLAUDE.md"))
+        if not owns_instructions and (
+                not (ws / "AGENTS.md").is_file()
+                or not (ws / "CLAUDE.md").is_file()
+                or (ws / "AGENTS.md").resolve() != (ws / "CLAUDE.md").resolve()):
             gaps.append("instructions(AGENTS.md)")
     return gaps
 
@@ -874,7 +909,7 @@ def _with_stale_hook(text: str, role: str, root) -> str:
 
 
 def _with_precompact_hook(text: str, role: str, root) -> str:
-    """Inject the PreCompact checkpoint (aegis-902vnu — Stiwi: "you should be
+    """Inject the PreCompact checkpoint (aegis-902vnu — the operator: "you should be
     handing off before compaction same with all st agents").
 
     HERE for the third time and the same measured reason: this consent file is
@@ -1078,27 +1113,27 @@ def _drop_hooks_the_role_file_owns(cfg: dict, role_hooks: dict) -> None:
 
 
 def _record_task_consent(card: Agent, root, ws: Path, body: str) -> None:
-    """Bind task trust to consent bytes emitted by this provisioning call."""
+    """Bind job trust to consent bytes emitted by this provisioning call."""
     from . import ephemeral as eph
-    # agy jobs get this file too and also face a folder-trust dialog whose guard
-    # needs its digest (aegis-j550, eph-task-ed2827 had kit_settings_sha256 None).
-    if card.harness not in ("claude", "agy") or not eph.is_ephemeral_name(card.name):
+    # Every harness faces the post-provision trust guard, including Codex,
+    # whose template may emit this file even though Codex does not read it.
+    if not eph.is_ephemeral_name(card.name):
         return
     with eph.lock(root):
         rec = eph.read(root, card.name)
-        if not rec or rec.get("job") != "task":
-            return  # review/merge/triage retain their exact allowlist rail
+        if not rec:
+            return
         if (rec.get("harness") != card.harness or not rec.get("workspace")
                 or Path(rec["workspace"]).resolve() != ws.resolve()
                 or rec.get("state") not in (eph.LAUNCHING, eph.LIVE)):
-            raise ProvisionError("task consent does not match the launching job")
+            raise ProvisionError("job consent does not match the launching job")
         path = ws / ".claude" / CONSENT_TEMPLATE
         emitted = body.encode("utf-8")
         if (path.is_symlink() or path.parent.is_symlink()
                 or path.read_bytes() != emitted):
-            raise ProvisionError("task consent differs from the bytes just provisioned")
-        # Task jobs have no per-PR allowlist to reapply. Previously their NULL
-        # kit hash made the trust guard reject st's own newly emitted file.
+            raise ProvisionError("job consent differs from the bytes just provisioned")
+        # Every job needs provenance, even when its harness has no per-PR
+        # allowlist to reapply. A NULL hash rejected clean triage launches.
         import hashlib
         rec["kit_settings_sha256"] = hashlib.sha256(emitted).hexdigest()
         eph.write(root, rec)
@@ -1132,14 +1167,21 @@ def _record_job_kit_file(card: Agent, root, ws: Path, rel: str, body: str | None
         eph.write(root, rec)
 
 
-def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
+def _record_job_mcp(card: Agent, root, ws: Path, rendered: str, kit=None, source=None) -> None:
     """Record the sha256 of the .mcp.json just published into an ephemeral
     job's workspace, so the trust guard admits exactly st's own bytes.
 
     The guard used to admit any .mcp.json whose server NAMES were the kit's,
     so a planted file reusing a kit name with its own command would have been
     trusted (aegis-8et). No record, or a record for another workspace, records
-    nothing: the guard then refuses the file, failing closed."""
+    nothing: the guard then refuses the file, failing closed.
+
+    With `kit` (the CREW kit server names this provisioning loaded, before any
+    job-only server was merged in) it also writes a receipt for the launch
+    guard's outage fallback: the published names split into crew-kit and
+    job-only, the job spec digest that authorized the job-only ones, and the
+    kit source identity. Only job-only names the job's hash-valid spec binds
+    are receipted; anything else writes no receipt, so the fallback refuses."""
     from . import ephemeral as eph
     if not eph.is_ephemeral_name(card.name):
         return
@@ -1149,10 +1191,20 @@ def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
         if (not rec or not rec.get("workspace")
                 or Path(rec["workspace"]).resolve() != ws.resolve()):
             return
-        target = ws / ".mcp.json"
+        target = mcp_path(ws, card.name)
         if target.is_symlink() or target.read_bytes() != rendered.encode("utf-8"):
             return
         rec["kit_mcp_sha256"] = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        rec.pop("kit_mcp_receipt", None)
+        if kit is not None:
+            names = set(servers_in_text(rendered))
+            crew, job = names & set(kit), names - set(kit)
+            spec = rec.get("jobspec") if isinstance(rec.get("jobspec"), dict) else {}
+            if job <= eph._bound_job_servers(rec):
+                rec["kit_mcp_receipt"] = {
+                    "kit": sorted(crew), "job": sorted(job),
+                    "jobspec_sha256": spec.get("sha256") if job else None,
+                    "source": source}
         eph.write(root, rec)
 
 
@@ -1176,7 +1228,7 @@ def headerless_quipu(servers: dict) -> list[str]:
     written into any config. A direct entry without one either 401s on its first
     write (the aegis-nvw6ye Mac failure) or carries the token in the file.
 
-    Measured 2026-09-30: 0 such entries across 115 emitted kit files on vati.
+    Measured 2026-09-30: 0 such entries across 115 emitted kit files on the worker host.
     This is a regression guard. An entry is direct when its URL host is a quipu
     host OR its server NAME is quipu* (aegis-w35nwd): a quipu at an IP or at
     localhost:3030, which is where a Mac's local quipu serves, has no quipu in
@@ -1208,6 +1260,7 @@ def _refresh_opencode_bridge(card, root, settings_path):
         raise ProvisionError(f"cannot refresh OpenCode bridge: {exc}") from None
 
 
+@record_projection
 def provision(card: Agent, root, *, secrets=None, settings_path=None,
               require_manifest=False) -> list[str]:
     """Equip the agent's workspace. Returns the server names it can now reach.
@@ -1227,6 +1280,11 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         raise ProvisionError(
             f"cannot provision {card.name}: workspace {ws} does not exist. "
             f"ensure_workspace runs first, and refuses before this is reached.")
+
+    for rel in (".claude/" + CONSENT_TEMPLATE, ".agents/hooks.json",
+                ".agents/mcp_config.json", tooling.RECEIPT):
+        if protected(card, ws / rel):
+            raise ProvisionError("repository-owned runtime kit destination; refusing to overwrite")
 
     # A role config is shared by all agents in that role. A named credential
     # must never be projected into it, including through a per-agent symlink.
@@ -1262,6 +1320,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                     if instruction_cfg.source_document is not None else tooling.load(root))
         from .job_tools import selected as job_profile, filter_manifest
         profile = job_profile(root, card.name)
+        # The crew kit as loaded, BEFORE the job profile merges in its job-only
+        # servers: the job MCP receipt keeps the two authorities apart.
+        crew_kit = sorted(manifest.mcp) if manifest is not None else None
         if manifest is not None:
             manifest = filter_manifest(manifest, profile)
         if require_manifest and (manifest is None or not manifest.mcp):
@@ -1281,6 +1342,11 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         legacy_capture.record(ws, capture_proof)
     except (OSError, ValueError):
         raise ProvisionError("legacy session-capture receipt cannot be recorded") from None
+    from .workspace_kit import exclude_projections
+    try:
+        exclude_projections(ws)
+    except (OSError, ValueError) as error:
+        raise ProvisionError(str(error)) from None
     template = json.dumps({"mcpServers": manifest.mcp}) if manifest is not None else None
     rendered = None
     canonical_consent = None
@@ -1308,9 +1374,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                 raise ProvisionError(f"canonical skill source unavailable: {name}")
             for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
                 link = ws.joinpath(*runtime, name)
+                if protected(card, link):
+                    raise ProvisionError(f"repository-owned skill destination: {name}")
                 if link.exists() and not link.is_symlink():
                     raise ProvisionError(f"refusing to replace personal skill: {name}")
         for path, text in updates.items():
+            if protected(card, path):
+                continue
             if not path.is_file() or path.read_text() != text:
                 write_text_atomic(path, text)
         for name, src in manifest.sources(ws):
@@ -1323,7 +1393,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                     link.unlink()
                 link.symlink_to(src)
         for link in retired:
-            link.unlink()
+            if not protected(card, link):
+                link.unlink()
         (ws / tooling.RECEIPT).write_text(json.dumps({"skills": {
             name: str(src) for name, src in manifest.sources(ws)}}) + "\n")
 
@@ -1337,9 +1408,15 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
     # and the skill links depend on nothing but the clone itself.
     if manifest is None:
         for path, text in updates.items():
-            write_text_atomic(path, text)
+            if not protected(card, path):
+                write_text_atomic(path, text)
+        for source in _skill_sources(ws):
+            for runtime in (SKILLS_RUNTIME, CODEX_SKILLS_RUNTIME):
+                if protected(card, ws.joinpath(*runtime, source.name)):
+                    raise ProvisionError("repository-owned skill destination; refusing to overwrite")
         link_skills(ws)
-        link_instructions(ws, card.harness)
+        if not any(protected(card, ws / name) for name in ("AGENTS.md", "CLAUDE.md")):
+            link_instructions(ws, card.harness)
 
     if profile is not None:
         from .job_tools import prune_skills
@@ -1401,7 +1478,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         return []
 
     if rendered is None:
-        rendered = render(tmpl.read_text(), secrets if secrets is not None
+        template_text = tmpl.read_text()
+        crew_kit = servers_in_text(template_text)
+        rendered = render(template_text, secrets if secrets is not None
                           else load_secrets(root, agent=card.name))
     from . import mcp_limits
     try:
@@ -1418,6 +1497,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc
     from .job_tools import anonymous_read_servers
     effective_servers = json.loads(rendered).get("mcpServers", {})
+    # A projection may change credentials or wrap commands, but must never
+    # publish or record a broader kit, even if read-back would catch it.
+    want = sorted(profile["mcp_servers"]) if profile is not None else crew_kit
+    if sorted(effective_servers) != want:
+        raise ProvisionError(
+            f"refusing to provision {card.name}: projected MCP servers "
+            f"{sorted(effective_servers)} differ from the selected kit {want}")
     anonymous = anonymous_read_servers(effective_servers, profile)
     if (bare := [name for name in headerless_quipu(effective_servers) if name not in anonymous]):
         raise ProvisionError(
@@ -1426,7 +1512,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             f"bearer, and this shape either 401s or carries the secret in the file. "
             f"Route through the homelab proxy, or add a headersHelper that prints "
             f"the header at connect time (aegis-g034ts, aegis-nvw6ye.1).")
-    target = ws / ".mcp.json"
+    target = mcp_path(ws, card.name)
     # Create privately BEFORE writing secret bytes, then atomically publish.
     # chmod after write leaves a newly created file readable for that window.
     with tempfile.NamedTemporaryFile(mode="w", dir=ws, delete=False) as tmp:
@@ -1437,7 +1523,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
-    _record_job_mcp(card, root, ws, rendered)
+    _record_job_mcp(card, root, ws, rendered,
+                    kit=crew_kit,
+                    source=tooling.source_identity(root) if manifest is not None else None)
     _project_codex_mcp(card, root, rendered, template)
     if card.harness == "agy":
         from .agy import project_mcp
@@ -1472,10 +1560,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         _provision_capture_without_kit(card, root, ws, settings_path)
 
     got = servers_in(target)
-    want = sorted(manifest.mcp) if manifest is not None else servers_in_text(tmpl.read_text())
-    if profile is not None:
-        want = sorted(profile["mcp_servers"])
-    if sorted(got) != sorted(want):
+    if got != want:
         raise ProvisionError(
             f"provisioned {card.name} but the written file lists {got}, not the "
             f"template's {want}. Refusing to report a kit we did not verify.")

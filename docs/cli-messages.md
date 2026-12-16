@@ -37,7 +37,9 @@ now records them itself:
   reported UNKNOWN, never deleted. The hook and `st inbox` never wait on
   Quipu: they spool and hand the write to a detached flush. A failed write leaves
   the statement owed and the text on disk; `st work directive flush` retries
-  idempotently.
+  idempotently. Writer setup is attempted at most once per flush, even when it
+  fails; every pending statement stays spooled. The next flush checks the served
+  profiles and authentication afresh, honoring any session credential refusal.
 - The persistent shape source is
   [`knowledge/operator-message.shapes.ttl`](knowledge/operator-message.shapes.ttl).
   Deployments must pin it in their Quipu shape set with the writer's ontology
@@ -48,21 +50,72 @@ now records them itself:
   refusal, while a server or transport failure leaves the outcome unknown.
 - An off-host `st inbox` send is captured by the receiving host's own `st inbox`
   (the relay), not by the sender as well.
-- Known gaps: a pane injection st does not prefix with `[from ...]` reads as the
+- Known CI watcher envelopes (the `GH CI state change. ` or
+  `GH CI baseline. ` prefix plus a `gh-ci-watch:` marker on the final line, allowing trailing
+  suffixes such as `[ci:<hash>]`) and complete `NEW: <host>
+  CVE-<year>-<number> <severity> ... aegis-<item>` envelopes in pane prompts
+  are retained locally with `source_kind: machine-notice`. They have no graph
+  debt, cannot be marked or tracked as operator directives, and are listed as
+  `MachineNotice` separately from operator review. Mentioning CI or a CVE alone
+  does not qualify. Harness envelopes starting with `<task-notification>`,
+  `<system-reminder>` or `<local-command-*>`, and relay prefixes
+  `[from st ephemeral result]` / `[st spawn queue]`, also qualify. Tags quoted
+  within operator prose remain operator text.
+- `st work directive reclassify` lists every eligible historical spool key
+  without changing records. `reclassify --apply` changes only the local source
+  kind of unmarked, untracked pane messages matching those envelopes. It keeps
+  the text, timestamps and write receipts. Existing graph nodes are retained;
+  graph retraction or migration requires separate review.
+- `python -m shantytown.operator_capture_audit --root <spool-root>
+  --ontology <namespace-IRI> --graph <graph-IRI-or-ROOT>` reads the spool without changing
+  files or contacting the graph. Its JSON lists record IDs, old/new source kinds,
+  reasons, write receipts and counts, plus an exact conditional SPARQL correction
+  proposal. Confirmed directives and tracked records are excluded. The proposal
+  removes only `OperatorMessage` typing and replaces the operator source kind;
+  text and provenance remain. The administrator must review it through the
+  governed graph-extract path, confirm the target graph and vocabulary, and
+  verify read-back. This command never applies the proposal.
+- The writer checks the authenticated served vocabulary and public capture
+  profiles per statement, then verifies the emitted statements by read-back.
+  Messages require only the served `OperatorMessage` class. Directive typing
+  requires `quechua-capture-directive` and the public `q:Directive` class.
+  Once the message exists, work links use `quechua-capture-workitem` independently.
+  Each profile is probed at most once per flush. The administrator anchor counts
+  owed statements and alerts when any remain for more than 30 minutes from
+  message receipt, independently of the tracking deadline.
+  Missing terms, refused writes and unproved read-back stay owed in the spool.
+  OperatorMessage still uses the served legacy profile; no public equivalent
+  was served at inspection. A public profile needs a reviewed proposal before
+  that writer can change. Historical directives are not migrated.
+- The public OperatorMessage profile in
+  `docs/knowledge/operator-message.w3id-proposal.ttl` was submitted as Quipu
+  proposal **79** (pending review); exact proposal bytes were read back. This
+  does not load the profile or authorize a namespace switch.
+- External producer audit: `stiwi/aegis:scripts/gh-ci-watch.sh` delegates durable
+  delivery to `scripts/ci-inbox-outbox.py`; `scripts/cve-review/tick.py:deliver`
+  also uses `st inbox -d`. Neither requires direct pane injection. The CVE
+  subprocess currently inherits sender identity. Its producer-side follow-up
+  is to supply a registered, verified service identity for `cve-review` when
+  invoking `st inbox`, rather than inheriting an operator or administrator
+  identity. Keep its stable marker and verified receipt before committing the
+  delivery watermark. Make that change in the aegis source repository through
+  its reviewed path, not in the installed execution copy.
+  Attributed `[from <producer>]` deliveries are skipped by prompt capture.
+- Known gaps: an unknown pane injection st does not prefix with `[from ...]` reads as the
   operator typing and is captured; a Codex administrator has no prompt hook, so
   only its `st inbox` path captures.
 - Not every message is a directive. `st work directive mark <key>` confirms one (it
-  adds `a:Directive`); `st work directive dismiss <key>` records that it is not
+  adds `quechua:Directive`, `quechua:verbatimText` and a UTC traceability deadline); `st work directive dismiss <key>` records that it is not
   one, which clears it from the review notice and keeps the node in Quipu.
   Dismissing a confirmed Directive is refused. `st work directive track <key> <seed>` or
   `st task "..." --directive <key|IRI>` confirms it and writes
-  `a:trackedBy a:<seed>`. `--directive` takes only an st-captured `om-...` key
+  `quechua:aboutWorkItem a:<seed>`. `--directive` takes only an st-captured `om-...` key
   (or an IRI ending in one) and is refused before the seed is created
   otherwise. A Directive minted by hand in Quipu has no spool record and gets
   its `trackedBy` through `st work directive track <IRI-or-natural-key> <seed>`.
   That command resolves an existing typed Directive in the configured ontology
   namespace, accepting an exact IRI or a unique key without its timestamp suffix,
-  then writes `trackedBy` through the governed writer and verifies read-back.
+  then writes `quechua:aboutWorkItem` through the governed writer and verifies read-back.
   Resolution reads ROOT and Camayoc's trusted declared plane only; the link and
   its read-back use the graph containing the typed Directive. The plane follows
   `CAMAYOC_PLANE_NS` (deployment `[env]`, then environment; default
@@ -218,6 +271,9 @@ is possible — no `[host.peers.<host>]`, SSH failure, timeout, or the peer
 refusing the live send — the report says `off-host: not nudged (<why>)` and the
 pointer stays open. It never says "recipient not live" for an agent on another
 host: that sentence claims a pane was looked at, and none was (aegis-az0a40).
+Remote `refused:` or `could not tell:` reasons lead the report, ahead of host
+and exit details, rather than being hidden by a trailing remedy. A copy-mode
+refusal says `pane in copy-mode (a person is scrolling); agent live; message waits`.
 The exit code is 0 in every case once the durable persist succeeded, as before.
 
 For pointers that survive because delivery was offline or uncertain, acknowledgment
@@ -537,3 +593,61 @@ Run `python3 -m pytest -q tests/test_history_archiver.py tests/test_history_corp
 to exercise both directions: unshaped canaries are removed from results while
 ordinary dialogue controls survive, and a contaminated current derivative
 makes the scrub fail.
+
+### Bounded duplicate-history and catalog retention
+
+`python3 -m shantytown.history_retention --state-root /path/to/.shanty --dry-run`
+prints a JSON inventory without writing or deleting anything. This is an explicit
+maintenance tool, separate from the capture hook and the existing archive-only
+`st-history-retain.sh`. No timer, launch hook or automatic cleanup invokes it.
+The default horizons are 30 days and 2 GiB of logical file bytes across the
+recognized transcript and catalog leaves. Old eligible files expire regardless
+of size; above the size cap, eligible files are selected oldest first, including
+younger files. `--max-age-days` and `--max-bytes` override these bounds.
+
+Candidates are source-identical regular files directly under `history/<agent>`,
+rebuildable regular `history-scrubbed/<agent>` derivatives whose raw archive is
+still present, and files under a terminal Codex job home's
+`cache/remote_plugin_catalog`. Catalog selection requires the DONE job record,
+no crew card, and the existing live-reader custody check. Sessions, credentials,
+plugin installations, runtime databases, ephemeral custody archives under
+`history/codex`, relocated symlinks, preserved predecessors and unknown sources
+are excluded. The newest file per agent **and kind** is always retained. A
+protected floor can exceed the cap; `over_cap_bytes` reports that excess rather
+than deleting protected records. Totals describe this candidate scope, not the
+whole `.shanty` directory. This tool does not compact the append-only manifest.
+
+Selection requires `--references /path/to/references.json`, a deployment-provided
+complete export of all open items (including full descriptions, notes **and
+comments**) and every anchor. The tool does not choose or crawl a tracker.
+The exporter must finish all pages, include anchors' linked item text, and
+refresh the export during an apply. Its schema is:
+
+```json
+{
+  "schema": "shantytown-retention-references/v1",
+  "state_root": "/path/to/.shanty",
+  "captured_at": 1796997600,
+  "complete": true,
+  "open_items": [{"id": "project-123", "text": "full item and comment text"}],
+  "anchors": [{"id": "project-123", "agent": "example", "text": "full linked item text"}]
+}
+```
+
+`captured_at` is the actual export completion Unix timestamp. Do not stamp an
+incomplete or cached title-only list as complete. Missing, malformed, wrong-root,
+future or older-than-60-second evidence selects nothing and returns exit 2.
+A path, directory, relative path, transcript basename or session UUID citation
+protects its file; an anchor conservatively protects that agent's entire
+candidate inventory. Percent-encoded path citations are decoded for matching.
+Reports omit item/comment contents.
+
+`--apply` is a separate, explicit destructive invocation for an authorized
+maintenance owner; the default and `--dry-run` never delete. Apply holds the
+existing job-ledger lock, shares transcript publication locks, reloads reference
+evidence and inventory, and rechecks custody and file identity before each
+unlink. Unknown or changed evidence keeps that file. The input export's
+completeness is an exporter contract, not something the local filesystem can
+prove. Deployments without a complete exporter must remain in report-only mode.
+Apply reports every removal or refusal; it does not claim transaction-wide
+rollback or permission to remove the last copy of a session.

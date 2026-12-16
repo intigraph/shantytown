@@ -60,7 +60,7 @@ import os
 import math
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # An agent whose most recent event is older than this is not running now — the
@@ -102,6 +102,10 @@ class ContextLimits:
     nudge_pct: float | None = None
     repeat_seconds: int = 120
     nudge_step_pct: float | None = None
+    # Whether `window` was written in THIS table rather than inherited from the
+    # fleet value. Only a declared window outranks a harness's capacity; an
+    # inherited one is the fleet's guess, sized for some other harness.
+    declared: bool = field(default=False, compare=False, repr=False)
 
     @property
     def nudge_at(self):
@@ -131,15 +135,28 @@ class Limits:
     context_by_role: dict[str, ContextLimits] = field(default_factory=dict)
 
     context_by_agent: dict[str, ContextLimits] = field(default_factory=dict)
+    # CAPACITY IS A PROPERTY OF THE HARNESS'S MODEL, not of who runs it. A fleet
+    # that mixes harnesses cannot express that with agent tables alone: cards
+    # change harness and ephemeral agents are named at launch, so a per-agent
+    # list is stale the moment it is written. Only the window lives here;
+    # thresholds stay policy, set by fleet, role and agent.
+    context_window_by_harness: dict[str, int] = field(default_factory=dict)
 
-    def context_for(self, role: str, agent: str | None = None) -> ContextLimits | None:
+    def context_for(self, role: str, agent: str | None = None,
+                    harness: str | None = None) -> ContextLimits | None:
         # Enabling monitoring for one role/agent must not silently exclude the
         # rest of the roster. Default only the threshold, NEVER the capacity:
         # native transcript capacity or an explicit declaration is still required.
         fallback = self.context
-        if fallback is None and (self.context_by_role or self.context_by_agent):
+        if fallback is None and (self.context_by_role or self.context_by_agent
+                                 or self.context_window_by_harness):
             fallback = ContextLimits()
-        return self.context_by_agent.get(agent, self.context_by_role.get(role, fallback))
+        limits = self.context_by_agent.get(agent, self.context_by_role.get(role, fallback))
+        # Window precedence: agent or role declaration > harness > fleet.
+        window = self.context_window_by_harness.get(harness) if harness else None
+        if limits is not None and window is not None and not limits.declared:
+            limits = replace(limits, window=window, declared=True)
+        return limits
 
     @property
     def active(self) -> bool:
@@ -210,7 +227,7 @@ def parse(tbl: dict) -> Limits:
     if not tbl:
         return Limits()
     known = {"max_hours", "max_items", "max_risk", "on_signal_lost",
-             "context_window", "context_threshold_pct", "context_hard_pct", "context_nudge_pct", "context_nudge_repeat_seconds", "context_nudge_step_pct", "context_by_role", "context_by_agent"}
+             "context_window", "context_threshold_pct", "context_hard_pct", "context_nudge_pct", "context_nudge_repeat_seconds", "context_nudge_step_pct", "context_by_role", "context_by_agent", "context_by_harness"}
     for k in tbl:
         if k not in known:
             raise BudgetError(
@@ -256,9 +273,12 @@ def parse(tbl: dict) -> Limits:
         if step is not None and (type(step) not in (int, float)
                                  or not math.isfinite(step) or not 0 < step < 100):
             raise BudgetError("[session_budget] context_nudge_step_pct must be finite and between 0 and 100")
-        return ContextLimits(window, float(pct), float(hard), nudge, repeat, step)
+        return ContextLimits(window, float(pct), float(hard), nudge, repeat, step,
+                             declared="context_window" in values)
 
-    base = (context(tbl) if any(k in tbl for k in
+    # The fleet window is the LOWEST precedence for capacity: a harness's own
+    # window outranks it, so the base never counts as declared.
+    base = (replace(context(tbl), declared=False) if any(k in tbl for k in
             ("context_window", "context_threshold_pct", "context_hard_pct", "context_nudge_pct", "context_nudge_repeat_seconds", "context_nudge_step_pct")) else None)
     def overrides(key):
         entries = tbl.get(key, {})
@@ -273,10 +293,22 @@ def parse(tbl: dict) -> Limits:
         return result
     by_role = overrides("context_by_role")
     by_agent = overrides("context_by_agent")
+    harnesses = tbl.get("context_by_harness", {})
+    if not isinstance(harnesses, dict):
+        raise BudgetError("[session_budget] context_by_harness must be a table")
+    by_harness = {}
+    for name, values in harnesses.items():
+        window = values.get("context_window") if isinstance(values, dict) else None
+        if set(values if isinstance(values, dict) else ()) != {"context_window"} \
+                or type(window) is not int or window <= 0:
+            raise BudgetError(f"[session_budget.context_by_harness.{name}] "
+                              f"expected only a positive integer context_window")
+        by_harness[name] = window
     return Limits(max_hours=num("max_hours", float),
                   max_items=num("max_items", int),
                   max_risk=num("max_risk", int),
-                  on_signal_lost=sl, context=base, context_by_role=by_role, context_by_agent=by_agent)
+                  on_signal_lost=sl, context=base, context_by_role=by_role, context_by_agent=by_agent,
+                  context_window_by_harness=by_harness)
 
 
 # --- reading the spend -----------------------------------------------------

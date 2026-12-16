@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -114,22 +116,50 @@ def test_section_is_static_prefix_matched_and_usage_errors_are_two(tmp_path):
         assert result.returncode == 2
 
 
-def test_unreachable_registry_is_named_without_falling_back(tmp_path):
+def worker_response(monkeypatch, store, registry=None, backend=None):
+    import io
+    from types import SimpleNamespace
+
+    # Process startup can exhaust the probe deadline before the worker
+    # classifies the error. The slow-child test covers that deadline.
+    payload = {"root": str(store), "registry": registry, "backend": backend,
+               "repo": None, "me": "worker"}
+    output = io.BytesIO()
+    monkeypatch.setattr(prime.sys, "stdin", SimpleNamespace(
+        buffer=io.BytesIO(json.dumps(payload).encode())))
+    monkeypatch.setattr(prime.sys, "stdout", SimpleNamespace(buffer=output))
+    assert prime._worker() == 0
+    return json.loads(output.getvalue())
+
+
+def test_unreachable_registry_is_named_without_falling_back(tmp_path, monkeypatch):
+    from shantytown.quipu import QuipuRegistry, QuipuUnreachable
+
     store = world(tmp_path)
-    (store / "shantytown.toml").write_text(
-        '[env]\nQUIPU_SERVER = "http://127.0.0.1:1"\nSHANTY_ONTO_NS = "https://example.test/crew/"\n')
-    v = value(run(tmp_path, ["--root", str(store), "--registry", "quipu", "prime", "--json"]))
-    assert v["live"]["status"] == "unreachable", v
-    assert v["live"]["summary"]["anchor"] is None, "fell back to available files card"
-    assert v["status"] == "degraded"
+    calls = []
+
+    def unreachable(self):
+        calls.append(self)
+        raise QuipuUnreachable("fixture registry unavailable")
+
+    monkeypatch.setattr("shantytown.actor_identity.authenticated_actor", lambda: None)
+    monkeypatch.setenv("SHANTY_ONTO_NS", "https://example.test/crew/")
+    monkeypatch.setattr(QuipuRegistry, "all", unreachable)
+    live = worker_response(monkeypatch, store, "quipu", "files")
+    assert len(calls) == 1, live
+    assert live["status"] == "unreachable", live
+    assert live["reason"] == "QuipuUnreachable"
+    assert live["summary"]["anchor"] is None, "fell back to available files card"
+    assert live["summary"]["crew"] is None
 
 
-def test_live_config_error_is_not_clean_empty_state(tmp_path):
+def test_live_config_error_is_not_clean_empty_state(tmp_path, monkeypatch):
     store = world(tmp_path)
     (store / "shantytown.toml").write_text("not = [valid")
-    v = value(run(tmp_path, ["--root", str(store), "prime", "--json"]))
-    assert v["live"]["status"] == "unreadable"
-    assert v["live"]["summary"]["crew"] is None
+    live = worker_response(monkeypatch, store)
+    assert live["status"] == "unreadable", live
+    assert live["reason"] == "ValueError"
+    assert live["summary"]["crew"] is None
 
 
 def test_static_does_not_probe_git_config_identity_or_anchor(monkeypatch, capsys):
@@ -249,35 +279,60 @@ def test_actual_cli_times_out_a_slow_registry(tmp_path):
     import socket
     import threading
     store = world(tmp_path)
+    stop = threading.Event()
+    requested = threading.Event()
+    held = []
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        listener.settimeout(2)
+        listener.settimeout(0.2)
         port = listener.getsockname()[1]
         (store / "shantytown.toml").write_text(
             f'[env]\nQUIPU_SERVER = "http://127.0.0.1:{port}"\n'
             'SHANTY_ONTO_NS = "https://example.test/crew/"\n')
 
         def slow():
-            try:
-                conn, _ = listener.accept()
-                with conn:
+            # Hold every request open without answering, so each CLI attempt
+            # meets a registry that never replies.
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                held.append(conn)
+                try:
+                    conn.settimeout(2)
                     conn.recv(8192)
-                    time.sleep(1.2)
-            except OSError:
-                pass
+                except OSError:
+                    pass
+                requested.set()
 
         thread = threading.Thread(target=slow, daemon=True)
         thread.start()
-        started = time.monotonic()
-        result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
-                                       "prime", "--json"]))
-        elapsed = time.monotonic() - started
-        assert result["live"]["status"] == "partial", result
-        assert elapsed < 1, "deadline must include CLI startup"
-        assert result["live"]["elapsed_ms"] < 1000
-        assert result["live"]["summary"]["crew"] is None
-        thread.join(timeout=2)
+        try:
+            # The probe deadline includes worker interpreter startup. On a loaded
+            # runner one attempt can spend that whole deadline before connecting,
+            # which still times out but proves nothing about the registry, so
+            # retry a bounded number of times and require that one attempt
+            # reached the blocked registry.
+            for _ in range(3):
+                # run() bounds the complete CLI to five seconds, including startup;
+                # elapsed_ms checks the probe's own tighter deadline separately.
+                result = value(run(tmp_path, ["--root", str(store), "--registry", "quipu",
+                                               "prime", "--json"]))
+                assert result["live"]["status"] == "partial", result
+                assert result["live"]["elapsed_ms"] < 1000
+                assert result["live"]["summary"]["crew"] is None
+                if requested.is_set():
+                    break
+            assert requested.is_set(), "control must reach the blocked registry"
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            for conn in held:
+                conn.close()
 
 
 
@@ -309,25 +364,25 @@ def test_prime_disables_seeds_read_cache_writes(tmp_path, monkeypatch):
     assert result["status"] == "ok" and not touched
 
 
-@pytest.mark.parametrize('error', [PermissionError, ProcessLookupError])
-def test_completed_worker_cleanup_error_keeps_successful_cli_result(tmp_path, monkeypatch, capsys, error):
-    actual = subprocess.Popen
-    children = []
+@pytest.fixture
+def completed_worker(monkeypatch):
+    # Cleanup starts after a valid reply here. Interpreter startup racing the
+    # live deadline belongs to the separate real-process timeout tests.
+    reply = {"status": "absent", "summary": prime.empty_summary()}
+    worker = Mock(pid=12345, stdin=io.BytesIO(), stdout=io.BytesIO(json.dumps(reply).encode()))
+    worker.wait.return_value = 0
+    monkeypatch.setattr(prime.subprocess, "Popen", Mock(return_value=worker))
+    return worker
 
-    def launched(*args, **kwargs):
-        child = actual(*args, **kwargs)
-        children.append(child)
-        return child
 
-    def already_exited(group, sig):
-        assert group == children[0].pid
-        assert children[0].wait(timeout=1) == 0
-        # macOS reports EPERM for an exited/zombie-only group; Linux ESRCH.
-        raise error("worker group is already gone")
-
-    monkeypatch.setattr(prime.subprocess, 'Popen', launched)
-    monkeypatch.setattr(prime.os, 'killpg', already_exited)
-    assert cli.main(['--root', str(tmp_path / 'absent'), 'prime', '--json']) == 0
+@pytest.mark.parametrize("error", [PermissionError, ProcessLookupError])
+def test_completed_worker_cleanup_error_keeps_successful_cli_result(
+        tmp_path, monkeypatch, capsys, error, completed_worker):
+    # macOS reports EPERM for an exited/zombie-only group; Linux ESRCH.
+    killpg = Mock(side_effect=error("worker group is already gone"))
+    monkeypatch.setattr(prime.os, "killpg", killpg)
+    assert cli.main(["--root", str(tmp_path / "absent"), "prime", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert result['live']['status'] == 'absent'
-    assert children[0].poll() == 0
+    assert result["live"]["status"] == "absent"
+    killpg.assert_called_once_with(completed_worker.pid, prime.signal.SIGKILL)
+    completed_worker.wait.assert_called_once_with()

@@ -10,10 +10,13 @@ from test_ephemeral import store  # noqa: F401
 from shantytown import cli, ephemeral as eph, pr_auto_merge as auto, pr_events as pe
 
 HEAD = 'a' * 40
+_budgeted_gh = cli._gh_json
 
 
 def no_open_prs(path):
     # The drain also discovers repair work; these admission tests have none.
+    if path == 'repos/o/n/pulls/7':
+        return {}  # No fresh evidence to reopen a settled admission.
     assert path == 'repos/o/n/pulls?state=open&per_page=100&page=1'
     return []
 
@@ -21,11 +24,15 @@ def no_open_prs(path):
 class Forge:
     def __init__(self):
         self.info = dict(number=7, node_id='PR_1', state='open', draft=False, author_association='MEMBER',
-                         base={'ref': 'main'}, head={'sha': HEAD}, user={'login': 'author'})
+                         base={'ref': 'main', 'sha': 'c'*40, 'repo': {'full_name': 'o/n'}},
+                         head={'sha': HEAD, 'repo': {'full_name': 'o/n'}}, user={'login': 'author'},
+                         changed_files=1, labels=[])
+        self.changed = [{'filename': 'src/lib.rs', 'status': 'modified'}]
         self.settings = {"allow_auto_merge": True}
         self.rules = []
         self.protection = {"required_status_checks": {"contexts": ["test"]}, "enforce_admins": {"enabled": True}}
         self.reviews = []
+        self.issue_comments = []
         self.node = dict(id='PR_1', number=7, baseRefName='main', state='OPEN', merged=False, headRefOid=HEAD,
                          isInMergeQueue=False, autoMergeRequest=None)
         self.calls = []
@@ -37,8 +44,13 @@ class Forge:
         if path == 'repos/o/n/branches/main/protection': return self.protection
         if path.endswith('/reviews?per_page=100'):
             return self.reviews
+        if path.startswith('repos/o/n/issues/') and path.endswith('/comments?per_page=100'):
+            return self.issue_comments
+        if path.startswith('repos/o/n/pulls/7/files?per_page=100&page='):
+            page = int(path.rsplit('=', 1)[1])
+            return self.changed[(page - 1) * 100:page * 100]
         assert path == 'repos/o/n/pulls/7'  # no CI reads: pending is admissible
-        return self.info
+        return {**self.info, "auto_merge": self.info.get("auto_merge", self.node["autoMergeRequest"])}
 
     def run(self, argv, **kw):
         if argv[1:3] == ['pr', 'merge']:
@@ -181,7 +193,7 @@ def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path,
                  repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
                  reason="review-satisfied")
     path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
-    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e: "")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
     monkeypatch.setattr(pe, "review_rounds", lambda r: {("o/n", 7): {"1", "2", "3"}})
     calls = []
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: calls.append(a) or ("auto-merge", "armed"))
@@ -192,6 +204,7 @@ def test_satisfied_event_arms_before_round_cap_without_spawning(store, tmp_path,
 
 
 def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(auto, 'disarm', lambda *a, **k: pytest.fail('none mode must not disarm'))
     from test_ephemeral import _st
     root, panes, launched = store
     monkeypatch.setattr(cli, '_gh_json', no_open_prs)
@@ -199,7 +212,7 @@ def test_none_mode_review_event_arms_without_review_job(store, tmp_path, monkeyp
                  repo="o/n", pr=7, head=HEAD, job="review", item="it-1",
                  reason="new-head-unreviewed")
     path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
-    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a: "none")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
     monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: ("auto-merge", "armed"))
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert not launched and not eph.records(root)
@@ -425,7 +438,7 @@ def test_ordinary_branches_retain_cx2_admission(branch):
     assert len(f.calls) == 1
 
 
-@pytest.mark.parametrize("fault", [None, "author", "unknown-author", "head", "external", "hold", "veto", "signed-veto"])
+@pytest.mark.parametrize("fault", [None, "author", "unknown-author", "head", "external", "fork", "missing-head", "hold", "veto", "signed-veto"])
 def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, tmp_path, fault):
     from shantytown import gate_verdict as gv
     f = Forge()
@@ -439,6 +452,8 @@ def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, t
     if fault == "author": job["name"] = "author-agent"
     if fault == "head": f.info["head"]["sha"] = "b" * 40
     if fault == "external": f.info["author_association"] = "NONE"
+    if fault == "fork": f.info["head"]["repo"]["full_name"] = "outside/n"
+    if fault == "missing-head": job.pop("head")
     if fault == "hold": f.info["labels"] = [{"name": "hold"}]
     if fault == "veto": f.reviews = [{"state": "CHANGES_REQUESTED", "user": {"login": "peer"}}]
     if fault == "signed-veto": proof["blocking"] = ["changes"]
@@ -452,6 +467,37 @@ def test_attended_report_approval_does_not_depend_on_signer_trust(monkeypatch, t
     else:
         assert arm()[0] == "auto-merge"
         assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize("fault,why", [
+    ("unknown-author", "the PR has no recorded author agent"),
+    ("author", "the reviewer is the PR's author agent"),
+    ("missing-head", "the review job was launched without a pinned head"),
+    ("other-head", "the reported head is not the review job's pinned head"),
+    ("fork", "the PR head or base is outside the repository"),
+    ("other-pr", "the report is not this PR's review job"),
+])
+def test_attended_refusal_names_the_missing_proof(monkeypatch, tmp_path, fault, why):
+    """Two stranded approvals refused for different reasons with one message."""
+    from shantytown import gate_verdict as gv
+    f = Forge()
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: {"approved": False})
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda a: (
+        SimpleNamespace(verdict_graph="urn:test:reviews"), None))
+    monkeypatch.setattr(gv, "author_agent", lambda *a, **k:
+                        None if fault == "unknown-author" else "author-agent")
+    job = dict(job="review", repo="o/n", pr=7, name="reviewer-agent", head=HEAD)
+    if fault == "author": job["name"] = "Author-Agent"
+    if fault == "missing-head": job["head"] = None
+    if fault == "other-head": job["head"] = "b" * 40
+    if fault == "fork": f.info["head"]["repo"]["full_name"] = "outside/n"
+    if fault == "other-pr": job["pr"] = 8
+    with pytest.raises(eph.Refused) as refused:
+        cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+            "o/n", 7, HEAD, gh=f.gh, run=f.run, review_job=job, quipu=object(),
+            review_reader=lambda *a, **k: [{"mode": "non-author"}])
+    assert str(refused.value) == "non-author exact-head review job is unproved: " + why
+    assert not f.calls
 
 
 @pytest.mark.parametrize("failure", ["gate query incomplete", "verify failed", None])
@@ -526,6 +572,681 @@ def test_attended_approval_respects_untrusted_current_head_veto(monkeypatch, tmp
         with pytest.raises(eph.Refused, match="requests changes"):
             arm()
         assert not f.calls
+    elif scope == "old-head":
+        # Review ruling B: a REQUEST CHANGES on an older head still
+        # stands until a later APPROVE at the current head clears it.
+        with pytest.raises(eph.Refused, match="outstanding REQUEST CHANGES .* at head bbbbbbbbbbbb"):
+            arm()
+        assert not f.calls
     else:
         assert arm()[0] == "auto-merge"
         assert len(f.calls) == 1
+
+
+# aegis-fmz8 (rule aegis-imr): workflow definitions are never auto-merged.
+@pytest.mark.parametrize('path', ['.github/workflows/ci.yml', '.forgejo/workflows/test.yaml',
+                                  '.gitea/workflows/x.yml', 'action.yml', 'tools/setup/action.yaml',
+                                  'sub/.github/workflows/release.yml', '.GitHub/Workflows/CI.yml'])
+def test_workflow_definition_pr_is_refused_and_never_armed(path):
+    f = Forge(); f.changed = [{'filename': 'src/lib.rs', 'status': 'modified'},
+                              {'filename': path, 'status': 'modified'}]
+    f.info['changed_files'] = 2
+    with pytest.raises(eph.Refused, match='never auto-merged'):
+        f.arm(verdict={'approved': True})
+    assert f.calls == []
+
+
+def test_renaming_a_workflow_away_is_still_a_workflow_change():
+    f = Forge(); f.changed = [{'filename': 'docs/old-ci.yml', 'status': 'renamed',
+                               'previous_filename': '.github/workflows/ci.yml'}]
+    with pytest.raises(eph.Refused, match='never auto-merged'):
+        f.arm(verdict={'approved': True})
+    assert f.calls == []
+
+
+@pytest.mark.parametrize('path', ['docs/workflows.md', 'src/github/workflows.rs', 'action.yml.bak',
+                                  'actions/build.yml'])
+def test_ordinary_files_named_like_workflows_still_arm(path):
+    assert not auto.is_workflow_definition(path)
+    f = Forge(); f.changed = [{'filename': path, 'status': 'modified'}]
+    assert f.arm(verdict={'approved': True})[0] == 'auto-merge'
+
+
+@pytest.mark.parametrize('fault', ['missing-count', 'short-list', 'malformed', 'base-moved'])
+def test_unproved_file_coverage_refuses_rather_than_arming(fault):
+    f = Forge()
+    if fault == 'missing-count': f.info.pop('changed_files')
+    elif fault == 'short-list': f.info['changed_files'] = 2
+    elif fault == 'malformed': f.changed = [{}]
+    gh = f.gh
+    if fault == 'base-moved':
+        reads = []
+        def gh(path):
+            out = f.gh(path)
+            if path == 'repos/o/n/pulls/7':
+                reads.append(1)
+                if len(reads) > 1:
+                    return dict(out, base={'ref': 'main', 'sha': 'd'*40})
+            return out
+    with pytest.raises(eph.Refused, match='workflow-definition guard'):
+        auto.arm('o/n', 7, HEAD, gh=gh, run=f.run, verdict={'approved': True})
+    assert f.calls == []
+
+
+def test_more_than_one_page_of_files_is_read_completely():
+    f = Forge(); f.changed = [{'filename': f'src/f{i}.rs', 'status': 'added'} for i in range(150)]
+    f.changed.append({'filename': '.github/workflows/late.yml', 'status': 'added'})
+    f.info['changed_files'] = len(f.changed)
+    with pytest.raises(eph.Refused, match='late.yml'):
+        f.arm(verdict={'approved': True})
+
+
+def test_drain_records_a_workflow_refusal_and_never_arms(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"),
+                 repo="o/n", pr=7, head=HEAD, job="auto-merge", item="it-1",
+                 reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    def refuse(*a, **k):
+        raise eph.Refused("workflow definition changes are never auto-merged (aegis-imr); "
+                          "land by hand at complete green: .github/workflows/ci.yml")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", refuse)
+    _st(root, "--drain-events", str(path))
+    _st(root, "--drain-events", str(path))
+    ledger = pe._ledger(root)
+    refused = [r for r in ledger if r["event_id"] == event["event_id"] and r["outcome"] == "refused"]
+    assert len(refused) == 1 and "never auto-merged" in refused[0]["detail"]
+    assert not [r for r in ledger if r["outcome"] == "admitted"]
+    assert launched == []
+
+
+@pytest.mark.parametrize("labels", [None, {}, "hold", [None], [{}], [{"name": None}], [{"name": ""}]])
+@pytest.mark.parametrize("after", ["auto", "queue"])
+def test_unreadable_labels_never_arm_or_enqueue(labels, after):
+    f = Forge(); f.after = after
+    f.info["labels"] = labels
+    with pytest.raises(eph.Refused, match="labels.*unproved"):
+        f.arm(review_mode="none")
+    assert not f.calls
+
+
+def test_missing_labels_never_arm():
+    f = Forge(); f.info.pop("labels")
+    with pytest.raises(eph.Refused, match="labels.*unproved"):
+        f.arm(review_mode="none")
+    assert not f.calls
+
+
+@pytest.mark.parametrize("after", ["auto", "queue"])
+def test_hold_removal_allows_pinned_admission_without_review(after):
+    f = Forge(); f.after = after
+    f.info["labels"] = [{"name": "hold"}]
+    with pytest.raises(eph.Refused, match="merge hold"):
+        f.arm(review_mode="none")
+    assert not f.calls
+    f.info["labels"] = []
+    assert f.arm(review_mode="none")[0] == ("enqueued" if after == "queue" else "auto-merge")
+    assert f.calls[0][f.calls[0].index("--match-head-commit") + 1] == HEAD
+
+
+@pytest.mark.parametrize("job,reason", [("auto-merge", "review-satisfied"),
+                                        ("merge", "green-and-approved"),
+                                        ("review", "new-head-unreviewed")])
+@pytest.mark.parametrize("labels", [[{"name": "hold"}], None])
+def test_drain_keeps_hold_pending_then_retries_after_removal(
+        store, tmp_path, monkeypatch, job, reason, labels):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    f = Forge(); f.info["labels"] = labels
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **k: "none")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: f.arm(review_mode="none"))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, job), repo="o/n", pr=7,
+                 head=HEAD, job=job, item="it-1", reason=reason)
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(event) + "\n")
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert not f.calls and not launched and not eph.tickets(root)
+    assert event["event_id"] not in pe.settled(root)
+    f.info["labels"] = []
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(f.calls) == 1
+    assert pe.settled(root)[event["event_id"]]["outcome"] == "admitted"
+
+
+@pytest.mark.parametrize("label", ["hold", "HOLD", "do-not-merge"])
+def test_hold_disarms_existing_auto_merge_before_other_admission_checks(label):
+    f = Forge()
+    f.info["labels"] = [{"name": label}]
+    f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
+    f.info["changed_files"] = None
+    calls = []
+    def run(argv, **kwargs):
+        if "--disable-auto" in argv:
+            calls.append(argv)
+            f.node["autoMergeRequest"] = None
+            return CompletedProcess(argv, 0, "", "")
+        return f.run(argv, **kwargs)
+    with pytest.raises(eph.Refused, match="merge hold"):
+        auto.arm("o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none")
+    assert len(calls) == 1
+    assert f.node["autoMergeRequest"] is None
+    assert not f.calls
+
+
+@pytest.mark.parametrize("state", ["auto-merge", "enqueued"])
+@pytest.mark.parametrize("failure", [None, "unchanged", "moved", "dry-run"])
+def test_hold_disarm_requires_unarmed_exact_head_readback(state, failure):
+    f = Forge(); f.info["labels"] = [{"name": "hold"}]
+    f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
+    if state == "enqueued":
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1"})
+    mutations = []
+    def run(argv, **kwargs):
+        if "--disable-auto" in argv or any("dequeuePullRequest(input:" in a for a in argv):
+            mutations.append(argv)
+            if failure != "unchanged":
+                f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+                if "--disable-auto" in argv:
+                    f.node["autoMergeRequest"] = None
+            if failure == "moved":
+                f.node["headRefOid"] = "b" * 40
+            return CompletedProcess(argv, 0, "{}", "")
+        return f.run(argv, **kwargs)
+    match = {None: "merge hold", "unchanged": "disarm is unproved",
+             "moved": "head moved", "dry-run": "would disarm"}[failure]
+    with pytest.raises(eph.Refused, match=match):
+        auto.arm("o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none",
+                 dry_run=failure == "dry-run")
+    assert not f.calls
+    assert bool(mutations) == (failure != "dry-run")
+    if failure is None:
+        assert not f.node["autoMergeRequest"] and not f.node["isInMergeQueue"]
+
+
+def test_drain_disarms_held_pr_on_two_cycles(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    f = Forge(); f.info["labels"] = [{"name": "hold"}]
+    f.node["autoMergeRequest"] = {"enabledAt": "earlier"}
+    disarmed = []
+    def run(argv, **kwargs):
+        if "--disable-auto" in argv:
+            disarmed.append(argv)
+            f.node["autoMergeRequest"] = None
+            return CompletedProcess(argv, 0, "", "")
+        return f.run(argv, **kwargs)
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: auto.arm(
+        "o/n", 7, HEAD, gh=f.gh, run=run, review_mode="none"))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+        assert f.node["autoMergeRequest"] is None
+        assert event["event_id"] not in pe.settled(root)
+    assert len(disarmed) == 1
+    assert not f.calls and not launched
+
+
+@pytest.mark.parametrize('case', ['event', 'label', 'p0', 'ordinary', 'occupied', 'hold',
+                                  'refused', 'committed-error', 'pending', 'red', 'unknown'])
+def test_lifecycle_queue_jump(store, tmp_path, monkeypatch, case):
+    f = Forge()
+    if case not in {'ordinary', 'p0'}:
+        f.info['labels'] = [{'name': 'critical-path'}]
+    if case == 'hold':
+        f.info['labels'].append({'name': 'hold'})
+    f.rules = [{'type': 'merge_queue'}]
+    gh, run = f.gh, f.run
+    mutations = []
+    reads = []
+
+    def forge(path):
+        if path.endswith('/check-runs?per_page=100'):
+            return {'check_runs': [{'name': 'test', 'status': 'completed',
+                                    'conclusion': 'success' if case != 'red' else 'failure'}]}
+        if path.endswith('/status'):
+            return {'state': 'pending' if case == 'pending' else 'success'}
+        return gh(path)
+
+    def perform(argv, **kw):
+        query = next((x for x in argv if x.startswith('query=')), '')
+        if 'pullRequests(first:100' in query:
+            entry = {'jump': True} if case == 'occupied' else None
+            return CompletedProcess(argv, 0, json.dumps({'data': {'repository': {
+                'nameWithOwner': 'o/n', 'mergeQueue': {'id': 'Q'},
+                'pullRequests': {'nodes': [{'mergeQueueEntry': entry}],
+                                'pageInfo': {'hasNextPage': False}}}}}), '')
+        if 'enqueuePullRequest(input:' in query:
+            mutations.append(argv)
+            if case == 'unknown':
+                return CompletedProcess(argv, 0, '{}', '')
+            if case != 'refused':
+                f.node.update(isInMergeQueue=True, mergeQueueEntry={
+                    'id': 'MQ_1', 'jump': True, 'position': 1, 'state': 'QUEUED'})
+            if case in {'refused', 'committed-error'}:
+                return CompletedProcess(argv, 1, '{"errors":[{"message":"refused"}]}', '')
+            return CompletedProcess(argv, 0, '{"data":{"enqueuePullRequest":{"mergeQueueEntry":{"jump":true}}}}', '')
+        if argv[1:3] == ['pr', 'merge'] and mutations:
+            assert reads[-1] == 'unarmed'  # reconcile before fallback
+        result = run(argv, **kw)
+        if 'pullRequest(number:' in query:
+            reads.append('enqueued' if f.node['isInMergeQueue'] else 'unarmed')
+        return result
+
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'none')
+    monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: {})
+    if case == 'p0':
+        f.info['head']['ref'] = 'wt/eph-task-123abc'
+        monkeypatch.setattr(eph, 'read', lambda *a: {'repo': 'o/n', 'pr': 7, 'item': 'work-1'})
+        monkeypatch.setattr(cli, '_tracker', lambda a: object())
+        from shantytown import work_item
+        monkeypatch.setattr(work_item, 'exact', lambda *a: SimpleNamespace(priority=0))
+    if case in {'hold', 'unknown'}:
+        with pytest.raises(eph.Refused):
+            cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+                                 'o/n', 7, HEAD, gh=forge, run=perform)
+        assert f.calls == []
+        return
+    if case == 'event':
+        from test_ephemeral import _st
+        root, _, launched = store
+        original = cli._spawn_auto_merge
+        receipts = []
+        def arm_event(a, repo, pr, head):
+            result = original(a, repo, pr, head, gh=forge, run=perform)
+            receipts.append(result)
+            return result
+        monkeypatch.setattr(cli, '_spawn_auto_merge', arm_event)
+        monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+        monkeypatch.setattr(cli, '_drain_event_pr_stale', lambda e, **kw: '')
+        event = dict(event_id=pe.event_id('o/n', 7, HEAD, 'auto-merge'),
+                     repo='o/n', pr=7, head=HEAD, job='auto-merge',
+                     item='it-1', reason='review-satisfied')
+        path = tmp_path / 'events.jsonl'
+        path.write_text(json.dumps(event) + '\n')
+        assert _st(root, '--drain-events', str(path)) == cli.OK
+        assert not launched and pe.settled(root)[event['event_id']]['outcome'] == 'admitted'
+        state, receipt = receipts[0]
+    else:
+        state, receipt = cli._spawn_auto_merge(SimpleNamespace(root=tmp_path, dry_run=False),
+                                              'o/n', 7, HEAD, gh=forge, run=perform)
+    if case in {'event', 'label', 'p0', 'committed-error'}:
+        assert state == 'enqueued' and 'enqueued at front (jump)' in receipt
+        assert len(mutations) == 1 and f.calls == []
+    else:
+        assert state == 'auto-merge' and len(f.calls) == 1
+        assert len(mutations) == (1 if case == 'refused' else 0)
+    if case in {'refused', 'committed-error'}:
+        assert 'jump refused; normal enqueue' in receipt
+@pytest.mark.parametrize("present", [False, True])
+def test_cli_requires_rest_arm_receipt(monkeypatch, tmp_path, present):
+    f = Forge()
+    f.info["auto_merge"] = {"enabled_by": {"login": "bot"}} if present else None
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    call = lambda: cli._spawn_auto_merge(
+        SimpleNamespace(root=tmp_path, dry_run=False), "o/n", 7, HEAD,
+        gh=f.gh, run=f.run, review_reader=lambda *a, **k: [{"mode": "none"}])
+    if present:
+        assert call()[0] == "auto-merge"
+    else:
+        with pytest.raises(eph.Refused, match="arm unverified: auto_merge absent at " + HEAD):
+            call()
+    assert len(f.calls) == 1
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_settled_event_rearms_dropped_arm_once(store, tmp_path, monkeypatch, held):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    f = Forge()
+    f.info.update(auto_merge=None, mergeable_state="clean")
+    if held:
+        f.info["labels"] = [{"name": "hold"}]
+    def gh(path):
+        if "pulls?" in path:
+            return []
+        if path.endswith("/status"):
+            return {"sha": HEAD, "state": "success", "total_count": 1}
+        if "/check-runs?" in path:
+            return {"total_count": 1, "check_runs": [dict(
+                head_sha=HEAD, status="completed", conclusion="success")]}
+        return f.gh(path)
+    monkeypatch.setattr(cli, "_gh_json", gh)
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda *a: f.arm(review_mode="none"))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    pe.settle(root, event, "admitted", 1, "auto-merge enabled")
+    path = tmp_path / "events.jsonl"
+    path.write_text((json.dumps(event) + "\n") * 2)
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(f.calls) == (0 if held else 1)
+    assert not launched
+    if not held:
+        f.info["auto_merge"] = {"enabled_by": {"login": "bot"}}
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(f.calls) == 1
+
+
+def test_drain_absent_receipt_stays_pending_and_is_reoffered(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    f = Forge(); f.info["auto_merge"] = None
+    monkeypatch.setattr(cli, "_gh_json", no_open_prs)
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda e, **kw: "")
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    shared = cli._spawn_auto_merge
+    monkeypatch.setattr(cli, "_spawn_auto_merge", lambda a, *args: shared(
+        a, *args, gh=f.gh, run=f.run, review_reader=lambda *a, **k: [{"mode": "none"}]))
+    event = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+                 head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"; path.write_text(json.dumps(event) + "\n")
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert event["event_id"] not in pe.settled(root)
+    assert "auto_merge absent" in pe._ledger(root)[-1]["detail"]
+    f.info.pop("auto_merge")
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert pe.settled(root)[event["event_id"]]["outcome"] == "admitted"
+    assert len(f.calls) == 1  # The later read proves the first arm; no second mutation.
+
+
+@pytest.mark.parametrize("fault", ["draft", "moved", "pending", "red", "partial", "dark", "armed"])
+def test_dropped_arm_requires_positive_ready_green_evidence(fault):
+    f = Forge(); f.info.update(auto_merge=None, mergeable_state="clean")
+    checks = {"total_count": 1, "check_runs": [dict(
+        head_sha=HEAD, status="completed", conclusion="success")]}
+    status = {"sha": HEAD, "state": "success", "total_count": 1}
+    if fault == "draft": f.info["draft"] = True
+    elif fault == "moved": f.info["head"]["sha"] = "b" * 40
+    elif fault == "pending": checks["check_runs"][0]["status"] = "queued"
+    elif fault == "red": status["state"] = "failure"
+    elif fault == "partial": checks["total_count"] = 2
+    elif fault == "dark": checks.update(total_count=0, check_runs=[]); status["total_count"] = 0
+    elif fault == "armed": f.info["auto_merge"] = {"enabled_by": {"login": "bot"}}
+    def gh(path):
+        if path.endswith("/status"): return status
+        if "/check-runs?" in path: return checks
+        return f.gh(path)
+    assert not auto.dropped_arm("o/n", 7, HEAD, gh=gh)
+    assert not f.calls
+
+
+def test_reopened_admission_retains_pending_deadline(tmp_path):
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    pe.settle(tmp_path, ev, "admitted", 1)
+    pe.settle(tmp_path, ev, "arm-unverified", 2)
+    assert not pe.settled(tmp_path)
+    assert pe.first_refused(tmp_path)[ev["event_id"]] == 2
+    pe.settle(tmp_path, ev, "expired", 2 + pe.PENDING_TTL_S)
+    assert pe.settled(tmp_path)[ev["event_id"]]["outcome"] == "expired"
+
+
+@pytest.mark.parametrize("state", ["QUEUED", "UNMERGEABLE"])
+def test_cli_queue_receipt_without_rest_auto_merge(tmp_path, monkeypatch, state):
+    f = Forge()
+    f.info["auto_merge"] = None
+    f.node.update(isInMergeQueue=True, mergeQueueEntry={"id": "MQ_1", "state": state})
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **k: None)
+    def call():
+        return cli._spawn_auto_merge(
+            SimpleNamespace(root=tmp_path, dry_run=False), "o/n", 7, HEAD,
+            gh=f.gh, run=f.run, review_reader=lambda *a, **k: [{"mode": "none"}])
+    if state == "UNMERGEABLE":
+        with pytest.raises(eph.Refused, match="UNMERGEABLE"):
+            call()
+    else:
+        assert call()[0] == "enqueued"
+    assert not f.calls
+
+
+@pytest.mark.parametrize('queued', [False, True])
+@pytest.mark.parametrize('stuck', [False, True])
+def test_new_head_disarm_proves_unarmed_after_queue_and_auto_removal(queued, stuck):
+    f = Forge()
+    f.node['autoMergeRequest'] = {'enabledAt': 'earlier'}
+    if queued:
+        f.node.update(isInMergeQueue=True, mergeQueueEntry={'id': 'MQ_1'})
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if any('dequeuePullRequest(input:' in arg for arg in argv):
+            if not stuck:
+                f.node.update(isInMergeQueue=False, mergeQueueEntry=None)
+        elif '--disable-auto' in argv:
+            if not stuck:
+                f.node['autoMergeRequest'] = None
+        else:
+            return f.run(argv, **kwargs)
+        return CompletedProcess(argv, 0, '{}', '')
+
+    if stuck:
+        with pytest.raises(eph.Refused, match='disarm is unproved'):
+            auto.disarm('o/n', 7, HEAD, gh=f.gh, run=run, reason='new review')
+    else:
+        state, line = auto.disarm('o/n', 7, HEAD, gh=f.gh, run=run, reason='new review')
+        assert state == 'unarmed'
+        assert 'disarmed stale auto-merge on new head ' + HEAD in line
+        assert f.node['autoMergeRequest'] is None and not f.node['isInMergeQueue']
+        assert calls[-1][1:3] == ['api', 'graphql']
+        assert any('--disable-auto' in call for call in calls)
+        assert any(any('dequeuePullRequest(input:' in arg for arg in call)
+                   for call in calls) == queued
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_review_event_disarms_before_review_admission(store, tmp_path, monkeypatch, failure):
+    from test_ephemeral import _st
+    root, panes, launched = store
+    monkeypatch.setattr(cli, '_gh_json', no_open_prs)
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'non-author')
+    with (root / 'shantytown.toml').open('a') as config:
+        config.write('[ephemeral.harness_by_job]\nreview = "claude"\n')
+    calls = []
+    f = Forge()
+    f.node['autoMergeRequest'] = {'enabledAt': 'earlier'}
+    original = auto.disarm
+
+    def run(argv, **kwargs):
+        if '--disable-auto' in argv:
+            if not failure:
+                f.node['autoMergeRequest'] = None
+            return CompletedProcess(argv, 0, '', '')
+        return f.run(argv, **kwargs)
+
+    def disarm(*args, **kwargs):
+        assert not launched
+        calls.append(args)
+        kwargs['gh'] = f.gh
+        return original(*args, **kwargs, run=run)
+
+    monkeypatch.setattr(auto, 'disarm', disarm)
+    event = dict(event_id=pe.event_id('o/n', 7, HEAD, 'review'), repo='o/n', pr=7,
+                 head=HEAD, job='review', item='it-1', reason='new-head-unreviewed')
+    path = tmp_path / 'events.jsonl'; path.write_text(json.dumps(event) + '\n')
+    rc = _st(root, '--drain-events', str(path))
+    assert calls == [('o/n', 7, HEAD)]
+    if failure:
+        assert rc == cli.CANNOT_TELL
+        assert not launched
+        assert event['event_id'] not in pe.settled(root)
+    else:
+        assert rc == cli.OK
+        assert launched
+        assert f.node["autoMergeRequest"] is None
+
+
+def test_trust_root_registration_refusal_still_arms_attended_approval(monkeypatch, tmp_path):
+    from test_gate_verdict import FakeQuipu, GRAPH, SEED, SIGNER, _record
+    from shantytown import gate_verdict as gv
+
+    f, q = Forge(), FakeQuipu()
+    verified = []
+    def unchained(payload):
+        verified.append(payload)
+        return {'trusted': False, 'signature_valid': True,
+                'untrusted_reason': 'registration-not-chained-to-trust-root'}
+    q.verify = unchained
+    monkeypatch.setattr(cli, '_spawn_verdict_policy', lambda a: (
+        SimpleNamespace(verdict_graph=GRAPH), None))
+    monkeypatch.setattr(gv, 'trusted_signers', lambda: {SIGNER: gv.public_key(SEED).hex()})
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id='PR_1', agent='author-agent')
+    record = _record(pr=7, pr_node='PR_1', author_agent='author-agent')
+    gv.write(record, quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    a = SimpleNamespace(root=tmp_path, dry_run=False)
+    proof = cli._spawn_verdict_approval(a, 'o/n', 7, 'PR_1', HEAD, quipu=q)
+    assert not proof['approved']
+    assert 'registration-not-chained-to-trust-root' in proof['ignored'][0]['why']
+    job = dict(job='review', repo='o/n', pr=7, name=record.by, head=HEAD)
+    assert cli._spawn_auto_merge(a, 'o/n', 7, HEAD, gh=f.gh, run=f.run,
+        review_job=job, quipu=q, review_reader=lambda *a, **k: [{'mode': 'non-author'}])[0] == 'auto-merge'
+    assert len(verified) == 2 and len(f.calls) == 1
+    assert f.node['autoMergeRequest'] is not None
+
+
+@pytest.mark.parametrize("remaining", [1000, 999, None, True, "2000"])
+def test_drain_reserve_defers_before_any_rest_work(store, tmp_path, monkeypatch, remaining):
+    from test_ephemeral import _st
+    from shantytown.pr_drain_budget import active
+    root, _, launched = store
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(ev) + "\n")
+    calls = []
+
+    def request(endpoint):
+        calls.append(endpoint)
+        return {"resources": {"core": {"remaining": remaining}}}
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    assert _st(root, "--drain-events", str(path), "--github-rest-budget", "200", "1000") == cli.CANNOT_TELL
+    assert calls == ["rate_limit"]
+    assert not launched and not pe.settled(root) and active.get() is None
+    assert json.loads(path.read_text()) == ev
+
+
+def test_reconciliation_skips_history_but_rechecks_reopened_pr(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, _, launched = store
+    events = []
+    for pr in range(1, 51):
+        ev = dict(event_id=pe.event_id("o/n", pr, HEAD, "auto-merge"), repo="o/n", pr=pr,
+                  head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+        pe.settle(root, ev, "admitted", 1, "auto-merge enabled")
+        events.append(ev)
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    calls = []
+    rows = []
+
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": 2000}}}
+        calls.append(endpoint)
+        if "pulls?" in endpoint:
+            return rows
+        assert endpoint == "repos/o/n/pulls/7"
+        return {"number": 7, "state": "closed"}
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    args = ("--drain-events", str(path), "--github-rest-budget")
+    assert _st(root, *args, "1", "1000") == cli.OK
+    assert len(calls) == 1
+    rows.append({"number": 7})
+    assert _st(root, *args, "1", "1000") == cli.CANNOT_TELL
+    assert len(calls) == 2
+    assert _st(root, *args, "2", "1000") == cli.OK
+    assert len(calls) == 4 and not launched
+    assert len(pe.settled(root)) == 50
+
+
+def test_detail_reuse_is_limited_to_discovery_and_one_drain():
+    from shantytown.pr_drain_budget import Discovery
+    calls = []
+    path = "repos/o/n/pulls/7"
+    def read(endpoint):
+        calls.append(endpoint)
+        return {"number": 7}
+    for _ in range(2):
+        scan = Discovery(read)
+        assert scan.read(path) == scan.read(path)
+        with pytest.raises(ValueError):
+            scan.candidate("o/n", 7)
+    assert calls == [path, path]
+
+
+def test_reserve_is_checked_again_before_event_action(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+    root, _, launched = store
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(ev) + "\n")
+    quota = iter([1100, 1000, 2000, 2000])
+    calls = []
+
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": next(quota)}}}
+        calls.append(endpoint)
+        return [] if "pulls?" in endpoint else {"state": "closed", "merged": False}
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    args = ("--drain-events", str(path), "--github-rest-budget", "200", "1000")
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert len(calls) == 1 and not pe.settled(root)
+    assert _st(root, *args) == cli.OK
+    assert len(calls) == 3 and not launched
+    assert pe.settled(root)[ev["event_id"]]["outcome"] == "superseded"
+
+
+def test_budget_defers_policy_without_expiring_old_refusal(store, tmp_path, monkeypatch):
+    from test_ephemeral import _st
+
+    root, _, launched = store
+    ev = dict(event_id=pe.event_id("o/n", 7, HEAD, "auto-merge"), repo="o/n", pr=7,
+              head=HEAD, job="auto-merge", item="it-1", reason="review-satisfied")
+    path = tmp_path / "events.jsonl"
+    path.write_text(json.dumps(ev) + "\n")
+    pe.settle(root, ev, "refused", cli.time.time() - 86410, "previous refusal")
+    before = pe.ledger_path(root).read_bytes()
+    f = Forge()
+    calls = []
+    def request(endpoint):
+        if endpoint == "rate_limit":
+            return {"resources": {"core": {"remaining": remaining}}}
+        if "pulls?" in endpoint:
+            return []
+        return f.gh(endpoint)
+
+    def arm(*args):
+        nonlocal remaining
+        if low:
+            remaining = 1000
+        auto.admission_policy("o/n", f.info, gh=cli._gh_json)
+        calls.append(args)
+        return "auto-merge", "armed"
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    monkeypatch.setattr(cli, "_spawn_auto_merge", arm)
+    args = ("--drain-events", str(path), "--github-rest-budget", "200", "1000")
+    low, remaining = True, 5000
+    assert _st(root, *args) == cli.CANNOT_TELL
+    assert pe.ledger_path(root).read_bytes() == before and not calls
+    low, remaining = False, 5000
+    for _ in range(2):
+        assert _st(root, *args) == cli.OK
+        assert len(calls) == 1 and not launched

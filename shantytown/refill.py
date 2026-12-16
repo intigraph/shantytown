@@ -43,7 +43,7 @@ def ranked(rows, order):
     return head + [r for r in rows if r['id'] not in position]
 
 
-# aegis-6vto.6 (Stiwi 2026-11-11, two-week trial): about 20% of live capacity
+# aegis-6vto.6 (the operator 2026-11-11, two-week trial): about 20% of live capacity
 # for Now (interrupts and new asks), 60% for Next in rank order, 20% for Later
 # oldest-first. Unused Now share works Next. A missing lane is UNLANED (6vto.4
 # plate semantics): it is served inside the Next share after laned Next items,
@@ -147,7 +147,26 @@ class Refiller:
             free = (self.free() if self.free is not None else
                     feed_check.free_feedable_workers(self.reg, self.panes, self.runtime,
                         root=self.root, roles=('worker', 'lead')))
+            if not free and not pending:
+                # No selection or custody work needs the board. Do not refresh
+                # stale lane/queue measurements as though a snapshot was read.
+                state.pop('observation_error', None)
+                state.pop('split', None)
+                state.update(observed_at=self.clock(), skipped='no-free-members',
+                             coverage=self.coverage(), observations={}, waiting={}, lap={})
+                write_json_atomic(path, state)
+                with (directory / 'observations.jsonl').open('a') as journal:
+                    journal.write(json.dumps({'at': state['observed_at'],
+                        'observations': {}, 'pending': pending,
+                        'skipped': state['skipped']}, sort_keys=True) + '\n')
+                self.log('auto-refill skipped: no free members or pending intents; '
+                         'board/lane metrics skipped')
+                return []
+            state.pop('skipped', None)
             ready, active = self.snapshot()
+            from .frozen import eligible
+            ready = eligible(ready, root=self.root, log=self.log)
+            active = eligible(active, root=self.root, log=self.log)
         except Exception as exc:
             state.update(observed_at=self.clock(), observation_error=type(exc).__name__)
             write_json_atomic(path, state)
@@ -320,13 +339,16 @@ def metrics(root, now):
     pending = state['pending']
     age = max([0] + [max(0, now - entry['at']) for entry in pending.values()])
     known = int(0 <= now - state['observed_at'] <= 900 and not pending
+                and not state.get('skipped')
                 and not state.get('observation_error') and state.get('coverage') is True
                 and all(row['state'] not in {'preview-unknown', 'unknown', 'refused', 'budget-exhausted'}
                         for row in state.get('observations', {}).values()))
     idle = max([0] + [row.get('idle_seconds', 0) for row in state.get('observations', {}).values()])
+    idle_metric = ('' if state.get('skipped') else
+                   f"st_refill_owned_queue_idle_seconds {idle}\n")
     return (f"st_refill_observation_timestamp_seconds {state['observed_at']}\n"
             f"st_refill_observation_known {known}\n"
-            f"st_refill_owned_queue_idle_seconds {idle}\n"
+            f"{idle_metric}"
             f"st_refill_pending_dispatches {len(pending)}\n"
             f"st_refill_pending_oldest_seconds {age}\n")
 
@@ -336,6 +358,8 @@ def report(root, reg, panes, *, log=print):
     from .creel_advisory import Advice, Alerter
     path = Path(root) / 'refill' / 'state.json'
     state = json.loads(path.read_text())
+    if state.get('skipped') and state.get('coverage') is True:
+        return []
     bad = {worker for worker, row in state.get('observations', {}).items()
            if row['state'] in {'preview-unknown', 'unknown', 'refused', 'budget-exhausted'}
            or row.get('idle_seconds', 0) >= 900}

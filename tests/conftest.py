@@ -105,8 +105,25 @@ def _no_ambient_operator_env(monkeypatch):
             monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture
+def _guard_directories(tmp_path_factory):
+    """Keep fresh guard paths without scanning all earlier tests' directories.
+
+    Numbered mktemp calls scan the session root on every allocation. Four
+    autouse allocations per test made the serial suite's setup grow quadratically.
+    mkdtemp reserves a unique private root without enumerating its siblings.
+    """
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="guards-", dir=tmp_path_factory.getbasetemp()))
+    paths = {}
+    for name in ("no-camayoc", "xdg-isolated", "plate-outcomes", "steam-isolated"):
+        paths[name] = root / name
+        paths[name].mkdir(mode=0o700)
+    return paths
+
+
 @pytest.fixture(autouse=True)
-def _no_live_entity_linker(_no_ambient_operator_env, monkeypatch, tmp_path_factory):
+def _no_live_entity_linker(_no_ambient_operator_env, monkeypatch, _guard_directories):
     """No test may call the real entity linker (aegis-4hhqoe.12). It exists on
     the fleet host, so without this every `go` test would make a live Jev call
     and, with a token in reach, WRITE an inferred link to the production graph.
@@ -118,7 +135,7 @@ def _no_live_entity_linker(_no_ambient_operator_env, monkeypatch, tmp_path_facto
     # appends to the operator's ~/.local/state/shuttle log. Off for the suite;
     # tests of the run itself pass a signer explicitly.
     monkeypatch.setenv("SHANTY_JOB_RUNS", "none")
-    monkeypatch.setenv("CAMAYOC_SOURCE", str(tmp_path_factory.mktemp("no-camayoc")))
+    monkeypatch.setenv("CAMAYOC_SOURCE", str(_guard_directories["no-camayoc"]))
 
 
 @pytest.fixture(autouse=True)
@@ -170,7 +187,7 @@ def _no_real_store(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_pointer(tmp_path_factory, monkeypatch):
+def _no_real_pointer(_guard_directories, monkeypatch):
     """No test may see the DEVELOPER'S deployment pointer.
 
     Same class as the guard above — a test reaching real state outside its
@@ -191,21 +208,21 @@ def _no_real_pointer(tmp_path_factory, monkeypatch):
     (test_socket_and_root.py does).
     """
     monkeypatch.setenv("XDG_CONFIG_HOME",
-                       str(tmp_path_factory.mktemp("xdg-isolated")))
+                       str(_guard_directories["xdg-isolated"]))
 
 
 @pytest.fixture(autouse=True)
-def _no_real_plate_outcomes(tmp_path_factory, monkeypatch):
+def _no_real_plate_outcomes(_guard_directories, monkeypatch):
     """Plate admission outcome lines (aegis-jve) never land in the developer's state dir."""
     from shantytown import plate_outcomes
-    target = tmp_path_factory.mktemp("plate-outcomes") / plate_outcomes.FILENAME
+    target = _guard_directories["plate-outcomes"] / plate_outcomes.FILENAME
     # The variable reaches child `st` processes; the patch covers this process.
     monkeypatch.setenv("SHANTYTOWN_PLATE_OUTCOMES", str(target))
     monkeypatch.setattr(plate_outcomes, "path", lambda: target)
 
 
 @pytest.fixture(autouse=True)
-def _no_real_steam_appinfo(tmp_path_factory, monkeypatch):
+def _no_real_steam_appinfo(_guard_directories, monkeypatch):
     """No gaming test may classify an AppId from the DEVELOPER'S Steam cache.
 
     The gaming probe reads ~/.steam/steam/appcache/appinfo.vdf to drop Steam
@@ -215,7 +232,7 @@ def _no_real_steam_appinfo(tmp_path_factory, monkeypatch):
     that exercise classification pass their own recorded file.
     """
     monkeypatch.setattr("shantytown.steam_appinfo.DEFAULT_PATH",
-                        str(tmp_path_factory.mktemp("steam-isolated") / "appinfo.vdf"))
+                        str(_guard_directories["steam-isolated"] / "appinfo.vdf"))
 
 
 @pytest.fixture(autouse=True)
@@ -449,3 +466,47 @@ def beadsless_tmp(tmp_path):
         "no writable base without a .beads ancestor on this host — this test "
         "asserts upward store resolution finds NOTHING, which the filesystem "
         "must actually provide (aegis-rig9vu)")
+
+
+@pytest.fixture
+def codex_process_namespace(tmp_path, monkeypatch):
+    """Inspect only test-owned processes; CI has unreadable same-UID daemons.
+
+    Keep real /proc data for our own process so open-file custody still runs.
+    Tests may add their children without depending on unrelated runner processes.
+    """
+    import functools
+    import os
+    from shantytown import ephemeral_codex_retention as retention
+
+    proc = tmp_path / 'proc'
+    proc.mkdir()
+    (proc / str(os.getpid())).symlink_to(Path('/proc') / str(os.getpid()))
+    monkeypatch.setattr(retention, 'readers', functools.partial(retention.readers, proc))
+    return proc
+
+
+@pytest.fixture(autouse=True)
+def _no_host_job_worktree_inventory(monkeypatch):
+    """A temporary job ledger must never sweep the operator's real job trees.
+
+    Inventory tests explicitly restore the scanner against fixture roots.
+    """
+    from shantytown import ephemeral_worktrees
+    scanner = ephemeral_worktrees.inventory
+    monkeypatch.setattr(ephemeral_worktrees, 'inventory', lambda: iter(()))
+    return scanner
+
+
+@pytest.fixture
+def full_gaming_hold():
+    """Exercise the opt-in launch refusal without changing other detector defaults."""
+    from shantytown import gaming
+
+    def hold(root):
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / 'shantytown.toml').open('a') as stream:
+            stream.write('\n[[quiet_time.detector]]\nname="gaming"\nkind="steam"\neffect="full"\n')
+        gaming.manual(root)
+
+    return hold

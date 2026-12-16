@@ -6,9 +6,17 @@ successful sweep or a failed condition read. No in-flight work is interrupted.
 from __future__ import annotations
 
 import json
+import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .files import write_json_atomic
+
+
+# A late rotation slot can delay recruitment for multiple passes. Both
+# notifications bypass rotation while remaining subject to the time budget.
+RESERVED = frozenset({"overdue-sweep", "new-seeds"})
 
 
 class SweepRotation:
@@ -52,11 +60,11 @@ class SweepRotation:
         if self.waiting:
             if label == self.cursor:
                 self.waiting = False
-            elif label != "overdue-sweep":
+            elif label not in RESERVED:
                 self.rotated.append(label)
                 return "rotation"
-            # The shared notifier runs first after supervision (crs7). Keep a
-            # different saved cursor intact for all other best-effort work.
+            # Reserved sweeps run first after supervision. Keep
+            # a different saved cursor intact for all other best-effort work.
         if not within_budget:
             if self.next_cursor is None:
                 self.next_cursor = self._cursor(label)
@@ -80,3 +88,32 @@ class SweepRotation:
             # A scheduling ledger failure cannot stop supervision or pretend
             # the next pass will use a cursor that was not durably stored.
             self.log(f"sweep rotation persistence UNKNOWN ({type(error).__name__})")
+
+
+def _memory():
+    """Cgroup v2 accounts for child processes and filesystem cache too."""
+    try:
+        group = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines()
+                     if line.startswith('0::/'))
+        if '..' in Path(group).parts:
+            return 'UNKNOWN'
+        base = Path('/sys/fs/cgroup') / group.lstrip('/')
+        return str(int((base / 'memory.current').read_text()))
+    except (StopIteration, OSError, ValueError):
+        return 'UNKNOWN'
+
+
+@contextmanager
+def measure(label, *, enabled=True):
+    """Log boundary samples, not a per-sweep peak or a process RSS estimate."""
+    if not enabled:
+        yield
+        return
+    before = _memory()
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic() - start
+        print(f'  tend sweep={label} wall_s={elapsed:.3f} '
+              f'cgroup_bytes_before={before} cgroup_bytes_after={_memory()}', file=sys.stderr)

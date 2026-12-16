@@ -2,6 +2,38 @@
 
 The commands under `st work` that change an item, hold it behind a gate or account for what it cost. This page is part of [the CLI reference](cli.md).
 
+## Reordering items in Now
+
+On Seeds, use `st work item update ITEM --if-revision N --rank 3.5` to
+change the rank of an item already in Now. The queue read must be complete
+and within its caps. The update records the previous and new ranks in
+`queue_reorder`. Moving an item into Now still requires an explicit rank,
+`--quote`, `--urgent` and a `--requester` matching `SHANTY_QUEUE_REQUESTER`.
+Those three flags apply only to entering Now: a reorder that passes any of them
+is refused, not silently stripped.
+
+## Editing labels and checking repository coverage
+
+Read the item and confirm its repository before editing. For example, to
+replace an exemption with a confirmed mapping in one guarded update, run
+`st work item update ITEM --if-revision N --remove-label no-repo --add-label repo:owner/project`.
+Repeat either flag for multiple labels. Use one label per flag. The command
+preserves unrelated labels and checks the full label set on readback.
+Use `--dry-run` to see the proposed labels.
+
+Seeds and files guard the write with the revision read from the item when
+you omit the token. A stale token or unsupported backend refuses the edit.
+A label-only request already satisfied at the current revision writes nothing.
+If the outcome is uncertain, inspect the item before trying again.
+
+`st work triage --repo-labels FILE` reads a saved JSON array of at most 1,000
+rows and 16 MiB, either directly or under the `issues` key. Supply a unique `id`, a `priority` from P0 to P4 and a
+`labels` array per row. This mode makes no board or model calls. Counts cover
+only the supplied sample. Missing repository labels include explicit
+`no-repo` exemptions. The unclassified count excludes exemptions and conflicts,
+and urgent means P0 or P1. Review the reported conflict IDs for malformed
+or multiple repository labels or a repository alongside `no-repo`.
+
 ## Replacing work-item text
 
 `st work item update ITEM --notes-file FILE` fills empty notes or verifies an
@@ -24,8 +56,9 @@ Guarded Seeds failures emit JSON on stderr with exit 4 (conflict) or 8
 (indeterminate); bearer strings remain redacted. The option refuses every
 non-update verb before it can write.
 Independent fields still share one item revision: explicitly
-reread and rebase even when another writer changed a different field. Other
-backends refuse `--if-revision` rather than silently dropping the guard.
+reread and rebase even when another writer changed a different field.
+The files backend also checks revisions under the item lock. Other backends
+refuse `--if-revision`.
 
 The command writes once and verifies the exact new text. A timeout or failed
 read-back can follow a committed write: inspect the item before deciding on any
@@ -64,6 +97,12 @@ SUBMIT timeouts and READBACK failures preserve UNKNOWN. Verified operations
 report COMMITTED, including already satisfied state; this does not promise a
 new transaction. Dry runs have NOT_APPLICABLE mutation outcome. The operation
 ID correlates diagnostics and does not replace native idempotence or CAS.
+
+For `update --assignee ''`, an exact readback of either an empty string or null
+verifies the cleared owner. An omitted native assignee field leaves the outcome
+UNKNOWN. Other fields retain exact comparison. A nonempty
+owner, failed submission or unreadable readback remains unproven; the command
+never resubmits automatically.
 
 Known SDK exit codes and categories survive wrapping. HTTP auth, policy and
 timeout responses, missing input, malformed JSON, conflicts and indeterminate
@@ -143,8 +182,8 @@ The verdict does not release an item, rewrite priorities, or clear its gate.
 ## Quiet CI and installation waits
 
 Keep a CI wait `in_progress` and record one exact event in the item's notes:
-`resume_when: ci-terminal:github/example/project@<full commit SHA>` (Forgejo
-uses `forgejo`), or `resume_when: installed:bobbin>=0.1.0`. This is an active
+`resume_when: ci-terminal:github/example/project@<full commit SHA>` (see the [adapter selectors](migration/provider-neutral-config.md#adapter-identifiers)
+for other forges), or `resume_when: installed:bobbin>=0.1.0`. This is an active
 wait with no defer date. Both the stop hook and the idle-haul sweep suppress
 repeat delivery while the event is pending or its observation is UNKNOWN.
 Terminal CI wakes the owner even when it failed or was cancelled; it does not

@@ -24,7 +24,13 @@ permissions:
 jobs:
   release-please:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Serialize updates; queued release PRs also lock their head branch, so the
+    # read below avoids updates until the queue has merged or removed the PR.
+    concurrency:
+      group: release-please-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions:
       contents: write
       issues: write
@@ -33,8 +39,38 @@ jobs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      - name: Check release PR merge queue
+        id: release_queue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          queued=false
+          if state=$(gh api graphql \
+            -f owner="${GITHUB_REPOSITORY%/*}" \
+            -f name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(first: 100, states: OPEN, baseRefName: "main",
+                  headRefName: "release-please--branches--main--components--shantytown") {
+                  nodes { isInMergeQueue }
+                }
+              }
+            }' --jq 'any(.data.repository.pullRequests.nodes[]; .isInMergeQueue == true)'); then
+            if [[ "$state" == true ]]; then
+              queued=true
+              echo "::notice title=Release Please skipped::The release PR is in the merge queue; its head branch is locked. Release Please will resume after it leaves the queue."
+            fi
+          else
+            # An unknown queue state must not suppress the existing release path.
+            echo "::warning title=Release queue read failed::Running Release Please with its existing behavior."
+          fi
+          echo "queued=$queued" >> "$GITHUB_OUTPUT"
+
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
+        if: steps.release_queue.outputs.queued != 'true'
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
@@ -52,6 +88,7 @@ jobs:
     # Keep this aligned with the labels advertised by the fleet runner.  There
     # is no GitHub-hosted ubuntu-latest runner on the self-hosted Forgejo lane.
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -157,6 +194,7 @@ jobs:
   pypi-backfill:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -217,6 +255,7 @@ jobs:
       ${{ always() && !cancelled() && vars.PYPI_PUBLISHER_REGISTERED != 'true' &&
           (needs.release.result == 'success' || needs.pypi-backfill.result == 'success') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     permissions: {}
     steps:
       - name: Skip PyPI until the Trusted Publisher is registered
@@ -229,6 +268,7 @@ jobs:
       ${{ always() && !cancelled() && vars.PYPI_PUBLISHER_REGISTERED == 'true' &&
           (needs.release.result == 'success' || needs.pypi-backfill.result == 'success') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     environment:
       name: pypi
       url: https://pypi.org/project/shantytown/
@@ -244,24 +284,8 @@ jobs:
       - name: Publish to PyPI through the registered Trusted Publisher
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
 
-  repository-pendant:
-    name: Verify repository pendant
-    needs: [release, release-please]
-    if: ${{ always() && needs.release.result == 'success' }}
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || needs.release-please.outputs.tag_name }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-          fetch-depth: 0
-      - name: Verify the bounded public pointer corpus
-        run: python3 scripts/verify-repository-share.py "$RELEASE_TAG" "$(git rev-parse HEAD)"
+  # Pendant verification starts from the trusted publisher's completion event,
+  # in repository-pendant.yml. Serial production can outlast this release run.
 
   # Tell scbrown/homebrew-tap that a release was published, so it regenerates
   # formulas now instead of at its next hourly reconciliation (aegis-em2). The

@@ -34,7 +34,9 @@ def scope(notes):
     return tuple(field(notes, k) for k in ('repo', 'epic'))
 
 
-def validate_gate(item, target, reason, sattler_reason='', authority=''):
+def validate_gate(item, target, reason, sattler_reason='', authority='', administrator=None):
+    """`administrator` is the administrator card's name, or a callable that
+    resolves it only when needed (it may raise AmbiguousRole); None refuses."""
     if not reason.strip() or '\n' in reason.strip() or '\r' in reason.strip():
         raise ValueError('closed gate requires --dependency-reason: one-line technical dependency; queue order is not a gate')
     if item.id == target.id:
@@ -44,7 +46,8 @@ def validate_gate(item, target, reason, sattler_reason='', authority=''):
         raise ValueError('gate priorities are UNKNOWN; set both before deferring')
     notes = item.notes or ''
     if (steve_ask(notes) or field(notes, 'steve_quote')) and target.priority > item.priority:
-        if authority != 'sattler' or not sattler_reason.strip() or '\n' in sattler_reason.strip():
+        admin = administrator() if callable(administrator) else administrator
+        if not admin or authority != admin or not sattler_reason.strip() or '\n' in sattler_reason.strip():
             raise ValueError('Steve ask behind lower priority requires Sattler --sattler-reason before inheritance')
     # A dependency may wait on an exclusive operation without editing its
     # admitted item. Such a write invalidates existing BEGIN/CAS custody.
@@ -66,9 +69,14 @@ def validate_gate(item, target, reason, sattler_reason='', authority=''):
 
 class Backstop:
     """Delivery-aware, bounded chain observation. No release or item writes."""
-    def __init__(self, root, now, deliver, log=lambda text: None):
+    def __init__(self, root, now, deliver, log=lambda text: None, *, administrator=None, human_proxy=None):
+        # Recipients come from the caller (aegis-oo2): the administrator card's
+        # name and the configured human proxy for the second hop, each a value
+        # or a callable resolved on first use. No administrator refuses the pass
+        # before any ledger write; no proxy skips only that hop.
         self.path = Path(root) / 'notify' / 'gate-backstop.json'
         self.now, self.deliver, self.log = now, deliver, log
+        self._recipients = {'administrator': administrator, 'human_proxy': human_proxy}
         try:
             self.state = json.loads(self.path.read_text())
             if not isinstance(self.state, dict):
@@ -76,6 +84,23 @@ class Backstop:
         except FileNotFoundError:
             self.state = {}
         # Corrupt state must not turn into an empty dedup ledger and replay wakes.
+
+    def _recipient(self, which):
+        value = self._recipients[which]
+        if callable(value):
+            value = self._recipients[which] = value()
+        return value
+
+    @property
+    def administrator(self):
+        name = self._recipient('administrator')
+        if not name:
+            raise LookupError('gate-backstop administrator UNKNOWN; no card holds the role')
+        return name
+
+    @property
+    def human_proxy(self):
+        return self._recipient('human_proxy')
 
     def run(self, rows, lookup, lookup_many=None):
         cache = {r['id']: r for r in rows if isinstance(r, dict) and r.get('id')}
@@ -154,7 +179,7 @@ class Backstop:
             verdict_at = (parse_stamp(raw_verdict_at) if raw_verdict_at and re.fullmatch(
                 r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z', raw_verdict_at) else None)
             cooling = bool(field(notes, 'gate_verdict') and
-                           field(notes, 'gate_verdict_by') == 'sattler' and
+                           field(notes, 'gate_verdict_by') == self.administrator and
                            verdict_at is not None and
                            timedelta(0) <= self.now - verdict_at < timedelta(hours=24))
             blocked = row.get('status') in ('deferred', 'blocked') or bool(row.get('defer_until')) or any(
@@ -216,7 +241,7 @@ class Backstop:
                                   or 'cycle' in reason for reason in reasons)
                     prefix = 'STALL ' if stalled else 'GATE SCOPE '
                     if not entry['delivered'] and not cooling:
-                        queue('sattler', prefix + ' -> '.join(chain) + ': ' + '; '.join(dict.fromkeys(reasons)),
+                        queue(self.administrator, prefix + ' -> '.join(chain) + ': ' + '; '.join(dict.fromkeys(reasons)),
                               entry, 'delivered', True, row['id'])
                     active[key] = entry
             ask = steve_ask(notes)
@@ -233,16 +258,18 @@ class Backstop:
                 entry = {'root':row['id'], 'stage':stage}
                 if not cooling:
                     if stage == 0:
-                        queue('sattler', message, entry, 'stage', 1, row['id'])
-                    elif stage == 1:
-                        queue('hammond', message + '; prior Sattler delivery verified',
+                        queue(self.administrator, message, entry, 'stage', 1, row['id'])
+                    # The administrator is resolved before the second hop too, so
+                    # a removed or duplicated holder refuses it (aegis-oo2).
+                    elif stage == 1 and self.administrator and self.human_proxy:
+                        queue(self.human_proxy, message + '; prior administrator delivery verified',
                               entry, 'stage', 2, row['id'])
                 active[key] = entry
             elif field(notes,'steve_quote') and not ask:
                 key = 'ask-unknown:' + row['id']
                 entry = {'root':row['id'], 'delivered':self.state.get(key, {}).get('delivered',False)}
                 if not entry['delivered'] and not cooling:
-                    queue('sattler', f"STEVE ASK PROVENANCE UNKNOWN {row['id']}: original quote/time/source required; age is UNKNOWN",
+                    queue(self.administrator, f"STEVE ASK PROVENANCE UNKNOWN {row['id']}: original quote/time/source required; age is UNKNOWN",
                           entry, 'delivered', True, row['id'])
                 active[key] = entry
         for recipient, group in pending.items():

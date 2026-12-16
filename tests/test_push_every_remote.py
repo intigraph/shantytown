@@ -668,7 +668,10 @@ def test_explicit_empty_source_with_detached_tree_never_publishes_stale_canonica
     assert _sha(wt, 'HEAD') != canonical
 
 
+@pytest.mark.timeout(180)
 def test_default_timeout_allows_real_slow_hook(two_remotes):
+    # Two peers each run the 61-second hook: the default 120-second test
+    # deadline would kill this positive control before the second push ends.
     repo, wt, origin, forge = two_remotes
     _commit(wt, "slow-hook-feature")
     hooks = Path(_git(wt, "rev-parse", "--git-path", "hooks"))

@@ -1,0 +1,36 @@
+@prefix a: <http://aegis.gastown.local/ontology/> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+
+a:CrewLane a rdfs:Class ;
+    rdfs:label "Crew lane" ;
+    rdfs:comment "A crew execution lane owning workstreams; distinct from queue position, harness capacity lanes and trait axes." .
+a:laneLead a rdf:Property ; rdfs:domain a:CrewLane .
+a:laneSelectorLabel a rdf:Property ; rdfs:domain a:CrewLane .
+a:laneEpic a rdf:Property ; rdfs:domain a:CrewLane .
+a:priorityBand a rdf:Property ; rdfs:domain a:CrewLane .
+a:minCapacityShare a rdf:Property ; rdfs:domain a:CrewLane .
+a:laneExecutor a rdf:Property ; rdfs:domain a:CrewLane .
+a:unattendedAfterHours a rdf:Property ; rdfs:domain a:CrewLane .
+
+# Core-only: Quipu refuses SHACL-SPARQL at registry load. Selector uniqueness
+# holds by identity (the lane IRI is minted from its selector) and the share cap
+# is enforced by the one serialized writer, shantytown.crew_lanes.write, over the
+# whole prospective lane set. Consumers re-check both (crew_lanes.read_lanes).
+a:CrewLaneShape a sh:NodeShape ;
+    rdfs:comment "Core-only. Write lanes only through shantytown.crew_lanes.write, which validates the whole prospective lane set (unique selectors by identity, minimum capacity shares summing to at most one). Consumers re-check both and treat a violation as UNKNOWN." ;
+    sh:targetClass a:CrewLane ;
+    sh:nodeKind sh:IRI ;
+    sh:pattern "^http://aegis\\.gastown\\.local/ontology/crew-lane-[a-z0-9][a-z0-9-]*$" ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ; ] ;
+    sh:property [ sh:path a:laneLead ; sh:class a:CrewMember ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] ;
+    sh:property [ sh:path a:laneSelectorLabel ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^lane:[a-z0-9][a-z0-9-]*$" ; ] ;
+    sh:property [ sh:path a:laneEpic ; sh:class a:WorkItem ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] ;
+    sh:property [ sh:path a:priorityBand ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "milestone" "normal" "never-starved" ) ; ] ;
+    sh:property [ sh:path a:minCapacityShare ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:decimal ; sh:minInclusive 0 ; sh:maxInclusive 1 ; ] ;
+    sh:property [ sh:path a:laneExecutor ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "ephemeral-codex" "crew" ) ; ] ;
+    sh:property [ sh:path a:unattendedAfterHours ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ; sh:minInclusive 1 ; ] ;
+    sh:property [ sh:path prov:wasDerivedFrom ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] .

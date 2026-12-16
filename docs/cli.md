@@ -43,6 +43,8 @@ st attach --no-start          attach only if already running; never create a ses
 st work                       the item and the board
   item <show|update|comment|close> <id>
                               exact-ID operations on the configured work tracker
+  recheck <item> unblocked    remove lapsed gates and verify the item reopened
+  recheck <item> still-blocked --who <party> --reason <condition> --recheck-at <future RFC3339>
   repool <item>               hand an item back to the pool: status -> open AND
                               assignee cleared, one verified write. Clearing the
                               assignee alone leaves it in_progress — off `bd ready`,
@@ -56,12 +58,14 @@ st work                       the item and the board
   cost [bead] [--sync]        parser-owned cost reads and closed-bead/metric publication
   triage [item ...]             preview Jev board suggestions; --publish comments only
   dream [--run]               inspect or run one bounded spare-capacity reflection cycle
-  jobs [new|list|check|run|history]
+  jobs [new|declare|list|check|run|history]
                               jobs declared in Quipu ([jobs] graph); `new` writes one
-                              (--weekly DAY HH:MM | --every), Chaski fires it. Cron and
+                              (--weekly DAY HH:MM | --every), Chaski fires it; `declare`
+                              writes one Chaski ScheduledJob node (enabled false) and
+                              prints the job_digest to pin. Cron and
                               interval job files are refused; other <root>/jobs/*.toml
                               files are deprecated; see docs/jobs.md
-  directive [list|mark|dismiss|track|flush]
+  directive [list|mark|dismiss|track|flush|reclassify]
                               operator messages st captured verbatim; mark/track confirm a Directive
   grant [show|assign|clear|stats|replay]
                               unsigned observe-only job grants; see grants.md
@@ -70,7 +74,7 @@ st agent                      one agent
   spawn --pool <status|size N|config|pause|drain|resume>
                               see and manage the ephemeral pool: runtime size, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
-  spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N]
+  spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead:
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
@@ -80,6 +84,7 @@ st agent                      one agent
                               only --checkout is given): it would get no source worktree, and
                               nothing is queued or launched. --list · --stop NAME|TICKET · --retry NAME
                               · --report (by the agent) · --reap (tend) · --drain
+                              · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
                               · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
@@ -109,6 +114,9 @@ st agent                      one agent
   memory <agent> <capabilities|inspect|read|query|export|commit|deliver|stage|sync>
                               explicit versioned memory transport; no native root replacement
   history <agent>             captured transcripts, and whether the source survives
+  failure <agent>             a StopFailure hold and its record. --clear --reason TEXT
+                              retires it with a receipt (administrator or operator,
+                              never the held agent); delivery resumes next tend pass.
   remote {list|pair <agent>}  discover existing Codex servers or request a manual pairing code
   stats [agent] [--files]     files/skills plus provider tokens and cache dimensions
   stats --graph               graph-context adoption: what share of dispatches carried a
@@ -127,7 +135,11 @@ st fleet                      the whole crew
                               SURVIVAL band — which agents a usage throttle spares.
   init                        scaffold a NEW deployment (wizard): store, cards, hooks, config
   hold gaming [--clear|--status]
-                              hold local launches during a gaming session
+                              defer heavy builds during gaming by default;
+                              --launch-status / --builds-status split the exit code
+  halt [--set --reason R [--until T] [--resume-below P]|--clear|--status]
+                              fleet halt: no feeds, stop-hook wakes or ephemeral launches
+                              until T, until usage < P, or --clear; [halt] at = auto-enter
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -136,16 +148,26 @@ st repo                       a shared project repo
   worktree <repo> [agent]     provision an agent's isolated worktree off a SHARED project repo
   push <repo> [agent] --branch <destination>  push wt/<agent> to EVERY remote; requires explicit destination
   context <query>             what code should I be looking at? (bobbin)
-  pr <owner/repo> --bead <id>  complete overlap inventory; --create records decisions then creates
+  pr <owner/repo> --bead <id>  advisory overlap inventory; --create opens ready unless --draft
 st ops                        the installation
+  hygiene [paths ...] [--roots] [--json]  inspect repository coverage and unpushed work
   doctor [--install]          what's installed, stale, missing (out-of-box)
   provision [agent]           register Quipu tooling for local crew without launching
     --instruction-report     compare composed graph instructions and tooling bytes without provisioning
   subscribe                   watch quipu entity events; route governed workflows to the admin
   hooks <register|list|check> keep tools' registered hook bundles rendered, and check they are
   help <topic>                rationale pages: handoff/cycle, haul, inbox
-st <launch cmd> --despite-hold  launch THROUGH a gaming hold, for that one command
+st <launch cmd> --despite-hold  launch THROUGH a full gaming hold, for that one command
 ```
+
+PR event draining discovers CI triage from `filter=latest` check runs for the
+current head. Only completed `failure`, `timed_out` or `action_required` checks
+recruit CI repair; cancelled and pending reruns do not. Commit status failures
+also remain eligible. A CI triage launch is attempted once per repository, PR,
+head and failing check set, including a refused or failed launch. A new head or
+changed failing set is eligible again. Old `ci-red` triage events in the stream
+cannot override the current check state. Age and conflict triage keep their
+separate discovery rules.
 
 Cycling leaves the existing clone and worktrees on disk. Clean unpublished
 commits are reported without blocking when the push authority guard refuses
@@ -192,11 +214,18 @@ context_threshold_pct = 60
 
 [session_budget.context_by_agent.alice]
 context_window = 200000
+
+# Capacity of the model a harness runs, for every card on that harness,
+# including ephemeral agents. Agent and role declarations still win.
+[session_budget.context_by_harness.codex]
+context_window = 258400
 ```
 
 Declare the actual deployment window; transcript model names can omit window
 variants. Role and agent overrides inherit global settings; an agent override takes
-precedence over its role. Use agent declarations for mixed-model crews. Without an explicit window, Codex uses the server-provided `model_context_window`
+precedence over its role. Use harness windows for mixed-harness crews and agent
+declarations for exceptions. An explicit fleet window would otherwise also apply
+to harnesses whose transcripts report their own capacity. Without an explicit window, Codex uses the server-provided `model_context_window`
 from the same usage record. Claude needs a declaration; missing capacity reports
 UNKNOWN. Enabling any context setting enables coverage for the whole crew:
 otherwise undeclared agents use a 50% threshold with no assumed capacity. A
@@ -240,17 +269,38 @@ that cycle or latch a work ceiling. Finish critical work before checkpointing.
 Before ending the turn for a cycle, stop or await only your own running background
 tasks. Claude agents use `TaskStop` for their running tasks; Codex agents inspect
 with `/ps`, then stop or await their running processes. A remaining background
-shell prevents the cycle from reaching its idle boundary. The self-cycle waiter
-logs the observed shell count when it changes and still waits safely; it never
-stops those tasks itself. After the tasks exit, the next idle poll can serve the
-existing request. While a fresh, unrefused self-cycle request is pending,
-Stop advice and self-feed stay silent so the pane can reach idle. Refused requests are terminal: tend archives the request and refusal in
+shell is reported rather than stopped. For automatic in-place cycles, known
+shells wait one quiet observation; unknown Codex shell ownership waits two.
+The next quiet pass may perform a soft clear, preserving the process and its
+tasks. This grace cannot authorize a process replacement, runtime update,
+busy pane, typed input or stopped agent. The resume brief records the shell
+observation, including UNKNOWN when no shell list is available. Optional bundle
+custody failures are warnings in that brief; dirty and reachable unpushed work
+still refuse under the normal Git guard. While a fresh, unrefused request is pending,
+Stop advice and self-feed stay silent so the pane can reach idle. A timeout,
+transport failure or indeterminate preflight is recorded as `unknown`; the
+original request stays pending for the next natural tend tick. The detached
+waiter returns rather than retrying an unknown preflight in a loop. No new
+retry map is created. Genuine refusals (including policy/governor refusals)
+are recorded as `refused` and remain terminal: tend archives the request in
 `notify/cycle-refusals.jsonl`, then withdraws it within one tick. The separate
 `notify/cycle-refusal-outbox.json` retains worker notification evidence until
 the pane accepts the refusal reason, blocking paths, and instructions to fix
 the cause and submit a new request. Failed delivery retries next tick without
 keeping the agent cycle-blocked. A new cycle requires a new request. Stale
 requests resume normal advice; automatic requests do not silence it.
+Refusal notices include exact inspection and push commands. The outbox path
+that tend calls throttles repeated same-reason deliveries to thirty minutes.
+A throttled event stays in that outbox until delivered; failed delivery still
+retries on the next tick. Delivery never re-schedules a terminal cycle.
+
+Automatic tend/haul selection, resumes, reassignment and deferral release skip
+frozen items, even after their defer time passes, and report `held: <label>`
+with a held-item count in the census. In `shantytown.toml`, `[haul]`
+`frozen_labels` defaults to `["hold", "ceremony", "revision-pinned"]` and
+`frozen_label_prefixes` defaults to `["hold:", "ceremony:", "revision-pinned:"]`.
+Either list can be replaced to declare deployment-specific labels or prefixes;
+matching is case-sensitive. `[haul] frozen_items = ["project-123"]` (default `[]`) also freezes exact item IDs without item writes; IDs start with an ASCII letter or digit and contain only ASCII letters, digits, `_`, `.`, or `-`, and unknown IDs are allowed. Frozen items retain their status, owner and revision.
 
 Each tend tick retries wakes for idle, live crew with admitted ready plate work,
 excluding ephemeral jobs and respecting feed holds and budget/input gates.
@@ -261,6 +311,28 @@ retains the episode and count idle for more than 15 minutes. The duty metrics
 exporter publishes `shantytown_crew_idle_ready_over_15m` and its observation
 timestamp; continuously idle ready work also pages after 45 minutes (the 15
 minute threshold plus 30 minutes). Busy observations reset the episode.
+A Codex serve without a matching turn-start receipt after 30 seconds becomes
+`START_UNACKNOWLEDGED`. On the next tend tick, if that crew pane remains idle
+with the same admitted work, tend re-serves that item through the normal input
+and budget gates. Each failed serve gets at most one linked retry; a failed
+retry starts its own recovery. The audit's `retry_of` links re-served input,
+still-unacknowledged receipts, and turn-start receipts to the original serve.
+Two consecutive unacknowledged serves (the alerter's default threshold) page
+the administrator once with worker, failure count, first failure time, and the
+latest item and serve ID; failed pages retry. Pages never list all serve IDs.
+Stopped workers are excluded from reconciliation, recovery, and the failure
+metric. Relaunching a worker resets its recovery window using the launch stamp.
+Items confirmed closed or assigned elsewhere are excluded from recovery and
+paging. Unavailable item reads retain failures and the page labels an affected
+item `UNREADABLE`; tracker outages must not silently suppress the alert. Item
+state is read once per distinct item per tend tick for workers with failures.
+A matching turn start, including a late start, clears the recovery episode and
+re-arms paging. Recovery and receipt reconciliation apply only to Codex crew;
+other harnesses have no matching turn receipt source. Ephemeral jobs are excluded.
+Retries of ready items still pass through the normal claim gate; only confirmed
+owned active work skips a new claim. The duty exporter
+publishes `st_feed_start_unacknowledged_total{worker}` alongside the existing
+`shantytown_crew_idle_ready_over_15m` gauge.
 This does not relax the waiter's busy-pane or background-task checks.
 The detached waiter uses an interpreter verified by the installed-hook resolver
 and starts from `/`, so a repository directory named `shantytown` in the caller's
@@ -353,6 +425,21 @@ share one candidate observation, and capacity reuses the same render. Missing,
 unknown-only or nonplain-only statuses keep assignments and capacity UNKNOWN;
 a failed read never means an empty roster.
 
+The ten-item plate cap counts actionable assignments. Explicit `parked:*`,
+`blocked:external` and `waiting-on:human` waits, and items with a known open
+blocking dependency held elsewhere, do not consume a slot. `st crew` still
+lists their IDs as `waiting` (`plate_waiting` in JSON). An unreadable dependency
+never proves spare capacity; work blocked on another item held by the same
+owner still counts. Seeds batches external-blocker evidence for the roster,
+while assignment admission reads it fresh rather than reusing a display.
+Native `sd blockers gate` waits also free a slot when their bounded version-1
+ledger proves a future gate. Dates lapse at midnight UTC. Lapsed gates count
+again even if Seeds retains `blocked` status. Malformed or unsupported ledgers
+keep their slots. Mixed external declarations conservatively count until
+their additional edge evidence can be validated.
+Wait labels and dependency ownership are board-writer assertions; capacity
+admission relies on their accuracy.
+
 Seeds owner projections can retain a bounded successful candidate observation
 across unrelated transactions. The scoped change feed must certify its original
 watermark before a result is returned. Selected field changes reload those fields;
@@ -377,7 +464,9 @@ panes reserve space for the work instead of retaining every metadata column.
 reused while scrolling; only the refresh interval queries the tracker again.
 `--once` and redirected output remain plain text without keyboard handling.
 
-The `st crew` tree column uses cached remote refs by default. `+N` counts
+The `st crew` tree column uses cached remote refs by default. Landing checks batch exact commit deltas
+into bounded Git reads so large unpublished histories do not start one process
+per commit. `+N` counts
 commits absent from those locally known refs; it does not prove nobody else
 has them. Old or unknown-age refs, a failed fetch, or an unreachable remote
 produce `?` and qualify cached ahead counts as possibly already pushed.
@@ -404,6 +493,26 @@ Codex input already includes its cached subset. This makes
 `cache_read / usage_in` a provider-independent prompt-cache hit rate. The fields
 are omitted—not zeroed—when every matching transcript is unknown.
 
+`st agent stats --task-order [agent]` reports recorded task ordering. Ephemeral
+jobs read a controller-owned JSON projection instead of opening SQLite's live
+WAL. Trusted capture hooks publish only after commit; the projection contains
+one current job task/session and launch generation, at most 1,024 event rows and
+64 KiB. Source queries have a 250 ms progress deadline. Publication is atomic;
+duplicate cuts never renew their timestamp. Each job retains one generation
+file, removed on teardown. Missing, stale (over five seconds), future-dated
+(over one second), malformed or mismatched evidence returns `UNKNOWN`.
+
+The projection exposes the recorded verdicts **as of its source cut**. Its digest
+identifies those rows, not live-store equality or authenticity. Without an
+independently confirmed latest-hook cut, top-level status and freshness remain
+`UNKNOWN`, even when a recorded context passed. Environment session identity
+selects a report; it does not authenticate a caller. Job projections are always
+informational (`use_for_gates=false`); authoritative closure requires controller
+evidence. No sandbox write permission or privileged refresh operation is added.
+A capture/publication failure invalidates the old projection where possible;
+otherwise its five-second expiry applies. Rollback removes projection selection
+and publication, retaining the ordinary unreadable-store `UNKNOWN` fallback.
+
 `st agent stats --queue-order --since 24` reports queue refusal and override
 counts from complete records in the newest 8 MiB of the retained local feed
 audit, filtered by the requested hours and optional agent. Its `coverage` names
@@ -415,7 +524,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty. Eight verbs at the top level and forty-two grouped commands under five groups
+Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -445,7 +554,10 @@ trust rewrites preserve the fingerprint while the notify remains unchanged.
 The twenty-sixth is **dream**: the inspect/preview/manual-run surface for bounded
 background reflection. Cycles require explicit admission; `tend` never creates
 them because an interval elapsed. Status shows the last cycle, rotation and
-capacity policy without running supervision.
+capacity policy without running supervision. With lead Stop cycles enabled,
+`st fleet tend` shows each participating lead's latest result. The owning lead
+can file a reviewed batch with `st work dream --file-proposals CYCLE FILE`.
+See [Dream](dream.md) for the JSON format and admission rules.
 
 The twenty-seventh is **defer**: the tracker already knew how to hide work, but bare
 deferral did not require the deferrer to state whether the blocker was a bead, human,
@@ -465,16 +577,34 @@ deferral and removes old blocker-kind labels. The dependency controls readiness.
 A date-only bead request refuses before writing; no unchecked `blocked:bead`
 label is added. Dry runs validate the gate without writing either item or edge.
 
+On Seeds 0.39, `st work defer ITEM external` writes a native `sd blockers gate`.
+The caller owns the recheck, falling back to the assignee when the caller is
+unavailable. Supply a future `--until` or a date marker to set the recheck.
+For an event without a deadline, Seeds supplies its seven-day gate lifetime.
+The command verifies the active gate and `blocked` status. A recheck is a
+reminder to assess the condition again, not evidence that the event happened.
+
+Re-deferring the same request leaves its gate intact. To change a gate, the
+command checks for a single gate created by this path, stages the new notes,
+checks the gate again, then clears and replaces it. These are separate writes.
+If interrupted, inspect the item's notes and `sd show ITEM --json` gate list
+before retrying. Multiple or unrelated active gates require separate resolution.
+
 CI, review and merge waits stay `in_progress`, including P0 and milestone work.
 Record the exact head/run/review wake on the item. `st work defer` refuses both
 `ci-terminal:`/`pr-merged:` conditions and explicit CI/review/merge waits before
 any write, even with a 24-hour backstop, `--window` or `--dry-run`. Historical
 CI/PR deferrals remain readable; this does not manufacture green CI or release
 any existing gate. Record real technical prerequisites as dependency edges;
-external non-CI gates name their event with `blocked:external`.
+external non-CI gates name their event with `st work defer ITEM external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
+For a natural host receipt, use a dated reassessment window: `--window --until
+<UTC time>` with reason `Review checkpoint for next natural Mac reconcile receipt`.
+This wakes owner reassessment; it does not assert that the receipt arrived.
+CI or merge references, pending/waiting/blocked prose, and CI/review/merge
+dependency reasons still refuse the checkpoint.
 Capacity holds do not authorize a date defer or repooling; retain the hold and
 ask the lead for ready work.
 
@@ -487,7 +617,7 @@ and parked labels, future deadlines and other open dependencies
 continue to hold the item. The scheduled sweep reads the complete item and its
 condition again before reopening it.
 
-A `blocked:external` hold can be satisfied by an unambiguous `closed:`,
+A legacy `blocked:external` hold can be satisfied by an unambiguous `closed:`,
 `release:` or `installed:` condition only when its evaluator returns a definite
 MET. An unmet condition, an UNKNOWN read, additional prose or a human/access
 hold keeps the item deferred. A `date:` review never grants that permission.
@@ -515,9 +645,9 @@ reassigns an item or resumes a stopped runtime.
 Historical forge deferrals retain two registered generic readers. New CI/merge
 waits stay in progress; `st work defer` refuses these kinds:
 
-- `resume_when: pr-merged:<github|forgejo>/<owner>/<repo>#<number>` wakes on an
+- `resume_when: pr-merged:<forge-adapter>/<owner>/<repo>#<number>` wakes on an
   observed merge of that exact PR. Closing an unmerged PR does not satisfy it.
-- `resume_when: ci-terminal:<github|forgejo>/<owner>/<repo>@<full-sha>` wakes when
+- `resume_when: ci-terminal:<forge-adapter>/<owner>/<repo>@<full-sha>` wakes when
   the observed workflows, checks and statuses for that exact commit are terminal,
   including failure or cancellation. This is a prompt to inspect CI, never a
   green result, review receipt or permission to merge.
@@ -537,8 +667,8 @@ still count. A complete workflow inventory with an active run proves the wait
 is unmet without fetching statuses or checks; terminal CI still requires all
 those inventories. Commit statuses paginate within the same request budget,
 and repeated or capped pages remain UNKNOWN. GitHub uses the existing
-`gh` credential lookup. Forgejo uses the deployment's configured
-`SHANTY_FORGEJO_URL`/`FORGEJO_URL` and existing token configuration. The legacy
+`gh` credential lookup. The self-hosted forge adapter uses the deployment's configured
+`SHANTY_FORGE_URL` and existing token configuration. The legacy
 per-item `event:` producer registry and ASK visibility rules remain unchanged.
 
 Controller waits use `resume_when: ruling:<item>` or
@@ -678,6 +808,28 @@ evaluated by the tend pass, so it inherits the root, the journal and the crash
 isolation. It is a command and not a tend flag for dream's reason: "what runs,
 when, and did it work" has to be readable without running supervision.
 
+The fifty-fourth is **failure**: the reviewed end of a StopFailure hold. A
+safeguard-blocked record suppresses every wake, escalation and tend delivery to
+the held agent until someone reviews it, and the reviewer is the administrator.
+When the administrator itself was held, nothing could clear the record but a
+hand `mv`, and its stop events and alerts went silent for 33 hours. `st agent
+failure <agent>` shows the record; `--clear --reason TEXT` moves it to
+`stop-failures.retired/` with a receipt inside it and a line in
+`receipts.jsonl`. The administrator or the operator may clear a hold; the held
+agent and ephemeral jobs may not. Three more rules close the same silence:
+
+- `st fleet tend` pages the operator (a durable inbox message to
+  `SHANTY_OPERATOR`, else the first `[inbox] operators` name) on the first pass
+  that sees the administrator held, and about any other agent held for 30
+  minutes. It re-pages every 30 minutes until the hold ends. With no operator
+  declared, the pass says the page is UNKNOWN on stderr.
+- A fresh conversation in the held launch (a new `session_id` on a clean Stop,
+  as after `/clear`) or three clean Stops downgrade the hold to the alert
+  `safeguard-recovered`. An alert holds no delivery, and the next stop event
+  carries the note. The record stays until someone clears it.
+- The safeguard sweep is mandatory in every tend pass, so the sweep budget
+  cannot defer a page.
+
 The binary is **`st`**, not `shanty`: `shanty` is Stiwi's own tmux command and ours would shadow it
 on PATH. This doc said `shanty` in all 29 of its examples long after the entry point was `st`, so
 every command a reader copied out of here was uninvokable — the same defect as a wrong count, in the
@@ -756,6 +908,13 @@ $ st inbox --count
 2
 ```
 
+Full `st anchor` publishes the resolved item to `crew/<agent>/plate.json` with
+`source="anchor"`; successful `st go` publishes `source="dispatch"`, and job
+spawn publishes `source="spawn"`. Each includes the seed `revision` and `tx`
+from its existing snapshot, or null when unknown, without another tracker read.
+Plate writes are fail-silent and do not affect command output or exit status.
+Legacy plates without provenance remain readable.
+
 The contract, because a program depends on it:
 
 - **One value on stdout, and nothing else** — no banner, no label, no colour, no trailing prose.
@@ -790,8 +949,40 @@ The contract, because a program depends on it:
   Retry-After expires (`quipu_busy`). The header has no effect until the server enables
   `read_admission_wait_ms`.
 
+The same background context sets `SEEDS_PRIORITY=background` for `sd` read
+children, including store proofs and message/comment listings. Mutation children
+have this variable removed even when inherited. Protected ephemeral jobs declare
+it in their launch environment; Seeds applies it only to reads, with bounded
+backoff and UNKNOWN on exhaustion. Interactive crew sessions keep their default
+priority; no setting is added to crew panes or shell profiles.
+
 ## What's deliberately absent
 
+- With the native message store, listing and internal unread checks share a local
+  snapshot keyed by server, graph, recipient, legacy-read setting and the store's
+  watermark. Each list first reads a fresh watermark; an unchanged snapshot costs
+  exactly one remote request when legacy reads are disabled, independent of message
+  count. With legacy reads enabled, page listings retain a separate counted, bounded
+  legacy read so large legacy queues do not exceed the metadata budget. Counts
+  likewise use the bounded legacy counter plus the cached native message count. Snapshots
+  expire after 60 seconds so time-based message expiry is revisited even without a write.
+  A miss retains the existing SDK reads and adds a before/after watermark fence;
+  it is not yet a bounded two-request view. An unreadable watermark disables
+  reuse and performs the original full read without publishing a snapshot.
+  HTTP/quota refusals and moving reads retain UNKNOWN; a failed full read
+  remains UNKNOWN and never becomes a cached empty inbox.
+  Stop and haul commands share one observation per recipient across their inbox
+  consumers, including failures. Local writes invalidate that command observation.
+  The counting test models two consumers at 60 stops/hour: previously 120 inbox
+  observations/hour, now 60 watermark requests/hour on unchanged snapshots.
+  This is a synthetic rate, not a production measurement. Durable sends retain
+  their single SDK send; named acknowledgments retain exact ownership reads plus
+  the SDK mark-read call. Their internal server call budgets are unchanged.
+  The status-bar `--count` TTL cache remains separate.
+- Codex haul continuation backoff is keyed by anchor and item revision. During
+  backoff, a lightweight revision probe replaces full active-item hydration.
+  A revision change resets the delay; missing or unreadable revision evidence
+  falls through to the normal read. Session ceilings still take precedence.
 - **`st inbox` is thin, not a bus.** The default send is still one line — a tmux send-keys to an
   agent's pane. `-d/--durable` adds a *store*, and only a store: the inbox is three methods
   (deliver / unread / mark_read), with no queue, no threads, no routing, no retry, and no delivery
@@ -817,3 +1008,69 @@ The contract, because a program depends on it:
 
 Code 2 exists because of a specific bug we shipped: a check that couldn't reach its target reported
 CLEAR. **"I could not look" must never render as "fine."**
+
+Forgejo PR lifecycle events may set `forge: "forgejo"` (omitting it retains
+GitHub behavior). Their ledger identities, current heads and review rounds are
+separate from GitHub. When a spawn has no checkout, it probes the repository
+on the configured `SHANTY_FORGE_URL` (legacy `SHANTY_FORGEJO_URL` is also accepted)
+using the declared forge credentials. A verified repository selects Forgejo;
+HTTP 404 falls back to GitHub. Authentication, transport and identity failures
+refuse the launch instead of silently switching forges. An available checkout's
+origin takes precedence.
+Review and task jobs use controller-bound
+`st agent spawn --read` PR, diff, commits, combined-status, comment, review and commit reads against the configured
+`SHANTY_FORGEJO_URL`. Forgejo `ci-run` and `ci-log` reads bind run/task
+identities through repository-scoped head-SHA lookup, bounded task pagination and
+fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
+Forgejo landing is synchronous through the installed native `pr-risk.py merge
+--forge forgejo --expected-head` helper after a successful, nonempty combined
+status. Shantytown runs the helper with its Python interpreter, so a
+read-only script needs no executable bit. A nonzero exit leaves the outcome
+unconfirmed and requires inspection before retrying. The helper retains
+review, holds and serialization policy. This never
+arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
+exact-main CI verification remains a handoff.
+
+Publication preflight fetches the remote base before scanning unpublished commits,
+so stale local base branches do not make already published history part of the scan.
+Launch refresh uses the remote default branch explicitly when a workspace branch
+has no upstream; updates still require a fast-forward and preserve local work.
+
+Active haul fields also share a watermark-certified snapshot across stops, scoped
+by server, board, owner and `ST_*` read settings, with a 60-second expiry. An
+unchanged stop reads one fresh watermark and reuses the fields; a changed store,
+watermark, owner or settings refreshes the complete owner projection. Dependency
+and external-gate readiness still run on every pass. Unreadable observations
+never serve cached rows. `ST_SEEDS_READ_CACHE=0` disables this acceleration.
+Codex continuation backoff is keyed by the anchor and its native item revision.
+A revision change resets the delay; a missing or unreadable revision permits the
+prompt. The existing field projection supplies the revision without an SDK item
+`show`. The fake-store regression models three identical stops: three active-field
+projection calls without acceleration become one initial call plus two cache hits;
+all three readiness checks remain. These counts do not establish production rates.
+The isolated native-store control keeps the underlying query caches enabled in
+both cases: three warm stops cost six observed wire requests (three watermark,
+three change-feed) before this field cache, and three watermark requests after it.
+This local measurement excludes initialization and does not establish fleet-wide
+request rates or the one-hour acceptance target.
+
+
+Ephemeral spawn readiness overrides accept a nonempty reason:
+`--despite-credential`, `--despite-publication`, `--despite-governor`, and
+`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+for the checked declarations, UNKNOWN results, retained boundaries and ledger
+attribution. An override changes readiness admission, not the job's authority.
+
+### Re-checking lapsed Seeds gates
+
+With external unlock reminders enabled, the reminder reader inspects the exact
+item for each pending Seeds unlock. A blocked item with all gates lapsed appears
+on its owner's anchor and at Stop. A missing or down owner sends the reminder
+to the administrator. Ranking shows the oldest lapses, identifies missing live
+owners and raises P0 and P1 lapses. Acknowledging delivery keeps the duty open.
+
+Use `st work recheck <item> still-blocked --who human --reason "waiting for approval" --recheck-at <future-RFC3339>`
+to replace the expired condition. Use `st work recheck <item> unblocked` once
+the condition has been met. Both commands check current gates and verify the
+result. Seeds gate commands have no revision precondition. Coordinate concurrent
+edits and inspect the item before retrying an uncertain result.

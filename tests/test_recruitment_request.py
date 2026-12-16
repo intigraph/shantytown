@@ -171,3 +171,20 @@ def test_verified_request_body_is_detached_before_authority_callbacks(context):
                            native_binding=changing_caller)
     assert verified['head'] == 'a' * 40
     assert envelope['body']['head'] == 'f' * 40
+
+
+@pytest.mark.parametrize('target', ['eph-review-abcdef', 'eph-review-raptor', 'eph-review-raptor-2'])
+def test_stop_target_accepts_every_issued_review_name(context, target):
+    """aegis-j91: a stop may name a list-allocated review job."""
+    key, pin, body, ledger = context
+    body.update(verb='stop', target=target)
+    assert rr.qualify(signed(key, body), binding=pin, now=110, ledger=ledger,
+                      native_binding=native)['target'] == target
+
+
+@pytest.mark.parametrize('target', ['eph-task-raptor', 'eph-review-RAPTOR', 'eph-merge-abcdef'])
+def test_stop_target_refuses_other_names(context, target):
+    key, pin, body, ledger = context
+    body.update(verb='stop', target=target)
+    with pytest.raises(IdentityError, match='outside scope'):
+        rr.qualify(signed(key, body), binding=pin, now=110, ledger=ledger, native_binding=native)

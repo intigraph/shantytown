@@ -75,6 +75,7 @@ def test_capture_and_storage_errors_do_not_change_delivery(tmp_path, capsys):
 
 def test_only_launch_panes_collect_screens(tmp_path):
     assert trace.for_launch(None, 'st-eph-task-abc123', BODY) is None
+    assert trace.for_launch(tmp_path, 'st-eph-task-dilo-3', BODY) is not None
     assert trace.for_launch(tmp_path, 'st-worker', BODY) is None
     assert trace.for_launch(tmp_path, 'st-eph-task-../../foreign', BODY) is None
 
@@ -92,3 +93,44 @@ def test_storage_failure_does_not_mask_success_or_add_a_key(tmp_path, monkeypatc
     assert panes._send('st-eph-task-abc123', BODY).matches('st-eph-task-abc123', BODY)
     assert len(keys(calls)) == 2
     assert capsys.readouterr().err.count('not retained') == 3
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_unverified_ledger_has_redacted_bounded_tail_and_spawn_age(tmp_path, monkeypatch, ready):
+    from shantytown import ephemeral
+    name = 'eph-task-abc123'
+    ephemeral.write(tmp_path, {'name': name, 'spawned_at': 100, 'state': 'running'})
+    monkeypatch.setattr(trace.time, 'time', lambda: 102.345)
+    screen = ('private Bearer short-secret\n' + '🙂' * 5000 + '\n' +
+              (OWNED + '\n? for shortcuts' if ready else 'loading'))
+    class Panes:
+        def capture(self, *args, **kwargs):
+            return screen
+    trace.record_unverified(tmp_path, name, Panes(), 'st-' + name, text='launch 🙂')
+    diagnostic = ephemeral.read(tmp_path, name)['submission_unverified']
+    assert diagnostic['prompt_chars'] == 8
+    assert diagnostic['prompt_bytes'] == 11
+    assert diagnostic['ms_since_spawn'] == 2345
+    assert diagnostic['readiness_marker_seen'] is ready
+    assert len(diagnostic['pane_tail'].encode()) <= 4096
+    assert 'short-secret' not in diagnostic['pane_tail']
+    # A secret in the retained tail must also be masked, including short values.
+    screen = OWNED + '\n? for shortcuts\nBearer abc'
+    trace.record_unverified(tmp_path, name, Panes(), 'st-' + name)
+    assert 'Bearer [REDACTED]' in ephemeral.read(tmp_path, name)['submission_unverified']['pane_tail']
+
+
+def test_unverified_capture_failure_is_unknown_and_preserves_ledger(tmp_path):
+    from shantytown import ephemeral
+    name = 'eph-task-abc123'
+    ephemeral.write(tmp_path, {'name': name, 'state': 'running', 'result': None})
+    class Panes:
+        def capture(self, *args, **kwargs):
+            raise TimeoutError('private detail')
+    trace.record_unverified(tmp_path, name, Panes(), 'st-' + name)
+    rec = ephemeral.read(tmp_path, name)
+    assert rec['state'] == 'running' and rec['result'] is None
+    assert rec['submission_unverified'] == {
+        'pane_tail': None, 'ms_since_spawn': None,
+        'prompt_chars': None, 'prompt_bytes': None,
+        'readiness_marker_seen': None, 'capture_error': 'TimeoutError'}

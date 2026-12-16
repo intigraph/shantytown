@@ -63,7 +63,7 @@ from pathlib import Path
 
 from .stable_vocabulary import aliases, pattern
 
-AEGIS = "http://aegis.gastown.local/ontology/"
+from .deployment_values import ontology_base
 #: What the signer's VerifierRegistration must `aegis:attests`.
 PREDICATE_ID = "github-pr-gate-approval"
 TIER = "committed"
@@ -254,8 +254,8 @@ def load_or_generate(path: Path) -> bytes:
 def pr_iri(node_id: str) -> str:
     """camayoc github_ingress.node_name: the same node chaski's facts are about."""
     if _NODE.fullmatch(node_id or ""):
-        return f"{AEGIS}github.{node_id}"
-    return f"{AEGIS}github.b" + hashlib.sha256((node_id or "").encode()).hexdigest()[:32]
+        return f"{ontology_base()}github.{node_id}"
+    return f"{ontology_base()}github.b" + hashlib.sha256((node_id or "").encode()).hexdigest()[:32]
 
 
 def outcome_word(verdict: str | None) -> str | None:
@@ -291,7 +291,7 @@ class GateApproval:
         if self.author_agent is not None and not _AGENT.fullmatch(self.author_agent):
             raise VerdictError("author agent must be an agent name")
         if not self.pr_node:
-            raise VerdictError("the PR's GitHub node id is required")
+            raise VerdictError("the PR's forge node id is required")
         if not _STAMP.fullmatch(self.recorded_at or ""):
             raise VerdictError("recorded_at must be YYYY-MM-DDTHH:MM:SSZ")
         if any(c in (self.evidence or "") for c in '\n\r"\\<>'):
@@ -309,11 +309,11 @@ class GateApproval:
 
     @property
     def iri(self) -> str:
-        return f"{AEGIS}gate_approval.{self._suffix()}"
+        return f"{ontology_base()}gate_approval.{self._suffix()}"
 
     @property
     def verdict_iri(self) -> str:
-        return f"{AEGIS}gate_verdict.{self._suffix()}"
+        return f"{ontology_base()}gate_verdict.{self._suffix()}"
 
     def evidence_hash(self) -> str:
         """Every GateApproval field, so the signature over it seals them all."""
@@ -341,7 +341,7 @@ class GateApproval:
             gate.append(f"aegis:evidence {lit(self.evidence)}")
         if self.author_agent:
             gate.append(f"aegis:authorAgent {lit(self.author_agent)}")
-        out = f"@prefix aegis: <{AEGIS}> .\n<{self.iri}> " + " ;\n    ".join(gate) + " .\n"
+        out = f"@prefix aegis: <{ontology_base()}> .\n<{self.iri}> " + " ;\n    ".join(gate) + " .\n"
         if signature is not None:
             ver = ["a aegis:Verdict", f"aegis:predicateId {lit(PREDICATE_ID)}",
                    f"aegis:targetRef {lit(self.iri)}",
@@ -426,7 +426,7 @@ def write_authorship(*, quipu, graph: str | None, node_id: str, agent: str) -> s
     if not _AGENT.fullmatch(agent or ""):
         raise VerdictError("author agent must be an agent name")
     iri = pr_iri(node_id)
-    quipu.knot(f"@prefix aegis: <{AEGIS}> .\n<{iri}> aegis:authoredByAgent {json.dumps(agent)} .\n",
+    quipu.knot(f"@prefix aegis: <{ontology_base()}> .\n<{iri}> aegis:authoredByAgent {json.dumps(agent)} .\n",
                graph)
     return iri
 
@@ -495,7 +495,7 @@ def reconcile_signers(*, quipu, signers: dict, dry_run: bool = False) -> list[st
                 or not isinstance(public, str) or not _HEX_KEY.fullmatch(public)
                 or isinstance(pin, dict) and not valid_job_pin(signer, pin)):
             raise VerdictError("invalid pinned verdict signer")
-        query = (f"PREFIX a: <{AEGIS}> SELECT ?registration ?key ?predicate WHERE {{ "
+        query = (f"PREFIX a: <{ontology_base()}> SELECT ?registration ?key ?predicate WHERE {{ "
                  f"?registration a a:VerifierRegistration ; a:verifier {json.dumps(signer)} . "
                  "OPTIONAL { ?registration a:publicKey ?key } "
                  "OPTIONAL { ?registration a:attests ?predicate } } LIMIT 4097")
@@ -519,8 +519,8 @@ def reconcile_signers(*, quipu, signers: dict, dry_run: bool = False) -> list[st
         # The identity includes the pin so a later rotation cannot silently
         # modify a registration that a human has already endorsed.
         digest = hashlib.sha256(f"{signer}|{public}".encode()).hexdigest()
-        iri = AEGIS + "verdict-signer-registration-" + digest
-        turtle = (f"@prefix a: <{AEGIS}> .\n"
+        iri = ontology_base() + "verdict-signer-registration-" + digest
+        turtle = (f"@prefix a: <{ontology_base()}> .\n"
                   "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
                   f"<{iri}> a a:VerifierRegistration ; "
                   f"a:verifier {json.dumps(signer)} ; a:publicKey {json.dumps(public)} ; "
@@ -535,7 +535,7 @@ def reconcile_signers(*, quipu, signers: dict, dry_run: bool = False) -> list[st
 def valid_job_pin(name, pin):
     """A registered per-job key is authority for one reviewer and PR head only."""
     return (isinstance(pin, dict) and set(pin) == {'public_key', 'principal', 'repo', 'pr', 'pr_node', 'head', 'author_agent'}
-            and isinstance(pin['principal'], str) and re.fullmatch(r'eph-review-[0-9a-f]{6}', pin['principal'])
+            and isinstance(pin['principal'], str) and _is_job_name(pin['principal'], 'review')
             and name == 'st-job-verifier.' + pin['principal']
             and isinstance(pin['public_key'], str) and _HEX_KEY.fullmatch(pin['public_key'])
             and isinstance(pin['repo'], str) and _REPO.fullmatch(pin['repo'])
@@ -577,11 +577,47 @@ def gates_query(pr: str, head: str, graph: str) -> str:
     # have no published w3id term yet: they stay exact historical reads.
     classes = ", ".join("<" + iri + ">" for iri in (*aliases("GateApproval"), *aliases("Decision")))
     return (f"SELECT (STR(?v) AS ?gate) ?outcome ?by ?at ?author ?evidence WHERE {{ GRAPH <{_graph(graph)}> {{ "
-            f"?v a ?t ; <{AEGIS}aboutGitHubEntity> <{pr}> ; <{AEGIS}recordedAt> ?at . "
+            f"?v a ?t ; <{ontology_base()}aboutGitHubEntity> <{pr}> ; <{ontology_base()}recordedAt> ?at . "
             + pattern("?v", "commitSha", json.dumps(head)) + pattern("?v", "outcome", "?outcome")
             + pattern("?v", "by", "?by")
-            + f"OPTIONAL {{ ?v <{AEGIS}authorAgent> ?author }} OPTIONAL {{ ?v <{AEGIS}evidence> ?evidence }} "
+            + f"OPTIONAL {{ ?v <{ontology_base()}authorAgent> ?author }} OPTIONAL {{ ?v <{ontology_base()}evidence> ?evidence }} "
             + f"FILTER(?t IN ({classes})) }} }}")
+
+
+#: More heads than this with verdict records cannot be read as one history.
+HISTORY_HEADS = 32
+
+
+def heads_query(pr: str, graph: str) -> str:
+    """Every head that has a verdict record about the PR."""
+    classes = ", ".join("<" + iri + ">" for iri in (*aliases("GateApproval"), *aliases("Decision")))
+    return (f"SELECT DISTINCT ?head WHERE {{ GRAPH <{_graph(graph)}> {{ "
+            f"?v a ?t ; <{ontology_base()}aboutGitHubEntity> <{pr}> . "
+            + pattern("?v", "commitSha", "?head")
+            + f"FILTER(?t IN ({classes})) }} }} LIMIT {HISTORY_HEADS + 1}")
+
+
+def history(quipu, *, repo: str, pr: int, node_id: str, graph: str, signers: dict,
+            current: str | None = None, current_state: dict | None = None) -> list[dict]:
+    """Each counted verdict on the PR at ANY head: {verdict, head, at, by}.
+
+    Every head is read through approval(), so the rules for trust, vetoes and
+    the author agent are the same as for the current head; `current_state`, the
+    caller's approval() of `current`, is reused rather than verified twice.
+    Raises VerdictError when the heads cannot be listed completely."""
+    heads = sorted({_cell(r, "head") for r in quipu.query(heads_query(pr_iri(node_id), graph))} - {None})
+    if len(heads) > HISTORY_HEADS:
+        raise VerdictError(f"more than {HISTORY_HEADS} heads carry verdicts; history is unproved")
+    rows = []
+    for head in heads:
+        if not _SHA.fullmatch(head):
+            continue
+        state = (current_state if head == current and current_state is not None else
+                 approval(quipu, repo=repo, pr=pr, node_id=node_id, head=head, graph=graph,
+                          signers=signers))
+        for word in (*state["approvals"], *state["blocking"]):
+            rows.append({"verdict": word["verdict"], "head": head, "at": word["at"], "by": word["by"]})
+    return rows
 
 
 def verdicts_query(gates: list[str], graph: str) -> str:
@@ -594,7 +630,7 @@ def verdicts_query(gates: list[str], graph: str) -> str:
 
 def authors_query(pr: str, graph: str) -> str:
     return ("PREFIX aegis: <%s> SELECT ?agent WHERE { GRAPH <%s> { <%s> aegis:authoredByAgent ?agent } }"
-            % (AEGIS, _graph(graph), pr))
+            % (ontology_base(), _graph(graph), pr))
 
 
 def author_agent(quipu, node_id: str, *, graph: str) -> str | None:
@@ -742,3 +778,9 @@ def work_request(description: str | None) -> dict | None:
             return obj
         start = description.find("{", start + 1)
     return None
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

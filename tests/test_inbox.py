@@ -163,7 +163,7 @@ def test_the_tracker_mapping_is_an_ordinary_item_a_human_can_see(tmp_path: Path)
     raw = json.loads((tmp_path / "items" / f"{msg.id}.json").read_text())
     assert raw["title"] == "inbox: read st-1"
     assert raw["assignee"] == "ellie"
-    assert raw["labels"] == "inbox"
+    assert raw["labels"] == ["inbox"]
     assert "sattler" in raw["description"]
 
 
@@ -237,10 +237,10 @@ def test_a_backend_with_no_title_cap_carries_a_long_message(tmp_path: Path):
 
 
 # --- ATTRIBUTION: an unsigned pane message reads as the OPERATOR -------------
-# Stiwi, 2026-08-02: "crew comms could be more clear afa who is saying what,
+# The operator, 2026-08-02: "crew comms could be more clear afa who is saying what,
 # some of those msgs could seem as they're from me."
 #
-# send-keys types at the SAME prompt the human uses. Stiwi's word carries
+# send-keys types at the SAME prompt the human uses. The operator's word carries
 # authority no agent has (approvals, one-way doors, permission to push a public
 # repo), so an unsigned coordinator message can be read as an operator approval
 # and the recipient cannot tell. These two tests are a DIFFERENTIAL: the second
@@ -412,3 +412,42 @@ def test_empty_known_receipt_selection_never_lists_or_closes(tmp_path):
         raise AssertionError('must not enumerate')
     box = TrackerInbox(trk, forbidden)
     assert box.mark_read('sattler', ids=[]) == []
+
+
+# --- `st inbox <agent> -` reads the body from stdin (2026-12-02) ----------------
+
+import io
+
+from shantytown.cli import _inbox_stdin_body
+
+
+class _Pipe(io.StringIO):
+    def isatty(self):
+        return False
+
+
+class _Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_lone_dash_reads_the_body_from_stdin():
+    """`cat <<EOF | st inbox -d sattler -` used to deliver the literal '-'."""
+    msg, err = _inbox_stdin_body(["-"], _Pipe("harding status: 6av DONE\nline two\n"))
+    assert err is None
+    assert msg == ["harding status: 6av DONE\nline two"]
+
+
+def test_lone_dash_with_empty_stdin_refuses_instead_of_sending_a_dash():
+    msg, err = _inbox_stdin_body(["-"], _Pipe("   \n"))
+    assert msg is None and "empty" in err
+
+
+def test_lone_dash_on_a_terminal_refuses():
+    msg, err = _inbox_stdin_body(["-"], _Tty(""))
+    assert msg is None and "terminal" in err
+
+
+def test_ordinary_messages_pass_through_untouched():
+    for m in (["hello", "world"], ["-", "x"], ["a-b"], [], None):
+        assert _inbox_stdin_body(m, _Pipe("ignored")) == (m, None)

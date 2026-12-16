@@ -1,6 +1,6 @@
 """harness — WHICH agent program a card runs, and everything that is specific to it.
 
-Stiwi, 2026-07-19: the agent harness should be mappable, *"like claude code"* —
+The operator, 2026-07-19: the agent harness should be mappable, *"like claude code"* —
 i.e. Claude Code is ONE harness, not the shape of the world. Until now it was the
 shape of the world in two separate places, and they were not next to each other:
 
@@ -168,7 +168,7 @@ class Harness(Protocol):
         the launcher grepping for a flag name it invented."""
         ...
 
-    def settings(self, role: str, root=None) -> dict:
+    def settings(self, role: str, root=None, agent: str | None = None) -> dict:
         """The CONTENT of the settings file `launch` points at, for a ROLE. This
         is the file format half — Claude Code's hooks schema is Claude Code's,
         and a second harness emits its own."""
@@ -369,7 +369,7 @@ class ClaudeHarness:
     # number and line count vary, so the marker is the stable prefix.
     stranded_markers = ("[Pasted text #",)
     # THE CLEAR COMMAND — what st types into a LIVE pane to empty its context
-    # without touching the process (aegis-3laza's successor, Stiwi 2026-09-21).
+    # without touching the process (aegis-3laza's successor, the operator 2026-09-21).
     #
     # The original module docstring says an agent cannot clear itself, and that
     # is still true and still the point: `/clear` is user-invoked, so the agent
@@ -381,7 +381,7 @@ class ClaudeHarness:
     clear_command = "/clear"
     # Can this harness PROVE, from a captured pane, that bypass survived a clear?
     #
-    # MEASURED, 2026-09-21, off sattler's live pane on vati (claude 2.1.x,
+    # MEASURED, 2026-09-21, from a live pane on the worker host (claude 2.1.x,
     # launched --dangerously-skip-permissions): the footer renders
     #
     #     ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
@@ -404,7 +404,7 @@ class ClaudeHarness:
     def _remote_control(root=None) -> bool:
         """The deployment's explicit Remote Control posture.
 
-        Absent stays ``True`` for compatibility with Stiwi's 2026-07-19
+        Absent stays ``True`` for compatibility with the operator's 2026-07-19
         default-on decision.  A deployment can now record either posture under
         ``[env] SHANTY_REMOTE_CONTROL``; malformed values refuse the launch
         instead of silently exposing a session off-host or silently making it
@@ -430,14 +430,14 @@ class ClaudeHarness:
         # live and returns could-not-tell (2) for an agent that would be fine.
         # Live-fire confirmed (aegis-84z1): `claude --no-chrome` goes straight to
         # the ready UI, is_live True. This is the prod 0-path fix.
-        # Remote Control ON BY DEFAULT (Stiwi 2026-07-19). A fleet you cannot reach
+        # Remote Control ON BY DEFAULT (the operator 2026-07-19). A fleet you cannot reach
         # is a fleet you cannot run: this session sat unreachable for a day with an
         # unsubmitted prompt in its input line and no way to drive it from outside
         # (the gastown weaver stall). Naming the session after the agent is what
         # makes a 6-agent fleet addressable rather than a wall of anonymous panes.
         # Default, not opt-in — an agent you forgot to enable it on is exactly the
         # one you will need to reach.
-        # OPT-IN PER CARD (aegis-neffw, Stiwi asked for the capability). The
+        # OPT-IN PER CARD (aegis-neffw, the operator asked for the capability). The
         # DEFAULT stays --no-chrome, so every agent that does not ask for a
         # browser keeps the aegis-84z1 fix: flipping this globally re-breaks
         # `st agent new`'s liveness verify fleet-wide, which is the exact 0-path
@@ -449,8 +449,11 @@ class ClaudeHarness:
         flags = chrome
         from .job_tools import selected as job_profile
         profile = job_profile(root, card.name)
+        from .workspace_kit import mcp_path
+        kit = mcp_path(card.workspace, card.name) if card.workspace else None
+        if profile is not None or (kit is not None and kit.name != ".mcp.json"):
+            flags += " --strict-mcp-config --mcp-config " + shlex.quote(str(kit))
         if profile is not None:
-            flags += " --strict-mcp-config --mcp-config " + shlex.quote(str(Path(card.workspace) / ".mcp.json"))
             if not profile["skills"]:
                 flags += " --disable-slash-commands"
         if self._remote_control(root):
@@ -507,6 +510,8 @@ class ClaudeHarness:
         # all three legs of that bead are closed. This one is the belt, not the detector.
         from .runtime import _settings_env
         credential_options, credential_env = _crew_launch_identity(card, root)
+        from .task_attribution import shell as attribution_shell
+        attribution_env = attribution_shell(card, root)
         carried_env = "".join(
             f"{key}={shlex.quote(value)} "
             for key, value in _settings_env(card.role, root).items()
@@ -536,8 +541,10 @@ class ClaudeHarness:
         st_roles = f"ST_ROLES={','.join(card.effective_roles())} "
         st_domain = f"ST_ROLE_DOMAIN={card.domain} " if card.domain else ""
         st_reports = f"ST_REPORTS_TO={card.reports_to} " if card.reports_to else ""
+        # Isolation introduces a noninteractive shell: replace it after setup so
+        # tmux observes the agent as the foreground process-group leader.
         launch = (
-            f"env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"exec env -u SHANTY_MODEL {credential_options}{carried_env}{credential_env}{attribution_env}{root_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
             f"claude {flags} --settings {settings_path}"
         )
@@ -549,14 +556,16 @@ class ClaudeHarness:
             launch = f"cd {card.workspace} && {launch}"
         return launch
 
-    def settings(self, role: str, root=None) -> dict:
+    def settings(self, role: str, root=None, agent: str | None = None) -> dict:
         # The Claude-Code-specific half, imported at call time to keep the import
         # graph one-directional (runtime imports harness, never the reverse).
         from .runtime import claude_settings_for_role
         from .hook_bundles import apply as apply_bundles
         # Registered hook bundles (aegis-68j0ys) are appended HERE, the one seam
         # every emit passes through, so a regeneration cannot drop them.
-        return apply_bundles(claude_settings_for_role(role, root=root), role, "claude", root)
+        settings = (claude_settings_for_role(role, root=root) if agent is None else
+                    claude_settings_for_role(role, root=root, agent=agent))
+        return apply_bundles(settings, role, "claude", root)
 
     def settings_name(self, role: str) -> str:
         return f"{role}.settings.json"
@@ -771,6 +780,25 @@ def codex_sessions_setup(daemon_home: Path, durable: Path) -> str:
             f"if [ -d {dh} ] && [ ! -L {dh} ]; then "
             f"cp -an {dh}/. {dur}/ && rm -rf {dh}; fi && "
             f"ln -sfn {dur} {dh}; }} || true")
+
+
+def codex_current_link_setup(target: str, current: Path) -> str:
+    """Leave an identical updater pointer untouched; replace others atomically."""
+    code = (
+        "import os, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "target, current = sys.argv[1], Path(sys.argv[2])\n"
+        "try:\n"
+        "    same = os.readlink(current) == target\n"
+        "except OSError:\n"
+        "    same = False\n"
+        "if not same:\n"
+        "    with tempfile.TemporaryDirectory(prefix='.current.shantytown-', dir=current.parent) as directory:\n"
+        "        temporary = Path(directory) / 'current'\n"
+        "        temporary.symlink_to(target)\n"
+        "        os.replace(temporary, current)\n"
+    )
+    return shlex.join((sys.executable, "-c", code, target, str(current)))
 
 
 def codex_standalone_binary(home: Path) -> Path:
@@ -1022,6 +1050,8 @@ class CodexHarness:
         # CLI command_environment's temporary exports end before tmux executes.
         from .runtime import _settings_env
         credential_options, credential_env = _crew_launch_identity(card, root)
+        from .task_attribution import shell as attribution_shell
+        attribution_env = attribution_shell(card, root)
         carried_env = "".join(
             f"{key}={shlex.quote(value)} "
             for key, value in _settings_env(card.role, root).items()
@@ -1050,7 +1080,7 @@ class CodexHarness:
         physical_env = (f"{physical_host_env}={shlex.quote(physical_host)} "
                         f"QUIPU_HOST={shlex.quote(quipu_host)} ")
         identity_env = (
-            f"{carried_env}{credential_env}{root_env}{physical_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
+            f"{carried_env}{credential_env}{attribution_env}{root_env}{physical_env}SHANTY_AGENT={card.name} BOBBIN_ROLE={card.role} "
             f"BEADS_ACTOR={card.name} SEEDS_ACTOR={card.name} {st_roles}{st_domain}{st_reports}{model_env}"
         )
         # --dangerously-bypass-hook-trust IS A DEFAULT HERE, and it is the one
@@ -1065,6 +1095,14 @@ class CodexHarness:
         # present, wired, and inert, which is the failure this repo keeps
         # naming. An agent whose stop events vanish is the aegis-nipg incident.
         flags = "--dangerously-bypass-hook-trust"
+        from .config import load as load_launch_config
+        from .ephemeral import is_ephemeral_name
+        credential_target = 'jobs' if is_ephemeral_name(card.name) else 'crew'
+        has_delivered_credentials = bool(root and any(
+            credential_target in row['to'] for row in load_launch_config(root).credentials))
+        capture_flags = (' -c features.shell_snapshot=false -c features.shell_snapshot_v2=false'
+                         if has_delivered_credentials else '')
+        flags += capture_flags
         # A bound job has no human to answer approval (aegis-8et). Tighten
         # approval only; keep its sandbox and exact command rules unchanged.
         # Use the controller ledger, not a name prefix as job authority.
@@ -1125,10 +1163,7 @@ class CodexHarness:
                     # the per-card packages view.  Codex rewrites the shared
                     # pointer to that absolute /run path even without a version
                     # change, so restore the role-relative pointer after start.
-                    repair_after_start = (
-                        f" && ln -sfn {shlex.quote(target)} "
-                        f"{shlex.quote(str(current))}"
-                    )
+                    repair_after_start = " && " + codex_current_link_setup(target, current)
             standalone = current.parent
             # A role-shared daemon cannot carry a truthful card identity: tool
             # shells and hooks inherit the app-server's environment, not the
@@ -1174,16 +1209,15 @@ class CodexHarness:
                 # A missing/wrong mount must refuse BEFORE stopping the old daemon.
                 # This opt-in is a capacity boundary, unlike best-effort durability.
                 session_preflight = session_storage.command() + " && "
-            data_base = Path(os.environ.get(
-                "XDG_DATA_HOME", Path.home() / ".local" / "share"))
             # Share the daemon package INCLUDING its native installer lock.
             # Only daemon control/socket/session state remains card-specific.
-            durable_packages = (data_base / "shantytown" / "codex"
-                                / "packages" / "app-server-daemon")
+            from .codex_release import daemon_root
+            durable_packages = daemon_root()
             package_setup = (
                 f"{shlex.quote(sys.executable)} -m shantytown.codex_packages "
                 f"--home {shlex.quote(str(daemon_home))} "
                 f"--durable {shlex.quote(str(durable_packages))}"
+                f" --standalone {shlex.quote(str(standalone))}"
             )
             bootstrap = " && ".join((
                 path_shim_setup,
@@ -1202,8 +1236,9 @@ class CodexHarness:
                 f"mkdir -p {shlex.quote(str(daemon_home / 'packages' / 'standalone'))}",
                 f"ln -sfn {shlex.quote(str(standalone / 'releases'))} "
                 f"{shlex.quote(str(daemon_home / 'packages' / 'standalone' / 'releases'))}",
-                f"ln -sfn {shlex.quote(daemon_current_target)} "
-                f"{shlex.quote(str(daemon_home / 'packages' / 'standalone' / 'current'))}",
+                codex_current_link_setup(
+                    daemon_current_target,
+                    daemon_home / 'packages' / 'standalone' / 'current'),
             ))
             # THE CARD'S PERMISSION OPT-IN HAS TO REACH THE DAEMON, NOT ONLY THE
             # TUI (aegis-7okaae). Under Remote Control the model's shell commands
@@ -1241,7 +1276,7 @@ class CodexHarness:
                 from .ephemeral import codex_daemon_sandbox_args
                 job_args = codex_daemon_sandbox_args(card.name, daemon_home)
                 if job_args:
-                    daemon_sandbox = " ".join(shlex.quote(x) for x in job_args) + " "
+                    daemon_sandbox += " ".join(shlex.quote(x) for x in job_args) + " "
 
             # Start is idempotent for THIS card, then attach its TUI to its Unix
             # socket. The per-card identity prefix is load-bearing: it is the
@@ -1257,7 +1292,7 @@ class CodexHarness:
                 f"env -u TMUX_PANE -u SHANTY_MODEL {credential_options}{identity_env}"
                 f"{codex_mod().HOME_VAR}={daemon_home} "
                 "codex remote-control start "
-                f"{daemon_sandbox}"
+                f"{daemon_sandbox}{capture_flags + ' ' if capture_flags else ''}"
                 "--json"
             )
             stop = (
@@ -1342,7 +1377,7 @@ class CodexHarness:
         # the role set OPAQUELY (GitHub #37). None of that is Claude Code's; it
         # is how a shantytown agent knows who it is, whatever program it runs.
         launch = (
-            f"{daemon_start}env -u SHANTY_MODEL {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
+            f"{daemon_start}exec env -u SHANTY_MODEL {credential_options}{identity_env}{codex_mod().HOME_VAR}={home} codex {flags}"
         )
         # NO SECRET REACHES THE SESSION ENVIRONMENT (aegis-6qau3t). This used to
         # read `set -a; . <root>/provision/secrets.env; set +a;` so that codex
@@ -1369,10 +1404,12 @@ class CodexHarness:
             launch = f"cd {card.workspace} && {launch}"
         return launch
 
-    def settings(self, role: str, root=None) -> dict:
+    def settings(self, role: str, root=None, agent: str | None = None) -> dict:
         from .hook_bundles import apply as apply_bundles
         # Same seam as ClaudeHarness.settings (aegis-68j0ys): parity by construction.
-        return apply_bundles(codex_mod().settings_for_role(role, root=root), role, "codex", root)
+        settings = (codex_mod().settings_for_role(role, root=root) if agent is None else
+                    codex_mod().settings_for_role(role, root=root, agent=agent))
+        return apply_bundles(settings, role, "codex", root)
 
     def settings_name(self, role: str) -> str:
         # A DIRECTORY PER ROLE, because CODEX_HOME names a directory and codex
@@ -1926,7 +1963,7 @@ def bypass_intact(card: Agent, screen: str, root=None) -> "bool | None":
 def resolve_fallback_model(card, root=None) -> str | None:
     """Where this card goes when its MODEL is out of budget, or None.
 
-    Stiwi, 2026-09-21: "we hit fable limits. we need to support this in st".
+    The operator, 2026-09-21: "we hit fable limits. we need to support this in st".
 
     A USAGE LIMIT IS NOT AN OUTAGE, and the whole feature turns on that. An
     expired login (aegis-arma) means nothing can run until a human logs in. A

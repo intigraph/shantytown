@@ -84,7 +84,8 @@ def test_dead_retained_pane_is_reaped_but_remains_visible_to_teardown(monkeypatc
     assert panes.job_alive('job')
 
 
-def test_retained_dead_job_teardown_never_signals_a_reused_pid(monkeypatch):
+@pytest.mark.parametrize('name', ['st-eph-task-abcdef', 'st-eph-task-raptor', 'st-eph-task-raptor-2'])
+def test_retained_dead_job_teardown_never_signals_a_reused_pid(monkeypatch, name):
     panes = tmux.Tmux()
     calls = []
     monkeypatch.setattr(panes, 'exists', lambda name: True)
@@ -92,11 +93,12 @@ def test_retained_dead_job_teardown_never_signals_a_reused_pid(monkeypatch):
     monkeypatch.setattr(panes, '_pane_pid', lambda name: pytest.fail('dead PID may be reused'))
     monkeypatch.setattr(panes, '_kill_tree', lambda pid: pytest.fail('must not signal dead PID'))
     monkeypatch.setattr(tmux.subprocess, 'run', lambda argv, **kw: calls.append(argv))
-    panes.kill_session('st-eph-task-abcdef')
+    panes.kill_session(name)
     assert len(calls) == 1 and 'kill-session' in calls[0]
 
 
-@pytest.mark.parametrize('name,retain', [('st-eph-task-abcdef', True), ('crew-worker', False)])
+@pytest.mark.parametrize('name,retain', [('st-eph-task-abcdef', True), ('st-eph-task-raptor', True),
+                                        ('st-eph-task-raptor-2', True), ('crew-worker', False)])
 def test_only_new_ephemeral_sessions_retain_native_death(tmp_path, monkeypatch, name, retain):
     from shantytown import panemem, tmux_scope
     calls = []
@@ -124,7 +126,7 @@ def test_failure_diagnostic_is_saved_before_teardown_and_not_replaced(tmp_path, 
     panes = Panes()
     monkeypatch.setattr(cli, '_panes', lambda a: panes)
     monkeypatch.setattr(cli, '_spawn_result_route', lambda *a: (None, None, None))
-    monkeypatch.setattr(cli, '_spawn_item_comment', lambda a: lambda *a: None)
+    monkeypatch.setattr(cli, '_spawn_item_comment', lambda a, **_: lambda *a: None)
     monkeypatch.setattr(ephemeral, 'run_end', lambda *a: None)
     monkeypatch.setattr(ephemeral, 'notify', lambda *a, **kw: [])
     def teardown(root, ended, kill_session):

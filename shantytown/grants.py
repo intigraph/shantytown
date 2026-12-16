@@ -225,7 +225,8 @@ def bind_job(root, rec, seed, *, tracker=None, resolver=resolve, persist=True, a
         # seed metadata in the public briefing.
         grant = dict(schema=SCHEMA, mode='observe', signed=False, item=rec['item'],
             job=rec['name'], principal=rec['name'], resolved_at=datetime.now(timezone.utc).isoformat(),
-            expires=datetime.fromtimestamp(rec['deadline'], timezone.utc).isoformat(),
+            expires=(datetime.fromtimestamp(rec['deadline'], timezone.utc).isoformat()
+                     if rec['deadline'] is not None else None),
             rule=5, rule_name='default', template=None, assigned_by=None,
             commands=[], removed=[], knowledge=[], asks=[], heuristic='not-used',
             error=type(error).__name__)
@@ -261,7 +262,7 @@ def environment(root, name):
 
 def stats(root, since=None):
     from .ephemeral import records
-    rows = [r for r in records(root) if r.get('grant') and
+    rows = [r for r in records(root, include_archive=True) if r.get('grant') and
             (not since or r['grant']['resolved_at'] >= since)]
     rules, reasons, never, refused_commands = Counter(), Counter(), Counter(), Counter()
     calls, bound, total, logs, empty, unknown = 0, 0, 0, 0, 0, 0

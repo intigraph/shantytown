@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .plate_capacity import assignment_lock, ensure_room, ensure_update_room, active, PlateFull
+from .plate_capacity import ensure_room, ensure_update_room, active
 from .sd import SdTracker
 
 
@@ -127,41 +127,20 @@ def run(arguments, tracker, execute, notify):
     refuse_deferral(current or {}, candidate)
     if not owner:
         return execute(arguments)
-    with assignment_lock(tracker, owner, dry_run=option(arguments, '--dry-run') is True):
-        if current is not None:
-            previous = current
-            current = tracker.get(current.id)
-            if current.assignee != previous.assignee:
-                raise ValueError('producer owner changed during admission')
-            candidate = proposed_fields(arguments, vars(current))
-            refuse_deferral(current, candidate)
-        if not active(candidate | {'assignee': owner}, owner):
-            return execute(arguments)
-        full = False
-        try:
-            if current is None:
-                ensure_room(tracker, owner, candidate=candidate)
-            else:
-                ensure_update_room(tracker, owner, current, candidate | {'assignee': owner})
-        except PlateFull:
-            if current is not None and current.assignee:
-                raise
-            arguments = without(arguments, '--assignee')
-            if current is not None:
-                arguments = without(arguments, '--status') + ['--status', 'open']
-            full = True
-        result = execute(arguments)  # exactly once; errors remain indeterminate
-        if full and result.returncode == 0:
-            try:
-                value = json.loads(result.stdout)
-                if isinstance(value, list) and len(value) == 1:
-                    value = value[0]
-                item_id = value['id']
-                notify(owner, item_id)
-            except Exception as error:
-                print('capacity: work retained in pool; lead notice UNKNOWN: '
-                      + type(error).__name__, file=sys.stderr)
-        return result
+    if current is not None:
+        previous = current
+        current = tracker.get(current.id)
+        if current.assignee != previous.assignee:
+            raise ValueError('producer owner changed during admission')
+        candidate = proposed_fields(arguments, vars(current))
+        refuse_deferral(current, candidate)
+    if not active(candidate | {'assignee': owner}, owner):
+        return execute(arguments)
+    if current is None:
+        ensure_room(tracker, owner, candidate=candidate)
+    else:
+        ensure_update_room(tracker, owner, current, candidate | {'assignee': owner})
+    return execute(arguments)  # exactly once; errors remain indeterminate
 
 
 def main():

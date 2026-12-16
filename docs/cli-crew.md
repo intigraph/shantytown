@@ -2,6 +2,9 @@
 
 `st fleet init`, `st fleet start` and the commands that choose each agent's program, account and host. This page is part of [the CLI reference](cli.md).
 
+`st fleet start` reuses one exact crew roster throughout admission and selection.
+Each invocation reads afresh; it does not cache the roster across processes.
+
 ## `st fleet init` — the scaffold wizard
 
 Agent workspaces may be plain directories or Git checkout roots. Keep-current
@@ -499,3 +502,11 @@ entries (two per key), with bypass off; it did not show a per-process cache or
 a same-key stampede. Its deployed version also caches failures. A v2 adapter
 should share the canonical ST observation and avoid retaining it under another
 independent 15-second output TTL. Check age at final rendering.
+
+At an administrator stop, a routed turn-ended agent whose pane is now at its
+prompt appears in `PRIORITIZE`: `continue <item>` when it holds work, or
+`assign work` when its plate is empty. Background shells are reported as custody
+facts; they never suppress this step, ranked haul pickup, or idle continuation
+nudges. A genuinely busy pane still prevents dispatch. Fleet stand-downs,
+operator stops, holds, context-cycle requirements and unreadable plates retain
+their existing gates.

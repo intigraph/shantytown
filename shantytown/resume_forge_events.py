@@ -6,6 +6,8 @@ Missing, malformed, capped or failed reads remain UNKNOWN and retain the wait.
 """
 from __future__ import annotations
 
+from .deployment_values import forge_value
+
 import json
 import os
 from pathlib import Path
@@ -55,26 +57,25 @@ class Reader:
             out = subprocess.run(['gh', 'api', '--method', 'GET', 'repos/' + repo + '/' + path],
                                  capture_output=True, text=True, timeout=TIMEOUT, check=False)
             if out.returncode or len(out.stdout.encode()) > MAX_BYTES:
-                raise ValueError('GitHub event read failed or exceeded its bound')
+                raise ValueError('forge event read failed or exceeded its bound')
             return json.loads(out.stdout)
+        if forge != 'forgejo':
+            raise ValueError('unsupported forge kind')
         # Deployment configuration selects the server; item text cannot select it.
-        base = os.environ.get('SHANTY_FORGEJO_URL') or os.environ.get('FORGEJO_URL')
+        base = forge_value('URL', os.environ) or os.environ.get('FORGEJO_URL')
         if not base or urlsplit(base).scheme not in ('http', 'https'):
-            raise ValueError('Forgejo server is not configured')
+            raise ValueError('forge server is not configured')
         if urlsplit(base).username or urlsplit(base).password:
-            raise ValueError('Forgejo URL must not contain credentials')
-        token = os.environ.get('SHANTY_FORGEJO_TOKEN', '')
-        if not token:
-            token = Path(os.environ.get('FORGEJO_TOKEN_FILE', '~/.forgejo_token')).expanduser().read_text().strip()
-        if not token:
-            raise ValueError('Forgejo credential is unavailable')
+            raise ValueError('forge URL must not contain credentials')
+        from .forgejo_auth import token as read_token
+        token = read_token()
         req = urllib.request.Request(base.rstrip('/') + '/api/v1/repos/' + repo + '/' + path,
                                      method='GET', headers={'Accept': 'application/json',
                                                           'Authorization': 'Bearer ' + token})
         with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
             raw = response.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
-            raise ValueError('Forgejo event read exceeded its bound')
+            raise ValueError('forge event read exceeded its bound')
         return json.loads(raw)
 
 

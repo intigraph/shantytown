@@ -505,7 +505,7 @@ def _stale_hook(root=None) -> dict:
 
 
 def _precompact_hook(root=None) -> dict:
-    """The PreCompact checkpoint (aegis-902vnu, Stiwi 2026-09-03).
+    """The PreCompact checkpoint (aegis-902vnu, the operator 2026-09-03).
 
     MATCHER-FREE. PreCompact matches on its TRIGGER ("auto"|"manual"), not on a
     tool name, and both triggers want this hook: a `/compact` typed by hand
@@ -575,7 +575,7 @@ def incident_recall_hooks(harness: str = "claude") -> list[dict]:
 
 
 def _resume_brief_cmd(root=None) -> dict:
-    """The SessionStart RESUME BRIEF (Stiwi 2026-09-21). See resume_brief.py.
+    """The SessionStart RESUME BRIEF (the operator 2026-09-21). See resume_brief.py.
 
     FIRST in the SessionStart group, ahead of the query-first directive and the
     work-item briefing, and the order is the message: a session that was just
@@ -707,7 +707,7 @@ def _yupana_trace_cmd() -> dict:
             "timeout": 5}
 
 
-# --- yupana policy guard (first-class, Stiwi 2026-07-19) ------------------------
+# --- yupana policy guard (first-class, the operator 2026-07-19) ------------------------
 # Every shantytown-launched agent runs its edits past yupana's guard: the agent's
 # edit tool call IS the change event (yupana FR-30), so yupana answers with a
 # blast-radius advisory and MAY deny. Wired here, once, rather than per-agent —
@@ -956,7 +956,7 @@ def stop_capture_command(root=None) -> str | None:
     return deployment_default(root, "SHANTY_STOP_CAPTURE")
 
 
-def settings_for_role(role: str, root=None, harness_name: str | None = None) -> dict:
+def settings_for_role(role: str, root=None, harness_name: str | None = None, agent: str | None = None) -> dict:
     """The settings file a role needs, IN ITS HARNESS'S FORMAT — the CONTENT
     `role set` emits and `st agent new`'s launch reads via --settings (#6, arnold
     gt-wisp-w4j2af).
@@ -969,7 +969,10 @@ def settings_for_role(role: str, root=None, harness_name: str | None = None) -> 
     what it got before.
     """
     from . import harness as harness_mod
-    return harness_mod.get(harness_name).settings(role, root=root)
+    program = harness_mod.get(harness_name)
+    if agent is not None and program.name in ("claude", "codex"):
+        return program.settings(role, root=root, agent=agent)
+    return program.settings(role, root=root)
 
 
 def role_stop_hooks(role: str, root=None) -> list[dict]:
@@ -1272,13 +1275,19 @@ def admin_budget_prompt_hooks(role: str, root=None) -> list:
     return [{"hooks": [{"type": "command", "command": cmd, "timeout": 3}]}]
 
 
-def operator_capture_hooks(role: str, root=None) -> list:
-    """The administrator's pane is where the operator types (aegis-za4f.20).
+def operator_capture_hooks(role: str, root=None, agent: str | None = None) -> list:
+    """Per-agent capture, defaulting to the administrator role.
 
     The hook spools the prompt verbatim before any network call and never
     blocks; st's own attributed deliveries ("[from x] ...") are not captured.
     """
-    if role != "administrator" or root is None:
+    if root is None:
+        return []
+    from .config import load_or_default
+    # Settings emission must survive unreadable TOML, like the other hook builders.
+    cfg, _ = load_or_default(root)
+    enabled = cfg.operator_capture_by_agent.get(agent, role == "administrator")
+    if not enabled:
         return []
     cmd = (f"{shlex.quote(_hook_interpreter())} -m shantytown.operator_capture --root "
            + shlex.quote(str(Path(root).resolve())))
@@ -1294,7 +1303,7 @@ def stop_failure_hooks(root=None) -> list[dict]:
     }]}]
 
 
-def claude_settings_for_role(role: str, root=None) -> dict:
+def claude_settings_for_role(role: str, root=None, agent: str | None = None) -> dict:
     """The Claude Code settings.json a role needs. CLAUDE-CODE-SPECIFIC (this
     container and its keys) — owned by ClaudeHarness, which is the only thing
     that should call it. The hook EVENTS inside it are shantytown's and come
@@ -1317,7 +1326,7 @@ def claude_settings_for_role(role: str, root=None) -> dict:
             # QUERY-FIRST at session start (aegis-rcyd). See session_start_hooks.
             "SessionStart": session_start_hooks(root) + memory_hooks(root, 'start'),
             "UserPromptSubmit": (incident_recall_hooks() + admin_budget_prompt_hooks(role, root)
-                                 + operator_capture_hooks(role, root)),
+                                 + operator_capture_hooks(role, root, agent)),
             "Stop": [{"hooks": role_stop_hooks(role, root=root)},
                      {"hooks": [capture]}] + memory_hooks(root, 'stop'),
             # API errors bypass Stop. This handler is notification-only and
@@ -1879,8 +1888,8 @@ class ClaudeRuntime:
         assert program.carries_settings(launch, settings_path), \
             "compose produced a settings-less launch"
         from .account_auth import wrap
-        from .isolated_launch import wrap as isolate
-        return isolate(card, wrap(card, launch, self._root))
+        from .credentials import wrap as credential_wrap
+        return credential_wrap(card, wrap(card, launch, self._root), self._root)
 
     def settings_path(self, card: Agent) -> str | None:
         """The graph-aware settings artifact resolved for this launch."""
@@ -2140,7 +2149,7 @@ class ClaudeRuntime:
                    for m in self.AUTH_MARKERS)
 
     def limit_reached(self, screen: str) -> bool:
-        """Is this pane's MODEL out of usage budget? (Stiwi 2026-09-21)
+        """Is this pane's MODEL out of usage budget? (the operator 2026-09-21)
 
         TAIL-ONLY, exactly like auth_dead above and for the identical measured
         reason: an agent DISCUSSING a usage limit — reading this source, grepping

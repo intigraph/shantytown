@@ -104,6 +104,7 @@ def _chunk_argvs(chunk: str) -> list[list[str]]:
 # stranded text then blocked every later send to that pane.
 _CODEX_TYPED_POLL_S = 0.25
 _CODEX_TYPED_POLLS = 20
+_CODEX_LAUNCH_STABLE_POLLS = 6
 _CODEX_POLL_S = 0.15
 _CODEX_POLLS = 8
 _CODEX_ATTEMPTS = 2
@@ -111,6 +112,42 @@ _CODEX_DEADLINE_S = 25
 #: Extra polls (~12 s at _CODEX_POLL_S) once the composer no longer holds our
 #: body: Codex took it, so only observation, never a key, can settle delivery.
 _CODEX_OBSERVE_POLLS = 80
+
+
+_STARTUP_MARKER = re.compile(r'ST-STARTUP-(?:INBOX|ANCHOR)-COMPLETE:\S+')
+
+
+def _codex_launch_body(pane: str, text: str) -> bool:
+    """Whether this send is a launch body that needs framing and a settled paste.
+
+    Ephemeral panes were the only launches framed, so a relaunched crew Codex
+    on 0.177.x took its multi-kilobyte startup body as an unframed burst: the
+    Enter that followed joined Codex's paste heuristic and the prompt sat
+    typed and unsubmitted in the composer. Crew startup bodies are recognised
+    by the attributed sender and the completion marker launch delivery ends
+    them with; an ordinary message never carries both.
+    """
+    # Named-list jobs reuse a short name with a -N suffix once it is taken;
+    # without it, eph-task-dilo-3 got an unframed launch body.
+    if re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane):
+        return True
+    last = text.rstrip('\n').rsplit('\n', 1)[-1]
+    return (text.startswith('[from st startup] ')
+            and bool(_STARTUP_MARKER.fullmatch(last)))
+
+
+def _codex_framed_body(pane: str, text: str) -> bool:
+    """Whether a Codex send must be one framed paste submitted only once settled.
+
+    Launch bodies always are. So is ANY body longer than one chunk: unframed
+    chunks arrive inside Codex's paste-burst heuristic, which folds them into
+    `[Pasted Content N chars]` placeholders that keep repainting after the
+    composer first looks nonempty. An Enter sent on that first frame was lost,
+    and a 3.2k-character tend notice sat unsubmitted in a planner's composer
+    while every later send was refused as occupied. A single framed paste
+    followed by the settled-composer wait is the path launch bodies already use.
+    """
+    return _codex_launch_body(pane, text) or len(text) > _SEND_CHUNK
 
 
 def _codex_submission_busy(screen: str) -> bool:
@@ -968,6 +1005,14 @@ class Tmux:
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
         trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
+        bracketed = codex and submit and _codex_framed_body(pane, text)
+        if bracketed:
+            # Unframed startup writes can still be draining after the composer
+            # looks stable: Enter then joins Codex's heuristic paste burst and
+            # becomes a newline. Explicit framing makes the complete body one
+            # paste event, with the submission key outside that event.
+            subprocess.run(self._cmd("send-keys", "-t", pane, "-H",
+                                     "1b", "5b", "32", "30", "30", "7e"), check=True)
         for n, chunk in enumerate(chunks):
             if n:
                 self._refuse_in_mode(pane, sent=n)
@@ -976,6 +1021,10 @@ class Tmux:
                                check=True)
             if n + 1 < len(chunks):
                 time.sleep(_SEND_CHUNK_GAP_S)
+        if bracketed:
+            self._refuse_in_mode(pane, sent=len(chunks))
+            subprocess.run(self._cmd("send-keys", "-t", pane, "-H",
+                                     "1b", "5b", "32", "30", "31", "7e"), check=True)
         if trace is not None:
             trace.capture('paste-end', self.capture)
         # Refuse copy-mode before settling or returning an unsubmitted body.
@@ -988,6 +1037,15 @@ class Tmux:
             # of a submit. Read the settled chrome before choosing its key.
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
+            launch = _codex_framed_body(pane, text)
+            # Only startup bodies require the settled paste or nothing. A long
+            # ordinary body whose typed text Codex then takes out of the
+            # composer (into its queued follow-ups) ends the wait instead, and
+            # the checks after the key report what actually happened.
+            strict = _codex_launch_body(pane, text)
+            seen_typed = False
+            previous_composer = None
+            stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
                 if poll:
                     time.sleep(_CODEX_TYPED_POLL_S)
@@ -1002,7 +1060,24 @@ class Tmux:
                     raise PaneSubmissionUnverified(
                         "UNVERIFIED: typed Codex input not observed before initial submission")
                 if triage.input_state(current) == triage.INPUT_QUEUED:
-                    break
+                    if not launch:
+                        break
+                    # Large pastes can keep repainting after the composer
+                    # first becomes nonempty; Enter during ingestion is lost.
+                    # Compare only the composer, so unrelated chrome cannot
+                    # keep a settled paste waiting forever. This authorizes
+                    # the first key only, never a retry of clipped input.
+                    seen_typed = True
+                    composer = triage.codex_composer(current) or current
+                    stable_polls = stable_polls + 1 if composer == previous_composer else 0
+                    previous_composer = composer
+                    if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
+                        break
+                else:
+                    if seen_typed and not strict:
+                        break
+                    previous_composer = None
+                    stable_polls = 0
             else:
                 raise PaneSubmissionUnverified(
                     "UNVERIFIED: typed Codex input not observed before initial submission")
@@ -1147,7 +1222,7 @@ class Tmux:
         was_busy = _codex_submission_busy(before)
         # The experiment adds a retained-frame gate; flag OFF preserves
         # the existing owned-composer retry for launches and crew alike.
-        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+', pane))
+        launch = bool(re.fullmatch(r'st-eph-[a-z]+-[a-z0-9]+(?:-[0-9]+)?', pane))
         guarded_retry = launch and os.environ.get('SHANTY_CODEX_ENTER_RETRY') == '1'
         local_deadline = time.monotonic() + _CODEX_DEADLINE_S
         deadline = local_deadline if deadline is None else min(deadline, local_deadline)
@@ -1232,8 +1307,9 @@ class Tmux:
                                              "Tab" if busy else "Enter"), check=True)
                     retry_outcome = 'sent'
                 finally:
-                    if guarded_retry and trace:
-                        trace.capture('retry-enter-sent', self.capture, key='Enter',
+                    if trace:
+                        trace.capture('retry-enter-sent', self.capture,
+                                      key='Tab' if busy else 'Enter',
                                       outcome=retry_outcome)
                 was_busy = busy
             else:
@@ -1387,7 +1463,8 @@ class Tmux:
         try:
             subprocess.run(
                 self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-            if re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name):
+            from .ephemeral import is_ephemeral_name
+            if name.startswith('st-') and is_ephemeral_name(name[3:]):
                 # Preserve native exit facts until ordinary job teardown.
                 subprocess.run(self._cmd('set-option', '-w', '-t', name,
                     'remain-on-exit', 'on'), check=True)
@@ -1530,7 +1607,7 @@ class Tmux:
         """Replace the PROCESS in the session's pane, KEEPING the session.
 
         This is the difference between cycling an agent and evicting its
-        operator, and it is the whole of Stiwi's 2026-09-21 complaint: "it
+        operator, and it is the whole of the operator's 2026-09-21 complaint: "it
         kicked me out of claude code and i had to reattach". `kill_session`
         destroys the session, and destroying a session DETACHES every client
         attached to it — so the human watching an agent get cycled was dropped
@@ -1597,7 +1674,8 @@ class Tmux:
             return
         # A retained dead pane's PID may already have been reused. Removing its
         # tmux session must never signal that unrelated process.
-        dead_job = (re.fullmatch(r'st-eph-(?:task|review|merge|triage)-[0-9a-f]{6}', name)
+        from .ephemeral import is_ephemeral_name
+        dead_job = (name.startswith('st-') and is_ephemeral_name(name[3:])
                     and self.exit_observation(name) is not None)
         pane_pid = None if dead_job else self._pane_pid(name)
         subprocess.run(self._cmd("kill-session", "-t", name), check=True)

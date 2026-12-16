@@ -23,10 +23,11 @@ class Observation:
     since: float = 0
     observed: float = 0
     error: str = ''
+    retained_hold: bool = False
 
     @property
     def held(self):
-        return self.state in {'active', 'manual', 'ending'}
+        return self.retained_hold or self.state in {'active', 'manual', 'ending'}
 
 
 @dataclass(frozen=True)
@@ -54,9 +55,8 @@ class Status:
 
     @property
     def build_unknown(self):
-        """A builds-only detector whose state cannot be read. Builds fail CLOSED on
-        it, launches do not: unknown playback must not stall the fleet, but it must
-        not let a cargo build start over a film either."""
+        """Unreadable builds-only detectors, for diagnostics. UNKNOWN alone fails
+        open; a last good active/ending observation retains its lift delay."""
         return tuple(name for name, status in self.entries
                      if status.state == 'unknown' and self.effect(name) == NO_HEAVY_BUILDS)
 
@@ -68,7 +68,7 @@ class Status:
     @property
     def builds_held(self):
         """Heavy local builds must wait. A launch hold or throttle implies it."""
-        return bool(self.held or self.throttled or self.build_reasons or self.build_unknown)
+        return bool(self.held or self.throttled or self.build_reasons)
 
     @property
     def held(self):
@@ -76,14 +76,10 @@ class Status:
 
     @property
     def throttled(self):
-        """Crew CPU slowdown applies. A superset of held: gaming's `shader` state
-        (a Steam precompile with no game) throttles without holding dispatch
-        (aegis-da2tfj). A builds-only detector (media) never throttles: the
-        operator's media rule is "still do work, just refrain from heavy builds", and
-        throttling every crew pane under it slowed the fleet while the render said
-        only builds were held (aegis-nh4 review)."""
-        return any(getattr(s, 'throttled', s.held) for n, s in self.entries
-                   if self.effect(n) == FULL)
+        """Full holds slow crew panes. Steam shader compilation also needs
+        CPU headroom even when the gaming policy only defers builds."""
+        return self.held or any(name == 'gaming' and value.state == 'shader'
+                                for name, value in self.entries)
 
     @property
     def build_refusal(self):
@@ -94,9 +90,6 @@ class Status:
             return (f"QUIET-TIME HEAVY BUILDS HELD — {', '.join(self.build_reasons)}; heavy local "
                     'builds (cargo build/test/clippy) refused, launches, dispatch and respawns '
                     'continue. Retry after the hold lifts (lift_delay after the signal ends).')
-        if self.build_unknown:
-            return (f"QUIET-TIME HEAVY BUILDS HELD — {', '.join(self.build_unknown)} UNKNOWN; heavy "
-                    'local builds refused until a probe reads it. Launches continue.')
         return ''
 
     @property
@@ -111,7 +104,7 @@ class Status:
         # reported as throttled instead. Surfacing it as its own aggregate state would
         # send the coordinator a SHADER message and then a false "HOLD LIFTED" for
         # every background Steam precompile.
-        return ('clear' if any(s.state in {'clear', 'shader'} for _, s in self.entries) else
+        return ('clear' if self.build_reasons or any(s.state in {'clear', 'shader'} for _, s in self.entries) else
                 'unknown' if any(s.state == 'unknown' for _, s in self.entries) else 'off')
 
     @property
@@ -176,7 +169,12 @@ def _read(root, spec, now):
             raise ValueError('stale observation or changed config')
         if data['state'] not in {'active', 'ending', 'clear', 'unknown'}:
             raise ValueError('invalid state')
-        return Observation(data['state'], data['since'], data['observed'], data.get('error', ''))
+        good = data.get('last_good', {})
+        retained = (spec.effect == NO_HEAVY_BUILDS and data['state'] == 'unknown'
+                    and good.get('state') in {'active', 'ending'}
+                    and 0 <= now - good.get('observed', 0) < spec.lift_delay)
+        return Observation(data['state'], data['since'], data['observed'],
+                           data.get('error', ''), retained)
     except (OSError, ValueError, KeyError, TypeError):
         return Observation('unknown', error='scheduled observation missing, stale or invalid')
 
@@ -190,9 +188,15 @@ def _probe(root, spec, proc, now):
             return _read(root, spec, now)
         try:
             previous = json.loads((path / 'state.json').read_text())
-            if previous['config'] != fingerprint(spec) or not 0 <= now - previous['observed'] <= gaming.MAX_AGE:
+            if previous['config'] != fingerprint(spec):
                 previous = {}
         except (OSError, ValueError, TypeError, KeyError):
+            previous = {}
+        last_good = previous.get('last_good', {})
+        if previous.get('state') in {'active', 'ending', 'clear'}:
+            last_good = {key: previous[key] for key in ('state', 'since', 'observed')}
+        failures = previous.get('failures', [])[-16:]
+        if not 0 <= now - previous.get('observed', 0) <= gaming.MAX_AGE:
             previous = {}
         data = dict(config=fingerprint(spec), observed=now, since=0, state='unknown')
         try:
@@ -222,6 +226,12 @@ def _probe(root, spec, proc, now):
         except Exception as exc:
             # Credentials, URLs and response bodies must never reach state or logs.
             data['error'] = f'{spec.kind} observation failed ({type(exc).__name__})'
+        if data['state'] != 'unknown':
+            last_good = {key: data[key] for key in ('state', 'since', 'observed')}
+        else:
+            # Readers' fixed diagnostics and exception class names exclude payloads.
+            failures.append(dict(observed=now, error=data['error']))
+        data.update(last_good=last_good, failures=failures[-16:])
         write_json_atomic(path / 'state.json', data)
         return _read(root, spec, now)
 
@@ -249,9 +259,8 @@ def _collect(root, *, probing=False, proc=Path('/proc'), now=None):
             detecting = enabled(root, spec)
         entries.append((spec.name, value))
         probe_enabled.append((spec.name, detecting))
-    return (entries[0][1] if len(entries) == 1 else
-            Status(tuple(entries), tuple((spec.name, spec.effect) for spec in policy.detectors),
-                   tuple(probe_enabled)))
+    return Status(tuple(entries), tuple((spec.name, spec.effect) for spec in policy.detectors),
+                  tuple(probe_enabled))
 
 
 def read(root, *, now=None):

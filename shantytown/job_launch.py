@@ -25,7 +25,15 @@ BASE = (Path('/Library/Application Support/Shantytown/jobs') if sys.platform == 
         else Path('/etc/shantytown/jobs'))
 HELPER = Path('/usr/local/libexec/st-job-launcher')
 OWNER = 0
-_NAME = re.compile(r'eph-(review|merge|triage|task)-[0-9a-f]{6}')
+class _JobName:
+    """Registered job principals: hex or configured list names (aegis-j91)."""
+    @staticmethod
+    def fullmatch(name):
+        from .ephemeral import is_job_name
+        return is_job_name(name, 'review', 'merge', 'triage', 'task')
+
+
+_NAME = _JobName()
 IDENTITY_FIELDS = {'version', 'principal', 'controller_uid', 'uid', 'gid', 'username', 'home', 'root'}
 FIELDS = IDENTITY_FIELDS | {'controller_root', 'workspace', 'settings', 'harness', 'request', 'argv', 'environment', 'review'}
 ENVIRONMENT = {'PATH', 'LANG', 'LC_ALL', 'TERM', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}
@@ -496,14 +504,36 @@ def execute(spec):
     maximum = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     if maximum == resource.RLIM_INFINITY or maximum > 1048576:
         raise IdentityError('cannot bound inherited file descriptors')
+    from .job_forgejo_auth import protected_environment
+    credentials = protected_environment(spec)
+    from .credentials import protected_payloads, materialize
+    generic_payloads = protected_payloads(spec)
+    if set(generic_payloads) & {'SHANTY_FORGE_TOKEN', 'SHANTY_FORGE_TOKEN_FILE'}:
+        credentials = {}
+    argv = list(spec['argv'])
+    if spec.get('harness') == 'codex' and (credentials.get('SHANTY_FORGE_TOKEN') or generic_payloads):
+        if Path(argv[0]).name == 'codex':
+            argv[1:1] = ['-c', 'features.shell_snapshot=false',
+                         '-c', 'features.shell_snapshot_v2=false']
+        else:
+            # A custom executable may start its own capturing daemon. Refuse
+            # only PR authentication until its capture posture is verifiable.
+            if generic_payloads:
+                raise IdentityError('credential delivery requires a supported Codex executable')
+            credentials = {'SHANTY_FORGE_AUTH_ERROR': '1'}
     drop_identity(spec)
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
-               LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'])
+               LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],
+               SEEDS_PRIORITY='background')
+    task = f"eph-{spec['request']['job']}-{spec['request']['item']}"
+    env.update(SHANTY_TASK=task, QUIPU_TASK=task, QUIPU_AGENT=spec['principal'])
     from .actor_identity import config_environment
     env.update(config_environment())
+    env.update(credentials)
+    env.update(materialize(generic_payloads, spec['home']))
     os.chdir(spec['workspace'])
     os.closerange(3, maximum)
-    os.execve(spec['argv'][0], spec['argv'], env)
+    os.execve(argv[0], argv, env)
 
 
 def running_uid(uid):

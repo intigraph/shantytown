@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import stores
 from .ask_visibility import is_ask
-from .inbox import is_message, is_unworkable
+from .inbox import is_board_message, is_unworkable
 from .protocols import (BLOCKER_KIND_LABELS, WorkItem, blocker_kind,
                         _PLATE_RANK, is_blocked, plate_key)
 
@@ -294,6 +294,7 @@ class BeadsTracker:
             description=(None if "description" not in d else
                          "" if d["description"] is None else d["description"]),
             assignee=d.get("assignee"),
+            assignee_missing="assignee" not in d,
             # bd's own numbering, 0 = highest. _priority never invents one: a
             # bead with no priority arrives as None so a governed dispatch can
             # say "nobody stated how important this is" instead of guessing.
@@ -535,7 +536,8 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
     # UNIONED across every configured store (aegis-qmfa1). list_rows() raises
     # rather than returning a partial union, preserving this reader's rule that
     # could-not-look must never render as empty-plate.
-    rows_ = rows(tracker)
+    from .directive_rank import annotate
+    rows_ = annotate(rows(tracker), None)
     ready_ids = ready_ids_or_none(tracker)
     mine = [
         x for x in rows_
@@ -546,7 +548,7 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
         # so the marker is the mechanism, and it is the same predicate files.plate
         # uses. Measured need: `st mail -d` items titled "mail: ..." are open and
         # assigned on the live aegis store today, i.e. sitting on real plates.
-        and not is_message(x.get("title", ""))
+        and not is_board_message(x.get("title", ""))
         and not is_ask(x)
         # BLOCKED and DEFERRED are not workable, so serving either cycles the
         # agent: it burns a turn discovering that, stops, and the next stop hands
@@ -569,7 +571,7 @@ def plate(tracker: "BeadsTracker", agent: str) -> "WorkItem | None":
     mine.sort(key=lambda x: plate_key(x.get("status"), _priority(x),
                                       x.get("id", ""), ready_ids, rank=x.get("rank"),
                                       due_at=x.get("due_at"), created_at=x.get("created_at"),
-                                      lane=x.get("lane")))
+                                      lane=x.get("lane"), directive=bool(x.get("directive_links"))))
     top = mine[0]
     item = WorkItem(
         id=top.get("id", ""),

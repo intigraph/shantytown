@@ -93,7 +93,7 @@ def test_with_nothing_preapproved_the_card_states_the_annotation_rule():
 def test_a_narrowed_server_is_absent_from_the_preapproved_line():
     """The n549ii flip: homelab leaves the list so its annotations govern. The
     card must stop naming it, or it promises tools that are now refused."""
-    out = _card("codex", ("bobbin", "forgejo", "agent")).render()
+    out = _card("codex", ("bobbin", "example_forge", "agent")).render()
     assert "Pre-approved" in out
     assert "homelab" not in out
 

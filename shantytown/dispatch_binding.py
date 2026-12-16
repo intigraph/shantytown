@@ -25,11 +25,12 @@ def task_digest(item):
     # All other task data and the independent exact revision remain bound.
     # Queue admission is checked separately before a fresh send. Adding lane
     # to WorkItem must not invalidate a receipt already submitted by the older
-    # reader which could not expose it. The read's source tx is observation
-    # metadata, not task scope, and must not invalidate older receipts either.
+    # reader which could not expose it. Source tx and the missing assignee
+    # flag describe the read and must not invalidate older receipts either.
     # Rank and all original scope stay bound.
     return digest({k: v for k, v in asdict(item).items()
-                   if k not in {'revision', 'status', 'assignee', 'defer_until', 'updated_at', 'lane', 'tx'}})
+                   if k not in {'revision', 'status', 'assignee', 'assignee_missing',
+                                'defer_until', 'updated_at', 'lane', 'tx'}})
 
 
 class FilesAssignments:
@@ -308,7 +309,14 @@ class Binding:
         try:
             proof = self.assignments.read(row)
         except Exception as error:
-            status['native_reason'] = type(error).__name__
+            # Exception names hid the store's refusal even after assignment
+            # landed, leaving the worker with no safe recovery instruction.
+            status['native_reason'] = 'NativeAssignmentUnproven'
+            status['native_detail'] = ' '.join(str(error).split())[:600]
+            status['recovery'] = (
+                'Restore native read access if refused; inspect the exact revision and dispatch '
+                'transition comment against this receipt, then reconcile again. '
+                'Changed scope requires operator resolution. Never resend or claim by hand.')
         else:
             status['native_assignment'] = proof
             expected = dict(ReceiptStore._scope(row), revision=proof['revision'])

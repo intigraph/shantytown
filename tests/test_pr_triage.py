@@ -5,7 +5,7 @@ import pytest
 
 from shantytown import cli, ephemeral as eph, pr_events as pe, pr_triage as pt
 from test_ephemeral import _st, store  # noqa: F401
-from test_pr_events import _ev, _write, HEAD, NEWER
+from test_pr_events import _ev, _write, HEAD, NEWER, offline_source_checkout  # noqa: F401
 
 NOW = datetime(2026, 11, 29, tzinfo=timezone.utc).timestamp()
 
@@ -18,8 +18,20 @@ def info(**over):
                 base=dict(ref='main', repo=dict(full_name='o/n')), **over)
 
 
-def forge(pr, *, status='success', conclusion='success'):
-    def gh(path):
+def queue_answer(pr, *, queued=False, state=None, head=None):
+    entry = dict(state=state) if state else None
+    return dict(data=dict(repository=dict(pullRequest=dict(
+        headRefOid=head or pr['head']['sha'], isInMergeQueue=queued, mergeQueueEntry=entry))))
+
+
+def forge(pr, *, status='success', conclusion='success', queue=None, reads=None):
+    def gh(path, *args):
+        if reads is not None:
+            reads.append(path)
+        if path == 'graphql':
+            if isinstance(queue, Exception):
+                raise queue
+            return queue if queue is not None else queue_answer(pr)
         if '/pulls?' in path:
             return [pr] if '&page=1' in path else []
         if '/pulls/' in path:
@@ -27,7 +39,11 @@ def forge(pr, *, status='success', conclusion='success'):
         if '/status' in path:
             return dict(state=status)
         if '/check-runs' in path:
-            return dict(total_count=1, check_runs=[dict(conclusion=conclusion)])
+            return dict(total_count=1, check_runs=[dict(name='test', head_sha=pr['head']['sha'],
+                status='completed' if conclusion else 'in_progress', conclusion=conclusion)])
+        if '/issues/' in path and '/comments' in path:
+            page = int(path.split('&page=')[1]) if '&page=' in path else 1
+            return pr.get('verdict_comments', [])[(page - 1) * 100:page * 100]
         raise RuntimeError('unexpected fixture endpoint: ' + path)
     return gh
 
@@ -72,9 +88,9 @@ def test_discovery_pages_and_reports_unreadable_coverage(monkeypatch):
     monkeypatch.setattr(pt, 'PAGE_SIZE', 1)
     pr = info()
     calls = []
-    def gh(path):
+    def gh(path, *args):
         calls.append(path)
-        return forge(pr)(path)
+        return forge(pr)(path, *args)
     assert len(pt.discover([_ev()], gh=gh, now=NOW)[0]) == 1
     assert any('page=2' in p for p in calls)
     events, problems = pt.discover([_ev()], gh=lambda _: (_ for _ in ()).throw(RuntimeError('offline')), now=NOW)
@@ -87,7 +103,7 @@ def test_drain_discovers_a_pr_without_its_own_event_once(store, tmp_path, monkey
     root, panes, launched = store
     pr = info(); pr['number'] = 8
     base_gh = forge(pr)
-    monkeypatch.setattr(cli, '_gh_json', lambda p: dict(state='closed') if p.endswith('/pulls/1') else base_gh(p))
+    monkeypatch.setattr(cli, '_gh_json', lambda p, *a: dict(state='closed') if p.endswith('/pulls/1') else base_gh(p, *a))
     # Repository coverage comes from another historical PR in the stream.
     path = _write(tmp_path / 'events', _ev(pr=1, item='it-other'))
     assert _st(root, '--drain-events', str(path)) == cli.OK
@@ -113,6 +129,8 @@ def test_triage_takes_precedence_over_review_and_auto_merge(store, tmp_path, mon
 @pytest.mark.parametrize('status,conclusion', [('success', 'success'), ('pending', None)])
 def test_blocked_waiting_pr_still_recruits_review(store, tmp_path, monkeypatch,
                                                 status, conclusion):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, 'disarm', lambda *a, **k: ('unarmed', 'verified'))
     root, panes, launched = store
     with (root / 'shantytown.toml').open('a') as f:
         f.write('[ephemeral.harness_by_job]\nreview = "claude"\n')
@@ -120,7 +138,7 @@ def test_blocked_waiting_pr_still_recruits_review(store, tmp_path, monkeypatch,
     pr.update(created_at='2026-11-28T12:00:00Z', mergeable_state='blocked')
     monkeypatch.setattr(cli.time, 'time', lambda: NOW)
     monkeypatch.setattr(cli, '_gh_json', forge(pr, status=status, conclusion=conclusion))
-    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'required')
     path = _write(tmp_path / 'events', _ev(job='review'))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['review']
@@ -151,6 +169,8 @@ def test_pr_triage_can_repair_but_protected_alert_triage_cannot():
 
 
 def test_repaired_clean_new_head_returns_to_review(store, tmp_path, monkeypatch):
+    from shantytown import pr_auto_merge
+    monkeypatch.setattr(pr_auto_merge, 'disarm', lambda *a, **k: ('unarmed', 'verified'))
     root, panes, launched = store
     with (root / 'shantytown.toml').open('a') as f:
         f.write('[ephemeral.harness_by_job]\nreview = \"claude\"\n')
@@ -158,7 +178,7 @@ def test_repaired_clean_new_head_returns_to_review(store, tmp_path, monkeypatch)
     pe.settle(root, old, 'admitted', NOW)
     pr = info(); pr['head']['sha'] = NEWER
     monkeypatch.setattr(cli, '_gh_json', forge(pr))
-    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a: 'required')
+    monkeypatch.setattr(cli, '_spawn_review_mode', lambda *a, **k: 'required')
     path = _write(tmp_path / 'events', _ev(job='review', head=NEWER))
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert [r['job'] for r in eph.records(root)] == ['review']
@@ -199,3 +219,483 @@ def test_protected_triage_cannot_close_any_pr():
         pt.close_superseded(dict(job='triage', repo='o/n', pr=7, state=eph.LIVE,
                                 uid_binding={'uid': 123}), HEAD, 8, 'reason',
                             gh=lambda *a: pytest.fail('protected job reached forge'))
+
+
+@pytest.mark.parametrize('conclusion', ['cancelled', 'startup_failure', 'neutral', None])
+def test_latest_nonfailure_never_recruits(conclusion):
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    calls = []
+    def gh(path, *args):
+        calls.append(path)
+        if '/check-runs?' in path and 'filter=latest' not in path:
+            return dict(total_count=2, check_runs=[
+                dict(name='test', head_sha=HEAD, status='completed', conclusion='cancelled'),
+                dict(name='test', head_sha=HEAD, status='in_progress', conclusion=None)])
+        return forge(pr, conclusion=conclusion)(path, *args)
+    assert pt.discover([_ev()], gh=gh, now=NOW) == ([], [])
+    assert any('filter=latest' in path for path in calls)
+
+
+@pytest.mark.parametrize('conclusion', ['failure', 'timed_out', 'action_required'])
+def test_latest_failure_attempted_once_even_after_refusal(store, tmp_path, monkeypatch, conclusion):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion=conclusion))
+    path = _write(tmp_path / 'events', _ev())
+    original = cli._cmd_spawn
+    attempts = []
+    def refuse(ns):
+        if not ns.drain_events:
+            attempts.append(ns.head)
+            return cli.CANNOT_TELL
+        return original(ns)
+    monkeypatch.setattr(cli, '_cmd_spawn', refuse)
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert attempts == [HEAD]
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert attempts == [HEAD]
+    pr['head']['sha'] = NEWER
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert attempts == [HEAD, NEWER]
+
+
+def test_failing_set_identity_is_stable_and_rearms_for_different_checks():
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    names = ['test', 'lint']
+    def gh(path, *args):
+        if '/check-runs?' in path:
+            return dict(total_count=len(names), check_runs=[dict(
+                name=name, head_sha=HEAD, status='completed', conclusion='failure') for name in names])
+        return forge(pr)(path, *args)
+    def event():
+        return pt.discover([_ev()], gh=gh, now=NOW)[0][0]
+    first = event()
+    names.reverse()
+    assert event()['event_id'] == first['event_id']
+    names.pop()
+    assert event()['event_id'] != first['event_id']
+
+
+def test_cancelled_rerun_and_stale_red_event_launch_nothing(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion=None))
+    path = _write(tmp_path / 'events', _ev(job='triage', reason='ci-red'))
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert launched == []
+    assert eph.records(root) == []
+
+
+@pytest.mark.parametrize('failed_launch', [False, True])
+def test_latest_failure_launches_once(store, tmp_path, monkeypatch, failed_launch):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion='failure'))
+    path = _write(tmp_path / 'events', _ev())
+    original = cli._cmd_spawn
+    attempts = []
+    def spawn(ns):
+        if not ns.drain_events:
+            attempts.append(ns.head)
+            out = original(ns)
+            return cli.CANNOT_TELL if failed_launch else out
+        return original(ns)
+    monkeypatch.setattr(cli, '_cmd_spawn', spawn)
+    assert _st(root, '--drain-events', str(path)) == (cli.CANNOT_TELL if failed_launch else cli.OK)
+    assert len(launched) == 1
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert attempts == [HEAD]
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize('change', [dict(head_sha=NEWER), dict(status='in_progress')])
+def test_failure_requires_completed_current_head(change):
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    def gh(path, *args):
+        data = forge(pr, conclusion="failure")(path, *args)
+        if '/check-runs?' in path:
+            data['check_runs'][0].update(change)
+        return data
+    assert pt.discover([_ev()], gh=gh, now=NOW) == ([], [])
+
+
+@pytest.mark.parametrize("reason", ["pr-old", "pr-dirty", "ci-red"])
+@pytest.mark.parametrize("verdict", ["blocked", "done"])
+@pytest.mark.parametrize("blocker", ["hold", "transport"])
+@pytest.mark.parametrize("launch_delay", [0, 180])
+def test_blocked_triage_reoffers_same_head_after_hold_clears(store, tmp_path, monkeypatch, reason, verdict, blocker, launch_delay):
+    root, panes, launched = store
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    pr = info()
+    if reason == "pr-dirty":
+        pr["mergeable_state"] = "dirty"
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    (job,) = eph.records(root)
+    clock[0] += launch_delay
+    job["spawned_at"] = clock[0]
+    eph.write(root, job)
+    # A live repair must never recruit a duplicate.
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1
+    job.update(state=eph.DONE, result=dict(verdict=verdict))
+    eph.write(root, job)
+    clock[0] += 10
+    if blocker == "hold":
+        pr["labels"] = [dict(name="hold")]
+    else:
+        def unavailable(*args):
+            raise OSError("transport UNKNOWN")
+        monkeypatch.setattr(cli, "_gh_json", unavailable)
+    assert _st(root, "--drain-events", str(path)) == (cli.OK if blocker == "hold" else cli.CANNOT_TELL)
+    assert len(launched) == 1
+    pr["labels"] = []
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    clock[0] += 10
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == (2 if verdict == "blocked" else 1)
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == (2 if verdict == "blocked" else 1)
+
+
+@pytest.mark.parametrize("state,verdict", [(eph.LIVE, "blocked"), (eph.ENDING, "blocked"),
+                                           (eph.DONE, "done"), (eph.DONE, None)])
+def test_triage_retry_needs_explicit_blocked_and_teardown(tmp_path, state, verdict):
+    event = _ev(job="triage", reason="pr-old")
+    pe.settle(tmp_path, event, "spawning", 10)
+    pe.settle(tmp_path, event, "admitted", 12)
+    job = dict(job="triage", repo="o/n", pr=7, head=HEAD, spawned_at=11,
+               state=state, result=dict(verdict=verdict))
+    assert pe.blocked_triages(tmp_path, [job]) == set()
+    job.update(state=eph.DONE, result=dict(verdict="blocked"))
+    assert pe.blocked_triages(tmp_path, [job]) == {event["event_id"]}
+    pe.settle(tmp_path, event, "spawning", 20)
+    pe.settle(tmp_path, event, "admitted", 22)
+    assert pe.blocked_triages(tmp_path, [job]) == set()
+
+
+@pytest.mark.parametrize("reason", ["pr-old", "pr-dirty", "ci-red"])
+def test_fourth_blocked_triage_settles_head_at_retry_cap(store, tmp_path, monkeypatch, reason):
+    root, panes, launched = store
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    pr = info()
+    if reason == "pr-dirty":
+        pr["mergeable_state"] = "dirty"
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    for attempt in range(4):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == attempt + 1
+        job = max(eph.records(root), key=lambda j: j["spawned_at"])
+        job.update(state=eph.DONE, result=dict(verdict="blocked"))
+        eph.write(root, job)
+        clock[0] += 10
+    for _ in range(2):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == 4
+    capped = [r for r in pe.settled(root).values() if r["outcome"] == "capped"]
+    assert len(capped) == 1
+    assert capped[0]["detail"] == "retry cap reached"
+
+
+def test_blocked_triage_cap_is_per_head_and_counts_only_finished_blocked_jobs():
+    def job(**over):
+        return dict(dict(job="triage", repo="o/n", pr=7, head=HEAD,
+                         state=eph.DONE, result=dict(verdict="blocked")), **over)
+    jobs = [job(reason=reason) for reason in ("pr-old", "pr-dirty", "ci-red")]
+    jobs += [job(head=NEWER), job(pr=8), job(repo="other/repo"),
+             job(state=eph.ENDING), job(result=dict(verdict="done")), job(job="review")]
+    assert pe.blocked_triage_caps(jobs) == set()
+    jobs.append(job(reason="ci-red", failing=["new-check"]))
+    assert pe.blocked_triage_caps(jobs) == {("o/n", 7, HEAD)}
+
+
+@pytest.mark.parametrize("verdict,cause", [("failed", "timeout"), (None, "timeout"),
+                                           ("failed", "report"), ("failed", "failed")])
+def test_failed_triage_reoffers_after_fresh_discovery(store, tmp_path, monkeypatch, verdict, cause):
+    root, panes, launched = store
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, "time", lambda: clock[0])
+    monkeypatch.setattr(cli, "_gh_json", forge(info()))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    for attempt, result in enumerate([(verdict, cause), ("blocked", "report"),
+                                      ("failed", "timeout"), ("blocked", "report")]):
+        assert _st(root, "--drain-events", str(path)) == cli.OK
+        assert len(launched) == attempt + 1
+        job = max(eph.records(root), key=lambda j: j["spawned_at"])
+        # Neither a live job nor a result awaiting teardown can re-offer.
+        for state in (eph.LIVE, eph.ENDING):
+            job.update(state=state, result=dict(verdict=result[0], cause=result[1]))
+            eph.write(root, job)
+            count = len(launched)
+            assert _st(root, "--drain-events", str(path)) == cli.OK
+            assert len(launched) == count
+        job.update(state=eph.DONE)
+        eph.write(root, job)
+        clock[0] += 10
+    assert len(launched) == 4
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 4
+    assert any(r.get("detail") == "retry cap reached" for r in pe.settled(root).values())
+
+
+@pytest.mark.parametrize("verdict,cause", [("diagnosed", "timeout"), ("done", "timeout"),
+    (None, "report"), ("failed", "launch refused"), ("failed", "launch failed"),
+    ("failed", "launch requeued")])
+def test_success_and_launch_handling_do_not_reoffer(tmp_path, verdict, cause):
+    event = _ev(job="triage", reason="pr-old")
+    pe.settle(tmp_path, event, "spawning", 10)
+    pe.settle(tmp_path, event, "admitted", 12)
+    job = dict(job="triage", repo="o/n", pr=7, head=HEAD, spawned_at=11,
+               state=eph.DONE, result=dict(verdict=verdict, cause=cause))
+    assert pe.blocked_triages(tmp_path, [job]) == set()
+    assert pe.blocked_triage_caps([job] * 4) == set()
+
+
+def test_slow_blocked_attempts_match_until_next_spawn(tmp_path):
+    event = _ev(job="triage", reason="pr-old")
+    jobs = []
+    for start in (10, 300):
+        pe.settle(tmp_path, event, "spawning", start)
+        pe.settle(tmp_path, event, "admitted", start + 2)
+        assert pe.blocked_triages(tmp_path, jobs) == set()
+        job = dict(job="triage", repo="o/n", pr=7, head=HEAD,
+                   spawned_at=start + 180, state=eph.LIVE,
+                   result=dict(verdict="blocked"))
+        jobs.append(job)
+        for state in (eph.LIVE, eph.ENDING):
+            job["state"] = state
+            assert pe.blocked_triages(tmp_path, jobs) == set()
+        job["state"] = eph.DONE
+        assert pe.blocked_triages(tmp_path, jobs) == {event["event_id"]}
+    job["result"] = dict(verdict="done")
+    assert pe.blocked_triages(tmp_path, jobs) == set()
+
+
+@pytest.mark.parametrize("next_spawn", [190, 191])
+def test_triage_attempt_window_excludes_next_check_set(tmp_path, next_spawn):
+    old = _ev(job="triage", reason="pr-old")
+    new = _ev(job="triage", reason="ci-red",
+              event_id=pe.triage_id("o/n", 7, HEAD, ["test"]))
+    assert old["event_id"] != new["event_id"]
+    pe.settle(tmp_path, old, "spawning", 10)
+    pe.settle(tmp_path, old, "admitted", 12)
+    pe.settle(tmp_path, new, "spawning", next_spawn)
+    pe.settle(tmp_path, new, "admitted", next_spawn + 2)
+    job = dict(job="triage", repo="o/n", pr=7, head=HEAD,
+               spawned_at=190, state=eph.DONE, result=dict(verdict="blocked"))
+    expected = new if next_spawn == 190 else old
+    assert pe.blocked_triages(tmp_path, [job]) == {expected["event_id"]}
+
+
+@pytest.mark.parametrize('summary', ['public publication refused: commit 1: configured-tracker-id',
+                                    'policy refusal', 'startup delivery failed'])
+def test_terminal_refusal_survives_later_startup_retry(tmp_path, summary):
+    event = _ev(job='triage', reason='pr-old')
+    pe.settle(tmp_path, event, 'spawning', 10)
+    pe.settle(tmp_path, event, 'admitted', 12)
+    job = dict(job='triage', repo='o/n', pr=7, head=HEAD, spawned_at=11,
+               state=eph.DONE, result=dict(verdict='blocked', summary=summary))
+    retry = dict(job, spawned_at=15, result=dict(verdict='failed', cause='timeout'))
+    assert pe.blocked_triages(tmp_path, [job, retry]) == set()
+    job['head'] = NEWER
+    assert pe.blocked_triages(tmp_path, [job, retry]) == {event['event_id']}
+
+
+def test_terminal_refusal_blocks_new_check_set_at_same_head(store, tmp_path, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(info(), conclusion='failure'))
+    pe.settle(root, _ev(), 'admitted', NOW)
+    path = _write(tmp_path / 'events', _ev())
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    (job,) = eph.records(root)
+    job.update(state=eph.DONE, publication_refusal='public publication refused')
+    eph.write(root, job)
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert len(launched) == 1
+    assert any(r.get('detail') == 'terminal refusal at this head' for r in pe.settled(root).values())
+
+
+@pytest.mark.parametrize('state', sorted(pt.QUEUED))
+def test_a_pr_in_the_merge_queue_recruits_no_triage_and_says_so(state, capsys):
+    pr = info()
+    gh = forge(pr, queue=queue_answer(pr, queued=True, state=state))
+    events, problems = pt.discover([_ev()], gh=gh, now=NOW)
+    assert (events, problems) == ([], [])
+    assert f'skip triage o/n#7@{HEAD[:8]} (pr-old): in merge queue ({state})' in capsys.readouterr().err
+
+
+def test_an_ejected_queue_entry_is_repair_work_again():
+    pr = info()
+    gh = forge(pr, queue=queue_answer(pr, queued=True, state='UNMERGEABLE'))
+    events, problems = pt.discover([_ev()], gh=gh, now=NOW)
+    assert problems == []
+    assert [e['reason'] for e in events] == ['pr-old']
+
+
+@pytest.mark.parametrize('queue', [
+    RuntimeError('gh api graphql failed: rate limited'),
+    dict(data=dict(repository=dict(pullRequest=None))),
+    'moved-head',
+    'no-entry-state',
+])
+def test_an_unproved_queue_state_is_unknown_and_recruits_nothing(queue):
+    pr = info()
+    if queue == 'moved-head':
+        queue = queue_answer(pr, queued=False, head='f' * 40)
+    elif queue == 'no-entry-state':
+        queue = queue_answer(pr, queued=True)
+    events, problems = pt.discover([_ev()], gh=forge(pr, queue=queue), now=NOW)
+    assert events == []
+    assert len(problems) == 1 and 'merge-queue state UNKNOWN' in problems[0]
+
+
+def test_a_pr_with_no_repair_reason_never_reads_the_queue():
+    pr = info(); pr.update(created_at='2026-11-28T12:00:00Z')
+    reads = []
+    events, problems = pt.discover([_ev()], gh=forge(pr, reads=reads), now=NOW)
+    assert (events, problems) == ([], [])
+    assert 'graphql' not in reads
+
+
+_budgeted_gh = cli._gh_json
+
+
+def _budgeted_ci_drain(tmp_path, monkeypatch, comments=None):
+    pr = info(verdict_comments=comments or [])
+    pr["created_at"] = "2026-11-28T12:00:00Z"
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    gh = forge(pr, conclusion="failure")
+    def request(path, *args):
+        if path == "rate_limit":
+            return {"resources": {"core": {"remaining": 5000}}}
+        return gh(path, *args)
+
+    monkeypatch.setattr(cli, "_gh_json", _budgeted_gh)
+    monkeypatch.setattr(cli, "_gh_request", request)
+    path = _write(tmp_path / "events", _ev())
+    return ("--drain-events", str(path), "--github-rest-budget")
+
+
+# aegis-87h added one counted read (the PR's verdict comments, for the hold
+# check) between the PR re-read and publication, so each later stage is +1.
+@pytest.mark.parametrize("limit", ["6", "7", "8", "9"], ids=["pr", "verdicts", "publication", "binding"])
+def test_budget_defers_ci_preflight_without_consuming_attempt(store, tmp_path, monkeypatch, limit):
+    root, _, launched = store
+    args = _budgeted_ci_drain(tmp_path, monkeypatch)
+    assert _st(root, *args, limit, "1000") == cli.CANNOT_TELL
+    assert not eph.live(root) and not eph.tickets(root)
+    assert not launched and not pe.attempted(root) and not pe.first_refused(root)
+    assert not eph.records(root)
+    for _ in range(2):
+        assert _st(root, *args, "200", "1000") == cli.OK
+        assert len(launched) == 1
+
+
+@pytest.mark.parametrize("fault", ["replaced", "refused", "not-removed", "io-error"])
+def test_binding_stop_needs_proven_reservation_release(store, tmp_path, monkeypatch, fault):
+    root, _, launched = store
+    args = _budgeted_ci_drain(tmp_path, monkeypatch)
+    if fault == "replaced":
+        original = cli._spawn_task_publication_binding
+
+        def replace(rec, **kwargs):
+            with eph.lock(root):
+                saved = eph.read(root, rec["name"])
+                eph.write(root, dict(saved, request_id="other-attempt"))
+            return original(rec, **kwargs)
+
+        monkeypatch.setattr(cli, "_spawn_task_publication_binding", replace)
+    else:
+        def unreserve(root, name):
+            if fault == "io-error":
+                raise OSError("ledger unavailable")
+            return fault == "not-removed"
+
+        monkeypatch.setattr(eph, "unreserve", unreserve)
+
+    assert _st(root, *args, "9", "1000") == cli.CANNOT_TELL   # binding stage (see above)
+    assert pe.attempted(root) and not pe.first_refused(root)
+    pending, = eph.live(root)
+    if fault == "replaced":
+        assert pending["request_id"] == "other-attempt"
+    assert _st(root, *args, "200", "1000") == cli.OK
+    assert eph.live(root) == [pending] and not launched and not eph.tickets(root)
+
+
+def test_deferred_retry_preserves_prior_and_indeterminate_intents(tmp_path):
+    ev = _ev(job="triage", reason="ci-red")
+    pe.settle(tmp_path, ev, "spawning", 1)
+    pe.settle(tmp_path, ev, "spawning", 2)
+    pe.settle(tmp_path, ev, "preflight-deferred", 3)
+    assert pe.attempted(tmp_path) == {ev["event_id"]: 1}
+    pe.settle(tmp_path, ev, "spawning", 4)
+    assert pe.attempted(tmp_path) == {ev["event_id"]: 4}
+
+
+@pytest.mark.parametrize("hold", ["armed", "approved"])
+@pytest.mark.parametrize("reason", ["pr-dirty", "ci-red"])
+def test_discovered_triage_is_held_on_an_armed_or_approved_pr(store, tmp_path, monkeypatch, capsys, hold, reason):
+    """aegis-87h: #1332 was armed when a ci-red triage pushed a docs commit
+    onto it, which disarmed it and cancelled its CI."""
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info()
+    if reason == "pr-dirty":
+        pr["mergeable_state"] = "dirty"
+    if hold == "armed":
+        pr["auto_merge"] = {"merge_method": "squash"}
+    else:
+        pr["verdict_comments"] = [{"author_association": "MEMBER", "created_at": "t",
+                                   "body": f"APPROVE at head {HEAD}\n\nok"}]
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    out = capsys.readouterr().out
+    assert launched == [] and eph.records(root) == [] and eph.tickets(root) == []
+    assert "held 1" in out and "no triage job launched" in out
+    held = [r for r in pe.settled(root).values() if r.get("outcome") == "held"]
+    assert len(held) == 1 and held[0]["job"] == "triage"
+    # Same head next drain: settled, no relaunch.
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert launched == []
+
+
+def test_discovered_triage_still_launches_without_a_hold(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info()
+    pr["verdict_comments"] = [{"author_association": "MEMBER", "created_at": "t",
+                               "body": "APPROVE at head " + "b" * 40}]      # an older head
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_second_page_verdict_controls_triage(store, tmp_path, monkeypatch, withdraw):
+    root, _, launched = store
+    approval = {"author_association": "MEMBER", "body": f"APPROVE at head {HEAD}"}
+    changes = {"author_association": "MEMBER", "body": f"REQUEST CHANGES at head {HEAD}"}
+    comments = [{}] * 99 + ([approval, changes] if withdraw else [{}, approval])
+    args = _budgeted_ci_drain(tmp_path, monkeypatch, comments)
+
+    # The first page alone would give the opposite decision in both cases.
+    assert _st(root, *args, "7", "1000") == cli.CANNOT_TELL
+    assert not launched and not pe.attempted(root) and not pe.settled(root)
+    assert _st(root, *args, "200", "1000") == cli.OK
+    assert len(launched) == int(withdraw)
+    assert any(r["outcome"] == "held" for r in pe.settled(root).values()) == (not withdraw)

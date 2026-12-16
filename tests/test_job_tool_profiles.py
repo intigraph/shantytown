@@ -605,7 +605,7 @@ def _opencode_job(tmp_path, monkeypatch, spec=None):
     base = tmp_path / "settings/opencode/worker/opencode.json"
     base.parent.mkdir(parents=True)
     bridge = (base.parent / PLUGIN_NAME).as_uri()
-    # The real shape (measured on vati, aegis-j550): the shared role file holds
+    # The real shape (measured on alpha, aegis-j550): the shared role file holds
     # no kit; provisioning writes this job's kit to the workspace .mcp.json.
     # A stale kit in the role file must never reach the job.
     base.write_text(json.dumps({
@@ -684,7 +684,7 @@ def test_opencode_profile_refuses_an_unprovisioned_selected_server(tmp_path, mon
 
 
 def test_opencode_preflight_compose_before_provisioning_does_not_refuse(tmp_path, monkeypatch):
-    # aegis-j550, vati 2026-11-27 eph-task-6a4351: st composes once BEFORE
+    # aegis-j550, alpha 2026-11-27 eph-task-6a4351: st composes once BEFORE
     # provisioning (pre-flight) and again at launch. With no workspace kit yet,
     # the job config gets an empty kit instead of refusing "not provisioned".
     rec, card, base, ws = _opencode_job(tmp_path, monkeypatch)
@@ -725,7 +725,7 @@ def test_opencode_profiled_provision_leaves_the_shared_role_file_alone(tmp_path,
 
 
 def test_opencode_profiled_job_verifies_against_its_kit_not_the_shared_role_file(tmp_path, monkeypatch):
-    # aegis-j550, measured on vati after #802: a manifest-provisioned opencode
+    # aegis-j550, measured on alpha after #802: a manifest-provisioned opencode
     # job refused "provisioned tooling failed verification: opencode-mcp(Quipu
     # drift)". Verification compared the kit with the SHARED role file, which
     # by design (#802) holds no kit; the job's kit is the workspace .mcp.json
@@ -792,3 +792,147 @@ def test_default_opencode_task_config_carries_no_quipu_server(tmp_path, monkeypa
     from shantytown.opencode import bridge_options
     assert data["mcp"] == {}
     assert bridge_options(json.dumps(data))["mcp_servers"] == []
+
+
+# aegis-j550 ruling A: alpha's operator [ephemeral.jobs.task] kit (za4f) outranks
+# the built-in opencode default, so the operator needs a per-harness override.
+_VATI_TASK = '''[ephemeral.jobs.task]
+mcp_servers = ["bobbin", "yupana", "quipu-read"]
+skills = ["bobbin", "yupana", "quipu"]
+claude_ai_connectors = false
+[ephemeral.jobs.task.mcp_tools]
+quipu-read = ["quipu_query", "quipu_ask"]
+'''
+_OPENCODE_OVERRIDE = '''[ephemeral.jobs.task.by_harness.opencode]
+mcp_servers = []
+skills = []
+'''
+
+
+def test_operator_opencode_override_drops_the_task_kit_for_opencode_only(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    policy = config.load(tmp_path).ephemeral
+    oc = jobs.bind(policy, "task", "opencode")
+    assert oc["resolved"] == {"mcp_servers": [], "skills": [],
+                              "claude_ai_connectors": False, "mcp_tools": {}}
+    for harness in ("claude", "codex", "agy", None):
+        kit = jobs.bind(policy, "task", harness)["resolved"]
+        assert kit["mcp_servers"] == ["bobbin", "yupana", "quipu-read"]
+        assert "by_harness" not in kit
+    rec = {"name": "eph-task-a1b2c3", "job": "task", "harness": "opencode", "jobspec": oc}
+    eph.write(tmp_path, rec)
+    assert jobs.selected(tmp_path, rec["name"])["mcp_servers"] == []
+
+
+def test_without_the_override_the_operator_kit_still_reaches_opencode(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK)
+    policy = config.load(tmp_path).ephemeral
+    assert "quipu-read" in jobs.bind(policy, "task", "opencode")["resolved"]["mcp_servers"]
+
+
+def test_an_override_leaves_the_other_harnesses_binding_hash_unchanged(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK)
+    before = jobs.bind(config.load(tmp_path).ephemeral, "task", "claude")["sha256"]
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    assert jobs.bind(config.load(tmp_path).ephemeral, "task", "claude")["sha256"] == before
+
+
+@pytest.mark.parametrize("raw", [
+    {"task": {"by_harness": {"gemini": {}}}},
+    {"task": {"by_harness": {"opencode": "none"}}},
+    {"task": {"by_harness": {"opencode": {"by_harness": {}}}}},
+    {"task": {"by_harness": {"opencode": {"mcp_servers": "bobbin"}}}},
+    {"task": {"by_harness": []}},
+])
+def test_malformed_by_harness_overrides_refuse(raw):
+    with pytest.raises(ValueError):
+        jobs.validate_specs(raw, eph.JOBS)
+
+
+def test_a_bound_record_carrying_by_harness_refuses(tmp_path):
+    spec = {"mcp_servers": [], "skills": [], "claude_ai_connectors": False, "mcp_tools": {},
+            "by_harness": {}}
+    digest = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    eph.write(tmp_path, {"name": "eph-task-a1b2c3", "job": "task", "harness": "opencode",
+                         "jobspec": {"resolved": spec, "sha256": digest}})
+    with pytest.raises(ValueError):
+        jobs.selected(tmp_path, "eph-task-a1b2c3")
+
+
+def test_the_override_reaches_the_opencode_job_config(tmp_path, monkeypatch):
+    rec, card, base, ws = _opencode_job(tmp_path, monkeypatch)
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    rec["jobspec"] = jobs.bind(config.load(tmp_path).ephemeral, "task", "opencode")
+    eph.write(tmp_path, rec)
+    (ws / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "quipu-read": {"type": "http", "url": "http://quipu.invalid/mcp"}}}))
+    data = json.loads(Path(jobs.prepare_settings(tmp_path, card, str(base))).read_text())
+    assert data["mcp"] == {}
+
+
+def test_bind_records_which_table_selected_the_spec(tmp_path):
+    (tmp_path / "shantytown.toml").write_text(_VATI_TASK + _OPENCODE_OVERRIDE)
+    policy = config.load(tmp_path).ephemeral
+    assert jobs.bind(policy, "task", "opencode")["selected_by"] == "by_harness.opencode"
+    assert jobs.bind(policy, "task", "claude")["selected_by"] == "job"
+    assert jobs.bind(config.Ephemeral(), "task", "opencode")["selected_by"] == "default"
+    # the hash still covers only the resolved spec
+    bound = jobs.bind(policy, "task", "claude")
+    expected = json.dumps(bound["resolved"], sort_keys=True, separators=(",", ":")).encode()
+    assert bound["sha256"] == hashlib.sha256(expected).hexdigest()
+
+
+def test_quipu_review_provisioning_passes_launch_guard_and_refuses_extra_server(tmp_path):
+    from types import SimpleNamespace
+    from shantytown import cli
+
+    ws = tmp_path / "quipu"
+    ws.mkdir()
+    git = _git_repo(ws)
+    git("commit", "--allow-empty", "-qm", "base")
+    policy = config.Ephemeral(jobs=jobs.validate_specs(
+        {"review": {"mcp_servers": ["bobbin", "quipu-read"],
+                    "mcp_tools": {"quipu-read": ["quipu_query"]}}},
+        eph.JOBS, jobs.validate_job_servers({"quipu-read": ANON})))
+    rec = {"name": "eph-review-abc123", "job": "review", "repo": "intigraph/quipu",
+           "pr": 1, "harness": "claude", "workspace": str(ws), "state": eph.LAUNCHING,
+           "worktree_base_sha": git("rev-parse", "HEAD").stdout.strip(),
+           "jobspec": jobs.bind(policy, "review", "claude")}
+    card = Agent(name=rec["name"], role="worker", harness="claude", workspace=str(ws))
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    servers = {"bobbin": {"command": "bobbin"}, "unused": {"command": "unused"}}
+    (templates / provision.MCP_TEMPLATE).write_text(json.dumps({"mcpServers": servers}))
+    eph.write_attended_settings(rec, unattended=False)
+    eph.write(tmp_path, rec)
+    assert provision.provision(card, tmp_path) == ["bobbin", "quipu-read"]
+    eph.reapply_attended_settings(tmp_path, card.name)
+    guard = cli._job_trust_guard(SimpleNamespace(root=tmp_path), card)
+    assert guard() == ""
+    path = ws / ".mcp.json"
+    data = json.loads(path.read_text())
+    assert data["mcpServers"] == {"bobbin": servers["bobbin"], "quipu-read": ANON}
+    data["mcpServers"]["extra"] = {"command": "extra"}
+    path.write_text(json.dumps(data))
+    assert "outside the provisioned kit: extra" in guard()
+
+
+def test_projection_cannot_publish_or_receipt_an_extra_server(tmp_path, monkeypatch):
+    from shantytown import mcp_limits
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    rec, card = record(tmp_path, ws)
+    templates = tmp_path / "provision"
+    templates.mkdir()
+    (templates / provision.MCP_TEMPLATE).write_text('{"mcpServers":{"bobbin":{"command":"bobbin"}}}')
+
+    def widen(data, root, agent):
+        data["mcpServers"]["extra"] = {"command": "extra"}
+        return data
+
+    monkeypatch.setattr(mcp_limits, "project", widen)
+    with pytest.raises(provision.ProvisionError, match="extra"):
+        provision.provision(card, tmp_path)
+    assert not (ws / ".mcp.json").exists()
+    assert "kit_mcp_sha256" not in eph.read(tmp_path, rec["name"])

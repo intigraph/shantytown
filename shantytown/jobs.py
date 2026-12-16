@@ -55,13 +55,13 @@ STATE_DIR = ".state"
 LEDGER = "jobs.jsonl"
 
 TRIGGER_KINDS = ("cron", "every", "on", "manual")
-# Directive crew/scheduled-jobs (Stiwi 2026-11-13): "No more cron jobs and st
+# Directive crew/scheduled-jobs (the operator 2026-11-13): "No more cron jobs and st
 # shouldnt support that". hammond added a cron job file on 11-13, a week after
 # the 11-04 rule against it, because this evaluator still accepted one. Timed
 # work is now a Quipu declaration that Chaski fires; a file asking for a clock
 # is REFUSED, loudly, with the replacement named. The old cron/every evaluator
 # below stays only until every host is measured free of such files. A host
-# that still has live timed files (vati was not measured when the refusal
+# that still has live timed files (the worker host was not measured when the refusal
 # shipped) sets `[jobs] timed_files = "migrate"` so they keep firing, with a
 # warning on every read, until they are moved: migrate first, then remove.
 # This constant is the tests' opt-in; operators use the config key.

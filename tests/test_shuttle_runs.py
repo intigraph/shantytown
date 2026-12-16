@@ -113,10 +113,10 @@ def test_state_round_trips_through_disk(tmp_path):
 @pytest.mark.parametrize('canonical', [False, True])
 def test_actual_query_reads_legacy_and_published_vocabulary(canonical):
     rdflib = pytest.importorskip('rdflib')
-    from shantytown.stable_vocabulary import TERMS, LEGACY
+    from shantytown.stable_vocabulary import TERMS, ontology_base
     graph = rdflib.Graph()
     def iri(name):
-        return rdflib.URIRef(TERMS[name] if canonical else LEGACY + name)
+        return rdflib.URIRef(TERMS[name] if canonical else ontology_base() + name)
     run, workflow = rdflib.URIRef('urn:fixture:run'), rdflib.URIRef('urn:fixture:workflow')
     graph.add((run, rdflib.RDF.type, iri('WorkflowRun')))
     graph.add((run, iri('runOf'), workflow))

@@ -35,8 +35,8 @@ class World(Forge):
         return subprocess.check_output(['git', '-C', str(self.root), *args], stderr=subprocess.PIPE)
 
     def __call__(self, path, body=None):
-        if path.startswith(f'repos/{REPO}/commits/'):
-            return {'sha': self.head if path.endswith('/feature') else self.base}
+        if path.startswith(f'repos/{REPO}/git/ref/heads/'):
+            return {'object': {'sha': self.head if path.endswith('/feature') else self.base}}
         result = super().__call__(path, body)
         if body is not None:
             result['head']['sha'], result['base']['sha'] = self.head, self.base
@@ -108,7 +108,13 @@ def test_scratch_root_must_be_directory_without_following_symlink(tmp_path, name
     before = (target.read_bytes(), target.stat().st_mode, (root / name).lstat())
     with pytest.raises(p.Refused, match='commit candidate'):
         world.create()
-    assert (target.read_bytes(), target.stat().st_mode, (root / name).lstat()) == before
+    after = (target.read_bytes(), target.stat().st_mode, (root / name).lstat())
+    assert after[:2] == before[:2]
+    # Git may read the symlink and update atime under relatime. Keep checking
+    # identity, permissions, size and mutation timestamps, including nanoseconds.
+    assert after[2][:7] == before[2][:7]
+    assert after[2].st_mtime_ns == before[2].st_mtime_ns
+    assert after[2].st_ctime_ns == before[2].st_ctime_ns
     assert not world.writes
 
 

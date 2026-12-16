@@ -11,3 +11,6 @@ build/
 # mdbook output
 _book/
 book/
+
+# Release byte witnesses are regenerated from the checked-out tree.
+/docs/knowledge/source-digests.json

@@ -164,19 +164,42 @@ def _writer(tracker):
 
 
 def command(args, tracker):
+    result = _command(args, tracker)
+    if (not getattr(args, 'dry_run', False)
+            and args.item_action in ('comment', 'close')):
+        from .action_handoffs import observe
+        root = getattr(args, 'root', None)
+        if root:
+            try:
+                from .files import FilesRegistry
+                names = [card.name for card in FilesRegistry(Path(root) / 'crew').all().exact()]
+            except (OSError, ValueError):
+                names = ()
+            observe(root, tracker, os.environ.get('SHANTY_AGENT'),
+                    _body(args.file) if args.item_action == 'comment' else '',
+                    item=args.item, comment=args.item_action == 'comment',
+                    closed=args.item_action == 'close', names=names)
+    return result
+
+
+def _command(args, tracker):
+    add = getattr(args, "add_label", None) or ()
+    remove = getattr(args, "remove_label", None) or ()
+    expected_revision = getattr(args, "if_revision", None)
+    if add or remove or expected_revision is not None:
+        from .files import FilesTracker
+        from .sd import SdTracker
+        if args.item_action != "update" or not isinstance(tracker, (SdTracker, FilesTracker)):
+            raise ValueError("each label edit or --if-revision requires update on the Seeds backend or files; "
+                             "no unguarded fallback")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+            raise ValueError("--if-revision must be a nonnegative integer")
     if args.item_action == "review-reservation":
         from .review_reservation import command as reserve
         return reserve(args, tracker)
     if any(getattr(args, name, None) for name in (
             "reviewer", "inherit_from", "replace_reviewer", "contributor")):
         raise ValueError("reviewer flags require the review-reservation action")
-    expected_revision = getattr(args, "if_revision", None)
-    if expected_revision is not None:
-        from .sd import SdTracker
-        if args.item_action != "update" or not isinstance(tracker, SdTracker):
-            raise ValueError("--if-revision requires update on the Seeds backend; no unguarded fallback")
-        if type(expected_revision) is not int or expected_revision < 0:
-            raise ValueError("--if-revision must be a nonnegative integer")
     if args.item_action in ("rescope", "ack"):
         from .sd import SdTracker
         if not isinstance(tracker, SdTracker):
@@ -229,10 +252,12 @@ def command(args, tracker):
         from .sd import SdTracker
         if isinstance(tracker, SdTracker) and getattr(tracker, "quipu", None):
             from .seeds_item import read_item
-            item = read_item(tracker, args.item)
+            item = read_item(tracker, args.item, display=True)
         else:
             item = exact(tracker, args.item)
-        return asdict(item)
+        result = asdict(item)
+        result.pop("assignee_missing", None)
+        return result
     # Mutation preconditions and read-backs retain the full SDK read.
     item = exact(tracker, args.item)
     if args.item_action == "comment":
@@ -289,6 +314,16 @@ def command(args, tracker):
             path = getattr(args, key + "_file", None)
             if path:
                 fields[key] = _body(path)
+        if add or remove:
+            from .work_labels import change
+            from .br import UpdateConflict
+            if type(item.revision) is not int or item.revision < 1:
+                raise ValueError("label update revision UNKNOWN")
+            if expected_revision is not None and expected_revision != item.revision:
+                raise UpdateConflict(dict(code="CONFLICT", message="item revision changed",
+                                          details=dict(expected=expected_revision, actual=item.revision)))
+            expected_revision = item.revision
+            fields["labels"] = change(item.labels, add, remove)
         if not fields:
             raise ValueError("update requires explicit fields")
         if fields.get("status") == "closed":
@@ -311,13 +346,13 @@ def command(args, tracker):
                 if old and old != value:
                     raise ValueError(f"non-empty {key} replacement requires --replace-text; "
                                      "read back and preserve evidence before replacing")
-    from .plate_capacity import active, ensure_room, assignment_lock
+    from .plate_capacity import active, ensure_room
     owner = fields.get("assignee", item.assignee)
     prospective = asdict(item) | fields
     queue_comment = None
     if 'lane' in fields or 'rank' in fields:
         from .sd import SdTracker
-        from .queue_policy import promotion, validate, setting
+        from .queue_policy import promotion, reorder, require_lane_room, validate, setting
         from .protocols import rank_order
         if not isinstance(tracker, SdTracker):
             raise ValueError('lane/rank transition requires native Seeds CAS; no fallback')
@@ -325,70 +360,112 @@ def command(args, tracker):
             raise ValueError('lane/rank transition revision UNKNOWN')
         if 'rank' in fields:
             rank_order(fields['rank'])
+        # Only entering Now, or reordering WITHIN Now, needs the capped queue read.
+        # Leaving Now only lowers occupancy, so it never reads the queue: an
+        # over-cap Now (which refuses that read) must stay recoverable (aegis-4uog).
         if (fields.get('lane') == 'now' and item.lane != 'now'
-                or 'rank' in fields and item.lane == 'now' and fields['rank'] != item.rank):
-            rows = validate(tracker.queue_rows())
-            queue_comment = promotion(getattr(args, 'quote', None),
-                getattr(args, 'requester', None), getattr(args, 'urgent', False),
-                expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
-                displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
+                or 'rank' in fields and item.lane == 'now' and fields.get('lane', 'now') == 'now'
+                and fields['rank'] != item.rank):
+            # Both cases need a COMPLETE capped read: an incomplete or over-cap
+            # read refuses here, fail-closed, before any write. Entering Now reads
+            # both lanes. A reorder within Now reads Now alone: it cannot change
+            # either lane's occupancy, so an over-cap Next must not block it.
+            if item.lane == 'now' and (getattr(args, 'quote', None) or getattr(args, 'requester', None)
+                                       or getattr(args, 'urgent', False)):
+                # A reorder needs no operator quote; refuse it rather than ignore it.
+                raise ValueError('--quote, --requester and --urgent apply only to entering Now; '
+                                 'a reorder within Now takes --rank alone')
+            entering = item.lane != 'now'
+            rows = validate(tracker.queue_rows() if entering else tracker.queue_rows(lanes=('now',)))
+            if item.lane != 'now':
+                queue_comment = promotion(getattr(args, 'quote', None),
+                    getattr(args, 'requester', None), getattr(args, 'urgent', False),
+                    expected_requester=setting(getattr(args, 'root', None), 'SHANTY_QUEUE_REQUESTER'),
+                    displaced=[r['id'] for r in rows if r['lane'] == 'now' and r['id'] != item.id])
+            else:
+                # Changing order leaves Now membership unchanged.
+                queue_comment = reorder(item.rank, fields['rank'])
             if prospective.get('rank') is None:
                 raise ValueError('Now promotion requires an explicit rank')
+            if item.lane != 'now':
+                require_lane_room(rows, 'now')
         expected_revision = item.revision if expected_revision is None else expected_revision
-    with assignment_lock(tracker, owner, dry_run=args.dry_run):
-        if owner and ("assignee" in fields or "status" in fields):
-            current = exact(tracker, item.id)
-            if "assignee" not in fields and current.assignee != item.assignee:
-                raise ValueError("item owner changed before admission; reread before updating")
-            item = current
-            prospective = asdict(item) | fields
-        from .ask_visibility import refuse_deferral
-        refuse_deferral(item, fields)
-        if fields.get("assignee"):
-            override_reason = getattr(args, "queue_override", None)
-            from .queue_policy import enabled, setting, assignment
-            if enabled(setting(getattr(args, "root", None), "SHANTY_QUEUE_POLICY")):
-                from .feed_audit import FeedAudit
-                root = getattr(args, "root", None)
-                # Judge the item as it stands: prospective already names the new owner.
-                if type(item.revision) is not int or item.revision < 1:
-                    raise ValueError("assignment revision UNKNOWN; queue admission refused")
-                if expected_revision is None:
-                    expected_revision = item.revision
-                record = assignment(tracker, prospective | {"assignee": item.assignee},
-                    fields["assignee"], reason=override_reason, actor=os.environ.get("SHANTY_AGENT"),
-                    audit=FeedAudit(Path(root)) if root else None, dry_run=args.dry_run)
-                if record and queue_comment is not None:
-                    raise ValueError("a queue override and a Now promotion are separate "
-                                     "commands; run them one at a time")
-                queue_comment = record or queue_comment
-            elif override_reason is not None:
-                raise ValueError("--queue-override applies only when the queue policy is enforce")
-        if owner and active(prospective, owner):
-            ensure_room(tracker, owner, item, candidate=prospective)
-        if not args.dry_run:
-            from .br import BrTracker
-            options = {"replace_text": True} if replace_text and isinstance(tracker, BrTracker) else {}
-            if expected_revision is not None:
-                options["if_revision"] = expected_revision
-            if queue_comment is not None:
-                options['transition_comment'] = queue_comment
-            from .sd import SdTracker
-            if isinstance(tracker,SdTracker) and fields.get("status") == "in_progress":
-                session = getattr(args,"session",None)
-                if not session and getattr(args,"root",None):
-                    from .session_budget import current_session
-                    session = current_session(Path(args.root),os.environ.get("SHANTY_AGENT", ""))
-                if session:
-                    options["session"] = session
-            phase("SUBMIT")
-            tracker.update(item.id, **options, **fields)
-            phase("READBACK")
-            after = exact(tracker, item.id)
-            if any(getattr(after, key, None) != value for key, value in fields.items()):
+    if owner and ("assignee" in fields or "status" in fields):
+        current = exact(tracker, item.id)
+        if "assignee" not in fields and current.assignee != item.assignee:
+            raise ValueError("item owner changed before admission; reread before updating")
+        if "assignee" not in fields and active(asdict(current), owner) != active(asdict(item), owner):
+            raise ValueError("slot membership changed before admission; reread before updating")
+        item = current
+        prospective = asdict(item) | fields
+    from .ask_visibility import refuse_deferral
+    refuse_deferral(item, fields)
+    if fields.get("assignee"):
+        override_reason = getattr(args, "queue_override", None)
+        from .queue_policy import enabled, setting, assignment
+        if enabled(setting(getattr(args, "root", None), "SHANTY_QUEUE_POLICY")):
+            from .feed_audit import FeedAudit
+            root = getattr(args, "root", None)
+            # Judge the item as it stands: prospective already names the new owner.
+            if type(item.revision) is not int or item.revision < 1:
+                raise ValueError("assignment revision UNKNOWN; queue admission refused")
+            if expected_revision is None:
+                expected_revision = item.revision
+            record = assignment(tracker, prospective | {"assignee": item.assignee},
+                fields["assignee"], reason=override_reason, actor=os.environ.get("SHANTY_AGENT"),
+                audit=FeedAudit(Path(root)) if root else None, dry_run=args.dry_run)
+            if record and queue_comment is not None:
+                raise ValueError("a queue override and a Now promotion or reorder are separate "
+                                 "commands; run them one at a time")
+            queue_comment = record or queue_comment
+        elif override_reason is not None:
+            raise ValueError("--queue-override applies only when the queue policy is enforce")
+    labels_only = fields.keys() == {"labels"}
+    if labels_only and fields["labels"] == item.labels:
+        return {"id": item.id, "fields": fields, "result": "planned" if args.dry_run else "verified"}
+    # An ordinary label edit consumes no new slot. Removing a wait can
+    # reactivate the item and still needs normal capacity admission.
+    if owner and active(prospective, owner) and not (labels_only and active(asdict(item), owner)):
+        ensure_room(tracker, owner, item, candidate=prospective)
+    if not args.dry_run:
+        from .br import BrTracker
+        options = {"replace_text": True} if replace_text and isinstance(tracker, BrTracker) else {}
+        if expected_revision is not None:
+            options["if_revision"] = expected_revision
+        if queue_comment is not None:
+            options['transition_comment'] = queue_comment
+        from .sd import SdTracker
+        if isinstance(tracker,SdTracker) and fields.get("status") == "in_progress":
+            session = getattr(args,"session",None)
+            if not session and getattr(args,"root",None):
+                from .session_budget import current_session
+                session = current_session(Path(args.root),os.environ.get("SHANTY_AGENT", ""))
+            if session:
+                options["session"] = session
+        phase("SUBMIT")
+        updates = fields.copy()
+        if "labels" in updates and isinstance(tracker, SdTracker):
+            desired = set(updates.pop("labels"))
+            updates["add_labels"] = sorted(desired - set(item.labels))
+            updates["remove_labels"] = sorted(set(item.labels) - desired)
+        tracker.update(item.id, **options, **updates)
+        phase("READBACK")
+        after = exact(tracker, item.id)
+        for key, value in fields.items():
+            actual = getattr(after, key, object())
+            # Native readers represent an explicitly cleared owner as null.
+            # Missing evidence and other falsey values must still fail readback.
+            if (key == "assignee" and value == "" and actual is None
+                    and not getattr(after, "assignee_missing", False)):
+                continue
+            if key == "labels" and sorted(actual) == sorted(value):
+                continue
+            if actual != value:
                 raise RuntimeError("update readback unproven; write may have landed; verify exact readback before retrying")
     result = {"id": item.id, "fields": fields,
               "result": "planned" if args.dry_run else "verified"}
     if queue_comment is not None:
-        result['queue_promotion'] = json.loads(queue_comment)
+        record = json.loads(queue_comment)
+        result['queue_reorder' if record.get('schema') == 'queue-reorder/v1'
+               else 'queue_promotion'] = record
     return result

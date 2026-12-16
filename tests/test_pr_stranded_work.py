@@ -42,6 +42,7 @@ def test_unauthenticated_gh_reports_exit_without_http_status(monkeypatch):
 def test_command_json_carries_the_failing_call(monkeypatch, capsys, tmp_path):
     from shantytown.cli import build_parser
     gh_fails(monkeypatch, 4, "gh auth login")
+    monkeypatch.setattr(p, "git", lambda *a: "https://github.com/" + REPO + ".git")
     args = build_parser().parse_args(["repo", "pr", REPO, "--bead", "project-new",
                                       "--checkout", str(tmp_path)])
     assert p.command(args) == 2
@@ -51,10 +52,18 @@ def test_command_json_carries_the_failing_call(monkeypatch, capsys, tmp_path):
     assert "exit 4" in out.err
 
 
-def test_unpushed_branch_is_a_push_refusal_not_unverified(tmp_path):
+def test_unpushed_branch_is_a_push_refusal_not_unverified(tmp_path, monkeypatch):
     world = World(tmp_path)
+    original_git = p.git
+
+    def git(checkout, *args):
+        if args[:2] == ("ls-remote", "--heads"):
+            return ""
+        return original_git(checkout, *args)
+
+    monkeypatch.setattr(p, "git", git)
     def api(path, body=None):
-        if path.endswith("/commits/feature"):
+        if path.endswith("/git/ref/heads/feature"):
             raise p.GitHubError("GET", path, 1, 422, "No commit found for SHA: feature")
         return world(path, body)
     with pytest.raises(p.Refused, match="push the exact candidate branch") as error:
@@ -65,7 +74,7 @@ def test_unpushed_branch_is_a_push_refusal_not_unverified(tmp_path):
 def test_commit_lookup_outage_still_fails_as_github_error(tmp_path):
     world = World(tmp_path)
     def api(path, body=None):
-        if path.endswith("/commits/feature"):
+        if path.endswith("/git/ref/heads/feature"):
             raise p.GitHubError("GET", path, 1, 502, "Bad Gateway")
         return world(path, body)
     with pytest.raises(p.GitHubError, match="HTTP 502"):
@@ -194,11 +203,28 @@ def test_blocked_task_pushes_its_branch(tmp_path):
     assert remote_sha == git("rev-parse", "HEAD")
 
 
-def test_push_failure_says_local_only(tmp_path):
+def test_unreadable_remote_keeps_publication_unknown(tmp_path):
     remote, ws, git = job_repo(tmp_path)
     git("remote", "set-url", "origin", str(tmp_path / "missing.git"))
-    note = eph.push_stranded_work({"job": "task", "name": "eph-task-abc123", "workspace": str(ws)})
-    assert "NOT pushed" in note and "local-only" in note
+    rec = {"job": "task", "name": "eph-task-abc123", "workspace": str(ws)}
+    note = eph.push_stranded_work(rec)
+    # A failed read cannot prove that a push never landed on the remote.
+    assert "publication UNKNOWN" in note and "remote SHA unverified" in note
+    assert "NOT pushed" not in note and "local-only" not in note
+    assert "publication" not in rec
+
+
+def test_rejected_push_never_records_verified_publication(tmp_path):
+    remote, ws, git = job_repo(tmp_path)
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    rec = {"job": "task", "name": "eph-task-abc123", "workspace": str(ws)}
+    note = eph.push_stranded_work(rec)
+    assert "publication UNKNOWN" in note
+    assert "publication" not in rec
+    assert subprocess.run(["git", "-C", str(remote), "rev-parse", "--verify", "-q",
+                           "wt/eph-task-abc123"], capture_output=True).returncode != 0
 
 
 @pytest.mark.parametrize("rec", [{"job": "review"}, {"job": "task", "name": "eph-task-other"}])

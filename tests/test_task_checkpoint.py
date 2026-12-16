@@ -1,0 +1,1291 @@
+"""Recovery checkpoints preserve source and keep failed publication falsifiable."""
+import subprocess
+
+import pytest
+
+from shantytown import config, ephemeral as eph, task_checkpoint as checkpoint
+from shantytown import job_validation
+from shantytown.tooling import BEGIN, END
+
+
+def git(ws, *args):
+    return subprocess.run(['git', '-C', str(ws), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def source(tmp_path):
+    ws = tmp_path / 'source'
+    ws.mkdir()
+    git(ws, 'init', '-q', '-b', 'main')
+    git(ws, 'config', 'user.email', 'test@example.org')
+    git(ws, 'config', 'user.name', 'Test')
+    (ws / 'module.py').write_text('original\n')
+    (ws / 'AGENTS.md').write_text('# Instructions\n')
+    git(ws, 'add', '.')
+    git(ws, 'commit', '-qm', 'initial')
+    base = git(ws, 'rev-parse', 'HEAD')
+    name = 'eph-task-abc123'
+    git(ws, 'checkout', '-qb', f'wt/{name}')
+    rec = dict(name=name, job='task', state=eph.LIVE, item='project-sample', repo='owner/repo',
+               forge='github', workspace=str(ws), spawned_at=1, worktree_base_sha=base)
+    root = tmp_path / 'state'
+    eph.write(root, rec)
+    return root, ws, rec
+
+
+def test_snapshot_commits_source_and_excludes_projected_kit(source):
+    _, ws, rec = source
+    (ws / 'module.py').write_text('unfinished\n')
+    (ws / 'new.py').write_text('new\n')
+    (ws / '.codex').mkdir()
+    (ws / '.codex/hooks.json').write_text('{}')
+    (ws / 'AGENTS.md').write_text(f'# Instructions\n\n{BEGIN}\nprojected\n{END}\n')
+    head = checkpoint.snapshot(rec)
+    assert head != rec['worktree_base_sha']
+    assert git(ws, 'show', 'HEAD:module.py') == 'unfinished'
+    assert git(ws, 'show', 'HEAD:new.py') == 'new'
+    assert git(ws, 'show', 'HEAD:AGENTS.md') == '# Instructions'
+    assert '.codex/hooks.json' not in git(ws, 'ls-tree', '-r', '--name-only', 'HEAD')
+
+
+def test_snapshot_refuses_staged_kit_without_commit(source):
+    _, ws, rec = source
+    (ws / '.codex').mkdir()
+    (ws / '.codex/hooks.json').write_text('{}')
+    git(ws, 'add', '.codex')
+    with pytest.raises(eph.Refused, match='staged launcher'):
+        checkpoint.snapshot(rec)
+    assert git(ws, 'rev-parse', 'HEAD') == rec['worktree_base_sha']
+
+
+@pytest.mark.parametrize('cause', ['timeout', 'turn-bound', 'hold-refusal', 'blocked', 'done', 'died', 'launch stalled',
+                                   'approval prompt unanswered'])
+def test_every_finish_path_checkpoints_before_teardown(source, monkeypatch, cause):
+    root, ws, rec = source
+    (ws / 'module.py').write_text('unfinished\n')
+    calls = []
+
+    def publish(record, head, **kwargs):
+        assert git(ws, 'show', 'HEAD:module.py') == 'unfinished'
+        calls.append('publish')
+        return dict(repo=record['repo'], pr=7, branch=f"wt/{record['name']}", head=head, verified=True)
+
+    monkeypatch.setattr(checkpoint, 'publish', publish)
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **k: [])
+    def teardown(name):
+        saved = eph.read(root, name)
+        assert saved['end_publication']['state'] == 'published'
+        assert saved['publication']['head'] == git(ws, 'rev-parse', 'HEAD')
+        calls.append('teardown')
+    eph.finish(root, rec['name'], 'done' if cause == 'done' else 'blocked', '', cause,
+               persist_event=lambda *a: None, comment=lambda *a: None,
+               schedule_teardown=teardown, now=2)
+    assert calls == ['publish', 'teardown']
+
+
+def test_publication_refusal_is_retained_without_retry(source, monkeypatch):
+    root, _, rec = source
+    rec['publication_refusal'] = 'policy hold'
+    monkeypatch.setattr(checkpoint, 'publish', lambda *a, **k: pytest.fail('bypassed refusal'))
+    assert 'unpublished' in checkpoint.preserve(root, rec, api=None)
+    assert 'policy hold' in eph.read(root, rec['name'])['end_publication']['reason']
+    assert checkpoint.preserve(root, rec, api=None) == ''
+
+
+def test_lost_publication_reply_is_recorded_once(source, monkeypatch):
+    root, ws, rec = source
+    (ws / 'module.py').write_text('unfinished\n')
+    calls = []
+    def lost(*a, **k):
+        calls.append(1)
+        raise TimeoutError('acknowledgement unknown')
+    monkeypatch.setattr(checkpoint, 'publish', lost)
+    assert 'unpublished' in checkpoint.preserve(root, rec, api=None)
+    assert checkpoint.preserve(root, rec, api=None) == ''
+    assert calls == [1]
+    assert git(ws, 'show', 'HEAD:module.py') == 'unfinished'
+
+
+def test_respawn_resumes_only_same_item_repository_and_forge(source):
+    root, _, rec = source
+    rec.update(result={'verdict': 'blocked'}, publication={'pr': 7, 'verified': True})
+    eph.write(root, rec)
+    new = {**rec, 'name': 'eph-task-def456', 'publication': None, 'result': None}
+    checkpoint.resume(root, new)
+    assert new['pr'] == 7 and new['resumed_from'] == rec['name']
+    other = {**new, 'repo': 'other/repo'}
+    other.pop('pr')
+    checkpoint.resume(root, other)
+    assert 'pr' not in other
+
+
+@pytest.mark.parametrize('status', [0, 7])
+def test_focused_validation_publishes_only_on_success(monkeypatch, status):
+    calls = []
+    def validate(workspace, command, **kwargs):
+        assert command == ['pytest', '-q']
+        assert kwargs['prepare'] == 'export CHECK_READY=yes'
+        calls.append('validate')
+        return status
+    monkeypatch.setattr(job_validation, 'validate', validate)
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout='a' * 40 + '\n')
+    monkeypatch.setattr(job_validation.subprocess, 'run', run)
+    assert job_validation.main(['--focused', '--prepare', 'export CHECK_READY=yes',
+                                '--', 'pytest', '-q']) == status
+    assert calls[0] == 'validate'
+    assert len(calls) == (3 if status == 0 else 1)
+    if status == 0:
+        assert calls[-1] == ['st', 'agent', 'spawn', '--publish', '--head', 'a' * 40]
+
+
+def test_publish_first_configuration_defaults_on_and_rejects_non_bool(tmp_path):
+    assert config._ephemeral(tmp_path, {}).task_publish_first is True
+    assert config._ephemeral(tmp_path, {'task_publish_first': False}).task_publish_first is False
+    with pytest.raises(config.ConfigError, match='must be true or false'):
+        config._ephemeral(tmp_path, {'task_publish_first': 'yes'})
+
+
+def test_unfinished_checkpoint_pushes_the_branch_and_opens_no_pr(source, monkeypatch):
+    """aegis-b3d9: no draft PR for unfinished work; the pushed branch is the checkpoint."""
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('opened a PR'))
+    pushed = []
+
+    def push(record, at, **kwargs):
+        pushed.append(at)
+        return {'repo': record['repo'], 'branch': f"wt/{record['name']}", 'head': at,
+                'verified': True, 'pr': None, 'branch_only': True}
+    monkeypatch.setattr(checkpoint, 'push_branch', push)
+    for verdict in (None, 'blocked', 'failed'):
+        receipt = checkpoint.publish(rec, head, api=lambda *a, **k: pytest.fail('PR API'), verdict=verdict)
+        assert receipt['pr'] is None and receipt['branch_only'] and receipt['head'] == head
+    assert pushed == [head] * 3
+
+
+def test_branch_checkpoint_refuses_a_moved_head_before_any_push(source, monkeypatch):
+    _, ws, rec = source
+    monkeypatch.setattr(eph, 'push_stranded_work', lambda *a, **k: pytest.fail('pushed'))
+    with pytest.raises(eph.Refused, match='differs from tested commit'):
+        checkpoint.push_branch(rec, 'b' * 40, api=lambda *a, **k: pytest.fail('forge'))
+
+
+def test_unchanged_task_does_not_open_empty_pr(source, monkeypatch):
+    root, _, rec = source
+    monkeypatch.setattr(checkpoint, 'publish', lambda *a, **k: pytest.fail('empty draft'))
+    assert checkpoint.preserve(root, rec, api=None) == 'end publication: no-work'
+    assert eph.read(root, rec['name'])['end_publication']['state'] == 'no-work'
+
+
+@pytest.mark.parametrize('delivery', ['env', 'file'])
+@pytest.mark.parametrize('available', [True, False])
+def test_timeout_publication_receives_declared_job_credentials(source, monkeypatch, delivery, available):
+    import json
+    import os
+    from pathlib import Path
+    from shantytown import pr_preflight
+
+    root, ws, rec = source
+    root.joinpath('shantytown.toml').write_text(
+        '[env]\nSHANTY_FORGE_URL="https://forge.example"\n'
+        '[[credentials]]\n'
+        f'name="SHANTY_FORGE_TOKEN{"_FILE" if delivery == "file" else ""}"\n'
+        f'source="env:EXAMPLE_JOB_TOKEN"\ndeliver="{delivery}"\nto=["jobs"]\n'
+        '[[credentials]]\nname="CREW_ONLY"\nsource="env:MISSING_CREW_SOURCE"\n'
+        'deliver="env"\nto=["crew"]\n')
+    if available:
+        monkeypatch.setenv('EXAMPLE_JOB_TOKEN', 'synthetic-job-token')
+    rec['forge'] = 'forgejo'
+    eph.write(root, rec)
+    (ws / 'module.py').write_text('unfinished\n')
+    requests = []
+    files = []
+
+    def open_request(request, **kwargs):
+        from io import BytesIO
+        assert request.get_header('Authorization') == 'token synthetic-job-token'
+        assert request.full_url == 'https://forge.example/api/v1/repos/owner/repo'
+        requests.append(request)
+        return BytesIO(json.dumps({'id': 1}).encode())
+
+    monkeypatch.setattr(pr_preflight.urllib.request, 'build_opener',
+                        lambda *a: type('Opener', (), {'open': staticmethod(open_request)})())
+    def publish(record, head, *, api, **kwargs):
+        assert isinstance(api, pr_preflight.ForgejoAPI)
+        assert api('repos/owner/repo') == {'id': 1}
+        return dict(repo=record['repo'], pr=7, branch=f"wt/{record['name']}", head=head, verified=True)
+
+    # Observe file delivery at the real token reader, while the request is live.
+    from shantytown import forgejo_auth
+    read_token = forgejo_auth.token
+    def token(env):
+        assert 'CREW_ONLY' not in env
+        if delivery == 'file':
+            path = Path(env['SHANTY_FORGE_TOKEN_FILE'])
+            assert path.stat().st_mode & 0o777 == 0o600
+            files.append(path)
+        return read_token(env)
+    monkeypatch.setattr(forgejo_auth, 'token', token)
+    monkeypatch.setattr(checkpoint, 'publish', publish)
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **k: [])
+    before = dict(os.environ)
+    eph.finish(root, rec['name'], 'blocked', '', 'timeout',
+               persist_event=lambda *a: None, comment=lambda *a: None,
+               schedule_teardown=lambda *a: None, now=2)
+    saved = eph.read(root, rec['name'])
+    assert saved['end_publication']['state'] == ('published' if available else 'unpublished')
+    assert len(requests) == int(available)
+    assert all(not path.exists() for path in files)
+    assert dict(os.environ) == before
+    assert 'synthetic-job-token' not in json.dumps(saved)
+
+
+@pytest.mark.parametrize('item', [None, '', 'invalid', 'project-one two', 42])
+def test_checkpoint_rejects_invalid_item_before_io(source, monkeypatch, item):
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    rec['item'] = item
+    monkeypatch.setattr(checkpoint.preflight, 'git', lambda *a: pytest.fail('Git before item validation'))
+    with pytest.raises(eph.Refused, match='concrete work-item ID'):
+        checkpoint.publish(rec, head, api=lambda *a: pytest.fail('forge before validation'))
+
+
+SUMMARY = 'Finished the module change; focused tests pass.'
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('ending', [False, True])
+@pytest.mark.parametrize('item', ['project-new', 'project-new.2'])
+@pytest.mark.parametrize('fault', [None, 'existing', 'auth', 'forbidden', 'rate', 'transport', 'malformed', 'base', 'origin', 'repo', 'changed', 'lost'])
+def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault, guard_case=None, done=False):
+    import json
+    from urllib.parse import parse_qs, urlsplit
+    from shantytown import cli, pr_preflight as p
+    root, ws, rec = source
+    # Preflight refreshes the base before scanning; keep that fetch real and local.
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    from types import SimpleNamespace
+    from shantytown import publication_text as guard
+    visibility, payload = guard_case or ('private', 'clean')
+    monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix='',
+        # The matrix's public Forgejo rows are a deployment-declared public repository.
+        publication_public_forgejo_repos=(rec['repo'].lower(),)))
+    content = {'inventory': 'changed', 'clean': 'changed', 'tracker': 'example-ticket',
+               'secret': 'gh' + 'p_' + 'A' * 30}[payload]
+    (ws / 'module.py').write_text(content + '\n')
+    if payload == 'inventory':
+        import hashlib
+        from test_publication_text import COMPATIBILITY_LINES
+        source_text = '\n'.join(COMPATIBILITY_LINES) + '\n'
+        (ws / 'contract.yml').write_text(source_text)
+        inventory = ws / guard._INVENTORY
+        inventory.parent.mkdir(parents=True)
+        inventory.write_text(json.dumps(dict(version=1, files={'contract.yml': dict(
+            reason='Compatibility contract', lines={hashlib.sha256(line.encode()).hexdigest(): 1
+                                                   for line in COMPATIBILITY_LINES})}), indent=2))
+    head = checkpoint.snapshot(rec)
+    if done:
+        git(ws, 'commit', '-q', '--amend', '-m', 'fix(module): finish the change')
+        head = git(ws, 'rev-parse', 'HEAD')
+    base = rec['worktree_base_sha']
+    branch = f"wt/{rec['name']}"
+    rec.update(item=item, forge=forge, harness='codex', administrator='admin')
+    eph.write(root, rec)
+    calls, writes, pushes = [], [], []
+    visible = fault in ('base', 'changed', 'existing')
+    repo = rec['repo']
+    origin = f'https://github.com/{repo}.git' if forge == 'github' else f'git@git.example:{repo}.git'
+    if fault == 'origin':
+        origin = f'https://undeclared.example/{repo}.git'
+    if fault == 'repo':
+        origin = origin.replace(repo, 'other/repo')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://forge.example')
+    monkeypatch.setenv('SHANTY_FORGE_HOST_ALIASES', 'git.example')
+    monkeypatch.setenv('SHANTY_FORGE_TOKEN', 'test-token')
+    info = dict(number=7, state='open', draft=True, author_association='OWNER',
+                html_url=f'https://github.com/{repo}/pull/7' if forge == 'github'
+                else f'http://forge.example/{repo}/pulls/7',
+                head=dict(ref=branch, sha=head, repo={'full_name': repo}),
+                base=dict(ref='main', sha=base, repo={'full_name': repo}))
+
+    def read_git(tree, *args):
+        nonlocal visible
+        if args[0] == 'push':
+            pushes.append(args)
+            visible = True
+            return ''
+        if args[0] == 'ls-remote':
+            if args[-1] != f'refs/heads/{branch}' or not visible:
+                return ''
+            return f'{head}\trefs/heads/{branch}'
+        if args[0] == 'remote':
+            return origin
+        return p_git(tree, *args)
+
+    p_git = p.git
+    monkeypatch.setattr(p, 'git', read_git)
+    monkeypatch.setattr('shantytown.publication_text.check_push', lambda *a, **kw: None)
+
+    def request(path, body=None, *, method=None):
+        calls.append(path)
+        tail = urlsplit(path).path.removeprefix(f'repos/{repo}/')
+        if path == f'repos/{repo}':
+            return dict(id=123, full_name=repo, visibility=visibility, private=visibility == 'private', internal=visibility == 'internal')
+        if tail.startswith(('git/ref/heads/', 'branches/')):
+            assert tail.startswith('git/ref/heads/' if forge == 'github' else 'branches/')
+            if fault in ('auth', 'forbidden', 'rate'):
+                raise p.GitHubError('GET', path, 1, {'auth': 401, 'forbidden': 403, 'rate': 429}[fault], 'refused')
+            if fault == 'transport':
+                raise OSError('transport unavailable')
+            if fault == 'malformed':
+                return {}
+            if fault == 'base' and tail.endswith('/main'):
+                raise p.GitHubError('GET', path, 1, 404, 'missing base')
+            if not tail.endswith('/main') and not visible:
+                raise p.GitHubError('GET', path, 1, 422 if forge == 'github' else 404, 'missing branch')
+            sha = base if tail.endswith('/main') or fault == 'changed' else head
+            return {'object': {'sha': sha}} if forge == 'github' else {'commit': {'id': sha}}
+        if body is not None:
+            assert tail == 'pulls' and method in (None, 'POST')
+            writes.append(body)
+            return None if fault == 'lost' else info
+        if tail == 'pulls/7':
+            return None if fault == 'lost' else info
+        if tail == 'pulls':
+            return [info] if writes and parse_qs(urlsplit(path).query)['page'] == ['1'] else []
+        if tail.startswith('labels'):
+            return []
+        raise AssertionError(path)
+
+    if forge == 'github':
+        real_run = subprocess.run
+        def run(argv, **kwargs):
+            if argv[:2] != ['gh', 'api']:
+                return real_run(argv, **kwargs)
+            method, path = argv[3:5] if argv[2] == '--method' else ('GET', argv[2])
+            body = json.loads(kwargs['input']) if kwargs.get('input') else None
+            try:
+                value = request(path, body, method=method)
+            except p.GitHubError as error:
+                return subprocess.CompletedProcess(argv, 1, '', f'not found (HTTP {error.status})')
+            return subprocess.CompletedProcess(argv, 0, json.dumps(value), '')
+        monkeypatch.setattr(p.subprocess, 'run', run)
+    else:
+        monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    comments, events = [], []
+
+    def publish():
+        if ending:
+            verdict = 'done' if done else 'blocked'
+            result, _ = eph.finish(root, rec['name'], verdict, SUMMARY if done else '', 'report',
+                                   persist_event=lambda **event: events.append(event),
+                                   comment=lambda *a: comments.append(a),
+                                   create_evidence=lambda *a: 'run-1',
+                                   schedule_teardown=lambda *a: None, now=2)
+            assert result['result']['verdict'] == verdict
+            if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
+                assert result['end_publication']['state'] == ('published' if done else 'pushed'), result['end_publication']
+            return result
+        return checkpoint.publish(rec, head, api=cli._publication_api(rec))
+
+    denied = visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')
+    final = done and ending
+
+    def remote_head():
+        out = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', '--verify', '-q',
+                              f'refs/heads/{branch}'], capture_output=True, text=True).stdout.strip()
+        return out or None
+
+    if not final:
+        # aegis-b3d9: an unfinished checkpoint pushes the job branch and opens
+        # NO pull request. Faults in PR-only reads cannot stop it; the item,
+        # origin identity and public-text gates still refuse before any push.
+        refused = denied or fault in ('origin', 'repo')
+        if ending:
+            result = publish()
+            outcome = result['end_publication']
+            assert len(comments) == 1 and comments[0][0] == item
+            body = comments[0][1]
+            assert len(events) == 1 and events[0]['item'] == item
+            assert events[0]['detail'].endswith(body)
+            if refused:
+                assert 'Checkpoint:' not in body
+                assert outcome['state'] == 'unpublished', outcome
+                assert checkpoint.preserve(root, result, api=None) == ''
+            else:
+                assert f'Checkpoint: {branch}. SHA: {head}.' in body
+                assert 'PR:' not in body
+                assert outcome == {'state': 'pushed', 'head': head, 'branch': branch}, outcome
+                assert 'pr' not in result or not result['pr']
+        elif refused:
+            with pytest.raises((p.Refused, eph.Refused, OSError)):
+                publish()
+        else:
+            receipt = publish()
+            assert receipt == {'repo': repo, 'branch': branch, 'head': head, 'verified': True,
+                               'pr': None, 'branch_only': True}
+        assert writes == [] and not any(urlsplit(c).path.endswith('/pulls') for c in calls)
+        # The fixture's bare clone already carries the job branch at its base commit.
+        assert (remote_head() == head) is (not refused)
+        return
+    if fault not in (None, 'existing') or denied:
+        result = publish()
+        assert result['end_publication']['state'] == 'unpublished'
+        first = result['end_publication']
+        assert checkpoint.preserve(root, result, api=None) == ''
+        assert eph.read(root, rec['name'])['end_publication'] == first
+        assert len(writes) == (1 if fault == 'lost' else 0)
+        return
+    result = publish()
+    receipt = result['publication']
+    assert receipt['verified'] and receipt['head'] == head
+    assert receipt['branch'] == branch and receipt['pr'] == 7
+    assert len(writes) == 1
+    # A DONE ending pushes the branch itself first, so the PR opens on that exact head.
+    assert remote_head() == head
+    assert writes[0]['draft'] is False and writes[0]['base'] == 'main'
+    assert (('Bead: ' + item) in writes[0]['body']) == (visibility != 'public')
+    assert writes[0]['title'] == 'fix(module): finish the change'
+    assert writes[0]['body'].startswith(SUMMARY)
+    assert result['end_publication'].get('final') is True
+    assert any('wt%2F' in path for path in calls)
+
+
+def test_ending_adapter_construction_failure_still_records_result_and_teardown(source, monkeypatch):
+    from shantytown import forge_lifecycle
+    root, ws, rec = source
+    # Real unfinished work, so the ending path reaches adapter construction.
+    (ws / 'module.py').write_text('unfinished\n')
+    def unavailable(*args, **kwargs):
+        raise eph.Refused('authentication unavailable')
+    monkeypatch.setattr(forge_lifecycle, 'api', unavailable)
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    teardown = []
+    result, _ = eph.finish(root, rec['name'], 'blocked', 'original result', 'report',
+                           persist_event=lambda *a: None, comment=lambda *a: None,
+                           schedule_teardown=teardown.append, now=2)
+    assert result['result']['verdict'] == 'blocked'
+    # Missing forge credentials are a known refusal, recorded as unpublished.
+    assert 'end publication: unpublished; Refused' in result['result']['summary']
+    assert teardown == [rec['name']]
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('ending', [False, True])
+@pytest.mark.parametrize('visibility,payload', [
+    ('public', 'tracker'), ('internal', 'tracker'), ('private', 'tracker'),
+    ('public', 'secret'), ('private', 'secret'), ('internal', 'secret'),
+    ('unknown', 'clean'), ('public', 'clean'), ('public', 'inventory'),
+])
+def test_checkpoint_and_finish_visibility_secret_matrix(source, monkeypatch, forge, ending, visibility, payload):
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, forge, ending, 'project-new', None, (visibility, payload))
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('fault', [None, 'existing'])
+@pytest.mark.parametrize('visibility', ['private', 'public'])
+def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatch, forge, fault, visibility):
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
+
+
+@pytest.mark.parametrize('failure', [None, 'quipu down'])
+def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkeypatch, failure):
+    """A review can only arm auto-merge when the PR names its author agent.
+    The ending opened PRs without that fact, so every approval stranded."""
+    root, _, rec = source
+    seen = []
+
+    def record(result, *, root=None, actor=None, **kw):
+        seen.append((root, actor))
+        if failure:
+            raise OSError(failure)
+        return f'recorded PR authoredByAgent {actor}'
+    monkeypatch.setattr(checkpoint.preflight, 'record_authorship', record)
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, 'github', True, 'project-new', None, ('private', 'clean'), done=True)
+    saved = eph.read(root, rec['name'])
+    assert seen == [(root, rec['name'])]
+    assert saved['end_publication']['state'] == 'published'
+    assert saved['end_publication']['authorship'] == (
+        'authorship NOT recorded: OSError' if failure else
+        f"recorded PR authoredByAgent {rec['name']}")
+    # The strict publication receipt never carries the note.
+    assert 'authorship' not in saved['publication']
+
+
+def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public'):
+    """A job PR already published as the WIP draft, at the tested head."""
+    from types import SimpleNamespace
+    from shantytown import publication_text as guard, task_publication
+    root, ws, rec = source
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    branch = f"wt/{rec['name']}"
+    rec.update(forge=forge, pr=7, publication_binding=dict(repo=rec['repo'], pr=7, branch=branch, head=head))
+    monkeypatch.setattr(guard, 'policy', lambda: SimpleNamespace(
+        publication_denylist={'tracker-id': r'example-ticket'}, publication_item_prefix='',
+        publication_public_forgejo_repos=(rec['repo'].lower(),)))
+    monkeypatch.setattr(guard, 'item_checker', lambda: None)
+    pushed = []
+    monkeypatch.setattr(task_publication, 'publish', lambda record, h, **kw: pushed.append(h) or dict(
+        repo=record['repo'], pr=7, branch=branch, head=h, verified=True))
+    title = ('WIP: ' if forge == 'forgejo' and draft else '') + checkpoint.WIP_TITLE
+    pull = dict(number=7, state='open', draft=draft, node_id='PR_node7', title=title,
+                body=checkpoint.WIP_BODY, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
+                base=dict(ref='main', repo={'full_name': rec['repo']}))
+    writes = []
+
+    def api(path, body=None, *, method=None):
+        if path == f"repos/{rec['repo']}":
+            return dict(id=1, full_name=rec['repo'], visibility=visibility,
+                        private=visibility == 'private', internal=False)
+        if path == 'graphql':
+            writes.append(('graphql', body))
+            pull['draft'] = False
+            return {'data': {}}
+        assert path == f"repos/{rec['repo']}/pulls/7"
+        if body is None:
+            return {**pull, **(readback or {})} if writes else dict(pull)
+        assert method == 'PATCH'
+        writes.append(('patch', body))
+        pull.update(body)
+        if forge == 'forgejo':
+            pull['draft'] = pull['title'].startswith('WIP:')
+        return dict(pull)
+    return root, rec, head, api, writes, pushed
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_ending_updates_existing_wip_draft(source, monkeypatch, forge):
+    root, rec, head, api, writes, pushed = _existing_pr(source, monkeypatch, forge)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    # Already published at this head: a DONE ending must still finalize metadata.
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note == 'end publication: published', note
+    assert pushed == [head]
+    assert writes[0] == ('patch', {'title': 'fix(module): finish the change', 'body': SUMMARY})
+    if forge == 'github':
+        # The ready_for_review event is what reruns CI on the final title.
+        assert writes[1][0] == 'graphql' and 'markPullRequestReadyForReview' in writes[1][1]['query']
+        assert writes[1][1]['variables'] == {'id': 'PR_node7'}
+    assert len(writes) == (2 if forge == 'github' else 1)
+    saved = eph.read(root, rec['name'])
+    assert saved['end_publication']['final'] is True
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+@pytest.mark.parametrize('verdict', ['blocked', 'partial', None])
+def test_non_done_ending_keeps_existing_draft_untouched(source, monkeypatch, forge, verdict):
+    root, rec, head, api, writes, pushed = _existing_pr(source, monkeypatch, forge)
+    receipt = checkpoint.publish(rec, head, api=api, verdict=verdict, summary=SUMMARY)
+    assert pushed == [head] and writes == [] and 'final' not in receipt
+
+
+def test_blocked_ending_without_pr_pushes_the_branch_only(source, monkeypatch):
+    root, ws, rec = source
+    (ws / 'module.py').write_text('unfinished\n')
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('opened a PR'))
+
+    def push(record, at, **kwargs):
+        return {'repo': record['repo'], 'branch': f"wt/{record['name']}", 'head': at,
+                'verified': True, 'pr': None, 'branch_only': True}
+    monkeypatch.setattr(checkpoint, 'push_branch', push)
+    note = checkpoint.preserve(root, rec, api=lambda *a, **k: pytest.fail('PR API'), verdict='blocked')
+    saved = eph.read(root, rec['name'])
+    head = git(ws, 'rev-parse', 'HEAD')
+    assert note == f"end publication: pushed wt/{rec['name']} at {head}; no PR until done"
+    assert saved['end_publication'] == {'state': 'pushed', 'head': head, 'branch': f"wt/{rec['name']}"}
+    assert not saved.get('pr') and 'publication_binding' not in saved
+
+
+def test_respawn_resumes_a_branch_only_checkpoint(source):
+    root, _, rec = source
+    rec.update(result={'verdict': 'blocked'},
+               branch_checkpoint={'repo': rec['repo'], 'branch': f"wt/{rec['name']}", 'head': 'c' * 40})
+    eph.write(root, rec)
+    new = {**rec, 'name': 'eph-task-def456', 'publication': None, 'result': None}
+    checkpoint.resume(root, new)
+    assert 'pr' not in new and new['resumed_from'] == rec['name']
+    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': 'c' * 40}
+    import time
+    text = eph.prompt({**new, 'state': eph.LIVE, 'task_publish_first': True, 'harness': 'claude',
+                       'administrator': 'admin', 'deadline': time.time() + 600, 'max_turns': 40,
+                       'worktree_of': rec['repo']})
+    assert f"branch wt/{rec['name']} at {'c' * 40}" in text
+    assert 'opens no PR' in text and 'publishes a draft' not in text
+
+
+@pytest.mark.parametrize('subject', ['wip(task): preserve unfinished source changes',
+                                     'Finish the change', 'fix:no space', 'feature: new'])
+@pytest.mark.parametrize('pr', [None, 7])
+def test_done_with_non_conventional_head_refuses_before_forge_io(source, monkeypatch, subject, pr):
+    from shantytown import task_publication
+    root, ws, rec = source
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', subject)
+    head = git(ws, 'rev-parse', 'HEAD')
+    if pr:
+        rec['pr'] = pr
+    monkeypatch.setattr(task_publication, 'publish', lambda *a, **k: pytest.fail('pushed'))
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('created'))
+    forge = lambda *a, **k: pytest.fail('forge contacted')
+    with pytest.raises(eph.Refused, match='not a conventional'):
+        checkpoint.publish(rec, head, api=forge, verdict='done', summary=SUMMARY)
+    # Through the ending, the refusal is the recorded reason, not a WIP fallback.
+    note = checkpoint.preserve(root, rec, api=forge, verdict='done', summary=SUMMARY)
+    assert note.startswith('end publication: unpublished; Refused: DONE publication refused')
+
+
+def test_done_with_empty_summary_refuses(source, monkeypatch):
+    _, ws, rec = source
+    git(ws, 'commit', '-q', '--allow-empty', '-m', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    with pytest.raises(eph.Refused, match='summary is empty'):
+        checkpoint.publish(rec, head, api=lambda *a, **k: pytest.fail('forge'), verdict='done', summary='  ')
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_body_with_tracker_id_is_sanitized_not_refused(source, monkeypatch, forge):
+    """Two finished jobs stayed 'preserve source progress' drafts because the
+    guard refused a summary naming a tracker item; CI then failed on the title."""
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary='Fixed example-ticket today.')
+    assert note == 'end publication: published', note
+    patch = writes[0][1]
+    assert patch['title'] == 'fix(module): finish the change'
+    assert patch['body'] == 'Fixed [redacted] today.'
+    saved = eph.read(root, rec['name'])['end_publication']
+    assert saved['final'] is True and saved['redacted'] == ['configured-tracker-id']
+
+
+def test_done_title_with_tracker_id_is_sanitized_and_passes_title_lint(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = checkpoint.finalize(rec, dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head),
+                                  'fix(example-ticket): finish the change', SUMMARY, api=api)
+    assert writes[0][1]['title'] == 'fix([redacted]): finish the change'
+    assert receipt['redacted'] == ['configured-tracker-id'] and _title_lint().valid(writes[0][1]['title'])
+
+
+def test_redaction_still_refuses_what_it_cannot_remove(source, monkeypatch):
+    """The sanitizer re-scans its own output: a guard that cannot fail proves nothing."""
+    from shantytown import publication_text as guard
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    real = guard.findings
+    calls = []
+
+    def stuck(fields, **kw):
+        calls.append(kw.get('spans'))
+        hits = real(fields, **kw)
+        return [] if kw.get('spans') else hits or [('PR body', 'stuck', 1, 1)]
+    monkeypatch.setattr(guard, 'findings', stuck)
+    with pytest.raises(eph.Refused, match='public publication refused'):
+        checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes == [] and None in calls
+
+
+def test_done_uses_jobs_conventional_subject_below_the_snapshot_commit(source):
+    _, ws, rec = source
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    (ws / 'module.py').write_text('leftover\n')
+    head = checkpoint.snapshot(rec)
+    assert git(ws, 'log', '-1', '--format=%s') == 'wip(task): preserve unfinished source changes'
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == 'fix(module): finish the change'
+
+
+def _title_lint():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / 'scripts/check-pr-title.py'
+    spec = importlib.util.spec_from_file_location('pr_title_lint', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_checkpoint_placeholder_title_passes_the_pr_title_lint():
+    lint = _title_lint()
+    assert lint.valid(checkpoint.WIP_TITLE)
+    # The lint can say no: the previous placeholder reddened every CI job.
+    assert not lint.valid('wip(task): preserve source progress')
+
+
+@pytest.mark.parametrize('readback', [{'draft': True}, {'title': checkpoint.WIP_TITLE}, {'body': 'other'},
+                                      {'head': {'ref': 'elsewhere', 'sha': 'c' * 40, 'repo': {'full_name': 'owner/repo'}}}])
+def test_done_finalization_read_back_must_match(source, monkeypatch, readback):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', readback=readback)
+    with pytest.raises(eph.Refused, match='read-back UNKNOWN|binding moved'):
+        checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_on_private_target_keeps_item_link_in_final_body(source, monkeypatch, forge):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, visibility='private')
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes[0][1]['body'] == SUMMARY + '\n\n' + 'Be' + 'ad: ' + rec['item']
+
+
+# --- a job sets its own PR title/body through publication (aegis-n27d.8.2 M1) ---
+
+BODY = 'Pre-existing failures\n\n- tests/test_x.py::test_y pre-existing on base'
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_metadata_update_sets_body_and_title_without_touching_draft(source, monkeypatch, forge):
+    """15 jobs in three days ended blocked because gh pr edit is forbidden to
+    jobs while the prompt required a PR body section."""
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, 'fix(module): finish the change', BODY, api=api)
+    assert got['metadata'] == ['body', 'title'] and got['head'] == head
+    assert [w[0] for w in writes] == ['patch']                     # no ready-for-review mutation
+    assert writes[0][1]['title'] == 'fix(module): finish the change'
+    assert writes[0][1]['body'].startswith(BODY)
+
+
+def test_metadata_update_runs_the_guard_and_title_rule_before_any_write(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    with pytest.raises(eph.Refused, match='conventional'):
+        checkpoint.update_metadata(rec, receipt, 'wip(task): more', None, api=api)
+    with pytest.raises(eph.Refused, match='nonempty'):
+        checkpoint.update_metadata(rec, receipt, None, '   ', api=api)
+    assert writes == []
+    assert checkpoint.update_metadata(rec, receipt, None, None, api=api) is receipt
+
+
+def test_metadata_update_redacts_tracker_ids_instead_of_refusing(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, None, 'Fixed example-ticket today.', api=api)
+    assert writes == [('patch', {'body': 'Fixed [redacted] today.'})]
+    assert got['redacted'] == ['configured-tracker-id']
+
+
+def test_metadata_update_refuses_when_the_head_moved(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github')
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head='d' * 40, verified=True)
+    with pytest.raises(eph.Refused, match='head moved'):
+        checkpoint.update_metadata(rec, receipt, None, BODY, api=api)
+    assert writes == []
+
+
+# --- the second publish continues on the job's own draft (aegis-n27d.8.2 P3) ---
+
+def _pending(ws, rec, *, pr=7, branch=None, head, job=None):
+    import json
+    path = ws / '.work' / 'publication-receipt.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({'version': 1, 'job': job or rec['name'], 'publication': dict(
+        repo=rec['repo'], pr=pr, branch=branch or f"wt/{rec['name']}", head=head, verified=True)}))
+
+
+def test_second_publish_continues_on_the_jobs_own_draft(source, monkeypatch):
+    """8 jobs (3.0 h) re-entered PR creation for their second publish because the
+    sandbox ledger did not yet show their own draft, and preflight refused."""
+    from shantytown import task_publication
+    _, ws, rec = source
+    first = git(ws, 'rev-parse', 'HEAD')
+    _pending(ws, rec, head=first)
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish')
+    final = git(ws, 'rev-parse', 'HEAD')
+    seen = []
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('re-entered PR creation'))
+    monkeypatch.setattr(task_publication, 'publish', lambda r, h, **k: seen.append(r) or dict(
+        repo=r['repo'], pr=r['pr'], branch=r['publication_binding']['branch'], head=h, verified=True))
+    got = checkpoint.publish(rec, final, api=lambda *a, **k: pytest.fail('forge'), verdict=None)
+    assert got['pr'] == 7 and got['head'] == final
+    assert seen[0]['publication_binding'] == dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=first)
+    assert 'pr' not in rec                                   # the caller's record is not mutated
+
+
+@pytest.mark.parametrize('fault', ['other-job', 'other-branch', 'no-receipt'])
+def test_a_foreign_or_missing_receipt_is_never_adopted(source, monkeypatch, fault):
+    from shantytown import task_publication
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    if fault == 'other-job':
+        _pending(ws, rec, head=head, job='eph-task-ffffff')
+    elif fault == 'other-branch':
+        _pending(ws, rec, head=head, branch='feature/someone-else')
+    monkeypatch.setattr(task_publication, 'publish', lambda *a, **k: pytest.fail('took the existing-PR path'))
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('opened a PR'))
+    pushed = []
+    monkeypatch.setattr(checkpoint, 'push_branch', lambda record, at, **k: pushed.append(at) or
+                        {'repo': record['repo'], 'branch': f"wt/{record['name']}", 'head': at,
+                         'verified': True, 'pr': None, 'branch_only': True})
+    assert checkpoint.publish(rec, head, api=lambda *a, **k: {}, verdict=None)['pr'] is None
+    assert pushed == [head]
+
+
+def test_branch_checkpoint_pushes_only_the_scanned_commit(source, monkeypatch):
+    """aegis-b3d9 review: a commit made during the scan never reaches the branch."""
+    from shantytown import publication_text
+    _, ws, rec = source
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    git(ws, 'fetch', '-q', 'origin')
+    (ws / 'module.py').write_text('scanned\n')
+    git(ws, 'commit', '-qam', 'fix(module): scanned change')
+    scanned = git(ws, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(checkpoint.preflight, 'verify_origin', lambda *a: None)
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+
+    def scan_then_advance(read, base, head, **kwargs):
+        assert head == scanned
+        (ws / 'module.py').write_text('unscanned\n')
+        git(ws, 'commit', '-qam', 'fix(module): made after the scan')
+    monkeypatch.setattr(publication_text, 'commits', scan_then_advance)
+    newer = None
+    try:
+        receipt = checkpoint.push_branch(rec, scanned, api=None)
+    finally:
+        newer = git(ws, 'rev-parse', 'HEAD')
+    assert newer != scanned
+    assert receipt['head'] == scanned
+    pushed = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', f"refs/heads/wt/{rec['name']}"],
+                            capture_output=True, text=True).stdout.strip()
+    assert pushed == scanned
+    contains = subprocess.run(['git', '--git-dir', str(remote), 'cat-file', '-e', newer],
+                              capture_output=True)
+    assert contains.returncode != 0
+
+
+def test_stranded_push_refuses_an_expected_commit_it_cannot_resolve(source):
+    _, ws, rec = source
+    (ws / 'module.py').write_text('work\n')
+    git(ws, 'commit', '-qam', 'fix(module): work')
+    note = eph.push_stranded_work(rec, base='main', expected='f' * 40)
+    assert 'NOT pushed' in note and not rec.get('publication')
+
+
+def test_branch_checkpoint_needs_this_attempts_own_push(source, monkeypatch):
+    """A preloaded same-head receipt is not this attempt's push (aegis-b3d9 review)."""
+    from shantytown import publication_text
+    _, ws, rec = source
+    head = git(ws, 'rev-parse', 'HEAD')
+    prior = {'branch': f"wt/{rec['name']}", 'head': head, 'verified': True}
+    rec['publication'] = dict(prior)
+    monkeypatch.setattr(checkpoint.preflight, 'verify_origin', lambda *a: None)
+    monkeypatch.setattr(checkpoint.preflight, 'git', lambda ws_, *args: head if args[0] == 'rev-parse' else '')
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(eph, 'push_stranded_work',
+                        lambda *a, **k: 'branch NOT pushed: worktree is not on the job branch')
+    with pytest.raises(eph.Refused, match='NOT pushed'):
+        checkpoint.push_branch(rec, head, api=None)
+    assert rec['publication'] == prior
+
+
+def _github_origin(ws, repo, monkeypatch, *, claimed=None):
+    """origin is a local bare clone, but origin's URL reads as GitHub's URL for
+    `claimed` (default: the bound repo), so origin identity checks run for real."""
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    real = checkpoint.preflight.git
+    url = f'https://github.com/{claimed or repo}.git'
+    monkeypatch.setattr(checkpoint.preflight, 'git',
+                        lambda tree, *args: url if args == ('remote', 'get-url', 'origin') else real(tree, *args))
+    return remote
+
+
+def test_refused_ending_names_the_focused_push_and_respawn_resumes_it(source, monkeypatch):
+    """Focused validation pushed A; the ending's checkpoint is refused. The
+    comment and a respawn still name A, newer work stays unpublished, no PR."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    receipt = {'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+               'verified': True, 'branch_only': True}
+    publication_receipt.submit(root, rec['name'], receipt, ws)
+    assert 'branch checkpoint recorded' in publication_receipt.merge(root, rec['name'])
+    # Newer work plus an uncommitted instruction change: the ending refuses its commit.
+    (ws / 'module.py').write_text('newer\n')
+    (ws / 'AGENTS.md').write_text('# changed\n')
+    monkeypatch.setattr(checkpoint.preflight, 'run', lambda *a, **k: pytest.fail('opened a PR'))
+    current = eph.read(root, rec['name'])
+    note = checkpoint.preserve(root, current, api=lambda *a, **k: pytest.fail('PR API'), verdict='blocked')
+    assert note.startswith('end publication: unpublished')
+    assert f"last pushed checkpoint wt/{rec['name']} at {a}" in note
+    remote_head = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', f"refs/heads/wt/{rec['name']}"],
+                                 capture_output=True, text=True).stdout.strip()
+    assert remote_head == a
+    ended = eph.read(root, rec['name'])
+    ended['result'] = {'verdict': 'blocked'}
+    from shantytown import job_evidence
+    assert f"Checkpoint: wt/{rec['name']}. SHA: {a}." in job_evidence.summary(ended, 'run-1')
+    eph.write(root, ended)
+    new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
+           'branch_checkpoint': None, 'end_publication': None}
+    checkpoint.resume(root, new)
+    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': a} and not new.get('pr')
+
+
+def test_branch_receipt_from_an_unrelated_origin_is_refused(source, monkeypatch):
+    """Same branch and head on a remote that is not the bound repository."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch, claimed='other/repo')
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    publication_receipt.submit(root, rec['name'], {
+        'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+        'verified': True, 'branch_only': True}, ws)
+    with pytest.raises(eph.Refused, match='origin differs'):
+        publication_receipt.merge(root, rec['name'], api=lambda *a, **k: pytest.fail('forge'))
+    assert not eph.read(root, rec['name']).get('branch_checkpoint')
+
+
+@pytest.mark.parametrize('head', [7, None, ['a' * 40], 'A' * 40])
+def test_malformed_branch_receipts_are_refused_not_crashed(source, head):
+    import json
+    from shantytown import publication_receipt, task_publication
+    root, ws, rec = source
+    receipt = {'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': head,
+               'verified': True, 'branch_only': True}
+    with pytest.raises(eph.Refused):
+        publication_receipt.submit(root, rec['name'], receipt, ws)
+    # A file written past submit (by the job itself) is still refused, not a TypeError.
+    (ws / '.work').mkdir(exist_ok=True)
+    (ws / publication_receipt.FILE).write_text(json.dumps(
+        {'version': 1, 'job': rec['name'], 'publication': receipt}))
+    with pytest.raises(eph.Refused):
+        publication_receipt.merge(root, rec['name'], api=lambda *a, **k: pytest.fail('forge'))
+    pr_receipt = {**receipt, 'pr': 7, 'branch_only': False}
+    (ws / publication_receipt.FILE).write_text(json.dumps(
+        {'version': 1, 'job': rec['name'], 'publication': pr_receipt}))
+    assert task_publication.pending_receipt(rec, ws) is None
+
+
+def test_failed_pr_write_after_the_done_push_names_the_new_head(source, monkeypatch):
+    """Focused A recorded; DONE pushes B, then PR creation fails. The ending and
+    a respawn name B, the branch's actual head."""
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    current = eph.read(root, rec['name'])
+    current['branch_checkpoint'] = {'repo': rec['repo'], 'branch': f"wt/{rec['name']}", 'head': a}
+    eph.write(root, current)
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    b = git(ws, 'rev-parse', 'HEAD')
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+
+    def refuse(*a, **k):
+        raise checkpoint.preflight.Refused('PR create refused')
+    monkeypatch.setattr(checkpoint.preflight, 'run', refuse)
+    note = checkpoint.preserve(root, current, api=lambda *a, **k: {}, verdict='done',
+                               summary='Finished the module change.')
+    branch_head = subprocess.run(['git', '--git-dir', str(remote), 'rev-parse', f"refs/heads/wt/{rec['name']}"],
+                                 capture_output=True, text=True).stdout.strip()
+    # The ending's snapshot may add a commit on B; the branch holds that head.
+    assert subprocess.run(['git', '-C', str(ws), 'merge-base', '--is-ancestor', b, branch_head]).returncode == 0
+    b = branch_head
+    assert note.startswith('end publication: unpublished')
+    assert f"last pushed checkpoint wt/{rec['name']} at {b}" in note and a not in note
+    assert 'PR state UNKNOWN' in note
+    ended = eph.read(root, rec['name'])
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
+           'branch_checkpoint': None, 'end_publication': None}
+    checkpoint.resume(root, new)
+    assert new['resume_branch'] == {'branch': f"wt/{rec['name']}", 'head': b, 'pr': 'unknown'}
+
+
+@pytest.mark.parametrize('bound,url', [
+    ('github', 'https://forge.example/owner/repo.git'),
+    ('forgejo', 'https://github.com/owner/repo.git'),
+])
+def test_branch_receipt_on_another_forge_is_refused_with_the_default_api(source, monkeypatch, bound, url):
+    """Same repo path, branch and head on a different forge: the job's binding,
+    not origin, chooses the forge, so nothing is recorded."""
+    from shantytown import publication_receipt
+    root, ws, rec = source
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'https://forge.example')
+    monkeypatch.delenv('SHANTY_FORGE_HOST_ALIASES', raising=False)
+    current = eph.read(root, rec['name'])
+    current['forge'] = bound
+    eph.write(root, current)
+    remote = ws.parent / 'origin.git'
+    git(ws, 'clone', '-q', '--bare', str(ws), str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    real = checkpoint.preflight.git
+    monkeypatch.setattr(checkpoint.preflight, 'git',
+                        lambda tree, *args: url if args == ('remote', 'get-url', 'origin') else real(tree, *args))
+    (ws / 'module.py').write_text('focused\n')
+    git(ws, 'commit', '-qam', 'fix(module): focused change')
+    a = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'push', '-q', 'origin', f"{a}:refs/heads/wt/{rec['name']}")
+    publication_receipt.submit(root, rec['name'], {
+        'repo': rec['repo'], 'pr': None, 'branch': f"wt/{rec['name']}", 'head': a,
+        'verified': True, 'branch_only': True}, ws)
+    with pytest.raises(eph.Refused, match='origin'):
+        publication_receipt.merge(root, rec['name'])
+    assert not eph.read(root, rec['name']).get('branch_checkpoint')
+
+
+def test_lost_create_reply_is_unknown_and_a_respawn_never_opens_a_second_pr(source, monkeypatch):
+    """The forge creates the DONE PR but the reply is lost. The ending must not
+    claim no PR exists, and across both jobs exactly one create happens."""
+    root, ws, rec = source
+    remote = _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    forge = {}          # head branch -> PR number, the server's real state
+    creates = []
+
+    def create(ws_, repo, base, item, body, title, decisions, **kwargs):
+        branch = checkpoint.preflight.git(ws_, 'symbolic-ref', '--short', 'HEAD')
+        if branch in forge:
+            raise checkpoint.preflight.Refused('candidate branch already has an open PR')
+        creates.append(branch)
+        forge[branch] = 40 + len(creates)
+        raise OSError('connection reset after the server created the PR')
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
+                        lambda api, repo, branch: [forge[branch]] if branch in forge else [])
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    first = eph.read(root, rec['name'])
+    note = checkpoint.preserve(root, first, api=lambda *a, **k: {}, verdict='done',
+                               summary='Finished the module change.')
+    assert 'no PR until done' not in note and 'PR state UNKNOWN' in note
+    ended = eph.read(root, rec['name'])
+    assert ended['branch_checkpoint']['pr'] == 'unknown'
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    # The respawn resumes that branch on its own job branch and reports done.
+    name = 'eph-task-def456'
+    git(ws, 'checkout', '-qb', f'wt/{name}')
+    new = {**ended, 'name': name, 'publication': None, 'result': None, 'pr': None,
+           'branch_checkpoint': None, 'end_publication': None, 'spawned_at': 2}
+    checkpoint.resume(root, new)
+    assert new['resume_branch']['pr'] == 'unknown' and not new.get('pr')
+    eph.write(root, new)
+    (ws / 'module.py').write_text('final again\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change again')
+    second = eph.read(root, name)
+    note2 = checkpoint.preserve(root, second, api=lambda *a, **k: {}, verdict='done',
+                                summary='Finished the module change.')
+    first_branch = f"wt/{rec['name']}"
+    assert f"already has PR #{forge[first_branch]}" in note2
+    assert creates == [f"wt/{rec['name']}"]
+
+
+@pytest.mark.parametrize('readback', ['timeout', 'binding'])
+def test_created_pr_with_failed_read_back_is_unverified_and_reconciled_once(source, monkeypatch, readback):
+    """The create returns #N, then the pulls/N read-back times out or its binding
+    does not match. The ending keeps #N as UNVERIFIED and never claims that no
+    PR exists; a respawn reconciles #N; exactly one create across both jobs."""
+    root, ws, rec = source
+    _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    forge = {}          # head branch -> PR number, the server's real state
+    creates = []
+
+    def create(ws_, repo, base, item, body, title, decisions, **kwargs):
+        branch = checkpoint.preflight.git(ws_, 'symbolic-ref', '--short', 'HEAD')
+        if branch in forge:
+            raise checkpoint.preflight.Refused('candidate branch already has an open PR')
+        creates.append(branch)
+        forge[branch] = 40 + len(creates)
+        return {'number': forge[branch], 'created': f'https://github.com/{repo}/pull/{forge[branch]}'}
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
+                        lambda api, repo, branch: [forge[branch]] if branch in forge else [])
+
+    def api(path, *a, **k):
+        if path.startswith(f"repos/{rec['repo']}/pulls/") and readback == 'timeout':
+            raise TimeoutError('read-back timed out after the create')
+        return {}
+    if readback == 'binding':
+        from shantytown import task_publication
+        monkeypatch.setattr(task_publication, 'pr_binding',
+                            lambda repo, number, info, forge='github': {
+                                'repo': repo, 'pr': number, 'branch': 'wt/someone-else', 'head': '0' * 40})
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    first = eph.read(root, rec['name'])
+    note = checkpoint.preserve(root, first, api=api, verdict='done',
+                               summary='Finished the module change.')
+    number = forge[f"wt/{rec['name']}"]
+    assert 'no PR until done' not in note
+    assert f'PR #{number}' in note and 'UNVERIFIED' in note
+    ended = eph.read(root, rec['name'])
+    assert ended['branch_checkpoint']['pr'] == f'unverified:#{number}'
+    assert not ended.get('pr')
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    # The respawn resumes that branch on its own job branch and reports done.
+    name = 'eph-task-def456'
+    git(ws, 'checkout', '-qb', f'wt/{name}')
+    new = {**ended, 'name': name, 'publication': None, 'result': None, 'pr': None,
+           'branch_checkpoint': None, 'end_publication': None, 'spawned_at': 2}
+    checkpoint.resume(root, new)
+    assert new['resume_branch']['pr'] == f'unverified:#{number}' and not new.get('pr')
+    eph.write(root, new)
+    (ws / 'module.py').write_text('final again\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change again')
+    second = eph.read(root, name)
+    note2 = checkpoint.preserve(root, second, api=api, verdict='done',
+                                summary='Finished the module change.')
+    assert f'already has PR #{number}' in note2
+    assert creates == [f"wt/{rec['name']}"]
+
+
+def test_unverified_pr_absent_from_the_branch_listing_is_read_directly(source, monkeypatch):
+    """A listing that does not show #N is not proof of absence: #N itself is read."""
+    _, ws, rec = source
+    rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'pr': 'unverified:#41'}
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', lambda *a: [])
+    reads = []
+
+    def unreadable(path, *a, **k):
+        reads.append(path)
+        raise TimeoutError('forge unavailable')
+    with pytest.raises(eph.Refused, match='PR #41 UNVERIFIED and unreadable'):
+        checkpoint.reconcile_resumed_pr(rec, api=unreadable)
+    assert reads == ['repos/owner/repo/pulls/41']
+    for answer in ({'state': 'open'}, {}, None):
+        with pytest.raises(eph.Refused, match='already has PR #41'):
+            checkpoint.reconcile_resumed_pr(rec, api=lambda *a, **k: answer)
+    assert checkpoint.reconcile_resumed_pr(rec, api=lambda *a, **k: {'state': 'closed'}) is None
+
+
+@pytest.mark.parametrize('mark,number', [('unverified:#41', 41), ('unverified:#0', None),
+                                         ('unverified:#041', None), ('unverified:#41x', None),
+                                         ('unknown', None), (41, None), (None, None)])
+def test_unverified_mark_parsing_is_exact(mark, number):
+    assert checkpoint.unverified_number(mark) == number
+    assert checkpoint.pending_pr(mark) is (number is not None or mark == 'unknown')
+
+
+def test_unreadable_resumed_branch_pr_state_refuses_creation(source, monkeypatch):
+    _, ws, rec = source
+    rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'pr': 'unknown'}
+
+    def unreadable(*a, **k):
+        raise OSError('forge unavailable')
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', unreadable)
+    with pytest.raises(eph.Refused, match='PR state UNKNOWN'):
+        checkpoint.reconcile_resumed_pr(rec, api=None)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', lambda *a: [])
+    assert checkpoint.reconcile_resumed_pr(rec, api=None) is None
+
+
+@pytest.mark.parametrize('number_returned', [False, True])
+def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch, number_returned):
+    """A creates #41 but cannot verify it; B resumes A and ends
+    blocked on its own branch; C resumes B. C must still find #41 on A's
+    branch, so exactly one PR is ever created across the chain."""
+    root, ws, rec = source
+    _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    forge, creates = {}, []
+
+    def create(ws_, repo, base, item, body, title, decisions, **kwargs):
+        branch = checkpoint.preflight.git(ws_, 'symbolic-ref', '--short', 'HEAD')
+        if branch in forge:
+            raise checkpoint.preflight.Refused('candidate branch already has an open PR')
+        creates.append(branch)
+        forge[branch] = 40 + len(creates)
+        if number_returned:
+            return {'number': forge[branch], 'created': f'https://github.com/{repo}/pull/{forge[branch]}'}
+        raise OSError('connection reset after the server created the PR')
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
+                        lambda api, repo, branch: [forge[branch]] if branch in forge and not number_returned else [])
+
+    def job(name, spawned_at, verdict, prior):
+        git(ws, 'checkout', '-qb', f'wt/{name}')
+        new = {**prior, 'name': name, 'publication': None, 'result': None, 'pr': None,
+               'branch_checkpoint': None, 'end_publication': None, 'resume_branch': None,
+               'spawned_at': spawned_at}
+        checkpoint.resume(root, new)
+        eph.write(root, new)
+        (ws / 'module.py').write_text(f'{name}\n')
+        git(ws, 'commit', '-qam', 'fix(module): continue the change')
+        note = checkpoint.preserve(root, eph.read(root, name), api=lambda *a, **k: {},
+                                   verdict=verdict, summary='Finished the module change.')
+        ended = eph.read(root, name)
+        ended['result'] = {'verdict': 'blocked'}
+        eph.write(root, ended)
+        return note, ended
+
+    (ws / 'module.py').write_text('a\n')
+    git(ws, 'commit', '-qam', 'fix(module): start the change')
+    checkpoint.preserve(root, eph.read(root, rec['name']), api=lambda *a, **k: {},
+                        verdict='done', summary='Finished the module change.')
+    a = eph.read(root, rec['name'])
+    a['result'] = {'verdict': 'blocked'}
+    eph.write(root, a)
+    first_branch = f"wt/{rec['name']}"
+    assert forge == {first_branch: 41}
+    _, b = job('eph-task-bbb111', 2, 'blocked', a)
+    assert b['resume_branch']['branch'] == first_branch and b['branch_checkpoint']
+    note, c = job('eph-task-ccc222', 3, 'done', b)
+    assert c['resume_branch']['branch'] == 'wt/eph-task-bbb111'
+    mark = 'unverified:#41' if number_returned else 'unknown'
+    assert c['resume_branch']['lineage'] == [{'branch': first_branch, 'pr': mark}]
+    assert 'already has PR #41' in note
+    assert creates == [first_branch]
+
+
+def test_malformed_or_overlong_resume_lineage_refuses(source):
+    _, _, rec = source
+    for lineage in ({}, [{'branch': 'wt/old', 'pr': 'invalid'}],
+                    ['not-a-job-branch'], 'wt/x', [f'wt/eph-task-{i}' for i in range(17)]):
+        rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'lineage': lineage}
+        with pytest.raises(eph.Refused, match='lineage'):
+            checkpoint.reconcile_resumed_pr(rec, api=None)

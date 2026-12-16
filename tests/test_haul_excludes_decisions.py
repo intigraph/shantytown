@@ -5,7 +5,7 @@ coordinator dispatch all decide "may a worker be handed this?", and a bead
 whose completion is defined by a HUMAN decision must never be auto-fed with
 "execute and close" — exactly the shape of the message-on-a-plate bug, one
 level up, and here with teeth: the haul fed two one-way-door forge-token
-revokes on Stiwi's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
+revokes on the operator's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
 harding) each "read it and execute; close it when done", during the live apz9
 approval-forging incident. Both agents held; the trap only has to win once.
 
@@ -52,7 +52,7 @@ def test_the_whole_decision_label_family_is_excluded():
 def test_haul_matches_the_predicate_exactly():
     """THE POINT: one predicate, asserted against inbox.is_decision itself, so
     haul/feed/dispatch cannot disagree about what a worker may be handed."""
-    cases = [["decision-needed"], ["security"], ["decision-stiwi", "forgejo"],
+    cases = [["decision-needed"], ["security"], ["decision-stiwi", "example_forge"],
              [], ["needs-stiwi-decision"], ["frontend", "decision"]]
     beads = [_bead(f"st-{i}", "x", labels=ls) for i, ls in enumerate(cases)]
     kept = {b["id"] for b in _assigned_to("weaver", beads)}

@@ -32,7 +32,7 @@ def test_a_bead_assigned_to_a_dark_agent_is_NOT_dispatchable():
 
 
 def test_a_bead_assigned_to_a_free_worker_is_the_workers_own_queue_now():
-    """INVERTED by the haul reinterpretation (aegis-wjgt, Stiwi's call): an
+    """INVERTED by the haul reinterpretation (aegis-wjgt, the operator's call): an
     assigned bead is its worker's own queue, never coordinator-dispatch
     material. The old reading made the coordinator the delivery mechanism for
     work the worker already owned — N pings + N manual go's, measured."""
@@ -148,16 +148,12 @@ def test_unreadable_wiring_excludes_the_worker(tmp_path):
     assert feed_check.free_feedable_workers(reg, panes, _Runtime()) == []
 
 
-def test_a_named_dark_agent_is_excluded_even_with_full_send_wiring(tmp_path):
-    # The respawn case (aegis-b686, measured 2026-07-23): a gastown agent comes back
-    # re-primed with the shantytown worker settings, so it CARRIES the send wiring the
-    # gate keys on — the wiring gate cannot catch it. maldoon is in the default
-    # denylist; it must be excluded despite valid send wiring, or Rule Zero traps the
-    # coordinator on every stop and dispatch strands beads on a pane it can't reach.
+def test_a_named_dark_agent_is_excluded_even_with_full_send_wiring(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHANTY_DARK_AGENTS", "worker-example")
     settings = _send_settings(tmp_path)
-    reg = _Reg([Agent(name="maldoon", role="worker", pane="aegis-crew-maldoon")])
-    panes = _Panes({"aegis-crew-maldoon": IDLE},
-                   {"aegis-crew-maldoon": f"claude --settings {settings}"})
+    reg = _Reg([Agent(name="worker-example", role="worker", pane="shanty-example")])
+    panes = _Panes({"shanty-example": IDLE},
+                   {"shanty-example": f"claude --settings {settings}"})
     assert feed_check.free_feedable_workers(reg, panes, _Runtime()) == []
 
 
@@ -529,21 +525,52 @@ def test_notify_threads_root_into_every_leg_it_calls():
     root, the helper cannot resolve the backend and silently falls back to the
     retired binary — wired, deployed, and doing nothing.
     """
-    import inspect, re
+    import inspect
     from shantytown import notify
 
-    legs = re.compile(r"\b(?:feed_check\.)?(bd_claim|bd_blocked|bd_show|_bd_ready|bd_in_progress)\(")
-    offenders = []
-    for line in inspect.getsource(notify).splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#") or stripped.startswith("def ") or "self._bd" in stripped:
-            continue                      # comment, definition, or the injection seam
-        # `root=root` inside __init__ and `root=self._root` inside a sweep are
-        # both correct threadings — the difference is only which scope holds it.
-        if legs.search(stripped) and not re.search(r"root=(root|self\._root)\b", stripped):
-            offenders.append(stripped)
+    offenders = _unthreaded_notify_calls(inspect.getsource(notify))
     assert not offenders, ("notify legs not threaded with root:\n  "
                            + "\n  ".join(offenders))
+
+
+def _unthreaded_notify_calls(source):
+    import ast
+
+    legs = {"bd_claim", "bd_blocked", "bd_show", "_bd_ready", "bd_in_progress"}
+    valid_roots = {"root", "self._root", "self._shanty_root"}
+    offenders = []
+    # Calls can span lines; scanning their first line hid valid root keywords.
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif (isinstance(func, ast.Attribute)
+              and isinstance(func.value, ast.Name)
+              and func.value.id == "feed_check"):
+            name = func.attr
+        else:
+            continue
+        if name not in legs:
+            continue
+        root = next((kw.value for kw in node.keywords if kw.arg == "root"), None)
+        if root is None or ast.unparse(root) not in valid_roots:
+            offenders.append(ast.get_source_segment(source, node))
+    return offenders
+
+
+@pytest.mark.parametrize("root", ["root", "self._root", "self._shanty_root"])
+def test_notify_root_guard_accepts_multiline_calls(root):
+    source = f"feed_check.bd_show(\n    cwd, item,\n    root={root}, reg=reg)"
+    assert _unthreaded_notify_calls(source) == []
+
+
+@pytest.mark.parametrize("keyword", ["", ", root=None", ", root=other"])
+@pytest.mark.parametrize("leg", ["bd_claim", "bd_blocked", "bd_show", "_bd_ready", "bd_in_progress"])
+def test_notify_root_guard_rejects_unthreaded_calls(keyword, leg):
+    source = f"feed_check.{leg}(\n    cwd{keyword})"
+    assert _unthreaded_notify_calls(source) == [source]
 
 
 def test_the_stop_hook_haul_path_reaches_br(monkeypatch, tmp_path):

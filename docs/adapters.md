@@ -24,7 +24,7 @@ first didn't leak.
 |---|---|---|
 | **registry** *(identity)* | **quipu** | `files` — a flat registry of generated cards, and the CLI's default. `toml` — hand-written `[crew.<name>]` tables, read-only. **Required layer; still needs two impls.** |
 | **runtime** | **Claude Code** | **codex** — shipped. `shantytown/codex.py`. `opencode` and experimental `agy` also ship, as workers only. |
-| **tracker** | **beads** | `files` — a directory of JSON files. Zero dependencies. `br`, `seeds` and `forgejo` also ship. |
+| **tracker** | **beads** | `files` — a directory of JSON files. Zero dependencies. `br`, `seeds` and the self-hosted forge adapter also ship. |
 | **panes** | bare `tmux` | `shanty` / `herdr` adapters, later |
 | **context** | **bobbin** | none-adapter (returns nothing, harness still works) |
 | **knowledge** *(planned — not built)* | quipu | none-adapter |
@@ -293,7 +293,7 @@ class Tracker(Protocol):
 
 Anything more and the tracker is driving the harness. The `files` implementation — a directory of
 JSON files — exists to keep that honest and must stay in CI. Five backends ship: `files`, `beads`,
-`br`, `seeds` and `forgejo`, chosen with `--backend` or `SHANTY_BACKEND`.
+`br`, `seeds` and the self-hosted forge adapter, chosen with `--backend` or `SHANTY_BACKEND`.
 
 ## What "first-class" does not license
 
@@ -324,8 +324,11 @@ The four inferred outcomes are finished-unclosed (one close reminder per session
 `SdTracker` selects plate candidates and ready IDs by the requested owner,
 including both full and short owner spellings. The schema.org remote path reads
 only plate fields. Local stores and older revision ledgers check `hooked` and
-then `in_progress` first; a complete held rank ends discovery, otherwise they
-retain the owner lookup. Held items do not need a readiness read.
+then `in_progress` first; a complete held rank ends discovery. Complete empty
+or unworkable ranks continue to the owner lookup. An incomplete rank stops
+discovery and remains UNKNOWN. CLI owner and inbox prefix listings stop at the
+first failed or incomplete response, preserving earlier rows as incomplete
+evidence rather than expanding list fan-out against an overloaded backend. Held items do not need a readiness read.
 Both paths use the same ranking and
 blocker checks as `BrTracker`, and keeps failed candidate reads visible as an
 incomplete plate. A roster caches each owner's candidates and readiness for
@@ -344,6 +347,8 @@ The graph comes from the verified `sd where` result. Local stores and a positive
 identified legacy revision ledger retain the SDK adapter. A failed format probe,
 malformed field, ambiguous graph membership, truncated response or exhausted
 field/byte budget remains UNKNOWN; it does not authorize a hydration fallback.
+For remote `st work item show`, the item query checks both graphs for a legacy
+revision in the same request, avoiding a separate schema query and watermark.
 The projection sends the SDK's caller-declared attribution headers when present.
 
 Producer capacity admission supports an optional `capacity_read(id)` observation
@@ -354,6 +359,13 @@ loading historical comments and reverse dependencies for every update. Backends
 without this method retain `get(id)`. Each observation must be fresh, and an
 incomplete or failed field read propagates before any write. Render caches and
 owner-wide plate projections do not satisfy this mutation-read contract.
+
+Seeds reads that verify transition comments (stranded release reconciliation,
+dispatch receipts and reviewer reservations) explicitly request
+`sd show --all-comments`. Cost receipt reads also request all comments so an older
+digest cannot be hidden by the default comment window and posted again. Routine
+item field reads retain their bounded projection; exact comment receipt reads
+retain their position lookup.
 
 ## Quipu request provenance
 
@@ -399,7 +411,10 @@ open another applier or replace the configured primary URL.
 
 When enabled, every Seeds board read that goes through `seeds_plate._query`
 (owner rows, unblocked IDs, inbox counts, windows and markers, schema checks)
-uses the projection and skips the watermark cache. Any refusal is reported on
+uses the projection and skips the watermark cache. The inbox (list, stop) and
+haul active-item snapshots also skip their two `/watermark` fences while the
+projection serves that board, and read live through it instead; a latched
+reader refusal or an explicit primary scope keeps the fence. Any refusal is reported on
 stderr (`st: seeds push read refused (...)`) and that read falls back to the
 existing direct read. A refusal of the reader itself (SDK missing, timed out or
 exiting nonzero) is latched for that board binding for the rest of the
@@ -417,14 +432,26 @@ refuse. Live activation and measured acceptance require the upstream admission
 packet and normal deployment; enabling this flag alone cannot establish either.
 
 Item display and exact work context require expanded, typed wire cells. They
-declare a bounded verbose primary read under `QUIPU_AGENT=st-typed-cells` before
-dispatch, whether push reads are enabled or disabled. Episode and ruling
-context reads are outside the Seeds projection and declare their primary route
-under `QUIPU_AGENT=st-context-root`. These reads bypass neither a failed push
-attempt nor the primary-profiling refusal: they never attempt push or retry on
-error. An incomplete or failed typed/ROOT read leaves its section UNKNOWN.
-Ordinary board projections retain their existing push route. Lossless typed
-cells in the push protocol remain a separate contract change.
+accept all native Seeds lanes: `now`, `next`, `later`, `triage` and `icebox`.
+An unknown lane value or unsupported lane datatype emits one stderr warning
+naming the item and value, and displays the lane as `null` (UNKNOWN). Other
+fields retain their validation. Reading a lane does not add it to the live-lane
+candidate query, which selects only `now` and `next`.
+By default, item and comment reads declare a bounded verbose primary read
+under `QUIPU_AGENT=st-typed-cells`. Episode and ruling context always use
+the separate `st-context-root` primary route outside the board projection.
+
+To opt in to strict RDF cells, first verify the installed primary advertises
+`quipu.query/rdf-terms-v2` and the admitted SDK and reader accept an explicit
+`rdf-terms-v2` projection query. Check the response contract on a known
+board fixture through both routes. Missing proof leaves compatibility unknown.
+With `ST_SEEDS_TYPED_CELLS=rdf-terms-v2`, item and comment reads select the
+strict HTTP media type if push is off or strict SDK projection if push is on.
+The SDK owns scope and freshness. Primary profiling on the projection refuses.
+An unavailable peer, incomplete response or malformed cell leaves the read
+unknown. Neither strict route retries through another representation.
+Blank node labels are local to a response. Restore the default
+`ST_SEEDS_TYPED_CELLS=0` before downgrading either peer.
 
 ### Optional Python read-dispatch budget
 
@@ -540,8 +567,13 @@ UNKNOWN, never permission to return retained rows.
 
 The initial projection, entity repairs, whole restarts and recovery from short
 watermark timeouts share three total attempts and one overall allowance of three
-times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms;
-watermark requests retain their original `min(timeout, 2)` cap. Non-timeout proof
+times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms.
+When the caller timeout and remaining deadline both allow four seconds and
+at least two recovery tokens remain, a projection
+can use one four-second watermark request in place of two two-second attempts.
+A timeout then consumes both tokens, leaving one final request under the
+default allowance (4 + 2 seconds). Shorter callers, single-attempt projections
+and standalone inbox and haul fences retain the two-second cap or less. Non-timeout proof
 failures and an exhausted budget remain UNKNOWN, without stale-row fallback. The
 request cap remains per request, not an end-to-end latency promise. Query-only
 admission keeps its existing direct transport and read budget. Cache hits retain
@@ -566,3 +598,45 @@ hydration fallback. A successful scheduled sweep logs
 `deferral-sweep: store read complete candidates=N`; this is the positive control
 for the 24-hour failure-free acceptance window, not a claim that installation
 alone completed that window.
+
+
+## Deployment-configured name lint
+
+Run `python scripts/lint-names.py` from a repository checkout to check every
+Git-tracked file's path and contents for deployment-specific names. The script
+has no built-in names and requires only Python and Git. It reads one
+case-insensitive Python regular expression per line from `--denylist FILE`,
+then `ST_NAME_DENYLIST_FILE`, or otherwise the multiline `ST_NAME_DENYLIST`
+environment variable. Blank lines and lines starting with `#` are ignored.
+An empty list prints `SKIP` and succeeds. An explicitly configured unreadable
+file or invalid expression fails with exit 2; matches fail with exit 1 by default.
+Escape dots when matching literal hostnames, for example `private\.example`.
+
+For deliberate fixtures, supply `--allowlist FILE` or
+`ST_NAME_ALLOWLIST_FILE`. Each non-comment line is a repository-relative,
+case-sensitive path glob (Python `fnmatch` syntax; `*` also spans `/`). These
+files are excluded in full, so keep entries narrow and review them as policy.
+No allowlist is enabled by default. Keep private denylist files outside tracked
+files; otherwise the list can match itself. Untracked files are never scanned.
+Symlinks are checked by their target text without following them. Binary files
+are also scanned, decoding invalid UTF-8 with replacement. Missing tracked files
+and unreadable files are errors, rather than evidence of a clean scan. Run from
+a complete checkout; sparse checkouts and submodule entries are not supported.
+Diagnostics contain paths and line numbers, never matching content or patterns.
+
+For an existing backlog, set `ST_NAME_LINT_BASELINE` to a nonnegative integer
+match count. The scan fails with exit 1 above that count and passes at or below
+it. An unset or empty baseline enforces zero; invalid values fail closed with
+exit 2. When the count decreases, the summary prints `matches N, baseline B;
+lower the baseline to N`. Lower the baseline in the same change that reduces
+the count; never increase it to admit new matches. The baseline contains only a
+count, so names and patterns stay outside the repository.
+
+Public CI runs the script in each test job. The repository variable
+`ST_NAME_LINT_BASELINE` supplies this optional count. Set the repository secret or variable
+`ST_NAME_DENYLIST` to the multiline expressions (the secret takes precedence)
+and optionally the repository variable `ST_NAME_ALLOWLIST_FILE` to a tracked
+fixture allowlist. With neither denylist configured, CI explicitly reports the
+skip. The repository supplies the mechanism; each deployment owns its list and
+fixture exceptions. This check does not modify runtime configuration or replace
+the pre-push guard.

@@ -18,6 +18,12 @@ _GATED_JOBS = {"review", "merge"}
 _RESERVED = {"budget", "model", "harness", "verdict", "trigger", "action", "actions",
              "prompt_template", "max_tool_calls"}
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
+# [ephemeral.jobs.<job>.by_harness.<harness>] (aegis-j550, sattler ruling A):
+# a whole JobSpec for one harness that replaces the job's table for that
+# harness only. It is operator input; bind() resolves it away, so a bound
+# JobSpec (and its hash) never carries it.
+_BY_HARNESS = "by_harness"
+_JOB_HARNESSES = ("claude", "codex", "agy", "opencode")
 
 
 def _names(value, field):
@@ -54,6 +60,19 @@ def validate_specs(value, jobs, job_servers=None, *, resolved=False):
     for name, raw in value.items():
         if not isinstance(raw, dict):
             raise ValueError(f"ephemeral.jobs.{name} must be a table")
+        overrides = None
+        if _BY_HARNESS in raw and not resolved:
+            raw = dict(raw)
+            table = raw.pop(_BY_HARNESS)
+            if not isinstance(table, dict) or set(table) - set(_JOB_HARNESSES):
+                raise ValueError(f"ephemeral.jobs.{name}.by_harness must name only "
+                                 f"harnesses {', '.join(_JOB_HARNESSES)}")
+            overrides = {}
+            for harness, sub in table.items():
+                if not isinstance(sub, dict) or _BY_HARNESS in sub:
+                    raise ValueError(f"ephemeral.jobs.{name}.by_harness.{harness} "
+                                     "must be a JobSpec table without by_harness")
+                overrides[harness] = validate_specs({name: sub}, jobs, job_servers)[name]
         if set(raw) & _RESERVED:
             raise ValueError("reserved JobSpec fields are not implemented yet")
         # server_defs is st's own binding output, never operator input.
@@ -87,6 +106,8 @@ def validate_specs(value, jobs, job_servers=None, *, resolved=False):
                 raise ValueError("job-only servers must be anonymous read-only Quipu profiles "
                                  "with an explicit mcp_tools read subset")
             spec["server_defs"] = json.loads(json.dumps(defs))
+        if overrides is not None:
+            spec[_BY_HARNESS] = overrides
         result[name] = spec
     return result
 
@@ -96,7 +117,8 @@ def validate_specs(value, jobs, job_servers=None, *, resolved=False):
 # (eph-task-989f42 timed out with the slim prompt delivered). Absent an operator
 # [ephemeral.jobs.<job>] profile, these (job, harness) pairs bind a default
 # profile: no MCP servers, no skills, no connectors. An operator profile for the
-# job always wins; every other pair keeps the crew-compatible rail (None).
+# job wins over this default; an operator by_harness.<harness> table wins over
+# both (ruling A). Every other pair keeps the crew-compatible rail (None).
 DEFAULT_SPECS = {
     ("task", "opencode"): {"mcp_servers": [], "skills": [], "claude_ai_connectors": False,
                            "mcp_tools": {}},
@@ -105,14 +127,42 @@ DEFAULT_SPECS = {
 
 def bind(policy, job, harness=None):
     spec = getattr(policy, "jobs", {}).get(job)
+    source = "job" if spec is not None else None
+    if spec is not None and _BY_HARNESS in spec:
+        overrides = spec[_BY_HARNESS]
+        if harness in overrides:
+            spec, source = overrides[harness], f"{_BY_HARNESS}.{harness}"
+        else:
+            spec = {k: v for k, v in spec.items() if k != _BY_HARNESS}
     if spec is None and (job, harness) in DEFAULT_SPECS:
         from .ephemeral import JOBS
         spec = validate_specs({job: DEFAULT_SPECS[(job, harness)]}, JOBS)[job]
+        source = "default"
     if spec is None:
         return None
     resolved = json.loads(json.dumps(spec))
     digest = hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return {"resolved": resolved, "sha256": digest}
+    # selected_by records which table chose the spec. It sits beside the hashed
+    # resolved spec, so existing bindings keep their hash.
+    return {"resolved": resolved, "sha256": digest, "selected_by": source}
+
+
+def explicit_empty_kit(root, name):
+    """True only when job `name` was bound to an operator by_harness override
+    for its own harness that selects no MCP servers, and that binding still
+    verifies. The launcher admits such a job with an empty kit (aegis-j550,
+    sattler ruling); any other empty kit is a provisioning error (za4f D3)."""
+    from . import ephemeral as eph
+    rec = eph.read(root, name) if root and eph.is_ephemeral_name(name) else None
+    if not isinstance(rec, dict) or not isinstance(rec.get("jobspec"), dict):
+        return False
+    if rec["jobspec"].get("selected_by") != f"{_BY_HARNESS}.{rec.get('harness')}":
+        return False
+    try:
+        spec = selected(root, name)
+    except ValueError:
+        return False
+    return spec is not None and spec["mcp_servers"] == []
 
 
 def selected(root, name):
@@ -265,11 +315,12 @@ def prepare_settings(root, card, base):
         # The kit comes from the workspace .mcp.json that provisioning wrote for
         # THIS job (already narrowed to the profile, credentials projected), never
         # from the shared role file, which holds no kit (aegis-j550, measured on
-        # vati: every opencode job refused "not provisioned"). The pre-flight
+        # the worker host: every opencode job refused "not provisioned"). The pre-flight
         # compose runs before provisioning, so no kit yet means an empty kit;
         # the launch compose runs after it and must find every selected server.
         data["mcp"] = {}
-        kit = Path(card.workspace) / ".mcp.json" if card.workspace else None
+        from .workspace_kit import mcp_path
+        kit = mcp_path(card.workspace, card.name) if card.workspace else None
         if kit is not None and (kit.is_symlink() or kit.exists()):
             from .opencode import translate_servers
             from .provision import ProvisionError

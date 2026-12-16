@@ -119,14 +119,12 @@ def test_a_decision_labeled_anchor_is_NEVER_nudged(tmp_path):
     assert panes.sent == []                       # never nudged, never escalated
 
 
-def test_a_live_background_shell_is_progress_not_a_stall(tmp_path):
-    """The negative the bead demands: a 30-min legit task with a live shell must
-    never nudge or escalate."""
+def test_a_background_shell_does_not_suppress_idle_continuation(tmp_path):
     reg, panes, clock, mk = _world(tmp_path, screen=IDLE_WITH_SHELL)
     assert mk().sweep(reg.all().exact()) == {"nudged": [], "escalated": []}
     clock["t"] += 40 * 60
-    assert mk().sweep(reg.all().exact()) == {"nudged": [], "escalated": []}
-    assert panes.sent == []
+    assert mk().sweep(reg.all().exact()) == {"nudged": ["weaver"], "escalated": []}
+    assert panes.sent[0][0] == "p-weaver"
 
 
 def test_a_changing_pane_is_progress(tmp_path):

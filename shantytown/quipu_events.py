@@ -43,7 +43,7 @@ class Workflow:
 # unconfigurable (no other deployment could ever match a row), and it was an
 # internal hostname sitting in a LIVE STRING LITERAL in a public repo — one the
 # scrub ratchet happens not to catch, because its internal-hostname pattern covers
-# `.lan` and `.svc` and that name ended in `.local`. The cause of both: this client
+# private DNS suffixes and that name ended in `.local`. The cause of both: this client
 # was never wired to SHANTY_ONTO_NS at all, where the registry at least read it
 # once at import (quipu.resolve_onto).
 def _workflows_sparql(onto: str) -> str:

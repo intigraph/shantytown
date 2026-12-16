@@ -266,7 +266,9 @@ def test_remote_lock_uses_same_authority_file_and_releases_on_exception(tmp_path
     original = subprocess.Popen
     def launch(argv, **kw):
         assert argv[0] == 'ssh' and argv[-2] == 'user@example.test'
-        return original(['/bin/sh', '-c', argv[-1]], **kw)
+        # Match ssh's process lifetime: killing the transport must also stop
+        # this local helper, rather than orphaning it behind a shell.
+        return original(['/bin/sh', '-c', 'exec ' + argv[-1]], **kw)
     monkeypatch.setattr(fg.subprocess, 'Popen', launch)
     peer = HostPeer(owner, 'user@example.test', str(tmp_path))
     with pytest.raises(RuntimeError, match='caller failed'):
@@ -1049,3 +1051,89 @@ def test_local_clock_rollback_counts_cache_only_within_the_skew_window(tmp_path,
         assert fleet.estimates['laptop']['advisory'] is True
         assert 'census future-stamped, advisory' in fleet.notice()
         assert 'counted 0' in fleet.warnings[0]
+
+
+@pytest.mark.parametrize('release', ['deadline', 'eof'])
+def test_remote_holder_has_bounded_lifetime(tmp_path, release):
+    import subprocess
+    import sys
+    import time
+    process = subprocess.Popen(
+        [sys.executable, '-u', '-c', fg._REMOTE_LOCK, str(tmp_path), '.25'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert fg._await_locked(process, 3)
+        assert _lock_is_held(tmp_path)
+        started = time.monotonic()
+        if release == 'eof':
+            process.stdin.close()
+        process.wait(timeout=3)
+        assert process.returncode == (fg.REMOTE_LOCK_EXPIRED if release == 'deadline' else 0)
+        assert time.monotonic() - started < 2
+        assert not _lock_is_held(tmp_path)
+    finally:
+        fg._release(process)
+
+
+def test_expired_remote_hold_refuses_caller_launch(tmp_path, monkeypatch):
+    peer = _owner_helper(monkeypatch, 'exec {HELPER}', str(tmp_path / 'remote'))
+    args = SimpleNamespace()
+    with cli._held_admission(args, fg.admission_lock(
+            tmp_path, 'laptop', {'desktop': peer}, owner='desktop')) as admission:
+        # A 200 ms hold could expire during helper startup, before the launch
+        # gate ran. Advance only the caller clock after acquiring the real lock.
+        assert _lock_is_held(tmp_path / 'remote')
+        with monkeypatch.context() as clock:
+            clock.setattr(fg, 'time', SimpleNamespace(monotonic=lambda: admission.deadline))
+            with pytest.raises(fg.AdmissionUnavailable, match='admission lost'):
+                cli._launch_admitted(args, None, None, None)
+        assert admission.process.poll() is None
+    assert not _lock_is_held(tmp_path / 'remote')
+
+
+def test_dead_helper_refuses_even_before_deadline(tmp_path, monkeypatch):
+    peer = _owner_helper(monkeypatch, 'exec {HELPER}', str(tmp_path))
+    with fg.admission_lock('/unused', 'laptop', {'desktop': peer},
+                           owner='desktop') as admission:
+        admission.process.terminate()
+        admission.process.wait(timeout=3)
+        with pytest.raises(fg.AdmissionUnavailable, match='admission lost'):
+            admission.check()
+
+
+def test_owner_census_reports_overdue_active_hold(tmp_path):
+    import fcntl
+    import time
+    path = tmp_path / 'governor' / 'admission.lock'
+    path.parent.mkdir()
+    with path.open('w') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        json.dump(dict(started=time.time() - 5, bound=1), handle)
+        handle.flush()
+        snap = fg.snapshot('desktop', {}, [], root=tmp_path)
+        assert 'exceeds bound' in snap['admission_lock_warning']
+        assert 'exceeds bound' in fg.FleetGovernor(snap, [], tmp_path).warnings[0]
+    assert fg.admission_hold_warning(tmp_path) == ''
+
+
+@pytest.mark.parametrize('value', ['0', '-1', 'true', '1.5', '"120"'])
+def test_admission_hold_config_rejects_invalid_values(tmp_path, value):
+    from shantytown import config
+    (tmp_path / 'shantytown.toml').write_text(
+        '[host]\nadmission_hold_seconds=' + value + '\n')
+    with pytest.raises(config.ConfigError, match='admission_hold_seconds'):
+        config.load(tmp_path)
+
+
+def test_admission_hold_config_override(tmp_path):
+    from shantytown import config
+    (tmp_path / 'shantytown.toml').write_text('[host]\nadmission_hold_seconds=45\n')
+    assert config.load(tmp_path).host_admission_hold_seconds == 45
+
+
+def test_expired_before_ready_never_degrades_to_local(tmp_path, monkeypatch):
+    peer = _owner_helper(monkeypatch, 'exit 3')
+    with pytest.raises(fg.AdmissionUnavailable, match='admission lost'):
+        with fg.admission_lock(tmp_path, 'laptop', {'desktop': peer}, owner='desktop'):
+            pytest.fail('expired hold admitted locally')
+    assert not (tmp_path / 'governor' / 'admission.lock').exists()

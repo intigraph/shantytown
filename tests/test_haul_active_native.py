@@ -42,7 +42,10 @@ def native(tmp_path, monkeypatch):
             with urlopen(request, timeout=5) as response:
                 return json.load(response)
         try:
-            for _ in range(100):
+            # Shared runners can stall during store startup; keep a bounded
+            # wall-clock deadline rather than a five-second scheduling race.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
                 assert child.poll() is None, "native server exited"
                 try:
                     with urlopen(endpoint + "/health", timeout=.2):
@@ -171,3 +174,49 @@ def test_native_active_projection_delivers_wait_marker_to_filter(native, monkeyp
     assert rows[0]["notes"] == marker
     monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [])
     assert quiet_waits.ready(rows) == []
+
+
+def test_native_haul_revision_uses_existing_field_read(native):
+    load, tracker, post = native
+    load("versioned", extra=f'<{N}item/versioned> <{S}version> 4 .')
+    assert tracker().haul_active_rows("tim").exact()[0]["revision"] == 4
+
+
+@pytest.mark.parametrize("version", ['"bad"', '0', 'true', '4, 5'])
+def test_native_unreadable_revision_keeps_anchor_eligible(native, version):
+    load, tracker, _ = native
+    load("unreadable-version", extra=f'<{N}item/unreadable-version> <{S}version> {version} .')
+    row = tracker().haul_active_rows("tim").exact()[0]
+    assert row["id"] == "unreadable-version" and row["revision"] is None
+
+
+def test_native_warm_stop_wire_counts(native, monkeypatch, capsys):
+    from shantytown import haul_snapshot
+    load, tracker, _ = native
+    load('wire-count', extra=f'<{N}item/wire-count> <{S}version> 1 .')
+    monkeypatch.delenv('ST_SEEDS_READ_CACHE')
+    calls = []
+    original_open = seeds_plate.urlopen
+    def counted(request, **kwargs):
+        from urllib.parse import urlsplit
+        calls.append(urlsplit(request.full_url).path)
+        return original_open(request, **kwargs)
+    monkeypatch.setattr(seeds_plate, 'urlopen', counted)
+    monkeypatch.setattr(haul_snapshot, 'urlopen', counted)
+    # Same underlying projection/query caches in both cases. Only the new
+    # complete active-field snapshot differs, so cold-start cost is excluded.
+    original_read = haul_snapshot.read
+    monkeypatch.setattr(haul_snapshot, 'read', lambda proof, owner, timeout, fetch: fetch())
+    tracker().haul_active_rows('tim').exact()
+    calls.clear()
+    for _ in range(3):
+        tracker().haul_active_rows('tim').exact()
+    before = list(calls)
+    monkeypatch.setattr(haul_snapshot, 'read', original_read)
+    tracker().haul_active_rows('tim').exact()
+    calls.clear()
+    for _ in range(3):
+        tracker().haul_active_rows('tim').exact()
+    after = list(calls)
+    print('warm-stop wire counts', {'before': before, 'after': after})
+    assert len(after) < len(before)

@@ -23,7 +23,7 @@ REMOTE_FAILURES = [
     "ssh: Could not resolve hostname forge.invalid: Name or service not known",
     "ssh: connect to host forge.invalid port 22: Connection timed out",
     "fatal: Could not read from remote repository.",
-    "fatal: unable to access 'http://forge.invalid:3000/stiwi/aegis.git/': Failed to connect",
+    "fatal: unable to access 'http://forge.invalid:3000/example/project.git/': Failed to connect",
     "Command '['git', 'pull']' timed out after 60 seconds",
     "subprocess.TimeoutExpired: Command '['git','-C','/x','pull']' timed out",
     "fatal: 'origin' does not appear to be a git repository\nssh: connect to host h port 22: Network is unreachable",

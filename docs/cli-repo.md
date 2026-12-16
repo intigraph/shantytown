@@ -2,14 +2,42 @@
 
 `st repo push` and `st repo pr`: where a push may go, what a pull request is checked against and how merged work is recognized. This page is part of [the CLI reference](cli.md).
 
+## Public GitHub publication
+
+Before PR creation, `st repo push`, or an existing-PR task publication,
+shantytown reads the target GitHub repository's visibility. An unreadable or
+missing visibility refuses publication. Private and internal repositories retain
+their existing behavior.
+
+For public targets, PR titles, caller-supplied bodies, branch commit messages
+and added source lines are checked for internal tracker IDs, internal service
+or LAN hostnames, fleet or operator checkout paths, and 64-character hexadecimal
+digests. Refusals identify each token's class and line/column without printing
+its value. Prefixed tracker IDs and bare IDs with numeric child suffixes are
+refused directly. A bare four-character mixed letter/digit word requires an
+exact read of the corresponding prefixed ID from the selected tracker: a proven
+item refuses, a proven absence allows ordinary terms such as `utf8`, and an
+unreadable or ambiguous result refuses. Each candidate is read at most once per
+publication attempt, shared across metadata, commit messages and additions.
+The commit scan starts at the unique merge base and follows first parents,
+excluding merge commits and imported history. Only added hunks of those commits
+are scanned; inherited content, context and removed lines are excluded. Each
+commit is checked even if a later commit removes its additions. An unreadable
+or ambiguous delta refuses with `delta-unreadable`; it never permits publication.
+Rewrite the text and retry; commit messages are never silently edited.
+Ordinary public commit SHAs remain allowed. The generated PR appendix containing
+internal item and inventory evidence is omitted for public targets; that evidence
+remains in the local preflight result. Raw Git and other clients are outside
+these command guards.
+
 ## PR overlap preflight
 
 `st repo pr` earns a separate slot because it creates an external review object;
 `repo context` remains a read. Use the guarded creation path after committing and
-pushing the candidate branch. It requires the explicit GitHub repository to match
+pushing the candidate branch. It requires the explicit repository to match
 `origin`, with the mapped owner-move exception below. It does not push, merge,
 close another PR, or activate native auto-merge.
-Forgejo creation is not implemented by this command.
+GitHub and self-hosted forge origins use their respective APIs (see self-hosted forge publication below).
 
 Candidate source must be committed and published. Untracked files may remain
 only inside top-level `.work/` and `.task-notes/` directories. The preflight
@@ -19,8 +47,16 @@ symlink replacing either root refuses, as do unrelated untracked paths and every
 tracked, staged, deleted, renamed or conflicted change, including under those
 roots. No ignore/configuration change or force option is needed.
 
-st's own job-worktree provisioning is also admitted (aegis-za4f.15): untracked
-content under `.claude/`, `.agents/`, `.codex/` and `.bobbin/`, the untracked
+Provisioning records the untracked files and symlinks it emits in
+`.work/kit-projection.json`. Preflight and committed-source validation admit
+those exact artifacts, including instruction files in repositories that do not
+track them. Changed artifacts and unrelated untracked files still refuse;
+`.bobbin/` hook ledgers remain runtime scratch. The receipt classifies local
+artifacts; it is not an authorization or authenticity proof. Validation runs
+against the committed source without copying these artifacts.
+
+For older workspaces without a projection receipt, the compatibility rules admit
+untracked content under `.claude/`, `.agents/`, `.codex/` and `.bobbin/`, the untracked
 regular files `.mcp.json` and `.shantytown-tooling.json`, and an unstaged
 `AGENTS.md`/`CLAUDE.md` change confined to the `shantytown:tooling` block. An
 edit outside that block, a staged instruction file, or any other path still
@@ -40,15 +76,41 @@ fix. The requested repository must still be the forge's canonical slug.
 This command never rewrites remotes or silently migrates aliases. A
 repository identity change during preflight also refuses before POST. A lost or
 malformed response after POST is first read back: one open PR for the candidate
-head with the exact head and base SHAs is reported as created. Otherwise it
+head with the exact head and base SHAs is reported as created. When Forgejo API
+read-back is unavailable, a unique `refs/pull/<number>/head` at the tested SHA
+also verifies publication and supplies the PR URL; ambiguous or unreadable refs
+remain UNKNOWN. Otherwise it
 remains UNKNOWN (exit 2, `created: null`) and is reported on stderr as well as
-JSON stdout. A 4xx rejection of the create (other than 408/429) is a definite
+JSON stdout. On GitHub, a 4xx rejection of the create (other than 408/429) is a definite
 refusal. Inspect the canonical repository for the exact PR before retrying; the
 command never automatically repeats a create. Every failed `gh api` call is named
 in the refusal and in the JSON `github` field (call, exit, HTTP status, redacted
-stderr). A branch GitHub does not have (404/422 on its commit) refuses as "push
-the exact candidate branch", not as an unverified outcome. A task job that reports
+stderr). During creation, a missing candidate branch is pushed at the exact
+local SHA, with publication guards and hooks enabled, then read back before
+preflight continues. Read-only preflight and `--dry-run` never push; a missing
+base still refuses as "push the exact candidate branch". Forgejo resolves
+both candidate and base branches through `branches/{ref}` and reads `commit.id`;
+a 404 there is a definite absent-branch refusal. Bound Forgejo commit reads use
+`git/commits/{sha}`. A task job that reports
 `blocked` or `failed` pushes its `wt/<job>` branch first and says so in the report.
+For a PR triage repair ahead of its launch lease, these reports instead use the same
+existing-PR publication guard as `st agent spawn --publish --head`: clean source,
+fast-forward ancestry, an unchanged lease and remote SHA verification. The report
+names the verified publication, the exact refusal with “work is local-only”, or an
+UNKNOWN acknowledgement requiring inspection before retrying. A verified publication
+receipt for the current HEAD skips recovery publication. A HEAD outside the leased
+PR history reports an explicit local-only ancestry refusal. A non-GitHub origin
+still refuses; recovery never creates another PR or substitutes a job branch.
+Triage jobs must publish tested commits before reporting and quote any publication
+refusal in a blocked report.
+
+The supervisor verifies a job's receipt against its launch-bound PR branch, or
+the actual tested local branch when no launch binding exists. It never assumes
+the source still uses the initial `wt/<job>` name. The repository, PR, remote
+branch and commit must match the receipt, and local HEAD must be the tested
+commit. A refused receipt remains unverified and its reason stays in the result;
+it does not prevent recording that result, ending the workflow or scheduling
+teardown.
 
 ```sh
 st repo pr example/project --checkout /path/to/own/worktree --bead project-abc
@@ -67,8 +129,15 @@ release-plz branch paired with a release title, or a ledger branch paired with a
 `chore(ledger):` title. A title or branch alone does not exclude human work.
 These metadata classifications only suppress overlap advice, never authorize merge.
 
-Overlaps are advisory: creation proceeds as a **draft**, with the overlapping PR
-numbers, exact heads, shared files and item families in its body. No dispositions
+Overlaps are advisory: creation proceeds **ready**, unless the caller explicitly
+asks for `--draft`. After verified creation, one comment records overlapping PR
+numbers, exact head SHAs, shared files and warnings. The comment passes through
+the publication text scan and omits item families and inventory digests. The
+command reads repository labels and applies `overlap` only when already present;
+it never creates labels. An absent label is skipped and noted in the result.
+Comment or label failures become result warnings and preserve verified creation.
+Hold labels remain the signal to prevent landing. Private PR bodies also retain
+the overlapping PR numbers, heads, files and item families. No dispositions
 file is required. Optional exact-head `stack`, `absorb` or `independent` annotations
 are validated and appended when valid; missing, stale, invalid or unreadable
 annotations produce advice rather than refusing creation. This command never
@@ -91,7 +160,7 @@ atomic expected-head close, so a raced close remains unverified.
 
 Overlap file coverage is bounded at 3,200 open PRs and fewer than 3,000 changed
 files per PR. Missing metadata, failed reads or bound exhaustion produce an
-explicit UNKNOWN warning and a draft, never a claimed disjoint result. Duplicate
+explicit UNKNOWN warning, without changing draft status or claiming disjointness. Duplicate
 creation is checked separately without depending on other PRs' file inventories.
 
 Candidate identity, committed/published source, body primary marker and duplicate
@@ -104,6 +173,49 @@ GitHub has no atomic expected-head create endpoint, so a branch race after the
 last read is detected on the result, not prevented. This command provides the
 crew creation path; it does not intercept raw `gh` or other clients. Merge checks
 and independent review requirements remain on the merge path.
+
+## Self-hosted forge publication
+
+`st repo pr` selects GitHub or self-hosted forge from the checkout's origin before any
+API lookup. The self-hosted forge adapter uses `/api/v1` on that host, with `SHANTY_FORGE_URL` and
+`SHANTY_FORGE_TOKEN` as in the existing self-hosted forge adapter. Without an
+explicit token, it reads `SHANTY_FORGE_TOKEN_FILE`, then the delivered
+`~/.forgejo_token` when no token-file reference is configured. The file must be a
+readable 0600 regular file containing a nonempty single-line token; symlinks are
+refused. An unavailable reference refuses before HTTP and names the missing
+reference without exposing its value. An explicit file failure or a job's
+`forge_token_ref` resolution failure never falls back to another credential.
+Crew commands and jobs use this same API credential resolver; jobs with a
+configured reference continue to receive their token through the launch wrapper.
+`SHANTY_FORGE_HOST_ALIASES` optionally lists comma-separated exact origin
+hostnames allowed alongside the configured API hostname. Matches ignore case;
+wildcards, ports, URLs and empty entries are refused. An unset or empty list
+requires the origin and API host to match. Aliases never become request targets:
+API calls and credentials go only to `SHANTY_FORGE_URL`, and redirects are refused.
+Repository identity, published head/base and duplicate PR
+checks still apply. After every self-hosted forge create attempt, the command lists
+open PRs and reads matching branch details back. Exactly one PR must match the
+candidate repository, branch, head SHA, base branch and SHA, and forge URL.
+This read-back supplies the PR number and URL for the job publication receipt,
+even when the create response is malformed. Missing or ambiguous evidence stays
+UNKNOWN; the command never retries the create automatically.
+Unknown overlap coverage remains advisory. Only explicit `--draft` adds the
+self-hosted forge `WIP:` title prefix. Predecessor
+retirement trailers currently require GitHub and refuse on self-hosted forge.
+Self-hosted forge inventories continue through server-capped pages until an empty page;
+repeated pages or the inventory bound leave coverage unproved.
+
+Task recovery and existing-PR publication pushes keep their hooks enabled and
+allow at least 600 seconds, matching `st repo push`. If
+`AEGIS_PREPUSH_LINT_TIMEOUT` declares a longer hook allowance, the push allows
+that value plus 60 seconds for transport (declared values: 1–3540 seconds).
+Recovery reports include the immutable pushed SHA only after remote read-back;
+a failed read-back stays UNKNOWN. A remote ref already at the local SHA counts
+as pushed without another push. Push errors and timeouts also receive a final
+ref read-back, so a lost acknowledgement does not label published work local-only. The live self-hosted forge task probe remains a separate
+installed-path acceptance check.
+Existing-PR publication retains the verified receipt for both task jobs and
+attended PR triage jobs, bound to their live checkout.
 
 ## Explicit push destination
 
@@ -211,3 +323,32 @@ branch. Fresh topics at main are not considered merged topics.
 Use `git config branch.<topic>.st-keep true` to retain a named recovery or parked
 branch. An untracked alias is not pruned merely because it shares a merged PR's
 head SHA; the merged PR must name that same topic, or its upstream must be gone.
+
+## Repository hygiene
+
+`st hygiene [paths ...]` (also `st ops hygiene`) scans explicit paths.
+`st hygiene --roots`, or no paths, scans `[hygiene].roots` and the selected
+registry's agent workspaces. With no configured roots it scans the workspace
+containing the store. Registry failures and partial reads are UNKNOWN.
+
+It reports files outside Git, repositories without remotes or without a push
+remote on a configured Forgejo host, untracked and modified files, and local
+branch or detached HEAD commits absent from every remote-tracking ref. Git's
+ignore rules still apply to untracked files. Exemptions match absolute paths
+with shell globs and come from configuration. A repository exemption skips the
+repository; file exemptions suppress its dirty-file findings.
+
+The sweep does not fetch or push. Unpushed counts carry `as of last fetch`
+with the UTC modification time of `FETCH_HEAD`, or an explicit UNKNOWN timestamp
+when it is missing. Refresh remote refs with your usual fetch before acting on
+these counts; they are local observations, not a live remote census.
+
+Exit status is **0** clean, **2** findings, **3** UNKNOWN (including an unreadable
+path, failed Git operation, absent Forgejo host configuration, or scan limit).
+`--json` emits `exit_code`, `repositories` and `findings`. A mixed result retains
+findings and exits 3 if any observation is UNKNOWN. Remote URLs and Git error
+output are not printed because they may contain credentials.
+
+This command provides the read-only sweep. Session Stop enforcement, scheduled
+host metrics and repository creation require separate integration; invoking the
+command alone does not enforce those policies.

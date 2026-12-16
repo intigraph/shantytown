@@ -1,12 +1,14 @@
-"""Advisory GitHub overlap inventory and guarded PR creation (aegis-26m).
+"""Advisory forge overlap inventory and guarded PR creation (aegis-26m).
 
 Explicit lineage trailers authorize predecessor retirement after verified publish.
 Overlap is information, never permission to create or merge. Optional dispositions
-are checked as annotations, and cannot block opening a draft.
+are checked as annotations, and cannot block opening a ready PR.
 
 # arming: agent-invoked -- st repo pr is the explicit foreground creation path.
 """
 from __future__ import annotations
+
+from .deployment_values import forge_value
 
 import hashlib
 import json
@@ -17,13 +19,22 @@ import shlex
 import stat
 import subprocess
 import sys
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, parse_qsl, urlencode
+import urllib.request
+import urllib.error
 
 from .forgejo import parse_remote
 
 
 class Refused(ValueError):
     pass
+
+
+class MissingBranch(Refused):
+    def __init__(self, branch):
+        self.branch = branch
+        super().__init__("push the exact candidate branch and fetch its base before "
+                         f"preflight (forge has no branch {branch})")
 
 
 class Indeterminate(Refused):
@@ -33,14 +44,14 @@ class Indeterminate(Refused):
 class GitHubError(Refused):
     """A failed `gh api` call, with the call, exit status, HTTP status and a
     redacted stderr tail. aegis-za4f.15: two jobs stranded committed work behind
-    an opaque "GitHub API failed; outcome unverified" that named no call and no
+    an opaque "forge API failed; outcome unverified" that named no call and no
     status, so nobody could tell an unpushed branch (commits/<ref> 404/422) from
     missing job credentials (gh exits 4) from a real outage."""
 
     def __init__(self, method, path, returncode, status, stderr):
         self.method, self.path, self.returncode = method, path, returncode
         self.status, self.stderr = status, stderr
-        super().__init__(f"GitHub API failed: {method} {path} -> exit {returncode}, "
+        super().__init__(f"forge API failed: {method} {path} -> exit {returncode}, "
                          f"HTTP {status if status is not None else 'none'}"
                          + (f"; stderr: {stderr}" if stderr else "")
                          + "; outcome unverified")
@@ -80,7 +91,69 @@ def github(path, body=None, *, method=None):
     try:
         return json.loads(result.stdout)
     except ValueError as error:
-        raise Refused("GitHub returned invalid JSON") from error
+        raise Refused("forge returned invalid JSON") from error
+
+
+class ForgejoError(GitHubError):
+    def detail(self):
+        return {"call": f"forge {self.method} {self.path}",
+                "http_status": self.status, "stderr": self.stderr}
+
+
+class _NoForgeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Credentials and repository binding must not follow a redirect.
+        return None
+
+
+class ForgejoAPI:
+    """Bind requests to the checkout's forge, retaining exact-head create checks."""
+    def __init__(self, host, *, environ=None):
+        self.host = host
+        self.environ = os.environ if environ is None else environ
+        self.base = (forge_value("URL", self.environ) or f"http://{host}").rstrip("/")
+        raw_aliases = forge_value("HOST_ALIASES", self.environ).strip()
+        aliases = [alias.strip().lower() for alias in raw_aliases.split(",")] if raw_aliases else []
+        for alias in aliases:
+            if (len(alias) > 253 or not all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in alias.split("."))):
+                raise Refused("SHANTY_FORGE_HOST_ALIASES requires exact hostnames without ports or wildcards")
+        # Aliases authorize origin identity only; requests retain the configured base.
+        self.origin_hosts = frozenset([urlsplit(self.base).hostname, *aliases])
+        if host.lower() not in self.origin_hosts:
+            raise Refused("forge API URL does not match origin host")
+
+    def __call__(self, path, body=None, *, method=None, raw=False):
+        parsed = urlsplit(path)
+        params = [("limit" if k == "per_page" else k, v)
+                  for k, v in parse_qsl(parsed.query)]
+        url = self.base + "/api/v1/" + parsed.path
+        if params:
+            url += "?" + urlencode(params)
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        from .forgejo_auth import token as read_token, CredentialError
+        try:
+            token = read_token(self.environ)
+        except CredentialError as error:
+            raise Refused(str(error)) from None
+        if token:
+            headers["Authorization"] = "token " + token
+        request = urllib.request.Request(url, headers=headers,
+                    data=json.dumps(body).encode() if body is not None else None,
+                    method=method or ("POST" if body is not None else "GET"))
+        try:
+            with urllib.request.build_opener(_NoForgeRedirect).open(request, timeout=45) as response:
+                if raw:
+                    data = response.read(4 * 1024 * 1024 + 1)
+                    if len(data) > 4 * 1024 * 1024:
+                        raise Refused("forge diff exceeds read bound; response UNKNOWN")
+                    return data.decode('utf-8')
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            raise ForgejoError(request.method, path, 1, error.code, "forge request rejected") from None
+        except (ValueError, OSError) as error:
+            raise Refused("forge response unverified: " + type(error).__name__) from None
 
 
 def canonical_identity(api, repo):
@@ -99,15 +172,25 @@ def canonical_identity(api, repo):
 
 def pages(api, path, *, maximum=3200):
     rows = []
-    for page in range(1, maximum // 100 + 2):
+    forgejo = isinstance(api, ForgejoAPI)
+    seen = set()
+    # Forgejo may cap limit below 100; only an empty page proves exhaustion.
+    # Allow even one-row pages, but bound requests and refuse repeated pages.
+    page_bound = maximum + 1 if forgejo else maximum // 100 + 1
+    for page in range(1, page_bound + 1):
         join = "&" if "?" in path else "?"
         batch = api(f"{path}{join}per_page=100&page={page}")
         if not isinstance(batch, list) or len(batch) > 100:
             raise Refused("invalid or incomplete paginated inventory")
+        if forgejo and batch:
+            fingerprint = json.dumps(batch, sort_keys=True)
+            if fingerprint in seen:
+                raise Refused("inventory repeated a page; cannot prove completeness")
+            seen.add(fingerprint)
         rows.extend(batch)
         if len(rows) >= maximum:
             raise Refused("inventory reached its coverage bound; cannot prove completeness")
-        if len(batch) < 100:
+        if not batch or not forgejo and len(batch) < 100:
             return rows
     raise Refused("inventory pagination did not terminate")
 
@@ -149,7 +232,10 @@ def automation(pull):
 
 def candidate_prs(api, repo, head_ref):
     """Separate duplicate-write check; no file/overlap coverage required."""
-    rows = pages(api, f"repos/{repo}/pulls?state=open&head={quote(repo.split('/')[0] + ':' + head_ref, safe='')}")
+    path = f"repos/{repo}/pulls?state=open"
+    if not isinstance(api, ForgejoAPI):
+        path += "&head=" + quote(repo.split("/")[0] + ":" + head_ref, safe="")
+    rows = pages(api, path)
     found = []
     for row in rows:
         try:
@@ -213,19 +299,27 @@ def inventory(api, repo):
 
 
 def git(checkout, *args):
+    from .ephemeral import _push_timeout
     r = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True,
-                       text=True, timeout=30)
+                       text=True, timeout=_push_timeout() if args and args[0] == "push" else 30)
     if r.returncode:
         raise Refused("git candidate could not be verified: " + args[0])
-    return r.stdout if "-z" in args else r.stdout.strip()
+    return r.stdout if "-z" in args or args[0] in {"show", "log"} else r.stdout.strip()
 
 
 def verify_origin(checkout, repo, api):
     """A mapped owner move still needs the forge's same-ID redirect proof."""
     parsed = parse_remote(git(checkout, "remote", "get-url", "origin"))
+    if isinstance(api, ForgejoAPI):
+        # Lifecycle clients use the canonical API host, while SSH checkouts can
+        # use a declared alias. Reuse the same validated identity set here.
+        if (parsed is None or parsed[0].lower() not in api.origin_hosts
+                or parsed[1:] != tuple(repo.split("/"))):
+            raise Refused("candidate origin does not match requested forge repository")
+        return
     if parsed == ("github.com", *repo.split("/")):
         return
-    fix = ("candidate origin does not match the requested GitHub repository; "
+    fix = ("candidate origin does not match the requested forge repository; "
            "stack mapping and redirect must both be verified; use: git -C "
            + shlex.quote(str(checkout)) + " remote set-url origin "
            + shlex.quote(f"https://github.com/{repo}.git"))
@@ -256,7 +350,7 @@ def verify_origin(checkout, repo, api):
 # instruction files admit only a change confined to st's tooling block.
 SCRATCH_DIRS = {b".work", b".task-notes"}
 KIT_DIRS = {b".claude", b".agents", b".codex", b".bobbin"}
-KIT_FILES = {b".mcp.json", b".shantytown-tooling.json"}
+KIT_FILES = {b".mcp.json", b".shantytown-tooling.json", b".shantytown-mcp.json"}
 KIT_INSTRUCTIONS = {b"AGENTS.md", b"CLAUDE.md"}
 
 
@@ -304,6 +398,12 @@ def require_clean_source(checkout):
         # Porcelain paths are repository-relative, even for a subdirectory
         # checkout. --show-cdup contains only parent hops, never private names.
         checkout_root = Path(checkout) / git(checkout, "rev-parse", "--show-cdup")
+        from .kit_projection import RECEIPT, read as read_projection, fingerprint, RUNTIME_DIRS
+        has_projection = (checkout_root / RECEIPT).exists()
+        try:
+            projected = read_projection(checkout_root)
+        except (ValueError, TypeError, AttributeError):
+            raise refuse("invalid projection receipt") from None
         checked = set()
         for record in raw[:-1].split(b"\0"):
             if record.startswith(b" M ") and record[3:] in KIT_INSTRUCTIONS:
@@ -322,6 +422,17 @@ def require_clean_source(checkout):
                 parts.pop()
             if any(part in {b"", b".", b".."} for part in parts):
                 raise refuse("malformed untracked path")
+            name = path.decode()
+            if name in projected:
+                try:
+                    actual = fingerprint(checkout_root, name)
+                except ValueError:
+                    raise refuse("invalid projected kit path") from None
+                if actual != projected[name]:
+                    raise refuse("projected kit changed")
+                continue
+            if has_projection and parts[0] not in SCRATCH_DIRS | {s.encode() for s in RUNTIME_DIRS}:
+                raise refuse("untracked path outside st's projection")
             if path in KIT_FILES:
                 want = stat.S_ISREG
             elif b"/" in path and parts[0] in SCRATCH_DIRS | KIT_DIRS:
@@ -348,19 +459,37 @@ def candidate(checkout, repo, base, api):
         raise Refused("candidate cannot be the base branch")
     require_clean_source(checkout)
     head = git(checkout, "rev-parse", "HEAD")
-    try:
-        remote_head = api(f"repos/{repo}/commits/{quote(head_ref, safe='')}").get("sha")
-    except GitHubError as error:
-        # GitHub answers an unpublished branch with 404/422, which used to surface
-        # as "outcome unverified" on a healthy API (aegis-za4f.15). It is a
-        # definite answer: the branch is not on the remote.
-        if error.status in (404, 422):
-            raise Refused("push the exact candidate branch and fetch its base before "
-                          f"preflight (GitHub has no branch {head_ref})") from error
-        raise
-    base_sha = api(f"repos/{repo}/commits/{quote(base, safe='')}").get("sha")
+    forgejo = isinstance(api, ForgejoAPI)
+
+    def branch_head(ref):
+        # GitHub's commits endpoint can reject encoded slashes in branch names.
+        # Resolve the branch itself, preserving its path below heads/.
+        endpoint = "branches" if forgejo else "git/ref/heads"
+        encoded = quote(ref, safe="" if forgejo else "/")
+        try:
+            row = api(f"repos/{repo}/{endpoint}/{encoded}")
+        except GitHubError as error:
+            if error.status == 404 or (not forgejo and error.status == 422):
+                if not forgejo:
+                    # A just-pushed ref can reach Git before the API. Exact Git
+                    # read-back proves publication without retrying a write.
+                    expected = f"refs/heads/{ref}"
+                    remote = git(checkout, "ls-remote", "--heads", "origin", expected).split()
+                    if (len(remote) == 2 and remote[1] == expected
+                            and re.fullmatch(r"[a-f0-9]{40}", remote[0])):
+                        return remote[0]
+                    if remote:
+                        raise Refused("publication remote SHA unverified") from error
+                raise MissingBranch(ref) from error
+            raise
+        return ((row.get("commit") or {}).get("id") if forgejo
+                else (row.get("object") or {}).get("sha"))
+
+    remote_head = branch_head(head_ref)
+    base_sha = branch_head(base)
     if head != remote_head or not isinstance(base_sha, str):
         raise Refused("push the exact candidate branch and fetch its base before preflight")
+    git(checkout, "fetch", "--no-tags", "origin", base_sha)
     git(checkout, "cat-file", "-e", base_sha + "^{commit}")
     files = git(checkout, "diff", "--no-renames", "--name-only", "-z", base_sha + "..." + head)
     names = sorted(name for name in files.split("\0") if name)
@@ -432,37 +561,165 @@ def dispositions(checkout, repo, candidate, review, decisions, api):
     return sorted(by_number.values(), key=lambda d: d["number"])
 
 
-def _created_matches(result, repo, candidate):
+def _created_matches(result, repo, candidate, api=None):
     return (isinstance(result, dict) and isinstance(result.get("head"), dict)
             and isinstance(result.get("base"), dict)
             and result["head"].get("sha") == candidate["head"]
             and result["base"].get("sha") == candidate["base"]
             and type(result.get("number")) is int and result["number"] > 0
-            and result.get("html_url") == f"https://github.com/{repo}/pull/{result['number']}")
+            and result.get("html_url") == (f"{api.base}/{repo}/pulls/{result['number']}" if isinstance(api, ForgejoAPI)
+                                               else f"https://github.com/{repo}/pull/{result['number']}"))
 
 
-def _read_back_created(api, repo, candidate):
+def _read_back_created(api, repo, candidate, checkout=None):
     """The one open PR for the candidate head, verified like a POST response, or
     None. Any read-back failure or ambiguity is None: the caller stays UNKNOWN."""
     try:
         numbers = candidate_prs(api, repo, candidate["head_ref"])
+        if isinstance(api, ForgejoAPI):
+            matches = []
+            for number in numbers:
+                detail = api(f"repos/{repo}/pulls/{number}")
+                if isinstance(detail, dict):
+                    # Forgejo's browser origin can differ from its configured
+                    # API origin. Do not trust or follow the response's URL:
+                    # construct the link on our bound origin, then require all
+                    # repository, branch and exact revision proofs below.
+                    detail = {**detail, "html_url": f"{api.base}/{repo}/pulls/{number}"}
+                if (_created_matches(detail, repo, candidate, api)
+                        and detail.get("state") == "open"
+                        and detail["head"].get("ref") == candidate["head_ref"]
+                        and isinstance(detail["head"].get("repo"), dict)
+                        and detail["head"]["repo"].get("full_name") == repo
+                        and detail["base"].get("ref") == candidate["base_ref"]
+                        and detail["number"] == number):
+                    matches.append(detail)
+            return matches[0] if len(matches) == 1 else None
         if len(numbers) != 1:
             return None
         detail = api(f"repos/{repo}/pulls/{numbers[0]}")
     except (Refused, OSError, subprocess.SubprocessError):
+        if isinstance(api, ForgejoAPI) and checkout is not None:
+            # A gateway can lose both the POST reply and API reads while git
+            # still serves the committed pull ref. Never replay that create.
+            try:
+                refs = git(checkout, "ls-remote", "origin", "refs/pull/*/head")
+                matches = []
+                for line in refs.splitlines():
+                    fields = line.split()
+                    if len(fields) != 2:
+                        return None
+                    match = re.fullmatch(r"refs/pull/([1-9][0-9]*)/head", fields[1])
+                    if match and fields[0] == candidate["head"]:
+                        matches.append(int(match[1]))
+                if len(matches) == 1:
+                    number = matches[0]
+                    return {"number": number, "html_url": f"{api.base}/{repo}/pulls/{number}",
+                            "head": {"sha": candidate["head"]},
+                            "base": {"sha": candidate["base"]}}
+            except (Refused, OSError, subprocess.SubprocessError):
+                pass
         return None
-    return detail if _created_matches(detail, repo, candidate) else None
+    return detail if _created_matches(detail, repo, candidate, api) else None
+
+
+def record_overlap(api, repo, number, review, *, item_exists):
+    """Keep advisory failures separate from the already verified PR creation."""
+    if not review["overlaps"] and not review["warnings"]:
+        return []
+    from . import publication_text
+    warnings = []
+    text = "Overlap preflight (advisory):"
+    for overlap in review["overlaps"]:
+        text += (f"\n- PR #{overlap['number']} @ {overlap['head']}; files: "
+                 + (", ".join(overlap["files"]) or "(none)"))
+    for warning in review["warnings"]:
+        text += "\n- " + warning
+    try:
+        # Comments are a separate publication surface, including file names.
+        publication_text.scan([("PR overlap comment", text)], item_exists=item_exists)
+        api(f"repos/{repo}/issues/{number}/comments", {"body": text})
+    except Exception as error:
+        warnings.append("Overlap comment not recorded: " + str(error))
+    if review["overlaps"]:
+        try:
+            labels = pages(api, f"repos/{repo}/labels")
+            label = next((row for row in labels if row.get("name") == "overlap"), None)
+            if label is None:
+                warnings.append("Overlap label absent; skipped (no label created).")
+            else:
+                value = label["id"] if isinstance(api, ForgejoAPI) else "overlap"
+                api(f"repos/{repo}/issues/{number}/labels", {"labels": [value]})
+        except Exception as error:
+            warnings.append("Overlap label not applied: " + str(error))
+    return warnings
+
+
+def item_trailer(body, bead, public):
+    """The private item link a non-public PR body carries, unless it names it already."""
+    primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
+    if primary and primary != [bead]:
+        raise Refused("body must identify exactly the requested primary item")
+    return "" if public or primary else "\n\nBead: " + bead
 
 
 def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         create=False, draft=False, dry_run=False, api=None, patch_api=None):
     from . import pr_lineage
-    api = api or github
-    patch_api = patch_api or (lambda path, value: github(path, value, method="PATCH"))
+    if api is None:
+        origin = parse_remote(git(checkout, "remote", "get-url", "origin"))
+        if origin is None:
+            raise Refused("candidate origin forge is unverified")
+        api = github if origin[0] in ("github.com", "www.github.com") else ForgejoAPI(origin[0])
+    patch_api = patch_api or (lambda path, value: api(path, value, method="PATCH"))
+    if isinstance(api, ForgejoAPI):
+        try:
+            if pr_lineage.declarations(body):
+                raise Refused("predecessor retirement is not supported by this forge adapter")
+        except pr_lineage.LineageError as error:
+            raise Refused(str(error)) from error
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise Refused("repository must be owner/name")
     repository_id = canonical_identity(api, repo)
-    first_candidate = candidate(checkout, repo, base, api)
+    from . import publication_text
+    forge = "forgejo" if isinstance(api, ForgejoAPI) else "github"
+    try:
+        public = publication_text.public_target(api, repo, forge=forge)
+    except publication_text.Refused as error:
+        raise Refused(str(error)) from None
+    try:
+        first_candidate = candidate(checkout, repo, base, api)
+    except MissingBranch as error:
+        if not create or dry_run or error.branch == base:
+            raise
+        # Creation needs a forge-visible branch. The initial candidate read
+        # has already checked origin identity and clean source before this write.
+        head_ref = git(checkout, "symbolic-ref", "--short", "HEAD")
+        head = git(checkout, "rev-parse", "HEAD")
+        if error.branch != head_ref or not re.fullmatch(r"[a-f0-9]{40}", head):
+            raise Refused("candidate changed before publication") from error
+        from . import publication_text
+        urls = git(checkout, "remote", "get-url", "--push", "--all", "origin").splitlines()
+        if not urls:
+            raise Refused("publication push URLs unreadable")
+        def push_read(tree, *args):
+            return 0, git(tree, *args)
+        try:
+            publication_text.scan([("PR title", title), ("PR body", body)], public=public)
+            # Local base branches can lag behind already published history.
+            git(checkout, "check-ref-format", "--branch", base)
+            git(checkout, "fetch", "--no-tags", "origin", "refs/heads/" + base)
+            fresh_base = git(checkout, "rev-parse", "FETCH_HEAD^{commit}")
+            publication_text.commits(lambda *args: git(checkout, *args),
+                                     fresh_base, head, public=public)
+        except publication_text.Refused as error:
+            raise Refused(str(error)) from None
+        publication_text.check_push(checkout, urls, head, head_ref, run=push_read)
+        git(checkout, "push", "origin", f"{head}:refs/heads/{head_ref}")
+        remote = git(checkout, "ls-remote", "--heads", "origin", f"refs/heads/{head_ref}")
+        if remote.split() != [head, f"refs/heads/{head_ref}"]:
+            raise Refused("publication remote SHA unverified")
+        first_candidate = candidate(checkout, repo, base, api)
     existing = candidate_prs(api, repo, first_candidate["head_ref"])
     if existing and create:
         raise Refused("candidate branch already has an open PR; update it rather than create another")
@@ -495,11 +752,15 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     except (Refused, OSError, subprocess.SubprocessError):
         chosen = []
         warnings.append("Overlap dispositions absent, stale or invalid; resolve integration before merge.")
-    draft = draft or bool(review["overlaps"] or warnings)
-    primary = re.findall(r"^Bead:\s*(\S+)\s*$", body, re.M)
-    if primary and primary != [bead]:
-        raise Refused("body must identify exactly the requested primary item")
-    appendix = ("" if primary else "\n\nBead: " + bead)
+    from . import publication_text
+    item_exists = publication_text.item_checker()
+    try:
+        publication_text.scan([("PR title", title), ("PR body", body)], item_exists=item_exists, public=public)
+        publication_text.commits(lambda *args: git(checkout, *args),
+                                     final_candidate["base"], final_candidate["head"], item_exists=item_exists, public=public)
+    except publication_text.Refused as error:
+        raise Refused(str(error)) from None
+    appendix = item_trailer(body, bead, public)
     appendix += "\n\nOverlap preflight: " + review["inventory_digest"]
     for overlap in review["overlaps"]:
         appendix += (f"\n- Advisory: PR #{overlap['number']} @ {overlap['head']}"
@@ -510,6 +771,9 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     review = {**review, "warnings": list(dict.fromkeys(warnings)), "draft": draft}
     for d in chosen:
         appendix += f"\n- PR #{d['number']} @ {d['head']}: {d['action']} — {d['reason']}"
+    if public:
+        # Generated inventory evidence belongs in the private result, not the PR.
+        appendix = ""
     # GitHub lacks an atomic expected-head create API. Reconcile the result; do
     # not turn a lost response or raced head into a blind retry/new duplicate.
     if dry_run:
@@ -519,11 +783,23 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     if canonical_identity(api, repo) != repository_id:
         raise Refused("repository identity changed; no PR creation attempted")
     try:
+        if publication_text.public_target(api, repo, forge=forge) != public:
+            raise publication_text.Refused("publication refused: target visibility changed")
+        publication_text.scan([("PR title", title), ("PR body", body + appendix.replace(review["inventory_digest"], ""))],
+                              item_exists=item_exists, public=public)
+        publication_text.commits(lambda *args: git(checkout, *args),
+                                 final_candidate["base"], final_candidate["head"],
+                                 item_exists=item_exists, public=public)
+    except publication_text.Refused as error:
+        raise Refused(str(error)) from None
+    if isinstance(api, ForgejoAPI) and draft and not title.startswith("WIP:"):
+        title = "WIP: " + title
+    try:
         result = api(f"repos/{repo}/pulls", {"title": title, "body": body + appendix,
                                             "head": first_candidate["head_ref"],
                                             "base": base, "draft": draft})
     except (Refused, OSError, subprocess.SubprocessError) as error:
-        if isinstance(error, GitHubError) and error.status is not None \
+        if not isinstance(api, ForgejoAPI) and isinstance(error, GitHubError) and error.status is not None \
                 and 400 <= error.status < 500 and error.status not in (408, 429):
             # GitHub rejected the request itself (validation, permission): nothing
             # was created, and the call/status/stderr say why.
@@ -531,15 +807,20 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
         # A lost response or 5xx may still have committed. Read back before
         # calling it unverified (aegis-za4f.15): an open PR for this exact head
         # and base IS the created PR.
-        result = _read_back_created(api, repo, first_candidate)
+        result = _read_back_created(api, repo, first_candidate, checkout)
         if result is None:
             raise Indeterminate(f"create outcome unknown ({error}); read-back found no "
                                 "verified PR for this head; inspect remote PR before "
                                 "retrying") from error
+    else:
+        if isinstance(api, ForgejoAPI) or not _created_matches(result, repo, first_candidate, api):
+            # A committed create can have an unusable response. Bind success
+            # and its publication receipt to remote evidence even after a 201.
+            result = _read_back_created(api, repo, first_candidate, checkout)
     # Every field is still untrusted JSON after a successful POST. A non-object
     # head/base or missing number must not escape as AttributeError/KeyError and
     # lose the fact that the write may have committed (Wu's post-write control).
-    if not _created_matches(result, repo, first_candidate):
+    if not _created_matches(result, repo, first_candidate, api):
         raise Indeterminate("create outcome/head/base unverified; inspect remote PR before retrying")
     try:
         lineage_receipts = pr_lineage.retire(api, patch_api, repo, lineage, result,
@@ -547,6 +828,8 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
     except (pr_lineage.LineageError, Refused, OSError, subprocess.SubprocessError) as error:
         raise Indeterminate(f"successor #{result['number']} exists; predecessor retirement "
                             "unverified; inspect lineage before retrying") from error
+    review["warnings"].extend(record_overlap(api, repo, result["number"], review,
+                                             item_exists=item_exists))
     return {**review, "created": result["html_url"], "number": result["number"],
             "lineage": lineage_receipts,
             "node_id": result.get("node_id") if isinstance(result.get("node_id"), str) else None}
@@ -555,7 +838,7 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
 def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None):
     """aegis-c01c.7: `<PR> aegis:authoredByAgent "<agent>"` in Quipu right after a
     crew PR is created, so chaski and the guarded merge can tell the author
-    agent from a reviewer when every PR comes from one GitHub account.
+    agent from a reviewer when every PR comes from one forge account.
 
     Best-effort and never fatal: the PR exists either way. Without the fact a
     verdict's own authorAgent is the only source, and an unknown author agent
@@ -602,6 +885,18 @@ def command(args):
                      args.title or "", decisions, bead_families=args.bead_family,
                      create=args.create, draft=args.draft, dry_run=args.dry_run)
         if result.get("created"):
+            name = os.environ.get("SHANTY_AGENT", "")
+            if name.startswith("eph-"):
+                from . import ephemeral as eph
+                try:
+                    from .publication_receipt import submit
+                    result["publication_record"] = submit(args.root, name,
+                        {"repo": args.repository, "head": result["candidate"]["head"],
+                         "branch": result["candidate"]["head_ref"],
+                         "pr": result["number"], "url": result["created"], "verified": True},
+                        args.checkout)
+                except (eph.Refused, OSError, AttributeError) as error:
+                    result["publication_record"] = "UNKNOWN: " + str(error)
             note = record_authorship(result, root=getattr(args, "root", None))
             if note:
                 result["authorship"] = note
@@ -621,6 +916,8 @@ def command(args):
 def _github_detail(error):
     """The failing gh call, for a job to paste into its report (aegis-za4f.15)."""
     while error is not None:
+        if isinstance(error, ForgejoError):
+            return {"forgejo": error.detail()}
         if isinstance(error, GitHubError):
             return {"github": error.detail()}
         error = error.__cause__

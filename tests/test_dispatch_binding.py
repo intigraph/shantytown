@@ -508,3 +508,29 @@ def test_cli_go_to_holder_is_a_clean_refusal(tmp_path, monkeypatch, capsys):
     assert cli.main(['--root', str(root), 'go', 'work-1', 'worker']) == cli.REFUSED
     assert 'already in_progress for worker' in capsys.readouterr().err
     assert not list(root.glob('dispatch-receipts/*.json'))
+
+
+@pytest.mark.parametrize('state', ['assigning', 'assigned'])
+@pytest.mark.parametrize('error', [
+    RuntimeError('stranded item read refused (sd exit 2): read grant expired'),
+    ReceiptConflict('native dispatch assignment read-back UNKNOWN'),
+])
+def test_reconcile_native_failure_is_actionable_and_read_only(world, monkeypatch, state, error):
+    root, dispatcher, binding, tracker, panes = world
+    plan = dispatcher.go('work-1', 'worker')
+    row = binding.store.read(plan.receipt_id)
+    row['state'] = state
+    if state == 'assigning':
+        row['assignment'] = None
+    binding.store._save(row)
+    def refused(_):
+        raise error
+    monkeypatch.setattr(binding.assignments, 'read', refused)
+    before = snapshot(root)
+    status = binding.reconcile(plan.receipt_id)
+    assert status['execution_authorized'] is False
+    assert status['native_reason'] == 'NativeAssignmentUnproven'
+    assert status['native_detail'] == str(error)
+    assert 'exact revision and dispatch transition comment' in status['recovery']
+    assert 'Never resend or claim by hand' in status['recovery']
+    assert snapshot(root) == before and len(panes.sent) == 1
