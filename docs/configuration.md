@@ -258,8 +258,10 @@ vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namesp
 `vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
 Quechua facts may still use. Reads accept them as the canonical namespace
 (`https://w3id.org/intigraph/quechua/ns#`); nothing is written under them and
-stored facts are never rewritten. With none configured, only the canonical
-namespace is read.
+stored facts are never rewritten. Without aliases, Quechua reads use the canonical namespace.
+For episodes and rulings, `st-context` also checks the deployment ontology.
+It lists the predicates checked and counts duplicate links only once before
+applying each section's limit.
 
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a
