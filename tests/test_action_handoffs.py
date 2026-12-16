@@ -13,27 +13,53 @@ def replay(tmp_path):
     tracker = NS(get=lambda ident: NS(**item))
     crew = [Agent(name='holder', reports_to='lead'), Agent(name='target'),
             Agent(name='lead'), Agent(name='admin', role='administrator')]
-    states = {'holder': NS(state='idle')}
+    states = {'holder': NS(state='idle'), 'lead': NS(state='busy'),
+              'admin': NS(state='busy')}
     sent = []
     def sweep(at, jobs=()):
-        return store.sweep(crew, states, [item], jobs,
-                           lambda *args: sent.append(args), now=at)
+        return store.sweep(crew, states, [item], jobs, mailbox.deliver,
+                           now=at, unread=mailbox.unread)
+    mailbox = sweep.mailbox = Mailbox(sent)
     return store, tracker, states, sent, sweep
 
 
-def test_replayed_wait_reaches_both_recipients_once(replay):
+class Mailbox:
+    """Delivered ids stay unread until the recipient drains them."""
+
+    def __init__(self, sent):
+        self.sent, self.waiting = sent, set()
+
+    def deliver(self, recipient, body, key):
+        self.sent.append((recipient, body, key))
+        ident = f'm{len(self.sent)}'
+        self.waiting.add((recipient, ident))
+        return ident
+
+    def unread(self, recipient, ident):
+        return (recipient, ident) in self.waiting
+
+    def drain(self, recipient):
+        self.waiting = {row for row in self.waiting if row[0] != recipient}
+
+
+def test_replayed_wait_reaches_lead_then_escalates_to_admin(replay):
     store, tracker, states, sent, sweep = replay
     store.observe(tracker, 'holder', 'please apply !1614 on work-123',
                   target='target', now=0)
     assert sweep(0) == []
     assert sweep(899) == []
-    assert len(sweep(10800)) == 2
-    assert {r[0] for r in sent} == {'admin', 'lead'}
-    assert all('idle 3h on work-123, waiting on target: apply !1614 since 00:00Z'
-               in row[1] for row in sent)
+    assert len(sweep(10800)) == 1
+    assert [r[0] for r in sent] == ['lead']
+    assert 'idle 3h on work-123, waiting on target: apply !1614 since 00:00Z' in sent[0][1]
     assert sweep(10801) == []
     assert sweep(14399) == []
-    assert len(sweep(14400)) == 2
+    # The lead has not read or acted on the first notice: escalate, once.
+    assert [r[0] for r in sweep(14400)] == ['admin']
+    assert sweep(14500) == []
+    with store.state() as data:
+        assert data['undeliverable']['lead']['reason'] == 'undrained'
+    sweep.mailbox.drain('lead')
+    assert [r[0] for r in sweep(14600)] == ['lead']
 
 
 def test_live_ephemeral_job_prevents_stall(replay):
@@ -78,14 +104,14 @@ def test_busy_or_unknown_pane_cannot_inherit_idle_time(replay):
     assert sweep(900) == []
     states['holder'].state = 'idle'
     assert sweep(3600) == []
-    assert len(sweep(4500)) == 2
+    assert len(sweep(4500)) == 1
 
 
 def test_no_request_stalls_but_nonholder_cannot_create_handoff(replay):
     store, tracker, states, sent, sweep = replay
     store.observe(tracker, 'other', 'please merge work-123', target='target')
     sweep(0)
-    assert len(sweep(900)) == 2
+    assert len(sweep(900)) == 1
     assert all('no open handoff and no live job' in s[1] for s in sent)
 
 
@@ -113,14 +139,18 @@ def test_partial_delivery_retries_exact_payload_after_restart(replay):
         delivered.append((recipient, body, key))
         if recipient == 'lead':
             raise TimeoutError('receipt unknown')
-    crew = [Agent(name='holder', reports_to='lead'), Agent(name='admin', role='administrator')]
+    crew = [Agent(name='holder', reports_to='lead'), Agent(name='lead'),
+            Agent(name='admin', role='administrator')]
     active = [dict(id='work-123', assignee='holder', status='in_progress')]
     with pytest.raises(TimeoutError):
         store.sweep(crew, states, active, [], fail_lead, now=900)
     retry = []
+    states.pop('lead')  # an ambiguous send is retried even once the lead goes offline
     Handoffs(store.path.parent.parent).sweep(crew, states, active, [],
                                             lambda *args: retry.append(args), now=1000)
     assert retry == [delivered[-1]]
+    assert Handoffs(store.path.parent.parent).sweep(
+        crew, states, active, [], lambda *args: retry.append(args), now=1100) == []
 
 
 def test_work_comment_and_close_observe_successful_commands(tmp_path, monkeypatch):
@@ -184,34 +214,126 @@ def test_negated_action_cannot_create_request(replay):
         assert not data['pending']
 
 
-def test_distinct_global_keys_for_each_recipient(replay):
+def test_each_generation_has_its_own_key(replay):
     _, _, _, sent, sweep = replay
     sweep(0)
     sweep(900)
+    sweep.mailbox.drain('lead')
+    sweep(4500)
+    assert [r[0] for r in sent] == ['lead', 'lead']
     assert len({key for _, _, key in sent}) == 2
 
 
-def test_legacy_pending_rekeys_only_on_proven_conflict(replay):
-    store, _, states, _, sweep = replay
-    sweep(0)
-    sweep(900)
+def test_retired_fanout_receipts_are_dropped_not_resent(replay):
+    store, _, _, sent, sweep = replay
     with store.state() as data:
-        key, recipients = next(iter(data['sent'].items()))
-        old = key + ':900'
-        recipients['lead'] = {'pending': {'body': 'original', 'key': old}}
-    attempts = []
-    def deliver(to, body, ident):
-        attempts.append((to, body, ident))
-        if len(attempts) == 2:
-            raise RuntimeError('sd msg send failed: CONFLICT: delivery key is already bound to a different message')
-        raise TimeoutError
-    for now in (950, 1000):
-        with pytest.raises(TimeoutError):
-            store.sweep([Agent(name='holder', reports_to='lead')], states,
-                        [dict(id='work-123', assignee='holder', status='in_progress')],
-                        [], deliver, now=now)
-    assert attempts[:2] == [('lead', 'original', old)] * 2
-    assert attempts[2][2] != old
-    assert attempts[2][:2] == ('lead', 'original')
-    assert sweep(1050) == [('lead', 'original')]
-    assert replay[3][-1] == attempts[2]
+        data['sent'] = {'["holder", "work-123", 0]': {'admin': {
+            'pending': {'body': 'original', 'key': 'old'}}}}
+    sweep(0)
+    assert sweep(900) == [('lead', sent[0][1])]
+    assert all(row[0] != 'admin' for row in sent)
+    with store.state() as data:
+        assert 'sent' not in data
+
+
+def crew_of(count, *, lead='lead'):
+    crew = [Agent(name=f'w{n}', reports_to=lead) for n in range(count)]
+    crew += [Agent(name='lead'), Agent(name='admin', role='administrator'),
+             Agent(name='hammond', role='administrator')]
+    active = [dict(id=f'work-{n}', assignee=f'w{n}', status='in_progress')
+              for n in range(count)]
+    states = {a.name: NS(state='idle' if a.name.startswith('w') else 'busy') for a in crew}
+    return crew, active, states
+
+
+def test_twenty_idle_pairs_under_one_lead_send_one_notice_to_the_lead(tmp_path):
+    crew, active, states = crew_of(20)
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    store.sweep(crew, states, active, [], mailbox.deliver, now=0, unread=mailbox.unread)
+    rows = store.sweep(crew, states, active, [], mailbox.deliver, now=900,
+                       unread=mailbox.unread)
+    assert [r[0] for r in rows] == ['lead']
+    assert [r[0] for r in mailbox.sent] == ['lead']
+    body = rows[0][1]
+    assert body.startswith('STALL digest, 20 stalled: w0 idle 15m on work-0')
+    assert len(body.encode()) <= 480 and 'more' in body.rsplit(' | ', 1)[-1]
+
+
+def test_repeat_sweep_supersedes_only_a_read_notice(tmp_path):
+    crew, active, states = crew_of(3)
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    def sweep(at):
+        return store.sweep(crew, states, active, [], mailbox.deliver, now=at,
+                           unread=mailbox.unread)
+    sweep(0)
+    assert len(sweep(900)) == 1
+    assert sweep(1800) == []
+    assert sweep(4500) == []  # still unread: the inbox is not being drained
+    with store.state() as data:
+        assert data['undeliverable']['lead']['reason'] == 'undrained'
+        assert data['digest']['lead']['generation'] == 1
+    mailbox.drain('lead')
+    assert len(sweep(4600)) == 1
+    with store.state() as data:
+        assert data['digest']['lead']['generation'] == 2
+        assert 'lead' not in data['undeliverable']
+    assert len(mailbox.sent) == 2
+
+
+@pytest.mark.parametrize('lead_state', [None, 'auth-dead', 'wedged', '?'])
+def test_offline_lead_gets_no_send(tmp_path, lead_state):
+    crew, active, states = crew_of(2)
+    if lead_state is None:
+        states.pop('lead')
+    else:
+        states['lead'] = NS(state=lead_state)
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    for at in (0, 900, 4500):
+        assert store.sweep(crew, states, active, [], mailbox.deliver, now=at,
+                           unread=mailbox.unread) == []
+    assert mailbox.sent == []
+    with store.state() as data:
+        assert data['undeliverable']['lead'] == {'at': 4500, 'reason': 'offline', 'stalls': 2}
+
+
+def test_unreadable_inbox_is_not_treated_as_drained(tmp_path):
+    crew, active, states = crew_of(1)
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    def broken(recipient, ident):
+        raise TimeoutError('count timed out')
+    store.sweep(crew, states, active, [], mailbox.deliver, now=0, unread=broken)
+    assert len(store.sweep(crew, states, active, [], mailbox.deliver, now=900,
+                           unread=broken)) == 1
+    assert store.sweep(crew, states, active, [], mailbox.deliver, now=4500,
+                       unread=broken) == []
+    with store.state() as data:
+        assert data['undeliverable']['lead']['reason'] == 'unknown'
+
+
+@pytest.mark.parametrize('lead', [None, 'departed'])
+def test_agent_without_lead_goes_to_admins_once(tmp_path, lead):
+    crew, active, states = crew_of(1, lead=lead)
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    for at in (0, 900, 1800, 4500, 8100):
+        store.sweep(crew, states, active, [], mailbox.deliver, now=at,
+                    unread=mailbox.unread)
+    assert sorted(r[0] for r in mailbox.sent) == ['admin', 'hammond']
+
+
+def test_tend_sweep_reads_the_named_receipt(tmp_path, monkeypatch):
+    from shantytown import action_handoffs, ephemeral, notify
+    from shantytown.inbox import FilesInbox
+    crew, active, states = crew_of(1)
+    monkeypatch.setattr(notify, 'agent_states', lambda *args: states)
+    monkeypatch.setattr(ephemeral, 'live', lambda root: [])
+    box = FilesInbox(tmp_path / 'box')
+    def run(at):
+        monkeypatch.setattr(action_handoffs.time, 'time', lambda: at)
+        return action_handoffs.tend_sweep(tmp_path, crew, None, None, NS(),
+                                          lambda: active, lambda: box)
+    run(0)
+    assert [r[0] for r in run(900)] == ['lead']
+    assert run(4500) == []
+    box.mark_read('lead', [m.id for m in box.unread('lead')])
+    assert [r[0] for r in run(4600)] == ['lead']
+    assert len(box.unread('lead')) == 1

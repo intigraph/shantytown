@@ -15,6 +15,12 @@ from .files import write_json_atomic
 ACTION = re.compile(r'\b(apply|merge|review|build)\b', re.I)
 ITEM = re.compile(r'\b[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9_.-]+\b')
 DONE = re.compile(r'\b(applied|merged|reviewed|built|apply announce)\b', re.I)
+# A lead who has not acted on a stall this long also escalates it to administrators.
+ESCALATE_AFTER = 4 * 3600
+# Pane states in which an agent works through its inbox.
+LIVE = frozenset({'busy', 'idle', 'saturated', 'queued'})
+# The beads inbox stores a message in a 500-byte title; leave room for framing.
+DIGEST_BYTES = 480
 
 
 class Handoffs:
@@ -70,12 +76,31 @@ class Handoffs:
                     target=target, action=action[1].lower(), since=now,
                     reference=reference, **bindings(body)))
 
-    def sweep(self, agents, states, active, jobs, deliver, *, now=None):
-        """Armed by the normal tend sweep; delivery never enters the stop stream."""
+    def sweep(self, agents, states, active, jobs, deliver, *, now=None, unread=None):
+        """Armed by the normal tend sweep; delivery never enters the stop stream.
+
+        One digest per recipient, routed to the stalled agent's lead. Fanning
+        every (agent, item) pair to every administrator each hour left 259
+        unread STALL notices in one admin inbox nobody drained; its bounded
+        count then timed out and the bulk ack spiked the store. So a recipient
+        that is not live, or still has our previous digest unread, is recorded
+        undeliverable here and never sent another.
+
+        `deliver(recipient, body, key)` returns the delivered message id;
+        `unread(recipient, message_id)` answers True, False or None (cannot tell).
+        """
         now = time.time() if now is None else now
+        names = {a.name for a in agents}
         admins = [a.name for a in agents if a.role == 'administrator']
         rows = []
         with self.state() as data:
+            # Per-(agent, item, hour) receipts belong to the retired fan-out.
+            # Their ambiguous sends are not retried: each stall they described
+            # is reported again below, through the drained-inbox checks.
+            data.pop('sent', None)
+            digests = data.setdefault('digest', {})
+            undeliverable = data.setdefault('undeliverable', {})
+            lines = {}
             for card in agents:
                 state = states.get(card.name)
                 if state is None or state.state not in ('idle', 'saturated'):
@@ -90,51 +115,96 @@ class Handoffs:
                     if any(j.get('item') == item['id'] or j.get('requester') == card.name
                            or j.get('spawned_by') == card.name for j in jobs):
                         continue
-                    pending = [r for r in data['pending'].values()
-                               if r['item'] == item['id'] and r['requester'] == card.name]
-                    pending.sort(key=lambda r: (r['since'], r['target']))
-                    age = now - since
-                    elapsed = f'{int(age // 3600)}h' if age >= 3600 else f'{int(age // 60)}m'
-                    body = f"STALL: {card.name} idle {elapsed} on {item['id']}"
-                    if pending:
-                        row = pending[0]
-                        at = datetime.fromtimestamp(row['since'], timezone.utc).strftime('%H:%MZ')
-                        body += (f", waiting on {row['target']}: {row['action']} "
-                                 f"{row['reference']} since {at}")
-                        body += remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
-                    else:
-                        body += ', no open handoff and no live job'
-                    key = json.dumps([card.name, item['id'], since])
-                    sent = data['sent'].setdefault(key, {})
-                    for recipient in sorted(set(admins + ([card.reports_to] if card.reports_to else []))):
-                        receipt = sent.setdefault(recipient, {})
-                        previous = receipt.get('at')
-                        if previous is not None and now - previous < 3600:
-                            continue
-                        # Persist the exact payload before sending: an ambiguous
-                        # delivery must retry the same receipt, even as age grows.
-                        scoped = json.dumps([key, recipient, now])
-                        pending_notice = receipt.setdefault('pending', {
-                            'body': body, 'key': scoped})
-                        write_json_atomic(self.path, data)
-                        try:
-                            deliver(recipient, pending_notice['body'], pending_notice['key'])
-                        except RuntimeError as error:
-                            # Legacy fan-out reused one global key. Only an explicit
-                            # binding conflict proves this envelope did not land.
-                            # Timeouts and other unknown outcomes keep the old key.
-                            if (not pending_notice['key'].startswith(key + ':')
-                                    or str(error) != 'sd msg send failed: CONFLICT: delivery key '
-                                                     'is already bound to a different message'):
-                                raise
-                            pending_notice['key'] = scoped
-                            write_json_atomic(self.path, data)
-                            deliver(recipient, pending_notice['body'], scoped)
-                        receipt['at'] = now
-                        receipt.pop('pending')
-                        write_json_atomic(self.path, data)
-                        rows.append((recipient, pending_notice['body']))
+                    line = stall_line(card.name, item, data['pending'], now - since)
+                    # A lead missing from the roster cannot act, so it counts as none.
+                    lead = card.reports_to if card.reports_to in names else None
+                    recipients = [lead] if lead else list(admins)
+                    if lead and now - since >= ESCALATE_AFTER:
+                        recipients += admins
+                    for recipient in dict.fromkeys(recipients):
+                        if recipient != card.name:
+                            lines.setdefault(recipient, []).append(line)
+            # An ambiguous send is retried even after its stalls cleared.
+            waiting = {name for name, row in digests.items() if row.get('pending')}
+            for recipient in sorted(set(lines) | waiting):
+                digest = digests.setdefault(recipient, {'generation': 0})
+                notice = digest.get('pending')
+                if notice is None:
+                    previous = digest.get('at')
+                    if previous is not None and now - previous < 3600:
+                        continue
+                    reason = drain_refusal(recipient, states, digest.get('message'), unread)
+                    if reason:
+                        undeliverable[recipient] = {'at': now, 'reason': reason,
+                                                    'stalls': len(lines[recipient])}
+                        continue
+                    generation = digest['generation'] + 1
+                    # Persist the exact payload before sending: an ambiguous
+                    # delivery must retry the same receipt, even as age grows.
+                    # The creation time keeps a lost state file from reusing a
+                    # (recipient, generation) key for a different body.
+                    notice = digest['pending'] = {
+                        'body': digest_body(lines[recipient]), 'generation': generation,
+                        'key': json.dumps(['stall-digest', recipient, generation, now])}
+                    write_json_atomic(self.path, data)
+                message = deliver(recipient, notice['body'], notice['key'])
+                digest.update(generation=notice['generation'], at=now, message=message)
+                digest.pop('pending')
+                undeliverable.pop(recipient, None)
+                write_json_atomic(self.path, data)
+                rows.append((recipient, notice['body']))
         return rows
+
+
+def stall_line(name, item, pending, age):
+    elapsed = f'{int(age // 3600)}h' if age >= 3600 else f'{int(age // 60)}m'
+    body = f"STALL: {name} idle {elapsed} on {item['id']}"
+    waits = [r for r in pending.values()
+             if r['item'] == item['id'] and r['requester'] == name]
+    waits.sort(key=lambda r: (r['since'], r['target']))
+    if not waits:
+        return body + ', no open handoff and no live job'
+    row = waits[0]
+    at = datetime.fromtimestamp(row['since'], timezone.utc).strftime('%H:%MZ')
+    body += (f", waiting on {row['target']}: {row['action']} "
+             f"{row['reference']} since {at}")
+    return body + remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
+
+
+def digest_body(lines):
+    """One notice; the inbox maps each to a tracker title capped at 500 bytes."""
+    if len(lines) == 1:
+        return lines[0]
+    body = f'STALL digest, {len(lines)} stalled: '
+    shown = 0
+    for line in lines:
+        entry = (' | ' if shown else '') + line.removeprefix('STALL: ')
+        rest = len(lines) - shown - 1
+        tail = f' | +{rest} more' if rest else ''
+        if len((body + entry + tail).encode()) > DIGEST_BYTES:
+            break
+        body += entry
+        shown += 1
+    if shown < len(lines):
+        body += f'{" | " if shown else ""}+{len(lines) - shown} more'
+    return body
+
+
+def drain_refusal(recipient, states, message, unread):
+    """Why `recipient` must not get another digest now, or None to send."""
+    state = states.get(recipient)
+    if state is None or state.state not in LIVE:
+        return 'offline'
+    if message is None:
+        return None
+    try:
+        answer = None if unread is None else unread(recipient, message)
+    except Exception:
+        answer = None
+    if answer is None:
+        # Cannot tell is not drained: piling on is what flooded the inbox.
+        return 'unknown'
+    return 'undrained' if answer else None
 
 
 def remedy(row, item):
@@ -171,16 +241,25 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
     active = answer.exact() if answer is not None else fallback_active()
     box = None
 
-    def deliver(recipient, body, key):
+    def mailbox():
         nonlocal box
-        import hashlib
         if box is None:
             box = inbox()
+        return box
+
+    def deliver(recipient, body, key):
+        import hashlib
         key = 'action-stall:' + hashlib.sha256(key.encode()).hexdigest()
-        box.deliver_once(recipient, body, key, frm='st fleet tend')
+        return mailbox().deliver_once(recipient, body, key, frm='st fleet tend').id
+
+    def unread(recipient, message):
+        # A named-receipt read: listing an undrained inbox is what timed out.
+        reader = getattr(mailbox(), 'unread_selected', None)
+        found = reader(recipient, [message]) if callable(reader) else mailbox().unread(recipient)
+        return any(m.id == message for m in found)
 
     return Handoffs(root).sweep(agents, agent_states(agents, panes, runtime),
-                                active, ephemeral.live(root), deliver)
+                                active, ephemeral.live(root), deliver, unread=unread)
 
 
 def bindings(body):

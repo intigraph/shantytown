@@ -581,17 +581,24 @@ request; closing the item resolves it too. Observation failures are reported as
 UNKNOWN without changing the outcome of an already successful send or comment.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
-minutes of observed idle time, a holder of in-progress work gets a STALL notice
-to both the administrator and their lead, including the oldest unresolved
-handoff and its time, or the absence of a handoff and live ephemeral job.
+minutes of observed idle time, a holder of in-progress work is reported in a
+STALL notice to their lead, including the oldest unresolved handoff and its
+time, or the absence of a handoff and live ephemeral job. Administrators get
+the stall only when the holder has no lead in the roster, or once the stall is
+four hours old and the lead has not acted on it.
 A live ephemeral job on the item or spawned by the holder suppresses the notice.
 Busy or unreadable panes reset the idle observation; process liveness alone
 cannot establish idleness. The first observation starts the clock, so a restart
 without an observation ledger cannot claim earlier idle time.
 
-Notices use durable inbox receipts independent of generic stop notifications,
-with a separate hourly limit for each recipient. Partial delivery retries the
-same payload and receipt identity. Build requests include the exact task spawn
+Each recipient gets at most one notice an hour: a digest of every stall routed
+to them, capped to fit one inbox message. A new digest supersedes the previous
+one only after the recipient has read it. A recipient whose pane is not live
+(absent, wedged, auth-dead, usage-limited or unreadable), whose previous digest
+is still unread, or whose receipt cannot be read is recorded under
+`undeliverable` in the tend state and sent nothing; nothing is queued for it.
+Notices use durable inbox receipts independent of generic stop notifications.
+Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
 merge, the full `--head` SHA. Missing bindings are never guessed. Apply has no
