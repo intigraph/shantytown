@@ -43,7 +43,7 @@ def armed(world, monkeypatch):
     monkeypatch.setenv('SHANTY_STRANDED_WORK', 'release')
     world.tracker.stranded_read = lambda _: copy.deepcopy(world.row)
     world.tracker.release_stranded = lambda *_a, **_k: pytest.fail('ASK must remain owned')
-    world.row.update(title='ASK operator: retained decision', labels=['needs-operator'])
+    world.row.update(title='ASK operator: retained decision', labels=['needs-stiwi'])
     world.states['lead'] = 'live'
     world.repairs = {}
     world.attempts = []
@@ -306,7 +306,7 @@ def test_one_sweep_recovers_item_duty_and_reservation_then_explicit_stop_preserv
     from shantytown import cli, stranded_adapter
     world = armed(setup, monkeypatch)
     world.row.update(title='ordinary work', labels=[], revision=1)
-    decision = dict(world.row, id='ask-1', title='ASK operator: retained', labels=['needs-operator'])
+    decision = dict(world.row, id='ask-1', title='ASK operator: retained', labels=['needs-stiwi'])
     world.tracker.stranded_rows = lambda _: copy.deepcopy([world.row, decision])
     world.tracker.stranded_read = lambda ident: copy.deepcopy(world.row if ident == world.row['id'] else decision)
     released = []
@@ -728,26 +728,13 @@ def test_sdk_resolution_cas_reads_back_once_and_preserves_closed_history(duty_re
 
 
 @pytest.mark.parametrize('field,value', [('description', 'other work'), ('labels', []),
-    ('labels', ['orphaned-duty', 'needs-operator']), ('assignee', 'other'), ('priority', 2),
+    ('labels', ['orphaned-duty', 'needs-stiwi']), ('assignee', 'other'), ('priority', 2),
     ('status', 'blocked'), ('revision', 0), ('title', 'other work')])
 def test_sdk_resolution_preserves_operator_changes_and_unknown_revision(duty_resolution_sdk, field, value):
     w = duty_resolution_sdk
     w.row[field] = value
     with pytest.raises((ValueError, RuntimeError)):
         w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1')
-    assert not w.calls
-
-
-@pytest.mark.parametrize("label", ["Needs-Review", "PENDING-CHOICE"])
-def test_sdk_resolution_preserves_configured_operator_labels(duty_resolution_sdk, monkeypatch, label):
-    from shantytown import config, operator_policy
-
-    policy = config.OperatorPolicy(ask_labels_override=("Needs-Review", "Pending-Choice"))
-    monkeypatch.setattr(operator_policy, "current", lambda: policy)
-    w = duty_resolution_sdk
-    w.row["labels"].append(label)
-    with pytest.raises(ValueError, match="operator disposition changed"):
-        w.tracker.resolve_duty_issue(w.payload, "fixture-1", target="admin", evidence="live revision1")
     assert not w.calls
 
 
@@ -761,7 +748,7 @@ def test_sdk_resolution_accepts_operator_rerouted_and_closed_repair(duty_resolut
     assert w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1',
                                        reconcile_only=True)
     assert not w.calls
-    w.row['labels'] = ['orphaned-duty', 'needs-operator']
+    w.row['labels'] = ['orphaned-duty', 'needs-stiwi']
     with pytest.raises(ValueError):
         w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1')
 

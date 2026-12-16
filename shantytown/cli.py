@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-four grouped commands: fifty-two, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-five grouped commands: fifty-three, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -8,6 +8,7 @@
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
     fleet → start [--mode] · tend [--install|--status|--reauth|--target]
             · roles [--check|set|band|sync] · init · hold gaming [--clear|--status|--probe]
+            · halt [--set --reason [--until|--resume-below]|--clear|--status]
             · window {plan|drain|clear|release|abort} · dashboard [admin]
             · watch [--peer|--metrics|--dry-run]
     repo  → worktree [--gc] · push [--branch] · context · pr [--create]
@@ -652,8 +653,8 @@ def _verified_sender(a, panes) -> tuple[str | None, bool]:
     if authenticated and getattr(a, "me", None) not in (None, authenticated):
         return None, False
     # aegis-vpy, 2026-11-27: an ephemeral job testing `st inbox` against a
-    # scratch root, with SHANTY_AGENT set to the operator in its environment, delivered a
-    # DURABLE "[from <operator>]" message to a lead, who acted on it as operator
+    # scratch root, with SHANTY_AGENT=stiwi in its environment, delivered a
+    # DURABLE "[from stiwi]" message to a lead, who acted on it as operator
     # direction. Three independent closures, each sufficient for its own leg:
     if (refusal := _scratch_root_refusal(a)):
         print(f"  refused: {refusal}", file=sys.stderr)
@@ -1727,7 +1728,7 @@ from .surface import SURFACE, GROUP_OF  # noqa: E402
 _GROUP_HELP = {
     "work": "the item and the board: item, recheck, repool, defer, cost, dream, triage, jobs",
     "agent": "one agent: new, spawn, stop, harness, cycle, input, ask, answer, log, history, stats",
-    "fleet": "the fleet: start, tend, roles, init, hold, window, dashboard, watch",
+    "fleet": "the fleet: start, tend, roles, init, hold, halt, window, dashboard, watch",
     "repo": "a shared project repo: worktree, push, context, pr",
     "ops": "the installation: doctor, provision, subscribe, hooks, help",
 }
@@ -2016,6 +2017,19 @@ def build_parser() -> argparse.ArgumentParser:
     fh.add_argument("--reason-file", type=Path)
     fh.add_argument("-n", "--dry-run", action="store_true")
 
+    ht = leaf("halt", help="halt the fleet: no feeds, stop-hook wakes or ephemeral "
+                           "launches until a resume time, token replenish or --clear")
+    ht_act = ht.add_mutually_exclusive_group()
+    ht_act.add_argument("--set", action="store_true", help="halt now (needs --reason)")
+    ht_act.add_argument("--clear", action="store_true", help="lift the halt now")
+    ht_act.add_argument("--status", action="store_true",
+                        help="print the halt; exit 1 while halted, 0 when not")
+    ht.add_argument("--until", help="with --set: lift at this ISO-8601 time (timezone required)")
+    ht.add_argument("--resume-below", type=float, metavar="PCT",
+                    help="with --set: lift when governor usage falls below PCT")
+    ht.add_argument("--reason", help="with --set: why, recorded on the halt")
+    ht.add_argument("-n", "--dry-run", action="store_true")
+
     hold = leaf("hold", help="configurable quiet-time holds and scheduled observation")
     hold.add_argument("kind", help="configured detector name, or all for aggregate status/probe")
     actions = hold.add_mutually_exclusive_group()
@@ -2058,7 +2072,7 @@ def build_parser() -> argparse.ArgumentParser:
     df.add_argument("--dependency-reason", default="", help="one-line technical reason for a closed gate; queue order is not a dependency")
     df.add_argument("--window", action="store_true",
                     help="explicit real scheduled window; permits a short date instead of an event backstop")
-    df.add_argument("--sattler-reason", default="", help="Administrator rationale for an operator ask behind lower priority")
+    df.add_argument("--sattler-reason", default="", help="Sattler rationale for a Steve ask behind lower priority")
     df.add_argument("-n", "--dry-run", action="store_true")
 
     cr = sub.add_parser("crew", help="who exists, what state, what role")
@@ -2517,6 +2531,8 @@ def build_parser() -> argparse.ArgumentParser:
     dv.add_argument("--apply", action="store_true", help="apply reclassify (default: dry-run)")
 
     dm = leaf("dream", help="inspect or run one bounded spare-capacity reflection cycle")
+    dm.add_argument("--file-proposals", nargs=2, metavar=("CYCLE", "FILE"),
+                    help="file a lead-reviewed ranked JSON array as next-sprint P2 items")
     dm.add_argument("--run", action="store_true",
                     help="run one cycle now (still requires idle work queue and measured headroom)")
     dm.add_argument("-n", "--dry-run", action="store_true",
@@ -3307,6 +3323,8 @@ def _run_command(a) -> int:
             return _refuse_gaming(a, gaming)
     if a.cmd == "hold-feed":
         return _cmd_hold_feed(a)
+    if a.cmd == "halt":
+        return _cmd_halt(a)
     if a.cmd == "hold":
         return _cmd_hold(a)
     if a.cmd == "anchor":
@@ -4205,7 +4223,8 @@ def _spawn_canonical_repo(repo: str) -> str:
 
     A renamed or transferred repo answers under its old slug through a
     redirect, but `st repo pr` requires the canonical slug, so a job spawned
-    with the old name did all its work and could not open its PR after a transfer. An
+    with the old name did all its work and could not open its PR (measured on
+    eph-task-596fe4: scbrown/shantytown -> intigraph/shantytown). An
     unreachable forge keeps the given slug and says so: it must not block
     every spawn, and the PR step still refuses loudly on a mismatch.
     """
@@ -7063,7 +7082,7 @@ def _drain_events(a, discovery=None) -> int:
 
 
 def _drain_ci_red_notices(a, events) -> bool:
-    """Durable CI RED owner notices (aegis-za4f.25) when SHANTY_CI_RED_NOTIFY is
+    """Durable CI RED owner notices when SHANTY_CI_RED_NOTIFY is
     on. False when the notice state is UNKNOWN (the drain then exits 2)."""
     from . import ephemeral as eph
     if a.dry_run or (_deployment_default(a, "SHANTY_CI_RED_NOTIFY") or "").lower() not in ("1", "true", "yes"):
@@ -15061,7 +15080,7 @@ def _resolve_repo(repo: str) -> Path:
     a Gas Town rig rather than a checkout, and ``$GT_ROOT/<name>-src`` carries
     its own ``.git`` marker, the source checkout wins. Legacy checkout compatibility:
     ``~/gt/hank`` owns ``.beads`` and a bare ``.repo.git`` cache, while
-    ``~/gt/hank-src`` is the editable hank checkout.
+    ``~/gt/hank-src`` is the editable scbrown/hank checkout (aegis-gbuap).
 
     The own ``.git`` marker is load-bearing. ``~/gt`` is itself a repository,
     so asking Git whether ``~/gt/hank`` is in a worktree returns ``~/gt`` and
@@ -17231,7 +17250,7 @@ def _cmd_subscribe(a) -> int:
     state_path = a.root / "events" / "quipu-subscription.json"
     state = qe.SubscriptionState.load(state_path)
     # The shuttle half: workflow runs in quipu's windowed operational graphs
-    # (intigraph/shuttle). Same watermarked-poll honesty, its own state file,
+    # (scbrown/shuttle). Same watermarked-poll honesty, its own state file,
     # and its own CANNOT TELL — a store that predates graph kinds reports
     # loudly instead of reading as an empty workload, without failing the
     # quipu-events half beside it.
@@ -18533,6 +18552,21 @@ def _dream_sweep(a, cfg, agents, panes, *, force=False, dry_run=False):
 
 
 def _cmd_dream(a) -> int:
+    if getattr(a, "file_proposals", None):
+        from . import lead_dream
+        cycle, source = a.file_proposals
+        if a.run or a.dry_run or not _me(a):
+            print("filing requires a lead identity and no run or preview flags", file=sys.stderr)
+            return REFUSED
+        try:
+            items = lead_dream.file_proposals(
+                a.root, _tracker(a), _registry(a).get(_me(a)), cycle,
+                json.loads(Path(source).read_text()))
+        except Exception as error:
+            print(f"proposal filing stopped: {error}", file=sys.stderr)
+            return REFUSED
+        print("filed next-sprint proposals:", *items)
+        return OK
     cfg = config.load(Path(a.root))
     state = dream_mod.State(a.root).read()
     if not a.run:
@@ -19193,6 +19227,38 @@ def _cmd_watch(a) -> int:
     return outcome.exit_code
 
 
+def _cmd_halt(a) -> int:
+    """st fleet halt — the operator's switch for the aegis-c3wr fleet halt."""
+    from . import halt as halt_mod
+    if a.set:
+        if not a.reason:
+            print("  refused: --set needs --reason", file=sys.stderr)
+            return REFUSED
+        try:
+            until = halt_mod.parse_until(a.until) if a.until else None
+            if a.resume_below is not None and not 0 < a.resume_below <= 100:
+                raise ValueError("--resume-below must be a percentage in (0, 100]")
+            if a.dry_run:
+                print(f"  would halt: {a.reason}")
+                return OK
+            rec = halt_mod.set_halt(a.root, by=_actor(), reason=a.reason,
+                                    until=until, resume_below=a.resume_below)
+        except ValueError as error:
+            print(f"  refused: {error}", file=sys.stderr)
+            return REFUSED
+        print(f"  {halt_mod.render(rec)}")
+        return OK
+    if a.clear:
+        if a.dry_run:
+            print("  would lift the halt")
+            return OK
+        print("  halt lifted" if halt_mod.clear(a.root) else "  no halt was in force")
+        return OK
+    rec = halt_mod.active(a.root)
+    print(f"  {halt_mod.render(rec)}")
+    return 1 if rec is not None else OK
+
+
 @declared_query_identity(None, source="st-tend", operation="tend")
 def _cmd_tend(a) -> int:
     """tend — one supervision pass, or manage the timer that runs them.
@@ -19388,6 +19454,25 @@ def _tend_once(a, quiet: bool = False) -> int:
     cfg, governors = _governors(a)
     verdicts = {name: gov.evaluate(persist=not a.dry_run)
                 for name, gov in governors.items()}
+    # THE FLEET HALT (aegis-c3wr). Evaluated here because this pass already reads
+    # usage; when a halt is in force the pass does NOTHING else — no refill, no
+    # respawn, no ranking or stale digests. Those were the busy waiting the
+    # operator measured on 2026-12-14 while the crew was stopped by hand.
+    from . import halt as halt_mod
+    halted, change = halt_mod.evaluate(a.root, cfg.halt, verdicts,
+                                       persist=not a.dry_run)
+    if change:
+        print(f"  {change}", file=sys.stderr)
+    if halted is not None:
+        print(f"  {halt_mod.render(halted)}", file=sys.stderr)
+        return OK
+    if getattr(getattr(cfg, "dream", None), "lead_stop", False):
+        from . import lead_dream
+        try:
+            for line in lead_dream.status_lines(a.root, _tracker(a)):
+                print(f"  {line}")
+        except Exception as error:
+            print(f"  lead dream status UNKNOWN: {type(error).__name__}", file=sys.stderr)
     setpoint_advisories = {}
     utilization_advisories = {}
     # THE PROMETHEUS EXPORT (aegis-ycqgyx, the operator directive 2026-09-01). Collected
@@ -19994,7 +20079,7 @@ def _tend_once(a, quiet: bool = False) -> int:
         if cycled:
             print(f"  ⚠ prompted {len(cycled)} agent(s) to checkpoint and cycle: "
                   f"{', '.join(cycled)}", file=sys.stderr)
-        # PERFORM, not just prompt (operator 2026-10-07). A prompted
+        # PERFORM, not just prompt (aegis-zl7jwm, Steve 2026-10-07). A prompted
         # agent that is idle past the line and has checkpointed to its plate bead
         # since the prompt gets a cycle request, served just below by the same
         # path a self-request takes. $SHANTY_AUTO_CYCLE=0 turns it off.

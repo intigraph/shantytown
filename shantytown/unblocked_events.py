@@ -38,11 +38,9 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from . import config, operator_policy
-
 REACTION = "reaction-workitem-unblocked"     # local name in the deployment ontology
 # A label that says something OTHER than a bead dependency holds the bead: a
-# human decision (decision-<operator>, needs-human), access, an external party, or a
+# human decision (decision-stiwi, needs-human), access, an external party, or a
 # deliberate park. Matched by PATTERN, not a closed list, so a new label of the
 # same family holds by default (dearing-rev-129). `blocked:bead` is the one
 # exception: that is exactly the condition the event resolves.
@@ -135,7 +133,7 @@ def _labels(detail: dict) -> set[str]:
             for v in (detail.get("labels") or [])}
 
 
-def classify(detail: dict, *, policy: config.OperatorPolicy | None = None) -> tuple[str, str]:
+def classify(detail: dict) -> tuple[str, str]:
     """(verdict, reason) for one bead as br shows it NOW."""
     status = (detail.get("status") or "").lower()
     deps = [d for d in (detail.get("dependencies") or [])
@@ -143,11 +141,9 @@ def classify(detail: dict, *, policy: config.OperatorPolicy | None = None) -> tu
     still_open = [d.get("id", "?") for d in deps if (d.get("status") or "") != "closed"]
     if still_open:
         return "mismatch", f"br still shows open blocker(s) {', '.join(still_open)}"
-    human = (policy or operator_policy.current()).ask_labels
-    held = sorted(label for label in _labels(detail)
-                  if label.strip().casefold() in human
-                  or (label not in TOPIC_LABELS and label != BEAD_BLOCK_LABEL
-                      and HOLDING_LABEL.match(label)))
+    held = sorted(l for l in _labels(detail)
+                  if l != BEAD_BLOCK_LABEL and l not in TOPIC_LABELS
+                  and HOLDING_LABEL.match(l))
     if status == "deferred" or detail.get("defer_until") or held:
         why = []
         if status == "deferred" or detail.get("defer_until"):
@@ -211,11 +207,6 @@ class UnblockedEventConsumer:
         except Exception as e:
             self._log(f"unblocked-events: could not read firings ({e!r})")
             return []
-        try:
-            policy = operator_policy.current(self._root, strict=True)
-        except config.ConfigError as exc:
-            self._log(f"unblocked-events: cannot verify human holds ({exc}); retry next pass")
-            return []
         if self._show is None or self._reopen is None or self._comment is None:
             try:
                 tracker = self._tracker()
@@ -238,7 +229,7 @@ class UnblockedEventConsumer:
             except Exception as e:
                 self._log(f"unblocked-events: could not show {bead} ({e!r}); retry next pass")
                 break          # keep order: do not advance past an unprocessed firing
-            verdict, reason = classify(detail, policy=policy)
+            verdict, reason = classify(detail)
             title = (detail.get("title") or "")[:80]
             if verdict == "corrected":
                 try:

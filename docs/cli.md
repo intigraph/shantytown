@@ -1,6 +1,6 @@
 # shantytown — the CLI
 
-> The operator, 2026-07-16: *"there needs to be a cli and a primer"*.
+> Stiwi, 2026-07-16: *"there needs to be a cli and a primer"*.
 >
 > Gas Town ships ~110 commands and we measurably use a dozen. This is not a smaller version of that
 > list. It is **the short set**, and the discipline is that each command earns its slot — the count is
@@ -134,6 +134,9 @@ st fleet                      the whole crew
   hold gaming [--clear|--status]
                               defer heavy builds during gaming by default;
                               --launch-status / --builds-status split the exit code
+  halt [--set --reason R [--until T] [--resume-below P]|--clear|--status]
+                              fleet halt: no feeds, stop-hook wakes or ephemeral launches
+                              until T, until usage < P, or --clear; [halt] at = auto-enter
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -518,7 +521,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-two. Eight verbs at the top level and forty-four grouped commands under five groups
+Fifty-three. Eight verbs at the top level and forty-five grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -526,11 +529,11 @@ where the command went, and go away in two releases; `ST_QUIET_ALIASES=1` silenc
 `--dry-run` is on every command that writes, from commit one. The surface grew past the
 original eight, each slot on a specific ask — not drift: **inbox**/**task** (the dispatch/tracker
 pair, owner-directed), **context** (the bobbin Context protocol), **doctor**
-(out-of-box detect/install, the operator's direct ask), **subscribe** (the quipu events adapter,
+(out-of-box detect/install, Stiwi's direct ask), **subscribe** (the quipu events adapter,
 routing governed workflows to the admin), **repool** (the whole hand-back in one verified
 write — clearing an assignee alone leaves an item in_progress, which parks it outside `bd ready`,
 every haul, and every plate; a hand-back that drops work off the board was the measured defect),
-**hooks** (registered hook bundles: a tool declares its hooks once and st renders them into every role's claude and codex settings on every emit, so a regeneration can no longer silently drop them, and `check` reports drift — the operator's 2026-09-29 ask), **defer** (the whole structured park: status, exactly one blocker-kind label, and a durable
+**hooks** (registered hook bundles: a tool declares its hooks once and st renders them into every role's claude and codex settings on every emit, so a regeneration can no longer silently drop them, and `check` reports drift — Stiwi's 2026-09-29 ask, aegis-68j0ys), **defer** (the whole structured park: status, exactly one blocker-kind label, and a durable
 reason in one verified action), and **history** (the durable transcript archive: codex writes its
 rollouts under a CODEX_HOME on tmpfs, so an agent's sessions — reasoning included — were RAM-resident
 and died with the machine; `history` lists what was captured and, per session, whether its source
@@ -548,7 +551,10 @@ trust rewrites preserve the fingerprint while the notify remains unchanged.
 The twenty-sixth is **dream**: the inspect/preview/manual-run surface for bounded
 background reflection. Cycles require explicit admission; `tend` never creates
 them because an interval elapsed. Status shows the last cycle, rotation and
-capacity policy without running supervision.
+capacity policy without running supervision. With lead Stop cycles enabled,
+`st fleet tend` shows each participating lead's latest result. The owning lead
+can file a reviewed batch with `st work dream --file-proposals CYCLE FILE`.
+See [Dream](dream.md) for the JSON format and admission rules.
 
 The twenty-seventh is **defer**: the tracker already knew how to hide work, but bare
 deferral did not require the deferrer to state whether the blocker was a bead, human,
@@ -799,7 +805,7 @@ evaluated by the tend pass, so it inherits the root, the journal and the crash
 isolation. It is a command and not a tend flag for dream's reason: "what runs,
 when, and did it work" has to be readable without running supervision.
 
-The binary is **`st`**, not `shanty`: `shanty` is the operator's own tmux command and ours would shadow it
+The binary is **`st`**, not `shanty`: `shanty` is Stiwi's own tmux command and ours would shadow it
 on PATH. This doc said `shanty` in all 29 of its examples long after the entry point was `st`, so
 every command a reader copied out of here was uninvokable — the same defect as a wrong count, in the
 worse place (GitHub #8).

@@ -147,7 +147,10 @@ next one. Burst timing runs on when the sweep first saw a seed, not its stamp, s
 future-stamped seed cannot hold a burst past ten minutes. A corrupt state file is kept aside,
 logged, and recovered by re-announcing every seed inside the lookback; a stand-in host (owner
 unreachable) announces nothing, and the owner catches up when it returns, but an owner outage
-longer than the seven-day lookback drops the seeds stamped before that floor.
+longer than the seven-day lookback drops the seeds stamped before that floor. Every pass that
+changes anything logs one `new-seeds: pass` line naming the ids first seen, the ids skipped with
+their reason (once each) and, for a notice that landed, each id's creation-to-notice lag, so a field
+check can account for every id; a board read failure keeps its own line.
 
 ## Panes
 
@@ -227,8 +230,8 @@ an INFORMATION_SCHEMA check), not shantytown's; shantytown's own overhead is ~0.
 was a bd target wearing shantytown's name. The gate passed on the corrected criterion (own-overhead
 ≤0.25s, ≥10x vs sling), so the project earns its existence and step 5 is unblocked.
 
-**The CLI + `prime` are NOT a numbered step** — they came from the operator's later "there needs
+**The CLI + `prime` are NOT a numbered step** — they came from Stiwi's later "there needs
 to be a cli and a primer" (2026-07-16), and `docs/cli.md` specifies them. They are the interface *over*
 steps 1–4, built after the gate passed, not a rung on the ladder to it. The orchestration tier
-(worker/lead/administrator) is likewise an operator-directed capability on top of a passed
+(worker/lead/administrator) is likewise a Stiwi-directed capability on top of a passed
 gate, not part of the original prove-it-is-faster sequence.

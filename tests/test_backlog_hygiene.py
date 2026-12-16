@@ -31,7 +31,7 @@ def test_exact_boundary_and_stable_oldest_order_without_mutating_snapshot():
 @pytest.mark.parametrize("values", [
     {"priority": 0}, {"priority": 1}, {"priority": 2}, {"assignee": "worker"},
     {"status": "in_progress"}, {"status": "deferred"}, {"status": "closed"},
-    {"title": "ASK operator preserve this"}, {"labels": ["desk"]},
+    {"title": "ASK Stiwi preserve this"}, {"labels": ["desk"]},
     {"blocker_kind": "blocked:human"}, {"labels": ["deploy-operation"]},
     {"agent_context": '{"deploy_admission": {"phase": "planned"}}'},
     {"blocked_by": ["required"]}, {"labels": ["parked:by-design"]},

@@ -72,7 +72,6 @@
   q:parameter [ a q:QueryParameter ; q:parameterName "id61" ; q:parameterIndex 64 ; q:parameterKind "text" ; q:required false ; q:defaultValue "" ] ;
   q:parameter [ a q:QueryParameter ; q:parameterName "id62" ; q:parameterIndex 65 ; q:parameterKind "text" ; q:required false ; q:defaultValue "" ] ;
   q:parameter [ a q:QueryParameter ; q:parameterName "id63" ; q:parameterIndex 66 ; q:parameterKind "text" ; q:required false ; q:defaultValue "" ] ;
-  q:parameter [ a q:QueryParameter ; q:parameterName "directive_label" ; q:parameterIndex 67 ; q:parameterKind "text" ; q:required false ; q:defaultValue "operator-directive" ] ;
   q:sparqlTemplate """PREFIX schema: <https://schema.org/>
 PREFIX s: <https://seeds.local/ontology/>
 PREFIX ical: <http://www.w3.org/2002/12/cal/ical#>
@@ -89,7 +88,7 @@ SELECT ?id ?revision ?priority ?status ?assignee ?due_at ?created_at ?sampled_at
            '{owner}', STR(?assignee_term)) AS ?assignee)
     }
     OPTIONAL { ?item ical:due ?due_term . BIND(STR(?due_term) AS ?due_at) }
-    BIND(EXISTS { ?item schema:keywords '{directive_label}' } AS ?directive)
+    BIND(EXISTS { ?item schema:keywords 'stiwi-directive' } AS ?directive)
   }
   FILTER (!BOUND(?assignee) || STR(?assignee) = '' || STR(?assignee) = '{owner}' || STRENDS(STR(?assignee), CONCAT('/', '{owner}')))
   BIND('{now}' AS ?sampled_at)

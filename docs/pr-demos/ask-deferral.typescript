@@ -1,7 +1,7 @@
 Script started on 2026-10-22 12:21:37-04:00 [COMMAND="python3 docs/pr-demos/ask-deferral.py" <not executed on terminal>]
 Private ASK deferral control (file trackers; no production calls)
 case                 before        candidate
-needs-operator       deferred      REFUSED
+needs-stiwi          deferred      REFUSED
 blocked:human        deferred      REFUSED
 desk                 deferred      REFUSED
 decision-needed      deferred      REFUSED

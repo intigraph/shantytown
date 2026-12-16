@@ -12,11 +12,11 @@ NEW = "7c70c3f8dcd9e8fd27475aa1280fa706fd10e179"   # seeds#468, the merged head
 
 def _pr(head=NEW):
     return {"head": {"sha": head}, "state": "open", "merged": False, "draft": False,
-            "author_association": "OWNER", "labels": [], "user": {"login": "legacy-owner"}}
+            "author_association": "OWNER", "labels": [], "user": {"login": "scbrown"}}
 
 
 def _comment(word, head, at, assoc="OWNER"):
-    return {"user": {"login": "legacy-owner"}, "author_association": assoc, "created_at": at,
+    return {"user": {"login": "scbrown"}, "author_association": assoc, "created_at": at,
             "body": f"{word} at head {head}\n\nnon-author review by eph-review-x\n"}
 
 

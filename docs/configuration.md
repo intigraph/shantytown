@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
+| `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
 | `[keep_current]` | the fetch deadline `st agent cycle` allows for each work tree | [The CLI](cli.md) |
 | `[cycle_advice]` | keep-or-cycle advice at a handoff | the example file, [Cycle advice](cycle-advice.md) |
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
@@ -240,64 +241,9 @@ store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 
-## The operator (`[operator]`)
-
-Set `name` to the operator handle. Omit the display name and label overrides
-to derive them from the handle. ASK and dispatch checks compare operator labels
-case-insensitively. Map previous repository slugs to the configured
-canonical slug in `repository_aliases` to keep CI protection after a transfer.
-
-```toml
-[operator]
-name = "operator"            # lowercase handle
-display_name = "Operator"    # ASK title, defaults to name
-needs_label = "needs-operator"
-decision_label = "decision-operator"
-quipu_repo = "intigraph/quipu"  # CI classifier protection
-desirepath_repo = "intigraph/desire-path"  # doctor install source
-notes_prefix = "operator"    # item-note fields; defaults to name
-repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
-vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namespace spellings
-```
-
-`vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
-Quechua facts may still use. Reads accept them as the canonical namespace
-(`https://w3id.org/intigraph/quechua/ns#`); nothing is written under them and
-stored facts are never rewritten. With none configured, only the canonical
-namespace is read.
-
-The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
-the `directive_label` parameter from the selected root’s operator policy. Reload the stored queries before installing a
-shantytown that passes it.
-
-Two release identities are repository settings, not source:
-`SHANTY_SHARE_REPOSITORY` (environment, default the project's repository) names
-where the repository share is published, and the repository variable
-`HOMEBREW_TAP_REPO` names the tap that `release.yml` notifies (unset: no
-notification; the tap reconciles on its own schedule).
-
-| Derived from `name` | Default |
-|---|---|
-| ASK labels | `needs-operator`, `decision-operator` (plus `blocked:human`, `desk`, `decision-needed`) |
-| Human-blocked labels | `blocked:needs-operator`, `needs-operator-decision` |
-| ASK title prefix (case-insensitive) | `ASK operator` |
-| Directive label and directive IRI prefix | `operator-directive`, `<ontology>operator-directive-` |
-| Ruling line read by the Stop reminder | `[from operator] operator ruling: ...` |
-| Person recorded by `cy record decision --by` | `person-operator` |
-
-`notes_prefix` names the ask provenance fields the gate backstop reads
-(`<prefix>_quote`, `<prefix>_source`, `<prefix>_ask_at`) and its notices
-(`<PREFIX> ASK NOT STARTED ...`). A deployment that already uses other
-spellings sets them here, never in source. Unknown keys are refused.
-
-The unblocked-event consumer checks ASK labels case-insensitively before
-reopening an item. If configuration fails to load, the consumer retries on
-the next pass and auto-merge refuses to arm because it cannot verify the
-protected repository or its aliases. An absent file uses the defaults.
-
 ## Gate backstop recipients (`[escalation]`)
 
-The gate backstop sends stalled-gate notices and an operator ask that has not been
+The gate backstop sends stalled-gate notices and a Steve ask that has not been
 started to the administrator. The administrator is the one crew card whose role
 is `administrator`. On a host whose `[host] name` is set, only that host's cards
 and cards with no host count. If two cards hold the role, the backstop refuses:
@@ -816,7 +762,9 @@ job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
 slugs to configured leads, for example `'{"example/project":"lead"}'`.
 Without a proven recipient the event ledger records `owner UNKNOWN`.
 
-Each event receives at most one keyed notice. A failed delivery is recorded and
+The first successful notice covers both triage and task events for the same
+PR head on the same forge. A new head can trigger another notice. Each notice
+is keyed by event ID. A failed delivery is recorded and
 retried once on the next drain. Notices include up to five failing check names,
 the spawn outcome and a short event identifier. If admission succeeded but no job
 name is available yet, the notice says `admitted (name UNKNOWN)`. An unavailable status read says

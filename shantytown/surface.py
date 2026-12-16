@@ -17,7 +17,7 @@ SURFACE: dict[str, tuple[str, ...] | None] = {
     "work": ("item", "recheck", "repool", "defer", "hold-feed", "cost", "dream", "triage", "jobs", "directive", "grant"),
     "agent": ("new", "spawn", "stop", "harness", "account", "cycle", "advise", "input", "ask", "answer",
               "log", "history", "stats", "remote", "memory"),
-    "fleet": ("start", "tend", "roles", "init", "hold", "window", "dashboard",
+    "fleet": ("start", "tend", "roles", "init", "hold", "halt", "window", "dashboard",
               "watch"),
     "repo": ("worktree", "push", "context", "pr"),
     "ops": ("hygiene", "doctor", "provision", "subscribe", "hooks", "help"),

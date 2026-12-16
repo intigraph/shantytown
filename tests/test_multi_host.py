@@ -1,5 +1,5 @@
 """Multi-host st: cards carry a host, sync is host-scoped, delivery routes by host
-(operator 2026-09-16).
+(aegis-5du1bz, Steve 2026-09-16).
 
 What produced this, measured on the second host before it existed: `st fleet roles sync
 --dry-run` there would have minted 13 cards for alpha's ENTIRE crew, demoted the

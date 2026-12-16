@@ -1,6 +1,6 @@
 """tend PERFORMS the cycle for a deep, checkpointed, idle agent (aegis-zl7jwm).
 
-Operator 2026-10-07: "actually cycle agents when context is deep." Each arm below
+Steve 2026-10-07: "actually cycle agents when context is deep." Each arm below
 is one condition the AutoCycler must hold before it requests a cycle. A cycle
 destroys whatever was not saved, so every refusal is pinned as well as the
 acceptance.

@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix='duty-demo-') as directory:
     states = dict(worker='down', lead='live', admin='live')
     panes = SimpleNamespace(owner_state=lambda name: states[name])
     ask = dict(id='decision', title='ASK operator: retained', assignee='worker',
-               status='open', priority=0, labels=['needs-operator'])
+               status='open', priority=0, labels=['needs-stiwi'])
     repairs = {}
     def create(payload, *, target, key):
         repairs.setdefault(key, SimpleNamespace(id='repair-' + str(len(repairs))))

@@ -30,34 +30,34 @@ def done(rc=0, out="", err=""):
 
 def test_a_published_release_is_met():
     body = json.dumps({"tag_name": "v0.15.0", "draft": False, "published_at": "2026-10-21T05:19:26Z"})
-    met, why = resume_kinds.release("legacy-owner/yupana@v0.15.0", run=lambda argv: done(out=body))
+    met, why = resume_kinds.release("scbrown/yupana@v0.15.0", run=lambda argv: done(out=body))
     assert met is True and "published" in why
 
 
 def test_a_draft_release_is_not_met():
     body = json.dumps({"tag_name": "v0.15.0", "draft": True, "published_at": None})
-    met, _ = resume_kinds.release("legacy-owner/yupana@v0.15.0", run=lambda argv: done(out=body))
+    met, _ = resume_kinds.release("scbrown/yupana@v0.15.0", run=lambda argv: done(out=body))
     assert met is False
 
 
 def test_a_missing_release_is_not_met_but_other_failures_are_unknown():
-    missing = resume_kinds.release("legacy-owner/yupana@v9.9.9",
+    missing = resume_kinds.release("scbrown/yupana@v9.9.9",
                                    run=lambda argv: done(1, err="gh: Not Found (HTTP 404)"))
     assert missing[0] is False
-    flaky = resume_kinds.release("legacy-owner/yupana@v0.15.0",
+    flaky = resume_kinds.release("scbrown/yupana@v0.15.0",
                                  run=lambda argv: done(1, err="HTTP 502 Bad Gateway"))
     assert flaky[0] is None, "a failed read must keep the hold, never release it"
-    wrong = resume_kinds.release("legacy-owner/yupana@v0.15.0",
+    wrong = resume_kinds.release("scbrown/yupana@v0.15.0",
                                  run=lambda argv: done(out=json.dumps({"tag_name": "v0.14.0"})))
     assert wrong[0] is None
 
 
 def test_release_reads_only_the_validated_repository_and_tag():
     seen = []
-    resume_kinds.release("legacy-owner/yupana@v0.15.0",
+    resume_kinds.release("scbrown/yupana@v0.15.0",
                          run=lambda argv: seen.append(argv) or done(1, err="HTTP 404"))
-    assert seen == [["gh", "api", "repos/legacy-owner/yupana/releases/tags/v0.15.0"]]
-    for bad in ("yupana@v1", "legacy-owner/yupana", "legacy-owner/yu pana@v1", "a/b@$(x)", "../../x/y@v1"):
+    assert seen == [["gh", "api", "repos/scbrown/yupana/releases/tags/v0.15.0"]]
+    for bad in ("yupana@v1", "scbrown/yupana", "scbrown/yu pana@v1", "a/b@$(x)", "../../x/y@v1"):
         with pytest.raises(ValueError):
             resume_kinds.validate("release", bad)
 
@@ -151,7 +151,7 @@ def row(marker):
 def test_the_sweeper_releases_on_met_and_holds_on_unknown(monkeypatch):
     answers = {"release": (True, "published"), "installed": (None, "not on PATH")}
     monkeypatch.setattr(resume_kinds, "evaluate", lambda kind, arg: answers[kind])
-    met_row, unknown_row = row("release:legacy-owner/yupana@v0.15.0"), row("installed:yupana>0.15.0")
+    met_row, unknown_row = row("release:scbrown/yupana@v0.15.0"), row("installed:yupana>0.15.0")
     by_id = {}
     for r in (met_row, unknown_row):
         [finding] = deferrals.evaluate([r], NOW)
@@ -172,9 +172,9 @@ def world(tmp_path: Path):
 
 def test_defer_accepts_a_release_condition(world):
     d, tracker = world
-    r = d.defer("item-1", "external", "resume_when: release:legacy-owner/yupana@v0.16.0")
-    assert r.condition.endswith("release:legacy-owner/yupana@v0.16.0")
-    assert "resume_when: release:legacy-owner/yupana@v0.16.0" in tracker.get("item-1").notes
+    r = d.defer("item-1", "external", "resume_when: release:scbrown/yupana@v0.16.0")
+    assert r.condition.endswith("release:scbrown/yupana@v0.16.0")
+    assert "resume_when: release:scbrown/yupana@v0.16.0" in tracker.get("item-1").notes
 
 
 def test_defer_refuses_a_malformed_version_condition_without_writing(world):

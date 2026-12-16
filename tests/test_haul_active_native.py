@@ -160,7 +160,7 @@ def test_native_legacy_marker_retains_explicit_fallback(native):
 def test_native_technical_blocker_controls_active_haul(native, state, visible):
     load, tracker, _ = native
     load("dependency", owner='"other"', status=state)
-    load("waiting", extra=f'<{N}item/waiting> <https://w3id.org/intigraph/quechua/ns#blockedOn> <{N}item/dependency> .')
+    load("waiting", extra=f'<{N}item/waiting> <https://scbrown.github.io/quechua/ns#blockedOn> <{N}item/dependency> .')
     rows = tracker().haul_active_rows("tim").exact()
     assert ("waiting" in {row["id"] for row in rows}) is visible
 

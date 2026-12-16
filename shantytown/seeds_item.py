@@ -14,11 +14,11 @@ from urllib.parse import quote, unquote
 from . import query_terms
 from .beads import _is_placeholder_dep
 from .protocols import WorkItem, blocker_kind, rank_order
-from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, blocked_on, _iri, typed_cells_query as _query
+from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, _iri, typed_cells_query as _query
 
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 LABEL = "http://www.w3.org/2000/01/rdf-schema#label"
-BLOCKS = BLOCKED_ON[0]  # canonical internal read slot; configured legacy spellings fold onto it
+BLOCKS = BLOCKED_ON[0]  # stable internal read slot; both wire spellings are accepted
 EDGES = (BLOCKS, SCHEMA + "isPartOf", "http://purl.org/dc/terms/relation",
          "http://www.w3.org/ns/prov#wasDerivedFrom")
 FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
@@ -33,12 +33,8 @@ FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
           SEEDS + "ontology/rank", SEEDS + "ontology/lane", *EDGES)
 TARGET_FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
                  SEEDS + "ontology/status")
-def wire_fields():
-    return (*FIELDS, *blocked_on()[1:])
-
-
-def wire_edges():
-    return (*EDGES, *blocked_on()[1:])
+WIRE_FIELDS = (*FIELDS, BLOCKED_ON[1])
+WIRE_EDGES = (*EDGES, BLOCKED_ON[1])
 CAP = 10000
 XSD = "http://www.w3.org/2001/XMLSchema#"
 
@@ -86,14 +82,14 @@ UNREPORTED = "unreported"
 
 def _value(row):
     predicate, value, kind = row["p"], row["o"], row["kind"]
-    if predicate not in wire_fields():
+    if predicate not in WIRE_FIELDS:
         raise ValueError("unexpected item predicate")
     if predicate == SEEDS + "ontology/lane":
         return value if kind == XSD + "string" and value in (
             'now', 'next', 'later', 'triage', 'icebox') else None
     if kind == UNREPORTED:
         raise ValueError(f"item field {predicate} has a type the store did not report")
-    if predicate == TYPE or predicate in wire_edges() or predicate == SEEDS + "ontology/unblocks":
+    if predicate == TYPE or predicate in WIRE_EDGES or predicate == SEEDS + "ontology/unblocks":
         if kind != "iri":
             raise ValueError("item reference is not an IRI")
     elif predicate == SEEDS + "ontology/expiresAt":
@@ -161,7 +157,7 @@ def _subject_facts(rows, graphs, subject):
             raise ValueError("item field scope unreadable")
         if row["s"] == subject:
             facts = found.setdefault(row["graph"], {})
-            predicate = BLOCKS if row["p"] in blocked_on() else row["p"]
+            predicate = BLOCKS if row["p"] in BLOCKED_ON else row["p"]
             value = _value(row)
             if predicate == SEEDS + "ontology/lane" and value is None:
                 unreadable_lanes.add((row["o"], row["kind"]))
@@ -187,9 +183,9 @@ def _target_id(subject):
 
 
 def _fields_query(graphs, subject):
-    source_fields = " || ".join(f"?p = {_iri(p)}" for p in wire_fields())
+    source_fields = " || ".join(f"?p = {_iri(p)}" for p in WIRE_FIELDS)
     target_fields = " || ".join(f"?p = {_iri(p)}" for p in TARGET_FIELDS)
-    edges = " || ".join(f"?edge = {_iri(p)}" for p in wire_edges())
+    edges = " || ".join(f"?edge = {_iri(p)}" for p in WIRE_EDGES)
     branches = []
     for graph in graphs:
         branches.append(

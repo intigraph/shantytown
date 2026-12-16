@@ -318,21 +318,12 @@ def verify_public_names(export):
     return len(subjects)
 
 
-def _share_repository():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "share_publisher", Path(__file__).with_name("publish_repository_share.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.share_repository()
-
-
 def build(revision, source, tooling, binary, bobbin, output):
-    repository = _share_repository()
+    repository = "scbrown/shantytown"
     source, tooling, output = map(Path, (source, tooling, output))
     if output.exists():
         raise ValueError("repository share output already exists")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[a-z][a-z0-9-]*", repository):
+    if not re.fullmatch(r"scbrown/[a-z][a-z0-9-]*", repository):
         raise ValueError("invalid repository identity")
     slug = repository.split("/")[1]
     if (

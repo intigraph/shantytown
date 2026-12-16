@@ -1,6 +1,6 @@
 """shuttle_runs — watch shuttle workflow runs in quipu's windowed graphs.
 
-The consumer half of the shuttle contract (intigraph/shuttle). Shuttle exports
+The consumer half of the shuttle contract (scbrown/shuttle). Shuttle exports
 signed, append-only runs into time-windowed OPERATIONAL graphs and maintains
 `urn:shuttle:dataset:open` — the dataset of not-yet-frozen windows. This
 module polls those runs the same way `quipu_events` polls transactions:

@@ -93,11 +93,10 @@ def test_readme_whole_surface_block_lists_exactly_the_wired_commands():
     if "← the anchor" not in README.read_text():
         # The short stack README routes the complete reference to the book.
         # Its surface is still checked in the next test, against the same parser.
-        # The book is served from the organization the repository moved to; an
-        # earlier Pages address returns 404, so every github.io link must use it.
-        text = README.read_text()
-        assert "[full CLI reference](https://intigraph.github.io/shantytown/cli.html)" in text
-        assert set(re.findall(r"https://([a-z0-9-]+)\.github\.io/", text)) == {"intigraph"}
+        # The book is served from the organization the repository moved to; the
+        # old scbrown.github.io address returns 404 and must not come back.
+        assert "[full CLI reference](https://intigraph.github.io/shantytown/cli.html)" in README.read_text()
+        assert "scbrown.github.io" not in README.read_text()
         return
     listed = _surface_in_block(README.read_text(), "← the anchor")
     assert listed == _surface(), (
@@ -243,7 +242,7 @@ def test_cli_md_stated_count_matches_the_wired_count():
              21: "Twenty-one", 22: "Twenty-two",
              23: "Twenty-three", 24: "Twenty-four", 25: "Twenty-five",
              26: "Twenty-six", 27: "Twenty-seven", 28: "Twenty-eight",
-             29: "Twenty-nine", 30: "Thirty", 31: "Thirty-one", 32: "Thirty-two", 33: "Thirty-three", 34: "Thirty-four", 35: "Thirty-five", 36: "Thirty-six", 37: "Thirty-seven", 38: "Thirty-eight", 39: "Thirty-nine", 40: "Forty", 41: "Forty-one", 42: "Forty-two", 43: "Forty-three", 44: "Forty-four", 45: "Forty-five", 46: "Forty-six", 47: "Forty-seven", 48: "Forty-eight", 49: "Forty-nine", 50: "Fifty", 51: "Fifty-one", 52: "Fifty-two"}
+             29: "Twenty-nine", 30: "Thirty", 31: "Thirty-one", 32: "Thirty-two", 33: "Thirty-three", 34: "Thirty-four", 35: "Thirty-five", 36: "Thirty-six", 37: "Thirty-seven", 38: "Thirty-eight", 39: "Thirty-nine", 40: "Forty", 41: "Forty-one", 42: "Forty-two", 43: "Forty-three", 44: "Forty-four", 45: "Forty-five", 46: "Forty-six", 47: "Forty-seven", 48: "Forty-eight", 49: "Forty-nine", 50: "Fifty", 51: "Fifty-one", 52: "Fifty-two", 53: "Fifty-three"}
     n = _leaf_count()
     assert n in words, "add the number word and update docs/cli.md"
     text = CLI_MD.read_text()

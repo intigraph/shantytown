@@ -601,7 +601,7 @@ class TestVerifyAnchor(unittest.TestCase):
 
     def test_an_unreachable_anchor_RAISES_and_does_not_spell_itself_bootstrap(self):
         a = rw.Anchor(repo="shantytown", sha="5a301c7e", reachable=False,
-                   remote="git@github.com:example/shantytown.git")
+                   remote="git@github.com:scbrown/shantytown.git")
         try:
             rw.code_range(a, "deadbeef")
         except rw.UnreachableAnchor as e:

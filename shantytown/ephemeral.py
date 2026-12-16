@@ -1041,8 +1041,8 @@ def checkout_refusal(checkout: str | None, repo: str | None, *, exists: bool,
 
     `canonical(slug)` maps a forge owner/name to the forge's canonical slug,
     or None when it cannot tell (aegis-za4f.16.1). --repo is canonicalized
-    (an old owner/tambo -> intigraph/tambo) but ~/gt/caboodle's origin still says
-    the old owner slug, a redirect to the same repo, and the raw
+    (scbrown/tambo -> intigraph/tambo) but ~/gt/caboodle's origin still says
+    git@github.com:scbrown/tambo.git, a redirect to the same repo, and the raw
     comparison refused it. Both sides go through the same mapping, and only
     on a raw mismatch, so a matching checkout never costs a forge call."""
     if not checkout:
@@ -1376,6 +1376,10 @@ def pool_path(root) -> Path:
 
 
 def pool_state(root) -> dict:
+    return _with_halt(root, _pool_file_state(root))
+
+
+def _pool_file_state(root) -> dict:
     out = {"size": None, "paused": False, "draining": False}
     try:
         raw = json.loads(pool_path(root).read_text())
@@ -1391,9 +1395,17 @@ def pool_state(root) -> dict:
     return out
 
 
+def _with_halt(root, out: dict) -> dict:
+    from . import halt
+    rec = halt.active(root)
+    if rec is not None:
+        out["halted"] = rec.get("reason") or "fleet halted"
+    return out
+
+
 def set_pool(root, *, actor: str | None, now: float, **changes) -> dict:
     """Caller holds lock(). `size=None` returns the pool to the config's cap."""
-    state = {**pool_state(root), **changes}
+    state = {**_pool_file_state(root), **changes}
     if "size" in changes:
         state.update(size_by=actor or "operator", size_at=now)
     if "paused" in changes or "draining" in changes:
@@ -1417,6 +1429,10 @@ def pooled(policy, pool: dict):
 
 def pool_refusal(pool: dict) -> str:
     who = f" by {pool.get('by', 'operator')}"
+    if pool.get("halted"):
+        # aegis-c3wr: the halt outranks pause and drain; it lifts on its own.
+        return (f"ephemeral pool is held by the fleet halt ({pool['halted']}): "
+                "nothing launches until the halt lifts (`st fleet halt --status`)")
     if pool.get("draining"):
         return (f"ephemeral pool is draining{who}: no new work admitted, live jobs finish; "
                 "`st agent spawn --pool resume` reopens it")

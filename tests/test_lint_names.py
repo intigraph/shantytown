@@ -119,13 +119,3 @@ def test_baseline_preserves_unconfigured_skip(repo):
     result = run(repo, ST_NAME_LINT_BASELINE='5')
     assert result.returncode == 0
     assert 'SKIP:' in result.stdout
-
-
-@pytest.mark.parametrize('folder', ['shantytown', 'tests'])
-def test_strict_source_rejects_planted_name_below_baseline(repo, folder):
-    (repo / folder).mkdir()
-    settings = dict(ST_NAME_DENYLIST=r'\bexampleuser\b', ST_NAME_LINT_BASELINE='10')
-    track(repo, 'history.md', 'exampleuser')
-    assert run(repo, '--strict-source', **settings).returncode == 0
-    track(repo, f'{folder}/example.py', 'label = "needs-ExampleUser"')
-    assert run(repo, '--strict-source', **settings).returncode == 1

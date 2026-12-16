@@ -91,7 +91,7 @@ now records them itself:
   `docs/knowledge/operator-message.w3id-proposal.ttl` was submitted as Quipu
   proposal **79** (pending review); exact proposal bytes were read back. This
   does not load the profile or authorize a namespace switch.
-- External producer audit: `<deployment-repo>:scripts/gh-ci-watch.sh` delegates durable
+- External producer audit: `stiwi/aegis:scripts/gh-ci-watch.sh` delegates durable
   delivery to `scripts/ci-inbox-outbox.py`; `scripts/cve-review/tick.py:deliver`
   also uses `st inbox -d`. Neither requires direct pane injection. The CVE
   subprocess currently inherits sender identity. Its producer-side follow-up
@@ -323,7 +323,7 @@ So there is an `Inbox` protocol (`shantytown/inbox.py`) with three methods and t
 Selected by the **same `--backend` switch as the tracker** — one switch, or you send on one backend
 and read on another. `files` gives a store beside `events/` (structurally off the plate: no plate
 reader globs that directory). `beads` maps a message onto a real bead — `inbox: <body>`, assigned to
-the recipient, labelled `inbox`, closed when read — which is the operator's ask verbatim: *"an inbox concept
+the recipient, labelled `inbox`, closed when read — which is Stiwi's ask verbatim: *"an inbox concept
 we can map to beads or other ticket modules."* On that backend the exclusion cannot be structural, so
 `inbox.is_message()` is the one predicate both plate readers use, and it excludes the legacy `mail:`
 prefix too — those items are open and assigned on the live store right now.
@@ -421,7 +421,7 @@ not false. The separate semantic report schema cannot authorize a live rank arm.
 
 Deterministic bands use proven open blockers, not a stored blocked/deferred
 status or a `blocked:*` claim. Positive open blockers, explicit
-`blocked:human`/`desk`/`needs-operator`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
+`blocked:human`/`desk`/`needs-stiwi`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
 with positive blockers it stays blocked.
 With proven zero blockers, other blocked labels produce a visible stale-gate
 flag. An open or deferred P0 behind a proven stale gate is immediate.

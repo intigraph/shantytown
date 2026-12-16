@@ -12,7 +12,6 @@ import json
 import re
 
 from .board_triage import TriageError, verdict
-from . import operator_policy
 from .priority_advisory import priority
 
 KINDS = frozenset({'merge-pr', 'automation', 'personal-need', 'dependency', 'visible-hold'})
@@ -132,14 +131,13 @@ def _fact_band(row, item, rows, proposals, by_id, now):
     count = _open_blocker_count(row, by_id)
     item['open_blocker_count'] = count
     stale = sorted(label for label in labels
-                   if label.startswith('blocked:') and label not in {'blocked:human', operator_policy.current().blocked_label}) if count == 0 else []
+                   if label.startswith('blocked:') and label not in {'blocked:human', 'blocked:needs-stiwi'}) if count == 0 else []
     item['stale_gate'] = bool(stale)
     item['stale_gate_labels'] = stale
     if stale:
         item['citations'].append(dict(rule='stale-gate',
             fact='labels ' + ', '.join(stale) + '; measured zero open blockers; no hold released'))
-    operator = operator_policy.current()
-    human = labels.intersection({'blocked:human', operator.blocked_label, 'desk', operator.needs_label})
+    human = labels.intersection({'blocked:human', 'blocked:needs-stiwi', 'desk', 'needs-stiwi'})
     due = timestamp(row.get('due_at'))
     if human:
         band, basis = 'blocked', 'explicit human/desk gate'
