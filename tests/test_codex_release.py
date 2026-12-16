@@ -353,3 +353,16 @@ def test_upgrade_refuses_a_ram_backed_standalone_source(tmp_path, monkeypatch):
         release.upgrade_daemon(standalone, durable)
     assert os.readlink(durable / "current") == "releases/0.161.0-x"
     assert not (durable / "releases" / "0.177.3-x").exists()
+
+
+def test_upgrade_refuses_a_standalone_release_owned_by_another_user(tmp_path, monkeypatch):
+    standalone, durable = _packages(tmp_path)
+    source = _release(standalone, "0.177.3-x", b"new")
+    _select(standalone, source.name)
+    other_uid = source.stat().st_uid + 1
+    monkeypatch.setattr(release.os, "getuid", lambda: other_uid)
+
+    with pytest.raises(RuntimeError, match="user-owned directory"):
+        release.upgrade_daemon(standalone, durable)
+    assert os.readlink(durable / "current") == "releases/0.161.0-x"
+    assert not (durable / "releases" / source.name).exists()
