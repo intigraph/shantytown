@@ -20,18 +20,12 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable
 
 from . import ephemeral as eph
 
 #: Cap eligible candidates only after ranking the complete ready snapshot.
 PICK_LIMIT = 50
 REQUESTER = "pool"
-HARNESS_PRIMARY = "claude"
-HARNESS_FALLBACK = "codex"
-#: Priorities the fallback harness takes when the primary is refused.
-FALLBACK_PRIORITIES = (0, 1)
-
 #: Tier order. Directive-linked work first, then the focus epics, then lanes.
 #: Unlaned work sits after Next and before Later, as the crew refill serves it.
 TIERS = ("directive", "focus", "now", "next", "unlaned", "later")
@@ -192,19 +186,22 @@ def skipped(items, state: State) -> dict:
     return counts
 
 
-def harness_for(pick, admits: Callable[[str], bool], refused: set) -> str | None:
-    """Claude while its governor admits; Codex for P0/P1 when it admits.
-
-    A refusal ends this fill for that harness: `refused` remembers it so the
-    governor is asked once per harness per fill, never per item."""
-    for harness, allowed in ((HARNESS_PRIMARY, True),
-                             (HARNESS_FALLBACK, pick["priority"] in FALLBACK_PRIORITIES)):
-        if not allowed or harness in refused:
+def admitted_harnesses(admits):
+    admitted = set()
+    for harness in eph.BALANCE_HARNESSES:
+        try:
+            if admits(harness):
+                admitted.add(harness)
+        except Exception:  # UNKNOWN admission closes this lane for the fill.
             continue
-        if admits(harness):
-            return harness
-        refused.add(harness)
-    return None
+    return admitted
+
+
+def harness_for(policy, room, admitted, balance, default):
+    eligible = {h for h in admitted if room[h] > 0}
+    if not eligible:
+        return None
+    return eph.balanced_harness(policy, default, room, eligible, balance)
 
 
 @dataclass
@@ -398,7 +395,7 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
                  blocked_reports=blocked)
 
 
-def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozenset(),
+def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), forgejo=frozenset(),
          forge_token=False, disk_hold=lambda: "",
          source="event", now=None, comment=None, log=print) -> Fill:
     """Queue task tickets for ranked ready work into the pool's free slots.
@@ -436,37 +433,26 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
     result.skipped = skipped(rows, state)
     # Governor probes inspect registry and panes; never hold up queue writers
     # while those external reads run. The drain rechecks admission at launch.
-    admission = {}
-    if picks:
-        for harness in (HARNESS_PRIMARY, HARNESS_FALLBACK):
-            try:
-                admission[harness] = bool(admits(harness))
-            except Exception:
-                admission[harness] = False
-    refused: set = set()
+    admitted = admitted_harnesses(admits) if picks else set()
+    # A job profile may require a remote read. Resolve it once per fill.
+    default = eph.harness_for(eph.Request("task", picks[0]["item"]), policy) if admitted else None
+    refused = set()
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
         # read of the live jobs and the queue; the loop counts its own adds.
         live_now, queued_now = eph.live(root), eph.tickets(root)
         room = free_slots(root, policy, live_now, queued_now)
         taken = ({r.get("item") for r in live_now} | {t.get("item") for t in queued_now}) - {None}
-        used = {h: sum(1 for r in [*live_now, *queued_now] if r.get("harness") == h)
-                for h in (HARNESS_PRIMARY, HARNESS_FALLBACK)}
-
-        def admitted(harness):
-            # A harness at its own cap is as closed as a governor refusal.
-            return (eph.harness_cap(policy, harness) - used[harness] > 0
-                    and admission.get(harness, False))
+        rooms = eph.harness_rooms(policy, live_now, queued_now)
         for pick in picks:
             if room <= 0:
                 break
             if pick["item"] in taken:
                 continue
-            harness = harness_for(pick, admitted, refused)
+            harness = harness_for(policy, rooms, admitted, balance, default)
             if harness is None:
-                if {HARNESS_PRIMARY, HARNESS_FALLBACK} <= refused:
-                    break
-                continue
+                refused.update(eph.BALANCE_HARNESSES)
+                break
             req = eph.Request(job="task", item=pick["item"], repo=pick["repo"], harness=harness,
                               forge="forgejo" if pick["repo"] in forgejo else "github")
             ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],
@@ -474,7 +460,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, focus=(), forgejo=frozen
             ticket["recruit"] = {"source": source, "tier": pick["tier"]}
             eph.enqueue(root, ticket)
             taken.add(pick["item"])
-            used[harness] += 1
+            rooms[harness] -= 1
             result.queued.append(ticket)
             room -= 1
     if refused and not result.queued:
@@ -542,7 +528,7 @@ def ready_work_check(ev: dict, rows, state: State, stopped_crew) -> tuple[str, s
 READY_WORK_SOURCE = "chaski:ready-work"
 
 
-def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset(),
+def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, forgejo=frozenset(),
                        now=None) -> tuple[dict | None, str]:
     """Queue ONE task ticket for a ready-work event that passed ready_work_check.
 
@@ -559,12 +545,8 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
     pick = {"item": ev["item"], "repo": repo, "priority": priority(row)}
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
-    admission = {}
-    for harness in (HARNESS_PRIMARY, HARNESS_FALLBACK):
-        try:
-            admission[harness] = bool(admits(harness))
-        except Exception:  # noqa: BLE001 — unknown admission is a refusal
-            admission[harness] = False
+    admitted = admitted_harnesses(admits)
+    default = eph.harness_for(eph.Request("task", ev["item"]), policy) if admitted else None
     with eph.lock(root):
         live_now, queued_now = eph.live(root), eph.tickets(root)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
@@ -573,13 +555,10 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, forgejo=frozenset
             return None, "claimed"
         if free_slots(root, policy, live_now, queued_now) <= 0:
             return None, "pool full"
-        used = {h: sum(1 for r in [*live_now, *queued_now] if r.get("harness") == h)
-                for h in (HARNESS_PRIMARY, HARNESS_FALLBACK)}
-        refused: set = set()
-        harness = harness_for(pick, lambda h: (eph.harness_cap(policy, h) - used[h] > 0
-                                               and admission.get(h, False)), refused)
+        rooms = eph.harness_rooms(policy, live_now, queued_now)
+        harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
-            return None, "governor or harness cap refused " + (", ".join(sorted(refused)) or "every harness")
+            return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
         req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,
                           forge="forgejo" if repo in forgejo else "github")
         ticket = eph.ticket_for(req, harness=harness, priority=pick["priority"],

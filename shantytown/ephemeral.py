@@ -627,13 +627,47 @@ def foreign_forge_line(job: str, repo: str, forge: str, pr: int | None = None,
             f"(st go <item> <agent>) instead")
 
 
-def harness_for(req: Request, policy, *, profile=None) -> str:
+BALANCE_HARNESSES = ("claude", "codex")
+
+
+def harness_rooms(policy, live, queued):
+    """Count tickets as reservations so a burst cannot all pick the same slot."""
+    room = {h: harness_cap(policy, h) for h in BALANCE_HARNESSES}
+    for record in (*live, *queued):
+        harness = record.get("harness")
+        if harness in room:
+            room[harness] -= 1
+    return room
+
+
+def harness_profile(job):
     try:
-        profile = profile or job_profiles.resolve(req.job)
+        return job_profiles.resolve(job)
     except job_profiles.ProfileUnavailable as error:
         raise Refused(str(error)) from error
-    return req.harness or (getattr(policy, "harness_by_job", {}) or {}).get(
-        req.job, profile["harness"])
+
+
+def harness_for(req: Request, policy, *, profile=None, room=None, balance=None,
+                admitted=None) -> str:
+    profile = profile or harness_profile(req.job)
+    default = (getattr(policy, "harness_by_job", {}) or {}).get(req.job, profile["harness"])
+    if req.harness or room is None or default not in BALANCE_HARNESSES:
+        return req.harness or default
+
+    return balanced_harness(policy, default, room, admitted, balance)
+
+
+def balanced_harness(policy, default, room, admitted, balance):
+    # A direct spawn can still queue when full. Keep a positive-cap lane
+    # for that ticket and leave the final refusal to launch admission.
+    enabled = [h for h in BALANCE_HARNESSES if harness_cap(policy, h) > 0]
+    candidates = [h for h in enabled if admitted is None or h in admitted] or enabled
+    available = [h for h in candidates if room[h] > 0] or candidates
+    preferred = balance.prefer if balance is not None and balance.actionable else None
+    if preferred == "base":
+        preferred = "claude"
+    return min(available, default=default, key=lambda h: (
+        h != preferred, -room[h] / harness_cap(policy, h), h != default))
 
 
 def model_for(harness: str, policy) -> str | None:

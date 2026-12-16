@@ -1098,7 +1098,7 @@ def _fleet_balance(a):
     try:
         _cfg, _governors_map = _governors(a)
         fleet = getattr(a, '_account_governor', None)
-        if fleet is None and _cfg.accounts:
+        if fleet is None and (_cfg.accounts or len(_governors_map) > 1):
             from . import fleet_governor as fg
             from .deployment import local_host
             host = local_host(a.root) or 'local'
@@ -2276,7 +2276,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "branch head is failing; the reason is recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
-    sp.add_argument("--harness", default=None, help="claude | codex (default per job; review: codex)")
+    sp.add_argument("--harness", default=None, help="pin a harness (otherwise balance Claude and Codex, breaking ties by job)")
     sp.add_argument("--track", default=None, choices=("ops", "short-term", "roadmap", "backlog"),
                     help="work track for queue shares ([ephemeral.track_shares]; default roadmap)")
     # dest is NOT `repo`: the top-level --repo is the tracker store directory.
@@ -4912,6 +4912,29 @@ def _spawn_administrator(files, cfg) -> tuple[str | None, bool]:
     return None, False
 
 
+def _spawn_balance(a, cfg):
+    """An unpinned spawn can consume only its harness's default account."""
+    balance = _fleet_balance(a)
+    if balance is None or not balance.actionable:
+        return balance
+    account = cfg.accounts.get(balance.prefer)
+    if account is None:
+        return balance
+    return replace(balance, prefer=account.harness) if account.default else None
+
+
+def _spawn_admits(a, cfg, admin, job="task"):
+    """Probe lanes outside the ledger lock. The reserved job gets its own final check."""
+    from .protocols import Agent
+
+    def admits(harness):
+        probe = Agent(name=f"eph-{job}-pool", role="worker", roles=("worker", "first"),
+                      harness=harness, host=cfg.host_name, reports_to=admin)
+        return _spawn_governor_refusal(a, probe) == ""
+
+    return admits
+
+
 def _spawn_governor_refusal(a, card) -> str:
     """The usage governor's say, for an ephemeral launch. FAILS CLOSED, unlike a
     crew relaunch: an ephemeral job is optional work, and launching one we
@@ -5863,9 +5886,30 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if unattended and getattr(policy, "jobs", {}).get(req.job) is not None:
             raise eph.Refused("JobSpec tool profiles need a qualified protected-UID projection; "
                               "the operator-staged kit was left unchanged")
+        # Signed requests are rechecked byte-for-byte. Ordinary spawns pin
+        # the selection before UID binding, or at reservation for attended jobs.
+        balance = admitted = None
+        auto = not req.harness and recruitment is None and recruiter_scope is None
+        if auto:
+            from . import recruit
+            profile = eph.harness_profile(req.job)
+            auto = eph.harness_for(req, policy, profile=profile) in eph.BALANCE_HARNESSES
+            if auto:
+                balance = _spawn_balance(a, cfg)
+                admitted = recruit.admitted_harnesses(_spawn_admits(a, cfg, admin, req.job))
+
+        def routed(request):
+            rooms = eph.harness_rooms(policy, eph.live(a.root), eph.tickets(a.root))
+            harness = eph.harness_for(request, policy, profile=profile, room=rooms,
+                                      admitted=admitted, balance=balance)
+            return replace(request, harness=harness)
+
         if unattended:
             if not policy.require_verified_identity:
                 raise eph.Refused("unattended jobs require verified protected UID identity")
+            if auto:
+                with eph.lock(a.root):
+                    req = routed(req)
             from . import job_launch
             from .actor_identity import IdentityError
             try:
@@ -5996,6 +6040,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
+            if auto and not unattended:
+                req = routed(req)
             try:
                 rec = eph.plan(req, root=a.root, policy=policy, actor=actor,
                                administrator=admin, host=cfg.host_name, now=time.time(),
@@ -7143,7 +7189,6 @@ def _drain_ready_context(a, ctx: dict) -> dict:
     if "rows" in ctx or "error" in ctx:
         return ctx
     from . import feed_check, recruit as recruit_mod
-    from .protocols import Agent
     try:
         cfg, error = config.load_or_default(Path(a.root))
         if error:
@@ -7174,21 +7219,14 @@ def _drain_ready_context(a, ctx: dict) -> dict:
         if not admin:
             raise RuntimeError("no administrator card on this host; a recruit could never launch")
 
-        def admits(harness):
-            probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
-                          roles=("worker", "first"), harness=harness, host=cfg.host_name,
-                          reports_to=admin)
-            try:
-                return _spawn_governor_refusal(a, probe) == ""
-            except Exception:  # noqa: BLE001 — unknown admission is a refusal
-                return False
+        admits = _spawn_admits(a, cfg, admin)
 
         def disk_hold():
             from . import disk as disk_mod
             return disk_mod.read(policy, a.root).refusal()
 
         ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
-                   admits=admits, forgejo=forgejo, disk_hold=disk_hold)
+                   admits=admits, balance=_spawn_balance(a, cfg), forgejo=forgejo, disk_hold=disk_hold)
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
     return ctx
@@ -7233,7 +7271,8 @@ def _drain_ready_work(a, pe, ev, refused, counts, ctx) -> bool:
         print(f"  would queue {label} ({recruit_mod.repo_of(row)})  ({reason})")
         return True
     ticket, why = recruit_mod.enqueue_ready_work(a.root, ctx["policy"], ev, row,
-                                                 admits=ctx["admits"], forgejo=ctx["forgejo"])
+                                                 admits=ctx["admits"], balance=ctx.get("balance"),
+                                                 forgejo=ctx["forgejo"])
     if ticket is None:
         _drain_event_pending(a, pe, ev, label, refused, counts, why)
         return False
@@ -7556,7 +7595,6 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     tickets; when any were queued this kicks the drain that launches them."""
     from . import ephemeral as eph
     from . import recruit as recruit_mod
-    from .protocols import Agent
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot recruit into the pool")
     if not policy.recruit:
@@ -7572,14 +7610,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
         from . import feed_check
         return feed_check.backend_adapter(a.root, None).recruitment_ready().exact()
 
-    def admits(harness):
-        probe = Agent(name=f"eph-task-{recruit_mod.REQUESTER}", role="worker",
-                      roles=("worker", "first"), harness=harness, host=cfg.host_name,
-                      reports_to=admin)
-        try:
-            return _spawn_governor_refusal(a, probe) == ""
-        except Exception:  # noqa: BLE001 — unknown admission is a refusal
-            return False
+    admits = _spawn_admits(a, cfg, admin)
 
     forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
                         if forge == "forgejo")
@@ -7600,6 +7631,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
                  or getattr(policy, "forge_token_ref", None))
     result = recruit_mod.fill(
         a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
+        balance=_spawn_balance(a, cfg),
         focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=token,
         disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),
         log=lambda line: print(f"  {line}", file=sys.stderr))
