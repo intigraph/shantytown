@@ -445,7 +445,7 @@ def landed_result(root, item: str, now: float) -> dict | None:
     measured and rejected: a commit on the default branch naming the item was
     followed by real work in 71 of 82 runs, and a merged PR from an earlier job
     on the item in about 16 of 20 (multi-slice items). Refusing on those would
-    hold legitimate follow-up work, so they are not evidence here."""
+    hold legitimate follow-up work. Resolved PRs have a separate launch guard."""
     best = None
     for rec in records(root, include_archive=True,
                        where=lambda row: row.get("job") == "task" and row.get("item") == item):

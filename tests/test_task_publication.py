@@ -834,6 +834,58 @@ def _linked_item(monkeypatch, info, reads, link='Watch main only. Earlier work: 
     monkeypatch.setattr(cli, '_gh_json', gh)
 
 
+@pytest.mark.parametrize("case", ["merged", "comment", "review", "signed", "explicit"])
+def test_task_refuses_landed_or_approved_pr(store, repair, monkeypatch, capsys, case):
+    from shantytown import cli
+    from test_ephemeral import _st
+    root, _, launched = store
+    info = repair[2]
+    head = info['head']['sha']
+    assert git('-C', cli._resolve_repo('o/n'), 'fetch', repair[5], head).returncode == 0
+    _linked_item(monkeypatch, info, [], link='Earlier work: o/n#7')
+    if case == 'merged':
+        info.update(state='closed', merged=True)
+    if case == 'signed':
+        info['node_id'] = 'node'
+        monkeypatch.setattr(cli, '_spawn_verdict_approval',
+                            lambda a, repo, pr, node, sha: {'approved': sha == head})
+    read = cli._gh_json
+
+    def gh(path):
+        if '/comments?' in path:
+            return [dict(author_association='MEMBER', body=f'APPROVE at head {head}')] if case == 'comment' else []
+        if '/reviews?' in path:
+            return [dict(user=dict(login='reviewer'), state='APPROVED', commit_id=head)] if case in ('review', 'explicit') else []
+        return read(path)
+
+    monkeypatch.setattr(cli, '_gh_json', gh)
+    args = ['--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1']
+    if case == 'explicit':
+        args.extend(['--pr', '7'])
+    assert _st(root, *args) == cli.REFUSED
+    err = capsys.readouterr().err
+    assert 'o/n#7' in err and '--despite-landed REASON' in err
+    assert ('already merged' if case == 'merged' else head[:12]) in err
+    assert not launched and not eph.records(root)
+    assert _st(root, *args, '--despite-landed', 'next slice') == cli.OK
+    rec, = eph.records(root)
+    assert rec['preflight_overrides']['landed'] == 'next slice'
+    assert rec.get('pr') == (None if case == 'merged' else 7)
+
+
+def test_task_ignores_stale_or_withdrawn_approvals(repair):
+    from shantytown import cli
+    rec, _, info, *_ = repair
+    head = info['head']['sha']
+    comments = [dict(author_association='MEMBER', body=f'{word} at head {head}')
+                for word in ('APPROVE', 'REQUEST CHANGES')]
+    reviews = [dict(user=dict(login='one'), state='APPROVED', commit_id='a' * 40),
+               dict(user=dict(login='two'), state='APPROVED', commit_id=head),
+               dict(user=dict(login='two'), state='CHANGES_REQUESTED', commit_id=head)]
+    assert not cli._spawn_task_approval(None, rec, info,
+                                        lambda path: comments if '/comments?' in path else reviews)
+
+
 def test_an_adopted_item_pr_is_announced_at_launch(store, repair, monkeypatch, capsys):
     """aegis-prt: the launcher passed no --pr and was never told the job would
     work the item's linked PR; the launch line and the spawned line now say so."""

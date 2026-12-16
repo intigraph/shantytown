@@ -2775,12 +2775,18 @@ nothing. `--despite-landed REASON` overrides; the reason is recorded in the job'
 first line and says whether the commits it cites are ancestors of
 `origin/HEAD` in the shared checkout, or that this is UNKNOWN.
 
-Two weaker signals were measured and are deliberately not refusals. A commit on the
-default branch naming the item was followed by real work in 71 of 82 runs, and a
-merged PR from an earlier job on the item in about 16 of 20, because many items
-land in several slices. The check does not close the item either: a read-only job
-can report `done` on an item whose acceptance must stay open, and the Seeds close
-path verifies its own reason. Closing stays with the lead the refusal names.
+A task also refuses a merged PR found through item links or a resumed
+publication, and an open PR with approval on its current head. The latter
+check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
+comments, verified signed approvals and native reviews. An old head's approval
+does not count. Unreadable review history is UNKNOWN. A closed, unmerged PR
+does not hold new work.
+
+Use `--despite-landed REASON` for a follow-up slice. This does not make a
+closed PR writable. Omit `--pr` to start fresh after a merge. The existing
+`--no-pr` mode skips link adoption and resume for main-only work.
+A commit mentioning the item alone does not block launch. The check leaves
+closure to the lead because a single merge may cover only part of the item.
 
 ### Measuring refusal reduction
 
