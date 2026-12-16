@@ -129,7 +129,7 @@ def bounded(value, limit):
 
 def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver,
           retries=True, skip=()):
-    """Run under the PR-event lock. Only the final pass picks up orphan retries."""
+    """Run under the PR-event lock. Only the initial pass picks up orphan retries."""
     ledger = pe._ledger(root)
     notices, outcomes = {}, {}
     for row in ledger:
