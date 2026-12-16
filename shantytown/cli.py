@@ -6435,6 +6435,14 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if end_launch:
             _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
                        detached=False, drain=False)
+        ticket = getattr(a, "_ticket", None)
+        if isinstance(e, eph.NameTaken) and ticket is not None:
+            # The name collided, not the work: dropping here lost a queued
+            # task with only a FAILED event. Keep it queued at its age; the
+            # next launch skips the taken name.
+            with eph.lock(a.root):
+                eph.release(a.root, ticket["id"])
+            a._ticket_kept = str(e)
         print(f"  refused: {e}", file=sys.stderr)
         return REFUSED
 
@@ -7734,6 +7742,10 @@ def _spawn_drain(a, policy) -> int:
             # Kept queued behind a busy merge lane (aegis-1jtb); other tickets
             # may still launch, so the drain continues.
             print(f"  queue: {ticket['id']}: {ns._ticket_lane_wait_reason}; kept queued",
+                  file=sys.stderr)
+            continue
+        if ns is not None and getattr(ns, "_ticket_kept", None):
+            print(f"  queue: {ticket['id']}: {ns._ticket_kept}; kept queued for a fresh name",
                   file=sys.stderr)
             continue
         with eph.lock(a.root):

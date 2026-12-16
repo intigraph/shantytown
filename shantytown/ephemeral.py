@@ -107,6 +107,14 @@ class LaneWait(OverCap):
         self.not_before = not_before
 
 
+class NameTaken(Refused):
+    """The job's name already owns another job's Codex state.
+
+    Refused for this launch, but not for the work: a queued ticket goes back
+    to the queue, and its next launch gets a fresh name because new_name skips
+    a name whose runtime home exists."""
+
+
 # --- naming + the ledger ------------------------------------------------------
 
 def is_ephemeral_name(name: str | None) -> bool:
@@ -129,7 +137,11 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
              *, root=None, names: tuple = ()) -> str:
     """Choose under the spawn lock; the caller writes the ledger before unlocking."""
     if not names:
-        return f"{PREFIX}{job}-{token()}"
+        for _ in range(8):
+            name = f"{PREFIX}{job}-{token()}"
+            if not _runtime_home_taken(name):
+                return name
+        raise Refused(f"no free {job} job name: every candidate has a Codex runtime home")
     if root is None:
         raise ValueError("named allocation requires a ledger root")
     # Even a finished or unreadable receipt reserves its identity until retention
@@ -141,9 +153,27 @@ def new_name(job: str, token: Callable[[], str] = lambda: secrets.token_hex(3),
         for short in names:
             name = f"{PREFIX}{job}-{short}" + (f"-{suffix}" if suffix > 1 else "")
             # A requeued attempt can still own a mini journal awaiting recovery.
-            if name not in used and not (Path(root) / "minis" / name).exists():
+            if (name not in used and not (Path(root) / "minis" / name).exists()
+                    and not _runtime_home_taken(name)):
                 return name
         suffix += 1
+
+
+def _runtime_home_taken(name: str) -> bool:
+    """A Codex daemon home already exists for `name`.
+
+    The home lives under the per-user runtime directory, keyed by job name
+    only, while the ledger is per root: a second root with the same name list,
+    or a launch whose receipt was later removed, leaves a home with another
+    job's rules in it. Reusing that name refused the new launch with "already
+    exists with other rules" and the drain dropped its ticket. Such a name
+    stays retired while its home exists, which also keeps the file as evidence.
+    """
+    from .codex_daemon import runtime_home
+    try:
+        return os.path.lexists(runtime_home(name))
+    except ValueError:
+        return False
 
 
 def ledger_dir(root) -> Path:
@@ -1717,7 +1747,7 @@ def write_codex_job_rules(rec: dict, home: Path, *, unattended: bool) -> Path | 
     if path.exists():
         if path.read_text() == body:
             return path
-        raise Refused(f"{path} already exists with other rules; not widening a job's permissions")
+        raise NameTaken(f"{path} already exists with other rules; not widening a job's permissions")
     rules.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as fh:
