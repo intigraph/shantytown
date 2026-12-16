@@ -462,13 +462,48 @@ def test_st_repo_pr_records_authored_by_agent_for_chaski(q):
     assert gv.author_agent(q, NODE, graph=GRAPH) is None     # two authors: none (fail closed)
 
 
-def test_authorship_is_off_by_default_and_needs_an_agent(q):
+def test_authorship_is_off_by_default_and_needs_an_agent(q, tmp_path, capsys):
     assert pr_preflight.record_authorship({"created": "u", "node_id": NODE}, actor="lex",
-                                          quipu=q, policy=config.Ephemeral()) == ""
+                                          quipu=q, root=tmp_path) == (
+        f"authorship off: no verdict_graph configured at {tmp_path}")
+    assert capsys.readouterr().err == ""
     assert "no agent identity" in pr_preflight.record_authorship(
         {"created": "u", "node_id": NODE}, actor="", quipu=q,
         policy=config.Ephemeral(verdict_graph=GRAPH))
     assert q.knots == []
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing", "create result missing node_id"),
+    ("write", "write failed (HTTPError): HTTP 403"),
+    ("empty", "read-back expected eph-task-example, got no unique author"),
+    ("different", "read-back expected eph-task-example, got other"),
+    ("read", "read-back failed (HTTPError): HTTP 403"),
+    ("success", None),
+])
+def test_ephemeral_authorship_verifies_runtime_graph(q, tmp_path, monkeypatch, capsys, fault, reason):
+    actor = "eph-task-example"
+    monkeypatch.setenv("SHANTY_AGENT", actor)
+    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path))
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\nverdict_graph = "{GRAPH}"\n')
+
+    def unavailable(*args, **kwargs):
+        from urllib.error import HTTPError
+        cause = HTTPError("https://example.org/?token=SENTINEL", 403, "private SENTINEL", {}, None)
+        raise gv.VerdictError("response SENTINEL") from cause
+
+    if fault in ("write", "read"):
+        monkeypatch.setattr(q, "knot" if fault == "write" else "query", unavailable)
+    if fault in ("empty", "different"):
+        monkeypatch.setattr(gv, "author_agent", lambda *a, **kw: None if fault == "empty" else "other")
+    result = {"number": 7, "node_id": None if fault == "missing" else NODE}
+    note = pr_preflight.record_authorship(result, root=".", repo="owner/repo", actor=actor, quipu=q)
+    if reason:
+        assert note == f"NOT recorded: {reason}"
+        assert capsys.readouterr().err == f"ERROR authorship NOT recorded for owner/repo#7: {reason}\n"
+    else:
+        assert note == f"recorded {gv.pr_iri(NODE)} authoredByAgent {actor}"
+        assert capsys.readouterr().err == ""
 
 
 def test_config_reads_and_refuses_the_verdict_keys(tmp_path):

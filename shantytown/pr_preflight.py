@@ -835,35 +835,71 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             "node_id": result.get("node_id") if isinstance(result.get("node_id"), str) else None}
 
 
-def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None):
-    """aegis-c01c.7: `<PR> aegis:authoredByAgent "<agent>"` in Quipu right after a
-    crew PR is created, so chaski and the guarded merge can tell the author
-    agent from a reviewer when every PR comes from one forge account.
+def authorship_error(stage, error):
+    """Quipu wraps transport failures and may echo private response bodies."""
+    cause = error.__cause__ or error
+    if isinstance(cause, urllib.error.HTTPError) and isinstance(cause.code, int):
+        detail = f"HTTP {cause.code}"
+    elif isinstance(cause, TimeoutError):
+        detail = "request timed out"
+    elif isinstance(cause, (ConnectionError, urllib.error.URLError)):
+        detail = "connection failed"
+    elif isinstance(cause, OSError):
+        detail = "I/O error"
+    else:
+        detail = "check the verdict graph and service configuration"
+    return f"{stage} failed ({type(cause).__name__}): {detail}"
 
-    Best-effort and never fatal: the PR exists either way. Without the fact a
-    verdict's own authorAgent is the only source, and an unknown author agent
-    approves nothing (fail closed). Off unless [ephemeral] verdict_graph is set.
-    Returns a one-line note, or "" when off."""
+
+def authorship_failure(repo, number, why, *, loud):
+    reason = " ".join(str(why).split())[:500]
+    if loud:
+        print(f"ERROR authorship NOT recorded for {repo}#{number}: {reason}", file=sys.stderr)
+    return f"NOT recorded: {reason}"
+
+
+def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None, repo=None, loud=False):
+    """Verify the same author fact the merge gate reads. The PR already exists."""
     from . import gate_verdict as gv
-    if policy is None:
-        from . import config
-        cfg, _err = config.load_or_default(Path(root or os.environ.get("SHANTY_ROOT") or "."))
-        policy = cfg.ephemeral
-    if not policy.verdict_graph or not result.get("node_id"):
-        return ""
-    if actor is None:
-        from .actor_identity import authenticated_actor
-        actor = authenticated_actor() or os.environ.get("SHANTY_AGENT") or ""
-    if not actor:
-        return "authorship NOT recorded: no agent identity (a human-opened PR has no author agent)"
+
+    def failure(why):
+        return authorship_failure(repo or result.get("repo", "?"), result.get("number", "?"),
+                                  why, loud=loud or os.environ.get("SHANTY_AGENT", "").startswith("eph-"))
+
+    stage = "config load"
     try:
+        if not root or Path(root) == Path("."):
+            root = os.environ.get("SHANTY_ROOT") or "."
+        root = Path(root).absolute()
+        if policy is None:
+            from . import config
+            cfg, error = config.load_or_default(root)
+            if error and not cfg.ephemeral.verdict_graph:
+                return failure(f"config load failed at {root}: check configuration")
+            policy = cfg.ephemeral
+        graph = policy.verdict_graph
+        if not graph:
+            return f"authorship off: no verdict_graph configured at {root}"
+        node = result.get("node_id")
+        if not node:
+            return failure("create result missing node_id")
+        stage = "agent identity"
+        if actor is None:
+            from .actor_identity import authenticated_actor
+            actor = authenticated_actor() or os.environ.get("SHANTY_AGENT") or ""
+        if not actor:
+            return failure("no agent identity (a human-opened PR has no author agent)")
+        stage = "write"
         if quipu is None:
             from .quipu import resolve_server
             quipu = gv.Quipu(resolve_server(None, root))
-        iri = gv.write_authorship(quipu=quipu, graph=policy.verdict_graph,
-                                  node_id=result["node_id"], agent=actor)
-    except gv.VerdictError as exc:
-        return f"authorship NOT recorded: {exc}"
+        iri = gv.write_authorship(quipu=quipu, graph=graph, node_id=node, agent=actor)
+        stage = "read-back"
+        actual = gv.author_agent(quipu, node, graph=graph)
+        if actual != actor:
+            return failure(f"read-back expected {actor}, got {actual or 'no unique author'}")
+    except Exception as exc:  # A diagnostic must never invite a second create.
+        return failure(authorship_error(stage, exc))
     return f"recorded {iri} authoredByAgent {actor}"
 
 
@@ -885,6 +921,8 @@ def command(args):
                      args.title or "", decisions, bead_families=args.bead_family,
                      create=args.create, draft=args.draft, dry_run=args.dry_run)
         if result.get("created"):
+            note = record_authorship(result, root=getattr(args, "root", None), repo=args.repository)
+            result["authorship"] = note
             name = os.environ.get("SHANTY_AGENT", "")
             if name.startswith("eph-"):
                 from . import ephemeral as eph
@@ -893,13 +931,11 @@ def command(args):
                     result["publication_record"] = submit(args.root, name,
                         {"repo": args.repository, "head": result["candidate"]["head"],
                          "branch": result["candidate"]["head_ref"],
-                         "pr": result["number"], "url": result["created"], "verified": True},
+                         "pr": result["number"], "url": result["created"], "verified": True,
+                         "authorship": note},
                         args.checkout)
                 except (eph.Refused, OSError, AttributeError) as error:
                     result["publication_record"] = "UNKNOWN: " + str(error)
-            note = record_authorship(result, root=getattr(args, "root", None))
-            if note:
-                result["authorship"] = note
         print(json.dumps(result, indent=2))
         return 0
     except Indeterminate as error:

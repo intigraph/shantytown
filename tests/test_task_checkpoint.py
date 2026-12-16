@@ -457,6 +457,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     assert writes[0]['title'] == 'fix(module): finish the change'
     assert writes[0]['body'].startswith(SUMMARY)
     assert result['end_publication'].get('final') is True
+    if receipt.get('authorship', '').startswith('NOT recorded:'):
+        assert 'auto-merge will refuse' in events[0]['detail']
     assert any('wt%2F' in path for path in calls)
 
 
@@ -500,7 +502,7 @@ def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatc
         source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
 
 
-@pytest.mark.parametrize('failure', [None, 'quipu down'])
+@pytest.mark.parametrize('failure', [None, 'token=SENTINEL'])
 def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkeypatch, failure):
     """A review can only arm auto-merge when the PR names its author agent.
     The ending opened PRs without that fact, so every approval stranded."""
@@ -519,10 +521,21 @@ def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkey
     assert seen == [(root, rec['name'])]
     assert saved['end_publication']['state'] == 'published'
     assert saved['end_publication']['authorship'] == (
-        'authorship NOT recorded: OSError' if failure else
+        'NOT recorded: author recording failed (OSError): I/O error' if failure else
         f"recorded PR authoredByAgent {rec['name']}")
-    # The strict publication receipt never carries the note.
-    assert 'authorship' not in saved['publication']
+    assert saved['publication']['authorship'] == saved['end_publication']['authorship']
+
+
+def test_done_missing_node_warns_without_retracting_pr(source, monkeypatch, capsys):
+    root, _, rec = source
+    (root / 'shantytown.toml').write_text('[ephemeral]\nverdict_graph = "urn:test:verdicts"\n')
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, 'github', True, 'project-new', None, ('private', 'clean'), done=True)
+    saved = eph.read(root, rec['name'])
+    note = 'NOT recorded: create result missing node_id'
+    assert 'ERROR authorship NOT recorded for owner/repo#7: create result missing node_id' in capsys.readouterr().err
+    assert saved['publication']['authorship'] == saved['end_publication']['authorship'] == note
+    assert f'authorship {note}; auto-merge will refuse' in saved['result']['summary']
 
 
 def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public'):

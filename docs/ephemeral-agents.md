@@ -1332,7 +1332,13 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
 - **Authorship.** `st repo pr --create` records `<PR> aegis:authoredByAgent
   "<agent>"` so chaski and the gate can tell author from reviewer. When a task
   job's DONE ending opens its PR, the controller records the same fact for that
-  job and notes the result as `authorship` in the job's `end_publication`.
+  job. Both paths read back the author from the configured verdict graph and
+  store the result in the publication receipt. With no graph configured, the
+  note names the configuration root. A missing node ID, write failure or
+  unverified author leaves the PR open. The job prints an error and warns in
+  its ending summary that auto-merge will refuse. Transport errors report
+  the failed step and HTTP status when available. The summary replaces
+  oversized or nonprintable failure notes with a generic warning.
 
 The signer is st on the host, not the agent: ephemeral agents get a new name
 per spawn, so no human could register theirs. Key custody is quipu's v1

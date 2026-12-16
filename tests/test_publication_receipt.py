@@ -34,6 +34,7 @@ def test_supervisor_verifies_receipt(tmp_path, monkeypatch, forgery, warnings):
     from shantytown import pr_preflight as preflight
     rec, receipt, workspace = fixture(tmp_path)
     if warnings:
+        receipt['authorship'] = 'NOT recorded: create result missing node_id'
         receipt['warnings'] = [{'level': 'WARNING', 'field': 'PR body', 'class': 'digest'}]
     rec['pr'] = 7
     rec['publication_refusal'] = 'earlier refusal'
