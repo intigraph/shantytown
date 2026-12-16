@@ -82,7 +82,14 @@ Every repository cleanup first records `git status --porcelain`,
 unpushed commits, stash (including kit-only stashes), or unreadable observation
 retains the workspace. The orphan reaper repeats this guard before removal;
 job teardown also retains its private temporary directory when its workspace
-is retained. There is no kit-only exception to this preservation boundary.
+is retained. The kit-only exceptions are narrow and proven file by file. An untracked
+`AGENTS.md` or `CLAUDE.md` holding only provisioning's tooling block is not a local
+change. Neither is a skill link under `.claude/skills/` or `.agents/skills/` whose
+target matches the tree's tooling receipt (`.shantytown-tooling.json`). Such links
+are counted as links and removed without being followed. Every other directory link,
+retargeted kit link, link without a receipt, and mount point still refuses with
+`allocation refused: ValueError: nested link or filesystem`. Kit-only stashes still
+retain the tree.
 
 Unpushed commits trigger one ordinary, non-forced push to `wt/rescue/<job>` on
 origin, subject to the existing publication guards. The remote SHA is read back.

@@ -61,6 +61,7 @@ class State:
     #: Items whose newest finished task job reported done (or merged).
     done: frozenset = frozenset()
     max_priority: int | None = None
+    review_capped: frozenset = frozenset()
     blocked_reports: dict[str, tuple[float, str | None]] = field(default_factory=dict)
 
 
@@ -124,6 +125,8 @@ def skip_reason(row, state: State) -> str | None:
     item = row.get("id")
     if item in state.claimed:
         return "claimed"
+    if item in state.review_capped:
+        return "review-capped"
     if item in state.cooling:
         return "cooling"
     if item in state.blocked_reports:
@@ -363,11 +366,18 @@ def done_reported(recs) -> set:
 
 
 def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token=False,
-             now=None, max_priority=None) -> State:
+             now=None, max_priority=None, forge_of=None) -> State:
     """The live State the pick needs, read once and OUTSIDE the ledger lock
     (aegis-dj67): one read of the ledger and the queue, one PR list per repo the
-    rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown)."""
+    rows name. An unreadable PR list leaves that repo UNKNOWN (pr-unknown).
+
+    forge_of(repo) answers "github", "forgejo" or None (UNKNOWN) for a repo the
+    configured `forgejo` set does not name. Without it every unmapped repo was
+    read from GitHub: a self-hosted repo answered 404 there, so all of its
+    ready work sat as pr-unknown while the launch path, which resolves the
+    forge from the checkout origin, would have run it."""
     now = time.time() if now is None else now
+    forgejo = set(forgejo)
     # A done or merged report holds its item for good, not just while the
     # record is hot: archived task records for the candidate items are read too
     # (aegis-wye3.2; otherwise an item left open after its merge relaunches).
@@ -375,13 +385,26 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     # changes by including them.
     items = {r.get("id") for r in rows} - {None}
     recs = eph.records(root, include_archive=True, where=lambda row: (
-        row.get("job") == "task" and row.get("item") in items))
+        row.get("job") in ("task", "review") and row.get("item") in items))
+    from . import pr_events as pe
+    history = pe.change_requests(recs)
+    capped = frozenset(i for i in items if pe.change_rounds(history, i) >= pe.MAX_REVIEW_ROUNDS)
     queued, drops = eph.tickets(root), eph.dropped(root, now)
     held, cool = claimed(root, recs, queued), cooling(root, now, recs, drops)
     done, blocked = _latest_reports(recs)
     repos = {repo_of(r) for r in rows} - {None}
     heads = {}
     for repo in sorted(repos):
+        if repo not in forgejo and forge_of is not None:
+            try:
+                kind = forge_of(repo)
+            except Exception:  # noqa: BLE001 — an unresolved forge is UNKNOWN
+                kind = None
+            if kind not in ("github", "forgejo"):
+                heads[repo] = None
+                continue
+            if kind == "forgejo":
+                forgejo.add(repo)
         if repo in forgejo and not forge_token:
             continue
         try:
@@ -392,12 +415,12 @@ def snapshot(root, rows, *, pr_heads, focus=(), forgejo=frozenset(), forge_token
     return State(max_priority=max_priority, focus=frozenset(focus), claimed=frozenset(held), pr_heads=heads,
                  forgejo=frozenset(forgejo),
                  forge_token=forge_token, cooling=frozenset(cool), done=frozenset(done),
-                 blocked_reports=blocked)
+                 blocked_reports=blocked, review_capped=capped)
 
 
 def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), forgejo=frozenset(),
          forge_token=False, disk_hold=lambda: "",
-         source="event", now=None, comment=None, log=print) -> Fill:
+         source="event", now=None, comment=None, log=print, forge_of=None) -> Fill:
     """Queue task tickets for ranked ready work into the pool's free slots.
 
     read_ready() returns the ready rows or raises; any failure, partial read
@@ -427,7 +450,9 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
         result.reason = f"UNKNOWN ready read ({type(error).__name__}); nothing recruited"
         return _observe(root, result, now, "unknown", log)
     state = snapshot(root, rows, pr_heads=pr_heads, focus=focus, forgejo=forgejo,
-                     forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority)
+                     forge_token=forge_token, now=now, max_priority=policy.recruit_max_priority,
+                     forge_of=forge_of)
+    forgejo = state.forgejo
     ranked = rank(rows, state)
     picks = ranked[:PICK_LIMIT]
     result.skipped = skipped(rows, state)

@@ -681,23 +681,21 @@ def test_partial_seed_publication_never_switches_or_overwrites_original(tmp_path
     assert packages.manifest(old) == expected
 
 
-def test_current_repair_waits_for_a_briefly_held_installer_lock(tmp_path, disk):
+def test_current_repair_waits_for_a_briefly_held_installer_lock(tmp_path, disk, monkeypatch):
     # A card launching while another card repoints the shared daemon package
     # used to refuse at once (LOCK_NB), so its chained bootstrap never ran.
     import fcntl
-    import threading
     home, durable = tmp_path / 'runtime', tmp_path / 'disk' / 'daemon'
     packages.prepare(home, durable)
     release = durable / 'releases' / 'version'
     release.mkdir(parents=True)
     current = durable / 'current'
     current.symlink_to(release)
-    installer = (durable / 'install.lock').open('a+b')
-    fcntl.flock(installer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    release_later = threading.Timer(0.3, installer.close)
-    release_later.start()
-    try:
+    with (durable / 'install.lock').open('a+b') as installer:
+        fcntl.flock(installer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A timer can release the lock before a slow runner ever tries it.
+        # Release only once provisioning has observed contention.
+        monkeypatch.setattr(packages.time, 'sleep', lambda seconds: installer.close())
         packages.prepare(home, durable)
-    finally:
-        release_later.join()
+        assert installer.closed
     assert os.readlink(current) == 'releases/version'

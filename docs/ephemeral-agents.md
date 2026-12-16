@@ -41,6 +41,42 @@ A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
+### Who may arm, and what a change request does on the forge
+
+Only the reviewed-head path arms. Inside an ephemeral job, `st` refuses to arm
+unless the caller is a review job making its own approve report. A task job
+never arms any PR, including its own. Every identity source is checked: the
+verified principal, `SHANTY_AGENT`, and the workspace or pane the process runs
+in. A job with no ledger entry is refused as well. Claude task jobs also get
+`gh pr merge`, `gh pr review` and `gh api` added to the denies in their
+`settings.local.json` after provisioning. Their provisioned allowlist is kept.
+Codex task rules already forbid these commands.
+
+On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
+review at the reviewed head and reads it back. Even if posting fails, it
+disarms auto-merge and dequeues the PR at its current head, with read-back.
+If the reaper cannot verify the verdict, it still attempts the disarm and
+reports the result. It leaves the job blocked and posts no review.
+
+A later approval can dismiss earlier `st` change reviews. Before each
+dismissal, `st` checks that the approved head is still the current PR head.
+A stale approval leaves the remaining reviews intact. Human reviews and
+reviews at the approved head stand. Each dismissal is read back before arming.
+
+With a shared token, GitHub rejects change requests on agent PRs opened by
+the same account (HTTP 422). The controls then are the one-time disarm and
+the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
+`st` can therefore re-arm the PR. A follow-up should enforce the veto through
+a required GitHub check that stays red until the blocking review is resolved.
+
+Arming re-reads the veto immediately before the forge mutation, including
+before a queue jump. That means the signed verdicts and the GitHub reviews and
+verdict comments. A signed `changes` record at this head refuses. So does a
+reviewer's latest GitHub review requesting changes, or a change request at any
+head with no later approve at this head. An unreadable signed source, when one
+is configured, is UNKNOWN and refuses.
+
 Add the `hold` label when you post blocking review comments, including reviews
 from the shared GitHub login. Remove it only after the blocking findings are
 resolved. `hold` and `do-not-merge` prevent admission even in review-mode-none
@@ -630,6 +666,19 @@ when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
 
+**Forge.** Each repository's forge is resolved the way the launch resolves it:
+the `[ephemeral.forge_by_repo]` mapping, then the shared checkout's origin, then
+the configured self-hosted API probe. Its open PRs are read from that forge with
+the job forge credential, so an unmapped Forgejo repository is recruited rather
+than read from GitHub and held as `pr-unknown`. A resolution that refuses is
+UNKNOWN, and that repository's items are skipped as `pr-unknown`.
+
+**The stop hook.** While recruitment is on, free ephemeral slots are the pool's
+to fill. The administrator's P0-plate stop rank no longer counts them as
+capacity, so it does not ask for a hand spawn into a slot the pool fills itself.
+The rank still counts free crew and the administrator's own slots. With
+`recruit = false`, the slots count as before.
+
 Both ranked fills and ready-work events check the current ready row for
 human asks, blocker kinds and open dependencies. Unreadable dependencies
 keep an event pending. For prerequisites outside the dependency graph,
@@ -871,9 +920,13 @@ before any retry.
   failed escalation stays pending and retries on the next drain without spawning.
   Settlement follows durable escalation; retries use the same notification key. A
   capped PR does not land by itself; a human reviews, fixes or merges it. A
-  merge event for an approved head is never capped. Only drain-admitted reviews
-  count, so a review spawned by hand is not a round, and re-admitting the same
-  head is not a new round either.
+  merge event for an approved head is never capped. The drain counts each admitted head once.
+  A separate limit stops automatic reviews and repairs after three distinct
+  heads receive REQUEST-CHANGES on the item or forge PR. This includes manual
+  review results and archived jobs. The pool skips capped items and queued
+  jobs recheck the limit at admission. The result goes to the lead with the
+  administrator as fallback. A manual repair remains available and receives
+  the prior review summaries for the PR as untrusted data.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug. `--dry-run` prints the spawns and settles nothing.
 
@@ -2208,6 +2261,19 @@ CI. The handoff includes `--expected-head` with the job's pin; require the nativ
 helper version that implements this option. This remains a handoff rather than
 an automatic merge. Operator holds and deployment safeguards still apply.
 
+### Commit checks in source worktrees
+
+For attended source jobs in linked Git worktrees, the launcher installs a
+`commit-msg` hook in the standard hooks directory. Only marked job gitdirs
+activate it. The hook checks the commit message and staged additions with
+the publication scanner. Correct flagged text and commit again. A custom
+hooks path or an existing foreign hook is preserved and the launcher reports
+the missing early check. Publication independently checks the committed range.
+
+Teardown removes the attended Codex rules file only when its recorded location
+and contents still match the job. A changed file or symlink is retained and
+the cleanup outcome is recorded in the ledger.
+
 ### Publishing an existing-PR task repair
 
 Task PR titles use `type(scope): description` without a tracker ID. For public
@@ -2751,6 +2817,30 @@ retries retain them while re-running the checks. These flags grant no credential
 publish capability, broader job scope or exemption from downstream guards.
 An operator repairing the readiness check itself can therefore record that slice
 without silently disabling the publication or credential policy.
+
+### Already-landed items
+
+A fresh task spawn, a queue drain of a task ticket and an enqueue all refuse when
+the item's newest finished task job reported `done` by its own report and
+published nothing: no verified publication, no branch checkpoint and an end
+publication of `no-work`. That job checked the item and found nothing to change,
+and the next job almost always finds the same: in the ledger to 2026-12-16 the run
+after such a report again reported already landed or no change in 11 of 12 cases.
+A retry is not checked; it names its job deliberately.
+
+A crew comment on the item after that report lifts the hold, as it does for a
+blocked report: it is a new instruction. An unreadable comment history lifts
+nothing. `--despite-landed REASON` overrides; the reason is recorded in the job's
+`preflight_overrides`, and queued tickets keep it. The refusal quotes the report's
+first line and says whether the commits it cites are ancestors of
+`origin/HEAD` in the shared checkout, or that this is UNKNOWN.
+
+Two weaker signals were measured and are deliberately not refusals. A commit on the
+default branch naming the item was followed by real work in 71 of 82 runs, and a
+merged PR from an earlier job on the item in about 16 of 20, because many items
+land in several slices. The check does not close the item either: a read-only job
+can report `done` on an item whose acceptance must stay open, and the Seeds close
+path verifies its own reason. Closing stays with the lead the refusal names.
 
 ### Measuring refusal reduction
 

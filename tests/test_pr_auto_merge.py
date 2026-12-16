@@ -1108,7 +1108,8 @@ def test_trust_root_registration_refusal_still_arms_attended_approval(monkeypatc
     job = dict(job='review', repo='o/n', pr=7, name=record.by, head=HEAD)
     assert cli._spawn_auto_merge(a, 'o/n', 7, HEAD, gh=f.gh, run=f.run,
         review_job=job, quipu=q, review_reader=lambda *a, **k: [{'mode': 'non-author'}])[0] == 'auto-merge'
-    assert len(verified) == 2 and len(f.calls) == 1
+    # One verify for the gate and one for the veto re-read just before arming.
+    assert len(verified) == 3 and len(f.calls) == 1
     assert f.node['autoMergeRequest'] is not None
 
 

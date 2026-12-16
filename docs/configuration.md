@@ -780,6 +780,9 @@ switch. When enabled, `owner` names the protected Quipu owner-map key,
 list of exact graph IRIs and `references` is an optional disjoint list of
 same-owner reference graph IRIs. `merge` accepts `"atomic"` (the default bound
 mini lifecycle) or `"held"` (standalone UNBOUND proposals, with empty references).
+For Seeds proposal writes in held mode, include both the board graph and its
+`#seeds-provenance` graph in `writable`. Seeds refuses a create if the
+provenance graph is missing.
 Held mode verifies and retains the final local head without merging or retiring;
 a verified hold does not change the job verdict. Duplicate members and unsupported settings
 refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)

@@ -26,15 +26,21 @@ def _save(path, value):
 
 def inspect(tree, run):
     """Unknown Git state is work until a later complete observation proves clean."""
+    from .event_cleanup import projected_instructions
     observations = {}
     for key, args in (
-        ('dirty', ('status', '--porcelain', '--untracked-files=all')),
+        ('dirty', ('status', '--porcelain', '-z', '--untracked-files=all')),
         ('unpushed', ('rev-list', 'HEAD', '--not', '--remotes')),
     ):
         result = run('-C', str(tree), *args)
         if result.returncode:
             raise ValueError(key + ' observation unavailable')
-        observations[key] = bool(result.stdout.strip())
+        records = [r for r in result.stdout.split('\0') if r.strip()]
+        # Provisioning's own instruction files are kit, not work: alone they
+        # held clean ended trees as dirty, with nothing to archive or rescue.
+        if key == 'dirty':
+            records = [r for r in records if not projected_instructions(tree, r)]
+        observations[key] = bool(records)
     # A linked worktree shares its repository's stash list; only a stash that
     # names this tree's branch is its work (aegis-wye3: 24 unrelated quipu
     # stashes held 758 ended eph trees, 270G).

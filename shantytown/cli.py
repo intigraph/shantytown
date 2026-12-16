@@ -1,4 +1,4 @@
-"""st — the CLI. Eight verbs, five groups, forty-five grouped commands: fifty-three, and the count is load-bearing: each earns its slot.
+"""st — the CLI. Eight verbs, five groups, forty-six grouped commands: fifty-four, and the count is load-bearing: each earns its slot.
 
     task · go · sling · inbox [--count] · crew [--count|--governor]
     · anchor [--short|--events|--harness] · prime [--brief|--static|--json] · attach [-r|--no-start]
@@ -6,6 +6,7 @@
             · jobs [list|check|run|history] · directive [list|mark|dismiss|track|flush|reclassify] · grant [show|assign|clear|stats|replay]
     agent → new · spawn [--ephemeral|--list|--stop|--retry|--report|--reap|--drain] · stop · harness · account · cycle [--self|--allow-loss] · advise [--related|--decision]
             · input [--show|--clear|--dismiss] · ask · answer · log · history <agent> · stats · remote {list|pair} · memory
+            · failure <agent> [--clear --reason]
     fleet → start [--mode] · tend [--install|--status|--reauth|--target]
             · roles [--check|set|band|sync] · init · hold gaming [--clear|--status|--probe]
             · halt [--set --reason [--until|--resume-below]|--clear|--status]
@@ -36,6 +37,14 @@ The count is thirty-three LEAVES: the six verbs plus the twenty-seven grouped
 commands, i.e. everything that runs a handler. A group runs nothing and earns
 no slot; it is a namespace, and the discipline this file argues is about what
 gets a handler.
+
+`agent failure` earned the fifty-fourth slot (the operator 2026-12-16: "It doesn't seem
+like you're getting stop events or alerts. Please investigate and fix."). A safeguard
+StopFailure hold on the administrator suppressed every delivery to it for 33 hours: the
+hold waits for administrator review, nothing could clear it but a hand `mv`, and the
+administrator cannot review itself. It is a command and not a flag on `stop` or `input`
+because it is the reviewed WRITE that ends a safety hold, gated on who reviews and
+leaving a receipt; nothing else touches the stop-failure store.
 
 `work directive` earned the forty-ninth slot (aegis-za4f.20, the operator 2026-11-27: "Ya good
 idea! Do that for auto directives / St is the right place fkr it too"). st captures
@@ -2274,6 +2283,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--despite-red-base", default=None, metavar="REASON",
                     help="launch a task job although CI on the repository's default "
                          "branch head is failing; the reason is recorded on the job")
+    sp.add_argument("--despite-landed", default=None, metavar="REASON",
+                    help="launch a task job although the item's last task job reported "
+                         "done without publishing anything and nobody has commented "
+                         "since; the reason is recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
     sp.add_argument("--harness", default=None, help="pin a harness (otherwise balance Claude and Codex, breaking ties by job)")
@@ -2628,6 +2641,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .memory_cli import configure as configure_memory
     configure_memory(leaf("memory", help="explicit crew file-memory transport; no native root replacement"))
+
+    fl = leaf("failure", help="review a StopFailure hold: show it, or --clear it with a receipt")
+    fl.add_argument("agent", help="whose StopFailure record")
+    fl.add_argument("--clear", action="store_true",
+                    help="retire the hold (administrator or operator, never the held agent)")
+    fl.add_argument("--reason", help="why the hold may end; required with --clear")
+    fl.add_argument("--json", action="store_true", help="print the record or receipt as JSON")
 
     cx = leaf("context", help="what code should I be looking at?")
     cx.add_argument("query", nargs="+")
@@ -3198,11 +3218,10 @@ def _refuse_gaming(a, status) -> int:
     The remedy is indented under the refusal, the way `st agent harness` already prints
     one, so the two read as a single answer instead of a rule and a shrug.
     """
-    print(f"  refused: {status.refusal}", file=sys.stderr)
+    rc = _launch_refused(a, status.refusal)
     for line in status.override_lines(getattr(a, "invocation", "")):
         print(f"           {line}", file=sys.stderr)
-    a._startup_failure = _bounded_cause(status.refusal, _LAUNCH_REFUSAL_LEDGER_MAX)
-    return REFUSED
+    return rc
 
 
 def _bounded_cause(exc: BaseException | str, limit: int = 400) -> str:
@@ -3315,6 +3334,8 @@ def _run_command(a) -> int:
     if a.cmd == "memory":
         from .memory_cli import command
         return command(a)
+    if a.cmd == "failure":
+        return _cmd_failure(a)
     # Gate replacement operations before they stop a live session. The shared
     # launch seam remains guarded too for internal callers and restore paths.
     if a.cmd in {"new", "start", "cycle"} and not _despite_hold(a) and not _administrator_launch(a):
@@ -4483,6 +4504,149 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
+#: Marks the GitHub reviews st posts for a review job's REQUEST CHANGES, so an
+#: approve report clears only st's own, never a human reviewer's.
+_CHANGES_REVIEW_MARK = "<!-- st: review-job request-changes -->"
+
+
+def _spawn_gh_write(argv, payload, run):
+    """One forge write with a JSON body on stdin; (answer dict or None, error)."""
+    import subprocess
+    try:
+        r = run(["gh", "api", *argv, "--input", "-"], input=json.dumps(payload),
+                capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return None, type(error).__name__
+    if r.returncode:
+        return None, (r.stderr or r.stdout or "").strip()[:200]
+    try:
+        answer = json.loads(r.stdout or "null")
+    except ValueError:
+        return None, "unparseable reply"
+    return (answer if isinstance(answer, dict) else None), ""
+
+
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
+    """A review job's REQUEST CHANGES, made binding on the forge. Returns
+    (notes, problem); never raises, because reporting and teardown follow.
+
+    A verdict that was only a comment and a signed record did not stop
+    branch protection: a PR merged over one when auto-merge was armed by
+    another caller. So st posts a real REQUEST_CHANGES review at the reviewed
+    head, then disarms auto-merge and dequeues the PR, each proved by
+    read-back. GitHub refuses a REQUEST_CHANGES review on a PR the same
+    account opened, so the review can fail where the disarm still holds: a
+    failed review post never skips the disarm, and both outcomes are reported."""
+    import subprocess
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
+    body = (f"{_CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {head}\n\n"
+            f"{summary.strip()[:20000]}\n")
+    review, error = _spawn_gh_write(
+        ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
+        {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
+    if review is None:
+        problems.append("GitHub REQUEST_CHANGES review NOT posted: " + (error or "no review returned"))
+    else:
+        try:
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
+            if back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head:
+                raise ValueError(f"read back {back.get('state')} at {back.get('commit_id')}")
+            notes.append(f"GitHub REQUEST_CHANGES review {review['id']} at {head[:12]} (read back)")
+        except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
+            problems.append("GitHub REQUEST_CHANGES review unproved: "
+                            + f"{type(error).__name__}: {str(error)[:160]}")
+    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run)
+    if problem:
+        problems.append(problem)
+    return notes + receipts, "; ".join(problems)
+
+
+def _spawn_current_head(repo, pr, gh):
+    current = (gh(f"repos/{repo}/pulls/{pr}").get("head") or {}).get("sha")
+    if not re.fullmatch(r"[0-9a-f]{40}", current or ""):
+        raise ValueError("current PR head is unproved")
+    return current
+
+
+def _spawn_disarm_changes(rec, *, gh=None, run=None):
+    """Even an unverified report can stop a merge, but cannot post a review."""
+    import subprocess
+    from . import pr_auto_merge
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
+    try:
+        # An older change request still stands until approval at the current head.
+        current = _spawn_current_head(repo, pr, gh)
+        state, line = pr_auto_merge.disarm(repo, pr, current, gh=gh, run=run,
+                                           reason="a review job requested changes")
+        if state == "merged":
+            problems.append("auto-merge disarm too late: " + line)
+        else:
+            notes.append("auto-merge: " + line)
+    except Exception as error:  # noqa: BLE001 - reporting and teardown remain mandatory
+        problems.append(f"auto-merge disarm unproved ({type(error).__name__}): {str(error)[:200]}")
+    return notes, "; ".join(problems)
+
+
+def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
+    """An approve at `head` dismisses st's own REQUEST_CHANGES reviews on
+    OLDER heads (those carrying the st mark), proved by read-back. Without
+    this, the review st posted stays its login's latest review and blocks
+    every later approval. A human's review and one at this same head stand.
+    Returns (notes, problem); a failure leaves the block in place."""
+    import subprocess
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
+    try:
+        reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+        if not isinstance(reviews, list) or len(reviews) >= 100:
+            raise ValueError("complete review history is unproved")
+    except Exception as error:  # noqa: BLE001
+        return [], f"st change reviews not cleared ({type(error).__name__}): {str(error)[:160]}"
+    for review in reviews:
+        if (not isinstance(review, dict) or review.get("state") != "CHANGES_REQUESTED"
+                or review.get("commit_id") == head
+                or not str(review.get("body") or "").startswith(_CHANGES_REVIEW_MARK)):
+            continue
+        rid = review.get("id")
+        try:
+            if not re.fullmatch(r"[0-9a-f]{40}", review.get("commit_id") or ""):
+                raise ValueError("review head is unproved")
+            # A later arm refusal cannot restore a review we already dismissed.
+            current = _spawn_current_head(repo, pr, gh)
+            if current != head:
+                raise ValueError(f"stale approval at {head}, current head is {current}")
+        except Exception as error:  # noqa: BLE001 - preserve remaining reviews on read failure
+            problems.append(f"st change reviews not cleared ({type(error).__name__}): {str(error)[:160]}")
+            break
+        _answer, error = _spawn_gh_write(
+            ["-X", "PUT", f"repos/{repo}/pulls/{pr}/reviews/{rid}/dismissals"],
+            {"message": f"superseded by an independent review job's APPROVE at {head}",
+             "event": "DISMISS"}, run)
+        try:
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(rid)}")
+            if back.get("state") != "DISMISSED":
+                raise ValueError(error or f"read back {back.get('state')}")
+            notes.append(f"dismissed st REQUEST_CHANGES review {rid} at "
+                         f"{str(review.get('commit_id'))[:12]} (read back)")
+        except Exception as failure:  # noqa: BLE001
+            problems.append(f"st REQUEST_CHANGES review {rid} not dismissed: {str(failure)[:160]}")
+    return notes, "; ".join(problems)
+
+
 def _spawn_base_ci(req, *, cfg=None):
     """(branch, head, failing REQUIRED check names) for the default branch, or None.
 
@@ -4689,10 +4853,81 @@ def _spawn_pin_review_head(rec):
     return head, "pinned from the open PR at launch"
 
 
+def _spawn_arming_job_refusal(a, review_job) -> str:
+    """Why this caller may not arm auto-merge from inside an ephemeral job, or "".
+
+    A task job armed its own PR with the shared operator token while an
+    independent review had requested changes, and GitHub merged it. Inside a
+    job, only a review job's own approve report arms. Every source of the
+    caller's job identity is consulted, and any one naming another kind of
+    job refuses: a claim can narrow what arms, never widen it."""
+    from . import ephemeral as eph
+    from .actor_identity import authenticated_actor, IdentityError
+    names = {os.environ.get("SHANTY_AGENT") or None}
+    try:
+        names.add(authenticated_actor())
+    except IdentityError:
+        pass  # the env and workspace checks below still apply
+    try:
+        names.add(_spawn_inside(a))
+    except eph.Refused:
+        raise
+    except Exception as error:  # noqa: BLE001 - pane reads are not the only proof
+        try:
+            names.add(eph.inside_ephemeral(a.root, cwd=Path.cwd(),
+                                           ancestors=eph.ancestor_pids(),
+                                           pane_pid=lambda _s: None))
+        except Exception:  # noqa: BLE001
+            return ("the caller's job identity is UNKNOWN ("
+                    + type(error).__name__ + "); auto-merge not armed")
+    for name in sorted(n for n in names if n and eph.is_ephemeral_name(n)):
+        rec = eph.read(a.root, name)
+        if rec is None:
+            return f"{name} has no ledger entry; a job of unknown kind never arms auto-merge"
+        if rec.get("job") != "review":
+            return (f"{rec.get('job')} job {name} never arms auto-merge, on its own PR "
+                    "or any other; only an independent review's approve report arms")
+        if review_job is None or review_job.get("name") != name:
+            return f"review job {name} arms only through its own approve report"
+    return ""
+
+
+def _spawn_veto(a, repo, pr, node_id, head, *, gh, quipu=None):
+    """The veto `pr_auto_merge.arm` re-reads just before it mutates the forge.
+
+    Fresh reads of the signed verdicts and of GitHub's reviews and verdict
+    comments: a REQUEST CHANGES at this head, or one at any head with no later
+    APPROVE here, refuses. An unreadable signed source where one is configured
+    is UNKNOWN and refuses as well."""
+    from . import ephemeral as eph
+
+    def veto() -> str:
+        fresh = _spawn_verdict_approval(a, repo, pr, node_id, head, quipu=quipu)
+        if fresh is None and _spawn_verdict_policy(a)[0].verdict_graph and node_id:
+            return "UNKNOWN signed veto state immediately before arming"
+        if fresh and fresh.get("blocking"):
+            return "a reviewer agent's signed verdict requests changes on this head"
+        reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+        if not isinstance(reviews, list) or len(reviews) >= 100:
+            return "complete review history is unproved immediately before arming"
+        latest = {}
+        for review in reviews:
+            login = (review.get("user") or {}).get("login") if isinstance(review, dict) else None
+            if login and review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                latest[login] = review
+        if any(r.get("state") == "CHANGES_REQUESTED" for r in latest.values()):
+            return "a reviewer's latest review requests changes"
+        return eph.outstanding_change_request(
+            head, eph.review_verdicts(reviews, eph.pr_comments(gh, repo, pr), fresh))
+    return veto
+
+
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
                       quipu=None, review_job=None, serial_read=None):
     from . import pr_auto_merge
     import subprocess
+    if why := _spawn_arming_job_refusal(a, review_job):
+        raise pr_auto_merge.eph.Refused(why)
     gh = gh or _gh_json
     review_detail = {}
     mode = _spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh,
@@ -4754,7 +4989,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
                               release_bots=cfg.ephemeral.release_bots, root=a.root,
                               serial_read=serial_read, queue_policy=cfg.ephemeral,
-                              priority=priority)
+                              priority=priority,
+                              veto=_spawn_veto(a, repo, pr, info.get("node_id") or "", head,
+                                               gh=gh, quipu=quipu))
     # Queue admission already carries the same-head GraphQL entry receipt;
     # GitHub may clear the REST arm once it enqueues the PR.
     if state in {"auto-merge", "merged"}:
@@ -5553,7 +5790,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
             landing = None
+            if job.get("job") == "review" and a.verdict == "request-changes":
+                notes, refused = _spawn_request_changes(job, a.head, summary)
+                summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
+                if refused:
+                    problem = "; ".join(p for p in (problem, refused) if p)
             if job.get("job") == "review" and a.verdict == "approve":
+                cleared, uncleared = _spawn_clear_own_changes(job, a.head)
+                if cleared or uncleared:
+                    summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
                 try:
                     if job.get("forge") == "forgejo":
                         from .forge_lifecycle import land
@@ -6038,6 +6283,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         graph_ctx["comments"] = current_comments(lambda: _tracker(a), req.item)
         from .job_context import lead_comments, render_lead_comments
         snapshot = getattr(a, "_spawn_item_snapshot", None)
+        if req.job == "task" and not a.retry:
+            # Checked for a drained ticket too: the job that found the item
+            # already landed may have ended after the ticket was queued. The
+            # override travels with the ticket in its preflight overrides.
+            landed = eph.landed_result(a.root, req.item, time.time())
+            if landed is not None and not preflight_overrides.get("landed"):
+                checkout = _spawn_checkout({"checkout": req.checkout, "repo": req.repo})
+                ancestors = eph.cited_ancestors((landed.get("result") or {}).get("summary") or "",
+                                                checkout)
+                why = eph.landed_refusal(req.item, landed, graph_ctx.get("comments"),
+                                         None, time.time(), ancestors=ancestors)
+                if why:
+                    raise eph.Refused(why)
         assignee = getattr(snapshot, "assignee", None)
         try:
             lead = files.get(assignee) if assignee else None
@@ -6094,6 +6352,19 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
+            from . import pr_events as pe
+            automatic = (getattr(a, "_automatic_pr", False) or (ticket or {}).get("automatic_pr")
+                         or (ticket or {}).get("requester") == pool_requester
+                         or recruitment is not None or recruiter_scope is not None)
+            findings = []
+            if req.job in ("task", "triage", "review") and (automatic or req.pr or req.job == "task"):
+                target = pe.scope(vars(req)) if req.pr else None
+                reviews = eph.review_history(a.root, {req.item}, {target})
+                if automatic and pe.change_rounds(reviews, req.item, target) >= pe.MAX_REVIEW_ROUNDS:
+                    raise eph.Refused("review cap reached; lead intervention required")
+                if req.job in ("task", "triage"):
+                    findings = [r for r in reviews.get(target or req.item, [])
+                                if r.get("repo") == req.repo and (r.get("forge") or "github") == req.forge]
             if auto and not unattended:
                 req = routed(req)
             try:
@@ -6119,6 +6390,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if findings:
+                rec["review_findings"] = [
+                    {"head": r.get("head"), "summary": r["result"].get("summary")}
+                    for r in sorted(findings, key=lambda r: r.get("ended_at") or 0)]
             if preflight_overrides:
                 rec["preflight_overrides"] = dict(preflight_overrides)
                 rec["preflight_override_by"] = actor or "operator"
@@ -6310,6 +6585,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             rules = eph.write_codex_job_rules(rec, runtime_home(rec["name"]),
                                               unattended=unattended)
             rec["codex_rules"] = str(rules) if rules else None
+            if rules:
+                rec["codex_rules_sha256"] = eph.kit_settings_sha256(rules)
+                save_launch()  # Sandbox provisioning can fail before the next ledger write.
             sandbox = eph.write_codex_job_sandbox(rec, runtime_home(rec["name"]),
                                                   unattended=unattended)
             rec["codex_sandbox"] = str(sandbox) if sandbox else None
@@ -6331,6 +6609,12 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     kit_unavailable=unavailable, kit_error=kit_error,
                     kit_source=kit_source):
                 raise eph.Refused(f"job worktree {rec['workspace']} is not trusted: {why}")
+        if rec.get("worktree_of") and eph.source_job(rec) and not uid_launch:
+            from . import job_commit
+            rec["publication_public"] = eph.public_source(rec)
+            rec["commit_lint"] = job_commit.install(rec["workspace"], public=rec["publication_public"])
+            if rec["commit_lint"] != "installed":
+                print(f"  commit lint unavailable: {rec['commit_lint']}", file=sys.stderr)
         # LEDGER BEFORE CARD BEFORE LAUNCH: from here on every path ends in a
         # report and a teardown, including a launch that is refused.
         if recruitment is not None:
@@ -6364,12 +6648,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             try:
                 _ensure_job_role_settings(a.root, card)
             except Exception as e:  # noqa: BLE001 -- the ledger exists: end it, never strand it
-                _spawn_end(a, rec["name"], "failed",
-                           f"role settings not emitted: {type(e).__name__}: {e}",
+                rc = _launch_refused(a, f"role settings not emitted: {type(e).__name__}: {e}")
+                _spawn_end(a, rec["name"], "failed", a._startup_failure,
                            "launch refused", detached=False)
-                print(f"  refused: {rec['name']}: role settings not emitted ({e})",
-                      file=sys.stderr)
-                return REFUSED
+                return rc
         panes = _panes(a)
         if (rec.get("harness") == "codex" and not rec.get("uid_binding")
                 and not rec.get("codex_trust_config")):
@@ -6387,11 +6669,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     rec["codex_trust_config"] = trust_config
                     eph.write(a.root, rec)
             except (eph.Refused, OSError) as e:
-                _spawn_end(a, rec["name"], "failed", f"codex trust not recorded: {e}",
+                rc = _launch_refused(a, f"codex trust not recorded: {e}")
+                _spawn_end(a, rec["name"], "failed", a._startup_failure,
                            "launch refused", detached=False)
-                print(f"  refused: {rec['name']}: codex trust not recorded ({e})",
-                      file=sys.stderr)
-                return REFUSED
+                return rc
         a._startup_delivered = False
         a._startup_failure = ""
         a._startup_unverified = False
@@ -6402,11 +6683,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 if _spawn_governor_refusal(a, probe) != '':
                     raise eph.Refused('controller governor did not admit the review')
             except Exception as error:
-                _spawn_end(a, rec['name'], 'failed', 'controller final launch refused',
+                rc = _launch_refused(a, f"controller launch recheck failed ({type(error).__name__})")
+                _spawn_end(a, rec['name'], 'failed', a._startup_failure,
                            'launch refused', detached=False)
-                print('  refused: controller launch recheck failed (' +
-                      type(error).__name__ + ')', file=sys.stderr)
-                return REFUSED
+                return rc
         rc = _launch(a, card, panes, _runtime(a, panes))
         eph.record_delivery(a.root, rec["name"], bool(a._startup_delivered), time.time())
         if rc == REFUSED and getattr(a, "_capacity_wait", None) is not None:
@@ -6428,10 +6708,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         if rc == REFUSED:
             # Name the cause when the launcher recorded one: stderr is gone by
             # the time anyone reads the ledger (aegis-8et).
-            why = getattr(a, "_startup_failure", "") or "see the spawner's stderr"
+            why = getattr(a, "_startup_failure", "") or "UNKNOWN: launcher returned no cause"
             _spawn_end(a, rec["name"], "failed", f"launch refused ({why})",
                        "launch refused", detached=False)
-            return REFUSED
+            return rc
         if not a._startup_delivered:
             # A pane that never received its job would idle at turn 0 until the
             # deadline. End it now and say so; never leave an unfed agent up.
@@ -6489,8 +6769,9 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         eph.unreserve(a.root, owned["name"])
         elif owned and not a.dry_run:
             end_launch = (eph.read(a.root, owned["name"]) or {}).get("state") == eph.LAUNCHING
+        rc = _launch_refused(a, e)
         if end_launch:
-            _spawn_end(a, owned["name"], "failed", str(e), "launch refused",
+            _spawn_end(a, owned["name"], "failed", a._startup_failure, "launch refused",
                        detached=False, drain=False)
         ticket = getattr(a, "_ticket", None)
         if isinstance(e, eph.NameTaken) and ticket is not None:
@@ -6500,8 +6781,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
             with eph.lock(a.root):
                 eph.release(a.root, ticket["id"])
             a._ticket_kept = str(e)
-        print(f"  refused: {e}", file=sys.stderr)
-        return REFUSED
+        return rc
 
 
 def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified):
@@ -6520,6 +6800,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at")})
+    if getattr(a, "_automatic_pr", False):
+        replacement["automatic_pr"] = True
     replacement["attempts"] = replacement.get("attempts", 0) + 1
     replacement["last_reason"] = why
     for attr, key in (("_validated_main_red", "main_red_event"),
@@ -6672,6 +6954,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=priority,
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
+    if getattr(a, "_automatic_pr", False):
+        ticket["automatic_pr"] = True
     if getattr(a, "_spawn_preflight_overrides", None):
         ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
     if getattr(a, "no_pr", False):
@@ -6881,6 +7165,11 @@ def _drain_events(a, discovery=None) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        pending_prs = [e for e in events if e["event_id"] not in done and e.get("pr")
+                       and e["job"] in ("review", "task", "triage") and not pe.is_thread(e)]
+        targets = {pe.scope(e) for e in pending_prs}
+        items = {e["item"] for e in pending_prs}
+        history = eph.review_history(a.root, items, targets) if targets else {}
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
         ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
@@ -7111,13 +7400,14 @@ def _drain_events(a, discovery=None) -> int:
                     print(f"  held {label}: {why_held}; no {ev['job']} job launched")
                     continue
             reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
-            if not thread and not main_red and pe.capped(ev, reviewed):
+            changes = pe.change_rounds(history, ev["item"], pe.scope(ev)) if not thread and not main_red else 0
+            if not thread and not main_red and (pe.capped(ev, reviewed) or changes >= pe.MAX_REVIEW_ROUNDS):
                 # Review of #792: capping only the review left round 3's fix
                 # job pushing a head nobody would review, so the PR sat with
                 # no APPROVE, no merge event and nothing raised. Past the cap
                 # the drain recruits neither, and says so to a human once.
                 rc = CANNOT_TELL
-                _drain_event_capped(a, pe, ev, label, len(reviewed), counts)
+                _drain_event_capped(a, pe, ev, label, max(len(reviewed), changes), counts)
                 continue
             spawn = pe.argv(ev)
             if a.dry_run:
@@ -7133,6 +7423,7 @@ def _drain_events(a, discovery=None) -> int:
                 ns.root, ns.registry = a.root, getattr(a, "registry", None)
                 ns.repo = getattr(a, "repo", None)
                 ns._event_forge = ev.get("forge", "github")
+                ns._automatic_pr = not thread and not main_red
                 if (source := pe.recruit_source(ev)) is not None:
                     ns._event_recruit = {"recruit": {"requester": "chaski", "source": source},
                                          "request_id": eid}
@@ -7257,18 +7548,16 @@ def _drain_ready_context(a, ctx: dict) -> dict:
             raise ValueError("malformed ready answer")
         forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
                             if forge == "forgejo")
-        token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
-                     or getattr(policy, "forge_token_ref", None))
-
-        def pr_heads(repo):
-            return _open_pr_heads(repo, forgejo)
+        has_credential = _recruit_forge_token(policy, cfg)
+        forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
         # Only the rows an event names need a PR list; the State is per drain.
         named = set(ctx.get("_items", ()))
         state = recruit_mod.snapshot(a.root, [r for r in rows if r.get("id") in named],
                                      pr_heads=pr_heads, focus=cfg.fleet.focus_epics,
-                                     forgejo=forgejo, forge_token=token,
-                                     max_priority=policy.recruit_max_priority)
+                                     forgejo=forgejo, forge_token=has_credential,
+                                     max_priority=policy.recruit_max_priority, forge_of=forge_of)
+        forgejo = state.forgejo
         registry = FilesRegistry(Path(a.root) / "crew")
         panes = _panes(a)
         stopped = {card.name for card in registry.all().exact()
@@ -7646,6 +7935,37 @@ def _spawn_queue_notice(a, ticket, message, *, started=False):
         wake(to, f"[st spawn queue] {message}")
 
 
+def _recruit_forge_reader(policy, cfg):
+    """forge_of(repo) and pr_heads(repo) for a recruit, sharing one answer per repo.
+
+    The forge comes from the same resolution the launch applies (mapping, then
+    checkout origin, then the self-hosted API probe), so the pool cannot read a
+    Forgejo repo's PRs from GitHub, get 404 and hold all its work as UNKNOWN.
+    A resolution that refuses is UNKNOWN (None), never a guess."""
+    from . import ephemeral as eph
+
+    @functools.cache
+    def forge_of(repo):
+        try:
+            return _request_forge(eph.Request("task", "pool", repo=repo), policy, cfg=cfg)
+        except eph.Refused:
+            return None
+
+    def pr_heads(repo):
+        forge = forge_of(repo)
+        if forge is None:
+            return None
+        return _open_pr_heads(repo, frozenset({repo}) if forge == "forgejo" else frozenset(),
+                              api=_spawn_api({"forge": forge}, cfg))
+
+    return forge_of, pr_heads
+
+
+def _recruit_forge_token(policy, cfg) -> bool:
+    return bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
+                or getattr(policy, "forge_token_ref", None) or _spawn_forge_files(cfg))
+
+
 def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     """Fill free pool slots from ranked ready work (shantytown/recruit.py).
 
@@ -7673,8 +7993,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     forgejo = frozenset(repo for repo, forge in (policy.forge_by_repo or {}).items()
                         if forge == "forgejo")
 
-    def pr_heads(repo):
-        return _open_pr_heads(repo, forgejo)
+    forge_of, pr_heads = _recruit_forge_reader(policy, cfg)
 
     def disk_hold():
         from . import disk as disk_mod
@@ -7685,14 +8004,13 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
             free = recruit_mod.free_slots(a.root, policy)
         print(f"would recruit into {max(0, free)} free slot(s) from ranked ready work")
         return OK
-    token = bool(os.environ.get("SHANTY_FORGE_TOKEN") or os.environ.get("SHANTY_FORGE_TOKEN_FILE")
-                 or getattr(policy, "forge_token_ref", None))
+    has_credential = _recruit_forge_token(policy, cfg)
     result = recruit_mod.fill(
         a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
         balance=_spawn_balance(a, cfg),
-        focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=token,
+        focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=has_credential,
         disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),
-        log=lambda line: print(f"  {line}", file=sys.stderr))
+        log=lambda line: print(f"  {line}", file=sys.stderr), forge_of=forge_of)
     print(f"  {result.line()}")
     if result.queued and source != "drain":
         eph.kick_drain(a.root)
@@ -7869,7 +8187,22 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     verified = job_review.confirmed(spec, result)
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
+                        if verdict == 'request-changes':
+                            if verified:
+                                notes, refused = _spawn_request_changes(
+                                    rec, result['review']['head'], summary)
+                            else:
+                                notes, refused = _spawn_disarm_changes(rec)
+                            summary = "\n".join([summary.rstrip(), "", *notes,
+                                                  *([refused] if refused else [])]).strip()
+                            if refused:
+                                problems.append(f"{rec['name']}: {refused}")
                         if verified and verdict == 'approve':
+                            cleared, uncleared = _spawn_clear_own_changes(
+                                rec, result['review']['head'])
+                            if cleared or uncleared:
+                                summary += "\n\n" + "\n".join(
+                                    cleared + ([uncleared] if uncleared else []))
                             try:
                                 _state, receipt = _spawn_auto_merge(
                                     a, rec["repo"], rec["pr"], result["review"]["head"])
@@ -8588,7 +8921,7 @@ def _launch(a, card, panes, runtime, *, dry_run: bool = False,
     if gaming.held and not _administrator_launch(a, card) and not _despite_hold(a):
         return _refuse_gaming(a, gaming)
     if card is None:
-        return REFUSED
+        return _launch_refused(a, "launch card unavailable")
     if dry_run:
         return _launch_locked(a, card, panes, runtime, dry_run=True,
             window_restore=window_restore, reuse_session=reuse_session)
@@ -8608,14 +8941,12 @@ def _launch_locked(a, card, panes, runtime, *, dry_run: bool = False,
         except (OSError, ValueError, TypeError, AttributeError):
             pending = True
         if pending:
-            print('  refused: stopped-owner release outcome UNKNOWN; reconcile its '
-                  'retained revision/marker before launching this owner', file=sys.stderr)
-            return REFUSED
+            return _launch_refused(a, 'stopped-owner release outcome UNKNOWN; reconcile its '
+                                   'retained revision/marker before launching this owner')
     from . import fleet_governor as fg
     cfg, err = config.load_or_default(Path(a.root))
     if err:
-        print('  refused: ' + str(err), file=sys.stderr)
-        return REFUSED
+        return _launch_refused(a, err)
     if getattr(a, '_cycle_admission_locked', False):
         return _launch_admitted(a, card, panes, runtime, dry_run=dry_run,
                                 window_restore=window_restore,
@@ -16541,6 +16872,7 @@ def _safeguard_reports(a, agents, rep, panes):
         return message.id
     from .stop_failure import state as failure_state, reconcile
     log = lambda text: print("  " + text, file=sys.stderr)
+    _page_operator_for_holds(a, rep.findings, administrator, log)
     primary, fallback = [], []
     for finding in rep.findings:
         if (finding.verdict == SAFEGUARD_BLOCKED
@@ -16550,6 +16882,108 @@ def _safeguard_reports(a, agents, rep, panes):
         else:
             fallback.append(finding)
     return primary + safeguard.report(a.root, fallback, agents, panes, _plate(a), deliver, log)
+
+
+def _failure_reviewer(a, held: str) -> tuple[str | None, str]:
+    """Who may end a safety hold: the administrator or the operator, never the
+    held agent itself and never a job. Returns (reviewer, refusal)."""
+    from .tier import find_administrator
+    if (job := _enclosing_job(a)):
+        return None, f"this process runs inside ephemeral job {job}"
+    caller = (_me(a) or "").strip()
+    if not caller:
+        # A shell with no crew identity is the operator's own terminal.
+        operator = _deployment_default(a, "SHANTY_OPERATOR") or ""
+        return f"operator:{operator}" if operator else "operator", ""
+    if caller == held:
+        return None, (f"{held} cannot review its own hold; the administrator or "
+                      "the operator clears it")
+    if caller in _operator_names(a):
+        return f"operator:{caller}", ""
+    try:
+        card = _registry(a).get(caller)
+    except LookupError:
+        return None, f"{caller} is neither a crew card nor a declared operator"
+    if card.role == "administrator" or caller == find_administrator(_registry(a)):
+        return caller, ""
+    return None, f"{caller} is a {card.role}; only the administrator or the operator clears a hold"
+
+
+def _cmd_failure(a) -> int:
+    """st agent failure <agent> [--clear --reason TEXT] — the reviewed end of a
+    StopFailure hold. Before this, the only way out was a hand `mv` of the
+    record, and the administrator's own hold had no reviewer at all."""
+    from . import stop_failure
+    path = stop_failure._path(a.root, a.agent)
+    if not a.clear:
+        verdict = stop_failure.state(a.root, a.agent)
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            record = None
+        except (OSError, ValueError) as e:
+            record = {"unreadable": f"{type(e).__name__}: {e}"}
+        if a.json:
+            print(json.dumps({"agent": a.agent, "state": verdict, "record": record}, sort_keys=True))
+        elif record is None:
+            print(f"{a.agent}: no StopFailure record")
+        else:
+            held = "holds every delivery" if verdict == "safeguard-blocked" else "holds nothing"
+            print(f"{a.agent}: {verdict or 'retired by relaunch'} ({held}); "
+                  f"requests={','.join(record.get('requests', [])) or 'UNKNOWN'}; record {path}")
+        return OK
+    if not (a.reason or "").strip():
+        print("  refused: --clear needs --reason", file=sys.stderr)
+        return REFUSED
+    reviewer, refusal = _failure_reviewer(a, a.agent)
+    if refusal:
+        print(f"  refused: {refusal}", file=sys.stderr)
+        return REFUSED
+    try:
+        receipt = stop_failure.clear(a.root, a.agent, reason=a.reason, by=reviewer)
+    except LookupError as e:
+        print(f"  {e}; nothing to clear", file=sys.stderr)
+        return REFUSED
+    if a.json:
+        print(json.dumps(receipt, sort_keys=True))
+    else:
+        print(f"cleared {receipt['verdict']} on {a.agent} by {reviewer} at "
+              f"{receipt['cleared_at']}: {receipt['reason']}")
+        print(f"  receipt: {receipt['record']} (and receipts.jsonl beside it); "
+              "deliveries resume on the next tend pass")
+    return OK
+
+
+def _page_operator_for_holds(a, findings, administrator, log) -> list[str]:
+    """A hold whose notice nobody can read reaches the operator (see
+    stop_failure.page_operator). A missing operator is loud, never silent."""
+    from . import stop_failure
+    from .tend import SAFEGUARD_BLOCKED
+    operator = _deployment_default(a, "SHANTY_OPERATOR") or next(iter(sorted(_operator_names(a))), "")
+    paged = []
+    for finding in findings:
+        if finding.verdict != SAFEGUARD_BLOCKED:
+            continue
+        since = stop_failure.held_since(a.root, finding.agent)
+        if since is None:
+            continue
+        if not operator:
+            if (finding.agent == administrator
+                    or time.time() - since >= stop_failure.PAGE_AFTER):
+                log(f"⚠ safeguard hold on {finding.agent} needs the operator, and no operator "
+                    "is declared (SHANTY_OPERATOR or [inbox] operators): page UNKNOWN")
+            continue
+        def deliver(text):
+            message = _inbox(a, default="beads").deliver(operator, text, frm="st-tend")
+            return getattr(message, "id", None)
+        try:
+            if stop_failure.page_operator(a.root, finding.agent, administrator=administrator,
+                                          deliver=deliver):
+                paged.append(finding.agent)
+                log(f"paged operator {operator}: safeguard hold on {finding.agent}")
+        except Exception as e:  # noqa: BLE001 — one failed page must not stop the rest
+            log(f"⚠ operator page for {finding.agent} UNKNOWN ({type(e).__name__}: {e})")
+    return paged
 
 
 def _automatic_cycle_refusal(card, session: str, panes, runtime, root=None,
@@ -20105,7 +20539,10 @@ def _tend_once(a, quiet: bool = False) -> int:
         from .refill import from_cli as refill_from_cli
         _fleet_sweep("auto-refill", lambda: refill_from_cli(a, reg, panes, runtime, cfg, log=_log))
 
-        _sweep("safeguard-report", lambda: _safeguard_reports(a, agents, rep, panes))
+        # Mandatory: an operator page that waits on the sweep budget is the
+        # silence this sweep exists to end.
+        _sweep("safeguard-report", lambda: _safeguard_reports(a, agents, rep, panes),
+               must_run=True)
         _fleet_sweep("stopped-owner", _stopped_owner_deadlines)
         _fleet_sweep("priority-advisory", _priority_report)
         def _role_ranking_report():

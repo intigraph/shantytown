@@ -1952,6 +1952,7 @@ def test_st_posts_the_attended_review_comment_with_fixed_argv(store, monkeypatch
     real = cli._spawn_post_review_comment
     monkeypatch.setattr(cli, "_spawn_post_review_comment",
                         lambda *a, **k: real(*a, run=lambda argv, **kw: calls.append((argv, kw)) or _R()))
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))  # forge review: its own tests
     head = "b" * 40
     assert _st(root, "--report", "--verdict", "request-changes", "--head", head,
                "--summary", "1. a test cannot fail") in (cli.OK, cli.CANNOT_TELL)
@@ -4611,7 +4612,127 @@ def test_an_old_blocked_report_or_a_finished_job_never_refuses(store, monkeypatc
     assert _task(root, "it-1") == cli.OK
     (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
     _blocked(root, second["name"], verdict="done")
+    # A done job that published a change does not hold the item; one that
+    # published nothing does (test_a_done_job_that_published_nothing_...).
+    rec = eph.read(root, second["name"])
+    rec["publication"] = {"branch": "wt/x", "head": "d" * 40, "verified": True}
+    eph.write(root, rec)
     assert _task(root, "it-1") == cli.OK and len(launched) == 3
+
+
+# --- a task job on an item a job already found landed ---------------------------
+
+def _landed(root, name, **extra):
+    rec = _blocked(root, name, verdict="done",
+                   summary="No code change needed: already on main at abc1234.\nmore")
+    rec.update(extra)
+    eph.write(root, rec)
+    return rec
+
+
+def test_landed_refusal_pure_cases():
+    now = 10_000.0
+    prior = {"name": "eph-task-aaaaaa", "ended_at": now - 7200,
+             "result": {"summary": "already landed in #12\nsecond line"}}
+    why = eph.landed_refusal("it-1", prior, None, None, now, ancestors=[])
+    assert "eph-task-aaaaaa reported done 2.0 h ago and published nothing" in why
+    assert '"already landed in #12"' in why and "second line" not in why
+    assert why.endswith("re-run with: --despite-landed REASON")
+    assert "UNKNOWN" in eph.landed_refusal("it-1", prior, None, None, now)
+    cited = eph.landed_refusal("it-1", prior, None, None, now, ancestors=["e" * 40])
+    assert "ancestors of origin's default branch: eeeeeeeeeeee" in cited
+    assert eph.landed_refusal("it-1", None, None, None, now) is None
+    assert eph.landed_refusal("it-1", prior, None, "deliberate recheck", now) is None
+    assert eph.landed_refusal("it-1", prior, None, "  ", now) is not None
+    later = "1970-01-01T02:30:00Z"    # 9_000 s, after the report at 2_800 s
+    crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
+    assert eph.landed_refusal("it-1", prior, crew, None, now) is None
+    job = {"rows": [{"author": "eph-task-bbbbbb", "when": later}]}
+    assert eph.landed_refusal("it-1", prior, job, None, now)
+    notice = {"rows": [dict(crew["rows"][0], gist="[pool] recruited as q-1")]}
+    assert eph.landed_refusal("it-1", prior, notice, None, now)
+
+
+def test_landed_result_takes_only_a_done_report_that_published_nothing(store, monkeypatch):
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (rec,) = eph.live(root)
+    _landed(root, rec["name"])
+    assert eph.landed_result(root, "it-1", time.time())["name"] == rec["name"]
+    assert eph.landed_result(root, "it-2", time.time()) is None
+    for change in ({"publication": {"head": "d" * 40, "verified": True}},
+                   {"branch_checkpoint": {"head": "d" * 40}},
+                   {"end_publication": {"state": "published"}},
+                   {"end_publication": {"state": "unpublished"}}):
+        _landed(root, rec["name"], **change)
+        assert eph.landed_result(root, "it-1", time.time()) is None, change
+        fresh = eph.read(root, rec["name"])
+        for key in change:
+            fresh.pop(key)
+        eph.write(root, fresh)
+    _landed(root, rec["name"], end_publication={"state": "no-work"})
+    assert eph.landed_result(root, "it-1", time.time()) is not None
+    for verdict in ("blocked", "failed"):
+        _blocked(root, rec["name"], verdict=verdict)
+        assert eph.landed_result(root, "it-1", time.time()) is None
+    _blocked(root, rec["name"], verdict="done")
+    fresh = eph.read(root, rec["name"])
+    fresh["result"]["cause"] = "timeout"
+    eph.write(root, fresh)
+    assert eph.landed_result(root, "it-1", time.time()) is None
+
+
+def test_a_done_job_that_published_nothing_holds_the_item_until_overridden(
+        store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _landed(root, first["name"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "No code change needed: already on main at abc1234." in err
+    assert "--despite-landed REASON" in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert _task(root, "it-1", "--despite-landed", "lead wants a recheck") == cli.OK
+    assert len(launched) == 2
+    (rec,) = [r for r in eph.live(root) if r["item"] == "it-1" and r["name"] != first["name"]]
+    assert rec["preflight_overrides"]["landed"] == "lead wants a recheck"
+
+
+def test_a_crew_comment_after_the_landed_report_lifts_the_hold(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _landed(root, first["name"])
+    from datetime import datetime, timezone
+    when = datetime.now(timezone.utc).isoformat()
+    from shantytown import job_context
+    monkeypatch.setattr(job_context, "current_comments", lambda tracker, item, timeout=2: {
+        "state": "PARTIAL", "rows": [{"author": "sattler", "when": when}]})
+    assert _task(root, "it-1") == cli.OK and len(launched) == 2
+
+
+def test_cited_ancestors_verifies_only_commits_on_the_default_branch(tmp_path):
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "a")
+    landed = git("rev-parse", "HEAD")
+    assert eph.cited_ancestors(f"landed at {landed[:8]}", tmp_path) is None   # no origin/HEAD: UNKNOWN
+    git("update-ref", "refs/remotes/origin/main", landed)
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git("checkout", "-q", "-b", "side")
+    git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "b")
+    side = git("rev-parse", "HEAD")
+    text = f"landed at {landed[:8]}; side work {side}; not a sha deadbeefcafe; word abc1234x"
+    assert eph.cited_ancestors(text, tmp_path) == [landed]
+    assert eph.cited_ancestors("no commits here", tmp_path) == []
+    assert eph.cited_ancestors("x", None) is None
 
 
 # --- a task job on an item that cannot be advanced (aegis-n27d.8) --------------

@@ -336,3 +336,16 @@ def test_ledger_entries_skips_archive_months_before_since(root):
                       if n and n.startswith("eph-"))
     assert names() == ["eph-review-may.json", "eph-review-now.json"]
     assert names(since=NOW - 3 * DAY) == ["eph-review-now.json"]
+
+
+def test_archived_change_requests_count_towards_automatic_limit(root):
+    from shantytown import pr_events
+    target = ("o/r", 7)
+    for i in range(3):
+        _job(root, f"eph-review-old{i}", head=str(i) * 40,
+             result={"verdict": "request-changes", "summary": f"finding {i}"})
+    assert arc.archive_pass(root, NOW) == ["ledger archive: moved 3 finished records"]
+    history = eph.review_history(root, {"it-1"}, {target})
+    assert pr_events.change_rounds(history, "it-1") == 3
+    assert pr_events.change_rounds(history, "other", target) == 3
+    assert pr_events.change_rounds(history, "other", ("forgejo", "o/r", 7)) == 0
