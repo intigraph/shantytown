@@ -346,3 +346,29 @@ def test_ask_metadata_is_preserved_by_exact_projection(monkeypatch):
     item = seeds_item.read_item(value, "test-one")
     assert (item.issue_type, item.unblocks, item.default, item.expires_at) == (
         "ask", "test-linked", "Keep the existing choice", "2026-12-01T00:00:00Z")
+
+
+@pytest.mark.parametrize("graph", [GRAPH, GRAPH + "#seeds-ephemeral"])
+def test_display_detects_legacy_elsewhere_on_board_in_one_query(monkeypatch, graph):
+    from rdflib import Dataset, Literal, URIRef
+
+    store = Dataset()
+    legacy = URIRef(seeds_item.LEGACY)
+    for number in range(3):
+        store.graph(URIRef(graph)).add((URIRef(f"urn:other:{number}"), legacy, Literal(1)))
+    value, _ = tracker(monkeypatch, [])
+    value._native_projection = None
+    expected = SimpleNamespace(id="test-one")
+    monkeypatch.setattr(value, "get", lambda key: expected)
+    calls = []
+
+    def query(proof, text, timeout, *, verbose):
+        calls.append(text)
+        result = [{str(k): str(v) for k, v in row.asdict().items()}
+                  for row in store.query(text)]
+        assert len(result) == 1
+        return {"rows": result}
+
+    monkeypatch.setattr(seeds_item, "_query", query)
+    assert seeds_item.read_item(value, "test-one", display=True) is expected
+    assert len(calls) == 1
