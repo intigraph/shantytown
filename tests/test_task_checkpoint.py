@@ -297,7 +297,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         head = git(ws, 'rev-parse', 'HEAD')
     base = rec['worktree_base_sha']
     branch = f"wt/{rec['name']}"
-    rec.update(item=item, forge=forge)
+    rec.update(item=item, forge=forge, harness='codex')
     eph.write(root, rec)
     calls, writes, pushes = [], [], []
     visible = fault in ('base', 'changed', 'existing')
