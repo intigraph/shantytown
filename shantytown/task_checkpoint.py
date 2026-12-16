@@ -276,9 +276,34 @@ def reconcile_resumed_pr(rec, api):
     forge is read for the resumed branch first: a PR found, or an unreadable
     answer, refuses; only a definite "none" lets creation continue."""
     saved = rec.get('resume_branch') or {}
-    branch = saved.get('branch')
-    if not branch:
+    if not saved:
         return
+    for entry in [*resume_lineage(saved), saved]:
+        _reconcile_branch(rec, api, entry)
+
+
+_LINEAGE_MAX = 16
+
+
+def resume_lineage(saved):
+    """Keep the full history or refuse, since a dropped branch could own a PR."""
+    lineage = saved.get('lineage', [])
+    if not isinstance(lineage, list) or len(lineage) > _LINEAGE_MAX:
+        raise eph.Refused('resume lineage is malformed or too long; reconcile by hand before any PR')
+    entries = []
+    for entry in lineage:
+        if isinstance(entry, str):
+            entry = {'branch': entry}
+        if (not isinstance(entry, dict) or not isinstance(entry.get('branch'), str)
+                or not entry['branch'].startswith('wt/') or not entry['branch'][3:]
+                or ('pr' in entry and not pending_pr(entry['pr']))):
+            raise eph.Refused('resume lineage is malformed; reconcile by hand before any PR')
+        entries.append(entry)
+    return entries
+
+
+def _reconcile_branch(rec, api, saved):
+    branch = saved['branch']
     try:
         found = preflight.candidate_prs(api, rec['repo'], branch)
     except Exception as error:
@@ -472,5 +497,12 @@ def resume(root, rec):
             rec['pr'] = pub['pr']
         else:
             rec['resume_branch'] = {'branch': pub['branch'], 'head': pub['head']}
+            prior = latest.get('resume_branch')
+            if prior:
+                # A branch listing can miss a PR whose number was returned before
+                # read-back failed. Keep that evidence across intermediate jobs.
+                entry = {key: prior[key] for key in ('branch', 'pr') if key in prior}
+                lineage = [*resume_lineage(prior), entry]
+                rec['resume_branch']['lineage'] = resume_lineage({'lineage': lineage})
             if pending_pr(pub.get('pr')):
                 rec['resume_branch']['pr'] = pub['pr']

@@ -2966,6 +2966,11 @@ A respawn selects the latest verified publication for the same item, repository
 and forge. A PR is adopted, and admission re-reads it and leases its current head;
 a branch-only checkpoint is named in the new job's prompt to fetch, verify and merge. An explicit
 PR takes precedence. Closed or moved bindings remain subject to admission gates.
+Before creating a PR, the controller checks the resumed branch and up to 16
+earlier branches in its history. If a create returned a PR number that could
+not be verified, the controller also checks that number directly when the
+branch listing is empty. An open PR, unreadable state, or malformed or longer
+history blocks creation until reconciled.
 The next twenty task endings must be inspected to measure the operational
 target of zero local-only endings; fixtures alone cannot establish that result.
 

@@ -31,7 +31,9 @@ NEVER_RAN_NOTE = "{cause} before start; the job never ran; result recorded by th
 
 def summary(rec, evidence):
     result = rec['result']
-    publication = rec.get('publication') or rec.get('end_publication') or {}
+    ending = rec.get('end_publication') or {}
+    publication = rec.get('publication') or ending
+    checkpoint = ending if ending.get('state') == 'pushed' else ending.get('checkpoint') or {}
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
@@ -40,6 +42,10 @@ def summary(rec, evidence):
         parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
     if repo and pr:
         parts.append(f'PR: {repo}#{pr}.')
+    elif checkpoint.get('branch') and checkpoint.get('head'):
+        # A failed final push can leave only the earlier verified head recoverable.
+        parts.append(f"Checkpoint: {checkpoint['branch']}.")
+        head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')
     pointer = f" Evidence: {evidence}."

@@ -297,7 +297,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         head = git(ws, 'rev-parse', 'HEAD')
     base = rec['worktree_base_sha']
     branch = f"wt/{rec['name']}"
-    rec.update(item=item, forge=forge)
+    rec.update(item=item, forge=forge, harness='codex')
     eph.write(root, rec)
     calls, writes, pushes = [], [], []
     visible = fault in ('base', 'changed', 'existing')
@@ -382,12 +382,14 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
     monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
+    comments = []
+
     def publish():
         if ending:
-            # Non-DONE endings keep the WIP draft; the DONE rows finalize it.
             verdict = 'done' if done else 'blocked'
             result, _ = eph.finish(root, rec['name'], verdict, SUMMARY if done else '', 'report',
-                                   persist_event=lambda *a: None, comment=lambda *a: None,
+                                   persist_event=lambda *a: None, comment=lambda *a: comments.append(a),
+                                   create_evidence=lambda *a: 'run-1',
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == verdict
             if fault in (None, 'existing') and not (visibility == 'unknown' or payload == 'secret' or (visibility == 'public' and payload == 'tracker')):
@@ -411,10 +413,15 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         if ending:
             result = publish()
             outcome = result['end_publication']
+            assert len(comments) == 1 and comments[0][0] == item
+            body = comments[0][1]
             if refused:
+                assert 'Checkpoint:' not in body
                 assert outcome['state'] == 'unpublished', outcome
                 assert checkpoint.preserve(root, result, api=None) == ''
             else:
+                assert f'Checkpoint: {branch}. SHA: {head}.' in body
+                assert 'PR:' not in body
                 assert outcome == {'state': 'pushed', 'head': head, 'branch': branch}, outcome
                 assert 'pr' not in result or not result['pr']
         elif refused:
@@ -905,6 +912,8 @@ def test_refused_ending_names_the_focused_push_and_respawn_resumes_it(source, mo
     assert remote_head == a
     ended = eph.read(root, rec['name'])
     ended['result'] = {'verdict': 'blocked'}
+    from shantytown import job_evidence
+    assert f"Checkpoint: wt/{rec['name']}. SHA: {a}." in job_evidence.summary(ended, 'run-1')
     eph.write(root, ended)
     new = {**ended, 'name': 'eph-task-def456', 'publication': None, 'result': None,
            'branch_checkpoint': None, 'end_publication': None}
@@ -1181,3 +1190,75 @@ def test_unreadable_resumed_branch_pr_state_refuses_creation(source, monkeypatch
         checkpoint.reconcile_resumed_pr(rec, api=None)
     monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', lambda *a: [])
     assert checkpoint.reconcile_resumed_pr(rec, api=None) is None
+
+
+@pytest.mark.parametrize('number_returned', [False, True])
+def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch, number_returned):
+    """A creates #41 but cannot verify it; B resumes A and ends
+    blocked on its own branch; C resumes B. C must still find #41 on A's
+    branch, so exactly one PR is ever created across the chain."""
+    root, ws, rec = source
+    _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    forge, creates = {}, []
+
+    def create(ws_, repo, base, item, body, title, decisions, **kwargs):
+        branch = checkpoint.preflight.git(ws_, 'symbolic-ref', '--short', 'HEAD')
+        if branch in forge:
+            raise checkpoint.preflight.Refused('candidate branch already has an open PR')
+        creates.append(branch)
+        forge[branch] = 40 + len(creates)
+        if number_returned:
+            return {'number': forge[branch], 'created': f'https://github.com/{repo}/pull/{forge[branch]}'}
+        raise OSError('connection reset after the server created the PR')
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
+                        lambda api, repo, branch: [forge[branch]] if branch in forge and not number_returned else [])
+
+    def job(name, spawned_at, verdict, prior):
+        git(ws, 'checkout', '-qb', f'wt/{name}')
+        new = {**prior, 'name': name, 'publication': None, 'result': None, 'pr': None,
+               'branch_checkpoint': None, 'end_publication': None, 'resume_branch': None,
+               'spawned_at': spawned_at}
+        checkpoint.resume(root, new)
+        eph.write(root, new)
+        (ws / 'module.py').write_text(f'{name}\n')
+        git(ws, 'commit', '-qam', 'fix(module): continue the change')
+        note = checkpoint.preserve(root, eph.read(root, name), api=lambda *a, **k: {},
+                                   verdict=verdict, summary='Finished the module change.')
+        ended = eph.read(root, name)
+        ended['result'] = {'verdict': 'blocked'}
+        eph.write(root, ended)
+        return note, ended
+
+    (ws / 'module.py').write_text('a\n')
+    git(ws, 'commit', '-qam', 'fix(module): start the change')
+    checkpoint.preserve(root, eph.read(root, rec['name']), api=lambda *a, **k: {},
+                        verdict='done', summary='Finished the module change.')
+    a = eph.read(root, rec['name'])
+    a['result'] = {'verdict': 'blocked'}
+    eph.write(root, a)
+    first_branch = f"wt/{rec['name']}"
+    assert forge == {first_branch: 41}
+    _, b = job('eph-task-bbb111', 2, 'blocked', a)
+    assert b['resume_branch']['branch'] == first_branch and b['branch_checkpoint']
+    note, c = job('eph-task-ccc222', 3, 'done', b)
+    assert c['resume_branch']['branch'] == 'wt/eph-task-bbb111'
+    mark = 'unverified:#41' if number_returned else 'unknown'
+    assert c['resume_branch']['lineage'] == [{'branch': first_branch, 'pr': mark}]
+    assert 'already has PR #41' in note
+    assert creates == [first_branch]
+
+
+def test_malformed_or_overlong_resume_lineage_refuses(source):
+    _, _, rec = source
+    for lineage in ({}, [{'branch': 'wt/old', 'pr': 'invalid'}],
+                    ['not-a-job-branch'], 'wt/x', [f'wt/eph-task-{i}' for i in range(17)]):
+        rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'lineage': lineage}
+        with pytest.raises(eph.Refused, match='lineage'):
+            checkpoint.reconcile_resumed_pr(rec, api=None)
