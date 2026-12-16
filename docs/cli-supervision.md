@@ -590,8 +590,13 @@ cannot establish idleness. The first observation starts the clock, so a restart
 without an observation ledger cannot claim earlier idle time.
 
 Notices use durable inbox receipts independent of generic stop notifications,
-with a separate hourly limit for each recipient. Partial delivery retries the
-same payload and receipt identity. Build requests include the exact task spawn
+one per recipient, holder and item for each idle stall. Each sweep updates
+the duration, reason, UTC last observation and tick count in the local
+handoff ledger. `st inbox` shows these on the same receipt. The underlying
+transport retains the initial payload for exact retries and acknowledgments.
+Reading a notice keeps it quiet for that stall. Tend marks its receipt read
+when the stall clears. An unreadable pane alone cannot prove recovery.
+Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
 merge, the full `--head` SHA. Missing bindings are never guessed. Apply has no
