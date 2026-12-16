@@ -174,3 +174,37 @@ def test_spawn_item_context_refuses_a_path_shaped_id_before_reading(monkeypatch)
     a = SimpleNamespace(root="/nonexistent")
     assert cli._spawn_item_context(a, "../etc") == ""
     assert tracker.calls == [] and a._spawn_item_shown is None
+
+
+def test_presence_read_binds_each_subject_and_chunks(monkeypatch):
+    from shantytown import seeds_item
+    queries = []
+
+    def query(proof, text, timeout, **kw):
+        queries.append(text)
+        present = seeds_plate.SEEDS + "item/fixture-a1"
+        return {"rows": [{"item": {"type": "literal", "value": present}}] if present in text else [],
+                "truncated": False}
+    monkeypatch.setattr(seeds_item, "_query", query)
+    ids = ["fixture-a1"] + [f"fixture-t{i:03d}" for i in range(seeds_item.PRESENCE_CHUNK)]
+    assert seeds_item.present_items(Tracker(_row([])), ids) == {"fixture-a1"}
+    assert len(queries) == 2
+    # Bound subjects, as the exact read uses: a VALUES-bound subject scanned
+    # the graph (6.6 s of store time against 0.02 s, measured live).
+    assert "VALUES" not in queries[0] and "<" + seeds_plate.SEEDS + "item/fixture-a1> ?p" in queries[0]
+    assert BOARD + "#seeds-ephemeral" in queries[0]
+
+
+@pytest.mark.parametrize("rows", [[{"item": "https://elsewhere.invalid/x"}], [{"other": 1}], ["x"]])
+def test_presence_read_refuses_rows_it_did_not_ask_for(monkeypatch, rows):
+    from shantytown import seeds_item
+    monkeypatch.setattr(seeds_item, "_query", lambda *a, **k: {"rows": rows, "truncated": False})
+    with pytest.raises(ValueError):
+        seeds_item.present_items(Tracker(_row([])), ["fixture-a1"])
+
+
+def test_presence_read_refuses_a_truncated_answer(monkeypatch):
+    from shantytown import seeds_item
+    monkeypatch.setattr(seeds_item, "_query", lambda *a, **k: {"rows": [], "truncated": True})
+    with pytest.raises(ValueError):
+        seeds_item.present_items(Tracker(_row([])), ["fixture-a1"])

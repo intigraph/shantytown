@@ -277,6 +277,14 @@ class SdTracker(BrTracker):
         from .seeds_item import read_item
         return read_item(self, item_id)
 
+    def present_ids(self, identifiers):
+        """Which exact ids have any board fact, batched; None where defer_read
+        would not use the native projection (the caller then reads each id)."""
+        if not self.quipu or not self._use_remote_projection():
+            return None
+        from .seeds_item import present_items
+        return present_items(self, identifiers)
+
     def capacity_read(self, item_id):
         """Fresh seed fields for producer admission, retaining the owner fence."""
         return self.defer_read(item_id)

@@ -222,6 +222,47 @@ def _fields_query(graphs, subject):
             + " UNION ".join(branches) + f" }} LIMIT {CAP}")
 
 
+PRESENCE_CHUNK = 64
+
+
+def present_items(tracker, identifiers) -> set[str]:
+    """The ids among `identifiers` with ANY fact on the board, in one query
+    per PRESENCE_CHUNK ids.
+
+    The publication guard read every four-character token of a public diff
+    with its own exact item query: dozens of Seeds requests per job. This
+    answer is a superset of read_item's: an id absent here is exactly its
+    ItemNotFound, and a present id must still take read_item's identity checks.
+    Each branch binds its subject, as read_item does; a VALUES-bound subject
+    took 6.6 s of store time against 0.02 s for this shape, measured live.
+    """
+    identifiers = sorted(set(identifiers))
+    for identifier in identifiers:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier):
+            raise ValueError("item ID must be an opaque identifier, not a path")
+    proof = tracker.prove_store()
+    graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
+    present = set()
+    for start in range(0, len(identifiers), PRESENCE_CHUNK):
+        subjects = {SEEDS + "item/" + quote(identifier, safe=""): identifier
+                    for identifier in identifiers[start:start + PRESENCE_CHUNK]}
+        branches = " UNION ".join(
+            f"{{ GRAPH {_iri(graph)} {{ {_iri(subject)} ?p ?value }} "
+            f'BIND("{subject}" AS ?item) }}'
+            for subject in subjects for graph in graphs)
+        result = _query(proof, f"SELECT DISTINCT ?item WHERE {{ {branches} }}", tracker.timeout,
+                        verbose=True)
+        if result.get("truncated") or result.get("partial") or result.get("has_more"):
+            raise ValueError("item presence read incomplete")
+        for row in result["rows"]:
+            cell = row.get("item") if isinstance(row, dict) else None
+            cell = cell.get("value") if isinstance(cell, dict) else cell
+            if cell not in subjects:
+                raise ValueError("item presence row unreadable")
+            present.add(subjects[cell])
+    return present
+
+
 def read_item(tracker, identifier):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier):
         raise ValueError("item ID must be an opaque identifier, not a path")
