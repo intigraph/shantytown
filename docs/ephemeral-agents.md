@@ -871,9 +871,13 @@ before any retry.
   failed escalation stays pending and retries on the next drain without spawning.
   Settlement follows durable escalation; retries use the same notification key. A
   capped PR does not land by itself; a human reviews, fixes or merges it. A
-  merge event for an approved head is never capped. Only drain-admitted reviews
-  count, so a review spawned by hand is not a round, and re-admitting the same
-  head is not a new round either.
+  merge event for an approved head is never capped. The drain counts each admitted head once.
+  A separate limit stops automatic reviews and repairs after three distinct
+  heads receive REQUEST-CHANGES on the item or forge PR. This includes manual
+  review results and archived jobs. The pool skips capped items and queued
+  jobs recheck the limit at admission. The result goes to the lead with the
+  administrator as fallback. A manual repair remains available and receives
+  the prior review summaries for the PR as untrusted data.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
   emitter bug. `--dry-run` prints the spawns and settles nothing.
 

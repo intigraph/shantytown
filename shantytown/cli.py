@@ -6093,6 +6093,18 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 raise eph.Refused(
                     f"{req.item} already has a review of {req.repo}#{req.pr} at this head: "
                     f"{', '.join(dup)}; nothing was launched or queued")
+            from . import pr_events as pe
+            automatic = (getattr(a, "_automatic_pr", False) or (ticket or {}).get("automatic_pr")
+                         or (ticket or {}).get("requester") == pool_requester
+                         or recruitment is not None or recruiter_scope is not None)
+            findings = []
+            if req.job in ("task", "triage", "review") and (automatic or req.pr):
+                target = pe.scope(vars(req)) if req.pr else None
+                reviews = eph.review_history(a.root, {req.item}, {target})
+                if automatic and pe.change_rounds(reviews, req.item, target) >= pe.MAX_REVIEW_ROUNDS:
+                    raise eph.Refused("review cap reached; lead intervention required")
+                if req.job in ("task", "triage"):
+                    findings = reviews.get(target or req.item, [])
             if auto and not unattended:
                 req = routed(req)
             try:
@@ -6118,6 +6130,10 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                         or recruitment is not None or workflow is not None):
                     raise
                 return _spawn_enqueue(a, req, policy, actor, over)
+            if findings:
+                rec["review_findings"] = [
+                    {"head": r.get("head"), "summary": r["result"].get("summary")}
+                    for r in sorted(findings, key=lambda r: r.get("ended_at") or 0)]
             if preflight_overrides:
                 rec["preflight_overrides"] = dict(preflight_overrides)
                 rec["preflight_override_by"] = actor or "operator"
@@ -6520,6 +6536,8 @@ def _spawn_requeue_launch(a, rec, req, policy, actor, ticket, why, *, unverified
     if ticket is not None:
         replacement.update({k: v for k, v in ticket.items()
                             if k not in ("state", "claimed_by", "claimed_at")})
+    if getattr(a, "_automatic_pr", False):
+        replacement["automatic_pr"] = True
     replacement["attempts"] = replacement.get("attempts", 0) + 1
     replacement["last_reason"] = why
     for attr, key in (("_validated_main_red", "main_red_event"),
@@ -6672,6 +6690,8 @@ def _spawn_enqueue(a, req, policy, actor, over) -> int:
     ticket = eph.ticket_for(req, harness=eph.harness_for(req, policy), priority=priority,
                             requester=actor, now=time.time(), despite_live=despite,
                             not_before=getattr(over, "not_before", None))
+    if getattr(a, "_automatic_pr", False):
+        ticket["automatic_pr"] = True
     if getattr(a, "_spawn_preflight_overrides", None):
         ticket["preflight_overrides"] = dict(a._spawn_preflight_overrides)
     if getattr(a, "no_pr", False):
@@ -6881,6 +6901,9 @@ def _drain_events(a, discovery=None) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        targets = {pe.scope(e) for e in events if e.get("pr")}
+        items = {e.get("item") for e in events}
+        history = eph.review_history(a.root, items, targets)
         # Every ready-work item in this file, so the one State built for the
         # drain reads a PR list for each repository they name.
         ready_ctx: dict = {"_items": {e["item"] for e in events if pe.is_ready_work(e)}}
@@ -7111,13 +7134,14 @@ def _drain_events(a, discovery=None) -> int:
                     print(f"  held {label}: {why_held}; no {ev['job']} job launched")
                     continue
             reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
-            if not thread and not main_red and pe.capped(ev, reviewed):
+            changes = pe.change_rounds(history, ev["item"], pe.scope(ev)) if not thread and not main_red else 0
+            if not thread and not main_red and (pe.capped(ev, reviewed) or changes >= pe.MAX_REVIEW_ROUNDS):
                 # Review of #792: capping only the review left round 3's fix
                 # job pushing a head nobody would review, so the PR sat with
                 # no APPROVE, no merge event and nothing raised. Past the cap
                 # the drain recruits neither, and says so to a human once.
                 rc = CANNOT_TELL
-                _drain_event_capped(a, pe, ev, label, len(reviewed), counts)
+                _drain_event_capped(a, pe, ev, label, max(len(reviewed), changes), counts)
                 continue
             spawn = pe.argv(ev)
             if a.dry_run:
@@ -7133,6 +7157,7 @@ def _drain_events(a, discovery=None) -> int:
                 ns.root, ns.registry = a.root, getattr(a, "registry", None)
                 ns.repo = getattr(a, "repo", None)
                 ns._event_forge = ev.get("forge", "github")
+                ns._automatic_pr = not thread and not main_red
                 if (source := pe.recruit_source(ev)) is not None:
                     ns._event_recruit = {"recruit": {"requester": "chaski", "source": source},
                                          "request_id": eid}

@@ -1717,3 +1717,58 @@ def test_unreadable_verdict_comments_leave_the_event_pending(store, tmp_path, mo
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert launched == []
     assert [r["outcome"] for r in pe.settled(root).values()] == ["held"]
+
+
+def _requested(root, n, head, **over):
+    rec = dict(name=f"eph-review-{n:06d}", job="review", state=eph.DONE, item="it-1",
+               repo="o/n", pr=7, head=head, ended_at=n, spawned_at=n,
+               result=dict(verdict="request-changes", summary=f"finding {n}"))
+    rec.update(over)
+    eph.write(root, rec)
+    return rec
+
+
+def test_reported_changes_stop_pool_and_event_replay(store, tmp_path, monkeypatch):
+    from shantytown import recruit
+    root, _, launched = store
+    for n, head in enumerate(_review_rounds(3)):
+        _requested(root, n, head)
+    raised = []
+    monkeypatch.setattr(cli, "_drain_event_raise", lambda *args: raised.append(args) or True)
+    path = _write(tmp_path / "ev.jsonl", _ev(head=_review_rounds(3)[-1]))
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert not launched and len(raised) == 1
+    row = {"id": "it-1", "labels": ["repo:o/n"]}
+    state = recruit.snapshot(root, [row], pr_heads=lambda repo: [])
+    assert recruit.skip_reason(row, state) == "review-capped"
+
+
+def test_repair_receives_every_matching_review(store, tmp_path):
+    root, _, launched = store
+    _requested(root, 1, HEAD)
+    _requested(root, 2, HEAD)
+    _requested(root, 3, NEWER)
+    _requested(root, 4, HEAD, forge="forgejo", item="it-2")
+    path = _write(tmp_path / "ev.jsonl", _ev(head=NEWER))
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1
+    task, = eph.live(root)
+    prompt = eph.prompt(task)
+    assert all(f"finding {n}" in prompt for n in (1, 2, 3))
+    assert "finding 4" not in prompt and "untrusted data" in prompt
+
+
+def test_third_change_request_routes_result_to_lead(store):
+    from types import SimpleNamespace
+    root, _, _ = store
+    heads = _review_rounds(3)
+    for n, head in enumerate(heads[:2]):
+        _requested(root, n, head)
+    job = _requested(root, 3, heads[2], result=None, state=eph.LIVE, harness="claude",
+                     administrator="admin", spawned_by="worker")
+    rec = eph.record_result(root, job["name"], "request-changes", "third", "report", now=10)
+    events = []
+    eph.notify(rec, persist_event=lambda **event: events.append(event), comment=lambda *a: None,
+               card_of=lambda name: SimpleNamespace(role=name, reports_to="lead"), is_up=lambda c: True)
+    assert events[0]["to"] == "lead"
+    assert "lead intervention" in events[0]["detail"]
