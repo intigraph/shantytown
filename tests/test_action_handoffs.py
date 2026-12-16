@@ -219,11 +219,22 @@ def test_legacy_pending_rekeys_only_on_proven_conflict(replay):
     assert replay[3][-1] == attempts[2]
 
 
-def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('backend', ['files', 'message-graph'])
+def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypatch, capsys, backend):
     from shantytown import action_handoffs, cli, ephemeral, notify
 
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
     args = NS(root=tmp_path, backend='files', count=True)
+    if backend == 'message-graph':
+        from test_message_graph_inbox import _box
+        raw, tracker = _box()
+
+        def counted(to):
+            rows = [m for m in tracker.msgs if m['to'] == to and m['read_at'] is None]
+            return dict(messages=rows, total=len(rows), has_more=False)
+
+        tracker.message_inbox = counted
+        monkeypatch.setattr(cli, '_raw_inbox', lambda *_: raw)
     box = cli._inbox(args)
     crew = [Agent(name='holder', reports_to='lead')]
     states = {'holder': NS(state='idle')}
@@ -258,6 +269,9 @@ def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypa
     for hour in range(7, 25):
         tick(hour)
     count(2)
+    if backend == 'message-graph':
+        assert len(tracker.sent) == 2
+        assert tracker.list_calls == []
     assert len(box.raw.unread('lead')) == 2
     updated, = box.unread_selected('lead', [first.id])
     assert 'idle 24h on work-123, waiting on target: apply' in updated.body
@@ -277,4 +291,10 @@ def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypa
     assert new.id != first.id
     box.mark_read('lead', [new.id])
     tick(29)
+    assert box.unread('lead') == [ordinary]
+    states.clear()
+    tick(30)
+    states['holder'] = NS(state='idle')
+    tick(31)
+    tick(32)
     assert box.unread('lead') == [ordinary]

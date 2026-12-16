@@ -86,6 +86,9 @@ class Handoffs:
                     continue
                 recipients = data['sent'].pop(old)
                 if kind == data['idle'].get(name):
+                    for receipt in recipients.values():
+                        if 'pending' in receipt:
+                            receipt['pending']['legacy_group'] = old
                     data['sent'][json.dumps([name, ident, 'idle'])] = recipients
             for card in agents:
                 state = states.get(card.name)
@@ -93,13 +96,18 @@ class Handoffs:
                     data['idle'].pop(card.name, None)
                     continue
                 since = data['idle'].setdefault(card.name, now)
-                if now - since < 900:
-                    continue
                 for item in active:
                     if item.get('assignee') != card.name or item.get('status') != 'in_progress':
                         continue
                     if any(j.get('item') == item['id'] or j.get('requester') == card.name
                            or j.get('spawned_by') == card.name for j in jobs):
+                        continue
+                    key = json.dumps([card.name, item['id'], 'idle'])
+                    recipients = set(admins + ([card.reports_to] if card.reports_to else []))
+                    if now - since < 900:
+                        # After a pane-read gap, restart the clock without
+                        # retiring or duplicating a still-unresolved notice.
+                        live.update((key, recipient) for recipient in recipients)
                         continue
                     pending = [r for r in data['pending'].values()
                                if r['item'] == item['id'] and r['requester'] == card.name]
@@ -115,9 +123,8 @@ class Handoffs:
                         body += remedy(row, item | {k: row[k] for k in ('repo', 'head') if row.get(k)})
                     else:
                         body += ', no open handoff and no live job'
-                    key = json.dumps([card.name, item['id'], 'idle'])
                     sent = data['sent'].setdefault(key, {})
-                    for recipient in sorted(set(admins + ([card.reports_to] if card.reports_to else []))):
+                    for recipient in sorted(recipients):
                         live.add((key, recipient))
                         receipt = sent.setdefault(recipient, {})
                         receipt.update(body=body, last_seen=now, ticks=receipt.get('ticks', 0) + 1)
@@ -135,7 +142,8 @@ class Handoffs:
                             # Legacy fan-out reused one global key. Only an explicit
                             # binding conflict proves this envelope did not land.
                             # Timeouts and other unknown outcomes keep the old key.
-                            if (not pending_notice['key'].startswith('[' + json.dumps(card.name) + ', ')
+                            group = pending_notice.get('legacy_group', key)
+                            if (not pending_notice['key'].startswith(group + ':')
                                     or str(error) != 'sd msg send failed: CONFLICT: delivery key '
                                                      'is already bound to a different message'):
                                 raise
@@ -179,7 +187,7 @@ class Handoffs:
 
     def current_messages(self, messages):
         """Project the mutable notice onto its immutable delivery receipt."""
-        if not any(m.body.startswith('STALL: ') for m in messages):
+        if not any((m.body or '').startswith('STALL: ') for m in messages):
             return messages
         try:
             data = json.loads(self.path.read_text())
@@ -242,7 +250,8 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
 
     def retire(recipient, ident, original):
         message = mailbox().get_message(recipient, ident)
-        if message is None or message.body != original:
+        if (message is None or message.id != ident or message.to != recipient
+                or message.body != original):
             raise RuntimeError('stall receipt binding UNKNOWN')
         mailbox().mark_read(recipient, [ident])
         inbox_count_cache.invalidate(recipient)
