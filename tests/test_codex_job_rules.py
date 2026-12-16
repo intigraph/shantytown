@@ -135,11 +135,14 @@ def test_answered_prompt_resets_the_clock_and_unknown_never_counts(tmp_path):
     assert "prompt_since" not in eph.read(tmp_path, "eph-review-a1b2c3") and not ended
 
 
-def test_reap_without_a_prompt_reader_is_unchanged(tmp_path):
-    _live(tmp_path, prompt_since=0)
+def test_missing_prompt_reader_ignores_stale_prompt_but_enforces_idle_timeout(tmp_path):
+    rec = _live(tmp_path, prompt_since=0)
     ended = []
-    eph.reap(tmp_path, now=5000, pane_alive=lambda _: True, end=lambda *a: ended.append(a))
+    kw = dict(pane_alive=lambda _: True, end=lambda *a: ended.append(a), prompt_wait_s=300)
+    eph.reap(tmp_path, now=1799, **kw)
     assert ended == []
+    eph.reap(tmp_path, now=1800, **kw)
+    assert ended == [(rec["name"], "failed", "idle timeout")]
 
 
 @pytest.mark.parametrize("job", ["triage", "task"])
