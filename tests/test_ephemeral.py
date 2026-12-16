@@ -1952,6 +1952,7 @@ def test_st_posts_the_attended_review_comment_with_fixed_argv(store, monkeypatch
     real = cli._spawn_post_review_comment
     monkeypatch.setattr(cli, "_spawn_post_review_comment",
                         lambda *a, **k: real(*a, run=lambda argv, **kw: calls.append((argv, kw)) or _R()))
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))  # forge review: its own tests
     head = "b" * 40
     assert _st(root, "--report", "--verdict", "request-changes", "--head", head,
                "--summary", "1. a test cannot fail") in (cli.OK, cli.CANNOT_TELL)

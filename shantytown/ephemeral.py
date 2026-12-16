@@ -1729,6 +1729,15 @@ _DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
          "Bash(gh pr review:*)", "Bash(gh api:*)", "Bash(gh pr edit:*)"]
 
 
+#: A task job never merges, reviews or arms auto-merge on any PR, its own
+#: included: one armed its own PR over an independent REQUEST CHANGES with the
+#: shared operator token. The Codex task rules already forbid these commands;
+#: this is the Claude spelling. `gh api` is denied whole because arming is a
+#: plain GraphQL or REST call through it. Merging belongs to the reviewed-head
+#: path in st, which these denies do not reach.
+_TASK_DENY = ["Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)"]
+
+
 def _attended_rules(rec: dict) -> dict | None:
     job, repo, pr = rec.get("job"), rec.get("repo"), rec.get("pr")
     if job not in ("review", "merge") or not repo or not pr:
@@ -1930,13 +1939,17 @@ def reapply_attended_settings(root, name) -> Path | None:
     dialog (the file no longer matched kit_settings_sha256), so the job never
     started (aegis-e579 finding 3). Keep provisioning's file, replace its
     permission allowlist with the job's exact one, union the denies, and
-    record the new sha256 for the guard. A job st wrote no settings for is
-    left alone (None)."""
+    record the new sha256 for the guard. A Claude task job keeps
+    provisioning's allowlist and gains only the task denies. Any other job st
+    wrote no settings for is left alone (None)."""
     rec = read(root, name)
     if not rec or not rec.get("kit_settings_sha256") or not rec.get("workspace"):
         return None
     job = attended_settings(rec, unattended=False)
-    if job is None:
+    # A Claude task keeps provisioning's allowlist and gains the task denies;
+    # deny rules hold under --dangerously-skip-permissions as well.
+    task = job is None and rec.get("job") == "task" and rec.get("harness") == "claude"
+    if job is None and not task:
         return None
     path = Path(rec["workspace"]) / ".claude" / "settings.local.json"
     if path.is_symlink() or path.parent.is_symlink():
@@ -1952,8 +1965,13 @@ def reapply_attended_settings(root, name) -> Path | None:
         raise Refused(f"{path} is not a JSON object after provisioning")
     perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
     deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
-    cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
-                          "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
+    if task:
+        allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
+        cfg["permissions"] = {**perms, "allow": list(allow),
+                              "deny": sorted(set(deny) | set(_TASK_DENY))}
+    else:
+        cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
+                              "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
     body = json.dumps(cfg, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     emitted = body.encode("utf-8")

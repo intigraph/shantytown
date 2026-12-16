@@ -4504,6 +4504,149 @@ def _spawn_post_review_comment(rec, verdict, head, summary, *, run=None):
     return url[0], f"verdict comment {url[0]}"
 
 
+#: Marks the GitHub reviews st posts for a review job's REQUEST CHANGES, so an
+#: approve report clears only st's own, never a human reviewer's.
+_CHANGES_REVIEW_MARK = "<!-- st: review-job request-changes -->"
+
+
+def _spawn_gh_write(argv, payload, run):
+    """One forge write with a JSON body on stdin; (answer dict or None, error)."""
+    import subprocess
+    try:
+        r = run(["gh", "api", *argv, "--input", "-"], input=json.dumps(payload),
+                capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return None, type(error).__name__
+    if r.returncode:
+        return None, (r.stderr or r.stdout or "").strip()[:200]
+    try:
+        answer = json.loads(r.stdout or "null")
+    except ValueError:
+        return None, "unparseable reply"
+    return (answer if isinstance(answer, dict) else None), ""
+
+
+def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
+    """A review job's REQUEST CHANGES, made binding on the forge. Returns
+    (notes, problem); never raises, because reporting and teardown follow.
+
+    A verdict that was only a comment and a signed record did not stop
+    branch protection: a PR merged over one when auto-merge was armed by
+    another caller. So st posts a real REQUEST_CHANGES review at the reviewed
+    head, then disarms auto-merge and dequeues the PR, each proved by
+    read-back. GitHub refuses a REQUEST_CHANGES review on a PR the same
+    account opened, so the review can fail where the disarm still holds: a
+    failed review post never skips the disarm, and both outcomes are reported."""
+    import subprocess
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
+    body = (f"{_CHANGES_REVIEW_MARK}\nREQUEST CHANGES at head {head}\n\n"
+            f"{summary.strip()[:20000]}\n")
+    review, error = _spawn_gh_write(
+        ["-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"],
+        {"event": "REQUEST_CHANGES", "commit_id": head, "body": body}, run)
+    if review is None:
+        problems.append("GitHub REQUEST_CHANGES review NOT posted: " + (error or "no review returned"))
+    else:
+        try:
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(review['id'])}")
+            if back.get("state") != "CHANGES_REQUESTED" or back.get("commit_id") != head:
+                raise ValueError(f"read back {back.get('state')} at {back.get('commit_id')}")
+            notes.append(f"GitHub REQUEST_CHANGES review {review['id']} at {head[:12]} (read back)")
+        except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
+            problems.append("GitHub REQUEST_CHANGES review unproved: "
+                            + f"{type(error).__name__}: {str(error)[:160]}")
+    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run)
+    if problem:
+        problems.append(problem)
+    return notes + receipts, "; ".join(problems)
+
+
+def _spawn_current_head(repo, pr, gh):
+    current = (gh(f"repos/{repo}/pulls/{pr}").get("head") or {}).get("sha")
+    if not re.fullmatch(r"[0-9a-f]{40}", current or ""):
+        raise ValueError("current PR head is unproved")
+    return current
+
+
+def _spawn_disarm_changes(rec, *, gh=None, run=None):
+    """Even an unverified report can stop a merge, but cannot post a review."""
+    import subprocess
+    from . import pr_auto_merge
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
+    try:
+        # An older change request still stands until approval at the current head.
+        current = _spawn_current_head(repo, pr, gh)
+        state, line = pr_auto_merge.disarm(repo, pr, current, gh=gh, run=run,
+                                           reason="a review job requested changes")
+        if state == "merged":
+            problems.append("auto-merge disarm too late: " + line)
+        else:
+            notes.append("auto-merge: " + line)
+    except Exception as error:  # noqa: BLE001 - reporting and teardown remain mandatory
+        problems.append(f"auto-merge disarm unproved ({type(error).__name__}): {str(error)[:200]}")
+    return notes, "; ".join(problems)
+
+
+def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
+    """An approve at `head` dismisses st's own REQUEST_CHANGES reviews on
+    OLDER heads (those carrying the st mark), proved by read-back. Without
+    this, the review st posted stays its login's latest review and blocks
+    every later approval. A human's review and one at this same head stand.
+    Returns (notes, problem); a failure leaves the block in place."""
+    import subprocess
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
+    try:
+        reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+        if not isinstance(reviews, list) or len(reviews) >= 100:
+            raise ValueError("complete review history is unproved")
+    except Exception as error:  # noqa: BLE001
+        return [], f"st change reviews not cleared ({type(error).__name__}): {str(error)[:160]}"
+    for review in reviews:
+        if (not isinstance(review, dict) or review.get("state") != "CHANGES_REQUESTED"
+                or review.get("commit_id") == head
+                or not str(review.get("body") or "").startswith(_CHANGES_REVIEW_MARK)):
+            continue
+        rid = review.get("id")
+        try:
+            if not re.fullmatch(r"[0-9a-f]{40}", review.get("commit_id") or ""):
+                raise ValueError("review head is unproved")
+            # A later arm refusal cannot restore a review we already dismissed.
+            current = _spawn_current_head(repo, pr, gh)
+            if current != head:
+                raise ValueError(f"stale approval at {head}, current head is {current}")
+        except Exception as error:  # noqa: BLE001 - preserve remaining reviews on read failure
+            problems.append(f"st change reviews not cleared ({type(error).__name__}): {str(error)[:160]}")
+            break
+        _answer, error = _spawn_gh_write(
+            ["-X", "PUT", f"repos/{repo}/pulls/{pr}/reviews/{rid}/dismissals"],
+            {"message": f"superseded by an independent review job's APPROVE at {head}",
+             "event": "DISMISS"}, run)
+        try:
+            back = gh(f"repos/{repo}/pulls/{pr}/reviews/{int(rid)}")
+            if back.get("state") != "DISMISSED":
+                raise ValueError(error or f"read back {back.get('state')}")
+            notes.append(f"dismissed st REQUEST_CHANGES review {rid} at "
+                         f"{str(review.get('commit_id'))[:12]} (read back)")
+        except Exception as failure:  # noqa: BLE001
+            problems.append(f"st REQUEST_CHANGES review {rid} not dismissed: {str(failure)[:160]}")
+    return notes, "; ".join(problems)
+
+
 def _spawn_base_ci(req, *, cfg=None):
     """(branch, head, failing REQUIRED check names) for the default branch, or None.
 
@@ -4710,10 +4853,81 @@ def _spawn_pin_review_head(rec):
     return head, "pinned from the open PR at launch"
 
 
+def _spawn_arming_job_refusal(a, review_job) -> str:
+    """Why this caller may not arm auto-merge from inside an ephemeral job, or "".
+
+    A task job armed its own PR with the shared operator token while an
+    independent review had requested changes, and GitHub merged it. Inside a
+    job, only a review job's own approve report arms. Every source of the
+    caller's job identity is consulted, and any one naming another kind of
+    job refuses: a claim can narrow what arms, never widen it."""
+    from . import ephemeral as eph
+    from .actor_identity import authenticated_actor, IdentityError
+    names = {os.environ.get("SHANTY_AGENT") or None}
+    try:
+        names.add(authenticated_actor())
+    except IdentityError:
+        pass  # the env and workspace checks below still apply
+    try:
+        names.add(_spawn_inside(a))
+    except eph.Refused:
+        raise
+    except Exception as error:  # noqa: BLE001 - pane reads are not the only proof
+        try:
+            names.add(eph.inside_ephemeral(a.root, cwd=Path.cwd(),
+                                           ancestors=eph.ancestor_pids(),
+                                           pane_pid=lambda _s: None))
+        except Exception:  # noqa: BLE001
+            return ("the caller's job identity is UNKNOWN ("
+                    + type(error).__name__ + "); auto-merge not armed")
+    for name in sorted(n for n in names if n and eph.is_ephemeral_name(n)):
+        rec = eph.read(a.root, name)
+        if rec is None:
+            return f"{name} has no ledger entry; a job of unknown kind never arms auto-merge"
+        if rec.get("job") != "review":
+            return (f"{rec.get('job')} job {name} never arms auto-merge, on its own PR "
+                    "or any other; only an independent review's approve report arms")
+        if review_job is None or review_job.get("name") != name:
+            return f"review job {name} arms only through its own approve report"
+    return ""
+
+
+def _spawn_veto(a, repo, pr, node_id, head, *, gh, quipu=None):
+    """The veto `pr_auto_merge.arm` re-reads just before it mutates the forge.
+
+    Fresh reads of the signed verdicts and of GitHub's reviews and verdict
+    comments: a REQUEST CHANGES at this head, or one at any head with no later
+    APPROVE here, refuses. An unreadable signed source where one is configured
+    is UNKNOWN and refuses as well."""
+    from . import ephemeral as eph
+
+    def veto() -> str:
+        fresh = _spawn_verdict_approval(a, repo, pr, node_id, head, quipu=quipu)
+        if fresh is None and _spawn_verdict_policy(a)[0].verdict_graph and node_id:
+            return "UNKNOWN signed veto state immediately before arming"
+        if fresh and fresh.get("blocking"):
+            return "a reviewer agent's signed verdict requests changes on this head"
+        reviews = gh(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+        if not isinstance(reviews, list) or len(reviews) >= 100:
+            return "complete review history is unproved immediately before arming"
+        latest = {}
+        for review in reviews:
+            login = (review.get("user") or {}).get("login") if isinstance(review, dict) else None
+            if login and review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                latest[login] = review
+        if any(r.get("state") == "CHANGES_REQUESTED" for r in latest.values()):
+            return "a reviewer's latest review requests changes"
+        return eph.outstanding_change_request(
+            head, eph.review_verdicts(reviews, eph.pr_comments(gh, repo, pr), fresh))
+    return veto
+
+
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
                       quipu=None, review_job=None, serial_read=None):
     from . import pr_auto_merge
     import subprocess
+    if why := _spawn_arming_job_refusal(a, review_job):
+        raise pr_auto_merge.eph.Refused(why)
     gh = gh or _gh_json
     review_detail = {}
     mode = _spawn_review_mode(a, repo, reader=review_reader, pr=pr, head=head, gh=gh,
@@ -4775,7 +4989,9 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
                               release_bots=cfg.ephemeral.release_bots, root=a.root,
                               serial_read=serial_read, queue_policy=cfg.ephemeral,
-                              priority=priority)
+                              priority=priority,
+                              veto=_spawn_veto(a, repo, pr, info.get("node_id") or "", head,
+                                               gh=gh, quipu=quipu))
     # Queue admission already carries the same-head GraphQL entry receipt;
     # GitHub may clear the REST arm once it enqueues the PR.
     if state in {"auto-merge", "merged"}:
@@ -5574,7 +5790,15 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                 summary = (summary.rstrip() + "\n\n" + "\n".join(
                     value for value in (note, problem) if value)).strip()
             landing = None
+            if job.get("job") == "review" and a.verdict == "request-changes":
+                notes, refused = _spawn_request_changes(job, a.head, summary)
+                summary = "\n".join([summary.rstrip(), "", *notes, *([refused] if refused else [])]).strip()
+                if refused:
+                    problem = "; ".join(p for p in (problem, refused) if p)
             if job.get("job") == "review" and a.verdict == "approve":
+                cleared, uncleared = _spawn_clear_own_changes(job, a.head)
+                if cleared or uncleared:
+                    summary += "\n\n" + "\n".join(cleared + ([uncleared] if uncleared else []))
                 try:
                     if job.get("forge") == "forgejo":
                         from .forge_lifecycle import land
@@ -7963,7 +8187,22 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     verified = job_review.confirmed(spec, result)
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
+                        if verdict == 'request-changes':
+                            if verified:
+                                notes, refused = _spawn_request_changes(
+                                    rec, result['review']['head'], summary)
+                            else:
+                                notes, refused = _spawn_disarm_changes(rec)
+                            summary = "\n".join([summary.rstrip(), "", *notes,
+                                                  *([refused] if refused else [])]).strip()
+                            if refused:
+                                problems.append(f"{rec['name']}: {refused}")
                         if verified and verdict == 'approve':
+                            cleared, uncleared = _spawn_clear_own_changes(
+                                rec, result['review']['head'])
+                            if cleared or uncleared:
+                                summary += "\n\n" + "\n".join(
+                                    cleared + ([uncleared] if uncleared else []))
                             try:
                                 _state, receipt = _spawn_auto_merge(
                                     a, rec["repo"], rec["pr"], result["review"]["head"])

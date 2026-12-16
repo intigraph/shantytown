@@ -41,6 +41,42 @@ A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
+### Who may arm, and what a change request does on the forge
+
+Only the reviewed-head path arms. Inside an ephemeral job, `st` refuses to arm
+unless the caller is a review job making its own approve report. A task job
+never arms any PR, including its own. Every identity source is checked: the
+verified principal, `SHANTY_AGENT`, and the workspace or pane the process runs
+in. A job with no ledger entry is refused as well. Claude task jobs also get
+`gh pr merge`, `gh pr review` and `gh api` added to the denies in their
+`settings.local.json` after provisioning. Their provisioned allowlist is kept.
+Codex task rules already forbid these commands.
+
+On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
+review at the reviewed head and reads it back. Even if posting fails, it
+disarms auto-merge and dequeues the PR at its current head, with read-back.
+If the reaper cannot verify the verdict, it still attempts the disarm and
+reports the result. It leaves the job blocked and posts no review.
+
+A later approval can dismiss earlier `st` change reviews. Before each
+dismissal, `st` checks that the approved head is still the current PR head.
+A stale approval leaves the remaining reviews intact. Human reviews and
+reviews at the approved head stand. Each dismissal is read back before arming.
+
+With a shared token, GitHub rejects change requests on agent PRs opened by
+the same account (HTTP 422). The controls then are the one-time disarm and
+the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
+`st` can therefore re-arm the PR. A follow-up should enforce the veto through
+a required GitHub check that stays red until the blocking review is resolved.
+
+Arming re-reads the veto immediately before the forge mutation, including
+before a queue jump. That means the signed verdicts and the GitHub reviews and
+verdict comments. A signed `changes` record at this head refuses. So does a
+reviewer's latest GitHub review requesting changes, or a change request at any
+head with no later approve at this head. An unreadable signed source, when one
+is configured, is UNKNOWN and refuses.
+
 Add the `hold` label when you post blocking review comments, including reviews
 from the shared GitHub login. Remove it only after the blocking findings are
 resolved. `hold` and `do-not-merge` prevent admission even in review-mode-none
