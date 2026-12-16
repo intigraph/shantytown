@@ -36,6 +36,21 @@
 * `st crew --count` reuses a successful answer for 5 minutes (`SHANTY_CREW_COUNT_TTL`, 0 disables). Each fresh answer is a crew-wide plate read, and its only consumer is a status bar (aegis-t14).
 * Separate the CLI published-byte hash from its strictly witnessed reviewed summary so disjoint CLI changes do not require registry conflict repairs.
 
+## [0.51.2](https://github.com/intigraph/shantytown/compare/v0.51.1...v0.51.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **spawn:** preserve one CI red notice per head after admission ([#1379](https://github.com/intigraph/shantytown/issues/1379)) ([8914b39](https://github.com/intigraph/shantytown/commit/8914b397838a406bd3488770ac980e6f68752bba))
+* **spawn:** skip names with a Codex home and keep tickets on a name collision ([#1388](https://github.com/intigraph/shantytown/issues/1388)) ([88a1138](https://github.com/intigraph/shantytown/commit/88a1138b8e1be05720b1a5e27defad10d689c501))
+
+
+### Tests
+
+* **checkpoint:** supply the harness for terminal evidence delivery ([#1358](https://github.com/intigraph/shantytown/issues/1358)) ([f5583d2](https://github.com/intigraph/shantytown/commit/f5583d214c7e4184d08bab0db494de4d3203d84a))
+* **ephemeral:** verify live spawn balancing and clarify harness help ([#1387](https://github.com/intigraph/shantytown/issues/1387)) ([641775c](https://github.com/intigraph/shantytown/commit/641775c62783cb7cc3a20e929819c2bbf1ca2fc1))
+* **review:** a review spawned with enqueue off now pins its head and arms ([#1390](https://github.com/intigraph/shantytown/issues/1390)) ([47c3ae2](https://github.com/intigraph/shantytown/commit/47c3ae206349a5e34503b4539384196c4e1e2d2b))
+
 ## [0.51.1](https://github.com/intigraph/shantytown/compare/v0.51.0...v0.51.1) (2026-12-15)
 
 
