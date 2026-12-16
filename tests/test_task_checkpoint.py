@@ -297,7 +297,7 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
         head = git(ws, 'rev-parse', 'HEAD')
     base = rec['worktree_base_sha']
     branch = f"wt/{rec['name']}"
-    rec.update(item=item, forge=forge, harness='codex')
+    rec.update(item=item, forge=forge, harness='codex', administrator='admin')
     eph.write(root, rec)
     calls, writes, pushes = [], [], []
     visible = fault in ('base', 'changed', 'existing')
@@ -381,14 +381,14 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     else:
         monkeypatch.setattr(p.ForgejoAPI, '__call__', lambda self, *a, **kw: request(*a, **kw))
     monkeypatch.setattr(eph, 'run_end', lambda *a: None)
-    monkeypatch.setattr(eph, 'notify', lambda *a, **kw: [])
-    comments = []
+    comments, events = [], []
 
     def publish():
         if ending:
             verdict = 'done' if done else 'blocked'
             result, _ = eph.finish(root, rec['name'], verdict, SUMMARY if done else '', 'report',
-                                   persist_event=lambda *a: None, comment=lambda *a: comments.append(a),
+                                   persist_event=lambda **event: events.append(event),
+                                   comment=lambda *a: comments.append(a),
                                    create_evidence=lambda *a: 'run-1',
                                    schedule_teardown=lambda *a: None, now=2)
             assert result['result']['verdict'] == verdict
@@ -415,6 +415,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
             outcome = result['end_publication']
             assert len(comments) == 1 and comments[0][0] == item
             body = comments[0][1]
+            assert len(events) == 1 and events[0]['item'] == item
+            assert events[0]['detail'].endswith(body)
             if refused:
                 assert 'Checkpoint:' not in body
                 assert outcome['state'] == 'unpublished', outcome
