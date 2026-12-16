@@ -2544,6 +2544,31 @@ def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, mo
     assert eph.tickets(root) == [] and len(launched) == 1
 
 
+def test_a_drained_ticket_refused_for_a_taken_name_is_kept_queued(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (first,) = eph.records(root)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    real = eph.write_attended_settings
+    def collide(rec, **kw):
+        raise eph.NameTaken(f"{rec['name']}/rules/st-job.rules already exists with other rules")
+    monkeypatch.setattr(eph, "write_attended_settings", collide)
+    # A wait, like a busy merge lane: the drain itself did not fail.
+    assert _st(root, "--drain") == cli.OK
+    err = capsys.readouterr().err
+    assert "kept queued for a fresh name" in err and "dropped" not in err
+    (kept,) = eph.tickets(root)
+    assert kept["item"] == "it-2" and kept["state"] == eph.QUEUED
+    assert eph.dropped(root, time.time()) == [] and len(launched) == 1
+    # The collision is transient for the work: the next drain launches it.
+    monkeypatch.setattr(eph, "write_attended_settings", real)
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [] and len(launched) == 2
+
+
 def test_an_ephemeral_agent_cannot_drain_the_queue(store, monkeypatch, capsys):
     root, panes, _launched = store
     panes.verified_actor = "eph-task-abcdef"
@@ -4373,6 +4398,21 @@ def test_configured_names_allocate_in_order_without_reusing_retained_receipts(tm
     assert eph.new_name("task", root=tmp_path, names=policy.names) == "eph-task-raptor-3"
     eph._path(tmp_path, first["name"]).unlink()
     assert eph.new_name("task", root=tmp_path, names=policy.names) == "eph-task-rex"
+
+
+def test_a_name_whose_codex_home_exists_is_never_reallocated(tmp_path):
+    from shantytown.codex_daemon import runtime_home
+    names = ("rex", "raptor")
+    assert eph.new_name("task", root=tmp_path, names=names) == "eph-task-rex"
+    # Another root, or a launch whose receipt is gone, left this home behind:
+    # reusing the name refused the launch with "already exists with other rules".
+    (runtime_home("eph-task-rex") / "rules").mkdir(parents=True)
+    assert eph.new_name("task", root=tmp_path, names=names) == "eph-task-raptor"
+    tokens = iter(["abc123", "def456"])
+    runtime_home("eph-task-abc123").mkdir(parents=True)
+    assert eph.new_name("task", token=lambda: next(tokens)) == "eph-task-def456"
+    with pytest.raises(eph.Refused, match="no free task job name"):
+        eph.new_name("task", token=lambda: "abc123")
 
 
 def test_unconfigured_names_keep_hex_tokens(tmp_path):

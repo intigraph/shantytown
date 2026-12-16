@@ -565,7 +565,14 @@ the full spawn path as its requester, so authority, governor and trust checks
 apply again at launch. A ticket whose item is closed or no longer exists is
 dropped, never launched, and kept with its reason under `queue/dropped/`; an
 item the tracker cannot read keeps its ticket queued. A ticket the spawn
-refuses at launch is dropped the same way with the refusal as its reason.
+refuses at launch is dropped the same way with the refusal as its reason,
+except a name collision: when the job's Codex daemon home already holds
+another job's rules (`already exists with other rules`), the ticket goes back
+to the queue at its age. The name was the problem, not the work. Name
+allocation skips any name that already has a Codex runtime home
+(`$XDG_RUNTIME_DIR/shantytown/codex/<name>`). That home is keyed by name
+alone and shared by every root on the host, so the next launch gets a fresh
+name, and the leftover file stays where it is as evidence.
 A ticket whose launch raises instead of refusing is dropped the same way
 (`launch crashed: <error>`) and the drain goes on to the next ticket: one bad
 ticket never ends a drain (aegis-za4f.16). Tickets dropped in the last 24h show
