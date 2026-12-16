@@ -53,15 +53,37 @@ def eligible(identity, request_id, observation, *, now_ns, interval_ns):
     deadline = observation.get('ack_deadline_ns')
     if any(type(t) is not int for t in (now_ns, interval_ns, seen, deadline)):
         return False
-    base, _, fraction = identity['onset_utc'][:-1].partition('.')
-    start = calendar.timegm(datetime.fromisoformat(base).timetuple()) * 10**9
-    start += int(fraction.ljust(9, '0'))
+    start = _start_ns(identity)
     # A pre-deadline observation cannot age into evidence of a missed ACK.
     return (interval_ns > 0 and 0 <= now_ns - seen <= interval_ns
             and start < deadline < seen)
 
 
+def _start_ns(identity):
+    base, _, fraction = identity['onset_utc'][:-1].partition('.')
+    start = calendar.timegm(datetime.fromisoformat(base).timetuple()) * 10**9
+    return start + int(fraction.ljust(9, '0'))
+
+
 REASON = 'investigate-unacked'
+WIRE_REASON = 'investigate-alert'
+
+
+def parse_action(event):
+    """Normalize the producer action without trusting its timestamp as evidence."""
+    if event.get('reason') != WIRE_REASON:
+        return parse_hint(event)
+    if (set(event) != {'reason', 'job', 'alert_identity', 'revision', 'event_id',
+                       'item', 'observed_ns'}
+            or type(event['observed_ns']) is not int or event['observed_ns'] <= 0
+            or type(event['alert_identity']) is not list or len(event['alert_identity']) != 3):
+        raise ValueError('invalid investigate alert action')
+    kind, fingerprint, onset = event['alert_identity']
+    identity = dict(version=1, item=event['item'], fingerprint_kind=kind,
+                    fingerprint=fingerprint, onset_utc=onset)
+    return parse_hint(dict(reason=REASON, job=event['job'], alert_identity=identity,
+                           revision=event['revision'], event_id=event['event_id']))
+
 
 
 def parse_hint(event):
@@ -314,3 +336,65 @@ def verify_slot(spec, record=None):
     except (ValueError, TypeError, KeyError, IndexError) as exc:
         raise IdentityError('invalid alert launch binding') from exc
     return True
+
+
+def _generation(path):
+    import os
+    import stat
+    from .ephemeral import Refused
+
+    # The controller root is trusted. Pin the opened inode across atomic refreshes.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022):
+            raise Refused('unsafe alert generation')
+        raw = stream.read(4_194_305)
+    if len(raw) > 4_194_304:
+        raise Refused('oversized alert generation')
+    return json.loads(raw)
+
+
+def current_reader(root, tracker, event):
+    """Re-read both sources for every intent check, including after a queue wait."""
+    import time
+    from .ephemeral import Refused
+    from .work_item import exact
+
+    def current(item):
+        try:
+            graph = tracker.prove_store().graph
+            owner = exact(tracker, item)
+            snapshot = _generation(root / 'investigate-alert.json')
+            if (not graph or snapshot['graph'] != graph or snapshot['complete'] is not True
+                    or type(snapshot['alerts']) is not list):
+                raise Refused('incomplete alert generation or wrong board')
+            identity = event['alert_identity']
+            rows = {}
+            for row in snapshot['alerts']:
+                key = row['kind'], row['fingerprint']
+                if key in rows:
+                    raise Refused('ambiguous alert generation')
+                rows[key] = row
+            row = rows[identity['fingerprint_kind'], identity['fingerprint']]
+            observed_identity = dict(identity, item=row['item'], onset_utc=row['startsAt'])
+            window = row['ack_window_s']
+            if (row['active'] is not True or type(window) is not int or window <= 0
+                    or episode_id(observed_identity) != event['event_id']):
+                raise Refused('inactive or changed alert episode')
+            board = dict(item=owner.id, episode=event['event_id'], revision=owner.revision,
+                         open=owner.status == 'open', assignee=owner.assignee,
+                         keeper=row['keeper'], reportable=bool(owner.issue_type)
+                         and owner.issue_type != 'ops')
+            observation = dict(row, identity=observed_identity, complete=True, unique=True,
+                               owner_open=board['open'], ack_known=row['ack_state'] == 'known',
+                               observed_ns=snapshot['observed_ns'],
+                               ack_deadline_ns=_start_ns(identity) + window * 10**9)
+            return board, observation, time.time_ns(), 600 * 10**9
+        except Refused:
+            raise
+        except Exception as exc:
+            raise Refused('cannot verify alert generation or owner') from exc
+
+    return current

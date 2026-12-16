@@ -337,8 +337,8 @@ def thread_prompt(rec: dict) -> str:
 
 
 def is_alert(ev: dict) -> bool:
-    from .investigate_alert import REASON
-    return ev.get("reason") == REASON
+    from .investigate_alert import REASON, WIRE_REASON
+    return ev.get("reason") in (REASON, WIRE_REASON)
 
 
 def parse(line: str) -> dict:
@@ -351,8 +351,8 @@ def parse(line: str) -> dict:
     if not isinstance(ev, dict):
         raise ValueError("not a JSON object")
     if is_alert(ev) or "alert_identity" in ev:
-        from .investigate_alert import parse_hint
-        return parse_hint(ev)
+        from .investigate_alert import parse_action
+        return parse_action(ev)
     if is_main_red(ev):
         return _parse_main_red(ev)
     if is_thread(ev):

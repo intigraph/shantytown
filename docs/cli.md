@@ -84,6 +84,13 @@ st agent                      one agent
                               · --report (by the agent) · --reap (tend) · --drain
                               · --recruit [--event FILE] (fill free slots from ranked ready work; [ephemeral] recruit)
                               · --drain-events FILE (chaski pr-lifecycle events and old/conflicted/red PR triage, idempotent).
+                              Add --investigate-alerts to admit non-PR triage from a protected
+                              investigate-alert.json in the controller root. The poller must
+                              atomically replace this root- or controller-owned file without
+                              group or other write access. Require a complete observation within
+                              600 seconds, the configured board graph, an open matching owner
+                              and a private controller-owned alert-intents directory (0700).
+                              Omit the flag to hold queued alerts. Replay the event to retry.
                               · --close-superseded REPLACEMENT_PR --head SHA --summary REASON (guarded PR-triage closure).
                               docs/ephemeral-agents.md
   stop <agent> [--reason]     stop it, and RECORD that it was deliberate

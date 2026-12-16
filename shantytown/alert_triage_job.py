@@ -33,6 +33,7 @@ and scoped read-only escalation-poller projection. A home path is YOUR job home,
 not a crew/controller home. Never search for, copy or borrow credentials/keys.
 Missing read or original-item report authority means BLOCKED, not a fallback.
 
+Read the alert runbook and measure the cause. Never edit alert rules.
 Match the exact episode onset and full alert labels from both evidence sources.
 For escalation-bridge fingerprints use SHA256 of sorted label key=value pairs
 joined by |, first 12 lowercase hex characters. Alertmanager-native fingerprints

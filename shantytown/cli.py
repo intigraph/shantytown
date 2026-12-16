@@ -2171,6 +2171,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--event", type=Path, default=None, metavar="JSONL",
                     help="with --recruit: the ready-work event that triggered it, recorded "
                          "as the trigger")
+    sp.add_argument("--investigate-alerts", action="store_true",
+                    help="with --drain-events, verify alert triage against investigate-alert.json")
     sp_mode.add_argument("--drain-events", type=Path, default=None, metavar="JSONL",
                          help="spawn one job per unseen chaski pr-lifecycle event in JSONL "
                               "(idempotent on event_id; a refused spawn stays pending)")
@@ -5221,7 +5223,7 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                           require_verified=policy.require_verified_identity, admit=eph.JOB_MANAGERS)
             return _spawn_recruit(a, policy, cfg)
         if getattr(a, "drain_events", None) is not None:
-            return _spawn_drain_events(a)
+            return _spawn_drain_events(a, policy, role_of)
         if getattr(a, "approve_workflow", None):
             from . import workflow_approval
             from .actor_identity import authenticated_actor, IdentityError
@@ -6461,7 +6463,54 @@ def _spawn_pool(a, cfg, actor) -> int:
     return OK
 
 
-def _spawn_drain_events(a) -> int:
+def _drain_alerts(a, events, policy, role_of):
+    from . import ephemeral as eph, investigate_alert as alerts
+    from .work_item import exact
+
+    if not a.investigate_alerts or a.dry_run:
+        print(f"  holding {len(events)} investigate alert(s): admission disabled", file=sys.stderr)
+        return CANNOT_TELL
+    tracker = _tracker(a)
+    readers = {}
+    rc = OK
+    with eph.lock(a.root):
+        launched = {job.get("request_id") for job in eph.records(a.root)
+                    if alerts.alert_ticket(job)}
+        queued = {t.get("request_id"): t for t in eph.tickets(a.root) if alerts.alert_ticket(t)}
+    for event in events:
+        eid = event["event_id"]
+        if eid in launched:
+            continue
+        try:
+            ticket = queued.get(eid)
+            new = ticket is None
+            if new:
+                item = event["alert_identity"]["item"]
+                harness = eph.harness_for(eph.Request(job="triage", item=item), policy)
+                ticket, _ = alerts.build_ticket(
+                    event, authenticate=_spawn_actor, role_of=role_of, harness=harness,
+                    priority=exact(tracker, item).priority, now=time.time())
+            elif ticket["alert_event"]["alert_identity"] != event["alert_identity"]:
+                raise eph.Refused("conflicting alert carrier")
+            reader = alerts.current_reader(a.root, tracker, ticket["alert_event"])
+            alerts.check_intent(a.root, ticket, authenticate=_spawn_actor, role_of=role_of,
+                                read_current=reader, reserve=new)
+            if new:
+                with eph.lock(a.root):
+                    eph.enqueue(a.root, ticket)
+                queued[eid] = ticket
+            readers[ticket["id"]] = reader
+        except Exception as error:
+            print(f"  holding investigate alert: {error}", file=sys.stderr)
+            rc = CANNOT_TELL
+    if readers:
+        result = _spawn_drain(a, policy, alert_readers=readers)
+        if result != OK:
+            return result
+    return rc
+
+
+def _spawn_drain_events(a, policy, role_of) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
     event_id becomes the ordinary `--ephemeral` spawn, as whoever runs this.
@@ -6500,13 +6549,11 @@ def _spawn_drain_events(a) -> int:
                 pe.note_malformed(a.root, lid, problem, time.time())
             reported.add(lid)
         # Partition before PR discovery, retries, head indexing or Forge access.
-        # Until the protected requester and writer are bound, leave every
-        # alert unsettled, including on replay and beyond the PR retry TTL.
         alerts = [e for e in events if pe.is_alert(e)]
         if alerts:
-            print(f"  holding {len(alerts)} investigate alert(s): admission disabled",
-                  file=sys.stderr)
-            rc = CANNOT_TELL
+            result = _drain_alerts(a, alerts, policy, role_of)
+            if result != OK:
+                rc = result
             events = [e for e in events if not pe.is_alert(e)]
             if not events:
                 return rc
@@ -7293,7 +7340,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
     return OK
 
 
-def _spawn_drain(a, policy) -> int:
+def _spawn_drain(a, policy, *, alert_readers=None) -> int:
     """Launch queued tickets while slots are free (aegis-cui). Run by the job
     end paths through eph.kick_drain; there is no poller. Each ticket goes
     through the full spawn path as its requester; see ephemeral.py for the
@@ -7301,7 +7348,7 @@ def _spawn_drain(a, policy) -> int:
     from . import ephemeral as eph
     if eph.is_ephemeral_name(os.environ.get("SHANTY_AGENT")):
         raise eph.Refused("an ephemeral agent cannot drain the spawn queue")
-    if not a.dry_run:
+    if alert_readers is None and not a.dry_run:
         with eph.lock(a.root):
             for ticket in eph.tickets(a.root):
                 if ticket.get("job") == "merge":
@@ -7324,7 +7371,7 @@ def _spawn_drain(a, policy) -> int:
         return OK
     rc = OK
     seen = set()
-    recruited = False
+    recruited = alert_readers is not None
     from . import disk as disk_mod
     while True:
         # Re-read every pass: each launch provisions a worktree, so the drain
@@ -7344,7 +7391,7 @@ def _spawn_drain(a, policy) -> int:
                 harness_caps=r["harness_caps"], shares=r["shares"],
                 job_caps=r["job_caps"], disk_hold=disk_hold,
                 item_state=lambda i: states[i] if i in states else _spawn_item_state(a, i),
-                skip=frozenset(seen))
+                skip=frozenset(seen), alert_ids=alert_readers)
         for note in notes:
             print(f"  queue: {note}", file=sys.stderr)
         for dropped in eph.dropped(a.root, time.time()):
@@ -7377,6 +7424,8 @@ def _spawn_drain(a, policy) -> int:
             ns.root, ns.registry = a.root, getattr(a, "registry", None)
             ns.repo = getattr(a, "repo", None)
             ns._ticket = ticket
+            if alert_readers is not None:
+                ns._alert_reader = alert_readers[ticket["id"]]
             out = _cmd_spawn(ns)
         except (Exception, SystemExit) as error:  # noqa: BLE001
             # One ticket's launch must never end the drain (aegis-za4f.16):

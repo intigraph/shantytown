@@ -1071,7 +1071,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                pid: int | None = None, pid_alive: Callable[[int], bool] = _pid_alive,
                harness_caps: dict | None = None, shares: dict | None = None,
                job_caps: dict | None = None,
-               disk_hold: str = "", skip=()) -> tuple[dict | None, list[str]]:
+               disk_hold: str = "", skip=(), alert_ids=None) -> tuple[dict | None, list[str]]:
     """Recover interrupted claims, then claim the best routed ticket (track
     share, priority, age; within its harness's capacity) whose item is open, if
     a slot is free. Caller holds lock().
@@ -1080,10 +1080,15 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
     missing tickets are dropped, never launched; unknown ones stay queued and are
     skipped this pass, so a tracker hiccup does not lose work."""
     from .investigate_alert import alert_ticket
+    def selected(ticket):
+        if alert_ids is None:
+            return not alert_ticket(ticket)
+        return alert_ticket(ticket) and ticket["id"] in alert_ids
+
     lines = []
     launched = {r.get("ticket") for r in records(root) if r.get("ticket")}
     for t in tickets(root):
-        if alert_ticket(t):
+        if not selected(t):
             continue
         if t.get("state") != CLAIMED:
             continue
@@ -1102,7 +1107,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
                 release(root, t["id"], recovered=True)
                 lines.append(f"{t['id']}: claimer gone before launch; back in the queue")
     for t in tickets(root):
-        if alert_ticket(t):
+        if not selected(t):
             continue
         if t.get("state") == QUEUED and now - t["enqueued_at"] >= QUEUE_TTL_S:
             lines.append(drop(root, t["id"], "expired after 24h", now))
@@ -1114,7 +1119,7 @@ def claim_next(root, *, cap: int, item_state: Callable[[str], str], now: float,
         return None, lines + [disk_hold + "; nothing launched"]
     # Disabling alerts must also hold existing claims and queued tickets.
     # Do not expire or recover a ticket with an unresolved alert intent.
-    candidates = route([t for t in tickets(root) if not alert_ticket(t)], live(root), cap=cap,
+    candidates = route([t for t in tickets(root) if selected(t)], live(root), cap=cap,
                        harness_caps=harness_caps or {}, shares=shares or {},
                        job_caps=job_caps or {})
     for t in candidates:
