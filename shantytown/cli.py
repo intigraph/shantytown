@@ -4538,7 +4538,6 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
     account opened, so the review can fail where the disarm still holds: a
     failed review post never skips the disarm, and both outcomes are reported."""
     import subprocess
-    from . import pr_auto_merge
     if rec.get("forge") == "forgejo":
         return [], ""
     gh = gh or _gh_json
@@ -4561,12 +4560,32 @@ def _spawn_request_changes(rec, head, summary, *, gh=None, run=None):
         except Exception as error:  # noqa: BLE001 - an unproved review is reported, not assumed
             problems.append("GitHub REQUEST_CHANGES review unproved: "
                             + f"{type(error).__name__}: {str(error)[:160]}")
+    receipts, problem = _spawn_disarm_changes(rec, gh=gh, run=run)
+    if problem:
+        problems.append(problem)
+    return notes + receipts, "; ".join(problems)
+
+
+def _spawn_current_head(repo, pr, gh):
+    current = (gh(f"repos/{repo}/pulls/{pr}").get("head") or {}).get("sha")
+    if not re.fullmatch(r"[0-9a-f]{40}", current or ""):
+        raise ValueError("current PR head is unproved")
+    return current
+
+
+def _spawn_disarm_changes(rec, *, gh=None, run=None):
+    """Even an unverified report can stop a merge, but cannot post a review."""
+    import subprocess
+    from . import pr_auto_merge
+    if rec.get("forge") == "forgejo":
+        return [], ""
+    gh = gh or _gh_json
+    run = run or subprocess.run
+    repo, pr = rec["repo"], int(rec["pr"])
+    notes, problems = [], []
     try:
-        # Disarm whatever head the PR has now: a REQUEST CHANGES on an older
-        # head still stands until a later APPROVE at the current one.
-        current = (gh(f"repos/{repo}/pulls/{pr}").get("head") or {}).get("sha") or ""
-        if not re.fullmatch(r"[0-9a-f]{40}", current):
-            raise pr_auto_merge.eph.Refused("current PR head is unproved")
+        # An older change request still stands until approval at the current head.
+        current = _spawn_current_head(repo, pr, gh)
         state, line = pr_auto_merge.disarm(repo, pr, current, gh=gh, run=run,
                                            reason="a review job requested changes")
         if state == "merged":
@@ -4603,6 +4622,16 @@ def _spawn_clear_own_changes(rec, head, *, gh=None, run=None):
                 or not str(review.get("body") or "").startswith(_CHANGES_REVIEW_MARK)):
             continue
         rid = review.get("id")
+        try:
+            if not re.fullmatch(r"[0-9a-f]{40}", review.get("commit_id") or ""):
+                raise ValueError("review head is unproved")
+            # A later arm refusal cannot restore a review we already dismissed.
+            current = _spawn_current_head(repo, pr, gh)
+            if current != head:
+                raise ValueError(f"stale approval at {head}, current head is {current}")
+        except Exception as error:  # noqa: BLE001 - preserve remaining reviews on read failure
+            problems.append(f"st change reviews not cleared ({type(error).__name__}): {str(error)[:160]}")
+            break
         _answer, error = _spawn_gh_write(
             ["-X", "PUT", f"repos/{repo}/pulls/{pr}/reviews/{rid}/dismissals"],
             {"message": f"superseded by an independent review job's APPROVE at {head}",
@@ -8131,9 +8160,12 @@ def _spawn_reap_pass(a, *, dry_run=False, quiet=False, orphan_budget_s=None) -> 
                                     verified = job_review.confirmed(spec, result)
                             except (IdentityError, VerdictError, OSError, ValueError):
                                 pass
-                        if verified and verdict == 'request-changes':
-                            notes, refused = _spawn_request_changes(
-                                rec, result['review']['head'], summary)
+                        if verdict == 'request-changes':
+                            if verified:
+                                notes, refused = _spawn_request_changes(
+                                    rec, result['review']['head'], summary)
+                            else:
+                                notes, refused = _spawn_disarm_changes(rec)
                             summary = "\n".join([summary.rstrip(), "", *notes,
                                                   *([refused] if refused else [])]).strip()
                             if refused:

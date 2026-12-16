@@ -315,3 +315,57 @@ def test_st_change_review_at_the_approved_head_is_not_dismissed():
     cli._spawn_request_changes(JOB, HEAD, "1. a bug", gh=f.gh, run=f.run)
     assert cli._spawn_clear_own_changes(JOB, HEAD, gh=f.gh, run=f.run) == ([], "")
     assert f.dismissed == [] and f.reviews[0]["state"] == "CHANGES_REQUESTED"
+
+
+def test_stale_approve_preserves_current_change_review():
+    f = ReviewForge()
+    cli._spawn_request_changes(JOB, HEAD, "a bug", gh=f.gh, run=f.run)
+    notes, problem = cli._spawn_clear_own_changes(JOB, OLD, gh=f.gh, run=f.run)
+    assert f.dismissed == [] and f.reviews[0]["state"] == "CHANGES_REQUESTED"
+    assert not notes and "stale" in problem
+
+
+def test_head_is_rechecked_before_each_dismissal():
+    f = ReviewForge()
+    for _ in range(2):
+        cli._spawn_request_changes(JOB, OLD, "a bug", gh=f.gh, run=f.run)
+
+    def moved(path):
+        if f.dismissed and path == "repos/o/n/pulls/7":
+            return {"head": {"sha": OLD}}
+        return f.gh(path)
+
+    notes, problem = cli._spawn_clear_own_changes(JOB, HEAD, gh=moved, run=f.run)
+    assert f.dismissed == [100] and len(notes) == 1
+    assert "stale" in problem
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_reap_unverified_changes_disarms_without_posting(tmp_path, monkeypatch, stuck):
+    from shantytown import job_launch
+    f = ReviewForge()
+    rec = dict(JOB, state=eph.LIVE, uid_binding={"uid": 1})
+    result = {"verdict": "request-changes", "summary": "a bug"}
+    endings = []
+
+    def run(argv, **kw):
+        if stuck and "--disable-auto" in argv:
+            return CompletedProcess(argv, 0, "", "")
+        return f.run(argv, **kw)
+
+    monkeypatch.setattr(cli, "_gh_json", f.gh)
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(cli, "_panes", lambda _: SimpleNamespace(exists=lambda _: True))
+    monkeypatch.setattr(eph, "live", lambda _: [rec])
+    monkeypatch.setattr(eph, "reap", lambda *a, **kw: [])
+    monkeypatch.setattr(job_launch, "poll", lambda *a: {})
+    monkeypatch.setattr(eph, "apply_mailbox", lambda *a: (result, None))
+    monkeypatch.setattr(cli, "_spawn_end", lambda *a, **kw: endings.append(a))
+    cli._spawn_reap(a_for(tmp_path), quiet=True)
+    (ending,) = endings
+    assert ending[2] == "blocked" and "signature/scope unproved" in ending[3]
+    assert not f.posted
+    if stuck:
+        assert "disarm unproved" in ending[3] and "disarmed" not in ending[3]
+    else:
+        assert f.node["autoMergeRequest"] is None and "disarmed" in ending[3]

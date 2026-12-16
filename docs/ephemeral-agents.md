@@ -52,16 +52,23 @@ in. A job with no ledger entry is refused as well. Claude task jobs also get
 `settings.local.json` after provisioning. Their provisioned allowlist is kept.
 Codex task rules already forbid these commands.
 
-A `request-changes` report from a review job makes the verdict binding on
-GitHub. A verdict comment and a signed record alone did not stop branch
-protection. `st` posts a real `REQUEST_CHANGES` review at the reviewed head and
-reads it back. It then disarms auto-merge and dequeues the PR at its current
-head, also with read-back. GitHub refuses a `REQUEST_CHANGES` review on a PR
-opened by the same account, so with a shared token the review can fail. The
-disarm still runs, and the report states both outcomes. A later approve report
-at a newer head dismisses `st`'s own change reviews on older heads before
-arming, with read-back. A human's review is never dismissed, and neither is a
-change review at the approved head.
+On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
+review at the reviewed head and reads it back. Even if posting fails, it
+disarms auto-merge and dequeues the PR at its current head, with read-back.
+If the reaper cannot verify the verdict, it still attempts the disarm and
+reports the result. It leaves the job blocked and posts no review.
+
+A later approval can dismiss earlier `st` change reviews. Before each
+dismissal, `st` checks that the approved head is still the current PR head.
+A stale approval leaves the remaining reviews intact. Human reviews and
+reviews at the approved head stand. Each dismissal is read back before arming.
+
+With a shared token, GitHub rejects change requests on agent PRs opened by
+the same account (HTTP 422). The controls then are the one-time disarm and
+the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
+`st` can therefore re-arm the PR. A follow-up should enforce the veto through
+a required GitHub check that stays red until the blocking review is resolved.
 
 Arming re-reads the veto immediately before the forge mutation, including
 before a queue jump. That means the signed verdicts and the GitHub reviews and
