@@ -978,9 +978,16 @@ class MessageGraphInbox:
         if not self._is_window(receipt_id):
             return self._legacy.find_delivery_receipt(me, marker, receipt_id)
         name = me.split("/")[-1]
-        # Delivery evidence never expires: an old receipt must still be found.
-        rows = self._tracker.list_messages(name, unread=False, all_windows=True,
-                                           include_expired=True).exact()
+        point = getattr(self._tracker, "message_receipt", None)
+        if callable(point):
+            # A known ID is a point read. Listing every window timed out for
+            # recipients with long histories (see SdTracker.message_receipt).
+            value = point(receipt_id).exact()
+            rows = [] if value is None else [value]
+        else:
+            # Delivery evidence never expires: an old receipt must still be found.
+            rows = self._tracker.list_messages(name, unread=False, all_windows=True,
+                                               include_expired=True).exact()
         if len(rows) >= 10000:
             raise RuntimeError("message receipt read budget reached")
         found = [v for v in rows if v.get("id") == receipt_id]
