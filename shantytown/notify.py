@@ -1967,9 +1967,6 @@ def _blocked_kind(detail: dict) -> tuple[str, list[str]]:
     return ("work", open_ids) if open_ids else ("human", [])
 
 
-# Today's second hop, kept only until the deployment declares
-# [escalation] human_proxy (aegis-oo2); its absence is logged every pass.
-LEGACY_HUMAN_PROXY = "hammond"
 
 
 def backstop_administrator(root, reg):
@@ -1982,17 +1979,17 @@ def backstop_administrator(root, reg):
 
 def backstop_human_proxy(root, log):
     """The configured second hop. A config that does not load raises, so the
-    guarded sweep delivers nothing and keeps its ledger; only a config that
-    loads without the key keeps today's hop, and says so each time."""
+    guarded sweep delivers nothing and keeps its ledger. A config that loads
+    without the key has NO second hop: stage 2 is skipped and every use says so.
+    There is deliberately no built-in recipient name (aegis-oo2, aegis-srgm)."""
     from .config import ConfigError, load_or_default
     cfg, err = load_or_default(root)
     if err:
         raise ConfigError(f"gate-backstop human_proxy UNKNOWN: {err}")
     proxy = cfg.escalation_human_proxy
     if proxy is None:
-        log(f"gate-backstop: [escalation] human_proxy is not configured; "
-            f"using the legacy default {LEGACY_HUMAN_PROXY!r}")
-        proxy = LEGACY_HUMAN_PROXY
+        log("gate-backstop: [escalation] human_proxy is not configured; "
+            "the second hop is skipped")
     return proxy
 
 
@@ -2064,12 +2061,17 @@ class DeferralAlerter:
 
         store_error = False
         try:
+            measured = ""
             if self._read is not None:
                 rows = self._read()
             else:
                 reader = getattr(backend(), "backstop_rows", None)
-                rows = (reader() if callable(reader) else backend().deferred()).exact()
-            self._log(f"deferral-sweep: store read complete candidates={len(rows)}")
+                answer = reader() if callable(reader) else backend().deferred()
+                rows = answer.exact()
+                # The phase timings that clear tracker-store belong next to the
+                # ones that raised it; a failed read already carries them.
+                measured = f" ({str(answer.how)[:240]})"
+            self._log(f"deferral-sweep: store read complete candidates={len(rows)}{measured}")
             from .frozen import eligible
             rows = eligible(rows, root=self._root, log=self._log)
         except Exception as e:                       # FAIL OPEN

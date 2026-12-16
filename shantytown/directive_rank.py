@@ -20,18 +20,24 @@ class Links(dict):
     def __init__(self):
         super().__init__()
         self.parents = {}
+        self.epics = set()
 
 
 def link_query(onto, graph=None):
     from .seeds_plate import _iri
     branches = []
-    legacy = tuple(ns + "Directive" for ns in operator_policy.current().vocabulary_aliases)
-    for kind in (onto + "Directive", QUECHUA + "Directive", *legacy):
-        for relation in (onto + "trackedBy", QUECHUA + "trackedBy", QUECHUA + "aboutWorkItem"):
-            branches.append(f"{{ ?d a {_iri(kind)} ; {_iri(relation)} ?t . }}")
-    label = operator_policy.current().directive_label
+    policy = operator_policy.current()
+    namespaces = (QUECHUA, *policy.vocabulary_aliases)
+    relations = [onto + "trackedBy"]
+    for ns in namespaces:
+        relations.extend((ns + "trackedBy", ns + "aboutWorkItem"))
+    for ns in (onto, *namespaces):
+        for relation in relations:
+            branches.append(f"{{ ?d a {_iri(ns + 'Directive')} ; {_iri(relation)} ?t . }}")
+    label = policy.directive_label
     direct = ("{ { " + " UNION ".join(branches) + " } "
-              + f"FILTER(STRSTARTS(STR(?d), {json.dumps(onto + label + '-')}) || "
+              + f"OPTIONAL {{ ?d {_iri(onto + 'directiveKind')} ?kind }} "
+              + f"FILTER(BOUND(?kind) || STRSTARTS(STR(?d), {json.dumps(onto + label + '-')}) || "
               + f"STRSTARTS(STR(?d), {json.dumps(onto + 'om-')})) }}")
     branches = [direct]
     if graph is not None:
@@ -41,10 +47,12 @@ def link_query(onto, graph=None):
                       if current == graph else '')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> {json.dumps(label)} }} '
                             + shadow + f'BIND({json.dumps("label:" + label)} AS ?d) }}')
+            branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://seeds.local/ontology/issueType> "epic" }} '
+                            + shadow + 'BIND("epic" AS ?d) }')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?child <https://schema.org/isPartOf> ?t }} '
                             + shadow.replace('?t ', '?child ')
                             + 'BIND(CONCAT("parent:", STR(?child)) AS ?d) }')
-    return ("SELECT DISTINCT (STR(?d) AS ?directive) (STR(?t) AS ?target) WHERE { "
+    return ("SELECT DISTINCT (STR(?d) AS ?directive) (STR(?t) AS ?target) ?kind WHERE { "
             + " UNION ".join(branches) + f" }} LIMIT {MAX_LINKS + 1}")
 
 
@@ -64,7 +72,9 @@ def read_links(root, *, proof=None):
             or not isinstance(rows, list) or type(result.get("count")) is not int
             or result["count"] != len(rows) or len(rows) > MAX_LINKS):
         raise ValueError("directive links completeness UNKNOWN")
+    label = operator_policy.current().directive_label
     links = Links()
+    excluded = set()
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("directive", "target")):
             raise ValueError("directive link shape UNKNOWN")
@@ -76,11 +86,16 @@ def read_links(root, *, proof=None):
             if not child or not ID.fullmatch(child):
                 raise ValueError('directive parent identity UNKNOWN')
             key = None
-        elif directive == 'label:' + operator_policy.current().directive_label:
+        elif directive in ('label:' + label, 'epic') and proof is not None:
             key = directive
-        elif directive.startswith(onto) and directive[len(onto):].startswith(
-                (operator_policy.current().directive_label + '-', 'om-')):
+        elif directive.startswith(onto):
             key = directive[len(onto):]
+            if 'kind' in row:
+                if row['kind'] != 'operator':
+                    excluded.add(key)
+                    continue
+            elif not key.startswith((label + '-', 'om-')):
+                continue
         else:
             continue
         ident = None
@@ -89,10 +104,15 @@ def read_links(root, *, proof=None):
                 ident = unquote(target[len(prefix):])
                 break
         if ident and ID.fullmatch(ident):
-            if parent is not None:
+            if directive == 'epic':
+                links.epics.add(ident)
+            elif parent is not None:
                 links.parents.setdefault(child, set()).add(ident)
             else:
                 links.setdefault(ident, set()).add(key)
+    # Conflicting kinds must not depend on result order.
+    for keys in links.values():
+        keys.difference_update(excluded)
     return links
 
 
@@ -115,19 +135,21 @@ def annotate(rows, links):
                 found = None
                 break
             seen.add(current)
-            if links is not None:
+            parent_row = by_id.get(current, {})
+            eligible = (current == ident or parent_row.get('issue_type') == 'epic'
+                        or current in getattr(links, 'epics', ()))
+            if eligible and links is not None:
                 found.update(f"{key}" + (f" via {current}" if current != ident else "")
                              for key in links.get(current, ()))
             if links is not None:
                 pending.extend(getattr(links, 'parents', {}).get(current, ()))
-            parent_row = by_id.get(current, {})
             labels = parent_row.get('labels') or []
             if isinstance(labels, str):
                 labels = labels.split(',')
             label = operator_policy.current().directive_label
-            if label in labels:
+            if eligible and label in labels:
                 found.add('label:' + label + (f' via {current}' if current != ident else ''))
-            # Explicit parent metadata and canonical dotted IDs are both links.
+            # A dotted identifier alone proves neither ancestry nor epic type.
             parent = parent_row.get('parent_id') or parent_row.get('parent')
             if isinstance(parent, str) and ID.fullmatch(parent):
                 pending.append(parent)
@@ -136,8 +158,6 @@ def annotate(rows, links):
                     parent = dependency.get('depends_on_id')
                     if isinstance(parent, str) and ID.fullmatch(parent):
                         pending.append(parent)
-            if '.' in current:
-                pending.append(current.rsplit('.', 1)[0])
         evidence = sorted(found) if found else (None if links is None or found is None else [])
         result.append({**row, 'directive_links': evidence})
     return result

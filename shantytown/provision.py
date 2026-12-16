@@ -1478,7 +1478,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         return []
 
     if rendered is None:
-        rendered = render(tmpl.read_text(), secrets if secrets is not None
+        template_text = tmpl.read_text()
+        crew_kit = servers_in_text(template_text)
+        rendered = render(template_text, secrets if secrets is not None
                           else load_secrets(root, agent=card.name))
     from . import mcp_limits
     try:
@@ -1495,6 +1497,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc
     from .job_tools import anonymous_read_servers
     effective_servers = json.loads(rendered).get("mcpServers", {})
+    # A projection may change credentials or wrap commands, but must never
+    # publish or record a broader kit, even if read-back would catch it.
+    want = sorted(profile["mcp_servers"]) if profile is not None else crew_kit
+    if sorted(effective_servers) != want:
+        raise ProvisionError(
+            f"refusing to provision {card.name}: projected MCP servers "
+            f"{sorted(effective_servers)} differ from the selected kit {want}")
     anonymous = anonymous_read_servers(effective_servers, profile)
     if (bare := [name for name in headerless_quipu(effective_servers) if name not in anonymous]):
         raise ProvisionError(
@@ -1515,8 +1524,8 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         finally:
             temporary.unlink(missing_ok=True)
     _record_job_mcp(card, root, ws, rendered,
-                    kit=crew_kit if crew_kit is not None else servers_in_text(tmpl.read_text()),
-                    source=tooling.source_identity(root) if crew_kit is not None else None)
+                    kit=crew_kit,
+                    source=tooling.source_identity(root) if manifest is not None else None)
     _project_codex_mcp(card, root, rendered, template)
     if card.harness == "agy":
         from .agy import project_mcp
@@ -1551,10 +1560,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         _provision_capture_without_kit(card, root, ws, settings_path)
 
     got = servers_in(target)
-    want = sorted(manifest.mcp) if manifest is not None else servers_in_text(tmpl.read_text())
-    if profile is not None:
-        want = sorted(profile["mcp_servers"])
-    if sorted(got) != sorted(want):
+    if got != want:
         raise ProvisionError(
             f"provisioned {card.name} but the written file lists {got}, not the "
             f"template's {want}. Refusing to report a kit we did not verify.")

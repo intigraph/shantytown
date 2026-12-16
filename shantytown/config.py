@@ -66,6 +66,7 @@ from .hygiene import Policy as HygienePolicy, configuration as hygiene_configura
 from . import governor as governor_mod
 from . import hostmem as hostmem_mod
 from . import quiet_detectors
+from . import halt as halt_mod
 from . import session_budget as session_budget_mod
 from .governor import Policy as GovernorPolicy, GovernorError
 from .hostmem import Limits as HostMemLimits
@@ -174,6 +175,8 @@ class Ephemeral:
     # (shantytown/recruit.py). On by default (aegis-dj67): the governor and the
     # disk floor are the brakes, and `recruit = false` is the off switch.
     recruit: bool = True
+    recruit_max_priority: int | None = None
+    recruit_reserve: int = 0
     mini: dict = field(default_factory=dict)
     unattended_uid_ready: bool = False
     # Independent activation gate for the signed controller launch bridge.
@@ -443,6 +446,8 @@ class Config:
     # default-off-by-omission rule as the governor.
     session_budget: SessionLimits = field(default_factory=SessionLimits)
     quiet_time: quiet_detectors.Policy = field(default_factory=quiet_detectors.Policy)
+    # [halt] — the automatic fleet halt (aegis-c3wr). Absent means manual only.
+    halt: halt_mod.Policy = field(default_factory=halt_mod.Policy)
     # [hostmem] — the PHYSICAL brake (aegis-do672). A third axis beside the usage
     # governor and the per-session ceiling: tokens are refilled by waiting, RAM is
     # refilled by something finishing, and a governor that can only see the first
@@ -597,7 +602,7 @@ def load_or_default(root) -> tuple[Config, str | None]:
 # --- parsing ----------------------------------------------------------------
 
 _TOP_KEYS = {"triage", "agents", "startup", "modes", "hibernate", "admin_wake_budget", "fleet", "crew", "env", "tmux", "dream", "jobs",
-             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time",
+             "roles", "precedence", "governor", "session_budget", "hostmem", "quiet_time", "halt",
              "harness",
              "model", "host", "keep_current", "cycle_advice", "accounts", "overdue", "memory",
              "ephemeral", "inbox", "escalation", "escalation_poller", "publication", "launch", "haul", "credentials", "hygiene", "operator"}
@@ -781,6 +786,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   precedence=_precedence(path, _table(path, data, "precedence")),
                   governor=_governor(path, _table(path, data, "governor")),
                   quiet_time=_quiet_time(path, _table(path, data, "quiet_time")),
+                  halt=_halt(path, _table(path, data, "halt")),
                   session_budget=_session_budget(
                       path, _table(path, data, "session_budget")),
                   hostmem=_hostmem(path, _table(path, data, "hostmem")),
@@ -1569,7 +1575,7 @@ _FLEET_KEYS = {"stood_down", "max_load_per_core", "admin_self_slots", "focus_epi
                "critical_path_label", "ops_lane_label"}
 
 
-_EPHEMERAL_KEYS = {"foreground_signal", "mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
+_EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "task_publish_first", "recruit", "forge_token_ref", "forgejo_token_ref", "max_agents", "lifetime_minutes", "max_turns", "max_context_k",
                    "merge_spacing_minutes", "unattended", "require_verified_identity", "unattended_uid_ready", "recruitment_launch_ready", "harness_by_job", "model_by_harness",
                    "verdict_graph", "verdict_signer", "verdict_key", "lane_release", "jobs", "limits", "repo_limits",
                    "job_servers", "review_enqueue_enabled", "review_enqueue_command",
@@ -1595,6 +1601,17 @@ def _ephemeral(path: Path, tbl: dict) -> Ephemeral:
     if type(recruit) is not bool:
         raise ConfigError(f'{path}: ephemeral.recruit must be true or false')
     values['recruit'] = recruit
+    pool = _table(path, tbl, "pool")
+    _refuse_unknown(path, "ephemeral.pool", pool, {"recruit_max_priority", "reserve"})
+    reserve = pool.get("reserve", 0)
+    if type(reserve) is not int or reserve < 0:
+        raise ConfigError(f"{path}: ephemeral.pool.reserve must be a nonnegative integer")
+    values["recruit_reserve"] = reserve
+    if "recruit_max_priority" in pool:
+        ceiling = pool["recruit_max_priority"]
+        if type(ceiling) is not int or not 0 <= ceiling <= 4:
+            raise ConfigError(f"{path}: ephemeral.pool.recruit_max_priority must be 0..4")
+        values["recruit_max_priority"] = ceiling
     if 'forgejo_token_ref' in tbl:
         from .deployment_values import deprecated
         deprecated('ephemeral.forgejo_token_ref', 'ephemeral.forge_token_ref')
@@ -1915,6 +1932,13 @@ def resolve_crew(selectors, agents: list[Agent]) -> Roster:
 def _quiet_time(path: Path, tbl: dict) -> quiet_detectors.Policy:
     try:
         return quiet_detectors.parse(tbl)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+
+def _halt(path: Path, tbl: dict) -> halt_mod.Policy:
+    try:
+        return halt_mod.parse(tbl)
     except ValueError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 

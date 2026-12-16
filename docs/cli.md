@@ -43,6 +43,8 @@ st attach --no-start          attach only if already running; never create a ses
 st work                       the item and the board
   item <show|update|comment|close> <id>
                               exact-ID operations on the configured work tracker
+  recheck <item> unblocked    remove lapsed gates and verify the item reopened
+  recheck <item> still-blocked --who <party> --reason <condition> --recheck-at <future RFC3339>
   repool <item>               hand an item back to the pool: status -> open AND
                               assignee cleared, one verified write. Clearing the
                               assignee alone leaves it in_progress — off `bd ready`,
@@ -130,7 +132,11 @@ st fleet                      the whole crew
                               SURVIVAL band — which agents a usage throttle spares.
   init                        scaffold a NEW deployment (wizard): store, cards, hooks, config
   hold gaming [--clear|--status]
-                              defer heavy builds during gaming by default
+                              defer heavy builds during gaming by default;
+                              --launch-status / --builds-status split the exit code
+  halt [--set --reason R [--until T] [--resume-below P]|--clear|--status]
+                              fleet halt: no feeds, stop-hook wakes or ephemeral launches
+                              until T, until usage < P, or --clear; [halt] at = auto-enter
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -515,7 +521,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-one. Eight verbs at the top level and forty-three grouped commands under five groups
+Fifty-three. Eight verbs at the top level and forty-five grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -545,7 +551,10 @@ trust rewrites preserve the fingerprint while the notify remains unchanged.
 The twenty-sixth is **dream**: the inspect/preview/manual-run surface for bounded
 background reflection. Cycles require explicit admission; `tend` never creates
 them because an interval elapsed. Status shows the last cycle, rotation and
-capacity policy without running supervision.
+capacity policy without running supervision. With lead Stop cycles enabled,
+`st fleet tend` shows each participating lead's latest result. The owning lead
+can file a reviewed batch with `st work dream --file-proposals CYCLE FILE`.
+See [Dream](dream.md) for the JSON format and admission rules.
 
 The twenty-seventh is **defer**: the tracker already knew how to hide work, but bare
 deferral did not require the deferrer to state whether the blocker was a bead, human,
@@ -565,13 +574,26 @@ deferral and removes old blocker-kind labels. The dependency controls readiness.
 A date-only bead request refuses before writing; no unchecked `blocked:bead`
 label is added. Dry runs validate the gate without writing either item or edge.
 
+On Seeds 0.39, `st work defer ITEM external` writes a native `sd blockers gate`.
+The caller owns the recheck, falling back to the assignee when the caller is
+unavailable. Supply a future `--until` or a date marker to set the recheck.
+For an event without a deadline, Seeds supplies its seven-day gate lifetime.
+The command verifies the active gate and `blocked` status. A recheck is a
+reminder to assess the condition again, not evidence that the event happened.
+
+Re-deferring the same request leaves its gate intact. To change a gate, the
+command checks for a single gate created by this path, stages the new notes,
+checks the gate again, then clears and replaces it. These are separate writes.
+If interrupted, inspect the item's notes and `sd show ITEM --json` gate list
+before retrying. Multiple or unrelated active gates require separate resolution.
+
 CI, review and merge waits stay `in_progress`, including P0 and milestone work.
 Record the exact head/run/review wake on the item. `st work defer` refuses both
 `ci-terminal:`/`pr-merged:` conditions and explicit CI/review/merge waits before
 any write, even with a 24-hour backstop, `--window` or `--dry-run`. Historical
 CI/PR deferrals remain readable; this does not manufacture green CI or release
 any existing gate. Record real technical prerequisites as dependency edges;
-external non-CI gates name their event with `blocked:external`.
+external non-CI gates name their event with `st work defer ITEM external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
@@ -592,7 +614,7 @@ and parked labels, future deadlines and other open dependencies
 continue to hold the item. The scheduled sweep reads the complete item and its
 condition again before reopening it.
 
-A `blocked:external` hold can be satisfied by an unambiguous `closed:`,
+A legacy `blocked:external` hold can be satisfied by an unambiguous `closed:`,
 `release:` or `installed:` condition only when its evaluator returns a definite
 MET. An unmet condition, an UNKNOWN read, additional prose or a human/access
 hold keeps the item deferred. A `date:` review never grants that permission.
@@ -1013,3 +1035,17 @@ Ephemeral spawn readiness overrides accept a nonempty reason:
 `--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
+
+### Re-checking lapsed Seeds gates
+
+With external unlock reminders enabled, the reminder reader inspects the exact
+item for each pending Seeds unlock. A blocked item with all gates lapsed appears
+on its owner's anchor and at Stop. A missing or down owner sends the reminder
+to the administrator. Ranking shows the oldest lapses, identifies missing live
+owners and raises P0 and P1 lapses. Acknowledging delivery keeps the duty open.
+
+Use `st work recheck <item> still-blocked --who human --reason "waiting for approval" --recheck-at <future-RFC3339>`
+to replace the expired condition. Use `st work recheck <item> unblocked` once
+the condition has been met. Both commands check current gates and verify the
+result. Seeds gate commands have no revision precondition. Coordinate concurrent
+edits and inspect the item before retrying an uncertain result.

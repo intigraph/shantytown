@@ -13,6 +13,12 @@ from . import ephemeral as eph
 FILE = '.work/publication-receipt.json'
 
 
+def _bound_api(rec):
+    from . import forge_lifecycle
+    from .pr_preflight import github
+    return forge_lifecycle.api(rec, github)
+
+
 def _bound(rec, name, workspace):
     if (not rec or rec.get('name') != name or not eph.source_job(rec)
             or rec.get('state') not in (eph.LIVE, eph.LAUNCHING)
@@ -20,16 +26,23 @@ def _bound(rec, name, workspace):
         raise eph.Refused('publication receipt is not bound to a live source-job checkout')
 
 
+def _branch_only(receipt, name):
+    """A job-bound branch checkpoint (aegis-b3d9): no PR, only the job's own branch."""
+    return (receipt.get('branch_only') is True and receipt.get('pr') is None
+            and receipt.get('branch') == f'wt/{name}')
+
+
 def submit(root, name, receipt, workspace):
     rec = eph.read(root, name)
     _bound(rec, name, workspace)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings'}
+            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only'}
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')
             or receipt.get('repo') != rec.get('repo')
-            or type(receipt.get('pr')) is not int or receipt['pr'] < 1
+            or not (_branch_only(receipt, name)
+                    or type(receipt.get('pr')) is int and receipt['pr'] >= 1)
             or not isinstance(receipt.get('branch'), str)):
         raise eph.Refused('invalid publication receipt')
     path = Path(workspace) / FILE
@@ -77,8 +90,10 @@ def merge(root, name, *, api=None):
             or type(doc['version']) is not int or doc['version'] != 1 or doc['job'] != name):
         raise eph.Refused('publication receipt job differs')
     receipt = doc['publication']
+    if isinstance(receipt, dict) and _branch_only(receipt, name):
+        return _merge_branch(root, name, rec, receipt, api=api)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings'}
+            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only'}
             or receipt.get('repo') != rec.get('repo') or not rec.get('repo')
             or type(receipt.get('pr')) is not int or receipt['pr'] < 1
             or rec.get('pr') and receipt['pr'] != rec['pr']
@@ -99,7 +114,9 @@ def merge(root, name, *, api=None):
     origin = preflight.parse_remote(preflight.git(workspace, 'remote', 'get-url', 'origin'))
     if origin is None:
         raise eph.Refused('publication origin unproved')
-    api = api or (preflight.github if origin[0] == 'github.com' else preflight.ForgejoAPI(origin[0]))
+    # The forge comes from the job's trusted binding, never from origin: an
+    # origin may not choose the API that then vouches for it (aegis-b3d9).
+    api = api or _bound_api(rec)
     preflight.verify_origin(workspace, rec['repo'], api)
     info = api(f"repos/{rec['repo']}/pulls/{receipt['pr']}")
     if not isinstance(info, dict) or not isinstance(info.get('head'), dict):
@@ -117,3 +134,41 @@ def merge(root, name, *, api=None):
     from . import code_change
     code_change.opened(root, {**rec, 'pr': receipt['pr'], 'head': receipt['head']})
     return 'publication recorded'
+
+
+def _merge_branch(root, name, rec, receipt, *, api=None):
+    """Record a branch checkpoint apart from any PR binding (aegis-b3d9).
+
+    The job's claim is not evidence: Git reads back the origin branch at the
+    receipt head, and that head must be the checkout's HEAD or its ancestor."""
+    from . import pr_preflight as preflight
+    if (set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'branch_only'}
+            or not isinstance(rec.get('repo'), str) or receipt.get('repo') != rec['repo']
+            or receipt.get('verified') is not True
+            or not isinstance(receipt.get('head'), str) or not eph._SHA.fullmatch(receipt['head'])):
+        raise eph.Refused('branch checkpoint receipt repository or head differs')
+    checkpoint = {key: receipt[key] for key in ('repo', 'branch', 'head')}
+    if rec.get('branch_checkpoint') == checkpoint:
+        return None
+    workspace = rec['workspace']
+    # The read-back is only evidence if origin IS the bound repository: an
+    # unrelated remote holding the same branch and head proves nothing.
+    origin = preflight.parse_remote(preflight.git(workspace, 'remote', 'get-url', 'origin'))
+    if origin is None:
+        raise eph.Refused('branch checkpoint origin unproved')
+    # The forge comes from the job's trusted binding, never from origin: an
+    # origin may not choose the API that then vouches for it (aegis-b3d9).
+    api = api or _bound_api(rec)
+    try:
+        preflight.verify_origin(workspace, rec['repo'], api)
+    except preflight.Refused as error:
+        raise eph.Refused(f'branch checkpoint origin differs: {error}'[:300]) from None
+    remote = preflight.git(workspace, 'ls-remote', '--heads', 'origin', f"refs/heads/{receipt['branch']}")
+    if remote.split() != [receipt['head'], f"refs/heads/{receipt['branch']}"]:
+        raise eph.Refused('branch checkpoint remote head read-back differs')
+    if (preflight.git(workspace, 'rev-parse', 'HEAD') != receipt['head']
+            and subprocess.run(['git', '-C', workspace, 'merge-base', '--is-ancestor',
+                                receipt['head'], 'HEAD'], capture_output=True, timeout=60).returncode):
+        raise eph.Refused('branch checkpoint is not in the job checkout history')
+    eph.record_branch_checkpoint(root, name, checkpoint, workspace)
+    return f"branch checkpoint recorded: {receipt['branch']} at {receipt['head']}"

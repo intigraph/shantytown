@@ -93,7 +93,11 @@ def digest(ready, rows, cards, live, *, counts, focus_epics=(), now=None,
     # work remains actionable, but is labelled rather than presented as READY.
     p0_ids = set(p0)
     witnesses = {r["id"]: r for r in rows if r["id"] in p0_ids}
-    witnesses.update({r["id"]: r for r in unowned})
+    # READY establishes eligibility, but only the annotated snapshot carries
+    # the current link evidence. Replacing a witness loses its tie-break.
+    evidence = {r["id"]: r.get("directive_links") for r in rows}
+    witnesses.update({r["id"]: {**r, "directive_links": evidence.get(r["id"])}
+                      for r in unowned})
     ordered = sorted(witnesses.values(), key=lambda r: (
         priority(r) if priority(r) is not None else math.inf,
         *rank_order(r.get("rank"), r.get("due_at"), r.get("created_at"))[:2],
@@ -150,6 +154,11 @@ def report(root, ready, rows, reg, panes, *, counts_reader=None):
     text, actionable = digest(ready, rows, cards, live, counts=counts, focus_epics=focus,
                               critical_path_label=fleet.critical_path_label,
                               ops_lane_label=fleet.ops_lane_label)
+    from .lapsed_blocks import digest as lapse_digest
+    notice, urgent = lapse_digest(root, live=live)
+    if notice:
+        text += "\n" + notice
+        actionable = actionable or urgent
     if focus_error:
         text += "\nfocus epic configuration UNKNOWN"
     # Unknown counts are logged, not paged: an unreadable board metric is not an
@@ -218,7 +227,7 @@ def _log_digest(root, text, key, log, *, ledger="role_ranking_log.json"):
     """Changed content logs immediately; an unchanged digest at most hourly.
 
     This ledger controls only verbose tend output. Alerter still owns paging,
-    including retrying a failed push and preserving the P0-only risk contract.
+    including retrying a failed push and preserving the ranking risk contract.
     """
     path = Path(root) / "notify" / ledger
     try:

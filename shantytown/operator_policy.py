@@ -8,13 +8,17 @@ neutral defaults, the same contract as config.load_or_default."""
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import config
+if TYPE_CHECKING:
+    from . import config
 
 _CACHE: dict = {}
 
 
 def current(root=None) -> config.OperatorPolicy:
+    # Config imports file helpers that also classify operator asks.
+    from . import config
     if root is None:
         from .cli import _default_root
         root = _default_root()

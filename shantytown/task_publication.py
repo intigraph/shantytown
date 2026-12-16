@@ -142,7 +142,7 @@ def pending_receipt(rec, workspace):
             and receipt.get('repo') == rec.get('repo')
             and type(receipt.get('pr')) is int and receipt['pr'] > 0
             and isinstance(receipt.get('branch'), str) and receipt['branch']
-            and eph._SHA.fullmatch(receipt.get('head') or '')):
+            and isinstance(receipt.get('head'), str) and eph._SHA.fullmatch(receipt['head'])):
         return receipt
     return None
 

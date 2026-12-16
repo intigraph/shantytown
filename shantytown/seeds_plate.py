@@ -1230,6 +1230,34 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
     # The operator's ask provenance field, from [operator] (aegis-srgm); the
     # config validates it as a lowercase identifier, so it is safe in SPARQL.
     ask_marker = f"{operator_policy.current().notes}_quote:"
+    # Selection, projection and certification share ONE caller deadline. Each
+    # used to start its own allowance, so a 30 s read ran 34.7 s
+    # and a blind sweep could not say which phase spent it. The trace is fixed
+    # shape: phase names, seconds and counts, never query text or bodies.
+    started = time.monotonic()
+    deadline = started + timeout
+    trace = {"phase": "select", "select": None, "queries": 0,
+             "project": None, "batches": 0, "certify": None}
+    mark = [started]
+
+    def finish(phase, following):
+        now = time.monotonic()
+        trace[phase] = now - mark[0]
+        trace["phase"] = following
+        mark[0] = now
+
+    def timings():
+        def seconds(key):
+            return "-" if trace[key] is None else f"{trace[key]:.2f}s"
+        return (f"select={seconds('select')}/{trace['queries']}q "
+                f"project={seconds('project')}/{trace['batches']}b "
+                f"certify={seconds('certify')} budget={timeout:.0f}s")
+
+    def left(phase):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"deferral {phase} time budget reached")
+        return remaining
     try:
         graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
         branches = []
@@ -1277,12 +1305,10 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
         # refuse the whole read; never hydrate a partially collected candidate set.
         groups = [branches] if target_ids is not None else [[branch] for branch in branches]
         candidates = []
-        deadline = time.monotonic() + timeout
         retries = {"left": SHED_RETRIES}
         for group in groups:
-            time_left = deadline - time.monotonic()
-            if time_left <= 0:
-                raise ValueError("deferral candidate time budget reached")
+            left("candidate")
+            trace["queries"] += 1
             remaining = 10000 - len(candidates)
             rows = _shed_retry(lambda time_left, remaining=remaining, group=group: _query(
                 proof, "SELECT (STR(?s) AS ?subject) ?graph WHERE { "
@@ -1302,6 +1328,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             if subject in selected and selected[subject] != graph:
                 raise ValueError("deferral candidate shadows another graph")
             selected[subject] = graph
+        finish("select", "project")
         grouped = {subject: {"labels": [], "notes": None, "assignee": None,
                              "defer_until": None} for subject in selected}
         pairs = list(selected.items())
@@ -1311,7 +1338,8 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             # The server may still refuse this batch's structural cost (a lower
             # limit, more fields). Halve only that explicit refusal; retain
             # both graphs and every field.
-            wire = _deferred_field_rows(proof, batch, graphs, fields, timeout)
+            trace["batches"] += 1
+            wire = _deferred_field_rows(proof, batch, graphs, fields, left("field"))
             total += len(wire)
             if len(wire) >= 10000 or total >= 100000:
                 raise ValueError("deferral field budget reached")
@@ -1347,8 +1375,11 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                         raise ValueError("ambiguous deferral field")
                     seen.add((subject, key))
                     row[key] = value
+        finish("project", "certify")
         seeds_read_cache.certify_projection(
-            proof.quipu_url, graphs, set(selected), DEFERRED_MEMBERSHIP, timeout, urlopen)
+            proof.quipu_url, graphs, set(selected), DEFERRED_MEMBERSHIP,
+            left("certification"), urlopen)
+        finish("certify", "validate")
         statuses = (("closed", "tombstone", "deferred", "open", "blocked", "in_progress")
                     if target_ids is not None else
                     ("deferred", "open", "blocked", "in_progress") if include_asks else
@@ -1369,11 +1400,17 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
             return row["priority"], row["created_at"], row["id"]
         rows = [row for status in statuses
                 for row in sorted(grouped.values(), key=ranking) if row["status"] == status]
-        return Answer.complete_read(rows, how=how)
+        return Answer.complete_read(rows, how=f"{how}; {timings()}")
     except seeds_read_cache.WatermarkMoved:
         raise  # Restart all candidates and fields, never just the changed query.
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        return Answer.capped([], how=how, caveat=f"deferral candidates unreadable: {error}")
+        # Name the phase that was running and what each finished phase spent,
+        # so a blind sweep's log says where the budget went.
+        if trace["phase"] in ("select", "project", "certify"):
+            trace[trace["phase"]] = time.monotonic() - mark[0]
+        return Answer.capped([], how=how, caveat=(
+            f"deferral candidates unreadable: {error} "
+            f"[failed in {trace['phase']}; {timings()}]"))
 
 
 @declared_read_operation("unassigned-counts")

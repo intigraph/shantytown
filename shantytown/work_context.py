@@ -23,6 +23,7 @@ from .seeds_plate import (SCHEMA, SEEDS, _iri, typed_cells_query as _query,
 PROV = "http://www.w3.org/ns/prov#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+QUECHUA_ABOUT = "https://w3id.org/intigraph/quechua/ns#aboutWorkItem"
 EPISODES = 8
 COMMENTS = 3
 RULINGS = 10
@@ -54,6 +55,8 @@ def _value(cell):
 def _rows(proof, query, timeout, *, root=False):
     read = _root_query if root else _query
     result = read(proof, query, timeout, verbose=True)
+    if result.get("partial") or result.get("truncated") or result.get("has_more"):
+        raise ValueError("incomplete context response")
     if not root and query_terms.enabled() and set(result["columns"]) != {
             "position", "when", "author", "gist"}:
         raise ValueError("unexpected comment projection columns")
@@ -61,14 +64,31 @@ def _rows(proof, query, timeout, *, root=False):
 
 
 def episodes_query(subject: str, about: str, limit: int = EPISODES) -> str:
-    return ("SELECT ?act ?when ?label ?who "
+    return ("SELECT DISTINCT ?act ?when ?label ?who "
             f"(SUBSTR(STR(?summary), 1, {GIST}) AS ?gist) WHERE {{ "
-            f"?act {_iri(about)} {_iri(subject)} . "
+            f"{{ ?act {_iri(QUECHUA_ABOUT)} {_iri(subject)} }} UNION "
+            f"{{ ?act {_iri(about)} {_iri(subject)} }} "
             f"OPTIONAL {{ ?act {_iri(PROV + 'generatedAtTime')} ?when }} "
             f"OPTIONAL {{ ?act {_iri(RDFS + 'label')} ?label }} "
             f"OPTIONAL {{ ?act {_iri(PROV + 'wasAssociatedWith')} ?who }} "
             f"OPTIONAL {{ ?act {_iri(RDFS + 'comment')} ?summary }} }} "
             f"ORDER BY DESC(?when) LIMIT {limit}")
+
+
+def _episodes(proof, subject, about, timeout):
+    # DISTINCT removes dual links before LIMIT. Multiple metadata values
+    # can still produce several rows for the same activity.
+    query = episodes_query(subject, about, EPISODES + 1)
+    rows = _rows(proof, query, timeout, root=True)
+    if len(rows) > EPISODES:
+        raise ValueError("episode read exceeded its bound")
+    episodes = {}
+    for row in rows:
+        act = row.get("act")
+        if not isinstance(act, str) or not act.strip():
+            raise ValueError("missing episode identifier")
+        episodes.setdefault(act, row)
+    return list(episodes.values())
 
 
 def rulings_query(subject: str, tracked_by: str, limit: int = RULINGS) -> str:
@@ -120,8 +140,8 @@ def context(tracker, item_id: str, *, onto: str, timeout: int = 5) -> Context:
         "comments", f"{item_iri} in {proof.graph}",
         lambda: _rows(proof, comments_query(proof.graph, item_iri), timeout)))
     result.sections.append(_section(
-        "episodes", f"?act <{onto}aboutWorkItem> <{subject}>",
-        lambda: _rows(proof, episodes_query(subject, onto + "aboutWorkItem"), timeout, root=True)))
+        "episodes", f"?act (<{QUECHUA_ABOUT}>|<{onto}aboutWorkItem>) <{subject}>",
+        lambda: _episodes(proof, subject, onto + "aboutWorkItem", timeout)))
     result.sections.append(_section(
         "rulings", f"?ruling <{onto}trackedBy> <{subject}>",
         lambda: _rows(proof, rulings_query(subject, onto + "trackedBy"), timeout, root=True)))

@@ -50,7 +50,7 @@ def wire(monkeypatch, tmp_path):
         if mode == "returned": entity = S
         if mode == "membership": entity = S; attribute = plate.SCHEMA + "agent"
         if mode == "status": entity = S; attribute = plate.SEEDS + "ontology/status"
-        if mode == "blocker": entity = S; attribute = plate.BLOCKED_ON[0]
+        if mode == "blocker": entity = S; attribute = state.get("attribute", plate.BLOCKED_ON[0])
         records = [] if mode == "unrelated-graph" else [
             dict(tx=since + 1, graph=graph, entity=entity, attribute=attribute, op="assert")]
         if mode == "past-returned":
@@ -320,3 +320,15 @@ def test_deferral_missing_change_proof_stays_unknown(wire, monkeypatch, mode):
     state["mode"] = mode
     assert not plate.deferred_rows(proof).complete
     assert state["queries"] == (21 if mode == "store-replaced" else 7)
+
+def test_legacy_blocker_change_restarts_owner_selection(wire, monkeypatch):
+    from shantytown import config, operator_policy
+
+    old = "https://example.test/old#"
+    policy = config.OperatorPolicy(vocabulary_aliases=(old,))
+    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    proof, state = wire
+    state.update(mode="blocker", attribute=old + "blockedOn")
+    assert not plate.owner_rows(proof, "worker").complete
+    # A field-only repair takes four queries and would miss a membership change.
+    assert state["queries"] == 6

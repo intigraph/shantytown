@@ -26,7 +26,8 @@ from dataclasses import dataclass, field
 
 from . import stores
 from .attribution import attribute
-from .protocols import BLOCKER_KIND_LABELS, Panes, Registry, Tracker, SubmissionObserved
+from .protocols import (BLOCKER_KIND_LABELS, ExternalGateConflict, Panes, Registry,
+                        SubmissionObserved, Tracker)
 from .triage import Action, Decision, triage
 
 # Verify reads SCROLLBACK and polls briefly. Measured against a real Claude Code
@@ -463,6 +464,7 @@ class Deferred:
     #: to feeders at once, which is the aegis-bqcjws defect.
     condition: str = ""
     dependency: str = ""
+    gate_owner: str = ""
 
 
 @dataclass
@@ -569,7 +571,7 @@ class Plan:
 class Dispatcher:
     def __init__(self, registry: Registry, tracker: Tracker, panes: Panes,
                  governor=None, sender: str | None = None, audit=None, handoff=None,
-                 binding=None, dependency_defer=None, root=None):
+                 binding=None, dependency_defer=None, root=None, external_defer=None):
         self.registry = registry
         # The deployment root, for host-scoped administrator resolution.
         self.root = root
@@ -579,6 +581,7 @@ class Dispatcher:
         self.binding = binding
         # Optional native edge writer, composed independently of Tracker.
         self.dependency_defer = dependency_defer
+        self.external_defer = external_defer
         # WHO IS DISPATCHING (aegis-5vxmz). None means "could not establish", and
         # that stays BARE — see attribution.attribute. Injected rather than read
         # from the environment here because a Dispatcher constructed in a test or
@@ -1133,7 +1136,35 @@ class Dispatcher:
             reason += "\ndefer_window: scheduled"
         reason = canonical_reason(reason, active.render())
 
-        def missing(current, final=False):
+        from datetime import datetime, timezone
+        native_external = kind == "external" and self.external_defer is not None
+        previous = None
+        if native_external:
+            who = gate_authority or item.assignee
+            if not who:
+                raise DeferRefused("external gate needs a caller or assignee")
+            deadline = date or (active.arg if active.kind == "date" else "")
+            if deadline and parse_stamp(deadline) <= datetime.now(timezone.utc):
+                raise DeferRefused("external gate requires a future recheck")
+            gate_reason = "st work defer external: " + reason
+            try:
+                previous, apply_gate = self.external_defer(item_id)
+            except ExternalGateConflict as exc:
+                raise DeferRefused(str(exc)) from exc
+            except Exception as exc:
+                raise DeferUnconfirmed(f"{item_id}: external gate UNKNOWN: {exc}") from exc
+
+            if previous and previous.get("who") != who:
+                raise DeferRefused("cannot replace an external gate owned by another caller")
+
+            def matches(gate):
+                if not gate or gate.get("who") != who or gate.get("reason") != gate_reason:
+                    return False
+                stamp = parse_stamp(gate.get("recheck_at"))
+                return (stamp is not None and stamp > datetime.now(timezone.utc)
+                        and (not deadline or stamp == parse_stamp(deadline)))
+
+        def missing(current, final=False, gate=None):
             absent = {}
             if reason not in (current.notes or ""):
                 absent["defer_reason"] = (current.notes, reason)
@@ -1166,7 +1197,10 @@ class Dispatcher:
             if (parse_condition(current.notes or "") != active
                     or len(MARKER_PREFIX.findall(current.notes or "")) != 1):
                 absent["resume_when"] = (current.notes, active.render())
-            if final:
+            if final and native_external:
+                if current.status != "blocked" or not matches(gate):
+                    absent["external_gate"] = (current.status, "blocked")
+            elif final:
                 for key, want in (("status", "deferred"), ("blocker_kind", label)):
                     if getattr(current, key) != want:
                         absent[key] = (getattr(current, key), want)
@@ -1174,12 +1208,13 @@ class Dispatcher:
 
         result = Deferred(item_id, kind, label, reason, was_status=item.status,
                           condition=condition)
+        if native_external:
+            result.gate_owner = who
         if native_bead:
             result.dependency = active.arg
-        if not native_bead and not missing(item, final=True):
+        if not native_bead and not missing(item, final=True, gate=previous):
             result.noop = True
             return result
-        from datetime import datetime, timezone
         from .deferral_waits import validate as validate_wait
         try:
             validate_wait(reason, dependency_reason, active,
@@ -1237,9 +1272,18 @@ class Dispatcher:
         if write_until:
             fields["defer_until"] = write_until
         write_verified(fields)
-        # Never send condition/reason again with the status write: a backend
-        # interrupted after status is safe because those fields already exist.
-        write_verified({"status": "deferred", "blocker_kind": label}, final=True)
+        # Both paths change status only after the condition is durable.
+        if native_external:
+            try:
+                observed = apply_gate(who, gate_reason, deadline, matches)
+                absent = missing(read(item_id), final=True, gate=observed)
+            except Exception as exc:
+                raise DeferUnconfirmed(
+                    f"{item_id}: external gate unconfirmed ({exc}). No automatic retry.") from exc
+            if absent:
+                raise TrackerWriteLost(item_id, absent, 1)
+        else:
+            write_verified({"status": "deferred", "blocker_kind": label}, final=True)
         result.track_attempts = 1
         return result
 

@@ -69,6 +69,7 @@ for the restrictions.
 | `[inbox]` | durable message store, `legacy_read` drain selection, and operators | the example file, [Message graph](message-graph.md) |
 | `[overdue]` | overdue, unlock and scope-change reminders | [Overdue reminders](overdue-reminders.md), [Rescope](rescope.md) |
 | `[quiet_time]` | detectors that hold launches while the host is in use | [The CLI](cli-supervision.md#configurable-quiet-time-detectors) |
+| `[halt]` | `at` (usage %) auto-halts the fleet: no feeds, stop-hook wakes or ephemeral launches; lifts below `resume_below` (default `at` - 10), at a set time, or on `st fleet halt --clear` | [The CLI](cli.md) |
 | `[keep_current]` | the fetch deadline `st agent cycle` allows for each work tree | [The CLI](cli.md) |
 | `[cycle_advice]` | keep-or-cycle advice at a handoff | the example file, [Cycle advice](cycle-advice.md) |
 | `[memory]` | crew file-memory sync | [Per-crew file memory](#per-crew-file-memory-default-off) below, [Crew memory](crew-memory.md) |
@@ -301,8 +302,9 @@ recipient, `[escalation] human_proxy`:
 human_proxy = "agent-name"   # one agent name
 ```
 
-- Key absent from a config that loads: the previous hop is kept, and every use
-  logs `[escalation] human_proxy is not configured; using the legacy default`.
+- Key absent from a config that loads: there is no second hop. The ask stays with
+  the administrator, and every use logs `[escalation] human_proxy is not configured;
+  the second hop is skipped`. There is no built-in recipient name.
 - Config that does not load (for example `human_proxy = 42`): the second hop is
   refused, nothing is delivered and the ledger does not advance.
 
@@ -612,10 +614,11 @@ Any job token is readable by the job: pair it with branch protection so it can o
 PRs without pushing the default branch. Configure and verify that protection before
 enabling the reference.
 
-`[ephemeral] task_publish_first` defaults to `true`. Task jobs publish a draft
-after their first committed focused validation passes, preserve unfinished source
-at every ending, and resume the most recent published PR for the same item and
-repository. Set it to `false` to disable these automatic checkpoints and resume
+`[ephemeral] task_publish_first` defaults to `true`. Task jobs push their own
+branch after their first committed focused validation passes, preserve unfinished
+source as that pushed branch at every ending, and resume the most recent pushed
+branch or published PR for the same item and repository. Unfinished work never
+opens a pull request; the PR opens when the job reports done. Set it to `false` to disable these automatic checkpoints and resume
 selection. Publication refusals retain their gates and local work is kept.
 
 `[ephemeral] recruit` defaults to `true`: the pool fills its own
@@ -627,8 +630,13 @@ rank order within each. Held, blocked, parked, decision-gated and assigned items
 items a job or ticket already holds, items with an open PR whose head names them,
 and items with no single `repo:owner/name` label are skipped. Claude takes the
 work while its governor admits; Codex takes P0 and P1 work when Claude is
-refused. The governor and the disk floor are the only brakes; set
-`recruit = false` to switch the pool off (the rollback). See
+refused. Set `recruit = false` in `[ephemeral]` to switch recruitment off.
+In `[ephemeral.pool]`, `recruit_max_priority` accepts an integer from 0 to 4.
+Set it to 0 for P0 recruits only or 1 for P0 and P1. Omit it for no ceiling.
+The same table accepts `reserve`, a nonnegative number of slots withheld from
+automatic task recruitment for reviews (default 0). At or above the effective
+pool size it stops new automatic task recruitment.
+Explicit launches and existing tickets are unaffected. See
 [Ephemeral agents](ephemeral-agents.md#the-pool-recruits-from-ready-work).
 
 `ephemeral.release_bots` (the `release_bots` key in `[ephemeral]`) defaults to
