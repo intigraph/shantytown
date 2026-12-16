@@ -419,8 +419,9 @@ recruitment favor the governor’s preferred lane when it admits the job and
 has room. With no usable preference (balanced, stale or unrated readings),
 they choose the smaller fraction of occupied slots, counting live jobs and
 queued tickets against each harness cap. `[ephemeral.harness_by_job]` breaks
-ties, defaulting to Codex. A job configured for another harness outside
-the Claude and Codex pair stays on that harness.
+ties, defaulting to Codex. A direct spawn configured for a harness outside
+the Claude and Codex pair stays on that harness. Retries and queued jobs keep
+their recorded harness.
 
 `[ephemeral.model_by_harness]` names the model a job runs on each harness
 (aegis-jsp0). Spawn copies it onto the job card, so the launch passes `--model`
@@ -1062,7 +1063,7 @@ verdict_signer = ""         # verifier key id; default st-review.<host>
 verdict_key = ""            # default $XDG_STATE_HOME/shantytown/verdict-signer.pk8
 lane_release = []           # e.g. ["chaski-github-work", "--config", "/etc/chaski/github-routing.yaml"]
 
-[ephemeral.harness_by_job]     # all four default to codex (aegis-87h)
+[ephemeral.harness_by_job]     # all four break ties in favor of Codex by default
 review = "codex"
 
 # The model each harness's jobs run and declare (aegis-jsp0). Unset = none.

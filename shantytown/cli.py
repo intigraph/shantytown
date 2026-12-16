@@ -2276,7 +2276,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "branch head is failing; the reason is recorded on the job")
     sp.add_argument("--quipu-node", action="append", default=[], metavar="IRI",
                     help="exact Quipu node IRI to include in the bounded startup snapshot")
-    sp.add_argument("--harness", default=None, help="claude | codex (default per job; review: codex)")
+    sp.add_argument("--harness", default=None, help="pin a harness (otherwise balance Claude and Codex, breaking ties by job)")
     sp.add_argument("--track", default=None, choices=("ops", "short-term", "roadmap", "backlog"),
                     help="work track for queue shares ([ephemeral.track_shares]; default roadmap)")
     # dest is NOT `repo`: the top-level --repo is the tracker store directory.

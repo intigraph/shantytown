@@ -130,6 +130,16 @@ def test_relative_load_and_configured_tie(tmp_path):
     assert [t["harness"] for t in out.queued] == ["claude", "codex", "codex", "codex", "claude"]
 
 
+def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
+    root, _, launched = store
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    for item in ("it-1", "it-2"):
+        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
+    assert [card.harness for card in launched] == ["codex", "claude"]
+
+
 @pytest.mark.parametrize("refused, override, expected", [
     ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
 def test_spawn_balance(store, monkeypatch, refused, override, expected):
