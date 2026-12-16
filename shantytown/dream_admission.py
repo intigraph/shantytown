@@ -33,6 +33,23 @@ def candidate(item, label):
     return label in (getattr(item, 'labels', ()) or ())
 
 
+def usage_refusal(policy, verdict, priority):
+    """Queue and launch must agree about the spend brake."""
+    if verdict is None:
+        return 'measured governor required'
+    if verdict.frozen or verdict.drains or verdict.signal_lost:
+        return 'drain, freeze or blind usage signal'
+    readings = list(verdict.by_window.values()) or [verdict.pct]
+    if any(type(p) not in (int, float) or not math.isfinite(p) for p in readings):
+        return 'usage signal UNKNOWN'
+    if max(readings) >= policy.ceiling_pct:
+        return 'usage at or above ceiling_pct'
+    if (not policy.allow_below_floor and verdict.floor is not None
+            and (priority is None or priority > verdict.floor)):
+        return 'allow_below_floor is false'
+    return ''
+
+
 def decide(policy, verdict, item, *, label, cycles, live_jobs, lane):
     """None for ordinary work; otherwise (admitted, explanation).
 
@@ -52,13 +69,8 @@ def decide(policy, verdict, item, *, label, cycles, live_jobs, lane):
             or cycle.get('event') not in ('lead-stop', 'sprint-boundary', 'explicit-request')
             or cycle.get('lane') != lane):
         return no('no producer cycle record names this item and lane')
-    if verdict.frozen or verdict.drains or verdict.signal_lost:
-        return no('drain, freeze or blind usage signal')
-    readings = list(verdict.by_window.values()) or [verdict.pct]
-    if any(type(p) not in (int, float) or not math.isfinite(p) for p in readings):
-        return no('usage signal UNKNOWN')
-    if max(readings) >= policy.ceiling_pct:
-        return no('usage at or above ceiling_pct')
+    if reason := usage_refusal(policy, verdict, getattr(item, "priority", None)):
+        return no(reason)
     if live_jobs is None:
         return no('concurrent jobs UNKNOWN')
     members = set(cycles)
@@ -68,9 +80,6 @@ def decide(policy, verdict, item, *, label, cycles, live_jobs, lane):
     if sum(c.get('lane') == lane and c.get('open', True)
            for c in cycles.values() if isinstance(c, dict)) > policy.max_open_per_lane:
         return no('max_open_per_lane exceeded')
-    if (not policy.allow_below_floor and verdict.floor is not None
-            and (getattr(item, 'priority', None) is None or item.priority > verdict.floor)):
-        return no('allow_below_floor is false')
     if refusal := verdict._class_refusal(item, lane):
         return no(refusal)
     return True, 'admitted as dream class by governor.dream'

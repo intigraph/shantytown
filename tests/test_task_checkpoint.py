@@ -1077,6 +1077,99 @@ def test_lost_create_reply_is_unknown_and_a_respawn_never_opens_a_second_pr(sour
     assert creates == [f"wt/{rec['name']}"]
 
 
+@pytest.mark.parametrize('readback', ['timeout', 'binding'])
+def test_created_pr_with_failed_read_back_is_unverified_and_reconciled_once(source, monkeypatch, readback):
+    """The create returns #N, then the pulls/N read-back times out or its binding
+    does not match. The ending keeps #N as UNVERIFIED and never claims that no
+    PR exists; a respawn reconciles #N; exactly one create across both jobs."""
+    root, ws, rec = source
+    _github_origin(ws, rec['repo'], monkeypatch)
+    from shantytown import publication_text
+    monkeypatch.setattr(publication_text, 'public_target', lambda *a, **k: True)
+    monkeypatch.setattr(publication_text, 'item_checker', lambda: (lambda item: True))
+    monkeypatch.setattr(publication_text, 'commits', lambda *a, **k: None)
+    monkeypatch.setattr(publication_text, 'check_push', lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, '_sanitize', lambda api, repo, forge, pairs: (dict(pairs), None, []))
+    forge = {}          # head branch -> PR number, the server's real state
+    creates = []
+
+    def create(ws_, repo, base, item, body, title, decisions, **kwargs):
+        branch = checkpoint.preflight.git(ws_, 'symbolic-ref', '--short', 'HEAD')
+        if branch in forge:
+            raise checkpoint.preflight.Refused('candidate branch already has an open PR')
+        creates.append(branch)
+        forge[branch] = 40 + len(creates)
+        return {'number': forge[branch], 'created': f'https://github.com/{repo}/pull/{forge[branch]}'}
+    monkeypatch.setattr(checkpoint.preflight, 'run', create)
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
+                        lambda api, repo, branch: [forge[branch]] if branch in forge else [])
+
+    def api(path, *a, **k):
+        if path.startswith(f"repos/{rec['repo']}/pulls/") and readback == 'timeout':
+            raise TimeoutError('read-back timed out after the create')
+        return {}
+    if readback == 'binding':
+        from shantytown import task_publication
+        monkeypatch.setattr(task_publication, 'pr_binding',
+                            lambda repo, number, info, forge='github': {
+                                'repo': repo, 'pr': number, 'branch': 'wt/someone-else', 'head': '0' * 40})
+    (ws / 'module.py').write_text('final\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    first = eph.read(root, rec['name'])
+    note = checkpoint.preserve(root, first, api=api, verdict='done',
+                               summary='Finished the module change.')
+    number = forge[f"wt/{rec['name']}"]
+    assert 'no PR until done' not in note
+    assert f'PR #{number}' in note and 'UNVERIFIED' in note
+    ended = eph.read(root, rec['name'])
+    assert ended['branch_checkpoint']['pr'] == f'unverified:#{number}'
+    assert not ended.get('pr')
+    ended['result'] = {'verdict': 'blocked'}
+    eph.write(root, ended)
+    # The respawn resumes that branch on its own job branch and reports done.
+    name = 'eph-task-def456'
+    git(ws, 'checkout', '-qb', f'wt/{name}')
+    new = {**ended, 'name': name, 'publication': None, 'result': None, 'pr': None,
+           'branch_checkpoint': None, 'end_publication': None, 'spawned_at': 2}
+    checkpoint.resume(root, new)
+    assert new['resume_branch']['pr'] == f'unverified:#{number}' and not new.get('pr')
+    eph.write(root, new)
+    (ws / 'module.py').write_text('final again\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change again')
+    second = eph.read(root, name)
+    note2 = checkpoint.preserve(root, second, api=api, verdict='done',
+                                summary='Finished the module change.')
+    assert f'already has PR #{number}' in note2
+    assert creates == [f"wt/{rec['name']}"]
+
+
+def test_unverified_pr_absent_from_the_branch_listing_is_read_directly(source, monkeypatch):
+    """A listing that does not show #N is not proof of absence: #N itself is read."""
+    _, ws, rec = source
+    rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'pr': 'unverified:#41'}
+    monkeypatch.setattr(checkpoint.preflight, 'candidate_prs', lambda *a: [])
+    reads = []
+
+    def unreadable(path, *a, **k):
+        reads.append(path)
+        raise TimeoutError('forge unavailable')
+    with pytest.raises(eph.Refused, match='PR #41 UNVERIFIED and unreadable'):
+        checkpoint.reconcile_resumed_pr(rec, api=unreadable)
+    assert reads == ['repos/owner/repo/pulls/41']
+    for answer in ({'state': 'open'}, {}, None):
+        with pytest.raises(eph.Refused, match='already has PR #41'):
+            checkpoint.reconcile_resumed_pr(rec, api=lambda *a, **k: answer)
+    assert checkpoint.reconcile_resumed_pr(rec, api=lambda *a, **k: {'state': 'closed'}) is None
+
+
+@pytest.mark.parametrize('mark,number', [('unverified:#41', 41), ('unverified:#0', None),
+                                         ('unverified:#041', None), ('unverified:#41x', None),
+                                         ('unknown', None), (41, None), (None, None)])
+def test_unverified_mark_parsing_is_exact(mark, number):
+    assert checkpoint.unverified_number(mark) == number
+    assert checkpoint.pending_pr(mark) is (number is not None or mark == 'unknown')
+
+
 def test_unreadable_resumed_branch_pr_state_refuses_creation(source, monkeypatch):
     _, ws, rec = source
     rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'pr': 'unknown'}
@@ -1090,8 +1183,9 @@ def test_unreadable_resumed_branch_pr_state_refuses_creation(source, monkeypatch
     assert checkpoint.reconcile_resumed_pr(rec, api=None) is None
 
 
-def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch):
-    """aegis-b3d9.8: A creates #41 but loses the reply; B resumes A and ends
+@pytest.mark.parametrize('number_returned', [False, True])
+def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch, number_returned):
+    """A creates #41 but cannot verify it; B resumes A and ends
     blocked on its own branch; C resumes B. C must still find #41 on A's
     branch, so exactly one PR is ever created across the chain."""
     root, ws, rec = source
@@ -1110,10 +1204,12 @@ def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch):
             raise checkpoint.preflight.Refused('candidate branch already has an open PR')
         creates.append(branch)
         forge[branch] = 40 + len(creates)
+        if number_returned:
+            return {'number': forge[branch], 'created': f'https://github.com/{repo}/pull/{forge[branch]}'}
         raise OSError('connection reset after the server created the PR')
     monkeypatch.setattr(checkpoint.preflight, 'run', create)
     monkeypatch.setattr(checkpoint.preflight, 'candidate_prs',
-                        lambda api, repo, branch: [forge[branch]] if branch in forge else [])
+                        lambda api, repo, branch: [forge[branch]] if branch in forge and not number_returned else [])
 
     def job(name, spawned_at, verdict, prior):
         git(ws, 'checkout', '-qb', f'wt/{name}')
@@ -1144,14 +1240,16 @@ def test_multi_hop_resume_reconciles_every_earlier_branch(source, monkeypatch):
     assert b['resume_branch']['branch'] == first_branch and b['branch_checkpoint']
     note, c = job('eph-task-ccc222', 3, 'done', b)
     assert c['resume_branch']['branch'] == 'wt/eph-task-bbb111'
-    assert c['resume_branch']['lineage'] == [first_branch]
+    mark = 'unverified:#41' if number_returned else 'unknown'
+    assert c['resume_branch']['lineage'] == [{'branch': first_branch, 'pr': mark}]
     assert 'already has PR #41' in note
     assert creates == [first_branch]
 
 
 def test_malformed_or_overlong_resume_lineage_refuses(source):
     _, _, rec = source
-    for lineage in (['not-a-job-branch'], 'wt/x', [f'wt/eph-task-{i}' for i in range(17)]):
+    for lineage in ({}, [{'branch': 'wt/old', 'pr': 'invalid'}],
+                    ['not-a-job-branch'], 'wt/x', [f'wt/eph-task-{i}' for i in range(17)]):
         rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'lineage': lineage}
         with pytest.raises(eph.Refused, match='lineage'):
             checkpoint.reconcile_resumed_pr(rec, api=None)

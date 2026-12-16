@@ -130,6 +130,9 @@ class BrTracker(BeadsTracker):
                 return
 
         args = ["update", item_id]
+        for operation in ("add", "remove"):
+            for label in fields.pop(operation + "_labels", ()):
+                args.append(f"--{operation}-label={label}")
         if replace_text:
             args.append("--force")
         if status is not None and status != "closed":

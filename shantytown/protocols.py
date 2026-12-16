@@ -314,6 +314,10 @@ class WorkItem:
     assignee_missing: bool = field(default=False, compare=False, repr=False)
 
 
+class ExternalGateConflict(Exception):
+    """The tracker confirmed active gates this deferral cannot replace."""
+
+
 @runtime_checkable
 class Registry(Protocol):
     """Identity: who exists, who reports to whom, what role.

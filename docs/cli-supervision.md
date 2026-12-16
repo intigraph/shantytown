@@ -208,7 +208,13 @@ an agent cannot decide the game is over.
 
 `st fleet hold gaming --status` is a read-only gate for local build/reindex wrappers:
 exit 1 means defer, 0 means clear/off, and 2 means unknown. Never interpret 2 as
-proof of absence. `--probe --metrics <path.prom>` writes an atomic textfile for
+proof of absence. Two narrower reads share those exit codes.
+`--builds-status` is the builds-held gate (heavy local builds, CI build pools).
+It answers exactly what `--status` answers. `--launch-status` is the
+launch/deploy-hold gate. It exits 1 only while a full-effect hold holds
+launches, so a deploy is not deferred by a builds-only hold such as media
+playback. `--status` keeps its aggregate exit code until consumers migrate.
+Deploys should read `--launch-status` and build pools `--builds-status`. `--probe --metrics <path.prom>` writes an atomic textfile for
 Prometheus, including hold state, probe freshness and session start. The probe
 and tend both retry coordinator advisory delivery until accepted, then dedupe
 repeats. Initial clear does not send a spurious session-ended notification.
@@ -513,6 +519,17 @@ consume the following 120-second best-effort admission budget. A slow cycle
 cannot skip this observation. Census failures remain incomplete/unknown, and
 no in-flight mutation is interrupted to enforce a wall-clock deadline.
 
+An operator-stop notice whose delivery is uncertain (send raised, or a pass
+died mid-send) is first read back from the keyed inbox. If that does not prove
+delivery, the notice is resent once per pass, after the pass's first-time
+notices have used the budget. Each stop generation gets at most three resends,
+and the least recently attempted notice goes first. The attempts persist in
+`stranded-work/notice-intents.json`. Once the bound is reached, the notice is
+only read back. Work is never released while its notice is UNKNOWN. After each
+pass the sweep logs `stranded-owner delivery_s=… release_s=… sends=…`, so
+delivery and release latency can be told apart from census cost in the
+sweep's `wall_s`.
+
 Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
 rotate. A claimed wake item remains the retry target while the pane stays idle,
 including after failed delivery and across tend restarts; retrying does not claim
@@ -536,7 +553,17 @@ work outside Now/Next, and ordinary work occupying Now/Next while directives
 wait. These notices advise; they do not rewrite lanes or ranks.
 
 Directive evidence uses a bounded flat read of operator links, labels and
-parent relations, with local ancestry resolution. Plate ordering preserves
+parent relations and epic types. An explicit `directiveKind` must be
+`operator`. Older directives without a kind retain the legacy name check.
+A direct link applies to its target. Inheritance requires a recorded parent
+path to a typed epic, so a dotted ID alone cannot promote work. Resolving
+paths locally keeps the read count independent of the number of candidates.
+The query requests one overflow row beyond 4,096 and has a two-second,
+512 KiB budget. Incomplete reads discard graph evidence, while explicit
+local labels remain usable. Administrator READY witnesses use the same
+snapshot evidence after priority and exact rank, before date and ID ties.
+
+Plate ordering preserves
 lifecycle, readiness, lane and explicit rank before applying the signal;
 Now/Next continue to suppress priority ordering. A tracker invocation reads
 its directive index at most once for plate/queue selection. Capacity-only

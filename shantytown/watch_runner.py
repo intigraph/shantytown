@@ -2,8 +2,9 @@
 
 # arming: invoked by its own managed unit (one config per unit instance, default
 # off), never by an agent wake. It reads Prometheus and two reviewed probe
-# commands; it executes no Action and launches no job (a breach is reported,
-# and handling it belongs to the caller).
+# commands and executes no revert. With an optional `breach` config, a BREACH
+# hands the pre-approved revert to exactly ONE triage job (watch_breach), which
+# runs it through the normal lanes; without one, a breach is only reported.
 
 One runner config binds the watch spec, the metric queries, the Prometheus URL
 and two probes given as argv lists (no shell):
@@ -38,6 +39,7 @@ from .files import write_json_atomic
 from .watch_program import Observation, WatchRefused, WatchSpec, evaluate_watch, next_sample_at
 from .watch_replay import _json, _read
 from .watch_sampler import QuerySet, sample_at
+from . import watch_breach
 
 SCHEMA = 'shantytown.watch-run/v1'
 PROBE_TIMEOUT_S = 10
@@ -57,7 +59,8 @@ class RunnerConfig:
               'activation_argv', 'timeout_seconds'}
 
     def __init__(self, value: dict, digest: str):
-        if not isinstance(value, dict) or set(value) != self.FIELDS or value.get('version') != 1:
+        if (not isinstance(value, dict) or value.get('version') != 1
+                or set(value) - {'breach'} != self.FIELDS):
             raise WatchRefused('one exact versioned runner config required')
         self.spec = WatchSpec.validate(value['spec'])
         self.queries = QuerySet.validate(self.spec, value['queries'])
@@ -70,6 +73,10 @@ class RunnerConfig:
         if type(timeout) not in (int, float) or not 0 < timeout <= 60:
             raise WatchRefused('bounded positive timeout required')
         self.timeout = float(timeout)
+        # Optional: without it a breach is reported only. With it, the watch
+        # cannot be armed unless it names a pre-approved revert.
+        self.breach = (watch_breach.BreachConfig(value['breach'])
+                       if 'breach' in value else None)
         self.digest = digest
 
     @classmethod
@@ -127,7 +134,8 @@ def _save_state(path: Path, config: RunnerConfig, samples) -> None:
 
 
 def run(config: RunnerConfig, state_dir: Path, *, clock: Callable[[], float] = time.time,
-        sleep: Callable[[float], None] = time.sleep, probe=run_probe, fetch=None) -> dict:
+        sleep: Callable[[float], None] = time.sleep, probe=run_probe, fetch=None,
+        command_runner=subprocess.run) -> dict:
     spec = config.spec
     state_dir.mkdir(parents=True, exist_ok=True)
     state = state_dir / 'state.json'
@@ -168,6 +176,11 @@ def run(config: RunnerConfig, state_dir: Path, *, clock: Callable[[], float] = t
               'next_sample_at': None if safety in TERMINAL else next_sample_at(
                   spec, samples[-1].at if samples else None),
               'actions_executed': [], 'jobs_launched': []}
+    if safety == 'BREACH' and config.breach is not None:
+        handled = watch_breach.handle(state_dir, report, config.breach, runner=command_runner)
+        report['breach_handling'] = handled
+        if handled.get('state') == 'SPAWNED':
+            report['jobs_launched'] = [{'job': 'triage', 'item': config.breach.item}]
     write_json_atomic(state_dir / 'result.json', report)
     return report
 

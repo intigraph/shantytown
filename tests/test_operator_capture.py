@@ -212,7 +212,10 @@ def test_seed_link_writes_directive_and_tracked_by(tmp_path):
     linked = oc.track(tmp_path, f"{ONTO}{record.key}", SEED, writer=w)
     assert linked.directive and linked.tracked_by == [SEED]
     assert w.calls[1:] == [(record.key, "directive"), (record.key, f"tracked:{SEED}")]
-    assert f"q:aboutWorkItem a:{SEED}" in oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    # The work item is a full IRI: Quipu's SPARQL parser rejects a prefixed name
+    # whose local part has dots, and the read-back reuses this exact pattern.
+    emitted = oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    assert f"q:aboutWorkItem <{ONTO}{SEED}> ." in emitted and f"a:{SEED}" not in emitted
     oc.track(tmp_path, record.key, SEED, writer=w)
     assert len(w.calls) == 3                               # relinking is not a second edge
 
@@ -782,7 +785,8 @@ def test_reclassification_is_dry_run_and_preserves_confirmed_records(tmp_path, c
     assert oc.reclassify(tmp_path, apply=True) == []
 
 
-def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, monkeypatch):
+@pytest.fixture
+def capture_registry(monkeypatch):
     import rdflib
     from shantytown import quipu
     class Registry:
@@ -798,6 +802,82 @@ def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, 
             self.graph.parse(data=turtle, format='turtle')
     registry = Registry()
     monkeypatch.setattr(quipu, 'QuipuRegistry', lambda **kw: registry)
+    return registry
+
+
+def test_missing_directive_profile_isolated_and_alerted(tmp_path, monkeypatch, capture_registry):
+    import rdflib
+    from urllib.error import HTTPError
+    from shantytown import quipu_auth
+
+    registry = capture_registry
+    registry.server = "https://example.org"
+    registry.timeout = 1
+    monkeypatch.setattr(quipu_auth, "write_headers", lambda server: {})
+    calls = []
+
+    def serve(req, timeout):
+        from io import BytesIO
+        name = json.loads(req.data).get("name")
+        calls.append(name)
+        if name is None:
+            return BytesIO(json.dumps({"classes": [ONTO + "OperatorMessage"]}).encode())
+        raise HTTPError(req.full_url, 400, "missing", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", serve)
+    for index in range(20):
+        record = oc.capture(tmp_path, f"instruction {index}", recipient="admin",
+                            session="test", channel="pane-prompt", received_at=AT,
+                            deliver=False)
+        record.directive = True
+        oc._save(tmp_path, record)
+    initial = oc.notices(tmp_path, now=AT)
+    done, failures = oc.flush(tmp_path)
+    assert done == len(failures) == 20
+    assert "40 statements" in " ".join(initial)
+    assert calls == [None, "quechua-capture-directive"]
+    assert all("directive:" in f and "quechua-capture-directive" in f and "HTTP 400" in f
+               for f in failures)
+    for record in oc.records(tmp_path):
+        assert record.owed() == ["directive"]
+        subject = rdflib.URIRef(ONTO + record.key)
+        assert (subject, rdflib.RDF.type, rdflib.URIRef(ONTO + "OperatorMessage")) in registry.graph
+        assert (subject, rdflib.RDFS.comment, rdflib.Literal(record.text)) in registry.graph
+    boundary = AT.replace(microsecond=0) + timedelta(minutes=30)
+    assert "CAPTURE ALERT" not in " ".join(oc.notices(tmp_path, now=boundary))
+    late = boundary + timedelta(seconds=1)
+    assert "CAPTURE ALERT (20 statements" in " ".join(oc.notices(tmp_path, now=late))
+    assert oc.flush(tmp_path, writer=Writer()) == (20, [])
+    assert "CAPTURE ALERT" not in " ".join(oc.notices(tmp_path, now=late))
+
+
+@pytest.mark.parametrize(("missing", "owed"), [
+    ("quechua-capture-directive", "directive"),
+    ("quechua-capture-workitem", "tracked:" + SEED),
+])
+def test_missing_profile_only_holds_its_statement(tmp_path, monkeypatch, capture_registry, missing, owed):
+    def shape(registry, name=None):
+        if name is None:
+            return {"classes": [ONTO + "OperatorMessage", oc.QUECHUA + "Directive"]}
+        if name == missing:
+            raise oc.CaptureRefused("HTTP 400")
+        return {"turtle": f"@prefix q: <{oc.QUECHUA}> . q:Directive q:verbatimText "
+                          "q:traceabilityDueAt ; q:aboutWorkItem q:WorkItem ."}
+
+    monkeypatch.setattr(oc, "_shape", shape)
+    record = oc.capture(tmp_path, TEXT, recipient="admin", session="s", channel="inbox",
+                        received_at=AT, deliver=False)
+    record.directive = True
+    record.tracked_by = [SEED]
+    oc._save(tmp_path, record)
+    done, failures = oc.flush(tmp_path)
+    assert done == 2 and len(failures) == 1 and missing in failures[0]
+    assert oc.load(tmp_path, record.key).owed() == [owed]
+
+
+def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, monkeypatch, capture_registry):
+    import rdflib
+    registry = capture_registry
     def shape(registry, name=None):
         if name is None:
             return {'classes': [ONTO + 'OperatorMessage', oc.QUECHUA + 'Directive']}
