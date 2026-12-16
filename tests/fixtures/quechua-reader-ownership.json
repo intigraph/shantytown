@@ -1,6 +1,6 @@
 [
   {
-    "old": "https://legacy.example/quechua/ns#blockedOn",
+    "term": "blockedOn",
     "new": "https://w3id.org/intigraph/quechua/ns#blockedOn",
     "owner": "quechua/ns",
     "declared_in": [
@@ -12,7 +12,7 @@
     ]
   },
   {
-    "old": "https://legacy.example/quechua/ns#enabled",
+    "term": "enabled",
     "new": "https://w3id.org/intigraph/quechua/ns#enabled",
     "owner": "quechua/ns",
     "declared_in": [
@@ -23,7 +23,7 @@
     ]
   },
   {
-    "old": "https://legacy.example/quechua/ns#owner",
+    "term": "owner",
     "new": "https://w3id.org/intigraph/quechua/ns#owner",
     "owner": "quechua/ns",
     "declared_in": [
@@ -34,7 +34,7 @@
     ]
   },
   {
-    "old": "https://legacy.example/quechua/ns#sourceKind",
+    "term": "sourceKind",
     "new": "https://w3id.org/intigraph/quechua/ns#sourceKind",
     "owner": "quechua/ns",
     "declared_in": [

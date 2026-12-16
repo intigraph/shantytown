@@ -90,6 +90,8 @@ def render(source, revision, lookup):
     records = registry["records"]
     if {record["kind"] for record in records} != KINDS:
         raise ValueError("ideas/interfaces/decisions/start-here inventory incomplete")
+    # Loaded once per render: the publisher module is exec'd to read it.
+    share_repository = _share_repository()
     lines, seen = [], set()
 
     def fact(subject, predicate, obj, iri=False, datatype=None):
@@ -139,7 +141,7 @@ def render(source, revision, lookup):
         fact(
             subject,
             PROV + "wasDerivedFrom",
-            "https://github.com/" + _share_repository() + "/blob/" + revision + "/" + path,
+            "https://github.com/" + share_repository + "/blob/" + revision + "/" + path,
             iri=True,
         )
         for key, value in record.get("properties", {}).items():

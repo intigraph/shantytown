@@ -460,14 +460,38 @@ def test_conflicting_legacy_and_published_enablement_refuses(legacy_namespace):
         q.decode_catalogue(body)
 
 
-def test_quechua_aliases_match_the_published_crosswalk(legacy_namespace):
+def crosswalk_rows():
+    """The published crosswalk's reader-owned terms. Its old namespace is a
+    deployment's own earlier spelling, so the fixture keeps the term and the
+    canonical IRI and each configured alias supplies the namespace."""
     from pathlib import Path
-    from shantytown import seeds_plate
-    rows = json.loads((Path(__file__).parent / 'fixtures/quechua-reader-ownership.json').read_text())
+    return json.loads((Path(__file__).parent / 'fixtures/quechua-reader-ownership.json').read_text())
+
+
+def test_crosswalk_fixture_names_canonical_terms():
+    rows = crosswalk_rows()
+    assert {row['term'] for row in rows} == {'blockedOn', 'enabled', 'owner', 'sourceKind'}
+    assert all(row['new'] == q.QUECHUA_CANONICAL + row['term'] for row in rows)
+
+
+def test_each_configured_alias_reads_every_crosswalk_term(monkeypatch):
+    from shantytown import config, operator_policy, seeds_plate
+    first, second = 'https://first.example/quechua/ns#', 'https://second.example/vocab/'
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy(
+        vocabulary_aliases=(first, second)))
     actual = dict(q._read_aliases())
-    legacy, canonical = seeds_plate.blocked_on()[1], seeds_plate.blocked_on()[0]
-    actual[legacy] = canonical
-    assert actual == {row['old']: row['new'] for row in rows}
+    canonical, *legacy = seeds_plate.blocked_on()
+    assert canonical == q.QUECHUA_CANONICAL + 'blockedOn'
+    actual.update({iri: canonical for iri in legacy})
+    expected = {ns + row['term']: row['new'] for ns in (first, second) for row in crosswalk_rows()}
+    assert actual == expected
+
+
+def test_no_alias_is_read_without_configuration(monkeypatch):
+    from shantytown import config, operator_policy, seeds_plate
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy())
+    assert q._read_aliases() == {}
+    assert seeds_plate.blocked_on() == (q.QUECHUA_CANONICAL + 'blockedOn',)
 
 
 def test_legacy_spelling_is_read_only_when_configured(legacy_namespace, monkeypatch):

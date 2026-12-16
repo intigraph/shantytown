@@ -263,6 +263,22 @@ For episodes and rulings, `st-context` also checks the deployment ontology.
 It lists the predicates checked and counts duplicate links only once before
 applying each section's limit.
 
+**Breaking upgrade: legacy vocabulary is no longer read by default.** Earlier
+releases always read one hard-coded earlier namespace for `blockedOn`,
+`Directive`/`aboutWorkItem`/`trackedBy` and the job catalogue's `sourceKind`,
+`owner` and `enabled`. That namespace is now read only when it is listed in
+`vocabulary_aliases`. A deployment whose stored facts still use it loses those
+facts on upgrade: legacy blocker edges stop holding work back, so blocked work
+reappears in ready lists and haul; directives linked only under it drop out of
+ranking and `st-context`; and a job catalogue spelled in it is refused. Before
+installing this release on such a deployment:
+
+1. Add the earlier namespace to `[operator] vocabulary_aliases` in
+   `shantytown.toml`. An older st refuses the unknown key, so install first and
+   add the key immediately after, before the next tend or haul runs.
+2. Reload the stored rank queries (see below).
+3. Check that the ready list no longer includes items with open blockers.
+
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a
 shantytown that passes it.
@@ -289,7 +305,7 @@ spellings sets them here, never in source. Unknown keys are refused.
 
 ## Gate backstop recipients (`[escalation]`)
 
-The gate backstop sends stalled-gate notices and a Steve ask that has not been
+The gate backstop sends stalled-gate notices and an operator ask that has not been
 started to the administrator. The administrator is the one crew card whose role
 is `administrator`. On a host whose `[host] name` is set, only that host's cards
 and cards with no host count. If two cards hold the role, the backstop refuses:
