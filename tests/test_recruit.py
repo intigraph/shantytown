@@ -91,6 +91,31 @@ def test_fill_balances_each_reservation(tmp_path, verdict):
     assert asked == ["claude", "codex"]
 
 
+def test_named_account_preference_only_routes_default_accounts(monkeypatch):
+    from types import SimpleNamespace
+
+    account = SimpleNamespace(harness="claude", default=True)
+    cfg = SimpleNamespace(accounts={"standard": account})
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    assert cli._spawn_balance(None, cfg).prefer == "claude"
+    account.default = False
+    assert cli._spawn_balance(None, cfg) is None
+
+
+def test_ready_event_counts_previous_tickets_and_live_jobs(tmp_path):
+    pol = policy(max_agents=4)
+    eph.write(tmp_path, dict(name="eph-task-aaaaaa", state=eph.LIVE,
+                             item="busy", job="task", harness="codex"))
+    for item, verdict, expected in [
+            ("a", gb.Balance(gb.REFRESH), "claude"),
+            ("b", gb.Balance(gb.PREFER, "codex"), "codex"),
+            ("c", gb.Balance(gb.BALANCED), "claude")]:
+        event = dict(item=item, event_id=item, revision="v1")
+        ticket, why = recruit.enqueue_ready_work(tmp_path, pol, event, row(item),
+                                                  admits=lambda h: True, balance=verdict)
+        assert ticket and ticket["harness"] == expected, why
+
+
 def test_preference_stops_at_cap(tmp_path):
     pol = policy(max_agents=4, max_agents_by_harness={"claude": 2})
     out, _ = fill(tmp_path, [row(str(i)) for i in range(4)], pol=pol,

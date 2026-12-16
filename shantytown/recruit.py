@@ -197,13 +197,11 @@ def admitted_harnesses(admits):
     return admitted
 
 
-def harness_for(pick, policy, room, admitted, balance):
+def harness_for(policy, room, admitted, balance, default):
     eligible = {h for h in admitted if room[h] > 0}
     if not eligible:
         return None
-    request = eph.Request(job="task", item=pick["item"])
-    harness = eph.harness_for(request, policy, room=room, admitted=eligible, balance=balance)
-    return harness if harness in eligible else None
+    return eph.balanced_harness(policy, default, room, eligible, balance)
 
 
 @dataclass
@@ -436,6 +434,8 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
     # Governor probes inspect registry and panes; never hold up queue writers
     # while those external reads run. The drain rechecks admission at launch.
     admitted = admitted_harnesses(admits) if picks else set()
+    # A job profile may require a remote read. Resolve it once per fill.
+    default = eph.harness_for(eph.Request("task", picks[0]["item"]), policy) if admitted else None
     refused = set()
     with eph.lock(root):
         # Recount under the lock that enqueues: the read above took time. One
@@ -449,7 +449,7 @@ def fill(root, policy, *, read_ready, admits, pr_heads, balance=None, focus=(), 
                 break
             if pick["item"] in taken:
                 continue
-            harness = harness_for(pick, policy, rooms, admitted, balance)
+            harness = harness_for(policy, rooms, admitted, balance, default)
             if harness is None:
                 refused.update(eph.BALANCE_HARNESSES)
                 break
@@ -546,6 +546,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
     chase = ev.get("reason") == "stale-blocker"
     request_id = ev["producer_event_id"] if chase else ev["event_id"]
     admitted = admitted_harnesses(admits)
+    default = eph.harness_for(eph.Request("task", ev["item"]), policy) if admitted else None
     with eph.lock(root):
         live_now, queued_now = eph.live(root), eph.tickets(root)
         if any(t.get("request_id") == request_id for t in [*live_now, *queued_now]):
@@ -555,7 +556,7 @@ def enqueue_ready_work(root, policy, ev: dict, row, *, admits, balance=None, for
         if free_slots(root, policy, live_now, queued_now) <= 0:
             return None, "pool full"
         rooms = eph.harness_rooms(policy, live_now, queued_now)
-        harness = harness_for(pick, policy, rooms, admitted, balance)
+        harness = harness_for(policy, rooms, admitted, balance, default)
         if harness is None:
             return None, "governor or harness cap refused " + ", ".join(eph.BALANCE_HARNESSES)
         req = eph.Request(job="task", item=ev["item"], repo=repo, harness=harness,

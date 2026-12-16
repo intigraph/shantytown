@@ -1098,7 +1098,7 @@ def _fleet_balance(a):
     try:
         _cfg, _governors_map = _governors(a)
         fleet = getattr(a, '_account_governor', None)
-        if fleet is None and _cfg.accounts:
+        if fleet is None and (_cfg.accounts or len(_governors_map) > 1):
             from . import fleet_governor as fg
             from .deployment import local_host
             host = local_host(a.root) or 'local'
@@ -4912,6 +4912,17 @@ def _spawn_administrator(files, cfg) -> tuple[str | None, bool]:
     return None, False
 
 
+def _spawn_balance(a, cfg):
+    """An unpinned spawn can consume only its harness's default account."""
+    balance = _fleet_balance(a)
+    if balance is None or not balance.actionable:
+        return balance
+    account = cfg.accounts.get(balance.prefer)
+    if account is None:
+        return balance
+    return replace(balance, prefer=account.harness) if account.default else None
+
+
 def _spawn_admits(a, cfg, admin, job="task"):
     """Probe lanes outside the ledger lock. The reserved job gets its own final check."""
     from .protocols import Agent
@@ -5881,14 +5892,17 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
         auto = not req.harness and recruitment is None and recruiter_scope is None
         if auto:
             from . import recruit
-            balance = _fleet_balance(a)
-            admitted = recruit.admitted_harnesses(_spawn_admits(a, cfg, admin, req.job))
+            profile = eph.harness_profile(req.job)
+            auto = eph.harness_for(req, policy, profile=profile) in eph.BALANCE_HARNESSES
+            if auto:
+                balance = _spawn_balance(a, cfg)
+                admitted = recruit.admitted_harnesses(_spawn_admits(a, cfg, admin, req.job))
 
         def routed(request):
             rooms = eph.harness_rooms(policy, eph.live(a.root), eph.tickets(a.root))
-            harness = eph.harness_for(request, policy, room=rooms, balance=balance,
-                                      admitted=admitted)
-            return dataclasses.replace(request, harness=harness)
+            harness = eph.harness_for(request, policy, profile=profile, room=rooms,
+                                      admitted=admitted, balance=balance)
+            return replace(request, harness=harness)
 
         if unattended:
             if not policy.require_verified_identity:
@@ -7212,7 +7226,7 @@ def _drain_ready_context(a, ctx: dict) -> dict:
             return disk_mod.read(policy, a.root).refusal()
 
         ctx.update(rows=rows, state=state, stopped=frozenset(stopped), policy=policy,
-                   admits=admits, balance=_fleet_balance(a), forgejo=forgejo, disk_hold=disk_hold)
+                   admits=admits, balance=_spawn_balance(a, cfg), forgejo=forgejo, disk_hold=disk_hold)
     except Exception as error:  # noqa: BLE001 — UNKNOWN recruits nothing
         ctx["error"] = f"ready state UNKNOWN ({type(error).__name__}: {str(error)[:120]})"
     return ctx
@@ -7617,7 +7631,7 @@ def _spawn_recruit(a, policy, cfg, *, source=None) -> int:
                  or getattr(policy, "forge_token_ref", None))
     result = recruit_mod.fill(
         a.root, policy, read_ready=read_ready, admits=admits, pr_heads=pr_heads,
-        balance=_fleet_balance(a),
+        balance=_spawn_balance(a, cfg),
         focus=cfg.fleet.focus_epics, forgejo=forgejo, forge_token=token,
         disk_hold=disk_hold, source=source, comment=_spawn_item_comment(a),
         log=lambda line: print(f"  {line}", file=sys.stderr))

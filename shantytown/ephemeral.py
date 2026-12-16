@@ -640,16 +640,24 @@ def harness_rooms(policy, live, queued):
     return room
 
 
-def harness_for(req: Request, policy, *, profile=None, room=None, balance=None,
-                admitted=None) -> str:
+def harness_profile(job):
     try:
-        profile = profile or job_profiles.resolve(req.job)
+        return job_profiles.resolve(job)
     except job_profiles.ProfileUnavailable as error:
         raise Refused(str(error)) from error
+
+
+def harness_for(req: Request, policy, *, profile=None, room=None, balance=None,
+                admitted=None) -> str:
+    profile = profile or harness_profile(req.job)
     default = (getattr(policy, "harness_by_job", {}) or {}).get(req.job, profile["harness"])
     if req.harness or room is None or default not in BALANCE_HARNESSES:
         return req.harness or default
 
+    return balanced_harness(policy, default, room, admitted, balance)
+
+
+def balanced_harness(policy, default, room, admitted, balance):
     # A direct spawn can still queue when full. Keep a positive-cap lane
     # for that ticket and leave the final refusal to launch admission.
     enabled = [h for h in BALANCE_HARNESSES if harness_cap(policy, h) > 0]
@@ -659,7 +667,7 @@ def harness_for(req: Request, policy, *, profile=None, room=None, balance=None,
     if preferred == "base":
         preferred = "claude"
     return min(available, default=default, key=lambda h: (
-        h != preferred, 1 - room[h] / harness_cap(policy, h), h != default))
+        h != preferred, -room[h] / harness_cap(policy, h), h != default))
 
 
 def model_for(harness: str, policy) -> str | None:
