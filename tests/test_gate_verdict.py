@@ -475,10 +475,10 @@ def test_authorship_is_off_by_default_and_needs_an_agent(q, tmp_path, capsys):
 
 @pytest.mark.parametrize("fault,reason", [
     ("missing", "create result missing node_id"),
-    ("write", "write failed (OSError): store unavailable"),
+    ("write", "write failed (HTTPError): HTTP 403"),
     ("empty", "read-back expected eph-task-example, got no unique author"),
     ("different", "read-back expected eph-task-example, got other"),
-    ("read", "read-back failed (OSError): store unavailable"),
+    ("read", "read-back failed (HTTPError): HTTP 403"),
     ("success", None),
 ])
 def test_ephemeral_authorship_verifies_runtime_graph(q, tmp_path, monkeypatch, capsys, fault, reason):
@@ -488,7 +488,9 @@ def test_ephemeral_authorship_verifies_runtime_graph(q, tmp_path, monkeypatch, c
     (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\nverdict_graph = "{GRAPH}"\n')
 
     def unavailable(*args, **kwargs):
-        raise OSError("store unavailable")
+        from urllib.error import HTTPError
+        cause = HTTPError("https://example.org/?token=SENTINEL", 403, "private SENTINEL", {}, None)
+        raise gv.VerdictError("response SENTINEL") from cause
 
     if fault in ("write", "read"):
         monkeypatch.setattr(q, "knot" if fault == "write" else "query", unavailable)

@@ -835,6 +835,22 @@ def run(checkout, repo, base, bead, body, title, decisions, *, bead_families=(),
             "node_id": result.get("node_id") if isinstance(result.get("node_id"), str) else None}
 
 
+def authorship_error(stage, error):
+    """Quipu wraps transport failures and may echo private response bodies."""
+    cause = error.__cause__ or error
+    if isinstance(cause, urllib.error.HTTPError) and isinstance(cause.code, int):
+        detail = f"HTTP {cause.code}"
+    elif isinstance(cause, TimeoutError):
+        detail = "request timed out"
+    elif isinstance(cause, (ConnectionError, urllib.error.URLError)):
+        detail = "connection failed"
+    elif isinstance(cause, OSError):
+        detail = "I/O error"
+    else:
+        detail = "check the verdict graph and service configuration"
+    return f"{stage} failed ({type(cause).__name__}): {detail}"
+
+
 def authorship_failure(repo, number, why, *, loud):
     reason = " ".join(str(why).split())[:500]
     if loud:
@@ -859,7 +875,7 @@ def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None,
             from . import config
             cfg, error = config.load_or_default(root)
             if error and not cfg.ephemeral.verdict_graph:
-                return failure(f"config load at {root}: {error}")
+                return failure(f"config load failed at {root}: check configuration")
             policy = cfg.ephemeral
         graph = policy.verdict_graph
         if not graph:
@@ -883,7 +899,7 @@ def record_authorship(result, *, root=None, actor=None, quipu=None, policy=None,
         if actual != actor:
             return failure(f"read-back expected {actor}, got {actual or 'no unique author'}")
     except Exception as exc:  # A diagnostic must never invite a second create.
-        return failure(f"{stage} failed ({type(exc).__name__}): {exc}")
+        return failure(authorship_error(stage, exc))
     return f"recorded {iri} authoredByAgent {actor}"
 
 

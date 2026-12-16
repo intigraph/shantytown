@@ -502,7 +502,7 @@ def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatc
         source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
 
 
-@pytest.mark.parametrize('failure', [None, 'quipu down'])
+@pytest.mark.parametrize('failure', [None, 'token=SENTINEL'])
 def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkeypatch, failure):
     """A review can only arm auto-merge when the PR names its author agent.
     The ending opened PRs without that fact, so every approval stranded."""
@@ -521,7 +521,7 @@ def test_done_ending_declares_the_job_as_the_new_prs_author_agent(source, monkey
     assert seen == [(root, rec['name'])]
     assert saved['end_publication']['state'] == 'published'
     assert saved['end_publication']['authorship'] == (
-        'NOT recorded: OSError: quipu down' if failure else
+        'NOT recorded: author recording failed (OSError): I/O error' if failure else
         f"recorded PR authoredByAgent {rec['name']}")
     assert saved['publication']['authorship'] == saved['end_publication']['authorship']
 

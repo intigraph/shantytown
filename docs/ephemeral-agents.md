@@ -1336,7 +1336,9 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   store the result in the publication receipt. With no graph configured, the
   note names the configuration root. A missing node ID, write failure or
   unverified author leaves the PR open. The job prints an error and warns in
-  its ending summary that auto-merge will refuse.
+  its ending summary that auto-merge will refuse. Transport errors report
+  the failed step and HTTP status when available. The summary replaces
+  oversized or nonprintable failure notes with a generic warning.
 
 The signer is st on the host, not the agent: ephemeral agents get a new name
 per spawn, so no human could register theirs. Key custody is quipu's v1

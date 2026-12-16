@@ -414,7 +414,7 @@ def record_author(root, rec, result):
                                             repo=rec['repo'], loud=True)
     except Exception as error:  # noqa: BLE001 - a missing fact is reported, never fatal
         return preflight.authorship_failure(rec['repo'], result.get('number', '?'),
-                                            f'{type(error).__name__}: {error}', loud=True)
+                                            preflight.authorship_error('author recording', error), loud=True)
 
 
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):

@@ -36,6 +36,9 @@ def authorship_failure(rec):
     for field in ('end_publication', 'publication'):
         note = (rec.get(field) or {}).get('authorship')
         if isinstance(note, str) and note.startswith('NOT recorded:'):
+            # Forge verification covers the PR, not the workspace's diagnostic.
+            if len(note) > len('NOT recorded: ') + 500 or not note.isprintable():
+                return 'NOT recorded: invalid receipt diagnostic'
             return note
     return None
 
