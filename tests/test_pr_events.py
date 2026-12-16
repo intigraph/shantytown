@@ -40,7 +40,7 @@ def offline_source_checkout(monkeypatch):
 def _publication_binding(monkeypatch):
     # These tests exercise drain admission/replay with an offline forge. Real
     # launch-time metadata validation lives in test_task_publication.
-    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg:
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg, task_args=None:
                         dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=rec.get('head') or HEAD))
 
 
