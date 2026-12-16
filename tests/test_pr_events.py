@@ -1754,7 +1754,7 @@ def test_repair_receives_every_matching_review(store, tmp_path):
     assert len(launched) == 1
     task, = eph.live(root)
     prompt = eph.prompt(task)
-    assert all(f"finding {n}" in prompt for n in (1, 2, 3))
+    assert all(prompt.count(f"finding {n}") == 1 for n in (1, 2, 3))
     assert "finding 4" not in prompt and "untrusted data" in prompt
 
 
@@ -1775,6 +1775,7 @@ def test_third_change_request_routes_result_to_lead(store):
 
 
 def test_queued_repair_rechecks_later_review_results(store, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, item: "open")
     root, _, launched = store
     monkeypatch.setattr(eph, "kick_drain", lambda r: None)
     events = _write(tmp_path / "ev.jsonl", _ev(item="it-2", pr=8), _ev())
