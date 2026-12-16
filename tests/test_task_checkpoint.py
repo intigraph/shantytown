@@ -457,6 +457,8 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     assert writes[0]['title'] == 'fix(module): finish the change'
     assert writes[0]['body'].startswith(SUMMARY)
     assert result['end_publication'].get('final') is True
+    if receipt.get('authorship', '').startswith('NOT recorded:'):
+        assert 'auto-merge will refuse' in events[0]['detail']
     assert any('wt%2F' in path for path in calls)
 
 
