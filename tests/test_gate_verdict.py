@@ -355,6 +355,74 @@ def test_a_review_report_writes_a_signed_record_the_merge_gate_accepts(root, q):
     assert out["author_agent"] == "lex"
 
 
+FORGEJO_NODE = gv.forgejo_pr_node("o/n", 5)
+
+
+def _forgejo_pr(**kw):
+    pr = _pr(**kw)
+    del pr["node_id"]       # Forgejo's PR read carries no GraphQL node_id
+    return pr
+
+
+def test_a_forgejo_review_writes_a_signed_record_under_the_authorship_key(root, q):
+    """A Forgejo review used to write no verdict record: the key was node_id only."""
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=FORGEJO_NODE, agent="lex")
+    rec = _rec(root, job="review", state=eph.LIVE, forge="forgejo")
+    note, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, "https://forge.example/o/n/pulls/5#c1",
+        gh=lambda path: _forgejo_pr(), quipu=q, now=NOW)
+    assert problem == "" and note.startswith("signed verdict record ")
+    iri = note.split()[3]
+    out = gv.approval(q, repo="o/n", pr=5, node_id=FORGEJO_NODE, head=HEAD, graph=GRAPH,
+                      signers=PINNED)
+    assert out["approved"] and [r["record"] for r in out["approvals"]] == [iri]
+    assert out["author_agent"] == "lex" and not out["author_agent_unknown"]
+    # Approval is per head: another head of the same PR has nothing.
+    other = gv.approval(q, repo="o/n", pr=5, node_id=FORGEJO_NODE, head="b" * 40,
+                        graph=GRAPH, signers=PINNED)
+    assert not other["approved"] and other["approvals"] == []
+    # Keyed per PR: another Forgejo PR, or a GitHub node, sees none of it.
+    assert not gv.approval(q, repo="o/n", pr=5, node_id=gv.forgejo_pr_node("o/n", 6),
+                           head=HEAD, graph=GRAPH, signers=PINNED)["approvals"]
+    assert not _approval(q)["approvals"]
+    history = gv.history(q, repo="o/n", pr=5, node_id=FORGEJO_NODE, graph=GRAPH,
+                         signers=PINNED)
+    assert [(row["verdict"], row["head"]) for row in history] == [("approve", HEAD)]
+
+
+def test_a_forgejo_pr_author_cannot_sign_its_own_review(root, q):
+    """Authorship and verdict share one IRI, so independence holds on Forgejo."""
+    rec = _rec(root, job="review", state=eph.LIVE, forge="forgejo")
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=FORGEJO_NODE, agent=rec["name"])
+    note, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, "",
+        gh=lambda path: _forgejo_pr(), quipu=q, now=NOW)
+    assert note == "" and "NOT written" in problem and "author agent cannot review" in problem
+    assert not any("GateApproval" in turtle for turtle, graph in q.knots)
+
+
+def test_a_signed_forgejo_verdict_at_the_live_head_holds_a_task_job(root, q, monkeypatch):
+    """The task gate read signed verdicts for GitHub only; Forgejo now meets
+    the record its review wrote."""
+    monkeypatch.setattr(cli, "_spawn_quipu", lambda a: q)
+    rec = dict(repo="o/n", pr=5, forge="forgejo")
+    api = lambda path: []
+    a = _args(root, "--report")
+    assert not cli._spawn_task_approval(a, rec, _forgejo_pr(), api)
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=FORGEJO_NODE, agent="lex")
+    gv.write(_record(pr_node=FORGEJO_NODE), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    assert cli._spawn_task_approval(a, rec, _forgejo_pr(), api)
+    assert not cli._spawn_task_approval(a, rec, _forgejo_pr(head={"sha": "b" * 40}), api)
+
+
+def test_review_node_keeps_github_on_node_id():
+    assert gv.review_node(_pr(), forge="github", repo="o/n", number=5) == NODE
+    assert gv.review_node(_pr(), forge=None, repo="o/n", number=5) == NODE
+    # A GitHub reply without node_id stays empty, not a Forgejo-shaped key.
+    assert gv.review_node(_forgejo_pr(), forge="github", repo="o/n", number=5) == ""
+    assert gv.review_node(_forgejo_pr(), forge="forgejo", repo="o/n", number=5) == FORGEJO_NODE
+
+
 @pytest.mark.parametrize("failure", ["unregistered", "unreadable", "missing"])
 def test_review_report_preserves_written_record_but_refuses_unproved_merge_acceptance(
         root, q, monkeypatch, failure):
