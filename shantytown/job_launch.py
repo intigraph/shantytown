@@ -116,9 +116,7 @@ def validate_manifest(spec, name, *, allow_identity=False):
         raise IdentityError('invalid job request/harness')
     expected = {'job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id'}
     if name.startswith('eph-apply-'):
-        from .job_apply import validate_policy
         expected.update(('limit', 'tags'))
-        validate_policy(spec)
     if set(spec['request']) != expected or not name.startswith('eph-' + str(spec['request']['job']) + '-'):
         raise IdentityError('job principal/request mismatch')
     if (Path(spec['controller_root']).is_relative_to(Path(spec['root']))
@@ -139,6 +137,9 @@ def validate_manifest(spec, name, *, allow_identity=False):
     for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR'):
         if key in env and not Path(env[key]).is_relative_to(home):
             raise IdentityError('harness configuration must belong to the job')
+    if 'apply' in spec:
+        from .job_apply import validate_policy
+        validate_policy(spec)
     if spec['review'] is not None:
         from . import job_review
         job_review.policy(spec)

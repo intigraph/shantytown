@@ -39,6 +39,8 @@ def require_merged(req, api):
 
 
 def validate_policy(spec):
+    if spec["request"].get("job") != "apply" or not spec["environment"].get("PATH"):
+        raise IdentityError("invalid apply job or missing deployment PATH")
     policy = spec["apply"]
     paths = {"dispatcher", "lock_dir", "preflight_repo"}
     required = paths | {"identity", "forge_url", "guard", "verify"}
@@ -51,7 +53,10 @@ def validate_policy(spec):
             raise IdentityError("invalid apply path")
     if Path(policy["dispatcher"]).parts[-2:] != ("scripts", "ansible-apply-dispatch.sh"):
         raise IdentityError("expected the manual apply dispatcher")
-    url = urlsplit(policy["forge_url"])
+    try:
+        url = urlsplit(policy["forge_url"])
+    except (TypeError, ValueError, AttributeError) as error:
+        raise IdentityError("invalid apply forge") from error
     if url.scheme not in ("http", "https") or not url.hostname or url.username or url.query or url.fragment:
         raise IdentityError("invalid apply forge")
     for field in ("guard", "verify", "stage"):
@@ -73,8 +78,10 @@ def run(spec, invoke=subprocess.run):
     policy, req = spec["apply"], spec["request"]
     home = Path(spec["home"])
     key = home / ".config/shuttle/keys" / (spec["principal"] + ".pk8")
-    for executable in [policy["dispatcher"], *(policy[k][0] for k in ("guard", "stage", "verify") if k in policy)]:
-        job_launch.protected(executable)
+    job_launch.protected(policy["dispatcher"])
+    for field in ("guard", "stage", "verify"):
+        if field in policy:
+            job_launch.protected(policy[field][0])
     if not Path(policy["lock_dir"]).is_dir():
         raise eph.Refused("shared dispatcher locks unavailable")
     # Inherited dispatcher overrides could switch the repo, lock namespace or agent.
@@ -84,7 +91,10 @@ def run(spec, invoke=subprocess.run):
     scope = ["--limit", req["limit"], "--tags", req["tags"], "--ref", req["head"], "--identity", "scoped"]
 
     def call(label, argv, timeout=120):
-        result = invoke(argv, env=env, cwd=home, capture_output=True, text=True, timeout=timeout)
+        try:
+            result = invoke(argv, env=env, cwd=home, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            raise eph.Refused(f"{label} outcome UNKNOWN ({type(error).__name__})") from None
         stop = _STOP.search(result.stdout + "\n" + result.stderr)
         if result.returncode or stop:
             reason = stop.group() if stop else f"exit {result.returncode}"
@@ -120,7 +130,8 @@ def run(spec, invoke=subprocess.run):
     after = call("verify", policy["verify"])
     if not after:
         raise eph.Refused("verify returned no evidence")
-    return f"{req['repo']} {req['head']} {req['limit']}/{req['tags']} scoped rehearsal and apply passed, verified {before[:300]} -> {after[:300]}"
+    return (f"{req['repo']} {req['head']} {req['limit']}/{req['tags']} "
+            f"scoped rehearsal and apply passed, verified {before[:300]} -> {after[:300]}")
 
 
 def execute():

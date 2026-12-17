@@ -111,3 +111,18 @@ def test_terminal_at_first_failure(spec, step, rc, message):
 def test_no_attended_fallback(monkeypatch):
     monkeypatch.setattr(job_launch, "local_job", lambda: None)
     assert not apply.execute()
+
+
+def test_protected_manifest_requires_scope_and_matching_kind(spec):
+    from shantytown import job_runs
+    assert job_runs.definition_for("apply") == job_runs.TASK
+    name = spec["principal"]
+    home = "/var/lib/shantytown/agents/crew-" + name
+    spec.update(version=1, uid=51001, gid=51001, controller_uid=51000, username="_stjobs",
+                controller_root="/var/lib/controller", home=home, harness="codex",
+                root="/var/lib/shantytown/job-stores/" + name, workspace=home + "/worktree",
+                settings=home + "/settings", argv=["/usr/bin/codex"])
+    assert job_launch.validate_manifest(spec, name) == spec
+    del spec["request"]["tags"]
+    with pytest.raises(IdentityError):
+        job_launch.validate_manifest(spec, name)

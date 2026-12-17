@@ -121,3 +121,10 @@ def test_malformed_transition_refuses_before_signer_and_records_error(monkeypatc
     assert calls == []
     assert entry['state'] is None
     assert entry['error'] == 'start refused: Quipu definition state machine malformed'
+
+
+def test_apply_resolves_existing_task_lifecycle():
+    reply = fixture()
+    calls = []
+    assert jd.resolve("apply", runner=runner(reply, calls=calls))[0] == reply["definition"]
+    assert calls[0][2] == jd.NAMES["task"]
