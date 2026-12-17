@@ -7214,8 +7214,11 @@ def _drain_events(a, discovery=None) -> int:
         tried = pe.attempted(a.root)
         heads = observed_heads
         rounds = pe.review_rounds(a.root)
+        # Merge gates can turn either merge event into a review. Without its
+        # history a capped review reaches spawn and retries on every drain.
         pending_prs = [e for e in events if e["event_id"] not in done and e.get("pr")
-                       and e["job"] in ("review", "task", "triage") and not pe.is_thread(e)]
+                       and e["job"] in ("review", "task", "triage", "merge", "auto-merge")
+                       and not pe.is_thread(e)]
         targets = {pe.scope(e) for e in pending_prs}
         items = {e["item"] for e in pending_prs}
         history = eph.review_history(a.root, items, targets) if targets else {}
