@@ -81,7 +81,7 @@ def check(prove, *, read=stored_blocked_on, root=None) -> tuple[int, str]:
 # now [operator] name. A deployment that upgrades without setting it, or sets a
 # different handle from the one its stored items use, silently stops
 # classifying those items as operator asks: needs-/decision-<old> labels and
-# "ASK <old>:" titles no longer keep them off workers' hauls, <old>-directive
+# "ASK <old>" titles no longer keep them off workers' hauls, <old>-directive
 # items drop out of directive ranking, and <old>_quote notes no longer feed the
 # gate backstop. Like a missing vocabulary alias, nothing else says so.
 
@@ -95,15 +95,16 @@ _GENERIC = frozenset({"decision", "authority", "needed", "hold", "lists"})
 def stored_operator_handles(proof, *, timeout: int = 30) -> dict[str, set[str]]:
     """{kind: distinct stored spellings} that name an operator handle.
 
-    label: needs-/decision-/-directive labels; title: the handle of "ASK <h>:"
+    label: needs-/decision-/-directive labels; title: the handle of "ASK <h>"
     titles; notes: the field prefix of "<p>_quote:" note lines."""
     schema, notes = seeds_plate.SCHEMA, seeds_plate.SEEDS + "ontology/notes"
+    # ASK classification uses a title prefix, with no required colon.
+    ask = r"^\\s*ASK\\s+([A-Za-z][A-Za-z0-9-]*)"
     queries = {
         "label": ("LCASE(STR(?v))", f"?s <{schema}keywords> ?v",
                   'REGEX(STR(?v), "^(blocked:)?(needs|decision)-[A-Za-z0-9-]+$|^[A-Za-z0-9-]+-directive$", "i")'),
-        "title": ('LCASE(REPLACE(STR(?v), "^\\\\s*ASK\\\\s+([A-Za-z][A-Za-z0-9-]*)\\\\s*:[\\\\s\\\\S]*$", "$1", "i"))',
-                  f"?s <{schema}name> ?v",
-                  'REGEX(STR(?v), "^\\\\s*ASK\\\\s+[A-Za-z][A-Za-z0-9-]*\\\\s*:", "i")'),
+        "title": (f'LCASE(REPLACE(STR(?v), "{ask}[\\\\s\\\\S]*$", "$1", "i"))',
+                  f"?s <{schema}name> ?v", f'REGEX(STR(?v), "{ask}", "i")'),
         # The leading space gives the greedy prefix a non-word character to
         # stop on when the field starts the note.
         "notes": ('LCASE(REPLACE(CONCAT(" ", STR(?v)), '
@@ -146,7 +147,7 @@ def stale_naming(stored, policy) -> list[str]:
             out.append(f"label {label}")
     for handle in sorted(stored.get("title", ())):
         if handle != policy.name and handle not in ignored:
-            out.append(f'title "ASK {handle}:"')
+            out.append(f'title "ASK {handle}"')
     for prefix in sorted(stored.get("notes", ())):
         if prefix != policy.notes and prefix not in ignored:
             out.append(f"note field {prefix}_quote")

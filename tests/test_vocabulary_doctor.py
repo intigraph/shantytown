@@ -143,7 +143,8 @@ def _named(monkeypatch, **fields):
     (dict(labels=["needs-avery-decision"]), "label needs-avery-decision"),
     (dict(labels=["decision-avery"]), "label decision-avery"),
     (dict(labels=["avery-directive"]), "label avery-directive"),
-    (dict(title="ASK Avery: pick a date"), 'title "ASK avery:"'),
+    (dict(title="ASK Avery: pick a date"), 'title "ASK avery"'),
+    (dict(title="ASK avery no colon"), 'title "ASK avery"'),
     (dict(notes="context\navery_quote: do it\navery_source: chat"), "note field avery_quote"),
 ])
 def test_unset_operator_with_old_stored_naming_is_red(monkeypatch, store, shown):

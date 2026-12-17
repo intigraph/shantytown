@@ -167,3 +167,47 @@ def test_ignore_handles_is_validated(tmp_path):
     assert _load(tmp_path, '[operator]\nignore_handles = ["sattler"]\n').operator.ignore_handles == ("sattler",)
     with pytest.raises(config.ConfigError):
         _load(tmp_path, '[operator]\nignore_handles = ["Not A Handle"]\n')
+
+
+@pytest.fixture
+def ranking_root(tmp_path, monkeypatch, real_policy):
+    other = _deployment(tmp_path / "other", '[operator]\nname = "blair"\n')
+    monkeypatch.setenv("SHANTY_ROOT", str(other))
+    return _deployment(tmp_path / "selected", f'[operator]\nname = "avery"\nvocabulary_aliases = ["{OLD_NS}"]\n')
+
+
+def test_backlog_uses_selected_root(ranking_root):
+    from shantytown import backlog_rank
+    item = dict(id="one", revision=1)
+
+    def reader(root, name, params, **bounds):
+        assert params["directive_label"] == "avery-directive"
+        return [dict(item, sampled_at=params["now"], deferral_observation="UNKNOWN")]
+
+    assert backlog_rank.ordered(ranking_root, [item], owner="ada", board="urn:board", reader=reader) == [item]
+
+
+def test_directive_links_use_selected_root(ranking_root, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from shantytown import _deadline_http, directive_rank, quipu
+    onto = "https://example.invalid/ontology/"
+    proof = SimpleNamespace(graph="urn:board", quipu_url="https://example.invalid")
+    monkeypatch.setattr(quipu, "resolve_onto", lambda **kw: onto)
+
+    def post(url, body, headers, **bounds):
+        query = json.loads(body)["query"]
+        assert "avery-directive" in query and "blair-directive" not in query
+        assert OLD_NS in query
+        rows = [{"directive": "label:avery-directive", "target": onto + "one"}]
+        return json.dumps(dict(rows=rows, count=1, truncated=False))
+
+    monkeypatch.setattr(_deadline_http, "post", post)
+    assert directive_rank.read_links(ranking_root, proof=proof) == {"one": {"label:avery-directive"}}
+
+
+def test_directive_row_labels_use_selected_root(ranking_root):
+    from shantytown import directive_rank
+    rows = [dict(id="one", labels=["avery-directive"])]
+    marked = directive_rank.load(ranking_root, rows, reader=lambda root: {})
+    assert marked[0]["directive_links"] == ["label:avery-directive"]

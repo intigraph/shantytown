@@ -166,14 +166,16 @@ def test_alias_mapping_the_protected_repo_elsewhere_cannot_unprotect_it(monkeypa
 
 def _broken_operator(monkeypatch, tmp_path):
     from shantytown import operator_policy
-    (tmp_path / 'shantytown.toml').write_text('[operator]\nname = "Not A Handle"\n')
+    (tmp_path / 'shantytown.toml').write_text('[operator]\nname = "Not A Handle"\n'
+                                             'repository_aliases = { "old/catalog" = "intigraph/quipu" }\n')
     error = operator_policy._read(tmp_path / 'shantytown.toml')[1]
     assert isinstance(error, operator_policy.Unreadable)
     monkeypatch.setattr(operator_policy, '_load', lambda root=None: (None, error))
 
 
 @pytest.mark.parametrize('repo,match', [('intigraph/quipu', 'classifier'),
-                                        ('legacy-owner/quipu', 'operator policy UNKNOWN')])
+                                        ('legacy-owner/quipu', 'operator policy UNKNOWN'),
+                                        ('old/catalog', 'operator policy UNKNOWN')])
 def test_unreadable_operator_policy_refuses_auto_arm_with_zero_effects(repo, match, monkeypatch, tmp_path):
     # The protected slug keeps its gate without reading the policy; a slug that
     # might be its unknown alias refuses on the named error.
@@ -192,7 +194,14 @@ def test_unreadable_operator_policy_does_not_refuse_unrelated_repos(monkeypatch,
 
     def gh(endpoint):
         raise AssertionError(f'an unrelated repo reads no classifier inputs: {endpoint}')
-    assert auto.quipu_ci_authority('o/n', 7, HEAD, {'changed_files': 1}, gh) is None
+    assert auto.quipu_ci_authority('o/n', 7, HEAD, Forge().info, gh) is None
+
+
+@pytest.mark.parametrize('base', [{}, {'repo': {'full_name': 'intigraph/quipu'}}])
+def test_unreadable_alias_policy_requires_proof_of_unrelated_base(monkeypatch, tmp_path, base):
+    _broken_operator(monkeypatch, tmp_path)
+    with pytest.raises(eph.Refused, match='operator policy UNKNOWN'):
+        auto.quipu_ci_authority('old/catalog', 7, HEAD, {'base': base}, None)
 
 
 def test_absent_config_keeps_neutral_defaults_for_auto_arm(monkeypatch, tmp_path):

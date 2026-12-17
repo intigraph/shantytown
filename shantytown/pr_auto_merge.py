@@ -108,13 +108,15 @@ def quipu_ci_authority(repo, pr, head, info, gh):
         try:
             policy = operator_policy.current()
         except operator_policy.Unreadable as exc:
-            # Unknown aliases might name the protected repository under its
-            # old slug, so a slug that still says "quipu" refuses. Any other
-            # repository is unrelated: a broken [operator] once refused
-            # auto-arm on every repository the fleet merges.
-            if repo.rpartition("/")[2].casefold() == QUIPU_REPO.rpartition("/")[2]:
-                raise eph.Refused(str(exc)) from None
-            return
+            # A rename can change both owner and basename. Only the forge's
+            # canonical base identity can rule out a redirect without aliases.
+            base = info.get("base")
+            target = base.get("repo") if isinstance(base, dict) else None
+            slug = target.get("full_name") if isinstance(target, dict) else None
+            if (isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug)
+                    and slug.casefold() == repo.casefold()):
+                return
+            raise eph.Refused(str(exc)) from None
         if policy.canonical_repo(repo).casefold() != QUIPU_REPO:
             return
     count = info.get("changed_files")

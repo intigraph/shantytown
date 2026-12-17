@@ -23,10 +23,9 @@ class Links(dict):
         self.epics = set()
 
 
-def link_query(onto, graph=None):
+def link_query(onto, graph=None, *, policy):
     from .seeds_plate import _iri
     branches = []
-    policy = operator_policy.current()
     namespaces = (QUECHUA, *policy.vocabulary_aliases)
     relations = [onto + "trackedBy"]
     for ns in namespaces:
@@ -61,9 +60,11 @@ def read_links(root, *, proof=None):
     from .quipu import resolve_onto, resolve_server
     from .query_identity import declared_query_identity, read_headers
     onto = resolve_onto(root=root)
+    policy = operator_policy.current(root)
+    query = link_query(onto, proof.graph if proof else None, policy=policy)
     with declared_query_identity("st-directive-links", operation="directive-links"):
         raw = post((proof.quipu_url if proof else resolve_server(root=root)) + "/query",
-                   json.dumps({"query": link_query(onto, proof.graph if proof else None)}),
+                   json.dumps({"query": query}),
                    {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers()},
                    timeout=2, max_bytes=MAX_BYTES)
     result = json.loads(raw)
@@ -74,7 +75,7 @@ def read_links(root, *, proof=None):
         raise ValueError("directive links completeness UNKNOWN")
     links = Links()
     excluded = set()
-    label = operator_policy.current().directive_label
+    label = policy.directive_label
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("directive", "target")):
             raise ValueError("directive link shape UNKNOWN")
@@ -116,7 +117,7 @@ def read_links(root, *, proof=None):
     return links
 
 
-def annotate(rows, links):
+def annotate(rows, links, *, root=None):
     """Copy rows; never let persisted/stale derived flags supply evidence.
 
     links=None preserves UNKNOWN, while an empty complete index proves no RDF
@@ -124,7 +125,7 @@ def annotate(rows, links):
     """
     by_id = {r['id']: r for r in rows}
     result = []
-    label = operator_policy.current().directive_label
+    label = operator_policy.current(root).directive_label
     for row in rows:
         ident = row['id']
         pending, seen, found = [ident], set(), set()
@@ -175,7 +176,7 @@ def load(root, rows, *, reader=None, log=lambda text: None):
     except Exception as exc:
         log(f"directive links UNKNOWN ({type(exc).__name__}); no derived rank boost")
         links = None
-    marked = annotate(rows, links)
+    marked = annotate(rows, links, root=root)
     from decimal import Decimal
     from .protocols import rank_order
     try:

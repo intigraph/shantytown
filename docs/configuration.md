@@ -262,6 +262,9 @@ itself cannot be read (the file is not valid TOML, or the table is invalid),
 there is no safe default: haul, the Rule Zero feed, dispatch, stranded-work
 release and the gate backstop refuse with `operator policy UNKNOWN` until it is
 fixed, rather than classify asks under the name `operator`.
+The Quipu CI classifier still protects its canonical repository. With unreadable
+aliases, auto-merge for other repositories requires the forge's base repository
+name to match the requested owner and repository.
 
 `vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
 Quechua facts may still use. Reads accept them as the canonical namespace
@@ -294,7 +297,8 @@ installing this release on such a deployment:
 The same applies to the operator's handle. Earlier releases built one handle
 into source; it is now `[operator] name` (default `operator`). A deployment
 whose stored items use another handle loses them as asks on upgrade:
-`needs-<old>`/`decision-<old>` labels and `ASK <old>:` titles stop keeping items
+`needs-<old>`/`decision-<old>` labels and titles starting with `ASK <old>` (with or
+without a colon) stop keeping items
 off workers' hauls, `<old>-directive` items drop out of directive ranking, and
 `<old>_quote` notes stop feeding the gate backstop. Set `name` and
 `notes_prefix` to the handles those items use before the next tend or haul.

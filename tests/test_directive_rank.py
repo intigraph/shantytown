@@ -1,3 +1,4 @@
+from shantytown.config import OperatorPolicy
 from shantytown.directive_rank import annotate, action, details, load, link_query, MAX_LINKS
 
 
@@ -36,7 +37,7 @@ def test_suggestions_keep_priority_and_require_explicit_link():
 
 
 def test_query_has_flat_links_and_sentinel_without_ancestry_join():
-    query = link_query('https://example.invalid/ontology/')
+    query = link_query('https://example.invalid/ontology/', policy=OperatorPolicy())
     assert f'LIMIT {MAX_LINKS+1}' in query
     assert 'aboutWorkItem' in query and 'trackedBy' in query
     assert 'parent' not in query and 'SELECT DISTINCT (STR(?d)' in query
@@ -152,9 +153,8 @@ def test_graph_epic_outside_plate_and_one_read_per_tracker(monkeypatch):
     assert len(calls) == 1 and 'issueType> "epic"' in calls[0]
 
 
-def test_legacy_directive_links_require_configured_vocabulary(monkeypatch):
+def test_legacy_directive_links_require_configured_vocabulary():
     from rdflib import Graph
-    from shantytown import config, operator_policy
 
     onto = "https://example.test/ontology/"
     old = "https://example.test/old#"
@@ -162,10 +162,8 @@ def test_legacy_directive_links_require_configured_vocabulary(monkeypatch):
         <{onto}om-one> a <{old}Directive> ; <{old}trackedBy> <{onto}one> .
         <{onto}om-two> a <{old}Directive> ; <{old}aboutWorkItem> <{onto}two> .
     """, format="turtle")
-    monkeypatch.setattr(operator_policy, "current", config.OperatorPolicy)
-    assert not list(graph.query(link_query(onto)))
-    policy = config.OperatorPolicy(vocabulary_aliases=(old,))
-    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
-    assert {(str(row.directive), str(row.target)) for row in graph.query(link_query(onto))} == {
+    assert not list(graph.query(link_query(onto, policy=OperatorPolicy())))
+    policy = OperatorPolicy(vocabulary_aliases=(old,))
+    assert {(str(row.directive), str(row.target)) for row in graph.query(link_query(onto, policy=policy))} == {
         (onto + "om-one", onto + "one"), (onto + "om-two", onto + "two"),
     }
