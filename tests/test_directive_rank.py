@@ -62,7 +62,7 @@ def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch)
         return json.dumps({'rows': rows, 'count': len(rows), 'truncated': False})
     monkeypatch.setattr(_deadline_http, 'post', post)
     assert read_links(None) == {'a': {'om-real'}, 'b': {'operator-directive-real'}, 'd': {'new'}}
-    assert len(calls) == 1 and calls[0][2]['timeout'] == 2
+    assert len(calls) == 1 and calls[0][2]['timeout'] == 5
     assert 'directiveKind' in calls[0][1]['query']
     assert '(STR(?t) AS ?target)' in calls[0][1]['query']
 
