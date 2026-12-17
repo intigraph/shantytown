@@ -1391,7 +1391,7 @@ def deferred_rows(proof, *, timeout: int = 30, include_asks=False, target_ids=No
                     or row["status"] not in statuses
                     or (target_ids is None and row["status"] != "deferred" and row["defer_until"] is None
                         and not (include_asks and any(marker in (row["notes"] or "")
-                                                     for marker in (ask_marker, "resume_when:"))))
+                                                     for marker in (*ask_markers, "resume_when:"))))
                     or any(row[k] is not None and not isinstance(row[k], str)
                            for k in ("notes", "assignee", "defer_until"))):
                 raise ValueError("incomplete or changed deferral candidate")
