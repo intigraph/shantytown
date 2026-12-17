@@ -10813,11 +10813,21 @@ def _untracked_health(a):
 
 def _doctor_blocker_vocabulary(root, code: int) -> int:
     """An unconfigured earlier blockedOn spelling reads as "no blocker", which
-    put blocked work back in the ready view once already; doctor says so."""
+    put blocked work back in the ready view once already; doctor says so. The
+    same holds for stored asks and directives named for a handle other than
+    [operator] name: they silently stop classifying as operator asks."""
     from . import vocabulary_doctor
-    extra, text = vocabulary_doctor.check(lambda: vocabulary_doctor.tracker_proof(root))
-    print(text)
-    return _fold_generic(code, extra)
+    proof = []
+
+    def prove():
+        if not proof:
+            proof.append(vocabulary_doctor.tracker_proof(root))
+        return proof[0]
+    for leg in (vocabulary_doctor.check, vocabulary_doctor.check_naming):
+        extra, text = leg(prove, root=root)
+        print(text)
+        code = _fold_generic(code, extra)
+    return code
 
 
 def _fold_generic(code: int, extra: int) -> int:

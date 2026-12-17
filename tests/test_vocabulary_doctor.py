@@ -90,6 +90,104 @@ def test_no_graph_tracker_has_nothing_to_check():
 def test_doctor_folds_the_leg_into_its_exit(monkeypatch, capsys):
     for leg, before, after in ((vocabulary_doctor.ACTIONABLE, 0, 1), (vocabulary_doctor.OK, 0, 0),
                                (vocabulary_doctor.CANNOT_TELL, 1, 2), (vocabulary_doctor.ACTIONABLE, 2, 2)):
-        monkeypatch.setattr(vocabulary_doctor, "check", lambda prove, leg=leg: (leg, "BLOCKER LEG"))
+        monkeypatch.setattr(vocabulary_doctor, "check", lambda prove, root=None, leg=leg: (leg, "BLOCKER LEG"))
+        monkeypatch.setattr(vocabulary_doctor, "check_naming",
+                            lambda prove, root=None, leg=leg: (leg, "NAMING LEG"))
         assert cli._doctor_blocker_vocabulary("/nonexistent", before) == after
-    assert "BLOCKER LEG" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "BLOCKER LEG" in out and "NAMING LEG" in out
+
+
+def test_doctor_reads_aliases_from_the_callers_root(monkeypatch, tmp_path):
+    from shantytown import operator_policy as op
+    real = op._load
+    seen = []
+    monkeypatch.setattr(op, "_load", lambda root=None: seen.append(root) or real(root))
+    monkeypatch.setattr(vocabulary_doctor, "tracker_proof", lambda root: PROOF)
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a: {"rows": []})
+    cli._doctor_blocker_vocabulary(tmp_path, 0)
+    assert seen and all(root == tmp_path for root in seen)
+
+
+# --- stored operator naming ---------------------------------------------------
+
+def _naming_store(monkeypatch, *, labels=(), title=None, notes=None):
+    """One item carrying the given labels, title and notes, in a real store."""
+    rdflib = pytest.importorskip("rdflib")
+    dataset = rdflib.Dataset()
+    graph = dataset.graph(rdflib.URIRef(G + "#seeds-ephemeral"))
+    schema = rdflib.Namespace(seeds_plate.SCHEMA)
+    item = rdflib.URIRef(seeds_plate.SEEDS + "item/one")
+    graph.add((item, schema.name, rdflib.Literal(title or "ordinary work")))
+    for label in labels:
+        graph.add((item, schema.keywords, rdflib.Literal(label)))
+    if notes:
+        graph.add((item, rdflib.URIRef(seeds_plate.SEEDS + "ontology/notes"), rdflib.Literal(notes)))
+
+    def query(proof, text, timeout):
+        rows = [{str(k): str(v) for k, v in row.asdict().items()} for row in dataset.query(text)]
+        return dict(rows=rows, count=len(rows), truncated=False)
+    monkeypatch.setattr(seeds_plate, "_query", query)
+
+
+def _named(monkeypatch, **fields):
+    policy = config.OperatorPolicy(**fields)
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
+
+
+# One red case per kind: an upgrade that leaves [operator] unset (the neutral
+# "operator") while stored items still use the earlier handle.
+@pytest.mark.parametrize("store,shown", [
+    (dict(labels=["needs-avery"]), "label needs-avery"),
+    (dict(labels=["blocked:needs-avery"]), "label blocked:needs-avery"),
+    (dict(labels=["needs-avery-decision"]), "label needs-avery-decision"),
+    (dict(labels=["decision-avery"]), "label decision-avery"),
+    (dict(labels=["avery-directive"]), "label avery-directive"),
+    (dict(title="ASK Avery: pick a date"), 'title "ASK avery:"'),
+    (dict(notes="context\navery_quote: do it\navery_source: chat"), "note field avery_quote"),
+])
+def test_unset_operator_with_old_stored_naming_is_red(monkeypatch, store, shown):
+    _naming_store(monkeypatch, **store)
+    _named(monkeypatch)
+    code, text = vocabulary_doctor.check_naming(lambda: PROOF)
+    assert code == vocabulary_doctor.ACTIONABLE, text
+    assert shown in text and "[operator] name" in text
+
+
+def test_a_different_configured_handle_is_red_too(monkeypatch):
+    _naming_store(monkeypatch, labels=["needs-avery"], notes="avery_quote: x")
+    _named(monkeypatch, name="blair")
+    code, text = vocabulary_doctor.check_naming(lambda: PROOF)
+    assert code == vocabulary_doctor.ACTIONABLE
+    assert "label needs-avery" in text and "note field avery_quote" in text
+
+
+def test_matching_configuration_is_green(monkeypatch):
+    _naming_store(monkeypatch, labels=["needs-avery", "decision-avery", "avery-directive",
+                                       "needs-avery-decision", "decision-needed", "needs-authority"],
+                  title="ASK avery: pick", notes="av_quote: do it")
+    _named(monkeypatch, name="avery", notes_prefix="av")
+    code, text = vocabulary_doctor.check_naming(lambda: PROOF)
+    assert code == vocabulary_doctor.OK, text
+
+
+def test_ignored_handles_are_not_reported(monkeypatch):
+    _naming_store(monkeypatch, labels=["needs-review"], title="ASK sattler: which lane")
+    _named(monkeypatch, ignore_handles=("review", "sattler"))
+    assert vocabulary_doctor.check_naming(lambda: PROOF)[0] == vocabulary_doctor.OK
+
+
+def test_naming_leg_cannot_tell_on_unreadable_policy_store_or_rows(monkeypatch):
+    def broken(root=None):
+        raise operator_policy.Unreadable("operator policy UNKNOWN: test")
+    monkeypatch.setattr(operator_policy, "current", broken)
+    assert vocabulary_doctor.check_naming(lambda: PROOF)[0] == vocabulary_doctor.CANNOT_TELL
+    _named(monkeypatch)
+
+    def boom(*args):
+        raise OSError("down")
+    assert vocabulary_doctor.check_naming(boom)[0] == vocabulary_doctor.CANNOT_TELL
+    for rows in ([{"value": 7}], [{"value": f"needs-x{i}"} for i in range(257)]):
+        monkeypatch.setattr(seeds_plate, "_query", lambda *a, rows=rows: {"rows": rows})
+        assert vocabulary_doctor.check_naming(lambda: PROOF)[0] == vocabulary_doctor.CANNOT_TELL
+    assert vocabulary_doctor.check_naming(lambda: None)[0] == vocabulary_doctor.OK

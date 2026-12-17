@@ -253,7 +253,15 @@ name = "operator"            # lowercase handle
 notes_prefix = "operator"    # item-note fields; defaults to name
 repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
 vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namespace spellings
+ignore_handles = ["review"]  # handles in stored labels/titles that are not the operator
 ```
+
+`[operator]` is read on its own, not through the whole-file load, so a mistake
+in another table never resets the operator to the defaults. When `[operator]`
+itself cannot be read (the file is not valid TOML, or the table is invalid),
+there is no safe default: haul, the Rule Zero feed, dispatch, stranded-work
+release and the gate backstop refuse with `operator policy UNKNOWN` until it is
+fixed, rather than classify asks under the name `operator`.
 
 `vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
 Quechua facts may still use. Reads accept them as the canonical namespace
@@ -282,6 +290,19 @@ installing this release on such a deployment:
    each one, when a spelling is neither canonical nor listed in
    `vocabulary_aliases`; it exits 2 when the store cannot be read. A missing
    alias otherwise looks exactly like "no blockers".
+
+The same applies to the operator's handle. Earlier releases built one handle
+into source; it is now `[operator] name` (default `operator`). A deployment
+whose stored items use another handle loses them as asks on upgrade:
+`needs-<old>`/`decision-<old>` labels and `ASK <old>:` titles stop keeping items
+off workers' hauls, `<old>-directive` items drop out of directive ranking, and
+`<old>_quote` notes stop feeding the gate backstop. Set `name` and
+`notes_prefix` to the handles those items use before the next tend or haul.
+`st ops doctor`'s `STORED OPERATOR NAMING` row reads the labels, ASK titles and
+`_quote` note fields the tracker graphs hold and exits 1, naming each spelling,
+when its handle is neither the configured one nor listed in `ignore_handles`
+(for a crew name or a generic word such as `needs-review`); it exits 2 when the
+store or `[operator]` cannot be read.
 
 The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
 the `directive_label` parameter. Reload the stored queries before installing a

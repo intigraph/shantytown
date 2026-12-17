@@ -301,11 +301,15 @@ class OperatorPolicy:
         vocabulary_aliases  earlier namespace IRIs that stored Quechua facts may
                             still use; read as the canonical namespace, never
                             written (stored facts are not rewritten)
+        ignore_handles      handles in stored labels, ASK titles or note fields
+                            that are not the operator (a crew name, a generic
+                            word); `st ops doctor` does not report them
     """
     name: str = "operator"
     notes_prefix: str = ""
     repository_aliases: tuple[tuple[str, str], ...] = ()
     vocabulary_aliases: tuple[str, ...] = ()
+    ignore_handles: tuple[str, ...] = ()
 
     @property
     def notes(self) -> str:
@@ -841,7 +845,8 @@ def _inbox_legacy_read(path: Path, tbl: dict) -> bool:
 
 def _operator(path: Path, tbl: dict) -> OperatorPolicy:
     _refuse_unknown(path, "operator", tbl,
-                    {"name", "notes_prefix", "repository_aliases", "vocabulary_aliases"})
+                    {"name", "notes_prefix", "repository_aliases", "vocabulary_aliases",
+                     "ignore_handles"})
     name = tbl.get("name", "operator")
     if type(name) is not str or not _OPERATOR_NAME.fullmatch(name):
         raise ConfigError(f"{path}: operator.name must be a lowercase handle like 'operator'")
@@ -857,9 +862,13 @@ def _operator(path: Path, tbl: dict) -> OperatorPolicy:
     if (not isinstance(vocab, list) or not all(
             type(iri) is str and re.fullmatch(r"https?://[^\s<>\"{}|^`\\]+[#/]", iri) for iri in vocab)):
         raise ConfigError(f"{path}: operator.vocabulary_aliases must be namespace IRIs ending in # or /")
+    ignore = tbl.get("ignore_handles", [])
+    if not isinstance(ignore, list) or not all(
+            type(h) is str and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", h) for h in ignore):
+        raise ConfigError(f"{path}: operator.ignore_handles must be lowercase handles")
     return OperatorPolicy(name=name, notes_prefix=notes,
                           repository_aliases=tuple(sorted(aliases.items())),
-                          vocabulary_aliases=tuple(vocab))
+                          vocabulary_aliases=tuple(vocab), ignore_handles=tuple(ignore))
 
 
 def _inbox_operators(path: Path, tbl: dict) -> tuple[str, ...]:

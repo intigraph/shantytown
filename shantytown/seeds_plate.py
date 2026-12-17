@@ -27,11 +27,11 @@ QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
 BLOCKED_ON = (QUECHUA + "blockedOn",)
 
 
-def blocked_on():
+def blocked_on(root=None):
     """The canonical blockedOn edge plus the earlier namespace spellings this
     deployment's stored facts may still use ([operator] vocabulary_aliases).
     Read aliases only: nothing is written under them."""
-    return BLOCKED_ON + tuple(ns + "blockedOn" for ns in operator_policy.current().vocabulary_aliases)
+    return BLOCKED_ON + tuple(ns + "blockedOn" for ns in operator_policy.current(root).vocabulary_aliases)
 
 
 def blocked_on_pattern(subject, target):

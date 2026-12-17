@@ -164,18 +164,35 @@ def test_alias_mapping_the_protected_repo_elsewhere_cannot_unprotect_it(monkeypa
     assert not f.calls
 
 
-@pytest.mark.parametrize('repo', ['intigraph/quipu', 'legacy-owner/quipu', 'o/n'])
-def test_unreadable_operator_policy_refuses_auto_arm_with_zero_effects(repo, monkeypatch, tmp_path):
-    from shantytown import config, operator_policy
+def _broken_operator(monkeypatch, tmp_path):
+    from shantytown import operator_policy
     (tmp_path / 'shantytown.toml').write_text('[operator]\nname = "Not A Handle"\n')
-    cfg, error = config.load_or_default(tmp_path)
-    assert error is not None
-    monkeypatch.setattr(operator_policy, '_load', lambda root=None: (cfg.operator, error))
+    error = operator_policy._read(tmp_path / 'shantytown.toml')[1]
+    assert isinstance(error, operator_policy.Unreadable)
+    monkeypatch.setattr(operator_policy, '_load', lambda root=None: (None, error))
+
+
+@pytest.mark.parametrize('repo,match', [('intigraph/quipu', 'classifier'),
+                                        ('legacy-owner/quipu', 'operator policy UNKNOWN')])
+def test_unreadable_operator_policy_refuses_auto_arm_with_zero_effects(repo, match, monkeypatch, tmp_path):
+    # The protected slug keeps its gate without reading the policy; a slug that
+    # might be its unknown alias refuses on the named error.
+    _broken_operator(monkeypatch, tmp_path)
     f, gh = _classifier_pr(repo)
-    with pytest.raises(eph.Refused, match='operator policy UNKNOWN'):
+    with pytest.raises(eph.Refused, match=match):
         auto.arm(repo, 7, HEAD, gh=gh, run=f.run, review_mode='none',
                  verdict={'approved': True}, dry_run=False)
     assert not f.calls
+
+
+def test_unreadable_operator_policy_does_not_refuse_unrelated_repos(monkeypatch, tmp_path):
+    # Red before the repo test moved ahead of the policy read: a broken
+    # [operator] refused auto-arm on every repository.
+    _broken_operator(monkeypatch, tmp_path)
+
+    def gh(endpoint):
+        raise AssertionError(f'an unrelated repo reads no classifier inputs: {endpoint}')
+    assert auto.quipu_ci_authority('o/n', 7, HEAD, {'changed_files': 1}, gh) is None
 
 
 def test_absent_config_keeps_neutral_defaults_for_auto_arm(monkeypatch, tmp_path):
