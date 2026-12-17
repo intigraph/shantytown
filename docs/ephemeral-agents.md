@@ -923,7 +923,8 @@ before any retry.
   merge event for an approved head is never capped. The drain counts each admitted head once.
   A separate limit stops automatic reviews and repairs after three distinct
   heads receive REQUEST-CHANGES on the item or forge PR. This includes manual
-  review results and archived jobs. The pool skips capped items and queued
+  review results and archived jobs. If the merge gate requires a review, that
+  review follows the same limit. The pool skips capped items and queued
   jobs recheck the limit at admission. The result goes to the lead with the
   administrator as fallback. A manual repair remains available and receives
   the prior review summaries for the PR as untrusted data.
