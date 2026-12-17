@@ -136,7 +136,7 @@ def test_successful_retry_stops(harness):
 def test_spawn_outcome_does_not_silence_red(harness, outcome):
     root, ev, _, options, notices, _ = harness
     pe.settle(root, ev, outcome, 2, 'review cap')
-    options['jobs'] = [dict(name='eph-task-123abc', reports_to='lead',
+    options['jobs'] = [dict(name='eph-task-123abc', reports_to='lead', request_id=ev['event_id'],
                             repo=ev['repo'], pr=7, head=HEAD, job='task', forge='forgejo')]
     run(harness)
     assert ('job eph-task-123abc' if outcome == 'admitted' else 'refused: review cap') in notices[0][1]
@@ -210,6 +210,42 @@ def test_keyed_delivery_recovers_after_receipt_write_crash(harness, monkeypatch)
     assert len(box.unread('owner')) == 1
 
 
+@pytest.mark.parametrize('state', [None, 'spawning', 'preflight-deferred'])
+def test_notice_waits_for_outcome_and_uses_resolved_item(harness, state):
+    root, original, _, options, notices, reads = harness
+    ev = dict(original, pr=8, item=None, event_id=pe.event_id('org/project', 8, HEAD, 'task'))
+    options['assignee'] = lambda item: 'lead'
+    if state:
+        pe.settle(root, ev, state, 1)
+    notify.drain(root, [ev], **options)
+    assert not notices and not reads
+    pe.settle(root, dict(ev, item=original['item']), 'refused', 2, 'pool capped')
+    notify.drain(root, [ev], **options)
+    notify.drain(root, [ev], **options)
+    assert len(notices) == 1
+    assert notices[0][0] == 'lead'
+    assert '| job refused: pool capped |' in notices[0][1]
+
+
+@pytest.mark.parametrize('launched', [True, False])
+def test_admission_ignores_unrelated_jobs_on_the_same_head(harness, launched):
+    root, ev, _, options, notices, _ = harness
+    pe.settle(root, ev, 'admitted', 2, 'ci-red')
+    if launched:
+        options['jobs'].append(dict(ev, name='eph-task-111aaa', request_id=ev['event_id']))
+    options['jobs'].append(dict(ev, name='eph-task-999zzz', request_id=None))
+    run(harness)
+    expected = 'eph-task-111aaa' if launched else 'admitted (name UNKNOWN)'
+    assert f'| job {expected} |' in notices[0][1]
+
+
+def test_admission_without_job_record_is_not_a_refusal(harness):
+    root, ev, _, _, notices, _ = harness
+    pe.settle(root, ev, 'admitted', 2, 'ci-red')
+    run(harness)
+    assert '| job admitted (name UNKNOWN) |' in notices[0][1]
+
+
 def _itemless(root, repo, pr, at, job='task'):
     ev = dict(event_id=pe.event_id(repo, pr, HEAD, job), repo=repo, pr=pr, head=HEAD,
               job=job, item=None, reason='ci-red')
@@ -232,11 +268,34 @@ def test_itemless_digest_one_line_per_repo_per_day(harness):
     notes = notify.itemless_digest(root, now, **opts)
     assert notices == [('lead', 'ITEM-LESS org/project 2026-12-12: 3 PR events got no job '
                         '(PRs #7, #8); no job record or title/body item named a work item',
-                        'itemless:org/project:2026-12-12')]
+                        notify.itemless_key('org/project', '2026-12-12'))]
     assert any('org/other' in n and 'owner UNKNOWN' in n for n in notes)
     # Same day again: the keyed delivery repeats the same key, never a new line.
     notify.itemless_digest(root, now + 60, **opts)
-    assert {k for _o, _t, k in notices} == {'itemless:org/project:2026-12-12'}
+    assert {k for _o, _t, k in notices} == {notify.itemless_key('org/project', '2026-12-12')}
+
+
+def test_itemless_digest_key_passes_the_inbox_key_grammar(harness):
+    """A repo name holds '/', which the delivery-key grammar refuses: the
+    digest went out keyed by it and every delivery failed as UNKNOWN."""
+    from shantytown.inbox import validate_delivery_key
+    root, _ev, _info, options, notices, _reads = harness
+    day = 1797033600.0
+    long_repo = 'org/' + 'r' * 100
+    for repo in ('org/project', long_repo):
+        _itemless(root, repo, 7, day + 60)
+
+    def strict(owner, text, key):
+        validate_delivery_key(key)
+        notices.append((owner, text, key))
+    notes = notify.itemless_digest(root, day + 86400 + 1, registry=options['registry'],
+                                   fallbacks={'org/project': 'lead', long_repo: 'lead'},
+                                   deliver=strict)
+    assert not any('UNKNOWN' in n for n in notes), notes
+    assert len({k for _o, _t, k in notices}) == 2
+    assert notify.itemless_key('a.b/c', 'd') != notify.itemless_key('a/b.c', 'd')
+    with pytest.raises(ValueError):
+        validate_delivery_key('itemless:org/project:2026-12-12')
 
 
 def test_itemless_digest_ignores_other_refusals_and_survives_a_broken_inbox(harness):
@@ -251,3 +310,71 @@ def test_itemless_digest_ignores_other_refusals_and_survives_a_broken_inbox(harn
     assert notes == ['item-less digest org/project 2026-12-12: delivery UNKNOWN (inbox down)']
     assert notify.itemless_digest(root, day + 86400 * 3, registry=options['registry'],
                                   fallbacks={'org/project': 'lead'}, deliver=broken) == []
+
+
+def _triage_and_task(harness):
+    root, ev, _, _, _, _ = harness
+    triage = dict(ev, job='triage', event_id=pe.event_id('org/project', 7, HEAD, 'triage'))
+    pe.settle(root, triage, 'refused', 1, 'pool capped')
+    return triage, ev
+
+
+def test_one_red_head_notifies_its_owner_once_across_triage_and_task_events(harness):
+    """aegis-fh6.7: the triage event notified; a later fix-task event for the SAME
+    head (a different event_id) notified the owner again, up to 73 minutes later."""
+    root, _, _, _, notices, _ = harness
+    triage, task = _triage_and_task(harness)
+    run(harness, [triage])
+    run(harness, [triage, task])
+    assert [n[2] for n in notices] == ['ci-red:' + triage['event_id']]
+    rows = {r['event_id']: r['outcome'] for r in pe._ledger(root) if r['outcome'].startswith('notify-')}
+    assert rows == {triage['event_id']: 'notify-sent', task['event_id']: 'notify-duplicate'}
+    run(harness, [triage, task])
+    assert len(notices) == 1
+
+
+def test_unsettled_triage_does_not_claim_the_task_notice(harness):
+    root, task, _, options, notices, _ = harness
+    triage = dict(task, job='triage', event_id=pe.event_id('org/project', 7, HEAD, 'triage'))
+    pe.settle(root, triage, 'spawning', 2)
+    pe.settle(root, task, 'admitted', 3)
+    options['jobs'] = [dict(task, name='eph-task-example', request_id=task['event_id'])]
+    run(harness, [triage, task])
+    assert len(notices) == 1
+    assert '| job eph-task-example |' in notices[0][1]
+    pe.settle(root, triage, 'refused', 4, 'pool capped')
+    run(harness, [triage])
+    assert len(notices) == 1
+
+
+def test_both_events_in_one_drain_still_notify_once(harness):
+    _, _, _, _, notices, _ = harness
+    run(harness, list(_triage_and_task(harness)))
+    assert len(notices) == 1
+
+
+def test_a_failed_first_notice_does_not_silence_the_other_event(harness):
+    """Only a SENT notice settles the head; a failed one must not suppress the red."""
+    root, _, _, options, notices, _ = harness
+    triage, task = _triage_and_task(harness)
+    deliver = options['deliver']
+    options['deliver'] = lambda *a: (_ for _ in ()).throw(OSError('inbox down'))
+    run(harness, [triage])
+    options['deliver'] = deliver
+    run(harness, [task])
+    assert [n[2] for n in notices] == ['ci-red:' + task['event_id']]
+
+
+def test_a_new_head_on_the_same_pr_is_a_new_red(harness):
+    root, ev, info, _, notices, _ = harness
+    run(harness)
+    new = 'b' * 40
+    info['head']['sha'] = new
+    later = dict(ev, head=new, event_id=pe.event_id('org/project', 7, new, 'task'))
+    pe.settle(root, later, 'refused', 1, 'pool capped')
+    options = harness[3]
+    api = options['api_for'](None)
+    options['api_for'] = lambda e: (lambda path: api(path) if '/pulls/' in path
+                                    else dict(sha=new, statuses=[dict(context='lint', state='failure')]))
+    run(harness, [later])
+    assert len(notices) == 2

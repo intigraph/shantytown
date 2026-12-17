@@ -15,9 +15,10 @@ import time
 
 
 @contextmanager
-def flight(directory, parts, timeout):
+def flight(directory, parts, timeout, *, max_wait=5):
     seconds = float(timeout)
-    if not math.isfinite(seconds):
+    cap = float(max_wait)
+    if not math.isfinite(seconds) or not math.isfinite(cap) or not 0 < cap <= 120:
         raise ValueError("invalid shared read flight timeout")
     key = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
     path = directory / f"flight-{int(key[:2], 16) % 64:02d}"
@@ -26,7 +27,7 @@ def flight(directory, parts, timeout):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("invalid shared read flight")
-        deadline = time.monotonic() + min(max(seconds, 0), 5)
+        deadline = time.monotonic() + min(max(seconds, 0), cap)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -44,10 +45,16 @@ class SharedReadFailed(RuntimeError):
     """A shared stale fetch failed; this is a refusal, never cached success."""
 
 
-def coalesce(directory, parts, timeout, *, lookup, fetch):
+def coalesce(directory, parts, timeout, *, lookup, fetch, max_wait=5,
+             shared_failure=lambda error: True):
+    """One fetch per key at a time. `shared_failure(error)` decides whether a
+    failed fetch refuses the cohort that waited on it; an outcome that only
+    describes the leader's own attempt is returned to the leader alone,
+    and the next waiter makes its own attempt. `max_wait` bounds how long a
+    waiter stays behind a fetch in flight (finite, at most 120 s)."""
     started = time.monotonic()
     key = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
-    with flight(directory, parts, timeout) as fd:
+    with flight(directory, parts, timeout, max_wait=max_wait) as fd:
         # Keep failures in the locked stripe so processes share the outcome.
         # Only hashes/times persist: never exception text, query text or secrets.
         os.lseek(fd, 0, os.SEEK_SET)
@@ -70,7 +77,9 @@ def coalesce(directory, parts, timeout, *, lookup, fetch):
             return hit
         try:
             result = fetch()
-        except Exception:
+        except Exception as error:
+            if not shared_failure(error):
+                raise
             failures[key] = time.monotonic()
             body = json.dumps(failures).encode()
             os.lseek(fd, 0, os.SEEK_SET)

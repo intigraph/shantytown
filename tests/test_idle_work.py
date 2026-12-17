@@ -229,3 +229,37 @@ def test_real_refusal_remains_distinct_and_terminal(tmp_path):
     assert requests.pending()['worker']['refused']['kind']=='refused'
     assert requests.withdraw_refused()['worker']['checkpoint']=='checkpoint'
     assert requests.pending()=={}
+
+
+def test_withdrawn_missing_checkpoint_gives_one_complete_retry(tmp_path):
+    from shantytown import handoff_text, notify
+    requests = cycle.Requests(tmp_path)
+    requests.request('worker', 'automatic snapshot', 'task-1', auto=True,
+                     settings_stale=True, no_in_place=True)
+    gate = cycle.DurableGate('worker', 'task-1', '2026-01-01T00:00:00Z', False)
+    requests.mark_refused('worker', gate.render())
+    requests.withdraw_refused()
+    push = Mock(return_value='worker')
+    notifier = notify.CycleBlockedNotifier(tmp_path, None, None, push=push)
+    assert notifier.deliver_withdrawn(requests) == ['worker']
+    message = push.call_args.args[-1]
+    assert 'withdrawn' in message and 'no durable handoff on task-1' in message
+    assert handoff_text.CHECKPOINT_TEMPLATE in message
+    assert message.count('st agent cycle ') == 1
+    assert 'st agent cycle --self --checkpoint-file <notes> --checkpoint-bead task-1' in message
+    assert '--quipu-node <existing-node>' in message and '--no-in-place' in message
+    assert 'end your turn' in message
+    for wrong in ('--dry-run', 'st work item comment', ' -r ', '--allow-loss'):
+        assert wrong not in message
+    assert not requests.pending() and not requests.refusal_notifications()
+
+
+@pytest.mark.parametrize('item, paths', [('other', []), ('task-1', ['/work/dirty'])])
+def test_checkpoint_recipe_does_not_hide_other_blockers(tmp_path, item, paths):
+    from shantytown import notify
+    gate = cycle.DurableGate('worker', 'task-1', 'launch', False)
+    notifier = notify.CycleBlockedNotifier(tmp_path, None, None)
+    message = notifier._withdrawn_message('worker', {'checkpoint_bead': item},
+                                          gate.render(), paths)
+    assert gate.render() in message
+    assert ('st repo push' if paths else '--dry-run') in message

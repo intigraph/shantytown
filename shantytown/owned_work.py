@@ -8,7 +8,7 @@ A lease expiry means missing heartbeat evidence, NOT proof of process death.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -93,10 +93,13 @@ class OwnedWork:
             yield data
             write_json_atomic(path, data)
 
-    def launch(self, agent, *, now=None):
+    def launch(self, agent, *, now=None, roster_recorded=False):
         """Only a sanctioned launch clears an explicit stop (not a late hook)."""
         agent, now = _agent(agent), _time(time.time() if now is None else now)
-        with self.locked() as data:
+        with ExitStack() as edge, self.locked() as data:
+            from .roster_events import mutation
+            if not roster_recorded:
+                edge.enter_context(mutation(self.root.parent, launched=agent))
             data[agent] = dict(generation=uuid.uuid4().hex, state="live",
                                observed_at=now, expires_at=now + LEASE, launched_at=now,
                                graph_revision=self._graph_revision(data),
@@ -122,7 +125,7 @@ class OwnedWork:
 
     def stop(self, agent, *, at=None, reason="", ceiling=False, wake=False, generation=None):
         agent, at = _agent(agent), _time(time.time() if at is None else at)
-        with self.locked() as data:
+        with ExitStack() as edge, self.locked() as data:
             old = data.get(agent)
             if generation is not None and (old or {}).get("generation", "") != generation:
                 return  # A replay cannot end a different launch generation.
@@ -130,6 +133,8 @@ class OwnedWork:
                 if wake and old.get("notice") == "empty":
                     old.update(notice="pending", next_at=at)
                 return  # Replaying/repeating a stop does not mint another event.
+            from .roster_events import mutation
+            edge.enter_context(mutation(self.root.parent))
             data[agent] = dict(generation=(old or {}).get("generation", uuid.uuid4().hex),
                                state="ceiling" if ceiling else "stopped",
                                observed_at=at, expires_at=at, next_at=at,
@@ -157,12 +162,15 @@ class OwnedWork:
         notice, and only a checked subsequent live observation clears it.
         """
         agent, now = _agent(agent), _time(now)
-        with self.locked() as data:
+        with ExitStack() as edge, self.locked() as data:
             old = data.get(agent, {})
             if old.get('state') in {'stopped', 'ceiling'} and not old.get('process_observation'):
                 # Operator intent and its existing outbox retain their semantics.
                 old.update(graph_observed_at=now, graph_revision=self._graph_revision(data))
                 return
+            from .roster_events import mutation
+            if not old.get("process_observation"):
+                edge.enter_context(mutation(self.root.parent))
             data[agent] = dict(old, generation=old.get('generation', 'no-launch-record'),
                 state='stopped', observed_at=old.get('observed_at', now),
                 expires_at=now, graph_observed_at=now,
@@ -174,9 +182,11 @@ class OwnedWork:
         # Do not turn a process observation into authority to undo operator intent.
         old = self.snapshot().get(agent, {})
         if old.get('process_observation'):
-            with self.locked() as data:
+            with ExitStack() as edge, self.locked() as data:
                 current = data.get(agent)
                 if current == old:
+                    from .roster_events import mutation
+                    edge.enter_context(mutation(self.root.parent))
                     data[agent] = dict(generation=uuid.uuid4().hex, state='live',
                         observed_at=now, expires_at=now + LEASE, launched_at=None,
                         graph_observed_at=now, graph_revision=self._graph_revision(data))

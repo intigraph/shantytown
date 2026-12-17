@@ -112,8 +112,28 @@ def real_directory(path):
     return '..' not in path.parts and path.is_dir() and all(not p.is_symlink() for p in (path, *path.parents))
 
 
-def allocated(path):
-    """Allocated bytes, matching du; never follow links or cross mounts."""
+def projected_skill_links(tree):
+    """The skill links st's tooling projection made in `tree`, proven by its
+    receipt: every recorded link points at its recorded target outside the
+    tree. Each ended job tree carries them, and refusing them as foreign links
+    kept every clean ended tree (2026-12-16: ~475 trees, 0 bytes freed while
+    the fleet disk fell below the build guard). Unproven receipts prove none."""
+    from .ephemeral_worktrees import _tooling_receipt_proven
+    from .tooling import RECEIPT
+    tree = Path(tree)
+    if not _tooling_receipt_proven(tree):
+        return frozenset()
+    names = json.loads((tree / RECEIPT).read_text())['skills']
+    return frozenset(tree / harness / 'skills' / name for name in names
+                     for harness in ('.claude', '.agents')
+                     if (tree / harness / 'skills' / name).is_symlink())
+
+
+def allocated(path, links=frozenset()):
+    """Allocated bytes, matching du; never follow links or cross mounts.
+
+    `links` are proven projected kit links: counted as links, not followed.
+    Any other directory link or mount point refuses."""
     device = path.stat().st_dev
     seen = set()
     total = 0
@@ -130,6 +150,12 @@ def allocated(path):
                 seen.add(key)
         for d in dirs:
             p = Path(folder) / d
+            if p in links and p.is_symlink():
+                st = p.lstat()
+                if (st.st_dev, st.st_ino) not in seen:
+                    total += st.st_blocks * 512
+                    seen.add((st.st_dev, st.st_ino))
+                continue
             if p.is_symlink() or p.stat().st_dev != device:
                 raise ValueError('nested link or filesystem')
     return total
@@ -318,6 +344,14 @@ def fetch_repository(tree, run=git):
     return memo[key]
 
 
+def projected_instructions(tree, record):
+    """An untracked AGENTS.md/CLAUDE.md that is exactly provisioning's tooling
+    block is st's kit, not work: it alone read ~82 ended trees as dirty."""
+    from .ephemeral import INSTRUCTION_FILES, _created_tooling_block
+    return (record[:3] == '?? ' and record[3:] in INSTRUCTION_FILES
+            and _created_tooling_block(Path(tree) / record[3:]))
+
+
 def tree_refusal(tree, run=git, *, fetch=True):
     listing = run('-C', tree, 'worktree', 'list', '--porcelain')
     if listing.returncode:
@@ -331,8 +365,11 @@ def tree_refusal(tree, run=git, *, fetch=True):
     from .fleet_storage import own_stash
     if own_stash(Path(tree), run):
         return 'stash present or unreadable'
-    state = run('-C', tree, 'status', '--porcelain', '--ignored', '--untracked-files=all')
-    if state.returncode or any(not line.startswith('!! ') for line in state.stdout.splitlines()):
+    # No --ignored: ignored files never refused a tree, and listing them one by
+    # one walked every .venv, ~2s per ended tree, twice per removal.
+    state = run('-C', tree, 'status', '--porcelain', '-z', '--untracked-files=all')
+    if state.returncode or any(not projected_instructions(tree, record)
+                               for record in state.stdout.split('\0') if record):
         return 'dirty or untracked work, or unreadable status'
     peers = run('-C', tree, 'remote')
     if peers.returncode or not peers.stdout.strip():
@@ -368,9 +405,20 @@ def policy(root, owner):
     return {'targets': targets, 'keep': keep}
 
 
+def _worktree_counts(root):
+    # Counting live trees also probes workspace mounts. Only the sweep can do
+    # that safely, and an expired snapshot cannot establish a healthy zero.
+    try:
+        snapshot = json.loads((Path(root) / 'cleanup/worktree-counts.json').read_text())
+        if time.time() - snapshot['checked'] <= 900 and isinstance(snapshot['body'], str):
+            return snapshot['body']
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return '# eph worktree counts UNKNOWN\n'
+
+
 def metrics(root):
     from .workspace_preservation import metrics as preservation_metrics
-    from .ephemeral import worktree_metrics
     path = Path(root) / 'cleanup' / 'bytes.json'
     try:
         totals = json.loads(path.read_text()) if path.exists() else {}
@@ -378,9 +426,9 @@ def metrics(root):
         if any(v < 0 for v in totals.values()):
             raise ValueError('negative total')
     except (OSError, ValueError, TypeError, AttributeError):
-        return (preservation_metrics(root) + worktree_metrics(root)
+        return (preservation_metrics(root) + _worktree_counts(root)
                 + '# cleanup counter unavailable; totals unknown\n')
-    return preservation_metrics(root) + worktree_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
+    return preservation_metrics(root) + _worktree_counts(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
         f'st_cleanup_bytes_freed_total{{trigger="{t}"}} {int(totals.get(t, 0))}\n'
         for t in TRIGGERS)
 
@@ -526,7 +574,7 @@ def cleanup(root, owner, trees, *, primary=(), trigger, run=git, busy=None, log=
                 rows.append(dict(path=str(tree), bytes=0, reason=refusal))
                 continue
             try:
-                size = allocated(tree)
+                size = allocated(tree, projected_skill_links(tree))
             except (OSError, ValueError) as error:
                 rows.append(dict(path=str(tree), bytes=0,
                                  reason=f'allocation refused: {type(error).__name__}: {error}'))

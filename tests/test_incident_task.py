@@ -20,6 +20,7 @@ class Jobs:
         self.commit = True
         self.lost = False
         self.on_prepare = lambda _: None
+        self.name = 'eph-task-111111'
 
     def find(self, key):
         return self.rows.get(key)
@@ -29,7 +30,7 @@ class Jobs:
         self.on_prepare(request)
         return ephemeral.plan(request, root=self.root,
             policy=config.Ephemeral(max_agents=10), actor='boss', administrator='boss',
-            host=None, now=1800000000, role_of=lambda _: 'administrator', name='eph-task-111111')
+            host=None, now=1800000000, role_of=lambda _: 'administrator', name=self.name)
 
     def launch(self, prepared, key):
         self.launches.append((copy.deepcopy(prepared), key))
@@ -50,6 +51,23 @@ def go(ctx, frozen=None, digest=None):
     return dispatch(frozen=copy.deepcopy(FROZEN) if frozen is None else frozen,
         frozen_sha256=_digest(FROZEN) if digest is None else digest, journal=ctx['journal'],
         read_fix=lambda _: ctx['row'], admit=lambda _: ctx['approval'], jobs=ctx['jobs'])
+
+
+@pytest.mark.parametrize('name', ['eph-task-dilo', 'eph-task-dilo-3'])
+def test_configured_list_names_bind_like_hex_tokens(ctx, name):
+    # A configured [ephemeral] names list allocates eph-task-<short>[-N]; a
+    # hex-only binding refused every such task after the list was set.
+    ctx['jobs'].name = name
+    first = go(ctx)
+    assert isinstance(first, Task) and first.name == name
+    assert go(ctx) == Task(first.key, name, True)
+
+
+def test_another_job_kinds_name_never_binds_a_task(ctx):
+    ctx['jobs'].name = 'eph-task-dilo'
+    ctx['jobs'].on_prepare = lambda _: setattr(ctx['jobs'], 'name', 'eph-review-dilo')
+    assert not isinstance(go(ctx), Task)
+    assert ctx['jobs'].launches == []
 
 
 def test_first_duplicate_and_finished_job_use_one_ordinary_admission(ctx):

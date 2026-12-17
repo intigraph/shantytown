@@ -13,14 +13,30 @@ from shantytown import seeds_read_cache as cache
 from test_seeds_read_cache import read, service  # noqa: F401
 
 
-def test_simultaneous_stale_misses_share_one_wire_fetch(service):
+def test_simultaneous_stale_misses_share_one_wire_fetch(service, monkeypatch):
+    from types import SimpleNamespace
+    from shantytown import seeds_read_flight
+
+    # A wall-clock step can invalidate both entries during the flight.
+    # Keep cache age fixed while lock deadlines still use real elapsed time.
+    now = time.time()
+    monkeypatch.setattr(cache, 'time', SimpleNamespace(
+        time=lambda: now, monotonic=time.monotonic, sleep=time.sleep))
+
     proof, state = service
-    state['delay'] = .2
     barrier = threading.Barrier(8)
+    coalesce = seeds_read_flight.coalesce
+
+    # A barrier before read() lets late readers hit a warm cache. Hold each
+    # caller after its initial miss, before anyone can acquire the flight.
+    def simultaneous_miss(*args, **kwargs):
+        barrier.wait(timeout=5)
+        return coalesce(*args, **kwargs)
+
+    monkeypatch.setattr(seeds_read_flight, 'coalesce', simultaneous_miss)
 
     def caller():
         with cache.stale_ok():
-            barrier.wait(timeout=5)
             return read(proof)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -205,3 +221,46 @@ sys.exit(1)
                 child.kill()
             child.wait()
     assert state['queries'] == 1
+
+
+def test_a_waiter_bound_follows_max_wait_beyond_five_seconds(tmp_path):
+    import threading, time as _t
+    from shantytown.seeds_read_flight import flight
+    held, release = threading.Event(), threading.Event()
+
+    def leader():
+        with flight(tmp_path, ["k"], 30, max_wait=30):
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=leader)
+    t.start()
+    held.wait(5)
+    threading.Timer(1.2, release.set).start()
+    start = _t.monotonic()
+    with flight(tmp_path, ["k"], 30, max_wait=30):
+        pass
+    t.join()
+    assert _t.monotonic() - start >= 1.0
+    with pytest.raises(ValueError):
+        with flight(tmp_path, ["k"], 30, max_wait=121):
+            pass
+
+
+def test_an_unshared_failure_is_the_leaders_alone(tmp_path):
+    from shantytown.seeds_read_flight import coalesce
+
+    class Mine(Exception):
+        pass
+
+    fetches = []
+
+    def fetch():
+        fetches.append(1)
+        raise Mine()
+
+    for _ in range(2):
+        with pytest.raises(Mine):
+            coalesce(tmp_path, ["k"], 5, lookup=lambda: (None, None), fetch=fetch,
+                     shared_failure=lambda e: not isinstance(e, Mine))
+    assert len(fetches) == 2

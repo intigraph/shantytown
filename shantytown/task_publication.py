@@ -60,7 +60,42 @@ def pr_binding(repo, pr, info, *, forge="github"):
     return dict(repo=repo, pr=pr, branch=branch, head=tip)
 
 
-def linked_pr(repo, texts, *, gh, host="github.com"):
+def pr_links(repo, text, host="github.com"):
+    """The PR numbers one text links in `repo` on `host`: full URLs or OWNER/NAME#N."""
+    links = set()
+    for match in re.finditer(
+            r"https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([1-9][0-9]*)(?![0-9A-Za-z])",
+            text):
+        origin, slug, number = match.groups()
+        if origin.lower() == host.lower() and slug.lower() == repo.lower():
+            links.add(int(number))
+    for slug, number in re.findall(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)(?![0-9A-Za-z])", text):
+        if slug.lower() == repo.lower():
+            links.add(int(number))
+    return links
+
+
+# A brief that says the job must not work a PR. Deliberately narrow phrases: a
+# bare "no PR" is common ("no PR yet") and must not refuse ordinary work.
+_PR_EXCLUSION = re.compile(
+    r"\bmain[- ]only\b|\bexact[- ]main(?![\w-])|(?<![\w-])--no-pr\b|\bno[- ]pr[- ]binding\b"
+    r"|\bpr[- ]binding (?:is )?excluded\b|\bexclud(?:e|es|ed|ing) (?:the |any )?pr(?: binding)?\b"
+    r"|\bdo not (?:bind|touch|work|push to) (?:the |any |a )?pr\b",
+    re.IGNORECASE)
+
+
+def pr_exclusion(text):
+    """The first phrase in `text` that excludes PR work, or None."""
+    found = _PR_EXCLUSION.search(text or "")
+    return found.group(0) if found else None
+
+
+def refuse_landed_pr(repo, number, evidence):
+    raise eph.Refused(f"{repo}#{number} {evidence}; nothing launched. "
+                      "For deliberate follow-up work pass --despite-landed REASON")
+
+
+def linked_pr(repo, texts, *, gh, host="github.com", despite_landed=False):
     """Resolve explicit PR links, never bare issue numbers or nearest matches.
 
     A link to a PR in another repository or forge is not this job's PR, so it
@@ -69,15 +104,7 @@ def linked_pr(repo, texts, *, gh, host="github.com"):
     no PR here to bind: the task starts a fresh branch instead."""
     links = set()
     for text in texts:
-        for match in re.finditer(
-                r"https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pulls?/([1-9][0-9]*)(?![0-9A-Za-z])",
-                text):
-            origin, slug, number = match.groups()
-            if origin.lower() == host.lower() and slug.lower() == repo.lower():
-                links.add(int(number))
-        for slug, number in re.findall(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)(?![0-9A-Za-z])", text):
-            if slug.lower() == repo.lower():
-                links.add(int(number))
+        links |= pr_links(repo, text, host)
     if len(links) > 20:
         raise eph.Refused('item PR link bound exceeded; pass an explicit --pr')
     opened = []
@@ -90,6 +117,8 @@ def linked_pr(repo, texts, *, gh, host="github.com"):
                 or ((info.get('base') or {}).get('repo') or {}).get('full_name') != repo
                 or info.get('state') not in ('open', 'closed')):
             raise eph.Refused('linked PR identity/state unproved')
+        if info.get('merged') is True and not despite_landed:
+            refuse_landed_pr(repo, number, 'already merged')
         if info['state'] == 'open':
             opened.append(number)
     if len(opened) > 1:
@@ -120,7 +149,7 @@ def pending_receipt(rec, workspace):
             and receipt.get('repo') == rec.get('repo')
             and type(receipt.get('pr')) is int and receipt['pr'] > 0
             and isinstance(receipt.get('branch'), str) and receipt['branch']
-            and eph._SHA.fullmatch(receipt.get('head') or '')):
+            and isinstance(receipt.get('head'), str) and eph._SHA.fullmatch(receipt['head'])):
         return receipt
     return None
 

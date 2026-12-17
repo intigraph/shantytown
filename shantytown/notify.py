@@ -109,7 +109,7 @@ def wake_recipient(reg, panes, worker: str, message: str, *, catalog=None) -> st
         return None
     # ATTRIBUTED (aegis-5vxmz). This lands in a coordinator's pane in the
     # imperative — "⚠ <worker> is BLOCKED and needs you" — at the same prompt
-    # the operator types at. Unsigned, it reads as Stiwi telling them to go look.
+    # the operator types at. Unsigned, it reads as the operator telling them to go look.
     try:
         panes.send(recipient.pane, attribute(message, ST_TEND))
     except PaneNotAgent:
@@ -238,7 +238,7 @@ def _cycle_message(*, restart=False) -> str:
     # lost if it never fires.
     #
     # SHORTENED and moved to handoff_text (aegis-x6yoq). This was ~110 words and
-    # fires on a timer; Stiwi's ask was to cut the recurring pane essays. The
+    # fires on a timer; the operator's ask was to cut the recurring pane essays. The
     # rationale above is preserved HERE, in the code, and for agents it now lives
     # in `st ops help handoff` — written once and read on demand, rather than
     # re-pushed into every pane every few minutes. A message that long is skimmed,
@@ -264,16 +264,35 @@ def _pre_handoff_message(depth_k) -> str:
     return handoff_text.write_your_handoff_now(depth_k, CYCLE_THRESHOLD_K)
 
 
-def push_to_own_pane(reg, panes, agent: str, message: str) -> str | None:
+def deferral_reason(exc: PaneNotAgent) -> str:
+    """A bounded label for why a pane refused a send, for ledgers and metrics."""
+    from .tmux import PaneInMode, PaneSubmissionUnverified, PaneTaskList
+    if isinstance(exc, PaneSubmissionUnverified):
+        # A busy Codex pane retains the body for idle recovery; every other
+        # unverified submission may have typed keys. Operators act differently.
+        return 'busy-codex' if 'busy Codex' in str(exc) else 'submission-unverified'
+    if isinstance(exc, PaneInMode):
+        return 'pane-in-mode'
+    if isinstance(exc, PaneTaskList):
+        return 'task-list'
+    return 'pane-not-agent'
+
+
+def push_to_own_pane(reg, panes, agent: str, message: str, *,
+                     deferred: list | None = None) -> str | None:
     """Deliver `message` into the AGENT'S OWN pane (aegis-bik9) — the cycle remedy
     goes to the saturated agent itself, not to a coordinator. Returns the agent
     name on a delivered push, None when its pane is unreachable (a failed push
-    stays pending, never a silent success)."""
+    stays pending, never a silent success). A caller that passes `deferred`
+    receives the reason for a None, so a retried delivery is not a silent one."""
+    note = deferred.append if deferred is not None else (lambda reason: None)
     try:
         card = reg.get(agent)
     except LookupError:
+        note('no-card')
         return None
     if not card.pane or not panes.exists(card.pane):
+        note('pane-gone')
         return None
     # ATTRIBUTED (aegis-5vxmz) — and this is the one that most needed it. The
     # cycle prompt orders an agent to CHECKPOINT AND /clear, and the haul
@@ -282,7 +301,8 @@ def push_to_own_pane(reg, panes, agent: str, message: str) -> str | None:
     # like it came from the operator.
     try:
         panes.send(card.pane, attribute(message, ST_TEND))
-    except PaneNotAgent:
+    except PaneNotAgent as exc:
+        note(deferral_reason(exc))
         return None
     return agent
 
@@ -626,6 +646,34 @@ class CycleBlockedNotifier:
                     f"run `st repo push {tree}`. ")
         return f"Inspect `st agent cycle {shlex.quote(agent)} --dry-run -r 'inspect refusal'`. "
 
+    def _withdrawn_message(self, agent, request, reason, paths):
+        # Only specialize the known DurableGate refusal for the same item.
+        # A reason-only retry cannot create the missing tracker comment.
+        item = request.get("checkpoint_bead")
+        if (not paths and isinstance(item, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item)
+                and reason.startswith(f"no durable handoff on {item} since this session launched ")):
+            from .handoff_text import CHECKPOINT_TEMPLATE, CYCLE_CMD
+            replace = " --no-in-place" if request.get("no_in_place") else ""
+            return (f"Cycle REFUSED and withdrawn. There is no durable handoff on {item} "
+                    "since launch. Fill in one notes file using this template.\n"
+                    f"{CHECKPOINT_TEMPLATE}\n"
+                    "Submit one NEW request. It posts the file for you.\n"
+                    f"`{CYCLE_CMD} --checkpoint-file <notes> --checkpoint-bead {item} "
+                    f"--quipu-node <existing-node>{replace}`\n"
+                    "Once accepted, end your turn so the idle waiter can run. "
+                    "Do not poll or reissue an accepted request.")
+
+        msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
+        if paths:
+            msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
+                    "Commit + `st repo push` in those trees. ")
+        msg += self.remedy(agent, paths)
+        msg += ("Keep working; after fixing the refusal, submit a NEW request with "
+                "`st agent cycle --self -r '<updated checkpoint>'`. "
+                "The withdrawn request will not be retried.")
+        return msg
+
     def deliver_withdrawn(self, requests) -> list[str]:
         """Retry terminal refusal delivery until the pane accepts it.
 
@@ -647,14 +695,7 @@ class CycleBlockedNotifier:
                     and 0 <= time.time() - sent_at < 1800):
                 # Keep this event: suppressed is not delivered.
                 continue
-            msg = (f"your requested context cycle was REFUSED and withdrawn: {reason}. ")
-            if paths:
-                msg += (f"Blocking trees: {', '.join(str(p) for p in paths)}. "
-                        "Commit + `st repo push` in those trees. ")
-            msg += self.remedy(agent, paths)
-            msg += ("Keep working; after fixing the refusal, submit a NEW request with "
-                    "`st agent cycle --self -r '<updated checkpoint>'`. "
-                    "The withdrawn request will not be retried.")
+            msg = self._withdrawn_message(agent, event["request"], reason, paths)
             if self._push(self._reg, self._panes, agent, msg) is None:
                 continue
             ledger[agent] = {'signature': sig, 'sent_at': time.time()}
@@ -789,12 +830,17 @@ def push_to_admin(reg, panes, message: str) -> str | None:
     part of the failure mode and would otherwise have to remember to sweep.
     Returns the admin name on a delivered push, None when there is no admin or its
     pane is unreachable (a failed push stays pending, never a silent success)."""
-    from .tier import _find_administrator
-    admin = _find_administrator(reg)
-    if not admin:
+    return push_to_role(reg, panes, message, role="administrator")
+
+
+def push_to_role(reg, panes, message: str, *, role: str) -> str | None:
+    """A failed delivery stays pending for the selected role alone."""
+    from .tier import find_role_recipient
+    recipient = find_role_recipient(reg, role)
+    if not recipient:
         return None
     try:
-        card = reg.get(admin)
+        card = reg.get(recipient)
     except LookupError:
         return None
     if not card.pane or not panes.exists(card.pane):
@@ -803,7 +849,7 @@ def push_to_admin(reg, panes, message: str) -> str | None:
         panes.send(card.pane, attribute(message, ST_TEND))   # aegis-5vxmz
     except PaneNotAgent:
         return None
-    return admin
+    return recipient
 
 
 class IdleFleetAlerter:
@@ -1527,7 +1573,7 @@ class StalledAlerter:
     # aegis-es1tt: an anchor waiting on an owner/human DECISION is not a neglected
     # one — it is correctly parked, and telling its holder to "close it" is the
     # wrong action (the weaver/0lq5 care note). These label prefixes mark that
-    # class (decision-stiwi, blocked, blocked-on-human, awaiting-…). Matched on
+    # class (decision-<operator>, blocked, blocked-on-human, awaiting-…). Matched on
     # the labels bd already returns with each in_progress item, so it costs nothing.
     _BLOCKED_LABEL_PREFIXES = ("decision", "blocked", "awaiting", "needs-decision")
 
@@ -1555,7 +1601,7 @@ class StalledAlerter:
         escalated. Each stage fires ONCE per episode.
 
         CARE (aegis-es1tt): an anchor carrying a decision/blocked label (e.g.
-        decision-stiwi) is EXCLUDED — it is waiting on an owner answer already
+        decision-<operator>) is EXCLUDED — it is waiting on an owner answer already
         requested, and 'close it' is the wrong instruction. A worker holding
         ONLY such anchors is left entirely alone.
 
@@ -1685,6 +1731,22 @@ class StalledAlerter:
                 f"is working is invisible starvation.")
 
 
+def _read_failure_category(exc: BaseException) -> str:
+    """A fixed word for a failed read, safe to log where the message is not."""
+    import subprocess
+
+    from .answer import PartialAnswer
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout"
+    if isinstance(exc, PartialAnswer):
+        return "partial"
+    if isinstance(exc, (ConnectionError, OSError, subprocess.SubprocessError)):
+        return "unreachable"
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return "malformed"
+    return "other"
+
+
 class LeadStallAlerter:
     """A LEAD rendered `stalled` with READY work held raises ONE notice upward.
 
@@ -1761,7 +1823,14 @@ class LeadStallAlerter:
             active = list(self._in_progress())
             ready = list(self._ready())
             waiting_on_job = {(r.get("spawned_by") or "") for r in self._live_jobs()}
-        except Exception:
+        except Exception as exc:
+            # Nothing is raised on a failed read, and nothing is recorded either, so
+            # the next good pass resumes every episode. Say so: a silent [] reads
+            # exactly like "no lead is stalled".
+            # Class and a fixed category only, never the message: an exception's
+            # text can carry a URL with credentials, a token or a private path.
+            self._log(f"lead-stall: work read FAILED ({type(exc).__name__}, {_read_failure_category(exc)}); "
+                      "stall state UNKNOWN this pass, no notice raised")
             return []
         store = self._load()
         now = self._now()
@@ -1918,6 +1987,32 @@ def _blocked_kind(detail: dict) -> tuple[str, list[str]]:
     return ("work", open_ids) if open_ids else ("human", [])
 
 
+
+
+def backstop_administrator(root, reg):
+    """The sole card holding the administrator role on this host. Two holders
+    raise AmbiguousRole inside the sweep's guarded block, so nothing is
+    delivered and the ledger is retained."""
+    from .tier import local_administrator
+    return local_administrator(reg, root)
+
+
+def backstop_human_proxy(root, log):
+    """The configured second hop. A config that does not load raises, so the
+    guarded sweep delivers nothing and keeps its ledger. A config that loads
+    without the key has NO second hop: stage 2 is skipped and every use says so.
+    There is deliberately no built-in recipient name (aegis-oo2, aegis-srgm)."""
+    from .config import ConfigError, load_or_default
+    cfg, err = load_or_default(root)
+    if err:
+        raise ConfigError(f"gate-backstop human_proxy UNKNOWN: {err}")
+    proxy = cfg.escalation_human_proxy
+    if proxy is None:
+        log("gate-backstop: [escalation] human_proxy is not configured; "
+            "the second hop is skipped")
+    return proxy
+
+
 class DeferralAlerter:
     """Record lapsed/met deferrals; interrupt for urgent or unreadable findings.
 
@@ -1986,12 +2081,17 @@ class DeferralAlerter:
 
         store_error = False
         try:
+            measured = ""
             if self._read is not None:
                 rows = self._read()
             else:
                 reader = getattr(backend(), "backstop_rows", None)
-                rows = (reader() if callable(reader) else backend().deferred()).exact()
-            self._log(f"deferral-sweep: store read complete candidates={len(rows)}")
+                answer = reader() if callable(reader) else backend().deferred()
+                rows = answer.exact()
+                # The phase timings that clear tracker-store belong next to the
+                # ones that raised it; a failed read already carries them.
+                measured = f" ({str(answer.how)[:240]})"
+            self._log(f"deferral-sweep: store read complete candidates={len(rows)}{measured}")
             from .frozen import eligible
             rows = eligible(rows, root=self._root, log=self._log)
         except Exception as e:                       # FAIL OPEN
@@ -2044,8 +2144,9 @@ class DeferralAlerter:
 
         from .gate_backstop import Backstop
         delivery_errors = {}
+        administrator = human_proxy = None
         def deliver_backstop(recipient, text):
-            if recipient == "sattler":
+            if recipient == administrator:
                 return self._push(self._reg, self._panes, text)
             try:
                 card = self._reg.get(recipient)
@@ -2057,8 +2158,14 @@ class DeferralAlerter:
                 delivery_errors[recipient] = type(error).__name__[:64]
                 return None
         try:
+            def resolve_administrator():
+                nonlocal administrator
+                administrator = backstop_administrator(self._root, self._reg)
+                return administrator
             backstop_reported = ([] if store_error else Backstop(
-                self._root, now, deliver_backstop, self._log).run(
+                self._root, now, deliver_backstop, self._log,
+                administrator=resolve_administrator,
+                human_proxy=lambda: backstop_human_proxy(self._root, self._log)).run(
                     rows, show if self._show is not None else lambda identifier: backend().gate_detail(identifier),
                     lookup_many=None if self._show is not None else lambda identifiers: backend().gate_details(identifiers)))
         except Exception as exc:
@@ -2791,7 +2898,7 @@ def _checkpoint_nudge(bead: str, since: str) -> str:
 class AutoCycler:
     """PERFORM the cycle the CycleDriver only asks for (aegis-zl7jwm).
 
-    Steve 2026-10-07: "actually cycle agents when context is deep." The prompt
+    Operator 2026-10-07: "actually cycle agents when context is deep." The prompt
     alone left four agents past the 400k line with nothing acting on it, and a
     deep turn costs about 3x a fresh one. The deep agent is the one least able to
     notice it should cycle, so the prompt is not enough on its own.

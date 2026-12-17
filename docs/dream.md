@@ -77,8 +77,10 @@ domains = ["retro", "non-functional", "functional"]
 
 Set `lead_stop = true` and enable `[governor.dream]` to admit this producer.
 At a lead's existing stop-event boundary, a complete ready-plate read must show
-no ready P0 work assigned to that lead. Blocked, gated and held work does not
-count. Workers and administrators do not produce these cycles. No timer is
+no actionable P0 work assigned to that lead. Blocked, deferred and held work does not
+count. Neither do items with a live local ephemeral job, an explicit
+`waiting-unit:NAME` label or a structured plate wait. Remove the unit label
+when the wait ends. Workers and administrators do not produce these cycles. No timer is
 added. The producer creates at most one open dream cycle per lead, assigned to
 that lead at `priority`; it is visible as ordinary haul work in tend. It does
 not send a pane message or execute the cycle itself.
@@ -100,9 +102,31 @@ lane after an uncertain create until controller reconciliation establishes its
 outcome; automatic stops never retry that write blindly. Rotation advances only
 after an observed creation and assignment receipt.
 
-Queue production does not launch work or promise spare budget. Execution still
-requires the protected scratch dream job and the full existing governor rules,
-including drain, freeze, usage signal, ceiling, concurrency and fleet caps.
+Before queueing, the lead's account must have a measured governor. Drain,
+freeze, blind usage and readings at or above the dream ceiling refuse the
+cycle. The priority floor applies only when `allow_below_floor` is false.
+An unchanged refusal retains its first receipt. A later Stop can observe
+recovery. Launch rechecks usage on the execution harness and enforces the
+scratch workspace, turn, lifetime, concurrency and fleet limits.
+
+`st fleet tend` displays the latest cycle per participating lead, including
+refusals, pending writes, open work and completed proposal counts.
+
+The lead reviews the single ranked JSON array and runs
+`st work dream --file-proposals CYCLE FILE` with the cycle item ID and the
+approved array of one to five proposals. For example,
+
+```json
+[{"change":"Cache repeated reads","repo":"owner/project",
+  "evidence":"CI logs showed 10 duplicate reads last week",
+  "benefit":"Lower CI time","cost":"One day","done":"At most one read per run"}]
+```
+
+Each entry creates an ordinary P2 item in rank order with labels
+`sprint:next` and `work-class:dream-proposal` and a reference to the cycle.
+Review the owner repository against the governed stack map. Filing never
+updates existing priorities. Reconcile a pending batch in
+`dream-proposals.json` against tracker receipts before any manual recovery.
 
 ## Sprint boundary
 

@@ -307,7 +307,9 @@ refuses before creation. Native lane caps remain authoritative under races.
 Seeds currently lacks `create --lane`: a failed or uncertain follow-on write
 prints the created ID and returns UNKNOWN. Reconcile that ID; repeating create
 would duplicate the request. Successful intake requires verified lane/rank and
-a complete post-write queue observation. Dry runs perform no writes.
+a complete post-write queue observation showing the same ID and rank in Next.
+If the two reads disagree, the command withholds the position and reports the
+created ID for reconciliation. Dry runs perform no writes.
 
 With enforcement on, fresh `st go` refuses anything outside Now or behind the
 head of the target's ranked plate. Existing active custody retains precedence;

@@ -1,7 +1,7 @@
 """Converting one agent from one harness to another, and the cross-lane
 recommendation that tells an operator when to.
 
-Stiwi, 2026-09-04: *"it should be easy for you to convert crew to claude and
+The operator, 2026-09-04: *"it should be easy for you to convert crew to claude and
 governor should recommend"*. Both halves of that sentence live here, and they
 are deliberately PURE — a planner and a recommender that decide from values,
 with the CLI supplying the values and performing the effects.

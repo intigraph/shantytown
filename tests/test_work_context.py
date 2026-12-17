@@ -1,6 +1,6 @@
 """Exact work-item context before semantic search (aegis-ayj).
 
-Replays the kota retro: a search for the exact ID answered NO CONTEXT while the
+Replays the bravo retro: a search for the exact ID answered NO CONTEXT while the
 item had eight linked episodes. Each section is its own bounded read, so one
 failed read is UNKNOWN and never an empty answer.
 """
@@ -35,7 +35,7 @@ class Tracker:
 PROOF = SimpleNamespace(quipu_url="http://quipu.test", graph=GRAPH)
 EPISODE = {"act": ONTO + "episode_x", "when": {"datatype": "xsd:dateTime", "value": "2026-10-25T02:25:50Z"},
            "label": "arnold-edp-final-end", "who": "session s arnold task:aegis-edp",
-           "gist": "BEFORE: kota moved\nAFTER: names"}
+           "gist": "BEFORE: bravo moved\nAFTER: names"}
 
 
 def answer(rows_for):
@@ -76,7 +76,7 @@ def test_exact_reads_surface_linked_episodes_a_search_would_miss(monkeypatch, kn
     assert "EXACT CONTEXT for aegis-edp" in text
     assert "[closed] P0 Use DNS names only @arnold" in text
     assert "blocked on: aegis-spz" in text and "notes: gated on Gold main green" in text
-    assert "episodes (1):" in text and "2026-10-25T02:25:50Z arnold-edp-final-end: BEFORE: kota moved AFTER: names" in text
+    assert "episodes (1):" in text and "2026-10-25T02:25:50Z arnold-edp-final-end: BEFORE: bravo moved AFTER: names" in text
     assert "#31 2026-10-25T02:25:57Z arnold: END recap" in text
     assert "dns-names-only" in text
     assert "record: " + EPISODE["act"] in text
@@ -100,7 +100,8 @@ def test_one_failed_read_is_unknown_and_the_others_still_answer(monkeypatch, kno
     _, text, _ = run(monkeypatch, {"aboutWorkItem": TimeoutError("timed out"),
                                    "trackedBy": [], "parentItem": []})
     assert "episodes: UNKNOWN (TimeoutError: timed out); this is not an empty answer" in text
-    assert f"rulings: 0 found at ?ruling <{ONTO}trackedBy> <{ONTO}aegis-edp>" in text
+    links = f"(<{work_context.QUECHUA}trackedBy>|<{ONTO}trackedBy>)"
+    assert f"rulings: 0 found at ?ruling {links} <{ONTO}{item().id}>" in text
     assert "comments: 0 found at https://seeds.local/item/aegis-edp in " + GRAPH in text
 
 
@@ -122,3 +123,73 @@ def test_an_unproven_store_makes_every_graph_section_unknown(monkeypatch, known)
 def test_a_malformed_id_is_refused_before_any_read(monkeypatch):
     with pytest.raises(ValueError):
         work_context.context(Tracker(PROOF), "../etc", onto=ONTO)
+
+
+CURRENT = "https://w3id.org/intigraph/quechua/ns#aboutWorkItem"
+LEGACY = ONTO + "aboutWorkItem"
+
+
+@pytest.mark.parametrize("links", [(CURRENT,), (LEGACY,), (CURRENT, LEGACY)])
+def test_episode_links_are_read_once_across_vocabularies(monkeypatch, known, links):
+    from rdflib import Graph, URIRef
+
+    graph = Graph()
+    for link in links:
+        graph.add((URIRef(EPISODE["act"]), URIRef(link), URIRef(ONTO + "aegis-edp")))
+
+    def read(proof, query, timeout, *, verbose):
+        return {"rows": [{k: str(v) for k, v in row.asdict().items()}
+                         for row in graph.query(query)]}
+
+    monkeypatch.setattr(work_context, "_root_query", read)
+    monkeypatch.setattr(work_context, "_query", answer({})[0])
+    text = work_context.render(work_context.context(Tracker(PROOF), "aegis-edp", onto=ONTO))
+    assert text.count("record: " + EPISODE["act"]) == 1
+    assert CURRENT in text and LEGACY in text
+
+
+@pytest.mark.parametrize("reply", [
+    {"rows": [], "partial": True},
+    {"rows": [{}]},
+    {"rows": [dict(EPISODE, act=f"urn:episode:{i}") for i in range(work_context.EPISODES + 1)]},
+])
+def test_incomplete_episode_results_are_unknown(monkeypatch, known, reply):
+    monkeypatch.setattr(work_context, "_root_query", lambda *a, **kw: reply)
+    monkeypatch.setattr(work_context, "_query", answer({})[0])
+    text = work_context.render(work_context.context(Tracker(PROOF), "aegis-edp", onto=ONTO))
+    assert "episodes: UNKNOWN" in text
+
+
+def test_multiple_metadata_rows_do_not_repeat_an_episode(monkeypatch, known):
+    _, text, _ = run(monkeypatch, {"aboutWorkItem": [EPISODE, dict(EPISODE, label="other")]})
+    assert text.count("record: " + EPISODE["act"]) == 1
+
+
+@pytest.mark.parametrize("configured, dual", [(False, False), (True, False), (True, True)])
+def test_context_vocabulary_aliases(monkeypatch, known, configured, dual):
+    from rdflib import Graph, URIRef
+    from shantytown import config, operator_policy
+
+    old = "https://old.example/quechua/ns#"
+    canonical = "https://w3id.org/intigraph/quechua/ns#"
+    policy = config.OperatorPolicy(vocabulary_aliases=(old,) if configured else ())
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
+    graph = Graph()
+    for ns in (old, canonical) if dual else (old,):
+        for predicate in ("aboutWorkItem", "trackedBy"):
+            graph.add((URIRef(ONTO + "om-one"), URIRef(ns + predicate), URIRef(ONTO + "one")))
+
+    def read(proof, query, timeout, *, verbose):
+        rows = [row.asdict() for row in graph.query(query)]
+        # Check the query itself before any client-side deduplication.
+        assert len(rows) == int(configured)
+        return {"rows": rows}
+
+    monkeypatch.setattr(work_context, "_root_query", read)
+    monkeypatch.setattr(work_context, "_query", answer({})[0])
+    ctx = work_context.context(Tracker(PROOF), "one", onto=ONTO)
+    for section, predicate in zip(ctx.sections[1:], ("aboutWorkItem", "trackedBy"), strict=True):
+        assert section.unknown is None
+        assert len(section.rows) == int(configured)
+        assert (old + predicate in section.checked) == configured
+        assert canonical + predicate in section.checked

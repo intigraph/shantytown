@@ -35,3 +35,19 @@ def test_queue_projection_missing_hydration_and_overcap_stay_unknown(monkeypatch
     monkeypatch.setattr(seeds_plate, '_query', lambda *a: wire([{}] * 46))
     with pytest.raises(Exception, match='cap'):
         seeds_plate.queue_rows(PROOF).exact()
+
+
+def test_now_only_projection_has_a_now_sized_budget(monkeypatch):
+    calls = []
+    def query(proof, text, timeout):
+        calls.append(text)
+        return wire([])
+    monkeypatch.setattr(seeds_plate, '_query', query)
+    assert seeds_plate.queue_rows(PROOF, lanes=('now',)).exact() == []
+    assert 'LIMIT 6' in calls[0] and 'ontology/lane> "now"' in calls[0]
+    assert 'ontology/lane> "next"' not in calls[0]
+    monkeypatch.setattr(seeds_plate, '_query', lambda *a: wire([{}] * 6))
+    with pytest.raises(Exception, match='cap'):
+        seeds_plate.queue_rows(PROOF, lanes=('now',)).exact()
+    with pytest.raises(ValueError, match='unknown queue lanes'):
+        seeds_plate.queue_rows(PROOF, lanes=('later',))

@@ -149,7 +149,7 @@ def test_forgejo_inventory_refuses_bound_without_empty_page(monkeypatch):
 
 
 def test_forgejo_override_cannot_select_other_host(monkeypatch):
-    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://other.lan')
+    monkeypatch.setenv('SHANTY_FORGE_URL', 'http://other.example')
     with pytest.raises(p.Refused, match='origin host'):
         p.ForgejoAPI('git.example')
 
@@ -346,18 +346,18 @@ def test_forgejo_receipt_uses_verified_readback(candidate, monkeypatch, tmp_path
     run = p.run
     monkeypatch.setattr(p, 'run', lambda *a, **kw: run(*a, **kw, api=api))
     monkeypatch.setenv('SHANTY_AGENT', 'eph-test')
-    monkeypatch.setattr(p, 'record_authorship', lambda *a, **kw: None)
     receipts = []
     monkeypatch.setattr(publication_receipt, 'submit',
                         lambda root, name, receipt, checkout: receipts.append(receipt) or 'recorded')
     body = tmp_path / 'body.md'
     body.write_text('Concrete change')
-    args = build_parser().parse_args(['repo', 'pr', REPO, '--bead', 'project-new',
+    args = build_parser().parse_args(['--root', str(tmp_path), 'repo', 'pr', REPO, '--bead', 'project-new',
         '--create', '--title', 'Title', '--body-file', str(body)])
     assert p.command(args) == (0 if remote_exists else 2)
     if remote_exists:
         assert receipts == [dict(repo=REPO, head=HEAD, branch='feature', pr=99,
-                                 url=f'{api.base}/{REPO}/pulls/99', verified=True)]
+                                 url=f'{api.base}/{REPO}/pulls/99', verified=True,
+                                 authorship=f'authorship off: no verdict_graph configured at {tmp_path}')]
     else:
         assert receipts == []
     capsys.readouterr()

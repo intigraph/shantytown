@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from shantytown.actor_identity import authenticated_actor as REAL_AUTHENTICATED_ACTOR
 
 from shantytown import cli, config
+from shantytown import ci_red_notify as crn
 from shantytown import ephemeral as eph
 from shantytown.events import FilesEvents
 from shantytown.tmux import NullPanes
@@ -92,13 +94,13 @@ def test_review_and_merge_need_a_pr_and_jobs_are_closed():
     eph.validate(eph.Request(job="review", item="it-1", repo="o/n", pr=3))
 
 
-def test_reviews_default_to_codex_and_the_rest_to_claude():
+def test_lifecycle_jobs_default_to_codex_unless_overridden():
     p = _policy()
-    assert eph.harness_for(eph.Request("review", "i"), p) == "codex"
-    assert eph.harness_for(eph.Request("merge", "i"), p) == "claude"
+    for job in ("review", "merge", "triage", "task"):
+        assert eph.harness_for(eph.Request(job, "i"), p) == "codex"
     assert eph.harness_for(eph.Request("review", "i", harness="claude"), p) == "claude"
     assert eph.harness_for(eph.Request("task", "i"),
-                           _policy(harness_by_job={"task": "codex"})) == "codex"
+                           _policy(harness_by_job={"task": "claude"})) == "claude"
 
 
 def test_administrator_and_opt_in_verified_authority():
@@ -160,6 +162,28 @@ def test_review_prompt_is_independent_and_never_merges(tmp_path):
     assert "st agent spawn --report --verdict" in text
     attended = eph.prompt(_rec(tmp_path, job="review", repo="o/n", pr=7))
     assert "Do NOT comment on the PR" in attended and "gh pr comment" not in attended
+
+
+@pytest.mark.parametrize("settings", [
+    {},
+    {"uid_binding": {"uid": 60000, "sha256": "a" * 64}},
+    {"forge": "forgejo"},
+])
+def test_stack_boundary_review_survives_prompt_selection(tmp_path, settings):
+    rec = _rec(tmp_path, job="review", repo="o/n", pr=7, **settings)
+    text = eph.prompt(rec)
+    assert "stackBoundaryOwns" in text
+    assert "stackMayDependOn" in text
+    assert "no allowed dependencies" in text
+    assert "report the evidence gap as UNKNOWN" in text
+    assert ("REQUEST-CHANGES on any PR that adds another stack tool's names, shapes, "
+            "connectors, queries or data paths to a repo the map doesn't give them to, "
+            "or that adds a dependency edge the map doesn't allow. Cite the map row. "
+            "This rule is in force in every round, including round 4 and later.") in text
+
+
+def test_task_prompt_does_not_issue_review_verdicts(tmp_path):
+    assert "Cite the map row" not in eph.prompt(_rec(tmp_path, repo="o/n"))
 
 
 def test_protected_alert_triage_never_inherits_fix_permission(tmp_path):
@@ -385,7 +409,7 @@ def test_an_automation_job_result_goes_to_the_items_live_assignee(tmp_path):
 @pytest.mark.parametrize("spawner,assignee,cards,up", [
     ("operator", "owner", {"owner": _Card("owner", "lead")}, set()),        # assignee down
     ("operator", None, {}, set()),                                                # unassigned pool item
-    ("operator", "stiwi", {}, set()),                                             # not a crew card
+    ("operator", "operator-a", {}, set()),                                             # not a crew card
     ("operator", "boss", {"boss": _Card("boss", "lead")}, {"boss"}),              # assignee is the admin
     ("operator", "gone", {"gone": _Card("gone", "lead", retired="x")}, {"gone"}), # retired
     ("boss", "owner", {"owner": _Card("owner", "lead")}, {"owner"}),      # admin is waiting
@@ -692,7 +716,12 @@ def store(tmp_path, monkeypatch):
         return behaviour["rc"]
     panes.behaviour = behaviour
     monkeypatch.setattr(cli, "_launch", fake_launch)
-    monkeypatch.setattr(cli, "_runtime", lambda a, p: None)
+
+    class Runtime:
+        def settings_path(self, card):
+            return root / "config.toml"
+
+    monkeypatch.setattr(cli, "_runtime", lambda a, p: Runtime())
     monkeypatch.delenv("SHANTY_AGENT", raising=False)
     monkeypatch.setenv("GT_ROOT", str(tmp_path / "gt"))
     return root, panes, launched
@@ -708,7 +737,7 @@ def test_spawn_launches_a_supervised_card_then_queues_over_cap(store, capsys):
     (rec,) = eph.records(root)
     card = json.loads((root / "crew" / f"{rec['name']}.json").read_text())
     assert card["reports_to"] == "boss" and card["roles"] == ["worker", "first"]
-    assert card["dangerous"] is False and card["harness"] == "claude"
+    assert card["dangerous"] is False and card["harness"] == "codex"
     assert launched[0].name == rec["name"]
     assert Path(rec["workspace"]).is_dir()
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
@@ -729,7 +758,7 @@ def test_spawn_puts_the_configured_model_on_the_job_card_and_its_launch(store):
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text()
                     + "[ephemeral.model_by_harness]\nclaude = \"claude-opus-5-5\"\n")
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--harness", "claude", "--repo", "o/n", "--item", "it-1") == cli.OK
     (rec,) = eph.records(root)
     assert rec["model"] == "claude-opus-5-5"
     card_json = json.loads((root / "crew" / f"{rec['name']}.json").read_text())
@@ -746,7 +775,7 @@ def test_spawn_without_a_configured_job_model_declares_none(store):
     toml = root / "shantytown.toml"
     toml.write_text(toml.read_text()
                     + "[ephemeral.model_by_harness]\ncodex = \"gpt-5.5\"\n")
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--harness", "claude", "--repo", "o/n", "--item", "it-1") == cli.OK
     (rec,) = eph.records(root)
     assert rec["model"] is None and launched[0].model is None
     assert "model" not in json.loads((root / "crew" / f"{rec['name']}.json").read_text())
@@ -909,6 +938,31 @@ def test_tend_never_respawns_an_ephemeral_card_it_reaps_it(tmp_path, monkeypatch
     assert [e.frm for e in FilesEvents(root / "events").pending("boss")] == [name]
 
 
+def test_tend_rotates_slow_orphans_before_admission(tmp_path, monkeypatch):
+    from tests.test_tend import _Args
+    from shantytown import ephemeral_worktrees as ew
+
+    trees = [tmp_path / f'eph-task-{i:06d}' for i in range(3)]
+    for tree in trees:
+        tree.mkdir()
+    monkeypatch.setattr(ew, 'inventory', lambda: iter(trees))
+    monkeypatch.setattr(cli, "_window_launch_gate", lambda a: cli.REFUSED)
+    monkeypatch.setattr(cli, "_panes", lambda a: NullPanes(live=set()))
+    walk = ew.reap_worktrees
+    seen = []
+
+    def slow_walk(root, **kwargs):
+        kwargs['pane_alive'] = lambda name: seen.append(name) or None
+        return walk(root, **kwargs, clock=lambda: 7 * len(seen))
+
+    monkeypatch.setattr(ew, 'reap_worktrees', slow_walk)
+    for tree in trees:
+        assert cli._tend_once(_Args(tmp_path, backend="files")) == cli.REFUSED
+        assert seen[-1] == 'st-' + tree.name
+        assert tree.exists()
+    assert len(seen) == len(trees)
+
+
 def test_tend_reaps_even_when_it_returns_early(tmp_path, monkeypatch):
     from tests.test_tend import _Args
     rec = _rec(tmp_path, state=eph.LIVE, deadline=1.0)        # long past, by the real clock
@@ -1013,7 +1067,7 @@ def test_merge_gate_judges_the_latest_run_per_check():
 
 
 def test_review_mode_none_waives_only_the_approval():
-    """aegis-za4f.17 (Stiwi 11-27): a repo configured review_mode = "none"
+    """aegis-za4f.17 (the operator 11-27): a repo configured review_mode = "none"
     merges at green with no review; every other refusal still holds, and any
     mode but "none" still demands the non-author approval."""
     merge = {"name": "eph-merge-aaaaaa", "job": "merge", "state": eph.LIVE}
@@ -1090,7 +1144,7 @@ def _timeout(*_a, **_k):
 def test_guarded_merge_reads_the_repos_review_mode_from_quipu(store, reader, merged):
     root, _panes, _launched = store
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran, asked = [], []
 
@@ -1118,7 +1172,7 @@ def test_guarded_merge_refuses_a_review_job_and_merges_only_when_the_gate_passes
     root, _panes, _launched = store
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
     monkeypatch.setenv("SHANTY_AGENT", rec["name"])
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran = []
 
@@ -1144,7 +1198,7 @@ def test_guarded_merge_records_decisions_without_changing_outcome(
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
     info = _pr(draft=refused)
     reads = {"repos/o/n/pulls/5": info,
-             "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+             "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     monkeypatch.setattr(cli, '_spawn_verdict_approval', lambda *a, **k: None)
     a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
@@ -1342,6 +1396,10 @@ def test_teardown_removes_tmpdir_but_preserves_workspace_stash(tmp_path, monkeyp
 
 @pytest.mark.parametrize('output', ['untracked', 'commit', 'branch', 'git-error'])
 def test_job_tree_cleanup_preserves_output_and_uncertainty(tmp_path, output, monkeypatch):
+    # Other processes exiting on a busy runner can make the process scan
+    # inconclusive before the rescue assertions exercise Git.
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
     # Rescue notes must work on a clean CI host without global Git identity.
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', '/dev/null')
     monkeypatch.setenv('GIT_CONFIG_SYSTEM', '/dev/null')
@@ -1894,6 +1952,7 @@ def test_st_posts_the_attended_review_comment_with_fixed_argv(store, monkeypatch
     real = cli._spawn_post_review_comment
     monkeypatch.setattr(cli, "_spawn_post_review_comment",
                         lambda *a, **k: real(*a, run=lambda argv, **kw: calls.append((argv, kw)) or _R()))
+    monkeypatch.setattr(cli, "_spawn_request_changes", lambda *a, **k: ([], ""))  # forge review: its own tests
     head = "b" * 40
     assert _st(root, "--report", "--verdict", "request-changes", "--head", head,
                "--summary", "1. a test cannot fail") in (cli.OK, cli.CANNOT_TELL)
@@ -2230,7 +2289,7 @@ def test_a_task_dry_run_previews_the_source_worktree_it_would_get(store, monkeyp
 
 
 def test_a_task_job_uses_the_forges_canonical_repo_slug(store, monkeypatch, capsys, tmp_path):
-    """aegis-za4f: eph-task-596fe4 was spawned with --repo scbrown/shantytown, a
+    """eph-task-596fe4 was spawned with --repo legacy-owner/shantytown, a
     redirect to intigraph/shantytown. It did all its work, then `st repo pr`
     refused the non-canonical slug. Spawn now records the canonical one."""
     root, _panes, launched = store
@@ -2486,6 +2545,31 @@ def test_a_drained_ticket_the_spawn_refuses_is_dropped_with_its_reason(store, mo
     assert eph.tickets(root) == [] and len(launched) == 1
 
 
+def test_a_drained_ticket_refused_for_a_taken_name_is_kept_queued(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (first,) = eph.records(root)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2") == cli.OK
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    real = eph.write_attended_settings
+    def collide(rec, **kw):
+        raise eph.NameTaken(f"{rec['name']}/rules/st-job.rules already exists with other rules")
+    monkeypatch.setattr(eph, "write_attended_settings", collide)
+    # A wait, like a busy merge lane: the drain itself did not fail.
+    assert _st(root, "--drain") == cli.OK
+    err = capsys.readouterr().err
+    assert "kept queued for a fresh name" in err and "dropped" not in err
+    (kept,) = eph.tickets(root)
+    assert kept["item"] == "it-2" and kept["state"] == eph.QUEUED
+    assert eph.dropped(root, time.time()) == [] and len(launched) == 1
+    # The collision is transient for the work: the next drain launches it.
+    monkeypatch.setattr(eph, "write_attended_settings", real)
+    assert _st(root, "--drain") == cli.OK
+    assert eph.tickets(root) == [] and len(launched) == 2
+
+
 def test_an_ephemeral_agent_cannot_drain_the_queue(store, monkeypatch, capsys):
     root, panes, _launched = store
     panes.verified_actor = "eph-task-abcdef"
@@ -2629,7 +2713,7 @@ def test_with_shares_configured_the_under_share_track_drains_first(tmp_path):
 
 def test_list_shows_harness_and_track_on_tickets_and_live_jobs(store, capsys):
     root, _panes, launched = store
-    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1", "--track", "ops") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1", "--harness", "claude", "--track", "ops") == cli.OK
     assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2",
                "--harness", "codex", "--track", "backlog") == cli.OK
     capsys.readouterr()
@@ -2956,15 +3040,15 @@ def test_disk_path_overrides_the_watched_filesystem(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr(disk_mod.shutil, "disk_usage",
                         lambda p: seen.append(str(p)) or _Usage(1, 0, 1))
-    disk_mod.read(_policy(disk_floor_gb=1, disk_path="/srv/fleet"), tmp_path)
-    assert seen == ["/srv/fleet"]
+    disk_mod.read(_policy(disk_floor_gb=1, disk_path="/srv/pool"), tmp_path)
+    assert seen == ["/srv/pool"]
 
 
 def test_config_reads_and_refuses_the_disk_floor(tmp_path):
     (tmp_path / "shantytown.toml").write_text(
-        "[ephemeral]\ndisk_floor_gb = 100\ndisk_path = \"/srv/fleet\"\n")
+        "[ephemeral]\ndisk_floor_gb = 100\ndisk_path = \"/srv/pool\"\n")
     cfg = config.load(tmp_path)
-    assert cfg.ephemeral.disk_floor_gb == 100 and cfg.ephemeral.disk_path == "/srv/fleet"
+    assert cfg.ephemeral.disk_floor_gb == 100 and cfg.ephemeral.disk_path == "/srv/pool"
     assert config.Ephemeral().disk_floor_gb == 0          # off unless configured
     for bad in ("disk_floor_gb = -1", "disk_floor_gb = true", 'disk_path = "relative/x"'):
         (tmp_path / "shantytown.toml").write_text(f"[ephemeral]\n{bad}\n")
@@ -3237,7 +3321,7 @@ def test_spawn_never_rewrites_an_existing_role_artifact(store):
 
 def _guarded(root):
     rec = _rec(root, job="merge", repo="o/n", pr=5, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": GOOD_REVIEW,
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     a = cli._parse_args(["--root", str(root), "agent", "spawn", "--merge", "--head", HEAD])
     a.root = root
@@ -3786,7 +3870,7 @@ def test_unverified_launch_requeues_once_in_a_fresh_pane(store, monkeypatch):
                '--item', 'it-1', '--priority', '1') == cli.OK
     first = launched[0].name
     retry, = eph.tickets(root)
-    assert retry['submission_retry'] and eph.read(root, first)['state'] == eph.DONE
+    assert retry['submission_retry'] and eph.read(root, first) is None
     assert not panes.exists('st-' + first)
     assert _st(root, '--drain') == cli.CANNOT_TELL
     assert len(launched) == 2 and launched[1].name != first
@@ -3802,7 +3886,114 @@ def test_final_account_capacity_race_requeues_without_retry_wake(store, monkeypa
     assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
                '--item', 'it-1') == cli.OK
     assert len(eph.tickets(root)) == 1 and not eph.live(root)
-    assert eph.records(root)[0]['result']['cause'] == 'launch requeued'
+    assert not eph.records(root)
+    assert eph.tickets(root)[0]['last_reason'] == 'full'
+
+
+def test_admission_busy_refusal_requeues_instead_of_ending_failed(store, monkeypatch):
+    from shantytown import fleet_governor, recruit
+    root, _, _ = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+
+    def busy(a, lock):
+        raise fleet_governor.AdmissionUnavailable('account admission busy')
+
+    monkeypatch.setattr(cli, '_launch', cli._launch_locked)
+    monkeypatch.setattr(cli, '_launch_admission_lock', lambda *args: None)
+    monkeypatch.setattr(cli, '_held_admission', busy)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1') == cli.OK
+    ticket, = eph.tickets(root)
+    assert ticket['item'] == 'it-1' and not eph.live(root)
+    assert not eph.records(root)
+    assert 'it-1' in recruit.claimed(root)
+    assert 'it-1' not in recruit.cooling(root, NOW)
+    assert 'account admission busy' in ticket['last_reason']
+
+
+def test_repeated_requeues_only_record_the_delivered_job(store, monkeypatch):
+    from shantytown import job_evidence
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    monkeypatch.setattr(cli, '_spawn_item_state', lambda *a: 'open')
+    calls = []
+    for module, attr in ((eph, 'finish'), (eph, 'run_begin'), (eph, 'run_end'),
+                         (job_evidence, 'deliver'), (cli, '_spawn_quipu')):
+        monkeypatch.setattr(module, attr, lambda *a, key=attr, **kw: calls.append(key))
+
+    def busy(a):
+        a._admission_busy = True
+        a._startup_failure = f'busy {len(launched)}'
+
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False, during=busy)
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.OK
+    original, = eph.tickets(root)
+    for attempt in range(1, 4):
+        if attempt > 1:
+            assert _st(root, '--drain') == cli.OK
+        ticket, = eph.tickets(root)
+        assert ticket['id'] == original['id']
+        assert ticket['attempts'] == attempt
+        assert ticket['last_reason'] == f'busy {attempt}'
+        assert eph.records(root) == [] and calls == []
+
+    panes.behaviour.update(rc=cli.OK, delivered=True, during=None)
+    assert _st(root, '--drain') == cli.OK
+    rec, = eph.records(root)
+    assert rec['state'] == eph.LIVE and rec['ticket'] == original['id']
+    assert not eph.tickets(root) and calls == ['run_begin']
+
+
+def test_requeue_reserves_name_through_cleanup_without_mini(tmp_path, monkeypatch):
+    from shantytown import task_order_projection
+
+    root = tmp_path
+    name = 'eph-task-rex'
+    eph.write(root, dict(name=name, state=eph.LAUNCHING, item='it-1'))
+    ticket = eph.ticket_for(eph.Request(job='task', item='it-1'), harness='claude',
+                            priority=1, requester='boss', now=1)
+    run_lock = eph.ledger_dir(root) / f'.run-{name}.lock'
+    run_lock.touch()
+    attempted = []
+
+    def allocate_during_retirement(root, agent):
+        assert agent == name and not (root / 'minis' / name).exists()
+        with eph.lock(root):
+            attempted.append(eph.new_name('task', root=root, names=('rex',)))
+
+    monkeypatch.setattr(task_order_projection, 'retire', allocate_during_retirement)
+    eph.teardown(root, name, kill_session=lambda _: None,
+                 session_exists=lambda _: False, requeue=ticket)
+    assert attempted == ['eph-task-rex-2']
+    assert not run_lock.exists()
+    assert eph.new_name('task', root=root, names=('rex',)) == name
+    assert eph.tickets(root) == [ticket]
+
+
+def test_requeue_keeps_the_slot_if_the_pane_survives(store, monkeypatch):
+    root, panes, _ = store
+    monkeypatch.setattr(panes, 'kill_session', lambda session: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False,
+                           during=lambda a: setattr(a, '_admission_busy', True))
+    assert _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n',
+               '--item', 'it-1', '--priority', '1') == cli.REFUSED
+    rec, = eph.live(root)
+    assert rec['state'] == eph.ENDING and not rec.get('result')
+    assert not eph.tickets(root)
+
+
+def test_a_non_transient_refusal_still_ends_failed(store, monkeypatch):
+    root, panes, launched = store
+    monkeypatch.setattr(eph, 'kick_drain', lambda r: None)
+    panes.behaviour.update(rc=cli.REFUSED, delivered=False)
+    _st(root, '--ephemeral', '--job', 'task', '--repo', 'o/n', '--item', 'it-1')
+    assert eph.tickets(root) == []
+    from shantytown import recruit
+    rec, = eph.records(root)
+    assert rec['result']['cause'] == 'launch refused'
+    assert 'it-1' in recruit.cooling(root, rec['ended_at'])
+    assert 'report_evidence' in rec
 
 
 def test_submission_retry_leads_its_priority_but_never_p0(tmp_path):
@@ -4210,6 +4401,21 @@ def test_configured_names_allocate_in_order_without_reusing_retained_receipts(tm
     assert eph.new_name("task", root=tmp_path, names=policy.names) == "eph-task-rex"
 
 
+def test_a_name_whose_codex_home_exists_is_never_reallocated(tmp_path):
+    from shantytown.codex_daemon import runtime_home
+    names = ("rex", "raptor")
+    assert eph.new_name("task", root=tmp_path, names=names) == "eph-task-rex"
+    # Another root, or a launch whose receipt is gone, left this home behind:
+    # reusing the name refused the launch with "already exists with other rules".
+    (runtime_home("eph-task-rex") / "rules").mkdir(parents=True)
+    assert eph.new_name("task", root=tmp_path, names=names) == "eph-task-raptor"
+    tokens = iter(["abc123", "def456"])
+    runtime_home("eph-task-abc123").mkdir(parents=True)
+    assert eph.new_name("task", token=lambda: next(tokens)) == "eph-task-def456"
+    with pytest.raises(eph.Refused, match="no free task job name"):
+        eph.new_name("task", token=lambda: "abc123")
+
+
 def test_unconfigured_names_keep_hex_tokens(tmp_path):
     assert config.Ephemeral().names == ()
     assert eph.new_name("task", token=lambda: "012abc") == "eph-task-012abc"
@@ -4338,6 +4544,8 @@ def test_after_report_refusal_pure_cases():
     earlier = "1970-01-01T02:30:00Z"   # 9_000 s, before the report
     crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
     assert eph.after_report_refusal("it-1", prior, crew, None, now) is None
+    notice = {"rows": [dict(crew["rows"][0], gist="[pool] recruited as ticket")]}
+    assert eph.after_report_refusal("it-1", prior, notice, None, now)
     old = {"rows": [{"author": "sattler", "when": earlier}]}
     assert eph.after_report_refusal("it-1", prior, old, None, now)
     job = {"rows": [{"author": "eph-task-aaaaaa", "when": later}]}
@@ -4404,7 +4612,127 @@ def test_an_old_blocked_report_or_a_finished_job_never_refuses(store, monkeypatc
     assert _task(root, "it-1") == cli.OK
     (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
     _blocked(root, second["name"], verdict="done")
+    # A done job that published a change does not hold the item; one that
+    # published nothing does (test_a_done_job_that_published_nothing_...).
+    rec = eph.read(root, second["name"])
+    rec["publication"] = {"branch": "wt/x", "head": "d" * 40, "verified": True}
+    eph.write(root, rec)
     assert _task(root, "it-1") == cli.OK and len(launched) == 3
+
+
+# --- a task job on an item a job already found landed ---------------------------
+
+def _landed(root, name, **extra):
+    rec = _blocked(root, name, verdict="done",
+                   summary="No code change needed: already on main at abc1234.\nmore")
+    rec.update(extra)
+    eph.write(root, rec)
+    return rec
+
+
+def test_landed_refusal_pure_cases():
+    now = 10_000.0
+    prior = {"name": "eph-task-aaaaaa", "ended_at": now - 7200,
+             "result": {"summary": "already landed in #12\nsecond line"}}
+    why = eph.landed_refusal("it-1", prior, None, None, now, ancestors=[])
+    assert "eph-task-aaaaaa reported done 2.0 h ago and published nothing" in why
+    assert '"already landed in #12"' in why and "second line" not in why
+    assert why.endswith("re-run with: --despite-landed REASON")
+    assert "UNKNOWN" in eph.landed_refusal("it-1", prior, None, None, now)
+    cited = eph.landed_refusal("it-1", prior, None, None, now, ancestors=["e" * 40])
+    assert "ancestors of origin's default branch: eeeeeeeeeeee" in cited
+    assert eph.landed_refusal("it-1", None, None, None, now) is None
+    assert eph.landed_refusal("it-1", prior, None, "deliberate recheck", now) is None
+    assert eph.landed_refusal("it-1", prior, None, "  ", now) is not None
+    later = "1970-01-01T02:30:00Z"    # 9_000 s, after the report at 2_800 s
+    crew = {"rows": [{"author": "https://seeds.local/principal/sattler", "when": later}]}
+    assert eph.landed_refusal("it-1", prior, crew, None, now) is None
+    job = {"rows": [{"author": "eph-task-bbbbbb", "when": later}]}
+    assert eph.landed_refusal("it-1", prior, job, None, now)
+    notice = {"rows": [dict(crew["rows"][0], gist="[pool] recruited as q-1")]}
+    assert eph.landed_refusal("it-1", prior, notice, None, now)
+
+
+def test_landed_result_takes_only_a_done_report_that_published_nothing(store, monkeypatch):
+    root, _panes, _launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (rec,) = eph.live(root)
+    _landed(root, rec["name"])
+    assert eph.landed_result(root, "it-1", time.time())["name"] == rec["name"]
+    assert eph.landed_result(root, "it-2", time.time()) is None
+    for change in ({"publication": {"head": "d" * 40, "verified": True}},
+                   {"branch_checkpoint": {"head": "d" * 40}},
+                   {"end_publication": {"state": "published"}},
+                   {"end_publication": {"state": "unpublished"}}):
+        _landed(root, rec["name"], **change)
+        assert eph.landed_result(root, "it-1", time.time()) is None, change
+        fresh = eph.read(root, rec["name"])
+        for key in change:
+            fresh.pop(key)
+        eph.write(root, fresh)
+    _landed(root, rec["name"], end_publication={"state": "no-work"})
+    assert eph.landed_result(root, "it-1", time.time()) is not None
+    for verdict in ("blocked", "failed"):
+        _blocked(root, rec["name"], verdict=verdict)
+        assert eph.landed_result(root, "it-1", time.time()) is None
+    _blocked(root, rec["name"], verdict="done")
+    fresh = eph.read(root, rec["name"])
+    fresh["result"]["cause"] = "timeout"
+    eph.write(root, fresh)
+    assert eph.landed_result(root, "it-1", time.time()) is None
+
+
+def test_a_done_job_that_published_nothing_holds_the_item_until_overridden(
+        store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _landed(root, first["name"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "No code change needed: already on main at abc1234." in err
+    assert "--despite-landed REASON" in err
+    assert len(launched) == 1 and eph.tickets(root) == []
+    assert _task(root, "it-1", "--despite-landed", "lead wants a recheck") == cli.OK
+    assert len(launched) == 2
+    (rec,) = [r for r in eph.live(root) if r["item"] == "it-1" and r["name"] != first["name"]]
+    assert rec["preflight_overrides"]["landed"] == "lead wants a recheck"
+
+
+def test_a_crew_comment_after_the_landed_report_lifts_the_hold(store, monkeypatch):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    (first,) = eph.live(root)
+    _landed(root, first["name"])
+    from datetime import datetime, timezone
+    when = datetime.now(timezone.utc).isoformat()
+    from shantytown import job_context
+    monkeypatch.setattr(job_context, "current_comments", lambda tracker, item, timeout=2: {
+        "state": "PARTIAL", "rows": [{"author": "sattler", "when": when}]})
+    assert _task(root, "it-1") == cli.OK and len(launched) == 2
+
+
+def test_cited_ancestors_verifies_only_commits_on_the_default_branch(tmp_path):
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+    git("init", "-q", "-b", "main")
+    git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "a")
+    landed = git("rev-parse", "HEAD")
+    assert eph.cited_ancestors(f"landed at {landed[:8]}", tmp_path) is None   # no origin/HEAD: UNKNOWN
+    git("update-ref", "refs/remotes/origin/main", landed)
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    git("checkout", "-q", "-b", "side")
+    git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "b")
+    side = git("rev-parse", "HEAD")
+    text = f"landed at {landed[:8]}; side work {side}; not a sha deadbeefcafe; word abc1234x"
+    assert eph.cited_ancestors(text, tmp_path) == [landed]
+    assert eph.cited_ancestors("no commits here", tmp_path) == []
+    assert eph.cited_ancestors("x", None) is None
 
 
 # --- a task job on an item that cannot be advanced (aegis-n27d.8) --------------
@@ -4475,13 +4803,30 @@ def test_an_open_ungated_item_and_an_unreadable_item_launch_as_before(store, mon
 BASE = "c" * 40
 
 
-def _forge(monkeypatch, failing_rows):
-    """A GitHub fixture answering the default branch, its head and its checks."""
+UNREADABLE = object()
+
+
+def _forge(monkeypatch, failing_rows, required=None, rules=()):
+    """A GitHub fixture answering the default branch, its head, its checks and
+    its required contexts. required None requires every listed check;
+    UNREADABLE makes branch protection unreadable (aegis-xkx)."""
+    if required is None:
+        required = [n for n, _c in failing_rows]
     def gh(*args):
         if args[0] == "repos/o/n":
             return {"full_name": "o/n", "default_branch": "main"}
         if args[0] == "repos/o/n/commits/main":
             return {"sha": BASE}
+        if args[0] == "repos/o/n/branches/main":
+            if required is UNREADABLE:
+                raise RuntimeError("protection: 403 fixture")
+            return {"name": "main", "protected": True, "protection": {"required_status_checks": {
+                "enforcement_level": "non_admins", "contexts": list(required),
+                "checks": [{"context": n, "app_id": 1} for n in required]}}}
+        if args[0] == "repos/o/n/rules/branches/main":
+            return [{"type": "merge_queue", "parameters": {}}] + [
+                {"type": "required_status_checks",
+                 "parameters": {"required_status_checks": [{"context": n} for n in rules]}}]
         if args[0] == "graphql":
             nodes = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED",
                       "conclusion": c} for n, c in failing_rows]
@@ -4535,6 +4880,103 @@ def test_a_green_or_unreadable_base_launches_as_before(store, monkeypatch, capsy
     assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
     assert all("despite_red_base" not in r for r in eph.live(root))
 
+
+
+# --- only REQUIRED contexts make the base red (aegis-xkx) -----------------------
+# quipu main 7fa6c64f read red to this gate on its merge_group Hold gate alone, a
+# check its branch protection does not require and that cannot go green on a
+# group that already merged; every quipu task spawn was refused.
+
+def test_a_red_non_required_check_with_required_green_launches(store, monkeypatch, capsys):
+    # (a) non-required red + required green = green
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("Hold gate", "FAILURE"), ("Build", "SUCCESS")], required=["Build", "Format"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.OK and len(launched) == 1
+    assert "is red" not in capsys.readouterr().err
+    (rec,) = eph.live(root)
+    assert "despite_red_base" not in rec
+
+
+def test_a_red_required_check_still_refuses(store, monkeypatch, capsys):
+    # (b) a required context red = red, and only the required names are shown
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("Hold gate", "FAILURE"), ("Build", "FAILURE")], required=["Build"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    err = capsys.readouterr().err
+    assert "o/n main is red at cccccccccccc: Build." in err and "Hold gate" not in err
+    assert launched == [] and eph.tickets(root) == []
+
+
+def test_a_ruleset_required_check_counts_too(store, monkeypatch, capsys):
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("hold-gate", "FAILURE")], required=["Build"], rules=["hold-gate"])
+    capsys.readouterr()
+    assert _task(root, "it-1") == cli.REFUSED
+    assert "red at cccccccccccc: hold-gate." in capsys.readouterr().err
+
+
+def test_unreadable_protection_is_unknown_not_all_and_not_none(store, monkeypatch, capsys):
+    # (c) protection unreadable = UNKNOWN: the gate neither counts every failing
+    # check nor reads the base green; it reports UNKNOWN as an unreadable base does.
+    root, _panes, launched = store
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    _forge(monkeypatch, [("Build", "FAILURE")], required=UNREADABLE)
+    req = types.SimpleNamespace(repo="o/n", forge="github")
+    capsys.readouterr()
+    assert cli._spawn_base_ci(req) is None
+    assert "base CI UNKNOWN for o/n" in capsys.readouterr().err
+
+
+def test_a_green_base_never_reads_protection(monkeypatch):
+    # The protection read is spent only when something failed.
+    calls = []
+    _forge(monkeypatch, [("Build", "SUCCESS")], required=UNREADABLE)
+    inner = cli._gh_json
+    monkeypatch.setattr(cli, "_gh_json", lambda *a: (calls.append(a[0]), inner(*a))[1])
+    assert cli._spawn_base_ci(types.SimpleNamespace(repo="o/n", forge="github")) == ("main", BASE, ())
+    assert not any("branches" in c or "rules" in c for c in calls)
+
+
+@pytest.mark.parametrize("info,rules,expected", [
+    ({"name": "main", "protected": False}, [], frozenset()),
+    ({"name": "main", "protected": True, "protection": {"required_status_checks": {
+        "enforcement_level": "off", "contexts": ["Build"]}}}, [], frozenset()),
+    ({"name": "main", "protected": False}, [{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "Tests"}]}}], frozenset({"Tests"})),
+])
+def test_required_contexts_github_shapes(info, rules, expected):
+    def api(path):
+        return rules if "/rules/" in path else info
+    assert crn.required_contexts("o/n", "main", "github", api) == expected
+
+
+@pytest.mark.parametrize("info", [
+    {"name": "other", "protected": False},                       # wrong branch answered
+    {"name": "main"},                                             # protected flag absent
+    {"name": "main", "protected": True, "protection": {}},        # protected, checks hidden
+])
+def test_required_contexts_github_unproved_raises(info):
+    with pytest.raises(ValueError):
+        crn.required_contexts("o/n", "main", "github", lambda path: info if "branches" in path else [])
+
+
+def test_required_contexts_forgejo_globs():
+    info = {"name": "main", "protected": True, "enable_status_check": True,
+            "status_check_contexts": ["ci/test*", "lint"]}
+    req = crn.required_contexts("o/n", "main", "forgejo", lambda path: info)
+    assert crn.required_failing(["ci/test (3.12)", "lint", "hold"], req, "forgejo") == ["ci/test (3.12)", "lint"]
+    off = dict(info, enable_status_check=False)
+    assert crn.required_contexts("o/n", "main", "forgejo", lambda path: off) == frozenset()
+    with pytest.raises(ValueError):
+        crn.required_contexts("o/n", "main", "forgejo",
+                              lambda path: dict(info, status_check_contexts=None))
+    # GitHub matches names exactly; a glob is not a wildcard there.
+    assert crn.required_failing(["ci/test (3.12)"], frozenset({"ci/test*"}), "github") == []
 
 # --- delivered work reported blocked (aegis-n27d.8.2.7) -------------------------
 
@@ -4854,14 +5296,14 @@ def test_spawn_reap_posts_a_receipt_on_the_job_item(tmp_path, monkeypatch, capsy
         dict(name="eph-task-b", item="it-2", trigger="sweep", bytes=0, removed=[],
              line="eph-task-b: sweep reap freed 0 bytes")])
     monkeypatch.setattr(cli, "_spawn_item_comment",
-                        lambda a: lambda item, body: posted.append((item, body)))
+                        lambda a, **_: lambda item, body: posted.append((item, body)))
     lines = cli._pressure_reap(SimpleNamespace(root=tmp_path), None)
     assert lines == ["eph-task-a: sweep reap freed 4096 bytes"]
     assert posted == [("it-1", "[workspace reap] eph-task-a (sweep): freed 4096 bytes; removed 1 path(s).")]
 
     def refused(item, body):
         raise RuntimeError("tracker down")
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: refused)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: refused)
     cli._pressure_reap(SimpleNamespace(root=tmp_path), None)   # never blocks a spawn
     assert "item receipt NOT written (RuntimeError)" in capsys.readouterr().err
 
@@ -4886,7 +5328,7 @@ def test_spawn_above_the_floor_skips_the_reap_and_never_holds_the_cleanup_lock(t
     import functools
     monkeypatch.setattr(eph, "reap_ended", functools.partial(eph.reap_ended, git=slow_git))
     monkeypatch.setattr(event_cleanup, "in_use", lambda _p: False)
-    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a: lambda item, body: None)
+    monkeypatch.setattr(cli, "_spawn_item_comment", lambda a, **_: lambda item, body: None)
     free = {"gb": 90}
     monkeypatch.setattr(disk_mod.shutil, "disk_usage",
                         lambda _p: SimpleNamespace(free=free["gb"] * disk_mod.GB, total=500 * disk_mod.GB))
@@ -4983,3 +5425,346 @@ def test_pressure_batch_counts_hourly_receipts_and_rotates(tmp_path, monkeypatch
     jobs[0]['reaps'] = [dict(at=now, bytes=0)]
     third = eph.reap_ended(tmp_path, policy, usage=usage, now=now + 2)
     assert [r['name'] for r in third] == [r['name'] for r in jobs[1:3]]
+
+
+# --- aegis-wye3.2: spawn admission does not hold the ledger lock across I/O ----
+
+def _admits_within(root, seconds=2.0):
+    """Whether another spawn's admission (the ledger lock) gets in within `seconds`."""
+    import threading
+    got = threading.Event()
+
+    def admit():
+        with eph.lock(root):
+            got.set()
+    threading.Thread(target=admit, daemon=True).start()
+    return got.wait(seconds)
+
+
+def test_a_spawn_admits_within_2s_while_another_is_mid_worktree(store, monkeypatch):
+    # Measured 2026-12-13: spawns waited up to 103 s on the ledger lock while
+    # another spawn ran git worktree add, mini registration and provisioning
+    # inside it. On main this test blocks: the worktree step held the lock.
+    root, _, launched = store
+    seen = {}
+    real = eph.prepare_source_worktree
+
+    def slow_worktree(shared, rec, *, ensure):
+        seen["admits"] = _admits_within(root)
+        seen["reserved"] = (eph.read(root, rec["name"]) or {}).get("state")
+        return real(shared, rec, ensure=ensure)
+    monkeypatch.setattr(eph, "prepare_source_worktree", slow_worktree)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert seen == {"admits": True, "reserved": eph.LAUNCHING}
+    (rec,) = eph.records(root)
+    assert rec["state"] == eph.LIVE and len(launched) == 1
+
+
+def test_the_reservation_keeps_cap_and_duplicates_serialised(store, monkeypatch, capsys):
+    # max_agents = 1: a second spawn that arrives while the first is mid-worktree
+    # sees the first's LAUNCHING reservation and queues; it never launches
+    # beside it. A same-item task spawn is refused as a duplicate.
+    root, _, launched = store
+    second = {}
+    real = eph.prepare_source_worktree
+
+    def concurrent(shared, rec, *, ensure):
+        if not second:
+            second["other"] = _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+                                  "--item", "it-2")
+            second["dup"] = _st(root, "--ephemeral", "--job", "task", "--repo", "o/n",
+                                "--item", "it-1")
+        return real(shared, rec, ensure=ensure)
+    monkeypatch.setattr(eph, "prepare_source_worktree", concurrent)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    out = capsys.readouterr()
+    assert second["other"] == cli.OK and "QUEUED q-" in out.out
+    assert second["dup"] == cli.REFUSED and "already has a task job" in out.err
+    assert len(launched) == 1 and len(eph.records(root)) == 1
+
+
+def test_a_refusal_before_any_workspace_leaves_no_ledger_record(store, monkeypatch, capsys):
+    # The governor now runs after the reservation. Its refusal must leave the
+    # ledger exactly as before reservations existed: no record, no teardown.
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_governor_refusal", lambda a, card: "governor says no")
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.REFUSED
+    assert "governor says no" in capsys.readouterr().err
+    assert eph.records(root) == [] and launched == []
+
+
+def test_a_capacity_wait_drops_the_reservation_and_queues(store, monkeypatch, capsys):
+    from shantytown.fleet_governor import CapacityWait
+    root, _, launched = store
+    monkeypatch.setattr(cli, "_spawn_governor_refusal",
+                        lambda a, card: CapacityWait("account cap claude 2/2"))
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    assert "QUEUED q-" in capsys.readouterr().out
+    assert eph.records(root) == [] and launched == [] and len(eph.tickets(root)) == 1
+
+
+def test_unreserve_never_removes_a_record_that_created_anything(tmp_path):
+    root = tmp_path
+    for extra in ({"workspace": "/w"}, {"mini": {"journal": "/j"}}, {"state": eph.LIVE}):
+        rec = dict({"name": "eph-task-abc123", "state": eph.LAUNCHING}, **extra)
+        eph.write(root, rec)
+        with eph.lock(root):
+            assert eph.unreserve(root, rec["name"]) is False
+        assert eph.read(root, rec["name"]) is not None
+    eph.write(root, {"name": "eph-task-abc123", "state": eph.LAUNCHING})
+    with eph.lock(root):
+        assert eph.unreserve(root, "eph-task-abc123") is True
+    assert eph.read(root, "eph-task-abc123") is None
+
+
+# --- teardown holds the ledger lock only to freeze and to commit (aegis-wye3.2) ---
+
+def _tearable(tmp_path, monkeypatch):
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, "in_use", lambda p: False)
+    rec = _rec(tmp_path, name='eph-task-abc123', state=eph.LIVE)
+    _job_tree(tmp_path, rec['name'], 'tree')
+    return rec
+
+
+def test_a_spawn_admits_within_2s_while_a_teardown_removes_worktrees(tmp_path, monkeypatch):
+    rec = _tearable(tmp_path, monkeypatch)
+    seen, real = {}, eph._try_remove_workspace
+
+    def slow_remove(r, root, *, git):
+        seen.setdefault("admits", _admits_within(tmp_path))
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", slow_remove)
+    done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    assert seen == {"admits": True}
+    assert done["state"] == eph.DONE
+
+
+def test_no_destination_can_be_added_once_teardown_has_frozen_the_job(tmp_path, monkeypatch):
+    from shantytown.workspace import WorkspaceError
+    rec = _tearable(tmp_path, monkeypatch)
+    seen, real = {}, eph._try_remove_workspace
+
+    def remove(r, root, *, git):
+        if "late" not in seen:
+            seen["state"] = eph.read(tmp_path, rec['name'])["state"]
+            try:
+                eph.provision_worktree(tmp_path, rec['name'], tmp_path, ensure=lambda *a: "x")
+                seen["late"] = "added"
+            except WorkspaceError:
+                seen["late"] = "refused"
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", remove)
+    eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    # ENDING still counts toward the cap; no provisioner can add a tree after the snapshot.
+    assert seen == {"state": eph.ENDING, "late": "refused"}
+    assert rec['name'] in {r['name'] for r in eph.records(tmp_path)}
+
+
+def test_a_field_written_during_teardown_io_is_kept_by_the_commit(tmp_path, monkeypatch):
+    rec = _tearable(tmp_path, monkeypatch)
+    real = eph._try_remove_workspace
+
+    def remove(r, root, *, git):
+        with eph.lock(tmp_path):
+            cur = eph.read(tmp_path, rec['name'])
+            cur["mid_teardown_probe"] = {"written": True}
+            eph.write(tmp_path, cur)
+        return real(r, root, git=git)
+    monkeypatch.setattr(eph, "_try_remove_workspace", remove)
+    done = eph.teardown(tmp_path, rec['name'], kill_session=lambda _: None)
+    assert done["mid_teardown_probe"] == {"written": True} and done["state"] == eph.DONE
+    assert eph.read(tmp_path, rec['name']) == done
+
+
+def test_the_drain_reads_item_state_without_holding_the_ledger_lock(store, monkeypatch, capsys):
+    # A tracker read can take seconds; every spawn, report and teardown queues
+    # on the ledger lock, so the drain must not read while holding it.
+    root, _panes, launched = store
+    items = {"it-1": "open", "it-2": "closed", "it-3": "open"}
+    reads = []
+
+    def state(a, i):
+        reads.append((i, _admits_within(root, seconds=1.0)))
+        return items.get(i, "missing")
+    monkeypatch.setattr(cli, "_spawn_item_state", state)
+    monkeypatch.setattr(eph, "kick_drain",
+                        lambda r: cli.main(["--root", str(r), "agent", "spawn", "--drain"]))
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.OK
+    (first,) = eph.records(root)
+    items["it-2"] = "open"
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-2", "--priority", "0") == cli.OK
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-3", "--priority", "1") == cli.OK
+    items["it-2"] = "closed"          # closes while queued: dropped, it-3 launches
+    reads.clear()
+    assert _st(root, "--stop", first["name"]) == cli.OK
+    assert "item it-2 is closed" in capsys.readouterr().err
+    (second,) = eph.live(root)
+    assert second["item"] == "it-3" and len(launched) == 2
+    assert [i for i, _ in reads][:2] == ["it-2", "it-3"]
+    assert reads and all(free for _, free in reads), reads
+
+
+def test_a_spawn_admits_within_2s_while_reap_scans_every_done_record(tmp_path, monkeypatch):
+    # Measured 2026-12-13: reap held the ledger lock for ~2-3.5 s while it ran
+    # retire_settings over all 4,096 DONE records, 3,926 of them "none".
+    for i in range(6):
+        _rec(tmp_path, name=f"eph-task-{i:06x}", harness="claude", state=eph.DONE, deadline=NOW + 1000)
+    seen = {}
+
+    def slow(root, rec, *, dry_run=False):
+        if dry_run and "admits" not in seen:
+            seen["admits"] = _admits_within(tmp_path, 0.5)
+        time.sleep(0.4)  # a slow scan per record: 6 x 0.4 s > 2 s if held
+        return "none"
+    monkeypatch.setattr(eph, "retire_settings", slow)
+    eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
+    assert seen == {"admits": True}
+
+
+def test_reap_rejudges_a_candidate_under_the_lock_before_retiring(tmp_path, monkeypatch):
+    _rec(tmp_path, name="eph-task-aaaaaa", harness="claude", state=eph.DONE, deadline=NOW + 1000)
+    _rec(tmp_path, name="eph-task-bbbbbb", harness="claude", state=eph.DONE, deadline=NOW + 1000)
+    calls = []
+
+    def retire(root, rec, *, dry_run=False):
+        calls.append((rec["name"], dry_run))
+        if dry_run and rec["name"] == "eph-task-aaaaaa":
+            # changes between the unlocked scan and the locked re-read
+            with eph.lock(tmp_path):
+                cur = eph.read(tmp_path, "eph-task-aaaaaa")
+                cur["state"] = eph.LIVE
+                eph.write(tmp_path, cur)
+        return "would retire" if dry_run else "retired"
+    monkeypatch.setattr(eph, "retire_settings", retire)
+    lines = eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: None, now=NOW)
+    assert ("eph-task-aaaaaa", False) not in calls          # no longer DONE: untouched
+    assert ("eph-task-bbbbbb", False) in calls
+    assert eph.read(tmp_path, "eph-task-bbbbbb")["settings_teardown"] == "retired"
+    assert "eph-task-bbbbbb: settings retired" in lines
+
+
+def test_no_pr_rides_a_queued_ticket_into_the_drain(store, monkeypatch):
+    """aegis-prt: a queued main-only task must not adopt the item's linked PR
+    when the drain launches it later."""
+    root, _panes, launched = store
+    monkeypatch.setattr(cli, "_spawn_item_state", lambda a, i: "open")
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1") == cli.OK
+    assert _task(root, "it-1", "--despite-live", "watch main", "--no-pr") == cli.OK
+    (t,) = eph.tickets(root)
+    assert t["no_pr"] is True
+    _two_slots(root)
+    assert _st(root, "--drain") == cli.OK
+    assert len(launched) == 2 and eph.tickets(root) == []
+    assert any(r.get("no_pr") is True and r.get("pr") is None for r in eph.live(root))
+
+
+def test_a_retried_no_pr_job_stays_off_the_linked_pr(store, monkeypatch):
+    root, _panes, launched = store
+    _two_slots(root)
+    monkeypatch.setattr(eph, "kick_drain", lambda r: None)
+    assert _task(root, "it-1", "--no-pr") == cli.OK
+    (first,) = eph.live(root)
+    assert first["no_pr"] is True
+    assert _st(root, "--retry", first["name"]) == cli.OK
+    (second,) = [r for r in eph.live(root) if r["name"] != first["name"]]
+    assert second["no_pr"] is True and second.get("pr") is None
+
+
+@pytest.mark.parametrize("stage", ["governor", "commit", "refusal"])
+def test_spawn_preserves_replaced_launching_record(store, monkeypatch, capsys, stage):
+    from shantytown import plate_publish
+
+    root, _, launched = store
+    replacement = {}
+
+    def replace(*args, **kwargs):
+        with eph.lock(root):
+            (current,) = eph.records(root)
+            replacement.update(current, item="it-2")
+            eph.write(root, replacement)
+        if stage == "refusal":
+            raise eph.Refused("preflight refused")
+        return ""
+
+    if stage == "commit":
+        monkeypatch.setattr(plate_publish, "publish_id", replace)
+    else:
+        monkeypatch.setattr(cli, "_spawn_governor_refusal", replace)
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1") == cli.REFUSED
+    assert replacement["state"] == eph.LAUNCHING
+    assert eph.records(root) == [replacement]
+    assert not launched and not (root / "crew" / f"{replacement['name']}.json").exists()
+    if stage != "refusal":
+        assert "reservation changed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mailbox", [False, True])
+def test_only_new_turns_restart_idle_window(tmp_path, mailbox):
+    rec = _rec(tmp_path, state=eph.LIVE, uid_binding={'uid': 51001, 'sha256': 'a' * 64})
+    name = rec["name"]
+    if mailbox:
+        state = {'version': 1, **rec['uid_binding'], 'turns': {'b' * 64: 1}, 'result': None}
+        eph.apply_mailbox(tmp_path, name, state, NOW + 100)
+        eph.apply_mailbox(tmp_path, name, state, NOW + 1800)
+    else:
+        eph.on_stop(tmp_path, name, None, NOW + 100)
+    ended = []
+    for elapsed, dry in [(1899, False), (1900, True), (1900, False)]:
+        assert not ended
+        lines = eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a),
+                         now=NOW + elapsed, dry_run=dry)
+        assert bool(lines) == (elapsed == 1900)
+    assert ended == [(name, "failed", "idle timeout")]
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude"])
+def test_transcript_activity_protects_long_first_turn(tmp_path, monkeypatch, harness):
+    from shantytown.stats import _claude_project_dir
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    ws = str(tmp_path / "workspace")
+    rec = _rec(tmp_path, state=eph.LIVE, workspace=ws, harness=harness)
+    if harness == "codex":
+        base = tmp_path / "settings/codex" / f"agent-{rec['name']}" / "sessions/2026/01/01"
+    else:
+        base = tmp_path / ".claude/projects" / _claude_project_dir(ws)
+    base.mkdir(parents=True)
+    path = base / "session.jsonl"
+    path.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": ws}}) + "\n")
+    os.utime(path, (NOW + 500, NOW + 500))
+    ended = []
+    for elapsed in (2299, 2300):
+        assert not ended
+        eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a),
+                 now=NOW + elapsed)
+    assert ended == [(rec["name"], "failed", "idle timeout")]
+
+
+def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, capsys):
+    from shantytown import job_launch
+    root, _, launched = store
+    forge = "https://forge.example"
+    monkeypatch.setenv("SHANTY_FORGE_URL", forge)
+    monkeypatch.setattr(cli, "_request_forge", lambda *a, **kw: "forgejo")
+    monkeypatch.setattr(cli, "_spawn_api", lambda *a: lambda path: {"name": "main", "commit": {"id": HEAD}})
+    args = ["--ephemeral", "--job", "apply", "--repo", "o/n", "--item", "it-1",
+            "--limit", "web", "--tags", "frontend", "--dry-run"]
+    assert _st(root, *args) == cli.REFUSED
+    assert "--ref" in capsys.readouterr().err
+    assert _st(root, *args, "--ref", HEAD) == cli.REFUSED
+    assert "distinct protected job UID" in capsys.readouterr().err
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents=1\nunattended=true\nunattended_uid_ready=true\nrequire_verified_identity=true\n")
+
+    def select(req, **options):
+        assert (req.head, req.limit, req.tags) == (HEAD, "web", "frontend")
+        assert not options["native_probe"]
+        return dict(principal="eph-apply-123abc", uid=51001, apply={"forge_url": forge}), "a"*64
+
+    monkeypatch.setattr(job_launch, "select", select)
+    assert _st(root, *args, "--ref", HEAD) == cli.OK
+    assert "st agent spawn --run-apply" in capsys.readouterr().out
+    assert not launched and not eph.records(root)

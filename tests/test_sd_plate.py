@@ -292,3 +292,23 @@ def test_inbox_fanout_preserves_prior_prefix_rows_on_partial_reply(monkeypatch):
     assert not answer.complete
     assert answer.at_least() == [row]
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("copies,expected", [(1, 42), (0, None), (2, None)])
+def test_held_plate_uses_same_list_revision_and_source_tx(monkeypatch, copies, expected):
+    t = SdTracker(quipu="https://example.test", prefix="test")
+    calls = []
+
+    def run(*args):
+        calls.append(args[0])
+        row = dict(id="test-held", title="held", assignee="worker",
+                   status="hooked", priority=1, revision=17, tx=99)
+        return subprocess.CompletedProcess(args, 0, json.dumps(
+            dict(issues=[row], total=1, has_more=False)),
+            "sd: push read source tx 42, local tx 10, freshness bound <= 80 ms\n" * copies)
+
+    monkeypatch.setattr(t, "_bd", run)
+    monkeypatch.setattr(t, "directive_rows", lambda rows: rows)
+    item = br.plate_reader(t, require_complete=True)("worker")
+    assert calls == ["list"]
+    assert (item.revision, item.tx) == (17, expected)

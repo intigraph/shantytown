@@ -226,3 +226,22 @@ def test_endings_outside_a_report_do_not_invent_a_turn(tmp_path, monkeypatch):
     eph.write(tmp_path, dict(name="eph-task-end9", state=eph.LIVE, turns=7))
     got = eph.record_result(tmp_path, "eph-task-end9", "failed", "x", "timeout", 20)
     assert (got["terminal_turns"], got["terminal_turns_source"]) == (7, "stop_hook")
+
+
+def test_live_codex_list_includes_first_turn_without_changing_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    rec = dict(name="eph-task-example", harness="codex", workspace="/work", turns=0,
+               job="task", state=eph.LIVE, max_turns=40, deadline=None, item="example")
+    def listed():
+        return eph.listing(tmp_path, [rec])[0]
+    _job_home_rollout(tmp_path, rec["name"], "/other", sid="foreign")
+    assert listed()["turns"] is None
+    assert "turn UNKNOWN/40" in eph.render([listed()], 0)[0]
+    path = _job_home_rollout(tmp_path, rec["name"], "/work", turns=0, usage=False)
+    with path.open("a") as stream:
+        stream.write(json.dumps({"type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": "first"}}) + "\n")
+    assert "turn 1/40" in eph.render([listed()], 0)[0]
+    _job_home_rollout(tmp_path, rec["name"], "/work", turns=2, usage=False)
+    assert listed()["turns"] == 2
+    assert rec["turns"] == 0

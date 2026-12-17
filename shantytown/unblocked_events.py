@@ -40,7 +40,7 @@ from pathlib import Path
 
 REACTION = "reaction-workitem-unblocked"     # local name in the deployment ontology
 # A label that says something OTHER than a bead dependency holds the bead: a
-# human decision (decision-stiwi, needs-human), access, an external party, or a
+# human decision (decision-<operator>, needs-human), access, an external party, or a
 # deliberate park. Matched by PATTERN, not a closed list, so a new label of the
 # same family holds by default (dearing-rev-129). `blocked:bead` is the one
 # exception: that is exactly the condition the event resolves.

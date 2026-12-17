@@ -1,6 +1,6 @@
-"""Tell the administrator about every NEW seed, batched, with its likely duplicates.
+"""Tell the triage recipient about every NEW seed, batched, with its likely duplicates.
 
-Stiwi 2026-11-27, verbatim: "I feel st should notify you when new seeds are
+The operator 2026-11-27, verbatim: "I feel st should notify you when new seeds are
 created so you can prioritize and also reject or modify or link to others".
 Before this, a new seed reached the administrator only through a hand sweep or a
 ranking check, so duplicates, unranked items and missing links piled up (the
@@ -14,7 +14,7 @@ other creator. The sweep then delivers ONE notice per burst:
   pending   new items wait until the burst has been quiet for WINDOW seconds,
             or until the oldest has waited MAX_WAIT, so five creates in a row
             are one notice, not five.
-  flushed   one push to the administrator: id, title, priority, labels,
+  flushed   one push to the triage recipient: id, title, priority, labels,
             creator, and the top RELATED_TOP likely duplicates or related open
             items, with the four dispositions spelled out.
 
@@ -27,7 +27,7 @@ cannot hide a duplicate or stall the notice; it is a hint, and the notice says s
 
 FAIL OPEN, like every tend sweep: an unreadable board is logged and retried. The
 cursor advances and the pending batch clears ONLY after the push landed, so an
-unreachable administrator pane leaves the batch for the next pass.
+unreachable recipient pane leaves the batch for the next pass.
 
 The first pass has no cursor. It records the newest creation time and notifies
 nothing: announcing the whole existing backlog as "new" would be one useless wall.
@@ -40,7 +40,7 @@ added to tracker.repos, an imported item) was never announced. Only a row stampe
 more than LOOKBACK before the cursor is still out of reach.
 
 A notice lists at most LISTED_CAP seeds; the rest stay pending for the next pass,
-so every seed is NAMED to the administrator, never just counted.
+so every seed is NAMED to the recipient, never just counted.
 
 Burst timing (WINDOW, MAX_WAIT) runs on first_seen: the created_at stamp, clamped
 to no later than the pass that first saw the seed. On the raw stamp, a seed
@@ -55,6 +55,13 @@ first run: baseline. Corrupt is moved aside, logged, and recovered with an empty
 seen set at a cursor of now, so every seed inside LOOKBACK is announced again: a
 duplicate notice is cheaper than a lost seed. (The first version re-announced
 only the last day, which lost a pending late-listed seed stamped earlier.)
+
+Every pass that changes anything logs ONE accounting line: rows listed, ids
+first seen, ids passed over with their reason (once each), and for a notice that
+landed each id's creation-to-notice lag. A field check found ids it could not
+account for and could not tell a skipped board message from a lost seed; the
+line makes the answer a count instead of an inference. A board read failure keeps
+its own line, so lag and read failures are measured separately.
 
 A stand-in host (owner unreachable) does NOT announce. Its notify state is its
 own, so when the owner returned it re-announced every seed the stand-in had sent.
@@ -99,16 +106,32 @@ def _labels(row: dict) -> list[str]:
     return [str(label).strip() for label in raw if str(label).strip()]
 
 
-def excluded(row: dict) -> bool:
-    """An inbox pointer or an ephemeral job report: mechanics, not work to rank."""
+def exclusion(row: dict) -> str | None:
+    """Why `row` is mechanics rather than work to rank, or None when it is work.
+
+    The reason is logged, so a seed the notice never named can be told apart
+    from a lost one: a field check found board messages it could not account for."""
     from .inbox import is_board_message
     title = (row.get("title") or "").lstrip()
     labels = set(_labels(row))
     if is_board_message(title, labels):
-        return True
+        return "board message"
     if title.lower().startswith("[ephemeral"):
-        return True
-    return any(label.startswith(("ephemeral-report", "job-report")) for label in labels)
+        return "job report"
+    if any(label.startswith(("ephemeral-report", "job-report")) for label in labels):
+        return "job report"
+    return None
+
+
+def excluded(row: dict) -> bool:
+    """An inbox pointer or an ephemeral job report: mechanics, not work to rank."""
+    return exclusion(row) is not None
+
+
+def _lag(pending: dict, now: datetime) -> str:
+    """Seconds from creation to this notice; the stamp may be skewed, so say so."""
+    at = _time(pending.get("at"))
+    return f"{int((now - at).total_seconds())}s" if at else "UNKNOWN"
 
 
 def _words(row: dict) -> frozenset[str]:
@@ -243,7 +266,11 @@ class NewSeedNotifier:
         except Exception as e:
             self._log(f"new-seeds: could not read the board ({e!r}); retry next pass")
             return []
+        from functools import partial
+        from . import config
+        from .notify import push_to_role
         from .directive_rank import load, details
+        push = self._push or partial(push_to_role, role=config.load(self._root).triage_recipient_role)
         board = load(self._root, board, reader=self._directive_reader, log=self._log)
         unlaned = sorted((r for r in board if r.get('status') == 'open'
                           and not r.get('lane') and not excluded(r)),
@@ -252,8 +279,7 @@ class NewSeedNotifier:
             text = f"UNRANKED SEEDS ({len(unlaned)}) — oldest {min(10, len(unlaned))}; set a board lane this cycle:\n"
             text += "\n".join(f"• {r['id']} P{r.get('priority', '?')}: {r.get('title', '')[:100]}\n    {details(r)}"
                               for r in unlaned[:10])
-            from .notify import push_to_admin
-            if not (self._push or push_to_admin)(self._reg, self._panes, text):
+            if not push(self._reg, self._panes, text):
                 self._log('unranked-seeds: notice did not land; retry next pass')
         created = [(t, row) for row in board
                    if isinstance(row, dict) and row.get("id")
@@ -278,15 +304,39 @@ class NewSeedNotifier:
         cursor = _time(state["cursor"]) or now
         floor = cursor - timedelta(seconds=LOOKBACK)
         known = set(state["seen"]) | {p["id"] for p in state["pending"]}
+        skipped = state.get("skipped") if isinstance(state.get("skipped"), dict) else {}
+        fresh, passed_over = [], []
         for at, row in sorted(created, key=lambda c: c[0]):
-            if at < floor or str(row["id"]) in known or excluded(row):
+            if at < floor or str(row["id"]) in known:
+                continue
+            reason = exclusion(row)
+            if reason:
+                # Logged once per id: a skip that recurs every pass hides new ones.
+                if str(row["id"]) not in skipped:
+                    skipped[str(row["id"])] = at.isoformat()
+                    passed_over.append(f"{row['id']}({reason})")
                 continue
             known.add(str(row["id"]))
+            fresh.append(str(row["id"]))
             state["pending"].append({
                 "id": str(row["id"]), "at": at.isoformat(), "first_seen": min(at, now).isoformat(),
                 "title": row.get("title") or "", "priority": row.get("priority"),
                 "labels": _labels(row), "creator": _creator(row)})
+        state["skipped"] = {i: t for i, t in skipped.items() if (_time(t) or cursor) >= floor}
+
+        def account(outcome: str) -> None:
+            # One line per pass that changed anything. A field check counts
+            # these against the board instead of inferring loss from silence,
+            # and keeps lag (here) apart from read failures (their own line).
+            if not (fresh or passed_over or outcome):
+                return
+            self._log(f"new-seeds: pass listed={len(board)} "
+                      f"new={','.join(fresh) or '-'} "
+                      f"skipped={','.join(passed_over) or '-'} "
+                      f"pending={len(state['pending'])}{outcome}")
+
         if not state["pending"]:
+            account("")
             self._save(state)
             return []
 
@@ -296,6 +346,7 @@ class NewSeedNotifier:
         quiet = (now - max(times)).total_seconds() >= WINDOW
         overdue = (now - min(times)).total_seconds() >= MAX_WAIT
         if not (quiet or overdue):
+            account("")
             self._save(state)       # keep the burst open; nothing announced yet
             return []
 
@@ -306,13 +357,14 @@ class NewSeedNotifier:
         for pending in batch:
             row = by_id.get(pending["id"], pending)
             entries.append({**pending, **row, "creator": _creator(row), "related": related(row, board)})
-        from .notify import push_to_admin
-        push = self._push or push_to_admin
         if not push(self._reg, self._panes, render(entries, now, held=len(held))):
             self._log(f"new-seeds: notice for {len(entries)} seed(s) did not land; retry next pass")
+            account(f" undelivered={','.join(p['id'] for p in batch)}")
             self._save(state)
             return []
         ids = [p["id"] for p in batch]
+        account(" announced=" + ",".join(f"{p['id']}={_lag(p, now)}" for p in batch)
+                + f" held={len(held)}")
         for p in batch:
             state["seen"][p["id"]] = p["at"]
         flushed = min(max(_time(p["at"]) or now for p in batch), now)

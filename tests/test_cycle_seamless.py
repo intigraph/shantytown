@@ -1,7 +1,7 @@
 """A cycle must not evict the person watching it, and should not restart what it
 can simply empty.
 
-Stiwi, 2026-09-21, verbatim:
+The operator, 2026-09-21, verbatim:
 
     "cycle needs to work a lot better in st. it needs to be seamless; it kicked
      me out of claude code and i had to reattach. it should probably use native

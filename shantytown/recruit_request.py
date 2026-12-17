@@ -96,7 +96,7 @@ def qualify(envelope, *, binding, now, ledger, native_binding):
                 or not isinstance(body['head'], str) or not re.fullmatch('[0-9a-f]{40}', body['head'])
                 or (body['verb'] == 'launch' and body['target'] is not None)
                 or (body['verb'] == 'stop' and (not isinstance(body['target'], str)
-                    or not re.fullmatch('eph-review-[0-9a-f]{6}', body['target'])))):
+                    or not _is_job_name(body['target'], 'review')))):
             raise IdentityError('signed recruitment request outside scope')
         reason = 'expiry'
         if (type(now) is not int or type(body['issued_at']) is not int
@@ -200,3 +200,9 @@ def load_controller_binding():
         raise IdentityError('controller key has no unique matching protected UID identity')
     return Binding(data['principal'], data['uid'], data['host'], tuple(data['repos']),
                    bytes.fromhex(data['public_key']), data['root'])
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

@@ -262,3 +262,16 @@ def test_equivalent_keyword_order_shares_the_same_host_key(owner_wire):
         clear_exact_entries()
         assert plate.owner_rows(PROOF, 'worker', include_deferred=True, decision=True).exact() == first
         assert owner_wire['queries'] == before
+
+
+@pytest.mark.real_store
+def test_only_an_agent_s_hook_changing_writes_move_its_generation(owner_wire, sdk_write, monkeypatch):
+    """A comment cannot move a hook, but an update can."""
+    monkeypatch.setenv('SHANTY_AGENT', 'weaver')
+    start = cache.agent_generation('weaver')
+    sdk_write('comments', 'add', 'fixture-1', 'a note')
+    assert cache.agent_generation('weaver') == start
+    sdk_write('update', 'fixture-1')
+    moved = cache.agent_generation('weaver')
+    assert moved is not None and moved != start
+    assert cache.agent_generation('dearing') == 0

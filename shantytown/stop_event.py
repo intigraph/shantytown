@@ -386,9 +386,16 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
             if _ephemeral_bounds(root, me, _my_context_k(reg, panes, me)) == 'unproved':
                 return 1
         return 0
+    recovered = ""
     if root is not None:
-        from .stop_failure import clear_recovered
-        clear_recovered(root, me)
+        from .stop_failure import clear_recovered, state as failure_state
+        if failure_state(root, me) == "safeguard-blocked" and payload is None:
+            # The session_id tells a /cleared conversation from the blocked one.
+            from . import stop_outcome
+            payload = stop_outcome.read_payload()
+        recovered = clear_recovered(root, me, payload)
+        if recovered:
+            print(f"stop_event: {recovered}", file=sys.stderr)
     try:
         from .routing_identity import with_remote_lead
         reg = with_remote_lead(reg, me, root)
@@ -409,6 +416,8 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
         _plate_of(root, me) if root is not None else (None, "?", []))
     outcome = {"label": "unavailable"}
     detail = routing.detail or None
+    if recovered:
+        detail = f"{detail}; {recovered}" if detail else recovered
     if root is not None and item:
         from . import stop_outcome
         command = deployment_default(root, "SHANTY_STOP_JEV_COMMAND")
@@ -559,7 +568,7 @@ def _ephemeral_bounds(root: Path, me: str, context_k, now: float | None = None,
 
 # --- the HAUL advance (the sequenced-worker self-feed) -----------------------
 
-# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (Stiwi's call,
+# The mid-haul HANDOFF line, in k tokens: 60% OF THE ~1M WINDOW (the operator's call,
 # on the design bead). Deliberately NOT derived from triage's 400k
 # CYCLE_THRESHOLD_K — the two lines answer different questions. 400k is the
 # NEW-work dispatch wall: past it, an agent must cycle before TAKING work. A
@@ -838,9 +847,10 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                               tracker=tracker)
         from .frozen import eligible
         active = eligible(active, root=root)
-        from .quiet_waits import ready as quiet_wait_ready
-        active = quiet_wait_ready(active, root=root,
-                                  log=lambda text: print(text, file=sys.stderr))
+        from .feed_check import haul_filter
+        available = haul_filter(root, lambda msg: print(msg, file=sys.stderr))
+
+        active = available(active)
         resume = active[0] if (active and
                                harness_name == "codex") else None
         if active and resume is None:
@@ -881,8 +891,11 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         mine = []
         if resume is None:
             all_ready = _bd_json(["ready", "--limit", "0"], cwd, root=root, reg=reg)
-            all_ready = eligible(all_ready, root=root)
-            mine = _assigned_to(me, all_ready)
+            # A native blocker on a ready row overrides queue membership
+            # for both assigned work and unowned ranked alternatives.
+            all_ready = [row for row in eligible(all_ready, root=root)
+                         if not row.get("open_blockers")]
+            mine = available(_assigned_to(me, all_ready))
             if not mine:
                 asks = held_asks + _owned_asks(me, all_ready)
                 if asks:
@@ -944,7 +957,7 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                 raise RuntimeError("ranked pickup requires a proven Seeds adapter")
             verdict = haul_governor_verdict(root, card)
             def admit_ranked(rows):
-                return admitted_haul(startable_here(root, reg, rows), card, verdict,
+                return admitted_haul(startable_here(root, reg, available(rows)), card, verdict,
                     lambda msg: print(msg, file=sys.stderr), root=root)
             choice, claimed_by_rank = next_after_anchor(
                 root, all_ready, mine, owner=me, board=tracker.prove_store().graph,
@@ -1348,10 +1361,21 @@ def _compose_workflow(reg, panes, plate, rank, events, me: str, *,
             return ""
     except LookupError:
         return ""                                 # unknown identity -> no enrichment
+    # A short roster is still worth prioritizing, but it must SAY it is short: the
+    # workflow below has no other way to show that crew members are missing from it.
     try:
-        agents = [a for a in reg.all().exact() if a.name != me]   # never prioritize itself
-    except (OSError, PartialAnswer):
+        roster = reg.all()
+        try:
+            cards = roster.exact()
+        except PartialAnswer:
+            cards = roster.at_least()
+            print(f"  note: crew roster is PARTIAL ({roster.note() or 'capped read'}); "
+                  "this workflow covers only the cards that were read", file=sys.stderr)
+        agents = [a for a in cards if a.name != me]   # never prioritize itself
+    except OSError as exc:
         agents = []                               # no crew dir -> events-only workflow
+        print(f"  note: crew registry UNREADABLE ({type(exc).__name__}); "
+              "this workflow covers events only", file=sys.stderr)
     candidates = workflow.classify(agents, panes, plate,
                                    stopped=stopped, now=now)
     candidates = workflow.fold_events(
@@ -1412,12 +1436,31 @@ def _main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 1
     root = _root(argv)
+    # A HALTED FLEET IS NOT WOKEN (aegis-c3wr). `send` still records the stop so
+    # nothing is lost; `drain` and `haul` are the paths that re-woke a stopped
+    # administrator and fed a halted lead. They resume when the halt lifts.
+    if mode in ("drain", "haul"):
+        from . import halt
+        if halt.active(root) is not None:
+            return 0
     reg = FilesRegistry(root / "crew")
     events = FilesEvents(root / "events")
     panes = Tmux(socket=declared_socket(root))
     me = _stop_identity(reg, panes, me_env)
     if me is None:
         return 1
+    # n0wc: every Stop runs send, haul and (leads) drain as separate processes,
+    # and each read the owner plate with exact projections: about 10 /query per
+    # stop, about 20 s each when Quipu read dispatch is saturated. Inside the
+    # hook scope, complete owner projections are shared for at most the stale
+    # TTL (own writes invalidate) and each read gets one attempt: an
+    # unreadable plate is UNKNOWN, never a retry loop. Claims stay exact.
+    from .owner_display_cache import hook_reads
+    with hook_reads():
+        return _dispatch(mode, reg, events, panes, me, root)
+
+
+def _dispatch(mode, reg, events, panes, me, root) -> int:
     if mode == "send":
         result = _send(reg, events, panes, me, root)
         from . import agent_hold
@@ -1432,6 +1475,18 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             from . import config
             cfg, _error = config.load_or_default(root)
+            # A failed reminder must not skip the independent spec boundary.
+            if cfg.overdue_enabled and getattr(cfg, "overdue_external_unlocks", False):
+                try:
+                    from .lapsed_blocks import digest
+                    if not _ceiling_took_the_stop(root, me)[0]:
+                        owner = None if reg.get(me).role == "administrator" else me
+                        reminder, _ = digest(root, owner=owner, stop=True)
+                        if reminder:
+                            print(json.dumps({"decision": "block", "reason": reminder}))
+                            return 0
+                except Exception as error:
+                    print(f"lapsed blocks UNKNOWN: {type(error).__name__}", file=sys.stderr)
             if cfg.overdue_enabled and cfg.overdue_spec_changes:
                 if _ceiling_took_the_stop(root,me)[0]:
                     return 0

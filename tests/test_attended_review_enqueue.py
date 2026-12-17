@@ -152,10 +152,9 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
         assert eph.records(root) == []
         return
     root, rec = _attended_review(store, monkeypatch)
-    if fault == 'off':
-        assert not rec.get('head')
-    else:
-        assert rec['head'] == HEAD
+    # With enqueue off the launch still pins the open PR's head: an unpinned
+    # hand-spawned review used to approve a PR it could never arm.
+    assert rec['head'] == HEAD
     shared_mode = root.stat().st_mode
     # The CLI writes at the current clock. Keep this pre-existing review older,
     # so exact-record read-back does not correctly reject it as superseded.
@@ -187,10 +186,12 @@ def test_attended_cli_report_preserves_teardown_and_calls_adapter_only_on_proof(
     assert final['state'] == eph.ENDING and final['result']['verdict'] == 'approve'
     assert root.stat().st_mode == shared_mode
     # Signer trust is advisory for an exact-head internal non-author approval.
-    # Disabling enqueue leaves this legacy spawn unbound, so it cannot arm.
-    assert bool(native.calls) is (fault in (None, 'unsigned')), errors
-    if fault in (None, 'unsigned'):
+    # The enqueue flag no longer decides whether a review is bound to a head.
+    assert bool(native.calls) is (fault in (None, 'unsigned', 'off')), errors
+    if fault in (None, 'unsigned', 'off'):
         assert '--auto' in native.calls[0]
         assert 'auto-merge enabled' in final['result']['summary']
-    if fault == 'off':
-        assert 'non-author exact-head review job is unproved' in final['result']['summary']
+        assert final['landing']['state'] == 'auto-merge'
+    if fault == 'wrong-head':
+        assert ('non-author exact-head review job is unproved: the reported head is not '
+                "the review job's pinned head") in final['result']['summary']

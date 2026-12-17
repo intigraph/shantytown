@@ -81,7 +81,8 @@ def _binding(root, agent):
     if not isinstance(lifecycle, dict):
         raise ValueError('invalid lifecycle')
     if (rec.get('name') != agent or not valid_task(rec.get('item'))
-            or rec.get('state') == 'done' or lifecycle.get('state') != 'live' or not lifecycle.get('launched_at')
+            or rec.get('state') in ('ending', 'done')
+            or lifecycle.get('state') != 'live' or not lifecycle.get('launched_at')
             or not lifecycle.get('generation')):
         raise ValueError('unbound job')
     return {'agent': agent, 'task': rec['item'],
@@ -248,9 +249,8 @@ def for_job(root, agent):
 
 
 def retire(root, agent):
-    """After ledger termination, remove the one retained generation publication."""
+    """Once teardown starts, remove the one retained generation publication."""
     with _writer(root, agent) as path:
         path.unlink(missing_ok=True)
-    # Job names are never reused. Late hooks reject the terminal ledger before
-    # publication; no unlocked successor shares this path.
+    # Teardown still reserves the name, and late hooks reject ENDING.
     (_directory(root) / (agent + '.lock')).unlink(missing_ok=True)

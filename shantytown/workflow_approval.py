@@ -76,7 +76,9 @@ def ready(repo, pr, head, *, gh, verdict):
     reviews = gh(path + '/reviews?per_page=100')
     if not isinstance(reviews, list) or len(reviews) >= 100:
         raise eph.Refused('review inventory is incomplete')
-    if why := eph.auto_merge_gate(head, info, reviews, decision, 'non-author', repo=repo):
+    comments = eph.pr_comments(gh, repo, pr)
+    if why := eph.auto_merge_gate(head, info, reviews, decision, 'non-author', repo=repo,
+                                  comments=comments):
         raise eph.Refused(why)
     workflow_files(repo, pr, info, gh)
     base = quote(branch, safe='')

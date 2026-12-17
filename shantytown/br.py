@@ -130,6 +130,9 @@ class BrTracker(BeadsTracker):
                 return
 
         args = ["update", item_id]
+        for operation in ("add", "remove"):
+            for label in fields.pop(operation + "_labels", ()):
+                args.append(f"--{operation}-label={label}")
         if replace_text:
             args.append("--force")
         if status is not None and status != "closed":
@@ -453,10 +456,13 @@ def _select_plate(tracker, agent, seen, failures, read_ready, warn):
                                         created_at=row.get("created_at"),
                                         lane=row.get("lane"), directive=bool(row.get("directive_links"))))
     row = mine[0]
+    revision, tx = row.get("revision"), row.get("tx")
     item = WorkItem(id=row.get("id", ""), title=row.get("title", ""),
                     status=row.get("status", "open"),
                     assignee=row.get("assignee"), priority=_priority(row),
-                    updated_at=row.get("updated_at"))
+                    updated_at=row.get("updated_at"),
+                    revision=revision if type(revision) is int and 1 <= revision < 2**64 else None,
+                    tx=tx if type(tx) is int and 0 <= tx < 2**64 else None)
     # Same rule as beads.plate: a blocked plate must name its blocker. One extra
     # read, only in the case that would otherwise burn a whole turn.
     if is_blocked(row.get("status"), row.get("id", ""), ready_ids):

@@ -23,6 +23,7 @@ from shantytown import cli, config  # noqa: E402
 from shantytown import ephemeral as eph  # noqa: E402
 from shantytown import gate_verdict as gv  # noqa: E402
 from shantytown import pr_preflight  # noqa: E402
+from test_pr_preflight import candidate  # noqa: E402,F401
 
 HEAD = "a" * 40
 NODE = "PR_kwDOExample42"
@@ -218,11 +219,89 @@ def test_a_later_changes_verdict_blocks_and_the_latest_word_per_reviewer_counts(
     assert _approval(q)["approved"]
 
 
+def test_a_later_approve_by_another_reviewer_of_the_same_head_supersedes_its_veto(
+        q, monkeypatch, tmp_path):
+    """#1419: one review job requested changes, a later lead-authorized
+    re-review by another job approved the same head, and the drain still
+    held auto-merge on the first job's veto. Default: supersession on."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    first = _approval(q)
+    assert not first["approved"] and [b["by"] for b in first["blocking"]] == ["eph-review-rcrcrc"]
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert out["approved"] and out["blocking"] == []
+    assert [s["by"] for s in out["superseded"]] == ["eph-review-rcrcrc"]
+    # Ruling B still sees the superseded veto and orders it before the approval.
+    rows = gv.history(q, repo="o/n", pr=5, node_id=NODE, graph=GRAPH, signers=PINNED,
+                      current=HEAD, current_state=out)
+    assert {(r["by"], r["verdict"]) for r in rows} == {
+        ("eph-review-rcrcrc", "changes"), ("eph-review-apapap", "approve")}
+    assert eph.outstanding_change_request(HEAD, eph.review_verdicts([], [], dict(out, history=rows))) == ""
+
+
+@pytest.mark.parametrize("value", ["off", "0", "false", "NO"])
+def test_supersession_switched_off_lets_any_veto_block(q, monkeypatch, tmp_path, value):
+    """The rollback switch: off restores "any reviewer's veto blocks"."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(gv.SUPERSEDE_ENV, value)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+    assert out["superseded"] == []
+
+
+@pytest.mark.parametrize("value,on", [(None, True), ("on", True), ("true", True),
+                                      ("off", False), ("no", False)])
+def test_supersession_is_on_unless_explicitly_switched_off(monkeypatch, tmp_path, value, on):
+    monkeypatch.chdir(tmp_path)
+    if value is None:
+        monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(gv.SUPERSEDE_ENV, value)
+    assert gv.approval_supersedes() is on
+
+
+def test_the_deployment_file_switches_supersession_off(monkeypatch, tmp_path):
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(f'[env]\n{gv.SUPERSEDE_ENV} = "off"\n')
+    monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
+    from shantytown.deployment import command_environment
+    with command_environment(root):
+        assert gv.approval_supersedes() is False
+    assert gv.approval_supersedes() is True
+
+
+def test_a_veto_recorded_after_or_with_the_newest_approval_still_blocks(q):
+    gv.write(_record(by="eph-review-apapap"), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+
+
+def test_an_untrusted_later_approve_cannot_supersede_a_veto(q):
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    rogue = b"\x07" * 32
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=rogue, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+
+
 # --- the guarded merge accepts it --------------------------------------------------
 
 def _pr(**kw):
     pr = {"head": {"sha": HEAD}, "state": "open", "merged": False, "draft": False,
-          "author_association": "MEMBER", "user": {"login": "scbrown"}, "node_id": NODE,
+          "author_association": "MEMBER", "user": {"login": "legacy-owner"}, "node_id": NODE,
           "labels": []}
     pr.update(kw)
     return pr
@@ -241,7 +320,7 @@ def test_merge_gate_takes_a_verified_verdict_instead_of_a_github_review():
     assert "requests changes" in eph.merge_gate(
         MERGE, HEAD, _pr(), [], GREEN, dict(APPROVED, blocking=[{"by": "x"}]))
     # Same-login GitHub "approval" (the shared account) still never counts.
-    self_review = [{"user": {"login": "scbrown"}, "state": "APPROVED", "commit_id": HEAD}]
+    self_review = [{"user": {"login": "legacy-owner"}, "state": "APPROVED", "commit_id": HEAD}]
     assert "no non-author APPROVE" in eph.merge_gate(MERGE, HEAD, _pr(), self_review, GREEN)
 
 
@@ -318,7 +397,7 @@ def _pinned(monkeypatch):
 def test_guarded_merge_merges_on_a_signed_verdict_with_no_github_review(root, q):
     gv.write(_record(), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
     rec = _rec(root, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     ran = []
     a = _args(root, "--merge", "--head", HEAD)
@@ -333,7 +412,7 @@ def test_guarded_merge_merges_on_a_signed_verdict_with_no_github_review(root, q)
 def test_guarded_merge_refuses_a_forged_unsigned_verdict(root, q):
     q.knot(_record().turtle(), GRAPH)
     rec = _rec(root, state=eph.LIVE)
-    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/pulls/5/reviews?per_page=100": [],
+    reads = {"repos/o/n/pulls/5": _pr(), "repos/o/n/issues/5/comments?per_page=100": [], "repos/o/n/pulls/5/reviews?per_page=100": [],
              f"repos/o/n/commits/{HEAD}/check-runs?per_page=100": {"check_runs": GREEN}}
     with pytest.raises(eph.Refused, match="no non-author APPROVE"):
         cli._spawn_merge(_args(root, "--merge", "--head", HEAD), rec["name"],
@@ -352,6 +431,74 @@ def test_a_review_report_writes_a_signed_record_the_merge_gate_accepts(root, q):
     out = _approval(q)
     assert out["approved"] and out["approvals"][0]["by"] == rec["name"]
     assert out["author_agent"] == "lex"
+
+
+FORGEJO_NODE = gv.forgejo_pr_node("o/n", 5)
+
+
+def _forgejo_pr(**kw):
+    pr = _pr(**kw)
+    del pr["node_id"]       # Forgejo's PR read carries no GraphQL node_id
+    return pr
+
+
+def test_a_forgejo_review_writes_a_signed_record_under_the_authorship_key(root, q):
+    """A Forgejo review used to write no verdict record: the key was node_id only."""
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=FORGEJO_NODE, agent="lex")
+    rec = _rec(root, job="review", state=eph.LIVE, forge="forgejo")
+    note, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, "https://forge.example/o/n/pulls/5#c1",
+        gh=lambda path: _forgejo_pr(), quipu=q, now=NOW)
+    assert problem == "" and note.startswith("signed verdict record ")
+    iri = note.split()[3]
+    out = gv.approval(q, repo="o/n", pr=5, node_id=FORGEJO_NODE, head=HEAD, graph=GRAPH,
+                      signers=PINNED)
+    assert out["approved"] and [r["record"] for r in out["approvals"]] == [iri]
+    assert out["author_agent"] == "lex" and not out["author_agent_unknown"]
+    # Approval is per head: another head of the same PR has nothing.
+    other = gv.approval(q, repo="o/n", pr=5, node_id=FORGEJO_NODE, head="b" * 40,
+                        graph=GRAPH, signers=PINNED)
+    assert not other["approved"] and other["approvals"] == []
+    # Keyed per PR: another Forgejo PR, or a GitHub node, sees none of it.
+    assert not gv.approval(q, repo="o/n", pr=5, node_id=gv.forgejo_pr_node("o/n", 6),
+                           head=HEAD, graph=GRAPH, signers=PINNED)["approvals"]
+    assert not _approval(q)["approvals"]
+    history = gv.history(q, repo="o/n", pr=5, node_id=FORGEJO_NODE, graph=GRAPH,
+                         signers=PINNED)
+    assert [(row["verdict"], row["head"]) for row in history] == [("approve", HEAD)]
+
+
+def test_a_forgejo_pr_author_cannot_sign_its_own_review(root, q):
+    """Authorship and verdict share one IRI, so independence holds on Forgejo."""
+    rec = _rec(root, job="review", state=eph.LIVE, forge="forgejo")
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=FORGEJO_NODE, agent=rec["name"])
+    note, problem = cli._spawn_write_verdict(
+        _args(root, "--report"), rec, "approve", HEAD, "",
+        gh=lambda path: _forgejo_pr(), quipu=q, now=NOW)
+    assert note == "" and "NOT written" in problem and "author agent cannot review" in problem
+    assert not any("GateApproval" in turtle for turtle, graph in q.knots)
+
+
+def test_a_signed_forgejo_verdict_at_the_live_head_holds_a_task_job(root, q, monkeypatch):
+    """The task gate read signed verdicts for GitHub only; Forgejo now meets
+    the record its review wrote."""
+    monkeypatch.setattr(cli, "_spawn_quipu", lambda a: q)
+    rec = dict(repo="o/n", pr=5, forge="forgejo")
+    api = lambda path: []
+    a = _args(root, "--report")
+    assert not cli._spawn_task_approval(a, rec, _forgejo_pr(), api)
+    gv.write_authorship(quipu=q, graph=GRAPH, node_id=FORGEJO_NODE, agent="lex")
+    gv.write(_record(pr_node=FORGEJO_NODE), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    assert cli._spawn_task_approval(a, rec, _forgejo_pr(), api)
+    assert not cli._spawn_task_approval(a, rec, _forgejo_pr(head={"sha": "b" * 40}), api)
+
+
+def test_review_node_keeps_github_on_node_id():
+    assert gv.review_node(_pr(), forge="github", repo="o/n", number=5) == NODE
+    assert gv.review_node(_pr(), forge=None, repo="o/n", number=5) == NODE
+    # A GitHub reply without node_id stays empty, not a Forgejo-shaped key.
+    assert gv.review_node(_forgejo_pr(), forge="github", repo="o/n", number=5) == ""
+    assert gv.review_node(_forgejo_pr(), forge="forgejo", repo="o/n", number=5) == FORGEJO_NODE
 
 
 @pytest.mark.parametrize("failure", ["unregistered", "unreadable", "missing"])
@@ -462,13 +609,74 @@ def test_st_repo_pr_records_authored_by_agent_for_chaski(q):
     assert gv.author_agent(q, NODE, graph=GRAPH) is None     # two authors: none (fail closed)
 
 
-def test_authorship_is_off_by_default_and_needs_an_agent(q):
+def test_forgejo_create_without_node_id_records_authorship(q, candidate):
+    """Forgejo's create reply has no node_id; authorship used to fail every
+    Forgejo publication with "create result missing node_id"."""
+    from test_forgejo_publication import Forgejo, REPO
+    api = Forgejo()
+    result = pr_preflight.run(".", REPO, "main", "project-new", "Body", "Title", [],
+                              create=True, api=api)
+    node = gv.forgejo_pr_node(REPO, 99)
+    assert result["node_id"] == node
+    note = pr_preflight.record_authorship(result, actor="lex", quipu=q,
+                                          policy=config.Ephemeral(verdict_graph=GRAPH))
+    assert note.startswith("recorded ") and "authoredByAgent lex" in note
+    assert gv.author_agent(q, node, graph=GRAPH) == "lex"
+    # Keyed per repository and number: another PR has no author from this write.
+    assert gv.author_agent(q, gv.forgejo_pr_node(REPO, 98), graph=GRAPH) is None
+
+
+def test_github_create_without_node_id_still_fails_loudly(q):
+    """The Forgejo fallback must not hide a genuinely malformed GitHub reply."""
+    assert pr_preflight.created_node(lambda *a: None, "o/n", {"number": 5}) is None
+    note = pr_preflight.record_authorship({"created": "u", "number": 5, "node_id": None},
+                                          actor="lex", quipu=q, repo="o/n",
+                                          policy=config.Ephemeral(verdict_graph=GRAPH))
+    assert note == "NOT recorded: create result missing node_id" and q.knots == []
+
+
+def test_authorship_is_off_by_default_and_needs_an_agent(q, tmp_path, capsys):
     assert pr_preflight.record_authorship({"created": "u", "node_id": NODE}, actor="lex",
-                                          quipu=q, policy=config.Ephemeral()) == ""
+                                          quipu=q, root=tmp_path) == (
+        f"authorship off: no verdict_graph configured at {tmp_path}")
+    assert capsys.readouterr().err == ""
     assert "no agent identity" in pr_preflight.record_authorship(
         {"created": "u", "node_id": NODE}, actor="", quipu=q,
         policy=config.Ephemeral(verdict_graph=GRAPH))
     assert q.knots == []
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing", "create result missing node_id"),
+    ("write", "write failed (HTTPError): HTTP 403"),
+    ("empty", "read-back expected eph-task-example, got no unique author"),
+    ("different", "read-back expected eph-task-example, got other"),
+    ("read", "read-back failed (HTTPError): HTTP 403"),
+    ("success", None),
+])
+def test_ephemeral_authorship_verifies_runtime_graph(q, tmp_path, monkeypatch, capsys, fault, reason):
+    actor = "eph-task-example"
+    monkeypatch.setenv("SHANTY_AGENT", actor)
+    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path))
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\nverdict_graph = "{GRAPH}"\n')
+
+    def unavailable(*args, **kwargs):
+        from urllib.error import HTTPError
+        cause = HTTPError("https://example.org/?token=SENTINEL", 403, "private SENTINEL", {}, None)
+        raise gv.VerdictError("response SENTINEL") from cause
+
+    if fault in ("write", "read"):
+        monkeypatch.setattr(q, "knot" if fault == "write" else "query", unavailable)
+    if fault in ("empty", "different"):
+        monkeypatch.setattr(gv, "author_agent", lambda *a, **kw: None if fault == "empty" else "other")
+    result = {"number": 7, "node_id": None if fault == "missing" else NODE}
+    note = pr_preflight.record_authorship(result, root=".", repo="owner/repo", actor=actor, quipu=q)
+    if reason:
+        assert note == f"NOT recorded: {reason}"
+        assert capsys.readouterr().err == f"ERROR authorship NOT recorded for owner/repo#7: {reason}\n"
+    else:
+        assert note == f"recorded {gv.pr_iri(NODE)} authoredByAgent {actor}"
+        assert capsys.readouterr().err == ""
 
 
 def test_config_reads_and_refuses_the_verdict_keys(tmp_path):

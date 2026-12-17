@@ -1265,3 +1265,81 @@ def test_duplicate_json_keys_do_not_authorize_readiness(monkeypatch):
                  '{"version":1,"blockers":{},"managed_status":false,"generation":1,"generation":0,"events":[]}')]
     monkeypatch.setattr(seeds_plate, '_query', lambda *a: answer(wire))
     assert seeds_plate.unblocked_ids(PROOF, [dict(id='test-dup', status='in_progress')]) == set()
+
+
+@pytest.mark.parametrize("versions,expected", [([17], 17), ([], None), ([True], None),
+                                               ([17, 18], None)])
+def test_crew_anchor_publishes_roster_revision_without_show(tmp_path, monkeypatch, versions, expected):
+    from shantytown import cli, plate_publish
+    from shantytown.tmux import NullPanes
+
+    (tmp_path / "crew").mkdir()
+    (tmp_path / "crew/worker.json").write_text(json.dumps({"role": "worker"}))
+    tracker = SdTracker(quipu=PROOF.quipu_url, prefix="test")
+    monkeypatch.setattr(cli, "_tracker", lambda *a, **kw: tracker)
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **kw: NullPanes())
+    monkeypatch.setattr(tracker, "prove_store", lambda: PROOF)
+    monkeypatch.setattr(tracker, "_bd", lambda *a: pytest.fail("unexpected SDK read"))
+    monkeypatch.setattr(tracker, "directive_rows", lambda rows: rows)
+    monkeypatch.setattr(seeds_plate, "external_blocked_ids", lambda *a, **kw: set())
+    calls = []
+
+    def query(proof, query, timeout):
+        calls.append(query)
+        subject = dict(subject=seeds_plate.SEEDS + "item/test-held", graph=G)
+        if len(calls) == 1:
+            return answer([subject])
+        rows = fields()
+        predicate = seeds_plate.SCHEMA + "version"
+        if predicate in query:
+            rows.extend(dict(subject, predicate=predicate, value=v) for v in versions)
+        return answer(rows)
+
+    monkeypatch.setattr(seeds_plate, "_query", query)
+    assert cli.main(["--root", str(tmp_path), "--backend", "seeds",
+                     "anchor", "worker", "--json"]) == 0
+    assert len(calls) == 2
+    data = json.loads(plate_publish.plate_path(tmp_path, "worker").read_text())
+    assert (data["item"], data["source"], data["revision"], data["tx"]) == (
+        "test-held", "anchor", expected, None)
+
+
+@pytest.mark.parametrize("changes", [1, 2])
+def test_hook_read_survives_concurrent_writes_within_the_repair_allowance(monkeypatch, changes):
+    """aegis-a5pr: a Stop read (2 restart tokens) used to survive ONE mid-read
+    change; the second raised 'retry budget reached' and every plate read UNKNOWN."""
+    from shantytown import owner_display_cache
+    monkeypatch.setattr(owner_display_cache, "single_attempt", lambda: True)
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a, **k: answer(fields()))
+    entity = seeds_plate.SEEDS + "item/test-held"
+    calls = []
+
+    def certify(*args):
+        calls.append(1)
+        if len(calls) <= changes:
+            raise seeds_plate.seeds_read_cache.EntityChanges({entity}, ("store", 10 + len(calls)))
+    monkeypatch.setattr(seeds_plate.seeds_read_cache, "certify_projection", certify)
+    result = seeds_plate.owner_rows(PROOF, "worker", capacity=True)
+    assert result.complete, result.caveat
+    assert len(calls) == changes + 1
+
+
+def test_hook_read_past_the_repair_allowance_is_a_consistency_move_not_a_restart(monkeypatch):
+    from shantytown import owner_display_cache
+    monkeypatch.setattr(owner_display_cache, "single_attempt", lambda: True)
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a, **k: answer(fields()))
+    entity = seeds_plate.SEEDS + "item/test-held"
+    calls = []
+
+    def certify(*args):
+        calls.append(1)
+        raise seeds_plate.seeds_read_cache.EntityChanges({entity}, ("store", 10 + len(calls)))
+    monkeypatch.setattr(seeds_plate.seeds_read_cache, "certify_projection", certify)
+    result = seeds_plate.owner_rows(PROOF, "worker", capacity=True)
+    assert not result.complete
+    assert owner_display_cache.CONSISTENCY_MOVED in result.caveat
+    assert "retry budget" in result.caveat
+    # Default 3 recovery tokens: the pass plus 2 repairs, then the third change
+    # exhausts them. No restart of the whole read inside a hook.
+    assert len(calls) == 3
+    assert not owner_display_cache._shared_refusal(owner_display_cache._Incomplete(result))

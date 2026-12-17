@@ -1,6 +1,6 @@
 """resume_brief — what the NEXT session is handed, and the one place it is worded.
 
-Stiwi, 2026-09-21 direct:
+The operator, 2026-09-21 direct:
 
     "cycle needs to work a lot better in st. it needs to be seamless; it kicked
      me out of claude code and i had to reattach. it should probably use native

@@ -134,7 +134,9 @@ def resolve(run, *, quipu, gh):
 
 def refuse_duplicate(root, binding):
     """Caller holds the ledger lock through storing the replacement claim."""
-    holders = [r for r in eph.records(root)
+    key = (binding.workflow_run, binding.step)
+    holders = [r for r in eph.records(root, include_archive=True,
+                                      where=lambda row: (row.get('workflow_run'), row.get('step')) == key)
                if (r.get('workflow_run'), r.get('step')) == (binding.workflow_run, binding.step)]
     blocking = [r['name'] for r in holders
                 if r.get('state') in (eph.LAUNCHING, eph.LIVE, eph.ENDING)
