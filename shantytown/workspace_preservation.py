@@ -197,6 +197,9 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
     row = dict(job=owner, repo=repo, item=str(rec.get('item') or ''), path=str(tree),
                keeper=os.environ.get('ST_EPH_WORKSPACE_KEEPER', 'administrator'),
                checked=time.time(), rescue='', unknown=False)
+    # A deletion path's own observation; the exporter's re-checks move only
+    # `checked`, so this names which owner last held the tree.
+    row['guarded'] = row['checked']
     try:
         observed = inspect(tree, run)
         row.update(observed)
@@ -266,6 +269,105 @@ def retire(root, owner, tree):
         row = data['workspaces'][json.dumps([owner, str(tree)])]
         row['deleted'] = time.time()
         _save(path, data)
+
+
+# Rows were written only when a deletion path ran, and never again: 2026-12-17
+# the gauge exported 2,102 series, 1,108 "unpushed", of which 1,810 paths were
+# already gone and 109 were clean. Only 172 held work. The exporter now
+# re-observes each retained row so the gauge tracks the disk, not history.
+REFRESH_BUDGET_S = 30
+REFRESH_MIN_AGE_S = 300
+TOMBSTONE_TTL_S = 24 * 3600
+
+
+def _gone(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
+            min_age_s=REFRESH_MIN_AGE_S, clock=time.monotonic):
+    """Re-observe retained rows, oldest first, within a time budget.
+
+    A row whose path is gone or proven clean is tombstoned, so its series stops.
+    Retirement is never permission to delete: every removal path re-guards.
+    A row not reached keeps its old timestamp and ages into UNKNOWN."""
+    if run is None:
+        from .event_cleanup import git as run
+    now = time.time() if now is None else now
+    state = Path(root) / 'cleanup'
+    path = state / 'preservation.json'
+    if not path.exists():
+        return {}
+    with (state / 'preservation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        snapshot = json.loads(path.read_text())['workspaces']
+    due = sorted(((key, row) for key, row in snapshot.items()
+                  if ('deleted' not in row or row.get('retired') == 'path gone')
+                  and now - row.get('checked', 0) >= min_age_s),
+                 key=lambda item: item[1].get('checked', 0))
+    started, observed = clock(), {}
+    for key, row in due:
+        if clock() - started >= budget_s:
+            break
+        try:
+            if _gone(row['path']):
+                # Gone stays gone; a tombstone whose path is back (storage
+                # remounted) is observed again like any retained row.
+                if 'deleted' not in row:
+                    observed[key] = ('gone', None)
+                continue
+            observed[key] = ('seen', inspect(row['path'], run))
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            observed[key] = ('unknown', str(error))
+    counts = dict(gone=0, clean=0, work=0, unknown=0, pruned=0, superseded=0)
+    with (state / 'preservation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = json.loads(path.read_text())
+        rows = data['workspaces']
+        for key, (kind, value) in observed.items():
+            row = rows.get(key)
+            # A guard that wrote meanwhile holds the newer observation.
+            if row != snapshot[key]:
+                continue
+            row.pop('deleted', None)
+            row.pop('retired', None)
+            row['checked'] = now
+            if kind == 'gone':
+                row.update(deleted=now, retired='path gone')
+                counts['gone'] += 1
+            elif kind == 'unknown':
+                row.update(unknown=True, reason='Git state UNKNOWN: ' + value)
+                counts['unknown'] += 1
+            else:
+                row.update(value, unknown=False)
+                row['reason'] = ', '.join(k for k, present in value.items() if present)
+                if row['reason']:
+                    counts['work'] += 1
+                else:
+                    row.update(deleted=now, retired='proven clean')
+                    counts['clean'] += 1
+        # One series per path: an older owner's row for the same tree is history.
+        newest = {}
+        guarded = lambda row: row.get('guarded', row.get('checked', 0))
+        for key, row in rows.items():
+            if 'deleted' not in row:
+                other = newest.get(row['path'])
+                if other is None or guarded(rows[other]) < guarded(row):
+                    newest[row['path']] = key
+        for key, row in rows.items():
+            if 'deleted' not in row and newest[row['path']] != key:
+                row.update(deleted=now, retired='superseded')
+                counts['superseded'] += 1
+        for key in [k for k, row in rows.items()
+                    if 'deleted' in row and now - row['deleted'] >= TOMBSTONE_TTL_S]:
+            del rows[key]
+            counts['pruned'] += 1
+        _save(path, data)
+    return counts
 
 
 def metrics(root):

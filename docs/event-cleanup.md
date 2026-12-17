@@ -118,6 +118,16 @@ monitoring plane.
 rules: retained work fires after 10 minutes of fresh evidence, zero stays quiet,
 and observations older than 15 minutes report UNKNOWN. Successful worktree
 removal retires its observation; deleted workspaces have no active metric series.
+
+Each export pass also re-observes retained rows, oldest first, within a 30 s
+budget, skipping rows checked in the last 5 minutes. A row whose path is gone,
+or which is now clean, is tombstoned and its series stops; a tombstone whose
+path returns is observed again, and tombstones are dropped after 24 hours. A
+row whose Git state cannot be read stays as UNKNOWN. When several owners
+guarded the same path, only the latest is exported, so there is one series per
+retained workspace. A row the budget does not reach keeps its old timestamp
+and goes UNKNOWN. Retiring a series never deletes a tree, because every removal
+path runs the guard again.
 The exporter emits `st_eph_workspace_preservation_timestamp_seconds` even when
 there are no workspaces; a missing or stale producer heartbeat reports UNKNOWN.
 Install the rules and configure Alertmanager routing in the deployment; source

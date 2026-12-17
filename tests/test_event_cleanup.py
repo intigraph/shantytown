@@ -1083,3 +1083,119 @@ def test_untracked_instruction_files_are_kit_only_as_the_bare_tooling_block(repo
     assert (reason == 'dirty or untracked work, or unreadable status') is refused
     if not refused:
         assert reason == ''
+
+
+def _series(body, job):
+    return [line for line in body.splitlines() if f'job="{job}"' in line]
+
+
+def _held(repo, monkeypatch, at=1000, **kw):
+    """A dirty tree a deletion path refused at `at`."""
+    from shantytown import workspace_preservation as preservation
+    root, primary, tree = repo
+    monkeypatch.setattr(preservation.time, 'time', lambda: at)
+    (tree / 'source').write_text('unpublished\n')
+    assert preservation.guard(root, 'worker', tree, run=c.git, **kw)
+    return preservation
+
+
+def test_export_retires_a_held_tree_whose_path_is_gone(repo, monkeypatch):
+    # 2026-12-17: 1,810 of 2,102 exported rows named paths already removed.
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    import shutil
+    shutil.rmtree(tree)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert not _series(c.metrics(root), 'worker')
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['retired'] == 'path gone'
+
+
+def test_export_retires_a_held_tree_proven_clean(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    git('-C', tree, 'checkout', '--', 'source')
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert not _series(c.metrics(root), 'worker')
+    assert tree.exists()  # retiring a series never deletes the tree
+
+
+def test_export_rechecks_held_work_so_it_never_ages_into_unknown(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    series = _series(c.metrics(root), 'worker')
+    assert any(s.startswith('st_eph_workspace_unpushed_work{') and s.endswith(' 1') for s in series)
+    assert any(s.startswith('st_eph_workspace_checked_timestamp_seconds{') and s.endswith(' 5000')
+               for s in series)
+
+
+def test_export_keeps_unpushed_commits_and_names_them(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch, attempt_rescue=False)
+    git('-C', tree, 'commit', '-qam', 'local only')
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert preservation.refresh(root) == dict(gone=0, clean=0, work=1, unknown=0,
+                                              pruned=0, superseded=0)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['reason'] == 'unpushed' and row['checked'] == 5000
+
+
+def test_unreadable_git_state_is_unknown_not_retired(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    broken = lambda *a: subprocess.CompletedProcess(a, 128, '', 'fatal')
+    preservation.refresh(root, run=broken, now=5000)
+    assert 'st_eph_workspace_state_unknown{' in preservation.metrics(root)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['unknown'] and 'deleted' not in row
+
+
+def test_a_returning_path_is_observed_again_and_tombstones_expire(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    away = tree.with_name('away')
+    tree.rename(away)
+    preservation.refresh(root, now=5000)
+    assert not _series(preservation.metrics(root), 'worker')
+    away.rename(tree)  # storage back: its work is still there
+    preservation.refresh(root, now=6000)
+    assert _series(preservation.metrics(root), 'worker')
+    git('-C', tree, 'checkout', '--', 'source')
+    preservation.refresh(root, now=7000)
+    preservation.refresh(root, now=7000 + preservation.TOMBSTONE_TTL_S)
+    assert json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'] == {}
+
+
+def test_an_exhausted_budget_leaves_rows_to_age(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    preservation.refresh(root, now=5000, budget_s=0)
+    assert ' 1000' in preservation.metrics(root)
+
+
+def test_a_guard_during_refresh_keeps_the_newer_observation(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    raced = []
+
+    def racing(*args):
+        if not raced:
+            monkeypatch.setattr(preservation.time, 'time', lambda: 3000)
+            raced.append(preservation.guard(root, 'worker', tree, run=c.git))
+        return c.git(*args)
+    git('-C', tree, 'checkout', '--', 'source')
+    (tree / 'source').write_text('newer work\n')
+    preservation.refresh(root, run=racing, now=5000)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['checked'] == 3000 and 'deleted' not in row
+
+
+def test_one_series_per_path_across_owners(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 2000)
+    assert preservation.guard(root, 'reaper', tree, run=c.git)
+    preservation.refresh(root, now=2000)
+    body = preservation.metrics(root)
+    assert not _series(body, 'worker') and _series(body, 'reaper')

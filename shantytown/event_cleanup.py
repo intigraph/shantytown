@@ -406,8 +406,14 @@ def policy(root, owner):
 
 
 def metrics(root):
-    from .workspace_preservation import metrics as preservation_metrics
+    from .workspace_preservation import metrics as preservation_metrics, refresh
     from .ephemeral import worktree_metrics
+    try:
+        # Each export pass re-observes retained rows; without it every row kept
+        # its first observation and the gauge counted workspaces long gone.
+        refresh(root)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass  # unrefreshed rows age past the freshness window into UNKNOWN
     path = Path(root) / 'cleanup' / 'bytes.json'
     try:
         totals = json.loads(path.read_text()) if path.exists() else {}
