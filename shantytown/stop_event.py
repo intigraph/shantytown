@@ -891,7 +891,10 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         mine = []
         if resume is None:
             all_ready = _bd_json(["ready", "--limit", "0"], cwd, root=root, reg=reg)
-            all_ready = eligible(all_ready, root=root)
+            # A native blocker on a ready row overrides queue membership
+            # for both assigned work and unowned ranked alternatives.
+            all_ready = [row for row in eligible(all_ready, root=root)
+                         if not row.get("open_blockers")]
             mine = available(_assigned_to(me, all_ready))
             if not mine:
                 asks = held_asks + _owned_asks(me, all_ready)

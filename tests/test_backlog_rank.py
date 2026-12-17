@@ -79,15 +79,19 @@ def test_ready_p1_beats_owned_p2_only_after_verified_claim(outcome):
     assert low["assignee"] == "ada" and low["status"] == "open"
 
 
-def test_newly_held_candidate_never_reaches_query_or_claim():
+@pytest.mark.parametrize("hold,reason", [
+    (dict(defer_until="2026-11-09T00:00:00Z"), "held"),
+    (dict(open_blockers=["parent.20"]), "changed"),
+])
+def test_newly_held_candidate_never_reaches_query_or_claim(hold, reason):
     from shantytown.backlog_rank import next_after_anchor
     low = dict(item("owned"), priority=2, assignee="ada")
     high = item("unowned")
     def read(ident):
-        return low if ident == "owned" else dict(high, defer_until="2026-11-09T00:00:00Z")
+        return low if ident == "owned" else dict(high, **hold)
     def forbidden(*args, **kwargs):
         raise AssertionError("must stop before this side effect")
-    with pytest.raises(ValueError, match="held"):
+    with pytest.raises(ValueError, match=reason):
         next_after_anchor(None, [low, high], [low], owner="ada", board="urn:board",
                           read_current=read, claim=forbidden, admit=forbidden,
                           reader=forbidden, now=NOW)

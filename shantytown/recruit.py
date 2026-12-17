@@ -183,7 +183,14 @@ def skipped(items, state: State) -> dict:
     kept = {r["id"] for r in ordered([r for r in items if r.get("id")])}
     counts: dict = {}
     for row in items:
-        why = ("not-ready" if row.get("id") not in kept else skip_reason(row, state))
+        if row.get("id") in kept:
+            why = skip_reason(row, state)
+        elif row.get("open_blockers"):
+            # workable() drops native-blocked rows before ranking; the log
+            # line must still name the blocker rather than a bare not-ready.
+            why = "blocked"
+        else:
+            why = "not-ready"
         if why:
             counts[why] = counts.get(why, 0) + 1
     return counts

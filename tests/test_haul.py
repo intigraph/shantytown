@@ -82,6 +82,19 @@ def test_anchor_closed_and_queue_ready_feeds_the_next_bead(monkeypatch, capsys):
     assert claims == ["aegis-2"], "the fed bead is claimed in_progress"
 
 
+def test_stop_skips_ready_assignment_with_open_native_blockers(monkeypatch, capsys):
+    claims = []
+    ready = [
+        dict(id="waiting", assignee="billy", open_blockers=["parent.20", "other"]),
+        dict(id="available", assignee="billy", open_blockers=[]),
+    ]
+    rc, block = _run(monkeypatch, capsys, ready=ready, claims=claims)
+    assert rc == 0
+    assert claims == ["available"]
+    assert "available" in block["reason"]
+    assert "waiting" not in block["reason"]
+
+
 def test_an_active_anchor_is_a_turn_boundary_allow_silently(monkeypatch, capsys):
     """Claude owns its turn loop, so its mid-work stops remain silent."""
     rc, block = _run(monkeypatch, capsys,
