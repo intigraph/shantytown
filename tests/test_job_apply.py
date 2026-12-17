@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 import sys
@@ -229,19 +230,11 @@ except IdentityError as error:
     sys.exit(str(error))
 job_launch.mailbox_call(spec, digest, 'submit', dict(kind='report', verdict='done', summary='ok'))
 """
-    parent = os.getpid()
-    reader, ready = os.pipe()
-    pid = os.fork()
-    if not pid:
-        try:
-            os.close(reader)
-            mailbox.serve(manifest, digest, parent, ready)
-        finally:
-            os._exit(0)
-    os.close(ready)
-    try:
-        with os.fdopen(reader, 'rb') as stream:
-            assert stream.read(1) == b"1"
+    with apply_listener(manifest, digest):
+        with pytest.raises(IdentityError, match="wrong apply mailbox peer"):
+            mailbox.submit(dict(manifest, controller_uid=os.getuid() + 1), digest,
+                           {"kind": "consume-apply"})
+
         def run():
             return subprocess.run([sys.executable, "-c", child], text=True, timeout=20,
                                   input=json.dumps([manifest, digest]), capture_output=True)
@@ -254,7 +247,50 @@ job_launch.mailbox_call(spec, digest, 'submit', dict(kind='report', verdict='don
         assert (tmp_path / "home/calls").read_text().splitlines() == [
             f"{os.getuid()} {leg}" for leg in ("scoped", "verify", "scoped", "stage",
                                                "scoped", "--dry-run", "scoped", "--confirm", "verify")]
+
+
+@contextmanager
+def apply_listener(manifest, digest):
+    server = """
+import json, os, sys
+from shantytown import job_apply_mailbox
+spec, digest = json.loads(sys.argv[1])
+job_apply_mailbox.serve(spec, digest, os.getppid(), 1)
+"""
+    listener = subprocess.Popen([sys.executable, "-c", server, json.dumps([manifest, digest])],
+                                stdout=subprocess.PIPE)
+    try:
+        assert listener.stdout.read(1) == b"1"
+        yield
     finally:
-        import signal
-        os.kill(pid, signal.SIGTERM)
-        os.waitpid(pid, 0)
+        listener.terminate()
+        listener.wait(timeout=5)
+        listener.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credentials")
+def test_foreign_job_cannot_consume(manifest):
+    digest = secrets.token_hex(32)
+    manifest["uid"] = os.getuid() + 1
+    root, name = manifest["controller_root"], manifest["principal"]
+    rec = eph.read(root, name)
+    rec["uid_binding"] = dict(uid=manifest["uid"], sha256=digest)
+    eph.write(root, rec)
+    with apply_listener(manifest, digest):
+        with pytest.raises((IdentityError, ConnectionResetError, BrokenPipeError)):
+            mailbox.submit(manifest, digest, {"kind": "consume-apply"})
+        assert "apply_consumed" not in eph.read(root, name)
+
+
+def test_turn_and_report_survive_stale_snapshot(spec):
+    stale = eph.read(spec["controller_root"], spec["principal"])
+    turn = dict(kind="turn", token="f" * 64, context_k=10)
+    for _ in range(2):
+        mailbox.receive(spec, DIGEST, turn)
+    mailbox.receive(spec, DIGEST, dict(kind="report", verdict="blocked", summary="held"))
+    eph.write(spec["controller_root"], stale)
+    state = mailbox.poll(spec, DIGEST)
+    assert state["turns"] == {turn["token"]: 10}
+    assert state["result"]["summary"] == "held"
+    with pytest.raises(IdentityError, match="already submitted"):
+        mailbox.receive(spec, DIGEST, dict(kind="report", verdict="done", summary="ok"))
