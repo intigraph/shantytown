@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -197,6 +198,9 @@ def _guard(root, owner, tree, *, run, rec, attempt_rescue, data, release=False):
     row = dict(job=owner, repo=repo, item=str(rec.get('item') or ''), path=str(tree),
                keeper=os.environ.get('ST_EPH_WORKSPACE_KEEPER', 'administrator'),
                checked=time.time(), rescue='', unknown=False)
+    # A deletion path's own observation; the exporter's re-checks move only
+    # `checked`, so this names which owner last held the tree.
+    row['guarded'] = row['checked']
     try:
         observed = inspect(tree, run)
         row.update(observed)
@@ -268,6 +272,128 @@ def retire(root, owner, tree):
         _save(path, data)
 
 
+# Rows were written only when a deletion path ran, and never again: 2026-12-17
+# the gauge exported 2,102 series, 1,108 "unpushed", of which 1,810 paths were
+# already gone and 109 were clean. Only 172 held work. The sweep now
+# re-observes each retained row so the gauge tracks the disk, not history.
+REFRESH_BUDGET_S = 30
+REFRESH_MIN_AGE_S = 300
+TOMBSTONE_TTL_S = 24 * 3600
+
+
+def _gone(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def _bounded_git(remaining):
+    """Git whose timeout is the refresh budget still left. Each call's own 30 s
+    timeout let one hung row on stale storage run about 150 s past the budget."""
+    def run(*args):
+        left = remaining()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(['git', *map(str, args)], 0)
+        return subprocess.run(['git', *map(str, args)], capture_output=True,
+                              text=True, timeout=left)
+    return run
+
+
+def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
+            min_age_s=REFRESH_MIN_AGE_S, clock=time.monotonic):
+    """Re-observe retained rows, oldest first, within a time budget.
+
+    A row whose path is gone or proven clean is tombstoned, so its series stops.
+    Retirement is never permission to delete: every removal path re-guards.
+    A row not reached keeps its old timestamp and ages into UNKNOWN."""
+    started = clock()
+    if run is None:
+        run = _bounded_git(lambda: budget_s - (clock() - started))
+    now = time.time() if now is None else now
+    state = Path(root) / 'cleanup'
+    path = state / 'preservation.json'
+    if not path.exists():
+        return {}
+    with (state / 'preservation.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {}
+        snapshot = json.loads(path.read_text())['workspaces']
+    due = sorted(((key, row) for key, row in snapshot.items()
+                  if ('deleted' not in row
+                      or row.get('retired') in ('path gone', 'proven clean'))
+                  and now - row.get('checked', 0) >= min_age_s),
+                 key=lambda item: item[1].get('checked', 0))
+    observed = {}
+    for key, row in due:
+        if clock() - started >= budget_s:
+            break
+        try:
+            if _gone(row['path']):
+                # Gone stays gone; a tombstone whose path is back (storage
+                # remounted) is observed again like any retained row.
+                if 'deleted' not in row:
+                    observed[key] = ('gone', None)
+                continue
+            observed[key] = ('seen', inspect(row['path'], run))
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            observed[key] = ('unknown', str(error))
+    counts = dict(gone=0, clean=0, work=0, unknown=0, pruned=0, superseded=0)
+    with (state / 'preservation.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {}
+        data = json.loads(path.read_text())
+        rows = data['workspaces']
+        for key, (kind, value) in observed.items():
+            row = rows.get(key)
+            # A guard that wrote meanwhile holds the newer observation.
+            if row != snapshot[key]:
+                continue
+            tombstone = row.pop('deleted', None), row.pop('retired', None)
+            # Legacy rows only recorded ownership in their first check.
+            row.setdefault('guarded', row.get('checked', 0))
+            row['checked'] = now
+            if kind == 'gone':
+                row.update(deleted=now, retired='path gone')
+                counts['gone'] += 1
+            elif kind == 'unknown':
+                row.update(unknown=True, reason='Git state UNKNOWN: ' + value)
+                counts['unknown'] += 1
+            else:
+                row.update(value, unknown=False)
+                row['reason'] = ', '.join(k for k, present in value.items() if present)
+                if row['reason']:
+                    counts['work'] += 1
+                else:
+                    # A tombstone that is still clean keeps its first time, or
+                    # re-checking it would keep it from ever being pruned.
+                    row.update(deleted=tombstone[0] or now, retired='proven clean')
+                    counts['clean'] += 1
+        # One series per path: an older owner's row for the same tree is history.
+        newest = {}
+        guarded = lambda row: row.get('guarded', row.get('checked', 0))
+        for key, row in rows.items():
+            if 'deleted' not in row:
+                other = newest.get(row['path'])
+                if other is None or guarded(rows[other]) < guarded(row):
+                    newest[row['path']] = key
+        for key, row in rows.items():
+            if 'deleted' not in row and newest[row['path']] != key:
+                row.update(deleted=now, retired='superseded')
+                counts['superseded'] += 1
+        for key in [k for k, row in rows.items()
+                    if 'deleted' in row and now - row['deleted'] >= TOMBSTONE_TTL_S]:
+            del rows[key]
+            counts['pruned'] += 1
+        _save(path, data)
+    return counts
+
+
 def metrics(root):
     path = Path(root) / 'cleanup' / 'preservation.json'
     heartbeat = f'st_eph_workspace_preservation_timestamp_seconds {time.time()}\n'
@@ -290,3 +416,35 @@ def metrics(root):
         return '\n'.join(lines) + '\n'
     except (OSError, ValueError, KeyError, TypeError):
         return '# workspace preservation metrics UNKNOWN\n'
+
+
+def sweep(root, *, budget_s=REFRESH_BUDGET_S):
+    """Bound even filesystem probes on a stalled workspace mount."""
+    deadline = time.monotonic() + budget_s
+    worker = subprocess.Popen(
+        [sys.executable, '-m', 'shantytown.workspace_preservation', str(root), str(deadline)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return worker.wait(timeout=max(0, deadline - time.monotonic())) == 0
+    except subprocess.TimeoutExpired:
+        # A process in uninterruptible I/O may not reap immediately after SIGKILL.
+        worker.kill()
+        try:
+            worker.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+        return False
+
+
+def _sweep_worker(root, deadline):
+    from .ephemeral import worktree_metrics
+
+    # Reserve time to persist completed observations before the outer deadline.
+    refresh(root, budget_s=max(0, deadline - time.monotonic() - 1))
+    state = root / 'cleanup'
+    state.mkdir(parents=True, exist_ok=True)
+    _save(state / 'worktree-counts.json', dict(checked=time.time(), body=worktree_metrics(root)))
+
+
+if __name__ == '__main__':
+    _sweep_worker(Path(sys.argv[1]), float(sys.argv[2]))

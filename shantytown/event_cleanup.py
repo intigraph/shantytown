@@ -405,9 +405,20 @@ def policy(root, owner):
     return {'targets': targets, 'keep': keep}
 
 
+def _worktree_counts(root):
+    # Counting live trees also probes workspace mounts. Only the sweep can do
+    # that safely, and an expired snapshot cannot establish a healthy zero.
+    try:
+        snapshot = json.loads((Path(root) / 'cleanup/worktree-counts.json').read_text())
+        if time.time() - snapshot['checked'] <= 900 and isinstance(snapshot['body'], str):
+            return snapshot['body']
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return '# eph worktree counts UNKNOWN\n'
+
+
 def metrics(root):
     from .workspace_preservation import metrics as preservation_metrics
-    from .ephemeral import worktree_metrics
     path = Path(root) / 'cleanup' / 'bytes.json'
     try:
         totals = json.loads(path.read_text()) if path.exists() else {}
@@ -415,9 +426,9 @@ def metrics(root):
         if any(v < 0 for v in totals.values()):
             raise ValueError('negative total')
     except (OSError, ValueError, TypeError, AttributeError):
-        return (preservation_metrics(root) + worktree_metrics(root)
+        return (preservation_metrics(root) + _worktree_counts(root)
                 + '# cleanup counter unavailable; totals unknown\n')
-    return preservation_metrics(root) + worktree_metrics(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
+    return preservation_metrics(root) + _worktree_counts(root) + '# TYPE st_cleanup_bytes_freed_total counter\n' + ''.join(
         f'st_cleanup_bytes_freed_total{{trigger="{t}"}} {int(totals.get(t, 0))}\n'
         for t in TRIGGERS)
 

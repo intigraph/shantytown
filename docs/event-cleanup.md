@@ -118,6 +118,21 @@ monitoring plane.
 rules: retained work fires after 10 minutes of fresh evidence, zero stays quiet,
 and observations older than 15 minutes report UNKNOWN. Successful worktree
 removal retires its observation; deleted workspaces have no active metric series.
+
+The governor publishes persisted observations without probing workspace paths.
+A later local tend sweep runs in a separate process with a 30 s deadline.
+It rechecks retained rows oldest first, skips rows checked in the last 5 minutes
+and skips the refresh if the preservation lock is busy. Each Git call uses the
+remaining budget. The sweep also saves lifecycle counts for the next publish.
+Missing counts or counts older than 15 minutes are unknown. A row whose path is
+gone, or which is now clean, is tombstoned and its series stops; a gone or clean
+tombstone is checked again and comes back if its path returns or holds work, and
+tombstones are dropped 24 hours after they were made. A
+row whose Git state cannot be read stays as UNKNOWN. When several owners
+guarded the same path, only the latest is exported, so there is one series per
+retained workspace. A row the budget does not reach keeps its old timestamp
+and goes UNKNOWN. Retiring a series never deletes a tree, because every removal
+path runs the guard again.
 The exporter emits `st_eph_workspace_preservation_timestamp_seconds` even when
 there are no workspaces; a missing or stale producer heartbeat reports UNKNOWN.
 Install the rules and configure Alertmanager routing in the deployment; source
