@@ -295,6 +295,10 @@ installing this release on such a deployment:
    `vocabulary_aliases`; it exits 2 when the store cannot be read. A missing
    alias otherwise looks exactly like "no blockers".
 
+The stop hook skips ready rows with nonempty `open_blockers`. Ranked pickup
+also stops if a fresh candidate read reports an open blocker. These checks
+depend on the tracker reporting the edges, so the alias still matters.
+
 The same applies to the operator's handle. Earlier releases built one handle
 into source; it is now `[operator] name` (default `operator`). A deployment
 whose stored items use another handle loses them as asks on upgrade:

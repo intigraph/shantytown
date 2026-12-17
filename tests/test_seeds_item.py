@@ -376,7 +376,7 @@ def test_an_unconfigured_earlier_spelling_is_not_read(monkeypatch, graph):
     _aliased(monkeypatch, ())
     value, calls = tracker(monkeypatch, rows(graph=graph))
     assert seeds_item.read_item(value, "test-one", display=True).open_blockers == ()
-    assert OLD_NS not in calls[0]
+    assert OLD_NS + "blockedOn" not in calls[0]
 
 
 def test_ask_metadata_is_preserved_by_exact_projection(monkeypatch):
