@@ -45,7 +45,7 @@ def test_query_has_flat_links_and_sentinel_without_ancestry_join():
 
 def test_live_reader_filters_names_and_maps_exact_target_identities(monkeypatch):
     import json
-    from shantytown import _deadline_http, quipu
+    from shantytown import _deadline_http, operator_policy, quipu
     from shantytown.directive_rank import read_links
     onto = 'https://example.invalid/ontology/'
     monkeypatch.setattr(quipu, 'resolve_onto', lambda **kw: onto)
@@ -151,6 +151,50 @@ def test_graph_epic_outside_plate_and_one_read_per_tracker(monkeypatch):
     for _ in range(2):
         assert tracker.directive_rows([{'id': 'child'}])[0]['directive_links'] == ['new via parent']
     assert len(calls) == 1 and 'issueType> "epic"' in calls[0]
+
+
+def test_closed_evidence_leaves_do_not_exhaust_parent_budget(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import pytest
+    from rdflib import Dataset, Literal, Namespace, URIRef
+    from shantytown import _deadline_http, operator_policy, quipu
+    from shantytown.directive_rank import read_links
+
+    onto = 'https://example.invalid/'
+    proof = SimpleNamespace(quipu_url=onto, graph=onto + 'project')
+    monkeypatch.setattr(quipu, 'resolve_onto', lambda **kw: onto)
+    label = operator_policy.current(None).directive_label
+    data = Dataset()
+    shared = data.graph(URIRef(proof.graph))
+    ephemeral = data.graph(URIRef(proof.graph + '#seeds-ephemeral'))
+    item = Namespace('https://seeds.local/item/')
+    schema = Namespace('https://schema.org/')
+    seeds = Namespace('https://seeds.local/ontology/')
+    shared.add((item.epic, seeds.issueType, Literal('epic')))
+    shared.add((item.epic, schema.keywords, Literal(label)))
+    shared.add((item.middle, schema.isPartOf, item.epic))
+    shared.add((item.middle, seeds.status, Literal('closed')))
+    ephemeral.add((item.live, schema.isPartOf, item.middle))
+    ephemeral.add((item.live, seeds.status, Literal('in_progress')))
+    for i in range(4097):
+        child = item[f'evidence{i}']
+        shared.add((child, schema.isPartOf, item.middle))
+        shared.add((child, seeds.status, Literal('closed')))
+
+    def post(url, body, headers, **budgets):
+        rows = [{str(k): str(v) for k, v in row.asdict().items()}
+                for row in data.query(json.loads(body)['query'])]
+        return json.dumps({'rows': rows, 'count': len(rows), 'truncated': False})
+
+    monkeypatch.setattr(_deadline_http, 'post', post)
+    links = read_links(None, proof=proof)
+    assert links.parents == {'live': {'middle'}, 'middle': {'epic'}}
+    assert annotate([{'id': 'live'}], links)[0]['directive_links'] == [f'label:{label} via epic']
+
+    shared.remove((None, seeds.status, Literal('closed')))
+    with pytest.raises(ValueError, match='completeness UNKNOWN'):
+        read_links(None, proof=proof)
 
 
 def test_legacy_directive_links_require_configured_vocabulary():

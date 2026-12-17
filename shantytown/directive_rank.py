@@ -41,6 +41,12 @@ def link_query(onto, graph=None, *, policy):
     branches = [direct]
     if graph is not None:
         ephemeral = graph + '#seeds-ephemeral'
+        # Closed evidence leaves accumulate indefinitely. A closed intermediate
+        # can still connect live work in either graph to a directive epic.
+        has_children = " || ".join(
+            f"EXISTS {{ GRAPH {_iri(source)} {{ ?descendant <https://schema.org/isPartOf> ?child }} }}"
+            for source in (graph, ephemeral)
+        )
         for current in (graph, ephemeral):
             shadow = (f"FILTER NOT EXISTS {{ GRAPH {_iri(ephemeral)} {{ ?t a <https://schema.org/Action> }} }} "
                       if current == graph else '')
@@ -49,6 +55,8 @@ def link_query(onto, graph=None, *, policy):
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://seeds.local/ontology/issueType> "epic" }} '
                             + shadow + 'BIND("epic" AS ?d) }')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?child <https://schema.org/isPartOf> ?t }} '
+                            + f'FILTER(NOT EXISTS {{ GRAPH {_iri(current)} {{ ?child <https://seeds.local/ontology/status> "closed" }} }} '
+                            + f'|| {has_children}) '
                             + shadow.replace('?t ', '?child ')
                             + 'BIND(CONCAT("parent:", STR(?child)) AS ?d) }')
     return ("SELECT DISTINCT (STR(?d) AS ?directive) (STR(?t) AS ?target) ?kind WHERE { "
