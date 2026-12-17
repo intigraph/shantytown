@@ -131,6 +131,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_BR_BIN` | the `br` executable used by the br tracker backend. May be an installed shared-board transport that preserves the `br` CLI contract (including exit status), or a local executable. Declare it with `SHANTY_BACKEND="br"` in `[env]` so every command uses the same board. | `br` |
 | `SHANTY_SD_STORE` | the local seeds store file the `seeds` backend reads (`sd --store`). Name exactly one of this or `SHANTY_SD_QUIPU`; with neither, the backend REFUSES rather than let `sd` fall back to a default local store and report an empty board. | unset |
 | `SHANTY_SD_QUIPU` | the quipu server URL holding the seeds board (`sd --quipu`). | unset |
+| `SHANTY_SERIAL_AUTO_ENQUEUE` | Set to `1` to rank and enqueue one waiting Quipu approval per PR event drain. See [serial landing](serial-landing.md). | off |
 | `SHANTY_SERIAL_METRICS_URL` | Existing metrics server for Quipu serial auto-arm admission. Missing coordinates hold admission; see [serial landing](serial-landing.md). | unset |
 | `SHANTY_SERIAL_HOLD_FILE` | Existing operator hold file for Quipu serial admission. Missing declaration holds admission; an existing file refuses it. | unset |
 | `SHANTY_SD_PREFIX` | REQUIRED for the seeds backend: the id prefix the seeds store must report (`sd where`). Unset or a mismatch refuses. | none (required) |

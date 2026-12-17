@@ -299,3 +299,106 @@ def test_direct_process_parser_is_bounded_and_unambiguous(monkeypatch, body, exp
             serial._http_json('http://service.example/metrics')
     else:
         assert serial._http_json('http://service.example/metrics')['process_start_time_seconds'] == expected
+
+
+class RankedForge(QuipuForge):
+    def __init__(self):
+        super().__init__()
+        self.info.update(mergeable_state="clean")
+        self.info["head"]["ref"] = "feature"
+        self.issue_comments = [dict(body="APPROVE at head " + HEAD,
+                                    author_association="MEMBER", created_at="2026-01-01T00:00:00Z")]
+        self.after = "queue"
+        self.events = []
+        self.bucket = "pass"
+
+    def gh(self, path):
+        if path.endswith("/events?per_page=100"):
+            return self.events
+        if path.endswith("/files?per_page=100"):
+            return self.changed
+        return super().gh(path)
+
+    def run(self, argv, **kw):
+        if argv[1:3] == ["pr", "checks"]:
+            assert "--required" in argv
+            return CompletedProcess(argv, 0, json.dumps([dict(bucket=self.bucket)]), "")
+        return super().run(argv, **kw)
+
+    def inspect(self, row, base):
+        return serial.candidate(row, base, gh=self.gh, run=self.run,
+                                priority=lambda _: 1, verdict=lambda *_: {})
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("clear", "enqueued"), ("hold", "operator hold"), ("request", "REQUEST CHANGES"),
+    ("new", "head changed"), ("dirty", "not CLEAN"), ("release", "release PR"),
+    ("rename", ".github"), ("pending", "checks not green"), ("dequeued", "dequeued"),
+    ("busy", "queued"), ("unknown", "UNKNOWN"), ("late", "operator hold"),
+])
+def test_ranked_pass_uses_shared_exact_head_arm(tmp_path, monkeypatch, fault, reason):
+    monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
+    forge = RankedForge()
+    proof = snapshot()
+    logs = []
+
+    def arm(row, selected=None):
+        return auto.arm(REPO, row["pr"], row["head"], root=tmp_path, gh=forge.gh, run=forge.run,
+                        verdict={"approved": True}, serial_read=lambda _: proof,
+                        serial_selected=selected)
+
+    assert arm(dict(pr=7, head=HEAD))[0] == "approved-waiting"
+    assert not forge.calls
+    if fault == "hold":
+        forge.info["labels"] = [{"name": "hold"}]
+    if fault == "request":
+        forge.issue_comments.append(dict(body="REQUEST CHANGES at head " + HEAD,
+                                         author_association="MEMBER", created_at="2026-01-02T00:00:00Z"))
+    if fault == "new":
+        forge.info["head"]["sha"] = "d" * 40
+    if fault == "dirty":
+        forge.info["mergeable_state"] = "dirty"
+    if fault == "release":
+        forge.info["head"]["ref"] = "release-please--main"
+    if fault == "rename":
+        forge.changed[0].update(status="renamed", previous_filename=".github/config")
+    if fault == "pending":
+        forge.bucket = "pending"
+    if fault == "dequeued":
+        forge.events.append(dict(event="removed_from_merge_queue", commit_id=HEAD))
+    if fault == "busy":
+        proof["queued"] = [dict(pr=7, head=HEAD)]
+    if fault == "unknown":
+        proof = None
+
+    def inspect(row, base):
+        key = forge.inspect(row, base)
+        if fault == "late":
+            forge.info["labels"] = [{"name": "hold"}]
+        return key
+
+    for _ in range(2):
+        serial.drain(tmp_path, machine=lambda _: proof, inspect=inspect, arm=arm, log=logs.append)
+    assert any(f"#{7}@{HEAD}" in line and reason in line for line in logs), logs
+    assert len(forge.calls) == int(fault == "clear")
+    if forge.calls:
+        assert forge.calls[0][-2:] == ["--match-head-commit", HEAD]
+
+
+@pytest.mark.parametrize("second,expected", [((0, 3), 8), ((1, 1), 8), ((1, 2), 7), (None, None)])
+def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, second, expected):
+    monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
+    calls = []
+    for pr in (8, 7):
+        serial.admit(tmp_path, REPO, pr, HEAD, read=None, perform=lambda: pytest.fail("early arm"))
+
+    def inspect(row, base):
+        if row["pr"] == 7:
+            return 1, 2, 7
+        if second is None:
+            raise TimeoutError()
+        return *second, 8
+
+    serial.drain(tmp_path, machine=lambda _: snapshot(), inspect=inspect,
+                 arm=lambda row, _: calls.append(row["pr"]) or ("enqueued", "ok"))
+    assert calls == ([] if expected is None else [expected])

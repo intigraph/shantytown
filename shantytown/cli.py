@@ -4966,7 +4966,7 @@ def _spawn_veto(a, repo, pr, node_id, head, *, gh, quipu=None):
 
 
 def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=None,
-                      quipu=None, review_job=None, serial_read=None):
+                      quipu=None, review_job=None, serial_read=None, serial_selected=None):
     from . import pr_auto_merge
     import subprocess
     if why := _spawn_arming_job_refusal(a, review_job):
@@ -5031,7 +5031,8 @@ def _spawn_auto_merge(a, repo, pr, head, *, gh=None, run=None, review_reader=Non
     state, receipt = pr_auto_merge.arm(repo, pr, head, gh=gh, review_mode=mode, verdict=verdict,
                               run=run or subprocess.run, dry_run=getattr(a, "dry_run", False),
                               release_bots=cfg.ephemeral.release_bots, root=a.root,
-                              serial_read=serial_read, queue_policy=cfg.ephemeral,
+                              serial_read=serial_read, serial_selected=serial_selected,
+                              queue_policy=None if serial_selected else cfg.ephemeral,
                               priority=priority,
                               veto=_spawn_veto(a, repo, pr, info.get("node_id") or "", head,
                                                gh=gh, quipu=quipu))
@@ -7115,6 +7116,46 @@ def _spawn_drain_events(a) -> int:
             active.reset(token)
 
 
+def _drain_serial(a):
+    from . import ephemeral as eph, serial_landing as serial
+    from .work_item import exact
+    import subprocess
+
+    if a.dry_run or not serial.automatic():
+        return
+    repo = serial.REPO
+
+    def priority(pr):
+        item = _drain_event_job_item(a.root, dict(repo=repo, pr=pr, forge="github"))
+        if not item:
+            raise ValueError("serial item UNKNOWN")
+        return exact(_tracker(a), item).priority
+
+    def verdict(pr, node_id, head):
+        if not _spawn_verdict_policy(a)[0].verdict_graph:
+            return {}
+        proof = _spawn_verdict_approval(a, repo, pr, node_id, head)
+        if proof is None:
+            raise ValueError("signed verdict UNKNOWN")
+        return proof
+
+    def arm(row, selected):
+        cfg, error = config.load_or_default(Path(a.root))
+        if error:
+            raise eph.Refused("auto-merge configuration unproved")
+        registry = FilesRegistry(Path(a.root) / "crew")
+        verified = cfg.ephemeral.require_verified_identity
+        eph.authority(_spawn_actor(require_verified=verified), lambda name: registry.get(name).role,
+                      require_verified=verified, admit=eph.JOB_MANAGERS)
+        return _spawn_auto_merge(a, repo, row["pr"], row["head"], serial_selected=selected)
+
+    serial.drain(a.root, arm=arm,
+                 machine=lambda witness: serial.machine_read(gh=_gh_json, run=subprocess.run,
+                                                             witness=witness),
+                 inspect=lambda row, base: serial.candidate(row, base, gh=_gh_json,
+                     run=subprocess.run, verdict=verdict, priority=priority))
+
+
 def _drain_events(a, discovery=None) -> int:
     """`st agent spawn --drain-events <jsonl>` (aegis-za4f.21): chaski's
     pr-lifecycle emitter writes one line per PR step needed; each unseen
@@ -7542,6 +7583,7 @@ def _drain_events(a, discovery=None) -> int:
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
                 _drain_event_pending(a, pe, ev, label, refused, counts, why)
+        _drain_serial(a)
         if notify and not _drain_ci_red_notices(a, None):
             rc = CANNOT_TELL
     verb = "would admit" if a.dry_run else "admitted"

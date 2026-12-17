@@ -5,6 +5,7 @@ or a PR body never supplies serving, watch or rank evidence. Missing proof waits
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -126,7 +127,11 @@ def _locked(root, *, write=True):
         yield path
 
 
-def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None):
+def automatic():
+    return os.environ.get("SHANTY_SERIAL_AUTO_ENQUEUE") == "1"
+
+
+def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None, selected=None):
     """Hold one cross-process reservation before any remote auto-arm.
 
     A lost effect reply retains custody. Only a trusted fresh snapshot proving
@@ -141,7 +146,21 @@ def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None):
         return "approved-waiting", "approved-waiting: serial landing deployment root UNKNOWN"
     with _locked(root, write=not dry_run) as path:
         state = _read(path)
-        if state["waiting"].get(str(pr), {}).get("head") == head:
+        retained = state["waiting"].get(str(pr), {}).get("head") == head
+        reserved = state["reservation"]
+        if reserved and (reserved["pr"], reserved["head"]) == (pr, head):
+            return "approved-waiting", "approved-waiting: already reserved, no retry"
+        if selected is not None:
+            if not automatic() or not retained:
+                return "approved-waiting", "approved-waiting: selection expired"
+        elif automatic():
+            if not dry_run and not retained:
+                if len(state["waiting"]) >= 100 and str(pr) not in state["waiting"]:
+                    raise ValueError("serial waiting capacity reached")
+                state["waiting"][str(pr)] = dict(pr=pr, head=head)
+                _save(path, state)
+            return "approved-waiting", "approved-waiting: pending ranked serial pass"
+        elif retained:
             return "approved-waiting", "approved-waiting: retained head requires manual operator go"
         state["waiting"][str(pr)] = {"pr": pr, "head": head}
         try:
@@ -168,6 +187,8 @@ def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None):
                 why = "another Quipu landing retains its reservation"
             else:
                 state["reservation"] = None
+        if selected is not None and not why:
+            why = decision(repo, None, None, snapshot) or selected(snapshot["merge_sha"])
         if why:
             if not dry_run:
                 _save(path, state)
@@ -332,3 +353,135 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
                 stable=stable, witness=witness, hold=held,
                 previous=dict(pr=merged_pr.get('number'), head=(merged_pr.get('head') or {}).get('sha'),
                               state='merged', merge_sha=merge))
+
+
+def candidate(row, base, *, gh, run, verdict, priority):
+    """Return a sort key or a known exclusion. Unreadable evidence aborts ranking."""
+    from . import ephemeral as eph
+    from .release_author import release_branch
+
+    pr, head = row["pr"], row["head"]
+    path = f"repos/{REPO}/pulls/{pr}"
+    info = gh(path)
+    if info["number"] != pr or not SHA.fullmatch(info["head"]["sha"]):
+        raise ValueError("PR identity UNKNOWN")
+    if info["head"]["sha"] != head:
+        return "head changed after approval"
+    if info["state"] != "open" or info["draft"] is not False:
+        return "closed or draft"
+    if info["base"]["ref"] != "main" or info["base"]["sha"] != base:
+        raise ValueError("base changed")
+    if release_branch(info):
+        return "release PR"
+    if {label["name"].casefold() for label in info["labels"]} & {"hold", "do-not-merge"}:
+        return "operator hold"
+    if info["auto_merge"] is not None:
+        return "already armed"
+    if info["mergeable_state"] in (None, "unknown"):
+        raise ValueError("merge state UNKNOWN")
+    if info["mergeable_state"] != "clean":
+        return "merge state not CLEAN"
+    files = gh(path + "/files?per_page=100")
+    if not isinstance(files, list) or not 0 < len(files) == info["changed_files"] < 100:
+        raise ValueError("file coverage UNKNOWN")
+    for file in files:
+        names = [file["filename"]]
+        if file["status"] == "renamed" or "previous_filename" in file:
+            names.append(file["previous_filename"])
+        if any(name.casefold().startswith(".github/") for name in names):
+            return ".github requires attended landing"
+    events = gh(f"repos/{REPO}/issues/{pr}/events?per_page=100")
+    if not isinstance(events, list) or len(events) >= 100:
+        raise ValueError("queue history UNKNOWN")
+    if any(e["event"] == "removed_from_merge_queue" and e.get("commit_id") in (None, head)
+           for e in events):
+        return "dequeued head requires manual go"
+    reviews = gh(path + "/reviews?per_page=100")
+    if not isinstance(reviews, list) or len(reviews) >= 100:
+        raise ValueError("reviews UNKNOWN")
+    signed = verdict(pr, info["node_id"], head)
+    comments = eph.pr_comments(gh, REPO, pr)
+    rows = eph.review_verdicts(reviews, comments, signed)
+    for entry in rows:
+        stamp = datetime.fromisoformat(entry["at"])
+        if stamp.tzinfo is None:
+            raise ValueError("approval time UNKNOWN")
+        entry["at"] = stamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    if signed.get("blocking") or eph.outstanding_change_request(head, rows):
+        return "outstanding REQUEST CHANGES"
+    agents = [v for v in rows if not v["source"].startswith("review by ")]
+    if not agents:
+        return "no ephemeral approval"
+    latest = max(v["at"] for v in agents)
+    if any(v["at"] == latest and (v["head"] != head or v["verdict"] != "approve")
+           for v in agents):
+        return "latest ephemeral verdict is not APPROVE at current head"
+    checks = run(["gh", "pr", "checks", str(pr), "--repo", REPO, "--required", "--json", "bucket"],
+                 capture_output=True, text=True, timeout=60)
+    buckets = json.loads(checks.stdout)
+    if not isinstance(buckets, list) or not buckets:
+        raise ValueError("required checks UNKNOWN")
+    if any(check["bucket"] != "pass" for check in buckets):
+        return "required checks not green"
+    if checks.returncode:
+        raise ValueError("required checks UNKNOWN")
+    rank = priority(pr)
+    if type(rank) is not int or rank < 0:
+        raise ValueError("item priority UNKNOWN")
+    return rank, latest, pr
+
+
+def drain(root, *, machine, inspect, arm, log=print):
+    """Rank retained approvals once. Admission rechecks under the serial lock."""
+    if not automatic():
+        return
+    rows = []
+
+    def report(row, reason):
+        log(f"serial-landing {REPO}#{row['pr']}@{row['head']} {reason}")
+
+    try:
+        with _locked(root) as path:
+            state = _read(path)
+            rows = list(state["waiting"].values())
+            if not rows:
+                return
+            proof = machine(state["serving"])
+            why = decision(REPO, None, None, proof)
+            if isinstance(proof, dict) and proof.get("witness"):
+                state["serving"] = proof["witness"]
+                _save(path, state)
+            if why:
+                for row in rows:
+                    report(row, "skipped: " + why)
+                return
+        ranked = []
+        for row in rows:
+            key = inspect(row, proof["merge_sha"])
+            if isinstance(key, str):
+                report(row, "skipped: " + key)
+            else:
+                ranked.append((key, row))
+        if not ranked:
+            return
+        ranked.sort()
+        key, winner = ranked[0]
+        for _, row in ranked[1:]:
+            report(row, "skipped: lower in serial order")
+
+        def selected(base):
+            fresh = inspect(winner, base)
+            if isinstance(fresh, str):
+                return fresh
+            if fresh != key or base != proof["merge_sha"]:
+                return "selection changed"
+
+        rows = [winner]
+        outcome, line = arm(winner, selected)
+        report(winner, outcome if outcome in {"merged", "enqueued", "auto-merge"}
+               else "skipped: " + line)
+    except Exception as exc:
+        if not rows:
+            log(f"serial-landing state UNKNOWN ({type(exc).__name__})")
+        for row in rows:
+            report(row, f"skipped: UNKNOWN ({type(exc).__name__})")
