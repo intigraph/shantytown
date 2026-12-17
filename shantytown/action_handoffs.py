@@ -111,7 +111,9 @@ class Handoffs:
                     data['idle'].pop(card.name, None)
                     if state is not None:
                         continue
-                since = data['idle'].setdefault(card.name, now) if state else now
+                    since = now
+                else:
+                    since = data['idle'].setdefault(card.name, now)
                 for item in active:
                     if item.get('assignee') != card.name or item.get('status') != 'in_progress':
                         continue
@@ -178,7 +180,6 @@ class Handoffs:
                 write_json_atomic(self.path, data)
                 rows.append((recipient, notice['body']))
         return rows
-
 
     def current_messages(self, messages):
         """Show the latest digest without changing the transport receipt."""
@@ -309,9 +310,10 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
 
     def unread(recipient, message):
         # A named-receipt read: listing an undrained inbox is what timed out.
-        reader = getattr(mailbox(), 'unread_selected', None)
-        found = reader(recipient, [message]) if callable(reader) else mailbox().unread(recipient)
-        return any(m.id == message for m in found)
+        receipt = mailbox().get_message(recipient, message)
+        if receipt is None or receipt.id != message or receipt.to != recipient:
+            return None
+        return not receipt.read
 
     return Handoffs(root).sweep(agents, agent_states(agents, panes, runtime),
                                 active, ephemeral.live(root), deliver, unread=unread, retire=retire)
