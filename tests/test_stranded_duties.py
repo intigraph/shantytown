@@ -455,6 +455,9 @@ def test_failed_item_projection_stays_unknown_while_independent_duty_recovers(se
     text = item_metrics(world.root, now=1800)
     assert 'item_census_complete 0' in text and 'shantytown_orphaned_work{' not in text
     assert 'shantytown_orphaned_duties{kind="merge-queue"} 0' in metrics(world.root, now=1800)
+    # The crash is named, not left looking like record() found a gap.
+    orphans = json.loads((world.root / 'stranded-work/orphans.json').read_text())
+    assert orphans['incomplete'] == dict(kind='sweep-failed', error='ValueError')
 
 
 def test_stopping_administrator_cannot_repair_to_the_same_stopping_holder(setup, monkeypatch):
