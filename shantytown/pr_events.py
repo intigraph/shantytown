@@ -444,6 +444,37 @@ def ledger_path(root) -> Path:
     return ledger_dir(root) / LEDGER
 
 
+CI_REASONS = ("ci-red", "ci-green", "green-and-approved")
+
+
+def recent_ci_events(root):
+    """Index recent Chaski observations for haul. Older waits use the forge reader."""
+    from .deferrals import parse_stamp
+    try:
+        stream = ledger_path(root).open("rb")
+    except FileNotFoundError:
+        return {}
+    latest = {}
+    with stream:
+        # Stop latency must not grow with the lifetime of the append-only ledger.
+        size = stream.seek(0, 2)
+        start = max(0, size - 1024 * 1024)
+        stream.seek(start)
+        lines = stream.read(size - start).splitlines()
+    for line in lines[1 if start else 0:]:
+        record = json.loads(line)
+        if (record.get("reason") not in CI_REASONS or not record.get("item")
+                or record.get("outcome") in ("superseded", "expired", "arm-unverified")):
+            continue
+        when = parse_stamp(record.get("observed_at"))
+        if when is None:
+            continue
+        target = f"{record.get('forge', 'github')}/{record['repo']}@{record['head']}"
+        key = (record["item"], target)
+        latest[key] = max(when, latest.get(key, when))
+    return latest
+
+
 def _ledger(root) -> list[dict]:
     try:
         text = ledger_path(root).read_text()
@@ -855,6 +886,9 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
            "outcome": outcome, "at": now}
     if ev.get("forge"):
         rec["forge"] = ev["forge"]
+    # Job type alone cannot distinguish CI failure from requested changes.
+    if ev.get("reason") in CI_REASONS:
+        rec.update(reason=ev["reason"], observed_at=ev.get("observed_at"))
     if is_main_red(ev):
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):

@@ -849,3 +849,178 @@ def test_legacy_or_unreadable_marker_revision_allows_resume(tmp_path, old_revisi
     marker.write_text(json.dumps(dict(anchor="test-1", revision=old_revision,
                                       at=1000, prompts=10)))
     assert stop_event._allow_haul_resume(tmp_path, "billy", "test-1", now=1001, revision=1)
+
+
+def test_live_job_holds_stop_until_teardown(tmp_path, monkeypatch, capsys):
+    from shantytown import ephemeral, feed_check
+    item = dict(id="work", assignee="billy", status="in_progress")
+    job = dict(name="eph-task-123456", item="work", job="task", state="live")
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    common = dict(reg=_Reg([codex]), in_progress=[item])
+    ephemeral.write(tmp_path, job)
+    assert ephemeral.task_holders(tmp_path, "work")
+    messages = []
+    assert feed_check.hauls([], [item], root=tmp_path, log=messages.append) == {}
+    assert any("work" in m and "live job" in m for m in messages)
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    ephemeral.write(tmp_path, dict(job, state="done"))
+    assert "work" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
+
+
+def test_unreadable_job_record_without_item_is_counted_and_others_proceed(tmp_path, capsys):
+    from shantytown import ephemeral, feed_check
+    ephemeral.ledger_dir(tmp_path).mkdir()
+    (ephemeral.ledger_dir(tmp_path) / "eph-task-123456.json").write_text("{")
+    assert feed_check.hauls(READY, root=tmp_path) == {"billy": [READY[0]["id"]]}
+    assert "eph-task-123456.json unreadable" in capsys.readouterr().err
+    assert "st_haul_ledger_unreadable_total 1" in feed_check.haul_metrics(tmp_path)
+    feed_check.hauls(READY, root=tmp_path)
+    assert "st_haul_ledger_unreadable_total 2" in feed_check.haul_metrics(tmp_path)
+
+
+def test_unknown_state_job_holds_only_the_item_it_names(tmp_path, capsys):
+    from shantytown import ephemeral, feed_check
+    ephemeral.write(tmp_path, dict(name="eph-task-123456", item="work", job="task",
+                                   state="exploded"))
+    rows = [dict(id="work", assignee="billy"), dict(id="other", assignee="billy")]
+    assert feed_check.hauls(rows, root=tmp_path) == {"billy": ["other"]}
+    assert "haul: work live job UNKNOWN" in capsys.readouterr().err
+    assert "st_haul_ledger_unreadable_total 0" in feed_check.haul_metrics(tmp_path)
+
+
+def test_unlistable_ledger_holds_every_item(tmp_path, monkeypatch, capsys):
+    from shantytown import ephemeral, feed_check
+    def denied(root):
+        raise PermissionError
+    monkeypatch.setattr(ephemeral, "haul_holds", denied)
+    assert feed_check.hauls(READY, root=tmp_path) == {}
+    assert f"{READY[0]['id']} live job UNKNOWN (PermissionError)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("job", ["review", "merge", "triage"])
+def test_live_job_of_any_kind_holds_the_item(tmp_path, job):
+    from shantytown import ephemeral, feed_check
+    ephemeral.write(tmp_path, dict(name=f"eph-{job}-123456", item="work", job=job,
+                                   state="live"))
+    messages = []
+    assert feed_check.hauls([dict(id="work", assignee="billy")], root=tmp_path,
+                            log=messages.append) == {}
+    assert any(f"live job eph-{job}-123456" in m for m in messages)
+
+
+@pytest.mark.parametrize("state", ["queued", "claimed"])
+def test_task_ticket_holds_the_item_like_the_spawn_guard(tmp_path, state):
+    from shantytown import ephemeral, feed_check
+    ticket = ephemeral.ticket_for(ephemeral.Request(job="task", item="work"),
+                                  harness="codex", priority=None, requester=None,
+                                  now=1.0, token=lambda: "a" * 12)
+    ticket["state"] = state
+    ephemeral.enqueue(tmp_path, ticket)
+    assert ephemeral.task_holders(tmp_path, "work")
+    messages = []
+    rows = [dict(id="work", assignee="billy"), dict(id="other", assignee="billy")]
+    assert feed_check.hauls(rows, root=tmp_path, log=messages.append) == {"billy": ["other"]}
+    assert any("queued task ticket q-" + "a" * 12 in m for m in messages)
+
+
+def test_one_stop_reads_the_ledger_and_judges_each_item_once(tmp_path, monkeypatch):
+    from shantytown import ephemeral, feed_check, quiet_waits
+    reads, judged = [], []
+    real_holds, real_ready = ephemeral.haul_holds, quiet_waits.ready
+    monkeypatch.setattr(ephemeral, "haul_holds",
+                        lambda root: reads.append(root) or real_holds(root))
+    def ready(rows, **kwargs):
+        judged.extend(row["id"] for row in rows)
+        return real_ready(rows, **kwargs)
+    monkeypatch.setattr(quiet_waits, "ready", ready)
+    ephemeral.write(tmp_path, dict(name="eph-task-123456", item="held", job="task",
+                                   state="live"))
+    messages = []
+    available = feed_check.haul_filter(tmp_path, messages.append)
+    a, b, held = (dict(id=i, assignee="billy") for i in ("a", "b", "held"))
+    assert available([held, a]) == [a]
+    assert available([a, b, held]) == [a, b]
+    assert available([b]) == [b]
+    assert reads == [tmp_path] and judged == ["a", "b"]
+    assert len([m for m in messages if "held" in m]) == 1
+
+
+@pytest.mark.parametrize("prior_green", [False, True])
+def test_ci_event_resumes_once_then_backs_off(tmp_path, monkeypatch, capsys, prior_green):
+    from shantytown import quiet_waits, deferrals, pr_events
+    from test_resume_forge_events import fake_ci
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    item = dict(id="work", assignee="billy", status="in_progress", revision=1,
+                notes="resume_when: ci-terminal:github/example/project@" + "a" * 40)
+    common = dict(reg=_Reg([codex]), in_progress=[item])
+    if prior_green:
+        # Without updated_at, the ledger cannot distinguish a rerun on this head.
+        event = dict(item="work", repo="example/project", pr=7, forge="github",
+                     head="a" * 40, job="merge", reason="green-and-approved",
+                     observed_at="2024-01-02T00:00:00Z")
+        event["event_id"] = pr_events.event_id(event["repo"], 7, event["head"], event["job"])
+        pr_events.settle(tmp_path, pr_events.parse(json.dumps(event)), "admitted", 1)
+    reader = fake_ci(run_status="queued", conclusion=None)
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda rows, now, root:
+        deferrals.evaluate(rows, now, root=root, forge_reader=reader))
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    reader = fake_ci(run_status="completed", conclusion="failure")
+    assert "HAUL RESUME" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+
+
+def test_ready_ci_wait_skips_to_sibling_and_expires(tmp_path, monkeypatch, capsys):
+    from shantytown import quiet_waits, feed_check
+    item = dict(id="waiting", assignee="billy", status="open",
+                notes="resume_when: ci-terminal:github/example/project@" + "a" * 40,
+                defer_until="2099-01-01T00:00:00Z")
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [])
+    claims = []
+    _haul_at(monkeypatch, capsys, tmp_path, ready=[item, *READY], claims=claims)
+    assert claims == [READY[0]["id"]]
+    def failed(*args, **kwargs):
+        raise OSError
+    monkeypatch.setattr(quiet_waits, "evaluate", failed)
+    assert feed_check.hauls([item], root=tmp_path) == {}
+    message = capsys.readouterr().err
+    assert "waiting" in message and "UNKNOWN" in message
+    item["defer_until"] = "2000-01-01T00:00:00Z"
+    assert feed_check.hauls([item], root=tmp_path) == {"billy": ["waiting"]}
+
+
+def test_chaski_wakes_only_matching_wait_once(tmp_path, monkeypatch, capsys):
+    from shantytown import pr_events, quiet_waits
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    item = dict(id="work", assignee="billy", status="in_progress", revision=1,
+                updated_at="2024-01-01T00:00:00Z",
+                notes="resume_when: ci-terminal:forgejo/example/project@" + "a" * 40)
+    common = dict(reg=_Reg([codex]), in_progress=[item])
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [])
+    def send(**changes):
+        event = dict(item="work", repo="example/project", pr=7, forge="forgejo",
+                     head="a" * 40, job="merge", reason="ci-green",
+                     observed_at="2024-01-02T00:00:00Z")
+        event.update(changes)
+        event["event_id"] = pr_events.event_id(event["repo"], 7, event["head"], event["job"])
+        pr_events.settle(tmp_path, pr_events.parse(json.dumps(event)), "admitted", 1)
+
+    send(head="b" * 40)
+    send(item="other")
+    send(observed_at="2023-12-31T00:00:00Z")
+    send(observed_at=item["updated_at"])  # A prior run can finish in the same second.
+    send(job="task", reason="changes-requested")
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    send()
+    assert "HAUL RESUME" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+
+
+def test_corrupt_ci_ledger_retains_wait(tmp_path, capsys):
+    from shantytown import feed_check, pr_events
+    ledger = pr_events.ledger_path(tmp_path)
+    ledger.parent.mkdir()
+    ledger.write_text("{")
+    item = dict(id="work", assignee="billy", status="open",
+                notes="resume_when: ci-terminal:forgejo/example/project@" + "a" * 40)
+    assert feed_check.hauls([item], root=tmp_path) == {}
+    assert "work: CI event ledger UNKNOWN" in capsys.readouterr().err

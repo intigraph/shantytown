@@ -440,7 +440,90 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
     return out
 
 
-def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
+HAUL_METRICS = "haul.json"
+
+
+def _count_unreadable(root, files, log) -> None:
+    """st_haul_ledger_unreadable_total: a bad record no longer stops the fleet,
+    so the only trace left of it must be visible somewhere other than stderr."""
+    from . import ephemeral
+    from .files import write_json_atomic
+    path = ephemeral.ledger_dir(root) / HAUL_METRICS
+    try:
+        with ephemeral.lock(root):
+            try:
+                state = json.loads(path.read_text())
+            except FileNotFoundError:
+                state = {}
+            state["unreadable_total"] = int(state.get("unreadable_total", 0)) + len(files)
+            write_json_atomic(path, state)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log(f"haul: unreadable-ledger metric UNKNOWN ({type(exc).__name__})")
+
+
+def haul_metrics(root) -> str:
+    from . import ephemeral
+    try:
+        state = json.loads((ephemeral.ledger_dir(root) / HAUL_METRICS).read_text())
+        total = int(state.get("unreadable_total", 0))
+    except FileNotFoundError:
+        total = 0
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "# haul ledger metrics UNKNOWN\n"
+    return ("# TYPE st_haul_ledger_unreadable_total counter\n"
+            f"st_haul_ledger_unreadable_total {total}\n")
+
+
+def haul_filter(root, log):
+    """One stop's haul exclusions: the ledger is read once and each item is
+    judged once, however many candidate lists the stop asks about. A stop
+    once repeated every ledger and forge read, and every log line, three times."""
+    from . import ephemeral, quiet_waits
+    holds = None
+    decided: dict[str, bool] = {}
+
+    def available(rows):
+        nonlocal holds
+        rows = list(rows)
+        if root is not None and holds is None:
+            try:
+                held, unknown, unreadable = ephemeral.haul_holds(root)
+            except OSError as exc:
+                held, unknown, unreadable = None, {}, []
+                reason = f"live job UNKNOWN ({type(exc).__name__})"
+            for name in unreadable:
+                log(f"haul: job record {name} unreadable; no item to hold, others proceed")
+            if unreadable:
+                _count_unreadable(root, unreadable, log)
+            holds = ({item: f"live job UNKNOWN ({why})" for item, why in unknown.items()}
+                     | {item: "held by " + ", ".join(on) for item, on in held.items()}
+                     if held is not None else reason)
+        fresh = []
+        for row in rows:
+            identifier = row.get("id")
+            if identifier in decided:
+                continue
+            why = holds if isinstance(holds, str) else (holds or {}).get(identifier)
+            if why:
+                log(f"haul: {identifier} {why}")
+                decided[identifier] = False
+            else:
+                fresh.append(row)
+        if fresh:
+            served = {row.get("id") for row in quiet_waits.ready(fresh, root=root, log=log)}
+            for row in fresh:
+                decided[row.get("id")] = row.get("id") in served
+        return [row for row in rows if decided.get(row.get("id"))]
+
+    return available
+
+
+def haul_candidates(rows, *, root, log):
+    """Items in `rows` that nothing holds: no live job, no queued task, no pending CI wake."""
+    return haul_filter(root, log)(rows)
+
+
+def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str, list[str]]:
     """worker name -> the READY beads already assigned to them: each worker's
     own queue (the HAUL, in tracker-native terms — aegis-wjgt).
 
@@ -470,7 +553,12 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
     someone owns it would hide that; the fix is resetting the status to `open`.
     """
     out: dict[str, list[str]] = {}
-    for b in list(in_progress_beads) + list(ready_beads):
+    rows = list(in_progress_beads) + list(ready_beads)
+    # Occupancy-only callers have no deployment root and need no event I/O.
+    if root is not None:
+        rows = haul_candidates([b for b in rows if b.get("assignee")], root=root,
+                               log=log or (lambda msg: print(msg, file=sys.stderr)))
+    for b in rows:
         assignee = b.get("assignee")
         # A message is not a queue; NEITHER is a decision-gated bead. A worker
         # whose only ready item is a decision-needed bead has NO real queue, so

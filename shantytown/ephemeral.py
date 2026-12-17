@@ -388,6 +388,54 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     return held
 
 
+def _listed(directory: Path, pattern: str) -> list[Path]:
+    # glob turns a permission failure into an empty listing, which would serve
+    # every held item; only a missing directory really means "none".
+    try:
+        return sorted(p for p in directory.iterdir() if p.match(pattern))
+    except FileNotFoundError:
+        return []
+
+
+def haul_holds(root) -> tuple[dict, dict, list[str]]:
+    """What holds an item out of haul delivery: (holds, unknown, unreadable).
+
+    `holds` maps an item to the live jobs (any kind) and queued or claimed
+    task tickets on it: the union of what a worker is already doing and the
+    spawn guard's task_holders. `unknown` maps an item to why one of its
+    records could not be judged. `unreadable` names files from which not even
+    an item could be read. Per record, not per batch: one corrupt file once
+    stopped haul delivery for every worker. Raises OSError only when a
+    directory cannot be listed, since then nothing at all is known."""
+    holds: dict[str, list[str]] = {}
+    unknown: dict[str, str] = {}
+    unreadable: list[str] = []
+    sources = ((ledger_dir(root), f"{PREFIX}*.json", (LAUNCHING, LIVE, ENDING), (DONE,)),
+               (queue_dir(root), f"{TICKET_PREFIX}*.json", (QUEUED, CLAIMED), ()))
+    for directory, pattern, holding, idle in sources:
+        ticket = directory == queue_dir(root)
+        for p in _listed(directory, pattern):
+            try:
+                rec = json.loads(p.read_text())
+            except FileNotFoundError:
+                continue  # torn down or settled between listing and reading
+            except (OSError, ValueError):
+                unreadable.append(p.name)
+                continue
+            item = rec.get("item") if isinstance(rec, dict) else None
+            if not isinstance(item, str) or not item:
+                if not isinstance(rec, dict) or rec.get("state") not in idle + holding:
+                    unreadable.append(p.name)
+                continue  # an itemless job (a sweep, a dream) holds nothing
+            state = rec.get("state")
+            if state not in holding + idle:
+                unknown[item] = f"{p.name} state {state!r} UNKNOWN"
+            elif state in holding and (not ticket or source_job(rec)):
+                label = f"queued task ticket {rec.get('id')}" if ticket else f"live job {rec.get('name')}"
+                holds.setdefault(item, []).append(f"{label} ({state})")
+    return holds, unknown, unreadable
+
+
 #: How long a blocked task report holds its item against a fresh spawn.
 AFTER_REPORT_WINDOW_S = 2 * 3600
 

@@ -189,7 +189,19 @@ The verdict does not release an item, rewrite priorities, or clear its gate.
 Keep a CI wait `in_progress` and record one exact event in the item's notes:
 `resume_when: ci-terminal:github/example/project@<full commit SHA>` (see the [adapter selectors](migration/provider-neutral-config.md#adapter-identifiers)
 for other forges), or `resume_when: installed:bobbin>=0.1.0`. This is an active
-wait with no defer date. Both the stop hook and the idle-haul sweep suppress
+wait with no defer date. Haul selection also honors an exact CI marker on
+ready work. If a CI marker has a `defer_until` backstop, the wait expires
+at that time. A live ephemeral job of any kind independently holds the item
+through teardown, as does a queued or claimed task ticket for it (the spawn
+guard's source). Haul selection reads the job ledger once per stop and logs
+each hold. A job record with an unknown state holds only the item it names,
+logged as UNKNOWN. A record with no readable item is logged and counted in
+`st_haul_ledger_unreadable_total`, and other items proceed. An unlistable
+ledger or unreadable event observation skips delivery. A Chaski CI event for the same
+item, forge, repository and commit can release the wait directly if it was
+observed strictly after the item's last update. If the timestamps tie,
+the update time is missing or invalid, or no matching event is recorded,
+haul selection checks the exact commit on the forge. Both the stop hook and the idle-haul sweep suppress
 repeat delivery while the event is pending or its observation is UNKNOWN.
 Terminal CI wakes the owner even when it failed or was cancelled; it does not
 approve a merge. An unreadable observation keeps the wait quiet and logs UNKNOWN.

@@ -727,6 +727,9 @@ samples with their original timestamp. A failed ready read clears them.
 The exporter never queries the tracker. Check observation age before
 interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
 attempts by outcome (full, held, unknown, queued, refused or empty).
+`st_haul_ledger_unreadable_total` counts job-ledger and queue records that
+stop-hook haul selection could not read an item from. Such a record holds
+nothing, so a rising count is the only sign that a job may be missing its hold.
 
 The example Prometheus rule in `examples/alerts/ephemeral-pool.yml` fires after
 30 minutes with live jobs more than two below target while recruitment is
