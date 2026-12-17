@@ -438,23 +438,99 @@ def test_published_quechua_declaration_preserves_rdf_kinds_and_wire_body():
     assert body == before
 
 
-def test_conflicting_legacy_and_published_enablement_refuses():
+LEGACY = 'https://legacy.example/quechua/ns#'
+
+
+@pytest.fixture
+def legacy_namespace(monkeypatch):
+    """A deployment whose stored facts still use an earlier namespace spelling
+    declares it in [operator] vocabulary_aliases."""
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, 'current',
+                        lambda root=None: config.OperatorPolicy(vocabulary_aliases=(LEGACY,)))
+
+
+def test_conflicting_legacy_and_published_enablement_refuses(legacy_namespace):
     body = catalogue()
     row = copy.deepcopy(row_for(body, q.QUECHUA + 'enabled'))
-    row.update(p=q.QUECHUA_CANONICAL + 'enabled', o=False)
+    row.update(p=LEGACY + 'enabled', o=False)
     body['rows'].append(row)
     body['count'] = len(body['rows'])
     with pytest.raises(q.JobRefused, match='exactly one'):
         q.decode_catalogue(body)
 
 
-def test_quechua_aliases_match_the_published_crosswalk():
+CROSSWALK = 'docs/vocabulary/quechua-reader-ownership.json'
+
+
+def crosswalk_rows():
+    """The published crosswalk's reader-owned terms, copied verbatim with their
+    old IRIs. It lives under docs/ because it quotes another project's earlier
+    namespace, which no product source may name. A test that rewrote the old
+    IRIs would only check itself against itself."""
     from pathlib import Path
-    from shantytown import seeds_plate
-    rows = json.loads((Path(__file__).parent / 'fixtures/quechua-reader-ownership.json').read_text())
-    actual = {legacy: canonical for canonical, legacy in q._QUECHUA_READ_ALIASES.items()}
-    actual[seeds_plate.BLOCKED_ON[0]] = seeds_plate.BLOCKED_ON[1]
+    return json.loads((Path(__file__).parent.parent / CROSSWALK).read_text())
+
+
+def _split(iri):
+    head, _, term = iri.rpartition('#')
+    return head + '#', term
+
+
+def test_crosswalk_keeps_published_old_and_canonical_iris():
+    rows = crosswalk_rows()
+    assert {_split(row['new'])[1] for row in rows} == {'blockedOn', 'enabled', 'owner', 'sourceKind'}
+    assert all(row['new'] == q.QUECHUA_CANONICAL + _split(row['new'])[1] for row in rows)
+    old_namespaces = {_split(row['old'])[0] for row in rows}
+    # One earlier namespace, distinct from the canonical one, spelling the same terms.
+    assert len(old_namespaces) == 1 and q.QUECHUA_CANONICAL not in old_namespaces
+    assert all(_split(row['old'])[1] == _split(row['new'])[1] for row in rows)
+
+
+def test_configuring_the_published_old_namespace_reads_every_crosswalk_term(monkeypatch):
+    from shantytown import config, operator_policy, seeds_plate
+    rows = crosswalk_rows()
+    old, = {_split(row['old'])[0] for row in rows}
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy(
+        vocabulary_aliases=(old,)))
+    actual = dict(q._read_aliases())
+    canonical, *legacy = seeds_plate.blocked_on()
+    assert canonical == q.QUECHUA_CANONICAL + 'blockedOn'
+    actual.update({iri: canonical for iri in legacy})
     assert actual == {row['old']: row['new'] for row in rows}
+
+
+def test_each_configured_alias_reads_every_crosswalk_term(monkeypatch):
+    from shantytown import config, operator_policy, seeds_plate
+    first, second = 'https://first.example/quechua/ns#', 'https://second.example/vocab/'
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy(
+        vocabulary_aliases=(first, second)))
+    actual = dict(q._read_aliases())
+    canonical, *legacy = seeds_plate.blocked_on()
+    assert canonical == q.QUECHUA_CANONICAL + 'blockedOn'
+    actual.update({iri: canonical for iri in legacy})
+    terms = [_split(row['new'])[1] for row in crosswalk_rows()]
+    expected = {ns + term: q.QUECHUA_CANONICAL + term for ns in (first, second) for term in terms}
+    assert actual == expected
+
+
+def test_no_alias_is_read_without_configuration(monkeypatch):
+    from shantytown import config, operator_policy, seeds_plate
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy())
+    assert q._read_aliases() == {}
+    assert seeds_plate.blocked_on() == (q.QUECHUA_CANONICAL + 'blockedOn',)
+
+
+def test_legacy_spelling_is_read_only_when_configured(legacy_namespace, monkeypatch):
+    body = catalogue()
+    for row in body['rows']:
+        if row['p'].startswith(q.QUECHUA_CANONICAL):
+            row['p'] = LEGACY + row['p'][len(q.QUECHUA_CANONICAL):]
+    assert len(q.decode_catalogue(copy.deepcopy(body))) == len(q.decode_catalogue(catalogue()))
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy())
+    with pytest.raises(q.JobRefused):
+        q.decode_catalogue(body)
 
 
 def one_shot_catalogue():

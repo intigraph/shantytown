@@ -24,7 +24,7 @@ set -uo pipefail
 GUARD="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/pre-push-scrub-guard.sh"
 [ -x "$GUARD" ] || { echo "FAIL: guard not found/executable at $GUARD"; exit 1; }
 
-PUBLIC_URL='https://github.com/scbrown/shantytown.git'
+PUBLIC_URL='https://github.com/example/shantytown.git'
 
 # The internal host is assembled at RUNTIME, per this file's own convention above.
 # It was a LITERAL here until 2026-08-07 and was PUBLIC on origin/main for as long
@@ -52,7 +52,7 @@ PUBLIC_URL='https://github.com/scbrown/shantytown.git'
 # ratchet's GUARD_FILES — would also silence the ratchet for every FUTURE leak here,
 # in the one file most likely to acquire one.
 INTERNAL_HOST="$(printf 'git.%s' 'lan')"
-INTERNAL_URL="ssh://git@${INTERNAL_HOST}/stiwi/shantytown.git"
+INTERNAL_URL="ssh://git@${INTERNAL_HOST}/owner/shantytown.git"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

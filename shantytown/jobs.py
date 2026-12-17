@@ -80,7 +80,7 @@ FILE_DEPRECATION = ("job files under <root>/jobs are DEPRECATED (directive "
 SOURCES = ("bead.created", "bead.closed", "gh.pr.opened", "gh.issue.opened",
            "quipu.tx")
 # Which `match` keys each source understands. A key a source does not read is a
-# REFUSAL at load, not a silently ignored filter: `authr_not = "scbrown"` that
+# REFUSAL at load, not a silently ignored filter: `authr_not = "someone"` that
 # matched every PR would dispatch triage for the owner's own work, forever.
 MATCH_KEYS = {
     "bead.created": {"title", "label", "assignee"},
