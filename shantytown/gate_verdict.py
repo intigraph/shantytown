@@ -671,14 +671,11 @@ SUPERSEDE_ENV = "SHANTY_VERDICT_APPROVAL_SUPERSEDES"
 
 
 def approval_supersedes() -> bool:
-    """SUPERSEDE_ENV from deployment [env] or the environment; on unless
-    explicitly 0/off/false/no."""
-    from .deployment import deployment_default, resolve_root
-    try:
-        root = resolve_root()[0]
-    except (OSError, ValueError):
-        root = None
-    value = (deployment_default(root, SUPERSEDE_ENV) or "").strip().lower()
+    """SUPERSEDE_ENV, on unless explicitly 0/off/false/no. Read from the
+    environment only: every st command already carries deployment [env] into
+    it (deployment.command_environment), and approval() is also called inside
+    sandboxed adapters that must not load or resolve a deployment root."""
+    value = (os.environ.get(SUPERSEDE_ENV) or "").strip().lower()
     return value not in ("0", "off", "false", "no")
 
 

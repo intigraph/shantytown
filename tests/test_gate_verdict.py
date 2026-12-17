@@ -272,9 +272,11 @@ def test_the_deployment_file_switches_supersession_off(monkeypatch, tmp_path):
     root = tmp_path / ".shanty"
     root.mkdir()
     (root / "shantytown.toml").write_text(f'[env]\n{gv.SUPERSEDE_ENV} = "off"\n')
-    monkeypatch.setenv("SHANTY_ROOT", str(root))
     monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
-    assert gv.approval_supersedes() is False
+    from shantytown.deployment import command_environment
+    with command_environment(root):
+        assert gv.approval_supersedes() is False
+    assert gv.approval_supersedes() is True
 
 
 def test_a_veto_recorded_after_or_with_the_newest_approval_still_blocks(q):
