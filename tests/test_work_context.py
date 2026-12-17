@@ -173,7 +173,7 @@ def test_context_vocabulary_aliases(monkeypatch, known, configured, dual):
     old = "https://old.example/quechua/ns#"
     canonical = "https://w3id.org/intigraph/quechua/ns#"
     policy = config.OperatorPolicy(vocabulary_aliases=(old,) if configured else ())
-    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
     graph = Graph()
     for ns in (old, canonical) if dual else (old,):
         for predicate in ("aboutWorkItem", "trackedBy"):

@@ -220,7 +220,7 @@ def test_ready_count_honours_legacy_and_current_blocking_edges(monkeypatch):
     current = "https://w3id.org/intigraph/quechua/ns#blockedOn"
     legacy_namespace = "https://example.test/old#"
     policy = config.OperatorPolicy(vocabulary_aliases=(legacy_namespace,))
-    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
     legacy = legacy_namespace + "blockedOn"
 
     # An open prerequisite can itself be blocked by work in progress.

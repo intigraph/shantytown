@@ -162,7 +162,7 @@ def test_native_technical_blocker_controls_active_haul(native, state, visible, n
     from shantytown import config, operator_policy
     if namespace != seeds_plate.QUECHUA:
         policy = config.OperatorPolicy(vocabulary_aliases=(namespace,))
-        monkeypatch.setattr(operator_policy, "current", lambda: policy)
+        monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
     load, tracker, _ = native
     load("dependency", owner='"other"', status=state)
     load("waiting", extra=f'<{N}item/waiting> <{namespace}blockedOn> <{N}item/dependency> .')

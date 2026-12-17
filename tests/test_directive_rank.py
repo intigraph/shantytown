@@ -165,7 +165,7 @@ def test_legacy_directive_links_require_configured_vocabulary(monkeypatch):
     monkeypatch.setattr(operator_policy, "current", config.OperatorPolicy)
     assert not list(graph.query(link_query(onto)))
     policy = config.OperatorPolicy(vocabulary_aliases=(old,))
-    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
     assert {(str(row.directive), str(row.target)) for row in graph.query(link_query(onto))} == {
         (onto + "om-one", onto + "one"), (onto + "om-two", onto + "two"),
     }

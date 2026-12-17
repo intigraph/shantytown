@@ -326,7 +326,7 @@ def test_legacy_blocker_change_restarts_owner_selection(wire, monkeypatch):
 
     old = "https://example.test/old#"
     policy = config.OperatorPolicy(vocabulary_aliases=(old,))
-    monkeypatch.setattr(operator_policy, "current", lambda: policy)
+    monkeypatch.setattr(operator_policy, "current", lambda root=None: policy)
     proof, state = wire
     state.update(mode="blocker", attribute=old + "blockedOn")
     assert not plate.owner_rows(proof, "worker").complete
