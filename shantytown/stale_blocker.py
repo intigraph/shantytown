@@ -29,7 +29,7 @@ def _held(label):
     decision-<name> and blocked:needs-<name>."""
     value = label.strip().lower()
     policy = operator_policy.current()
-    human = policy.ask_labels | {policy.blocked_label, policy.needs_decision_label}
+    human = policy.ask_labels | policy.blocked_labels | policy.needs_decision_labels
     return value in human or value.split(":")[0] in EXCLUDED
 
 
@@ -47,7 +47,7 @@ def check(adapter, event, ready, now=None):
         if (row["revision"] != event["revision"] or row["status"] != "open"
                 or row["issue_type"] not in {"task", "bug", "feature", "chore"}
                 or row["defer_until"] or row["lane"] == "later"
-                or row["title"].strip().lower().startswith(operator_policy.current().ask_title_prefix)
+                or row["title"].strip().lower().startswith(operator_policy.current().ask_title_prefixes)
                 or any(_held(v) for v in row["labels"])
                 or any(d["dependency_type"] == "blocks" and d["status"] != "closed" for d in row["dependencies"])):
             return "superseded", "blocker no longer eligible"

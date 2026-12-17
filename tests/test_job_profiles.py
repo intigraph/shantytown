@@ -35,6 +35,8 @@ def test_local_bootstrap_golden(tmp_path, monkeypatch, kind):
     for reason in pe.JOB_REASONS[kind]:
         event = dict(repo='owner/repo', pr=1, head='a'*40, job=kind,
                      reason=reason, item='test-1', event_id=pe.event_id('owner/repo',1,'a'*40,kind))
+        if reason == 'ci-green':
+            event['forge'] = 'forgejo'  # parse() admits ci-green for Forgejo only
         assert pe.parse(json.dumps(event))['job'] == kind
         if kind == 'merge':
             with pytest.raises(ValueError, match='never spawned'):

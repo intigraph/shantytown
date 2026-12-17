@@ -4399,8 +4399,9 @@ def _spawn_task_approval(a, rec, info, api):
 
     if approved_at_head(history(f'issues/{pr}/comments'), head):
         return True
-    if not forgejo and info.get('node_id'):
-        verdict = _spawn_verdict_approval(a, repo, pr, info['node_id'], head)
+    from .gate_verdict import review_node
+    if node := review_node(info, forge=rec.get('forge'), repo=repo, number=pr):
+        verdict = _spawn_verdict_approval(a, repo, pr, node, head)
         if verdict and verdict.get('approved') and not verdict.get('blocking'):
             return True
     author = (info.get('user') or {}).get('login')
@@ -4479,7 +4480,8 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         gh = gh or _lifecycle_api(rec)
         info = gh(f"repos/{rec['repo']}/pulls/{rec['pr']}")
         quipu = quipu or _spawn_quipu(a)
-        node = info.get("node_id") or ""
+        node = gv.review_node(info, forge=rec.get("forge"), repo=rec["repo"],
+                              number=int(rec["pr"]))
         try:
             author = (gv.author_agent(quipu, node, graph=policy.verdict_graph)
                       if node else None)
@@ -4506,7 +4508,7 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         readback = gv.approval(quipu, repo=record.repo, pr=record.pr, node_id=node,
                                head=record.head, graph=policy.verdict_graph,
                                signers=gv.trusted_signers())
-        visible = readback["approvals"] + readback["blocking"]
+        visible = readback["approvals"] + readback["blocking"] + readback.get("superseded", [])
         if not any(row["record"] == iri for row in visible):
             reason = next((row["why"] for row in readback["ignored"]
                            if row["record"] == iri), "exact record not visible to merge reader")
@@ -7182,7 +7184,7 @@ def _drain_events(a, discovery=None) -> int:
     rc = OK
     counts = {"admitted": 0, "superseded": 0, "pending": 0, "expired": 0,
               "launch-failed": 0, "capped": 0, "held": 0, "minted": 0, "mint-reused": 0,
-              "mint-capped": 0}
+              "mint-capped": 0, "landing": 0}
     with pe.lock(a.root):
         reported = pe.malformed_seen(a.root)
         for lid, problem in problems:
@@ -7231,6 +7233,8 @@ def _drain_events(a, discovery=None) -> int:
         retryable -= {r["event_id"] for r in repairs
                       if (r["repo"], r["pr"], r["head"]) in capped_heads}
         settled = {k: v for k, v in settled.items() if k not in retryable}
+        # A refused spawn ran nothing, so it is offered again, not latched.
+        respawn = pe.spawn_refusals(a.root)
         active = [*eph.live(a.root), *eph.tickets(a.root)]
         triaged = {(r["repo"], r["pr"]) for r in settled.values()
                    if r.get("job") == "triage" and r.get("outcome") == "admitted"}
@@ -7257,7 +7261,11 @@ def _drain_events(a, discovery=None) -> int:
         rounds = pe.review_rounds(a.root)
         # Merge gates can turn either merge event into a review. Without its
         # history a capped review reaches spawn and retries on every drain.
-        pending_prs = [e for e in events if e["event_id"] not in done and e.get("pr")
+        # A title-fixed settlement can reopen this drain, so its PR needs its
+        # review history too, or a reopened repair would bypass the round cap.
+        pending_prs = [e for e in events if (e["event_id"] not in done or
+                                             done[e["event_id"]].get("outcome") == pe.TITLE_FIXED)
+                       and e.get("pr")
                        and e["job"] in ("review", "task", "triage", "merge", "auto-merge")
                        and not pe.is_thread(e)]
         targets = {pe.scope(e) for e in pending_prs}
@@ -7296,6 +7304,13 @@ def _drain_events(a, discovery=None) -> int:
 
         for ev in admissions():
             eid = ev["event_id"]
+            if eid in done and done[eid].get("outcome") == pe.TITLE_FIXED:
+                reopen = _drain_title_fixed_reopen(ev)
+                if reopen is None:
+                    rc = CANNOT_TELL
+                if not reopen:
+                    continue
+                del done[eid]
             if eid in done:
                 if ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
@@ -7316,7 +7331,8 @@ def _drain_events(a, discovery=None) -> int:
                 del done[eid]
             # CI repair is once per observed failing set, including refusals
             # and crashes. Reoffering the same red head caused triage storms.
-            if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
+            if (ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried
+                    and eid not in retryable and eid not in respawn):
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
                 continue
             if pe.is_ready_work(ev):
@@ -7363,7 +7379,13 @@ def _drain_events(a, discovery=None) -> int:
                                   lambda name: registry.get(name).role,
                                   require_verified=cfg.ephemeral.require_verified_identity,
                                   admit=eph.JOB_MANAGERS)
-                    if ev.get("forge") == "forgejo":
+                    if ev.get("forge") == "forgejo" and ev["reason"] == "ci-green":
+                        from .forge_lifecycle import land_ci_green
+                        _state, receipt = land_ci_green(
+                            ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
+                            checkout=_spawn_checkout({"repo": ev["repo"]}),
+                            records=pe.ledger_path(a.root).parent / "pr-risk-records")
+                    elif ev.get("forge") == "forgejo":
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
@@ -7398,7 +7420,16 @@ def _drain_events(a, discovery=None) -> int:
                 except Exhausted:
                     raise
                 except Exception as error:
+                    from .forge_lifecycle import LandingSettled
                     rc = CANNOT_TELL
+                    if isinstance(error, LandingSettled):
+                        # Tier 3, not ready, or a lost execute reply: recorded
+                        # with what was read back and never offered again.
+                        if not a.dry_run:
+                            pe.settle(a.root, ev, error.outcome, time.time(), str(error))
+                        counts["landing"] += 1
+                        print(f"  {error.outcome} {label}: {error}", file=sys.stderr)
+                        continue
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
                     continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
@@ -7516,6 +7547,14 @@ def _drain_events(a, discovery=None) -> int:
                     counts["held"] += 1
                     print(f"  held {label}: {why_held}; no {ev['job']} job launched")
                     continue
+            if (ev["job"] == "triage" and ev["reason"] == "ci-red" and not thread
+                    and not main_red and ev.get("forge", "github") == "github"):
+                fixed = _drain_event_title_fixed(a, pe, ev, label, pr_info)
+                if fixed is not None:
+                    if not fixed:
+                        rc = CANNOT_TELL
+                    counts["held" if fixed else "pending"] += 1
+                    continue
             reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
             changes = pe.change_rounds(history, ev["item"], pe.scope(ev)) if not thread and not main_red else 0
             if not thread and not main_red and (pe.capped(ev, reviewed) or changes >= pe.MAX_REVIEW_ROUNDS):
@@ -7531,7 +7570,7 @@ def _drain_events(a, discovery=None) -> int:
                 counts["admitted"] += 1
                 print(f"  would spawn {' '.join(spawn)}  ({ev['reason']})")
                 continue
-            if eid not in tried or eid in retryable:
+            if eid not in tried or eid in retryable or eid in respawn:
                 pe.settle(a.root, ev, "spawning", time.time())
             before = {r.get("name") for r in eph.records(a.root)}
             ns, out, detail = None, CANNOT_TELL, ""
@@ -7578,10 +7617,18 @@ def _drain_events(a, discovery=None) -> int:
                 why = detail or "spawn refused (reason above)"
                 made = pe.new_jobs(ev, before, eph.records(a.root))
                 if ev['job'] == 'triage' and ev['reason'] == 'ci-red':
-                    pe.settle(a.root, ev, "launch-failure" if made else "refused", time.time(), why)
-                    counts['pending'] += 1
-                    print(f"  triage attempt failed {label}: {why}; "
-                          "same failing state will not be offered again", file=sys.stderr)
+                    if made:
+                        pe.settle(a.root, ev, "launch-failure", time.time(), why)
+                        counts['pending'] += 1
+                        print(f"  triage attempt failed {label}: {why}; "
+                              "same failing state will not be offered again", file=sys.stderr)
+                        continue
+                    # Nothing ran: offered again next drain (bounded by
+                    # PENDING_TTL_S), and the lead hears about it once.
+                    pe.settle(a.root, ev, "spawn-refused", time.time(), why)
+                    if not _drain_event_refusal_notice(a, pe, ev, label, why):
+                        rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts, why)
                     continue
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
@@ -7596,7 +7643,8 @@ def _drain_events(a, discovery=None) -> int:
           f"held {counts['held']}, already settled "
           f"{len({e['event_id'] for e in events} & set(done))}, "
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
-          f"mint-capped {counts['mint-capped']}")
+          f"mint-capped {counts['mint-capped']}"
+          + (f", landing refused or unknown {counts['landing']}" if counts["landing"] else ""))
     return rc
 
 
@@ -7905,8 +7953,12 @@ def _drain_event_held(a, pe, ev, info) -> str:
     read raises Exhausted and defers the drain. An unreadable item only skips
     the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
-    if info.get("auto_merge"):
+    red = _drain_event_red_required(ev, info) if info.get("auto_merge") else []
+    if info.get("auto_merge") and not red:
         return pe.held(ev, info, [], [], None) or ""
+    if red:
+        print(f"  armed {ev['repo']}#{ev['pr']} is red on required {', '.join(red)}; "
+              "auto-merge cannot fire, so the hold does not apply")
     comments = []
     if info:                       # the PR itself was readable
         from . import pr_preflight
@@ -7939,7 +7991,137 @@ def _drain_event_held(a, pe, ev, info) -> str:
     except Exception as error:  # noqa: BLE001 - any tracker failure leaves the claim unread
         print(f"  note: {ev['item']} claim unreadable ({type(error).__name__}); "
               "crew-claim hold not checked", file=sys.stderr)
-    return pe.held(ev, info, comments, eph.live(a.root), claim) or ""
+    return pe.held(ev, info, comments, eph.live(a.root), claim, red_required=red) or ""
+
+
+def _drain_event_red_required(ev, info) -> list[str]:
+    """The event's failing checks that the PR's base branch requires.
+
+    Only a ci-red event names failing checks; any other armed event is held
+    as before. An unreadable requirement is UNKNOWN (_HoldUnknown), never
+    "nothing required": that would hold an undeliverable PR forever."""
+    if ev.get("reason") != "ci-red" or not ev.get("failing"):
+        return []
+    from . import ci_red_notify
+    branch = (info.get("base") or {}).get("ref")
+    if not isinstance(branch, str) or not branch:
+        raise _HoldUnknown("base branch unproved; required checks unreadable")
+    forge = ev.get("forge", "github")
+    try:
+        required = ci_red_notify.required_contexts(ev["repo"], branch, forge, _lifecycle_api(ev))
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+        raise _HoldUnknown(f"required checks unreadable ({error})") from error
+    names = [str(n).split(":", 1)[1] for n in ev["failing"] if ":" in str(n)]
+    return ci_red_notify.required_failing(names, required, forge)
+
+
+def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
+    """Settle a CI failure on PR metadata the PR has since fixed.
+
+    None: not that case (or not provably), so the caller recruits as usual;
+    a title that still fails the rule gets the usual repair (a retitle).
+    True: settled pe.TITLE_FIXED after the owner was told once per (PR, head).
+    False: the notice is UNKNOWN; the event stays pending and is offered again.
+
+    No job is rerun: a rerun replays the original event payload, title
+    included, and fails again under a new job id (#1419, run 49976197149)."""
+    from . import pr_title_fixed
+    if not info or not pr_title_fixed.title_ok(info.get("title")):
+        return None
+    try:
+        jobs, _why_not = pr_title_fixed.title_only(ev, info, _lifecycle_api(ev))
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"  note: {label} title-only check UNKNOWN ({error}); recruiting as usual",
+              file=sys.stderr)
+        return None
+    if not jobs:
+        return None
+    detail = (f"failed only on a title the PR now passes (job {', '.join(map(str, jobs))}); "
+              "the next edited/synchronize event re-runs CI; no job recruited")
+    if a.dry_run:
+        print(f"  would settle {label}: {detail}")
+        return True
+    key, text = pe.title_fixed_notice(ev, label)
+    if not _drain_event_lead_notice(a, ev, label, key, text, "title-fixed notice"):
+        print(f"  pending {label}: {detail}; notice UNKNOWN, offered again", file=sys.stderr)
+        return False
+    pe.settle(a.root, ev, pe.TITLE_FIXED, time.time(), detail)
+    print(f"  settled {label} {pe.TITLE_FIXED}: {detail}")
+    return True
+
+
+def _drain_title_fixed_reopen(ev) -> bool | None:
+    """Whether a ci-red event settled title-fixed must be repaired after all.
+
+    The settlement is keyed by failing check names, so a later run that fails a
+    real test in the same jobs is the SAME event; settling it for good left
+    that head red with no fixer. True when the latest runs prove a failure
+    outside metadata steps (or the title fails again): the caller recruits as
+    usual. False while it is still title-only. None when the reads prove
+    neither: the settlement stands, and the drain says UNKNOWN."""
+    from . import pr_title_fixed
+    label = f"{ev['job']} {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
+    api = _lifecycle_api(ev)
+    try:
+        info = api(f"repos/{ev['repo']}/pulls/{ev['pr']}")
+        if not isinstance(info, dict):
+            raise ValueError("PR read is not an object")
+        still, why = pr_title_fixed.still_title_only(ev, info, api)
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+        still, why = None, f"{type(error).__name__}: {str(error)[:160]}"
+    if still is None:
+        print(f"  note: {label} title-fixed recheck UNKNOWN ({why}); settlement stands",
+              file=sys.stderr)
+        return None
+    if still:
+        return False
+    print(f"  reopened {label}: title-fixed no longer holds ({why}); repairing as usual")
+    return True
+
+
+def _drain_event_refusal_notice(a, pe, ev, label, why) -> bool:
+    """Tell the lead of the item's assignee, once per (PR, head, refusal),
+    that a CI repair spawn was refused. False when delivery is UNKNOWN; the
+    next refusal retries under the same key."""
+    key, text = pe.refusal_notice(ev, label, why)
+    return _drain_event_lead_notice(a, ev, label, key, text, "refused-spawn notice")
+
+
+def _drain_event_lead_notice(a, ev, label, key, text, what) -> bool:
+    """Deliver `text` once under `key` to the lead of the item's owner (the
+    owner itself when it has no lead, else the administrator). False when
+    delivery is UNKNOWN, so the caller leaves the event to retry."""
+    from . import ephemeral as eph, ci_red_notify
+    if a.dry_run:
+        return True
+    try:
+        registry = _registry(a)
+        fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
+        owner = ci_red_notify.recipient(
+            ev, {}, registry=registry, jobs=eph.records(a.root),
+            assignee=lambda item: _tracker(a).get(item).assignee,
+            fallbacks=fallbacks if isinstance(fallbacks, dict) else {},
+            read=lambda name: eph.read(a.root, name))
+        lead = None
+        if owner:
+            reports_to = getattr(registry.get(owner), "reports_to", None)
+            try:
+                lead = registry.get(reports_to).name if reports_to else None
+            except (LookupError, ValueError, OSError):
+                lead = None
+            lead = lead or owner
+        if not lead:
+            cfg, _err = config.load_or_default(Path(a.root))
+            lead, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if not lead:
+            raise RuntimeError("no lead, owner or administrator to tell")
+        _inbox(a, default="beads").deliver_once(lead, text, key, frm="pr-events")
+    except Exception as error:  # noqa: BLE001 - an undelivered notice is UNKNOWN, never silent
+        print(f"  ⚠ {what} for {label} NOT delivered "
+              f"({type(error).__name__}: {str(error)[:160]})", file=sys.stderr)
+        return False
+    print(f"  told {lead}: {label} {what}")
+    return True
 
 
 def _drain_budget_exhausted():

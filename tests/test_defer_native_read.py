@@ -32,11 +32,18 @@ class NativePartial(PartialBr, SdTracker):
         if args == ("show", item_id, "--comments-limit", "0", "--json"):
             return subprocess.CompletedProcess(args, 0, json.dumps([self.row]), "")
         if args[0] == "blockers":
-            assert args[1:3] == ("gate", item_id)
+            assert args[1:3] in (("gate", item_id), ("ungate", item_id))
             assert "resume_when:" in self.row["notes"]
             self.writes.append(args)
+            if args[1] == "ungate":
+                self.row["gates"]["gates"].clear()
+                if self.row["status"] == "blocked":
+                    self.row["status"] = "open"
+                return subprocess.CompletedProcess(args, 0, "", "")
             opts = dict(arg.split("=", 1) for arg in args if "=" in arg)
-            self.row["status"] = "blocked"
+            # Measured on sd 0.43.1: a gate projects blocked only from open.
+            if self.row["status"] == "open":
+                self.row["status"] = "blocked"
             self.row["gates"]["gates"].append(dict(
                 state="active", who=opts["--who"], reason=opts["--reason"],
                 recheck_at="2099-01-02" if self.wrong else opts["--recheck-at"]))
@@ -46,7 +53,11 @@ class NativePartial(PartialBr, SdTracker):
         if args[0] == 'show':
             self.hydrations += 1
             raise subprocess.TimeoutExpired('SDK comment hydration', 30)
-        return super()._bd_for(item_id, *args)
+        result = super()._bd_for(item_id, *args)
+        if "--status=open" in args and not any(a.startswith("--defer=") for a in args):
+            # Measured on sd 0.43.1: reopening clears the date deferral.
+            self.row.pop("defer_until", None)
+        return result
 
     def fields(self, item_id):
         self.field_reads += 1
@@ -187,14 +198,14 @@ def test_gate_lost_during_marker_repair_is_unconfirmed(tmp_path, monkeypatch):
     defer(tmp_path, tracker)
     tracker.row["notes"] = ""
     tracker.calls.clear()
-    read_gate = tracker._external_gate
+    read_gate = tracker._gate_state
 
     def lose_gate_after_staging(item_id):
         if "resume_when:" in tracker.row["notes"]:
             tracker.row["gates"]["gates"].clear()
         return read_gate(item_id)
 
-    monkeypatch.setattr(tracker, "_external_gate", lose_gate_after_staging)
+    monkeypatch.setattr(tracker, "_gate_state", lose_gate_after_staging)
     with pytest.raises(DeferUnconfirmed, match="changed during deferral"):
         defer(tmp_path, tracker)
     assert not any(call[0] == "blockers" for call in tracker.calls)
@@ -225,3 +236,51 @@ def test_lapsed_gate_allows_new_deferral(tmp_path, monkeypatch):
     tracker.row["gates"]["gates"].append({"state": "lapsed"})
     assert not defer(tmp_path, tracker).noop
     assert [call[1] for call in tracker.calls if call[0] == "blockers"] == ["gate"]
+
+
+@pytest.mark.parametrize("status", ["in_progress", "hooked"])
+def test_active_item_released_before_gate_reads_back_blocked(tmp_path, monkeypatch, status):
+    tracker = native(monkeypatch)
+    tracker.row["status"] = status
+    defer(tmp_path, tracker)
+    assert tracker.row["status"] == "blocked"
+    assert tracker.row["defer_until"] == "2099-01-01"
+    assert "--status=open" in tracker.writes[0]
+    assert tracker.external_blocker_kind(tracker.fields("item-1")) == "blocked:external"
+
+
+def test_gate_left_on_an_active_item_is_replaced_until_blocked(tmp_path, monkeypatch):
+    tracker = native(monkeypatch)
+    tracker.row["status"] = "in_progress"
+    defer(tmp_path, tracker)
+    # The reported state: a matching active gate that never projected blocked.
+    tracker.row["status"] = "in_progress"
+    tracker.calls.clear()
+    assert not defer(tmp_path, tracker).noop
+    assert [call[1] for call in tracker.calls if call[0] == "blockers"] == ["ungate", "gate"]
+    assert tracker.row["status"] == "blocked"
+
+
+def test_unreleased_active_item_never_reaches_the_gate(tmp_path, monkeypatch):
+    tracker = native(monkeypatch, drop="--status")
+    tracker.row["status"] = "in_progress"
+    with pytest.raises(TrackerWriteLost):
+        defer(tmp_path, tracker)
+    assert not any(call[0] == "blockers" for call in tracker.calls)
+
+
+@pytest.mark.parametrize("status,gates", [
+    ("in_progress", [{"state": "active", "reason": "st work defer external: x"}]),
+    ("blocked", [{"state": "lapsed"}]),
+    ("blocked", []),
+])
+def test_blocker_kind_requires_blocked_status_and_active_gate(monkeypatch, status, gates):
+    tracker = native(monkeypatch)
+    tracker.row.update(status=status, gates={"status": "exact", "gates": gates})
+    assert tracker.external_blocker_kind(tracker.fields("item-1")) is None
+
+
+def test_unreadable_gate_ledger_never_claims_external(monkeypatch):
+    tracker = native(monkeypatch)
+    tracker.row.update(status="blocked", gates={"status": "partial", "gates": []})
+    assert tracker.external_blocker_kind(tracker.fields("item-1")) is None

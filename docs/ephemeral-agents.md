@@ -727,6 +727,9 @@ samples with their original timestamp. A failed ready read clears them.
 The exporter never queries the tracker. Check observation age before
 interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
 attempts by outcome (full, held, unknown, queued, refused or empty).
+`st_haul_ledger_unreadable_total` counts job-ledger and queue records that
+stop-hook haul selection could not read an item from. Such a record holds
+nothing, so a rising count is the only sign that a job may be missing its hold.
 
 The example Prometheus rule in `examples/alerts/ephemeral-pool.yml` fires after
 30 minutes with live jobs more than two below target while recruitment is
@@ -866,7 +869,11 @@ before any retry.
   that cannot be read is noted and the event is offered as recorded.
 - **Held** (settled, aegis-87h): a triage or fix (`task`) event never
   launches a job on a PR someone has already finished with or is working on:
-  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read);
+  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read),
+    unless a ci-red event's failing checks include one the base branch
+    requires. Auto-merge never fires on a red required check, so holding then
+    left #1419 with no fixer and no merge. An unreadable requirement leaves the
+    event pending;
   - a trusted comment (OWNER, MEMBER or COLLABORATOR) whose first line is
     `APPROVE at head <sha>` names the event's head, and no later trusted
     `REQUEST CHANGES at head <sha>` names the same head;
@@ -929,7 +936,19 @@ before any retry.
   administrator as fallback. A manual repair remains available and receives
   the prior review summaries for the PR as untrusted data.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
-  emitter bug. `--dry-run` prints the spawns and settles nothing.
+  emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
+  refused the same way). `--dry-run` prints the spawns and settles nothing.
+- **Forgejo `ci-green` landing** (no agent): the drain fetches the PR's base
+  and head into the repository's shared checkout, runs `pr-risk.py classify
+  --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
+  merge <record> --diff-bound` as a dry run, and `--execute` only when that
+  dry run says `ready: true` at the event's head. Tier 3 or a dry run that is
+  not ready settles `landing-refused`. An execute that is refused (HTTP 405),
+  times out or replies unreadably is never retried: the PR is read back once,
+  and the event settles `admitted` when it merged at the head, else
+  `landing-unknown` with the state read. Both settle once and exit 2. A missing
+  checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
+  fetch or classify stays pending.
 
 **Bad checkout refused at admission.** An explicit `--checkout` that does not
 exist, is not a git checkout, or has no remote naming `--repo` (owner/name, any
@@ -1319,7 +1338,11 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   Quipu alone is not enough: any agent can currently write a
   `VerifierRegistration` and enroll its own key. Then
   chaski's rules: a verdict by the PR's author agent never counts, each other
-  agent's latest word counts, any `changes` blocks, an unknown author agent
+  agent's latest word counts, any `changes` blocks unless a trusted approval
+  of the same head was recorded after it (each review job signs under its own
+  name, so a re-review never replaced the first job's word; a tie keeps the
+  veto, and `SHANTY_VERDICT_APPROVAL_SUPERSEDES=off` restores "every veto
+  blocks"), an unknown author agent
   approves nothing. Untrusted approvals are ignored; valid non-author change
   requests still block regardless of signer trust. A Quipu read
   failure is "not approved".

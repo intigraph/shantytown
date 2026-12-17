@@ -139,17 +139,17 @@ def _label_handle(label: str) -> str | None:
 
 def stale_naming(stored, policy) -> list[str]:
     """Stored spellings whose handle is not the configured operator's."""
-    ignored = _GENERIC | set(policy.ignore_handles)
+    ignored = _GENERIC | set(policy.ignore_handles) | set(policy.handles)
     out = []
     for label in sorted(stored.get("label", ())):
         handle = _label_handle(label)
-        if handle and handle != policy.name and handle not in ignored:
+        if handle and handle not in ignored:
             out.append(f"label {label}")
     for handle in sorted(stored.get("title", ())):
-        if handle != policy.name and handle not in ignored:
+        if handle not in ignored:
             out.append(f'title "ASK {handle}"')
     for prefix in sorted(stored.get("notes", ())):
-        if prefix != policy.notes and prefix not in ignored:
+        if prefix not in policy.notes_prefixes and prefix not in ignored:
             out.append(f"note field {prefix}_quote")
     return out
 
@@ -179,7 +179,8 @@ def check_naming(prove, *, read=stored_operator_handles, root=None) -> tuple[int
              "as operator asks or directives:"]
     lines += [f"      {entry}" for entry in stale]
     lines.append("    fix: set [operator] name / notes_prefix in shantytown.toml to the handle "
-                 "these items use; list a handle that is not the operator in "
+                 "these items use, or add it to [operator] handle_aliases when it is the "
+                 "same operator; list a handle that is not the operator in "
                  "[operator] ignore_handles")
     return ACTIONABLE, "\n".join(lines)
 

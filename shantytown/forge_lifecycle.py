@@ -1,5 +1,7 @@
 """Forge-aware lifecycle reads and one-shot native landing."""
+import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +9,7 @@ from urllib.parse import urlsplit
 
 from . import ephemeral as eph
 from .pr_preflight import ForgejoAPI
+from .pr_events import LANDING_REFUSED, LANDING_UNKNOWN
 from .deployment_values import forge_value
 
 
@@ -54,9 +57,8 @@ def outstanding_change_request(repo, pr, head, request):
         head, eph.review_verdicts(github_reviews, change_comments))
 
 
-def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
-    """The native helper owns CI, review, holds and serialized landing policy."""
-    request = request or api({'forge': 'forgejo'}, None)
+def _preflight(repo, pr, head, request):
+    """The PR, hold, complete-green and veto checks every landing makes first."""
     if not eph._REPO.fullmatch(repo) or type(pr) is not int or pr < 1 or not eph._SHA.fullmatch(head):
         raise eph.Refused('invalid forge landing identity')
     info = request(f'repos/{repo}/pulls/{pr}')
@@ -72,7 +74,19 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
     standing = outstanding_change_request(repo, pr, head, request)
     if standing:
         raise eph.Refused(f'forge landing refused: {standing}')
+    return info
+
+
+def _helper():
     helper = Path.home() / '.local/share/aegis-exec-src/scripts/pr-risk.py'
+    return helper
+
+
+def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
+    """The native helper owns CI, review, holds and serialized landing policy."""
+    request = request or api({'forge': 'forgejo'}, None)
+    _preflight(repo, pr, head, request)
+    helper = _helper()
     # Read-only deployment copies do not carry an executable bit.
     argv = [sys.executable, str(helper), 'merge', '--forge', 'forgejo', '--repo', repo,
             '--pr', str(pr), '--expected-head', head]
@@ -90,3 +104,125 @@ def land(repo, pr, head, *, dry_run=False, request=None, run=subprocess.run):
                    for side in ('head', 'base'))):
         raise eph.Refused('forge merge acknowledgement UNKNOWN; no retry')
     return 'merged', f'forge {repo}#{pr} merged at pinned head {head}; exact-main CI remains a handoff'
+
+
+def landing_author(environ=None):
+    """The st agent name a ci-green landing classifies and merges as. It is a
+    deployment's own job identity, so it is configured, never guessed: a record
+    under a wrong author binds its review history to work that never ran."""
+    author = (os.environ if environ is None else environ).get('SHANTY_LANDING_AUTHOR', '')
+    if not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', author):
+        raise eph.Refused('forge ci-green landing requires SHANTY_LANDING_AUTHOR (an st agent name)')
+    return author
+
+
+class LandingSettled(eph.Refused):
+    """A ci-green landing that ends here: recorded once and never retried."""
+
+    def __init__(self, outcome, detail):
+        super().__init__(detail)
+        self.outcome = outcome
+
+
+def _last_json(text):
+    for line in reversed((text or '').splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _why(result):
+    lines = [x for x in (result.stderr or '').splitlines() if x.strip()]
+    return (lines[-1] if lines else f'exit {result.returncode}')[:200]
+
+
+def _checkout(repo, checkout, request, info, run):
+    """Fetch the PR's base and head into the shared checkout. classify never
+    fetches by itself, so without this it refuses every head it has not seen."""
+    from .forgejo import parse_remote
+    if checkout is None or not (Path(checkout) / '.git').exists():
+        raise eph.Refused(f'forge ci-green landing needs a local checkout of {repo}')
+    origin = run(['git', '-C', str(checkout), 'remote', 'get-url', 'origin'],
+                 capture_output=True, text=True, timeout=30)
+    remote = parse_remote(origin.stdout.strip()) if not origin.returncode else None
+    hosts = getattr(request, 'origin_hosts', None)
+    # A checkout whose origin is another repository or forge would classify
+    # someone else's objects under this PR's name.
+    if (remote is None or f'{remote[1]}/{remote[2]}' != repo
+            or hosts is not None and remote[0].lower() not in hosts):
+        raise eph.Refused(f'checkout {checkout} origin is not {repo} on the configured forge')
+    base = (info.get('base') or {}).get('ref')
+    if not isinstance(base, str) or not base or base.startswith('-'):
+        raise eph.Refused('forge PR base branch is unproved')
+    fetched = run(['git', '-C', str(checkout), 'fetch', '--no-tags', '--quiet', 'origin',
+                   f'refs/heads/{base}', f'refs/pull/{info["number"]}/head'],
+                  capture_output=True, text=True, timeout=300)
+    if fetched.returncode:
+        raise eph.Refused(f'fetch of {repo} base and PR head failed: {_why(fetched)}')
+    return Path(checkout)
+
+
+def _read_back(repo, pr, head, request, why):
+    """Lost reply or refused write: record what the forge now says, never retry."""
+    try:
+        fresh = request(f'repos/{repo}/pulls/{pr}') or {}
+    except Exception as error:  # the read-back is the record; its failure is too
+        raise LandingSettled(LANDING_UNKNOWN, f'{why}; PR state UNKNOWN ({type(error).__name__}); no retry') from None
+    got = (fresh.get('head') or {}).get('sha')
+    if (fresh.get('number') == pr and fresh.get('merged') is True and got == head
+            and all((fresh.get(side, {}).get('repo') or {}).get('full_name') == repo
+                    for side in ('head', 'base'))):
+        return 'merged', f'forge {repo}#{pr} merged at pinned head {head} ({why}; read back merged)'
+    raise LandingSettled(LANDING_UNKNOWN, f'{why}; PR read back state={fresh.get("state")} '
+                         f'merged={fresh.get("merged")} head={got}; no retry')
+
+
+def land_ci_green(repo, pr, head, *, checkout, records, dry_run=False, request=None,
+                  run=subprocess.run, environ=None):
+    """The deterministic ci-green lane: classify, dry merge, execute; no agent.
+
+    Tier 3 or a dry run that is not ready at the event's head is refused and
+    never retried; an execute without a verified merge is read back and
+    recorded, never retried. Infrastructure faults (no checkout, a failed
+    fetch or classify) raise plain Refused and stay pending.
+    """
+    author = landing_author(environ)
+    request = request or api({'forge': 'forgejo'}, None)
+    info = _preflight(repo, pr, head, request)
+    if dry_run:
+        return 'dry-run', f'would classify and land forge {repo}#{pr}@{head} through pr-risk'
+    checkout = _checkout(repo, checkout, request, info, run)
+    record = Path(records) / f'{repo.replace("/", "__")}-{pr}-{head}.json'
+    record.parent.mkdir(parents=True, exist_ok=True)
+    helper = [sys.executable, str(_helper())]
+    classified = run([*helper, 'classify', '--forge', 'forgejo', '--repo', repo, '--pr', str(pr),
+                      '--checkout', str(checkout), '--output', str(record), '--author', author],
+                     capture_output=True, text=True, timeout=900)
+    verdict = _last_json(classified.stdout) if not classified.returncode else None
+    if verdict is None:
+        raise eph.Refused(f'pr-risk classify failed: {_why(classified)}')
+    tier = verdict.get('tier')
+    if type(tier) is not int or tier >= 3:
+        raise LandingSettled(LANDING_REFUSED, f'tier {tier} (record {verdict.get("id")}) needs an '
+                             'independent review; no automatic landing, no retry')
+    merge = [*helper, 'merge', str(record), '--checkout', str(checkout), '--diff-bound',
+             '--author', author, '--expected-head', head]
+    dry = run(merge, capture_output=True, text=True, timeout=300)
+    ready = _last_json(dry.stdout) if not dry.returncode else None
+    if not ready or ready.get('ready') is not True or ready.get('head') != head or ready.get('executed'):
+        why = _why(dry) if dry.returncode else f'dry run said {json.dumps(ready)[:160]}'
+        raise LandingSettled(LANDING_REFUSED, f'tier {tier} not ready at {head}: {why}; no retry')
+    try:
+        done = run([*merge, '--execute'], capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return _read_back(repo, pr, head, request, 'execute reply lost (timeout)')
+    if done.returncode:
+        return _read_back(repo, pr, head, request, f'execute refused: {_why(done)}')
+    if (_last_json(done.stdout) or {}).get('executed') is not True:
+        return _read_back(repo, pr, head, request, 'execute reply unreadable')
+    state, receipt = _read_back(repo, pr, head, request, f'tier {tier} executed')
+    return state, receipt + '; exact-main CI remains a handoff'
