@@ -1841,3 +1841,27 @@ def test_queued_repair_rechecks_later_review_results(store, tmp_path, monkeypatc
     captured = capsys.readouterr()
     assert "review cap reached" in captured.out + captured.err
     assert len(launched) == 1
+
+
+@pytest.mark.parametrize("job,reason", [("merge", "green-and-approved"), ("auto-merge", "review-satisfied")])
+def test_merge_gate_review_respects_reported_changes(store, tmp_path, monkeypatch, job, reason):
+    from shantytown import pr_auto_merge
+
+    root, _, launched = store
+    for n, head in enumerate(_review_rounds(3)):
+        _requested(root, n, head)
+
+    def require_review(*args):
+        raise pr_auto_merge.ReviewRequired("review missing")
+
+    raised = []
+    monkeypatch.setattr(cli, "_drain_event_pr_stale", lambda ev, **kw: None)
+    monkeypatch.setattr(cli, "_spawn_auto_merge", require_review)
+    monkeypatch.setattr(pr_auto_merge, "disarm", lambda *a, **kw: ("unarmed", "verified"))
+    monkeypatch.setattr(cli, "_drain_event_raise", lambda *args: raised.append(args[2]) or True)
+    path = _write(tmp_path / "ev.jsonl", _ev(job=job, reason=reason))
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert raised == ["capped"]
+    assert pe.settled(root)[pe.event_id("o/n", 7, HEAD, "review")]["outcome"] == "capped"
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert raised == ["capped"] and not launched and not eph.tickets(root)
