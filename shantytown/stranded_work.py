@@ -61,7 +61,7 @@ def eligible(row, *, operator_stopped=False):
             and not _decision_title(row)
             and not row.get('defer_until') and not row.get('blocker_kind')
             and not any(str(label).startswith(('blocked:', 'deferred', 'parked'))
-                        or label in {'inbox', operator_policy.current().needs_label, 'desk', 'decision-needed'}
+                        or label in {'inbox', 'desk', 'decision-needed'} | operator_policy.current().needs_labels
                         for label in labels)
             and type(row.get('priority')) is int and row['priority'] in range(5))
 

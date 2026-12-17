@@ -479,7 +479,7 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
                                        it.id, None, rank=it.rank,
                                        due_at=it.due_at, created_at=it.created_at,
                                        lane=getattr(it, "lane", None),
-                                       directive=operator_policy.current().directive_label in it.labels))
+                                       directive=bool(set(operator_policy.current().directive_labels) & set(it.labels))))
     return mine[0]
 
 

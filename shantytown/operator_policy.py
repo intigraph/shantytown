@@ -60,7 +60,7 @@ def _read(path: Path):
             if not isinstance(table, dict):
                 return None, Unreadable(f"operator policy UNKNOWN: {path}: [operator] must be a table")
             try:
-                return config._operator(path, table), None
+                return config._operator(path, table, data), None
             except config.ConfigError as exc:
                 return None, Unreadable(f"operator policy UNKNOWN: {exc}")
     # No local [operator]: a graph-sourced config may still declare one, and

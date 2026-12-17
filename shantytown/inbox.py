@@ -124,7 +124,7 @@ _DECISION_LABELS = frozenset({"decision-needed", "decision"})
 
 def _decision_labels():
     operator = operator_policy.current()
-    return _DECISION_LABELS | {operator.decision_label, operator.needs_decision_label}
+    return _DECISION_LABELS | operator.decision_labels | operator.needs_decision_labels
 
 
 def is_decision(labels) -> bool:
@@ -272,7 +272,7 @@ def is_unfeedable(title, labels) -> bool:
     if any(t.startswith(p) for p in _RECORD_TITLE_PREFIXES):
         return True
     low = {(lbl or "").strip().lower() for lbl in (labels or [])}
-    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | {operator_policy.current().needs_label} | _RECORD_LABELS))
+    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | operator_policy.current().needs_labels | _RECORD_LABELS))
             or is_ops_label_set(low))
 
 

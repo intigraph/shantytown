@@ -19,8 +19,9 @@ import stat
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 20000
 def marker(root=None):
-    """'[from <name>] <Name> ruling: ...' for the deployment's [operator]."""
-    name = re.escape(operator_policy.current(root).name)
+    """'[from <name>] <Name> ruling: ...' for the deployment's [operator];
+    any handle alias reads the same as the name."""
+    name = "(?:" + "|".join(re.escape(h) for h in operator_policy.current(root).handles) + ")"
     return re.compile(r'^(?:\[from ' + name + r'\]\s*)?' + name
                       + r'\s+(?:ruling|decided)\s*:\s*(\S[^\n]{5,999})$', re.I)
 SCOPE = re.compile(r'^[A-Za-z][A-Za-z0-9_:/#.?=-]{0,255}$')

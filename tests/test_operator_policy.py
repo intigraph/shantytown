@@ -211,3 +211,112 @@ def test_directive_row_labels_use_selected_root(ranking_root):
     rows = [dict(id="one", labels=["avery-directive"])]
     marked = directive_rank.load(ranking_root, rows, reader=lambda root: {})
     assert marked[0]["directive_links"] == ["label:avery-directive"]
+
+
+# [operator] handle_aliases: one operator, two names. Each check below runs
+# with and without the alias so it is shown failing, not only passing.
+def _aliased(tmp_path, monkeypatch, body='[operator]\nname = "stiwi"\nhandle_aliases = ["steve"]\n'):
+    root = _deployment(tmp_path, body)
+    monkeypatch.setenv("SHANTY_ROOT", str(root))
+    _op._CACHE.clear()
+    return root
+
+
+@pytest.mark.parametrize("aliases, expected", [('["steve"]', True), ('[]', False)])
+def test_ask_alias_title_is_an_operator_ask_only_with_the_alias(
+        tmp_path, monkeypatch, real_policy, aliases, expected):
+    from shantytown import ask_visibility, feed_check
+    _aliased(tmp_path, monkeypatch, f'[operator]\nname = "stiwi"\nhandle_aliases = {aliases}\n')
+    row = {"id": "a-1", "title": "ASK steve: pick one", "assignee": "w1", "status": "open",
+           "labels": [], "priority": 2}
+    assert ask_visibility.is_ask(row) is expected
+    assert (not feed_check.hauls([row])) is expected
+    assert ask_visibility.is_ask({"title": "ASK stiwi: pick one"})
+    assert real_policy.current().ask_title_prefixes == (
+        ("ask stiwi", "ask steve") if expected else ("ask stiwi",))
+
+
+@pytest.mark.parametrize("aliases, expected", [('["steve"]', True), ('[]', False)])
+def test_needs_alias_label_is_protected_only_with_the_alias(
+        tmp_path, monkeypatch, real_policy, aliases, expected):
+    from shantytown import ask_visibility, inbox, stale_blocker, stranded_work
+    _aliased(tmp_path, monkeypatch, f'[operator]\nname = "stiwi"\nhandle_aliases = {aliases}\n')
+    row = {"id": "a-1", "title": "pick one", "assignee": "w1", "status": "open",
+           "labels": ["needs-steve"], "priority": 2}
+    assert ask_visibility.is_ask(row) is expected
+    assert (not stranded_work.eligible(row)) is expected
+    assert inbox.is_decision(["decision-steve"]) is expected
+    assert inbox.is_decision(["needs-steve-decision"]) is expected
+    assert stale_blocker._held("needs-steve-decision") is expected
+    assert ask_visibility.is_ask({"labels": ["needs-stiwi"]})
+
+
+def test_alias_note_field_and_ruling_line_read_as_the_operator(tmp_path, monkeypatch, real_policy):
+    from shantytown import gate_backstop, ruling_memory
+    _aliased(tmp_path, monkeypatch)
+    notes = "steve_quote: do it\nsteve_source: chat\nsteve_ask_at: 2026-12-01T00:00:00Z"
+    assert gate_backstop.operator_ask(notes) is not None
+    assert gate_backstop.operator_ask(notes.replace("steve_", "other_")) is None
+    assert ruling_memory.marker().fullmatch("[from steve] Steve ruling: ship it today")
+    assert ruling_memory.marker().fullmatch("[from stiwi] Stiwi ruling: ship it today")
+
+
+def test_writes_still_use_name_only(tmp_path, monkeypatch, real_policy):
+    from shantytown import gate_backstop, ruling_memory
+    root = _aliased(tmp_path, monkeypatch)
+    policy = real_policy.current(root)
+    assert policy.handles == ("stiwi", "steve")
+    assert (policy.needs_label, policy.decision_label, policy.blocked_label,
+            policy.needs_decision_label, policy.directive_label, policy.ask_title_prefix,
+            policy.person_id, policy.notes) == (
+        "needs-stiwi", "decision-stiwi", "blocked:needs-stiwi", "needs-stiwi-decision",
+        "stiwi-directive", "ask stiwi", "person-stiwi", "stiwi")
+    assert gate_backstop._note("quote") == "stiwi_quote"
+    assert "person-stiwi" in ruling_memory.command({"chose": "ship"}, root)
+
+
+def test_directive_ranking_reads_alias_labels(tmp_path, monkeypatch, real_policy):
+    from shantytown import directive_rank
+    root = _aliased(tmp_path, monkeypatch)
+    policy = real_policy.current(root)
+    query = directive_rank.link_query("https://example.invalid/o/", "urn:board", policy=policy)
+    assert "steve-directive" in query and "stiwi-directive" in query
+    rows = [{"id": "a", "labels": ["steve-directive"]}, {"id": "b", "labels": ["other"]}]
+    out = directive_rank.annotate(rows, None, root=root)
+    assert out[0]["directive_links"] == ["label:steve-directive"]
+    assert out[1]["directive_links"] is None
+
+
+def test_doctor_does_not_report_an_alias_as_stale_naming():
+    from shantytown import vocabulary_doctor
+    stored = {"label": {"needs-steve"}, "title": {"steve"}, "notes": {"steve"}}
+    without = config.OperatorPolicy(name="stiwi")
+    assert vocabulary_doctor.stale_naming(stored, without) == [
+        "label needs-steve", 'title "ASK steve"', "note field steve_quote"]
+    aliased = config.OperatorPolicy(name="stiwi", handle_aliases=("steve",))
+    assert vocabulary_doctor.stale_naming(stored, aliased) == []
+
+
+@pytest.mark.parametrize("body", [
+    '[operator]\nname = "stiwi"\nhandle_aliases = ["steve"]\nignore_handles = ["steve"]\n',
+    '[operator]\nname = "stiwi"\nhandle_aliases = ["steve"]\n\n[agents.steve]\noperator_capture = true\n',
+    '[operator]\nname = "stiwi"\nhandle_aliases = ["stiwi"]\n',
+    '[operator]\nname = "stiwi"\nhandle_aliases = ["Steve"]\n',
+    '[operator]\nname = "stiwi"\nhandle_aliases = "steve"\n',
+])
+def test_conflicting_alias_is_refused_and_fails_closed(tmp_path, real_policy, body):
+    root = _deployment(tmp_path, body)
+    with pytest.raises(config.ConfigError):
+        config.load(root)
+    with pytest.raises(real_policy.Unreadable, match="operator policy UNKNOWN"):
+        real_policy.current(root)
+
+
+def test_alias_naming_a_crew_card_is_refused(tmp_path, real_policy):
+    root = _deployment(tmp_path, '[operator]\nname = "stiwi"\nhandle_aliases = ["steve"]\n')
+    assert real_policy.current(root).handle_aliases == ("steve",)
+    (root / "crew").mkdir()
+    (root / "crew" / "steve.json").write_text('{"role": "worker"}')
+    _op._CACHE.clear()
+    with pytest.raises(real_policy.Unreadable, match="operator policy UNKNOWN.*crew member"):
+        real_policy.current(root)
