@@ -11,6 +11,7 @@ def ready(rows, *, root=None, now=None, log=lambda text: None):
     candidates = []
     waiting = {}
     events = {}
+    observed = None
     for row in rows:
         notes = row.get("notes") or ""
         if not isinstance(notes, str):
@@ -33,6 +34,21 @@ def ready(rows, *, root=None, now=None, log=lambda text: None):
                 waiting[row["id"]] = "CI wake expiry UNKNOWN"
                 continue
             if expiry <= now:
+                continue
+        if kind == "ci-terminal" and root is not None:
+            if observed is None:
+                from .pr_events import recent_ci_events
+                try:
+                    observed = recent_ci_events(root)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    observed = False
+            if observed is False:
+                waiting[row["id"]] = "CI event ledger UNKNOWN"
+                continue
+            when = observed.get((row["id"], conditions[0].arg))
+            # An earlier run on the same head cannot release a newly armed wait.
+            updated = parse_stamp(row.get("updated_at"))
+            if when and when <= now and (not row.get("updated_at") or updated and when >= updated):
                 continue
         # The event reader expects deferred rows. Never change tracker state.
         candidates.append(dict(row, status="deferred", defer_until=None))

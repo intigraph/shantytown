@@ -909,3 +909,40 @@ def test_ready_ci_wait_skips_to_sibling_and_expires(tmp_path, monkeypatch, capsy
     assert "waiting" in message and "UNKNOWN" in message
     item["defer_until"] = "2000-01-01T00:00:00Z"
     assert feed_check.hauls([item], root=tmp_path) == {"billy": ["waiting"]}
+
+
+def test_chaski_wakes_only_matching_wait_once(tmp_path, monkeypatch, capsys):
+    from shantytown import pr_events, quiet_waits
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    item = dict(id="work", assignee="billy", status="in_progress", revision=1,
+                updated_at="2024-01-01T00:00:00Z",
+                notes="resume_when: ci-terminal:forgejo/example/project@" + "a" * 40)
+    common = dict(reg=_Reg([codex]), in_progress=[item])
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [])
+    def send(**changes):
+        event = dict(item="work", repo="example/project", pr=7, forge="forgejo",
+                     head="a" * 40, job="merge", reason="ci-green",
+                     observed_at="2024-01-02T00:00:00Z")
+        event.update(changes)
+        event["event_id"] = pr_events.event_id(event["repo"], 7, event["head"], event["job"])
+        pr_events.settle(tmp_path, pr_events.parse(json.dumps(event)), "admitted", 1)
+
+    send(head="b" * 40)
+    send(item="other")
+    send(observed_at="2023-12-31T00:00:00Z")
+    send(job="task", reason="changes-requested")
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    send()
+    assert "HAUL RESUME" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+
+
+def test_corrupt_ci_ledger_retains_wait(tmp_path, capsys):
+    from shantytown import feed_check, pr_events
+    ledger = pr_events.ledger_path(tmp_path)
+    ledger.parent.mkdir()
+    ledger.write_text("{")
+    item = dict(id="work", assignee="billy", status="open",
+                notes="resume_when: ci-terminal:forgejo/example/project@" + "a" * 40)
+    assert feed_check.hauls([item], root=tmp_path) == {}
+    assert "work: CI event ledger UNKNOWN" in capsys.readouterr().err
