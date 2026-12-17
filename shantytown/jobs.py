@@ -55,7 +55,7 @@ STATE_DIR = ".state"
 LEDGER = "jobs.jsonl"
 
 TRIGGER_KINDS = ("cron", "every", "on", "manual")
-# Directive crew/scheduled-jobs (Stiwi 2026-11-13): "No more cron jobs and st
+# Directive crew/scheduled-jobs (the operator 2026-11-13): "No more cron jobs and st
 # shouldnt support that". hammond added a cron job file on 11-13, a week after
 # the 11-04 rule against it, because this evaluator still accepted one. Timed
 # work is now a Quipu declaration that Chaski fires; a file asking for a clock
@@ -80,7 +80,7 @@ FILE_DEPRECATION = ("job files under <root>/jobs are DEPRECATED (directive "
 SOURCES = ("bead.created", "bead.closed", "gh.pr.opened", "gh.issue.opened",
            "quipu.tx")
 # Which `match` keys each source understands. A key a source does not read is a
-# REFUSAL at load, not a silently ignored filter: `authr_not = "scbrown"` that
+# REFUSAL at load, not a silently ignored filter: `authr_not = "someone"` that
 # matched every PR would dispatch triage for the owner's own work, forever.
 MATCH_KEYS = {
     "bead.created": {"title", "label", "assignee"},

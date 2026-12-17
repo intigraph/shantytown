@@ -5,7 +5,7 @@
 # pre-push.d/50-gitleaks next to the guard). The guard reads git's ref list ONCE and
 # replays it on stdin to every chained hook; arguments are <remote> <url>.
 #
-# WHY A SECOND MECHANISM. Stiwi ruled 2026-09-24 that hostnames and crew names are
+# WHY A SECOND MECHANISM. The operator ruled 2026-09-24 that hostnames and crew names are
 # fine in public repos while secrets and personal data are still scrubbed. The scrub
 # guard's patterns are identifier regexes projected from the policy graph; it has
 # never recognised a credential. gitleaks is purpose-built for that, so credentials
@@ -41,7 +41,7 @@ selftest() {
   echo seed > f.txt; git add f.txt; git commit -qm seed; base=$(git rev-parse HEAD)
   run() { printf 'refs/heads/x %s refs/heads/x %s\n' "$(git rev-parse HEAD)" "$1" | bash "$SELF" origin git@github.com:o/r.git 2>&1; }
   # 1. clean change passes
-  echo "hello db.lan and sattler" > ok.txt; git add ok.txt; git commit -qm ok
+  echo "hello db.example and crew-a" > ok.txt; git add ok.txt; git commit -qm ok
   out=$(run "$base"); rc=$?
   [ "$rc" -eq 0 ] && echo "ok   clean push allowed" || { echo "FAIL clean push refused: $out"; fail=1; }
   # 2. PLANTED TOKEN must refuse (the control that proves the scan runs at all)

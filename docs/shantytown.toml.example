@@ -620,3 +620,18 @@ agents = []
 # Rollback: set it back to "seed"; window messages stay readable (`sd msg list`).
 # [inbox]
 # store = "message-graph"
+
+# [operator] — the human who runs this deployment (docs/configuration.md).
+# Every operator-facing label, ASK title prefix, directive label and ruling
+# matcher derives from `name`; nothing in st's source names a person.
+# vocabulary_aliases: earlier namespace IRIs that stored facts still use. A
+# missing alias drops those blocker edges; `st ops doctor` exits 1 when the
+# store holds a blockedOn spelling that no alias covers, and when stored asks,
+# directives or ask notes use a handle other than `name` / `notes_prefix`.
+# ignore_handles: handles in those spellings that are not the operator.
+# [operator]
+# name = "operator"
+# notes_prefix = "operator"
+# repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }
+# vocabulary_aliases = ["https://old.example/quechua/ns#"]
+# ignore_handles = ["review"]

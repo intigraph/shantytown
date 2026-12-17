@@ -6,8 +6,18 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 from .safeguard import _save, _REQUEST
+
+#: Clean Stops in the held launch that downgrade a safety hold to an alert.
+#: The 2026-12 incident: a /cleared session worked normally for a day while the
+#: hold, keyed on the launch, still swallowed every wake and escalation to it.
+RECOVERY_STOPS = 3
+#: A hold older than this pages the operator, and a page repeats at this pace.
+#: The administrator's own hold pages at once: nobody above it reads its notice.
+PAGE_AFTER = 30 * 60
+RECOVERED = "safeguard-recovered"
 
 
 def classify(payload):
@@ -25,6 +35,10 @@ def _launch(root, agent):
         return "UNKNOWN"
 
 
+def _path(root, agent):
+    return Path(root) / "stop-failures" / (hashlib.sha256(agent.encode()).hexdigest() + ".json")
+
+
 def state(root, agent):
     """Latest failure for this launch; a human relaunch retires its hold.
 
@@ -33,7 +47,7 @@ def state(root, agent):
     """
     if root is None:
         return ""
-    path = Path(root) / "stop-failures" / (hashlib.sha256(agent.encode()).hexdigest() + ".json")
+    path = _path(root, agent)
     try:
         record = json.loads(path.read_text())
         launch = _launch(root, agent)
@@ -55,11 +69,143 @@ def pane_state(root, pane):
     return state(root, owners[0].name) if len(owners) == 1 else ""
 
 
-def clear_recovered(root, agent):
-    # A successful Stop can retire a transient API error, never a safety hold.
+def clear_recovered(root, agent, payload=None):
+    """A successful Stop retires a transient API error and can downgrade a hold.
+
+    A safety hold is never deleted here. It becomes an alert (RECOVERED, which
+    holds no delivery) once the launch shows it works again: a fresh
+    conversation (/clear mints a new session_id) or RECOVERY_STOPS clean Stops.
+    Before that, the hold kept suppressing every delivery to a session that had
+    already recovered. Returns the downgrade note, or "".
+    """
+    current = state(root, agent)
+    path = _path(root, agent)
+    if current != "safeguard-blocked":
+        if current != RECOVERED:
+            path.unlink(missing_ok=True)
+        return ""
+    try:
+        record = json.loads(path.read_text())
+        stops = int(record.get("stops_after", 0)) + 1
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""  # an unreadable hold stays a hold, loudly, via state()
+    blocked = (record.get("payload") or {}).get("session_id")
+    session = (payload or {}).get("session_id") if isinstance(payload, dict) else None
+    if blocked and session and session != blocked:
+        reason = "a fresh conversation in the held launch stopped cleanly"
+    elif stops >= RECOVERY_STOPS:
+        reason = f"{stops} clean Stops after the block"
+    else:
+        record["stops_after"] = stops
+        _save(path, record)
+        return ""
+    record.update(stops_after=stops, verdict=RECOVERED,
+                  downgraded={"at": _now_iso(), "reason": reason})
+    _save(path, record)
+    return (f"safeguard hold on {agent} downgraded to an alert ({reason}); "
+            f"deliveries resume. Review, then: st agent failure --clear {agent} --reason ...")
+
+
+def _now_iso(now=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))
+
+
+def clear(root, agent, *, reason, by, now=None):
+    """The reviewed end of a hold: retire the record and keep a receipt.
+
+    There was no way to do this but a hand `mv`, so the administrator's own
+    hold had no reviewer at all. The record moves to stop-failures.retired/
+    with the receipt inside it, and the receipt is also appended to
+    receipts.jsonl there. Raises LookupError when there is nothing to clear.
+    """
+    import fcntl
+    if not str(reason or "").strip():
+        raise ValueError("a clear needs a --reason")
+    directory = Path(root) / "stop-failures"
+    path = _path(root, agent)
+    if not path.exists():
+        raise LookupError(f"no stop-failure record for {agent}")
+    retired = Path(root) / "stop-failures.retired"
+    retired.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (directory / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        raw = path.read_text()
+        try:
+            record = json.loads(raw)
+            if not isinstance(record, dict):
+                raise ValueError("not an object")
+        except ValueError:
+            record = {"agent": agent, "verdict": "safeguard-blocked", "unreadable": raw[:4096]}
+        at = _now_iso(now)
+        receipt = {"kind": "stop-failure-clear", "agent": agent, "verdict": record.get("verdict"),
+                   "requests": record.get("requests", []), "cleared_by": by,
+                   "reason": str(reason).strip(), "cleared_at": at}
+        stamp = at.replace("-", "").replace(":", "")
+        name = f"{hashlib.sha256(agent.encode()).hexdigest()[:16]}-{stamp}.json"
+        target = retired / name
+        _save(target, dict(record, cleared=receipt))
+        with (retired / "receipts.jsonl").open("a") as out:
+            out.write(json.dumps(dict(receipt, record=name), sort_keys=True) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        path.unlink()
+        return dict(receipt, record=str(target))
+
+
+def held_since(root, agent):
+    """Epoch seconds the current safety hold began, or None without a hold."""
     if state(root, agent) != "safeguard-blocked":
-        path = Path(root) / "stop-failures" / (hashlib.sha256(agent.encode()).hexdigest() + ".json")
-        path.unlink(missing_ok=True)
+        return None
+    path = _path(root, agent)
+    try:
+        value = json.loads(path.read_text()).get("at")
+        if isinstance(value, (int, float)):
+            return float(value)
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def page_operator(root, agent, *, administrator, deliver, now=None):
+    """Page the operator about a safety hold nobody else can review.
+
+    A hold suppresses every delivery to the held agent, and its notice goes to
+    the administrator. When the administrator is the one held, that notice
+    waits on itself: 33 hours of silence in the 2026-12 incident. So the
+    administrator's hold pages at once, any other hold pages after PAGE_AFTER,
+    and both re-page every PAGE_AFTER until the hold is cleared or downgraded.
+    The page time is reserved before delivery, so an uncertain delivery is not
+    retried before the next re-page. Returns True when a page was sent.
+    """
+    import fcntl
+    now = time.time() if now is None else now
+    since = held_since(root, agent)
+    if since is None:
+        return False
+    if agent != administrator and now - since < PAGE_AFTER:
+        return False
+    path = _path(root, agent)
+    with (Path(root) / "stop-failures" / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        record = json.loads(path.read_text())
+        last = record.get("paged_at")
+        if isinstance(last, (int, float)) and now - last < PAGE_AFTER:
+            return False
+        record.update(paged_at=now, pages=int(record.get("pages", 0)) + 1)
+        _save(path, record)
+    minutes = int((now - since) // 60)
+    who = "the administrator" if agent == administrator else "a crew agent"
+    text = (f"PAGE: {who} {agent} has been held safeguard-blocked for {minutes}m; every "
+            f"wake, escalation and tend delivery to it is suppressed. requests="
+            f"{','.join(record.get('requests', [])[:2]) or 'UNKNOWN'}. Review, then "
+            f"`st agent failure --clear {agent} --reason ...` restores delivery.")
+    receipt = deliver(text)
+    if not receipt:
+        raise RuntimeError(f"operator page for {agent}: durable receipt UNKNOWN")
+    return True
 
 
 def verify_wiring(root, agent, pane, cmdline_reader):
@@ -137,10 +283,18 @@ def capture(root, agent, payload, *, to, events, plate, deliver, rose=False, det
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = directory / (hashlib.sha256(agent.encode()).hexdigest() + ".json")
         # Never let a subsequent generic API error clear a safety hold.
+        kept = {}
         if state(root, agent) == "safeguard-blocked":
             verdict = "safeguard-blocked"
+            try:
+                previous = json.loads(path.read_text())
+                # A repeat failure must not restart the page clock or re-page.
+                kept = {k: previous[k] for k in ("at", "paged_at", "pages") if k in previous}
+            except (OSError, ValueError, TypeError, AttributeError):
+                kept = {}
         record = {"kind": "stop-failure", "agent": agent, "launch": _launch(root, agent),
-                  "payload": payload, "verdict": verdict, "requests": ids, "plate": "UNKNOWN"}
+                  "at": time.time(), "payload": payload, "verdict": verdict, "requests": ids,
+                  "plate": "UNKNOWN", **kept}
         _save(path, record)
         item, item_status = _plate_snapshot(plate, agent)
         record.update(plate=item, item_status=item_status)
@@ -183,7 +337,7 @@ def reconcile(root, agent, deliver, log):
     """
     if state(root, agent) != "safeguard-blocked":
         return False
-    path = Path(root) / "stop-failures" / (hashlib.sha256(agent.encode()).hexdigest() + ".json")
+    path = _path(root, agent)
     record = json.loads(path.read_text())
     if record["agent"] != agent or not isinstance(record["payload"], dict):
         raise ValueError("stop-failure notification provenance UNKNOWN")

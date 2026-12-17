@@ -259,3 +259,17 @@ def test_window_reader_keeps_per_record_limit_even_for_outside_history(tmp_path,
     snapshot = summarize(rows, 100, 200, now=1000)
     snapshot['coverage_errors'] = errors
     assert 'PARTIAL' in text(snapshot)
+
+
+def test_archive_scan_rejects_directory_symlinks_and_shares_bound(tmp_path, monkeypatch):
+    ledger = tmp_path / 'ledger'
+    archive = ledger / 'archive'
+    archive.mkdir(parents=True)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'eph-task-a.json').write_text(json.dumps(record('eph-task-a')))
+    (archive / '2026-01').symlink_to(outside)
+    rows, errors, _ = read_ledger(ledger)
+    assert not rows and errors == {'unreadable archive directory': 1}
+    monkeypatch.setattr('shantytown.job_economics.MAX_FILES', 1)
+    assert read_ledger(ledger)[1] == {'scan bound reached': 1}

@@ -909,7 +909,7 @@ def _with_stale_hook(text: str, role: str, root) -> str:
 
 
 def _with_precompact_hook(text: str, role: str, root) -> str:
-    """Inject the PreCompact checkpoint (aegis-902vnu — Stiwi: "you should be
+    """Inject the PreCompact checkpoint (aegis-902vnu — the operator: "you should be
     handing off before compaction same with all st agents").
 
     HERE for the third time and the same measured reason: this consent file is
@@ -1167,14 +1167,21 @@ def _record_job_kit_file(card: Agent, root, ws: Path, rel: str, body: str | None
         eph.write(root, rec)
 
 
-def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
+def _record_job_mcp(card: Agent, root, ws: Path, rendered: str, kit=None, source=None) -> None:
     """Record the sha256 of the .mcp.json just published into an ephemeral
     job's workspace, so the trust guard admits exactly st's own bytes.
 
     The guard used to admit any .mcp.json whose server NAMES were the kit's,
     so a planted file reusing a kit name with its own command would have been
     trusted (aegis-8et). No record, or a record for another workspace, records
-    nothing: the guard then refuses the file, failing closed."""
+    nothing: the guard then refuses the file, failing closed.
+
+    With `kit` (the CREW kit server names this provisioning loaded, before any
+    job-only server was merged in) it also writes a receipt for the launch
+    guard's outage fallback: the published names split into crew-kit and
+    job-only, the job spec digest that authorized the job-only ones, and the
+    kit source identity. Only job-only names the job's hash-valid spec binds
+    are receipted; anything else writes no receipt, so the fallback refuses."""
     from . import ephemeral as eph
     if not eph.is_ephemeral_name(card.name):
         return
@@ -1188,6 +1195,16 @@ def _record_job_mcp(card: Agent, root, ws: Path, rendered: str) -> None:
         if target.is_symlink() or target.read_bytes() != rendered.encode("utf-8"):
             return
         rec["kit_mcp_sha256"] = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        rec.pop("kit_mcp_receipt", None)
+        if kit is not None:
+            names = set(servers_in_text(rendered))
+            crew, job = names & set(kit), names - set(kit)
+            spec = rec.get("jobspec") if isinstance(rec.get("jobspec"), dict) else {}
+            if job <= eph._bound_job_servers(rec):
+                rec["kit_mcp_receipt"] = {
+                    "kit": sorted(crew), "job": sorted(job),
+                    "jobspec_sha256": spec.get("sha256") if job else None,
+                    "source": source}
         eph.write(root, rec)
 
 
@@ -1303,6 +1320,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
                     if instruction_cfg.source_document is not None else tooling.load(root))
         from .job_tools import selected as job_profile, filter_manifest
         profile = job_profile(root, card.name)
+        # The crew kit as loaded, BEFORE the job profile merges in its job-only
+        # servers: the job MCP receipt keeps the two authorities apart.
+        crew_kit = sorted(manifest.mcp) if manifest is not None else None
         if manifest is not None:
             manifest = filter_manifest(manifest, profile)
         if require_manifest and (manifest is None or not manifest.mcp):
@@ -1458,7 +1478,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         return []
 
     if rendered is None:
-        rendered = render(tmpl.read_text(), secrets if secrets is not None
+        template_text = tmpl.read_text()
+        crew_kit = servers_in_text(template_text)
+        rendered = render(template_text, secrets if secrets is not None
                           else load_secrets(root, agent=card.name))
     from . import mcp_limits
     try:
@@ -1475,6 +1497,13 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         raise ProvisionError(f"invalid MCP containment policy: {exc}") from exc
     from .job_tools import anonymous_read_servers
     effective_servers = json.loads(rendered).get("mcpServers", {})
+    # A projection may change credentials or wrap commands, but must never
+    # publish or record a broader kit, even if read-back would catch it.
+    want = sorted(profile["mcp_servers"]) if profile is not None else crew_kit
+    if sorted(effective_servers) != want:
+        raise ProvisionError(
+            f"refusing to provision {card.name}: projected MCP servers "
+            f"{sorted(effective_servers)} differ from the selected kit {want}")
     anonymous = anonymous_read_servers(effective_servers, profile)
     if (bare := [name for name in headerless_quipu(effective_servers) if name not in anonymous]):
         raise ProvisionError(
@@ -1494,7 +1523,9 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
-    _record_job_mcp(card, root, ws, rendered)
+    _record_job_mcp(card, root, ws, rendered,
+                    kit=crew_kit,
+                    source=tooling.source_identity(root) if manifest is not None else None)
     _project_codex_mcp(card, root, rendered, template)
     if card.harness == "agy":
         from .agy import project_mcp
@@ -1529,10 +1560,7 @@ def provision(card: Agent, root, *, secrets=None, settings_path=None,
         _provision_capture_without_kit(card, root, ws, settings_path)
 
     got = servers_in(target)
-    want = sorted(manifest.mcp) if manifest is not None else servers_in_text(tmpl.read_text())
-    if profile is not None:
-        want = sorted(profile["mcp_servers"])
-    if sorted(got) != sorted(want):
+    if got != want:
         raise ProvisionError(
             f"provisioned {card.name} but the written file lists {got}, not the "
             f"template's {want}. Refusing to report a kit we did not verify.")

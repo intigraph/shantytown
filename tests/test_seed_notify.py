@@ -1,6 +1,6 @@
 """Every new non-pointer seed reaches the administrator in ONE batched notice.
 
-Stiwi 2026-11-27: "st should notify you when new seeds are created so you can
+The operator 2026-11-27: "st should notify you when new seeds are created so you can
 prioritize and also reject or modify or link to others"."""
 from datetime import datetime, timedelta, timezone
 
@@ -286,10 +286,10 @@ def test_unlaned_notice_bounds_names_to_oldest_ten_and_excludes_mechanics(tmp_pa
 def test_new_notice_uses_current_lane_and_directive_evidence(tmp_path):
     world = _baselined(tmp_path)
     world.board.append(_row('aegis-d', 'directive work', world.now + timedelta(seconds=1),
-                            lane='next', priority=0, labels=['stiwi-directive', 'lane:ops']))
+                            lane='next', priority=0, labels=['operator-directive', 'lane:ops']))
     world.tick(tmp_path, seed_notify.WINDOW + 5)
     text = world.msgs[-1]
-    assert 'directive YES: label:stiwi-directive' in text
+    assert 'directive YES: label:operator-directive' in text
     assert 'board lane next; team lane:ops' in text
     assert 'st work item update aegis-d --lane next' in text
 
@@ -365,3 +365,65 @@ def test_triage_recipient_matches_a_stacked_role_and_admin_stays_tree_position()
     # Administrator detection ignores stacked roles: no card holds that position.
     assert find_administrator(reg) is None
     assert find_role_recipient(reg, "absent") is None
+
+
+def _logged_world(tmp_path, board=None):
+    world = _baselined(tmp_path, board)
+    world.logs = []
+
+    def notifier(tmp_path, _make=world.notifier):
+        n = _make(tmp_path)
+        n._log = world.logs.append
+        return n
+    world.notifier = notifier
+    return world
+
+
+def _pass_lines(world):
+    return [line for line in world.logs if line.startswith("new-seeds: pass ")]
+
+
+def test_a_landed_notice_logs_each_ids_creation_to_notice_lag(tmp_path):
+    world = _logged_world(tmp_path)
+    world.board.append(_row("aegis-L1", "lag one", world.now + timedelta(seconds=5)))
+    world.board.append(_row("aegis-L2", "lag two", world.now + timedelta(seconds=20)))
+    assert world.tick(tmp_path, 30) == []
+    assert _pass_lines(world) == [
+        "new-seeds: pass listed=4 new=aegis-L1,aegis-L2 skipped=- pending=2"]
+    assert world.tick(tmp_path, seed_notify.WINDOW) == ["aegis-L1", "aegis-L2"]
+    assert _pass_lines(world)[-1] == (
+        "new-seeds: pass listed=4 new=- skipped=- pending=2 "
+        f"announced=aegis-L1={25 + seed_notify.WINDOW}s,"
+        f"aegis-L2={10 + seed_notify.WINDOW}s held=0")
+    # An idle pass changes nothing and says nothing.
+    world.tick(tmp_path, 3600)
+    assert len(_pass_lines(world)) == 2
+
+
+def test_a_skipped_board_message_is_named_with_its_reason_once(tmp_path):
+    world = _logged_world(tmp_path)
+    world.board.append(_row("aegis-m", "inbox: sattler -> hammond", world.now + timedelta(seconds=1),
+                            labels=["inbox"]))
+    world.board.append(_row("aegis-r", "[ephemeral task] eph-task-1 report",
+                            world.now + timedelta(seconds=2)))
+    assert world.tick(tmp_path, 10) == []
+    assert _pass_lines(world) == [
+        "new-seeds: pass listed=4 new=- skipped=aegis-m(board message),aegis-r(job report) "
+        "pending=0"]
+    for _ in range(3):
+        world.tick(tmp_path, 60)
+    assert len(_pass_lines(world)) == 1
+    assert world.msgs == []
+
+
+def test_an_undelivered_notice_names_its_ids_apart_from_read_failures(tmp_path):
+    world = _logged_world(tmp_path)
+    world.push_ok = False
+    world.board.append(_row("aegis-u", "undelivered seed", world.now + timedelta(seconds=1)))
+    assert world.tick(tmp_path, seed_notify.WINDOW + 5) == []
+    assert _pass_lines(world)[-1].endswith("pending=1 undelivered=aegis-u")
+    assert not any("announced=" in line for line in world.logs)
+    world.push_ok = True
+    assert world.tick(tmp_path, 60) == ["aegis-u"]
+    assert _pass_lines(world)[-1].endswith(
+        f"announced=aegis-u={seed_notify.WINDOW + 64}s held=0")

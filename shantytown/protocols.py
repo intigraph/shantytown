@@ -76,7 +76,7 @@ class Agent:
                                   # somewhere to say so. The launcher hardcoded
                                   # `claude` and its settings FORMAT in two
                                   # separate functions; this field is what selects
-                                  # between them (Stiwi: the harness should be
+                                  # between them (the operator: the harness should be
                                   # mappable, "like claude code" — i.e. Claude Code
                                   # is one harness, not the shape of the world).
     # None = NOT EXPRESSED, and it is not the same as False (aegis-6hfmi). A
@@ -314,6 +314,10 @@ class WorkItem:
     assignee_missing: bool = field(default=False, compare=False, repr=False)
 
 
+class ExternalGateConflict(Exception):
+    """The tracker confirmed active gates this deferral cannot replace."""
+
+
 @runtime_checkable
 class Registry(Protocol):
     """Identity: who exists, who reports to whom, what role.
@@ -386,7 +390,7 @@ class Tracker(Protocol):
     beads.plate now exists alongside files.plate, both returning at most one item,
     both raising rather than reporting an empty plate when they could not look.
 
-    THREE functions as of 2026-07-16, by Stiwi's direction: `st task` creates
+    THREE functions as of 2026-07-16, by the operator's direction: `st task` creates
     work, and creation cannot be expressed through get/update — update() needs an
     id that does not exist yet. This is an OWNER-DIRECTED widening, which is a
     different act from the one test_swap caught: that was a shared contract
@@ -585,7 +589,7 @@ class EventSource(Protocol):
 class Context(Protocol):
     """Given what an agent is doing, what code should it be looking at?
 
-    Read-only, synchronous, best-effort (docs/adapters.md:89 — Stiwi's ask at :84).
+    Read-only, synchronous, best-effort (docs/adapters.md:89 — the operator's ask at :84).
 
     ONE method. It cannot grow a query API the way a tracker can, and that is
     deliberate: an integration that exists because it is in a table is how you
@@ -641,7 +645,7 @@ def is_blocked(status: str | None, ident: str, ready_ids: "set[str] | None") -> 
     return ident not in ready_ids
 
 
-#: Capped Seeds lanes in serving order (aegis-6vto.4, Stiwi 2026-11-11 ruling:
+#: Capped Seeds lanes in serving order (aegis-6vto.4, the operator 2026-11-11 ruling:
 #: "Plates are served from Now, then Next by rank"; P0-P4 remains severity).
 #: Later, an absent lane (historical items) or any other value keeps the
 #: priority-first order below, unchanged.

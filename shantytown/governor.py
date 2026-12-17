@@ -1,6 +1,6 @@
 """governor — spin the crew down as CLAUDE USAGE climbs (aegis-hdqej).
 
-Stiwi, 2026-08-01: *"i want st to be claude code usage-aware. i want to be able to
+The operator, 2026-08-01: *"i want st to be claude code usage-aware. i want to be able to
 spin down the crew at certain configured intervals. like 50% spin down and only
 work p1+ issues. 70% p0 issues, 80% only support crew and then 95% stop and have
 all crew ensure work is pushed"*
@@ -290,7 +290,7 @@ class Tier:
 class Burndown:
     """SPEND a budget that is about to be DESTROYED (aegis-yegfx).
 
-    Stiwi, 2026-08-04: *"we're about to have our 7 day limit reset. I want to
+    The operator, 2026-08-04: *"we're about to have our 7 day limit reset. I want to
     build in governor support for fully utilizing the limit before it resets."*
 
     THE TIERS ARE TIME-BLIND, AND THAT IS THE BUG THIS FIXES. A tier compares a
@@ -365,7 +365,7 @@ class Pace:
     SO PACE IS A GATE, NOT A RUNG. It does not add restriction — it withholds the
     window's existing non-drain tiers while the burn is ON PACE, and steps out of
     the way the moment the burn is anomalous. The configured 50/70/80/95 are
-    untouched (Stiwi's spoken policy); what changes is that reaching 70% no longer
+    untouched (the operator's spoken policy); what changes is that reaching 70% no longer
     means anything on its own.
 
         window  which budget this judges
@@ -408,7 +408,7 @@ class Pace:
     length: int | None = None
     # THE SPENDING ENVELOPE (aegis-zowv5j): `(elapsed_pct, max_used_pct)` points,
     # linearly interpolated. Empty means the constant `ratio` above, exactly as
-    # before. See `bound` for why a constant cannot express what Stiwi asked for.
+    # before. See `bound` for why a constant cannot express what the operator asked for.
     curve: tuple[tuple[float, float], ...] = ()
 
     def window_length(self) -> int | None:
@@ -431,7 +431,7 @@ class Pace:
         """The pace bound in force at `elapsed`: consumed/elapsed above this is
         OVERSPENDING. A constant row returns `ratio` whatever the clock says.
 
-        WHY A CURVE (Stiwi 2026-09-27: "the big up front burst ... but conserve
+        WHY A CURVE (the operator 2026-09-27: "the big up front burst ... but conserve
         some budget for the final days"). One constant fails in BOTH directions:
         early in the week a real burst — 20% used at 5% elapsed = 4x — reads as
         overspend against 1.5x and is held; late in the week 1.5x at 66% elapsed
@@ -517,7 +517,7 @@ def pace_ratio(pct: float, reset_at: float | None, now: float,
             # the governor actually asks — "is this lane running ahead of its
             # budget?" — has an unambiguous answer at a fresh reset: no, nothing
             # has been spent and the whole budget is ahead. Returning None here
-            # instead spelled that as "unrated", and Stiwi's standing rule is
+            # instead spelled that as "unrated", and the operator's standing rule is
             # that the governor is the only brake — so for one tick per window
             # the brake read BLIND, and a blind gauge must never be read as
             # green. This is the one place where refusing to answer was the less
@@ -596,7 +596,7 @@ class Policy:
     # so every existing config keeps its meaning.
     optional_windows: tuple[str, ...] = ()
     # THE FLEET-SIZE CAP, and the only governor input that is NOT read from a
-    # meter (aegis-tzpo1). Stiwi, 2026-08-04: *"have the governor add a cap, we
+    # meter (aegis-tzpo1). The operator, 2026-08-04: *"have the governor add a cap, we
     # clearly need a mechanism."*
     #
     # WHY A BASELINE AND NOT ONLY TIERS. Every other restriction here engages as
@@ -2334,7 +2334,7 @@ class Verdict:
         and below. The key is named for what an operator means ("only P1 and
         above") and the comparison is therefore `<=`. This is a foot-gun and it
         is documented at every place it appears rather than renamed, because the
-        name is the one Stiwi's spec used.
+        name is the one the operator's spec used.
 
         AN ITEM WITH NO PRIORITY IS REFUSED while a floor is in force, and that
         direction is deliberate. The governor's entire job above 50% is to spend
@@ -3417,7 +3417,7 @@ def parse(tbl: dict) -> Policy:
         # KEYED ON (window, at), NOT ON `at` ALONE. Every tier has been
         # window-qualified since aegis-59hao and this check was not, so it
         # rejected the one configuration the operator is most likely to want:
-        # the SAME ladder on both budgets. Stiwi's spoken intervals are
+        # the SAME ladder on both budgets. The operator's spoken intervals are
         # 50/70/80/95, and writing them for both windows — which is exactly what
         # this file's own comment claims it does — raised "declares `at = 50`
         # twice" and refused to load. That made aegis-yegfx finding 1's
@@ -3832,7 +3832,7 @@ def _tier(spec) -> Tier:
     # added here too: a tier that caps the fleet and declares nothing else is a
     # real policy, not an empty one. Leaving it out of this check would have made
     # a size-only tier unconfigurable — the same class of bug as the (window, at)
-    # dedupe that made Stiwi's spoken ladder unwritable.
+    # dedupe that made the operator's spoken ladder unwritable.
     cap = _cap(spec, f"[[governor.tier]] at = {at}:")
     if prio is None and not traits and action is None and cap is None:
         raise GovernorError(

@@ -26,14 +26,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 JOBS = ("review", "task", "triage", "auto-merge", "merge")
-REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
+REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-green", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
 # Which reasons may recruit which job. A line pairing `merge` with `ci-red` is
 # an emitter bug, and acting on it would merge on a red head.
 JOB_REASONS = {
     "review": ("new-head-unreviewed",),
     "task": ("changes-requested", "ci-red"),
     "triage": ("pr-old", "pr-dirty", "pr-blocked", "ci-red"),
-    "merge": ("green-and-approved",),  # old append-only producer records
+    # ci-green is Forgejo only (parse() refuses it elsewhere): there no one
+    # waits on CI, and the drain lands it through the deterministic pr-risk lane.
+    "merge": ("green-and-approved", "ci-green"),
     "auto-merge": ("review-satisfied",),
 }
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -42,11 +44,21 @@ _ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _ID = re.compile(r"[0-9a-f]{64}")
 
 LEDGER = "pr-events.jsonl"
+# A Forgejo ci-green landing ends once: a tier-3 or not-ready refusal, or an
+# execute whose reply was lost, is recorded with the PR state it read back and
+# never retried: a blind retry of a lost merge reply repeats a write whose first
+# outcome nobody saw. A new head is a new event and re-arms the landing.
+LANDING_REFUSED = "landing-refused"
+LANDING_UNKNOWN = "landing-unknown"
+# A head red only on a title the PR has since fixed: no job can clear it, the
+# next edited/synchronize event does (see pr_title_fixed).
+TITLE_FIXED = "title-fixed-awaiting-event"
 # Outcomes that end an event. "refused" (dates the first refusal),
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
-SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped")
+SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
+            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -368,6 +380,9 @@ def parse(line: str) -> dict:
         raise ValueError(f"reason {reason!r} is not one of {'|'.join(REASONS)}")
     if reason not in JOB_REASONS[job]:
         raise ValueError(f"reason {reason} never recruits a {job} job")
+    if reason == "ci-green" and forge != "forgejo":
+        # GitHub merges still need an approval: green alone is not admission there.
+        raise ValueError("reason ci-green merges only a Forgejo PR")
     item = ev.get("item")
     if item is not None and (not isinstance(item, str) or not _ITEM.fullmatch(item)):
         raise ValueError(f"item {item!r} is not a work item id")
@@ -429,6 +444,37 @@ def ledger_path(root) -> Path:
     return ledger_dir(root) / LEDGER
 
 
+CI_REASONS = ("ci-red", "ci-green", "green-and-approved")
+
+
+def recent_ci_events(root):
+    """Index recent Chaski observations for haul. Older waits use the forge reader."""
+    from .deferrals import parse_stamp
+    try:
+        stream = ledger_path(root).open("rb")
+    except FileNotFoundError:
+        return {}
+    latest = {}
+    with stream:
+        # Stop latency must not grow with the lifetime of the append-only ledger.
+        size = stream.seek(0, 2)
+        start = max(0, size - 1024 * 1024)
+        stream.seek(start)
+        lines = stream.read(size - start).splitlines()
+    for line in lines[1 if start else 0:]:
+        record = json.loads(line)
+        if (record.get("reason") not in CI_REASONS or not record.get("item")
+                or record.get("outcome") in ("superseded", "expired", "arm-unverified")):
+            continue
+        when = parse_stamp(record.get("observed_at"))
+        if when is None:
+            continue
+        target = f"{record.get('forge', 'github')}/{record['repo']}@{record['head']}"
+        key = (record["item"], target)
+        latest[key] = max(when, latest.get(key, when))
+    return latest
+
+
 def _ledger(root) -> list[dict]:
     try:
         text = ledger_path(root).read_text()
@@ -488,6 +534,22 @@ def blocked_triage_caps(jobs: list[dict]) -> set[tuple[str, int, str]]:
     return {head for head, count in counts.items() if count >= 4}
 
 
+def _spawn_intents(root) -> list[dict]:
+    """Exclude only the intent of a proven pre-launch quota deferral.
+
+    The drain serializes attempts. Preserve earlier launches of the same
+    event so that a deferred retry cannot alter their job matching windows.
+    """
+    by_event = {}
+    for row in _ledger(root):
+        eid = row["event_id"]
+        if row.get("outcome") == "spawning":
+            by_event.setdefault(eid, []).append(row)
+        elif row.get("outcome") == "preflight-deferred" and by_event.get(eid):
+            by_event[eid].pop()
+    return [row for attempts in by_event.values() for row in attempts]
+
+
 def blocked_triages(root, jobs: list[dict]) -> set[str]:
     """Re-offer only an unsuccessful, fully torn-down admission.
 
@@ -495,7 +557,7 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
     different failing-check set at the same head. Admission can finish before
     the job record is written, so only the next spawn closes the window.
     """
-    intents = [r for r in _ledger(root) if r.get("outcome") == "spawning"]
+    intents = _spawn_intents(root)
     retry = set()
     for eid, event in settled(root).items():
         if event.get("job") != "triage" or event.get("outcome") != "admitted":
@@ -529,6 +591,70 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
         if _retryable_triage(latest):
             retry.add(eid)
     return retry
+
+
+def spawn_refusals(root) -> set[str]:
+    """Event ids whose latest spawn attempt was refused before any job existed.
+
+    A refusal (the review cap, the governor, a full pool) ran nothing, so it
+    is not a failed repair. Latching it with the attempted heads left a red PR
+    with no fixer and no notice (#1419: "review cap reached; lead
+    intervention required" existed only as a journal line). "refused" is
+    what older drains wrote for this case; reading it frees those heads too.
+    An "expired" record ends the trail: PENDING_TTL_S still bounds retries."""
+    trail: dict[str, list[str]] = {}
+    for r in _ledger(root):
+        outcome = r.get("outcome")
+        steps = trail.setdefault(r["event_id"], [])
+        if outcome == "preflight-deferred":
+            if steps and steps[-1] == "spawning":
+                steps.pop()
+        elif outcome in ("spawning", "spawn-refused", "refused", "launch-failure", "admitted",
+                         "expired"):
+            steps.append(outcome)
+    return {eid for eid, steps in trail.items()
+            if steps and steps[-1] in ("spawn-refused", "refused") and "spawning" in steps}
+
+
+def refusal_class(why) -> str:
+    """The refusal text with its numbers (counts, times, ids) collapsed.
+
+    The notice key binds its text: deliver_once refuses a second body under
+    the same key. Keyed on the raw text, a refusal that carries a count or a
+    time ("3/3 rounds", "retry after 06:12") would notify the lead on every
+    drain (review of #1426); keyed on the class, with the raw text in the
+    body, the second drain's body differs and the delivery is UNKNOWN."""
+    return re.sub(r"[0-9]+", "N", " ".join(str(why).split()))[:400]
+
+
+def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
+    """(delivery key, text) of the one lead notice for a refused CI repair.
+
+    One notice per (PR, head, refusal class): the key is a digest because the
+    repository's '/' fails the delivery-key grammar, and the text is built
+    from the same class and carries no time, so a retried delivery binds the
+    same receipt."""
+    why = refusal_class(why)
+    digest = hashlib.sha256(json.dumps(
+        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"], why]).encode()).hexdigest()
+    text = (f"{label} on {ev['item']}: the CI repair spawn was refused before any job ran "
+            f"({why}). The drain offers it again on every drain for "
+            f"{PENDING_TTL_S // 3600}h; clear the refusal or fix the PR by hand.")
+    return "spawn-refused:" + digest[:40], text
+
+
+def title_fixed_notice(ev: dict, label: str) -> tuple[str, str]:
+    """(delivery key, text) of the one notice for a head that failed only on
+    a title the PR has since fixed. One per (PR, head): a re-run of the job
+    replays the old title and fails under a new job id, so neither the key nor
+    the text (which the key binds) may carry job ids."""
+    digest = hashlib.sha256(json.dumps(
+        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"]]).encode()).hexdigest()
+    text = (f"{label} on {ev['item']}: CI failed only on the PR title, and the title "
+            "now passes; the next edited/synchronize event re-runs CI. Rerunning the "
+            "failed job replays the old title, so no job was rerun and no repair was "
+            "recruited. A later run that fails outside the title step is repaired as usual.")
+    return "title-fixed:" + digest[:40], text
 
 
 def first_refused(root) -> dict[str, float]:
@@ -596,10 +722,9 @@ def attempted(root) -> dict[str, float]:
     """event_id -> when its spawn was first started: the intent line written
     just before it. in_flight() needs the time, not just the fact."""
     out: dict[str, float] = {}
-    for r in _ledger(root):
-        if r.get("outcome") == "spawning":
-            at = r.get("at")
-            out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
+    for r in _spawn_intents(root):
+        at = r.get("at")
+        out[r["event_id"]] = at if isinstance(at, (int, float)) else 0.0
     return out
 
 
@@ -635,6 +760,99 @@ def in_flight(ev: dict, live: list[dict], tickets: list[dict], since: float) -> 
     return None
 
 
+# aegis-87h: crew verdicts are PR comments whose first line is "APPROVE at head
+# <sha>" or "REQUEST CHANGES at head <sha>" (the shared login cannot approve its
+# own PR through the reviews API). Only these associations are trusted.
+TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+_VERDICT = re.compile(r"(APPROVE|REQUEST CHANGES) at head ([0-9a-f]{40})")
+# Jobs that hold an item: a second fix/triage job must not work it in parallel.
+HOLDING_JOBS = ("task", "triage", "merge")
+
+
+def approved_at_head(comments: list, head: str) -> str | None:
+    """The trusted APPROVE comment's time for exactly `head`, or None. A later
+    trusted REQUEST CHANGES at the same head withdraws it."""
+    approved = None
+    for row in comments if isinstance(comments, list) else []:
+        if not isinstance(row, dict) or row.get("author_association") not in TRUSTED_ASSOCIATIONS:
+            continue
+        # The first line as written: only a CR line ending is dropped, so an
+        # indented or quoted example is never read as a verdict.
+        first = str(row.get("body") or "").split("\n", 1)[0].removesuffix("\r")
+        match = _VERDICT.fullmatch(first)
+        if not match or match.group(2) != head:
+            continue
+        approved = (row.get("created_at") or "?") if match.group(1) == "APPROVE" else None
+    return approved
+
+
+def live_holder(ev: dict, live: list[dict]) -> str | None:
+    """The live task/triage/merge job holding this event's item, or None. A
+    live job ends, so this hold is transient: the drain leaves the event
+    pending (as aegis-bmu3 does for an older head's job) instead of settling."""
+    item = ev.get("item")
+    for r in live:
+        if item and r.get("item") == item and r.get("job") in HOLDING_JOBS:
+            return r.get("name") or "?"
+    return None
+
+
+def held(ev: dict, info: dict, comments: list, live: list[dict], claim,
+         red_required: list[str] | tuple = ()) -> str | None:
+    """Why a triage/fix event must not launch a job now, or None (aegis-87h).
+
+    Measured 2026-12-13: a ci-red triage pushed a docs commit onto an armed
+    PR (#1332), which disarmed it and cancelled its CI; on #1328 three triage
+    and two fix jobs worked the PR while its author was revising it. The owner
+    still gets the CI-red notice; only the automatic job is withheld.
+
+    `claim` is the item's (status, assignee, is_crew) or None when unread.
+
+    `red_required` names the failing checks the base branch requires. Armed
+    auto-merge can never fire on those, so arming holds repair only while
+    they are pending or green: #1419 sat armed and red with no fixer."""
+    if ev.get("job") not in ("task", "triage") or is_main_red(ev) or is_thread(ev):
+        return None
+    if isinstance(info, dict) and info.get("auto_merge") and not red_required:
+        return "PR is armed for auto-merge"
+    when = approved_at_head(comments, ev["head"])
+    if when:
+        return f"trusted APPROVE at head {ev['head'][:12]} ({when})"
+    item = ev.get("item")
+    job = live_holder(ev, live)
+    if job:
+        return f"item {item} held by live job {job}"
+    if claim is not None:
+        status, assignee, is_crew = claim
+        if status == "in_progress" and assignee and is_crew:
+            return f"item {item} is in progress under {assignee}"
+    return None
+
+
+def change_requests(records):
+    """Index completed reviews by item and forge PR, including hand reviews."""
+    history = {}
+    for rec in records:
+        result = rec.get("result")
+        if (rec.get("job") != "review" or not isinstance(result, dict)
+                or result.get("verdict") != "request-changes"):
+            continue
+        if rec.get("item"):
+            history.setdefault(rec["item"], []).append(rec)
+        if rec.get("repo") and rec.get("pr"):
+            history.setdefault(scope(rec), []).append(rec)
+    return history
+
+
+def change_rounds(history, item, target=None):
+    # Replaying a report for one head is not another round. Keep all summaries
+    # independently so two reviewers of that head can both inform the repair.
+    def count(rows):
+        return len({(r.get("forge") or "github", r.get("repo"), r.get("pr"),
+                     r.get("head") or r["name"]) for r in rows})
+    return max(count(history.get(item, ())), count(history.get(target, ())))
+
+
 def review_rounds(root) -> dict[tuple[str, int], set[str]]:
     """(repo, pr) -> the heads the drain admitted a review for. One round per
     head: re-admitting the same head (a crash replay) is not a new round. Only
@@ -668,6 +886,9 @@ def settle(root, ev: dict, outcome: str, now: float, detail: str = "") -> None:
            "outcome": outcome, "at": now}
     if ev.get("forge"):
         rec["forge"] = ev["forge"]
+    # Job type alone cannot distinguish CI failure from requested changes.
+    if ev.get("reason") in CI_REASONS:
+        rec.update(reason=ev["reason"], observed_at=ev.get("observed_at"))
     if is_main_red(ev):
         rec["branch"] = ev["branch"]
     if is_ready_work(ev):

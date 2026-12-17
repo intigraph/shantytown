@@ -254,7 +254,7 @@ def test_count_cache_expires_and_can_be_disabled(tmp_path, monkeypatch, capsys):
 def test_count_never_caches_unknown(tmp_path, monkeypatch, capsys):
     cli._crew_count_store(tmp_path, "1/2")
     cache = cli._crew_count_cache(tmp_path)
-    cache.write_text("unknown peer vati: timeout\n")
+    cache.write_text("unknown peer alpha: timeout\n")
     assert cli._crew_count_cached(tmp_path) is None, "a non-ratio answer was served"
 
 

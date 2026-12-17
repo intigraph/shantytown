@@ -462,10 +462,17 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
                 raise eph.Refused('CI discovery job is not bound to this run and PR head')
             projected.append({key: numeric(job.get(key)) if key == 'id' else label(job.get(key))
                               for key in ('id', 'name', 'status', 'conclusion')})
+        workflow = run.get('workflow_id')
         output.append({'id': run_id, 'head_sha': head,
+                       'workflow_id': workflow if type(workflow) is int and workflow > 0 else None,
                        'status': label(run.get('status')), 'conclusion': label(run.get('conclusion')),
                        'jobs': projected})
-    result = {'head_sha': head, 'complete': True, 'runs': output}
+    superseded, blocking = classify_runs(output)
+    for run in output:
+        if run['id'] in superseded:
+            run['superseded_by'] = superseded[run['id']]
+    result = {'head_sha': head, 'complete': True, 'runs': output,
+              'superseded_run_ids': sorted(superseded), 'blocking_run_ids': blocking}
     # Large matrices spend the reader budget on checks that still need attention.
     if sum(len(run['jobs']) for run in output) > CI_SUCCESS_JOB_LIMIT:
         omitted = 0
@@ -488,10 +495,43 @@ def discover(prefix, repo, pr, head, request, *, branch=None, pr_branch=None):
     return json.dumps(result)
 
 
+#: Completed conclusions that never block a verdict on their own.
+GREEN_CONCLUSIONS = ('success', 'neutral', 'skipped')
+
+
+def classify_runs(runs):
+    """({superseded run id: newer run id}, [blocking run ids]) for one head's runs.
+
+    `gh pr checks` lists a cancelled job as a failure, and reviewers repeated it:
+    five reviews on 2026-12-17 blocked on runs cancelled by a newer run of the
+    same workflow on the same head, while that newer run was still pending. A
+    cancelled run with a newer run (higher id) of the same workflow on the same
+    head is SUPERSEDED, whatever state the newer run is in; it never blocks. Every
+    other completed run that is not green blocks, including a cancelled run nothing
+    replaced. A run whose workflow is unknown cannot be shown superseded, so it is
+    judged on its own conclusion (fail closed)."""
+    newest = {}
+    for run in runs:
+        key = (run.get('head_sha'), run.get('workflow_id'))
+        if run.get('workflow_id') is not None and run['id'] > newest.get(key, 0):
+            newest[key] = run['id']
+    superseded = {}
+    blocking = []
+    for run in runs:
+        newer = newest.get((run.get('head_sha'), run.get('workflow_id')), 0)
+        if (run.get('conclusion') == 'cancelled' and run.get('workflow_id') is not None
+                and newer > run['id']):
+            superseded[run['id']] = newer
+        elif run.get('status') == 'completed' and run.get('conclusion') not in GREEN_CONCLUSIONS:
+            blocking.append(run['id'])
+    return superseded, sorted(blocking)
+
+
 def metadata_fields(path):
     if '/actions/runs?' in path:
         return 'workflow_runs', ('id', 'head_sha', 'repository', 'head_repository',
-                                 'pull_requests', 'event', 'head_branch', 'status', 'conclusion')
+                                 'pull_requests', 'event', 'head_branch', 'status', 'conclusion',
+                                 'workflow_id')
     if re.search(r'/actions/runs/[^/]+/jobs(?:\?|$)', path):
         return 'jobs', ('id', 'run_id', 'head_sha', 'name', 'status', 'conclusion')
     return None, ()

@@ -1302,3 +1302,44 @@ def test_crew_anchor_publishes_roster_revision_without_show(tmp_path, monkeypatc
     data = json.loads(plate_publish.plate_path(tmp_path, "worker").read_text())
     assert (data["item"], data["source"], data["revision"], data["tx"]) == (
         "test-held", "anchor", expected, None)
+
+
+@pytest.mark.parametrize("changes", [1, 2])
+def test_hook_read_survives_concurrent_writes_within_the_repair_allowance(monkeypatch, changes):
+    """aegis-a5pr: a Stop read (2 restart tokens) used to survive ONE mid-read
+    change; the second raised 'retry budget reached' and every plate read UNKNOWN."""
+    from shantytown import owner_display_cache
+    monkeypatch.setattr(owner_display_cache, "single_attempt", lambda: True)
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a, **k: answer(fields()))
+    entity = seeds_plate.SEEDS + "item/test-held"
+    calls = []
+
+    def certify(*args):
+        calls.append(1)
+        if len(calls) <= changes:
+            raise seeds_plate.seeds_read_cache.EntityChanges({entity}, ("store", 10 + len(calls)))
+    monkeypatch.setattr(seeds_plate.seeds_read_cache, "certify_projection", certify)
+    result = seeds_plate.owner_rows(PROOF, "worker", capacity=True)
+    assert result.complete, result.caveat
+    assert len(calls) == changes + 1
+
+
+def test_hook_read_past_the_repair_allowance_is_a_consistency_move_not_a_restart(monkeypatch):
+    from shantytown import owner_display_cache
+    monkeypatch.setattr(owner_display_cache, "single_attempt", lambda: True)
+    monkeypatch.setattr(seeds_plate, "_query", lambda *a, **k: answer(fields()))
+    entity = seeds_plate.SEEDS + "item/test-held"
+    calls = []
+
+    def certify(*args):
+        calls.append(1)
+        raise seeds_plate.seeds_read_cache.EntityChanges({entity}, ("store", 10 + len(calls)))
+    monkeypatch.setattr(seeds_plate.seeds_read_cache, "certify_projection", certify)
+    result = seeds_plate.owner_rows(PROOF, "worker", capacity=True)
+    assert not result.complete
+    assert owner_display_cache.CONSISTENCY_MOVED in result.caveat
+    assert "retry budget" in result.caveat
+    # Default 3 recovery tokens: the pass plus 2 repairs, then the third change
+    # exhausts them. No restart of the whole read inside a hook.
+    assert len(calls) == 3
+    assert not owner_display_cache._shared_refusal(owner_display_cache._Incomplete(result))

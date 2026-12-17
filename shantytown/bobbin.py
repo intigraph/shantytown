@@ -2,7 +2,7 @@
 
     "given what an agent is doing, what code should it be looking at?
      Read-only, synchronous, best-effort."          — docs/adapters.md:89
-    "i want first class support for bobbin and quipu as well."  — Stiwi, :84
+    "i want first class support for bobbin and quipu as well."  — the operator, :84
 
 ONE method. See protocols.Context for why it stays one.
 

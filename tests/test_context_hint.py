@@ -321,7 +321,7 @@ def test_nonserving_cycle_does_not_silence_hard_context_hint(
 def test_identityless_stop_keeps_the_bound_session_for_soft_cycle(tmp_path, capsys, bad):
     """aegis-zxor: a Stop whose payload lacks the session identity (empty or
     unreadable stdin) overwrote the bound identity with nulls, so every later
-    soft self-cycle failed "incomplete hook session identity" (vati, wu)."""
+    soft self-cycle failed "incomplete hook session identity" (alpha, wu)."""
     from shantytown import soft_cycle
     card, payload = world(tmp_path)
     (tmp_path / "crew").mkdir(exist_ok=True)

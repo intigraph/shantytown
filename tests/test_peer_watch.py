@@ -1,6 +1,6 @@
 """`st fleet watch` — mutual administrator liveness (aegis-az0a40).
 
-Stiwi, 2026-09-29: "You should have an alert for this. And she should have an
+The operator, 2026-09-29: "You should have an alert for this. And she should have an
 alert for if you can't be contacted. And each of you should try to fix that."
 
 The contract these pin:

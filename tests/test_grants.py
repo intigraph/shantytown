@@ -89,7 +89,7 @@ def test_stats_distinguishes_missing_empty_result_and_unknown(root, monkeypatch)
     from shantytown import ephemeral
     rec = {'name': 'eph-task-123abc', 'item': 'test-1', 'deadline': 1800000000}
     grant = grants.bind_job(root, rec, {'id': 'test-1'})
-    monkeypatch.setattr(ephemeral, 'records', lambda root: [rec])
+    monkeypatch.setattr(ephemeral, 'records', lambda root, **_: [rec])
     assert grants.stats(root)['state'] == 'not-run'
     path = Path(rec['grant_path'] + '.observe.jsonl')
     path.write_text('')
@@ -121,7 +121,7 @@ def test_stats_invalid_observe_record_is_unknown(root, monkeypatch, invalid):
     from shantytown import ephemeral
     rec = {'name': 'eph-task-123abc', 'item': 'test-1', 'deadline': 1800000000}
     grant = grants.bind_job(root, rec, {'id': 'test-1'})
-    monkeypatch.setattr(ephemeral, 'records', lambda root: [rec])
+    monkeypatch.setattr(ephemeral, 'records', lambda root, **_: [rec])
     row = {'grant_digest': grant['digest'], 'command': 'home.play',
            'verdict': 'would-refuse', 'reason': 'not-granted'}
     if isinstance(invalid, dict):
@@ -206,5 +206,5 @@ def test_stats_counts_bound_and_unbound_act_commands(root, monkeypatch, bounds, 
     commands.append({'name': 'memory.query', 'reach': 'read', 'bound': {}})
     rec = {'name': 'eph-task-123abc', 'grant': {
         'rule_name': 'template', 'commands': commands}}
-    monkeypatch.setattr(ephemeral, 'records', lambda root: [rec])
+    monkeypatch.setattr(ephemeral, 'records', lambda root, **_: [rec])
     assert grants.stats(root)['bound_argument_share'] == expected

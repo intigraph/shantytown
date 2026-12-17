@@ -136,6 +136,20 @@ def _codex_launch_body(pane: str, text: str) -> bool:
             and bool(_STARTUP_MARKER.fullmatch(last)))
 
 
+def _codex_framed_body(pane: str, text: str) -> bool:
+    """Whether a Codex send must be one framed paste submitted only once settled.
+
+    Launch bodies always are. So is ANY body longer than one chunk: unframed
+    chunks arrive inside Codex's paste-burst heuristic, which folds them into
+    `[Pasted Content N chars]` placeholders that keep repainting after the
+    composer first looks nonempty. An Enter sent on that first frame was lost,
+    and a 3.2k-character tend notice sat unsubmitted in a planner's composer
+    while every later send was refused as occupied. A single framed paste
+    followed by the settled-composer wait is the path launch bodies already use.
+    """
+    return _codex_launch_body(pane, text) or len(text) > _SEND_CHUNK
+
+
 def _codex_submission_busy(screen: str) -> bool:
     from . import triage
     if triage.mid_flight(screen):
@@ -991,7 +1005,7 @@ class Tmux:
         # success nor failure is the worst of the three outcomes.
         from .codex_submission_trace import for_launch
         trace = for_launch(self.delivery_root, pane, text) if codex and submit else None
-        bracketed = codex and submit and _codex_launch_body(pane, text)
+        bracketed = codex and submit and _codex_framed_body(pane, text)
         if bracketed:
             # Unframed startup writes can still be draining after the composer
             # looks stable: Enter then joins Codex's heuristic paste burst and
@@ -1023,7 +1037,13 @@ class Tmux:
             # of a submit. Read the settled chrome before choosing its key.
             time.sleep(_CODEX_SETTLE_S)
             from . import triage
-            launch = _codex_launch_body(pane, text)
+            launch = _codex_framed_body(pane, text)
+            # Only startup bodies require the settled paste or nothing. A long
+            # ordinary body whose typed text Codex then takes out of the
+            # composer (into its queued follow-ups) ends the wait instead, and
+            # the checks after the key report what actually happened.
+            strict = _codex_launch_body(pane, text)
+            seen_typed = False
             previous_composer = None
             stable_polls = 0
             for poll in range(_CODEX_TYPED_POLLS):
@@ -1047,12 +1067,15 @@ class Tmux:
                     # Compare only the composer, so unrelated chrome cannot
                     # keep a settled paste waiting forever. This authorizes
                     # the first key only, never a retry of clipped input.
+                    seen_typed = True
                     composer = triage.codex_composer(current) or current
                     stable_polls = stable_polls + 1 if composer == previous_composer else 0
                     previous_composer = composer
                     if stable_polls >= _CODEX_LAUNCH_STABLE_POLLS:
                         break
                 else:
+                    if seen_typed and not strict:
+                        break
                     previous_composer = None
                     stable_polls = 0
             else:
@@ -1431,24 +1454,26 @@ class Tmux:
         # off without a single error anywhere (aegis-ihl7ie). Strip it here, at
         # the one call that starts a tmux server.
         from . import panemem, tmux_scope
-        subprocess.run(tmux_scope.launch_argv(self._cmd(*argv)),
-                       check=True, env=panemem.launch_env())
-        # Provenance marker: st launched this session, so st may stop
-        # it. Set immediately; if it fails, tear the session down rather than
-        # leave an un-owned session st created (which its own guard could never
-        # reap — a leak). All-or-nothing: a killable session, or nothing.
-        try:
-            subprocess.run(
-                self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-            from .ephemeral import is_ephemeral_name
-            if name.startswith('st-') and is_ephemeral_name(name[3:]):
-                # Preserve native exit facts until ordinary job teardown.
-                subprocess.run(self._cmd('set-option', '-w', '-t', name,
-                    'remain-on-exit', 'on'), check=True)
-        except Exception:
-            subprocess.run(self._cmd("kill-session", "-t", name),
-                           capture_output=True, text=True)
-            raise
+        from .roster_events import mutation
+        with mutation(self.delivery_root, replaced_pane=name):
+            subprocess.run(tmux_scope.launch_argv(self._cmd(*argv)),
+                           check=True, env=panemem.launch_env())
+            # Provenance marker: st launched this session, so st may stop
+            # it. Set immediately; if it fails, tear the session down rather than
+            # leave an un-owned session st created (which its own guard could never
+            # reap — a leak). All-or-nothing: a killable session, or nothing.
+            try:
+                subprocess.run(
+                    self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
+                from .ephemeral import is_ephemeral_name
+                if name.startswith('st-') and is_ephemeral_name(name[3:]):
+                    # Preserve native exit facts until ordinary job teardown.
+                    subprocess.run(self._cmd('set-option', '-w', '-t', name,
+                        'remain-on-exit', 'on'), check=True)
+            except Exception:
+                subprocess.run(self._cmd("kill-session", "-t", name),
+                               capture_output=True, text=True)
+                raise
         self._bound_memory(name)
         return name
 
@@ -1529,6 +1554,24 @@ class Tmux:
         first = r.stdout.split()
         return first[0] if first else None
 
+    def roster_sessions(self) -> dict[str, tuple[int, bool]]:
+        """A single local observation. Never capture a screen or export commands."""
+        result = subprocess.run(
+            self._cmd("list-panes", "-a", "-F",
+                      "#{session_name} #{session_created} #{pane_dead} #{pane_current_command}"),
+            capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            if "no server running" in result.stderr.lower():
+                return {}
+            raise OSError("unknown tmux sessions")
+        sessions = {}
+        for line in result.stdout.splitlines():
+            name, created, dead, command = line.split(maxsplit=3)
+            if dead not in ("0", "1") or not created.isdigit():
+                raise ValueError("unknown pane state")
+            sessions.setdefault(name, (int(created), dead == "0" and command not in SHELL_COMMANDS))
+        return sessions
+
     def sessions(self) -> list[str] | None:
         """EVERY session on this socket — ours and not. None if we cannot ask.
 
@@ -1584,7 +1627,7 @@ class Tmux:
         """Replace the PROCESS in the session's pane, KEEPING the session.
 
         This is the difference between cycling an agent and evicting its
-        operator, and it is the whole of Stiwi's 2026-09-21 complaint: "it
+        operator, and it is the whole of the operator's 2026-09-21 complaint: "it
         kicked me out of claude code and i had to reattach". `kill_session`
         destroys the session, and destroying a session DETACHES every client
         attached to it — so the human watching an agent get cycled was dropped
@@ -1626,7 +1669,9 @@ class Tmux:
             argv += ["-c", str(Path(cwd).expanduser().resolve())]
         pane_pid = self._pane_pid(name)
         from . import panemem
-        subprocess.run(self._cmd(*argv), check=True, env=panemem.launch_env())
+        from .roster_events import mutation
+        with mutation(self.delivery_root, replaced_pane=name):
+            subprocess.run(self._cmd(*argv), check=True, env=panemem.launch_env())
         # THE SAME BELT kill_session wears, for the same measured reason: a child
         # that ignores SIGHUP can ORPHAN and keep running — burning tokens,
         # invisible to every check st has — while a NEW agent runs in the pane it
@@ -1655,7 +1700,9 @@ class Tmux:
         dead_job = (name.startswith('st-') and is_ephemeral_name(name[3:])
                     and self.exit_observation(name) is not None)
         pane_pid = None if dead_job else self._pane_pid(name)
-        subprocess.run(self._cmd("kill-session", "-t", name), check=True)
+        from .roster_events import mutation
+        with mutation(self.delivery_root):
+            subprocess.run(self._cmd("kill-session", "-t", name), check=True)
         if pane_pid:
             self._kill_tree(pane_pid)
 

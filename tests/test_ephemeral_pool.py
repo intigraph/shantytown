@@ -202,7 +202,7 @@ def test_the_tend_reap_sweep_reports_an_overdue_ticket(store, monkeypatch, capsy
         "[ephemeral]\nmax_agents = 1\nqueue_ttl_minutes = 1\n")
     comments = []
     monkeypatch.setattr(cli, "_spawn_item_comment",
-                        lambda a: lambda i, b: comments.append((i, b)))
+                        lambda a, **_: lambda i, b: comments.append((i, b)))
     t = _ticket(root, "it-1", 1, 1.0, "1" * 12)          # enqueued near the epoch
     assert _st(root, "--reap") == cli.OK
     assert f"{t['id']} past queue TTL (1m): reported" in capsys.readouterr().err

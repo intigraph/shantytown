@@ -28,7 +28,10 @@ import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-NS = "http://aegis.gastown.local/ontology/"
+# The deployment's ontology namespace (aegis-oo2). At import this is the
+# ambient SHANTY_ONTO_NS or the example default; main() rebinds it to the
+# deployment's for the duration of one command, and refuses the example.
+NS = os.environ.get("SHANTY_ONTO_NS") or "http://shantytown.example/ontology/"
 PROV = "http://www.w3.org/ns/prov#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 XSD = "http://www.w3.org/2001/XMLSchema#"
@@ -166,17 +169,29 @@ def to_turtle(lanes: list[Lane]) -> str:
 
 # --- reading ----------------------------------------------------------------
 
-FIELDS = {
-    "name": f"{RDFS}label", "lead": f"{NS}laneLead", "selector": f"{NS}laneSelectorLabel",
-    "epic": f"{NS}laneEpic", "band": f"{NS}priorityBand", "share": f"{NS}minCapacityShare",
-    "executor": f"{NS}laneExecutor", "unattended_hours": f"{NS}unattendedAfterHours",
-    "source": f"{PROV}wasDerivedFrom",
-}
-#: Every lane triple, one row per value, so a second value for a singleton is
-#: seen rather than silently picked (the crew_lanes OPTIONAL form hides it).
-_PATTERN = (f"?lane a <{NS}CrewLane> ; ?p ?o . "
-            f"VALUES ?p {{ {' '.join(f'<{p}>' for p in FIELDS.values())} }}")
-LANE_TRIPLES = f"SELECT ?lane ?p ?o WHERE {{ {_PATTERN} }}"
+def _derived(ns: str) -> dict:
+    fields = {
+        "name": f"{RDFS}label", "lead": f"{ns}laneLead", "selector": f"{ns}laneSelectorLabel",
+        "epic": f"{ns}laneEpic", "band": f"{ns}priorityBand", "share": f"{ns}minCapacityShare",
+        "executor": f"{ns}laneExecutor", "unattended_hours": f"{ns}unattendedAfterHours",
+        "source": f"{PROV}wasDerivedFrom",
+    }
+    #: Every lane triple, one row per value, so a second value for a singleton is
+    #: seen rather than silently picked (the crew_lanes OPTIONAL form hides it).
+    pattern = (f"?lane a <{ns}CrewLane> ; ?p ?o . "
+               f"VALUES ?p {{ {' '.join(f'<{p}>' for p in fields.values())} }}")
+    return {"NS": ns, "FIELDS": fields, "_PATTERN": pattern,
+            "LANE_TRIPLES": f"SELECT ?lane ?p ?o WHERE {{ {pattern} }}"}
+
+
+def configure(ns: str) -> dict:
+    """Bind the module to namespace `ns`; return the previous binding."""
+    previous = {key: globals()[key] for key in ("NS", "FIELDS", "_PATTERN", "LANE_TRIPLES")}
+    globals().update(_derived(ns))
+    return previous
+
+
+globals().update(_derived(NS))
 _IRI = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|\\^`]+')
 
 
@@ -332,13 +347,30 @@ def main(argv=None) -> int:
                    help="deployment root (default: st's resolver: SHANTY_ROOT, walk-up, pointer)")
     c = sub.add_parser("check", help="read every lane and apply the consumer re-check")
     c.add_argument("--graph")
+    c.add_argument("--root", type=Path, default=None,
+                   help="deployment root (default: st's resolver: SHANTY_ROOT, walk-up, pointer)")
     args = parser.parse_args(argv)
-    from .quipu import QuipuRegistry
+    from .deployment import resolve_root, BY_CWD
+    from .quipu import QuipuRegistry, DEFAULT_ONTO
+    root, how = resolve_root(args.root)
+    deployment = root if how != BY_CWD and root.is_dir() else None
     try:
-        registry = QuipuRegistry(client_label="crew-lanes", timeout=30)
+        registry = QuipuRegistry(client_label="crew-lanes", timeout=30, root=deployment)
     except Exception as error:
         print(f"crew lanes UNKNOWN: registry unavailable: {type(error).__name__}: {error}")
         return 3
+    if registry.onto == DEFAULT_ONTO:
+        print("refused: the ontology namespace is not configured (SHANTY_ONTO_NS); "
+              "lanes are never read or written under the example namespace")
+        return 2
+    previous = configure(registry.onto)
+    try:
+        return _run(args, registry, root, how)
+    finally:
+        configure(previous["NS"])
+
+
+def _run(args, registry, root, how) -> int:
     if args.graph is not None and not _IRI.fullmatch(args.graph):
         print(f"usage: --graph must be an absolute IRI, got {args.graph!r}")
         return 2
@@ -362,8 +394,7 @@ def main(argv=None) -> int:
         return 2
     # One lock per DEPLOYMENT (rex-4): resolve the root the way st does, and never
     # invent one; a cwd-relative fallback would give each operator a private lock.
-    from .deployment import resolve_root, BY_CWD
-    root, how = resolve_root(args.root)
+    from .deployment import BY_CWD
     if how == BY_CWD or not root.is_dir():
         print(f"refused: no shantytown deployment root found ({root}); pass --root or set SHANTY_ROOT")
         return 2
