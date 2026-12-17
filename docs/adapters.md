@@ -347,6 +347,8 @@ The graph comes from the verified `sd where` result. Local stores and a positive
 identified legacy revision ledger retain the SDK adapter. A failed format probe,
 malformed field, ambiguous graph membership, truncated response or exhausted
 field/byte budget remains UNKNOWN; it does not authorize a hydration fallback.
+For remote `st work item show`, the item query checks both graphs for a legacy
+revision in the same request, avoiding a separate schema query and watermark.
 The projection sends the SDK's caller-declared attribution headers when present.
 
 Producer capacity admission supports an optional `capacity_read(id)` observation
@@ -638,3 +640,101 @@ fixture allowlist. With neither denylist configured, CI explicitly reports the
 skip. The repository supplies the mechanism; each deployment owns its list and
 fixture exceptions. This check does not modify runtime configuration or replace
 the pre-push guard.
+
+## Local roster events (experimental, off by default)
+
+The files registry and tmux can produce a local stream without tracker,
+peer, or pane-content reads. No CLI command enables it. A trusted owner
+can call `roster_events.adopt(root, producer, host)` once on a private
+writable root with a complete local card projection. Use a unique stable
+producer per deployment and host. Adoption creates `roster-events.sqlite3`
+and queues one snapshot. Repeated adoption preserves the epoch and cursor.
+Keep the database across restarts. A lost database requires explicit consumer
+re-adoption under a new epoch.
+
+Card writes and retirement, job card removal, launch, stop, confirmed process
+transitions, session teardown, holds and cycle writes trigger local observation.
+An unchanged projection emits nothing. A launch increments the instance even
+if it reuses a pane. No periodic roster read, heartbeat or idle wake is required.
+A generation is one distinct committed projection. Adopt with writers
+quiescent and upgrade all writers together. Keep the adjacent
+`roster-events.lock` file with the database on a local filesystem supporting
+`flock`. Covered writers serialize through that lock. Same-thread nested
+writes and repair are refused before the inner operation. One durable marker
+in the stream row precedes each mutation. Completing the observation clears
+it in the same transaction as the pending event, including a no-change
+completion with no event. An unsuccessful operation may have partial effects,
+so an exception leaves the marker set. A missing database with a surviving
+lock file also blocks writes. Losing both files is indistinguishable from
+never adopting the producer.
+
+On restart inspect `status(root)`. An `interrupted` marker means continuity
+is unknown, even if the current files and pane births look unchanged.
+Ordinary writes, deltas and `capture(root, "restart")` cannot clear it.
+Drain already committed receipts in order. After checking that cards, holds,
+cycle state and tmux are authoritative and no external operation is still
+running, call `capture(root, "gap")`. This queues one replacement snapshot
+and assigns fresh instances to every row. A failed repair preserves the
+marker. A clean restart can use `capture(root, "restart")` for a snapshot
+without resetting unchanged instances. Resume pending delivery from
+`next_due` even if a crash prevented the scheduling callback.
+
+Files and tmux cannot commit atomically with SQLite. A snapshot establishes
+current truth only. Consumers must reconcile outstanding actions across a
+gap before resuming, since transient holds, exits or launches cannot be
+reconstructed. External card edits and unsignalled pane changes need an
+owned lifecycle signal before cutover.
+
+Each event has exactly three fields. The type is `shantytown.roster.v1`,
+the ID is `shantytown.roster.v1:<producer>:<epoch>:<sequence>`, and the payload
+contains `producer`, `host`, `epoch`, a contiguous positive `sequence`,
+`snapshot`, `upsert` keyed by name and sorted `removed` names. Replace the
+whole local projection on a snapshot. Otherwise apply removals and upserts
+together. Rows carry role, reports_to, pane address, instance, held, cycling
+and state (up/down/unknown). Up means an observed non-shell, non-dead pane.
+It does not establish readiness for input. Cycling records request presence.
+Cycle refusal, expiry, work classification and alert routing require separate
+consumer reconciliation before retirement. No command, checkpoint, note,
+credential or screen text belongs in this stream.
+
+The limits are 256 local cards, 64 KiB per encoded envelope and 256 pending
+events. An unreadable source or overflow marks the journal unknown and
+requires explicit repair after the fault clears. Treat a missing or unreadable
+journal after adoption as unknown. Never infer an empty roster from silence.
+
+### Receipt and delivery contract
+
+A trusted local delivery owner supplies `chaski_sender(executable, emitters,
+label, state)` with absolute paths to the local chaski-event CLI, its emitter
+configuration and existing database. Authenticate the source through the
+local process and file access boundary. The CLI trusts its caller. Configure
+one external emitter with baseline emission and the exact event type.
+Wrap each writer and delivery invocation in
+`with delivery_wakeups(root, schedule)`. The injected scheduler must coalesce
+one-shot requests per root, with zero meaning immediate. Queue the wake
+without blocking the lifecycle writer. On wake or recovery call
+`drain(root, send)` to attempt up to eight deliveries and schedule remaining
+work. An empty queue schedules nothing. A sender must return true only after durable acceptance.
+The adapter sends frozen JSON on stdin and requires successful exit,
+`received: true`, the exact source ID and Chaski's label-bound event ID.
+Failures raise and retain the same bytes. Use `status(root)` for seq,
+unknown, backlog and next_due (Unix seconds). Schedule a one-shot retry only
+for backlog, with persisted exponential delay from one to 300 seconds.
+There is no installed drain, scheduler, listener or cross-host transport.
+
+Chaski's command sink passes the outer event as JSON on stdin. Decode the
+source envelope from its evidence string. Exit zero only after durable
+acceptance. Fan-out must persist independent progress for both consumers.
+Each commits cursor and state before ACK, accepts exact duplicates, rejects
+conflicting reuse and never regresses on stale input. Bound gap buffering
+and stay unknown until an authoritative snapshot. An idle stream does not
+expire merely because its last change is old. Verify transport health
+separately. Alert and ACK changes and pane input, submit and exit need their
+own triggers and cancellable one-shot deadlines. Recheck at send time.
+
+Keep the current delivery authority during shadow tests. Activation requires
+verified local access and cross-host delivery, recovery and rollback rehearsal,
+and natural events at both receivers with no missed or duplicate pages or
+false clears. Roll back by stopping the shadow owner and reverting producer
+hooks while retaining journal and cursors. Only owned configuration may
+retire the prior readers after approval.

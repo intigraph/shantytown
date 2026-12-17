@@ -34,6 +34,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .br import BrTracker, _failure_reason
+from . import operator_policy
 from .query_identity import sdk_subprocess_options, declared_read_operation
 from .answer import Answer
 from .protocols import ExternalGateConflict, WorkItem
@@ -167,6 +168,26 @@ class SdTracker(BrTracker):
 
     def _external_gate(self, item_id):
         """Only a single gate created by this deferral path may be replaced."""
+        return self._gate_state(item_id)[1]
+
+    def external_blocker_kind(self, item):
+        """The blocker kind an active deferral gate implies for a blocked item.
+
+        The native gate writes no blocker-kind label, so show read back
+        blocker_kind None for a gated item. Deriving it from the active gate
+        keeps a lapsed gate from leaving a stale label behind.
+        """
+        if item.blocker_kind is not None or item.status != "blocked":
+            return item.blocker_kind
+        try:
+            gate = self._external_gate(item.id)
+        except Exception:
+            # Display derivation only: an unreadable ledger keeps the old None.
+            return None
+        from .protocols import BLOCKER_KIND_LABELS
+        return BLOCKER_KIND_LABELS["external"] if gate else None
+
+    def _gate_state(self, item_id):
         result = self._bd_for(item_id, "show", item_id, "--comments-limit", "0", "--json")
         if result.returncode:
             raise RuntimeError("could not read external gate")
@@ -183,10 +204,10 @@ class SdTracker(BrTracker):
             elif state != "lapsed":
                 raise RuntimeError("external gate state indeterminate")
         if not active:
-            return None
+            return row["status"], None
         if len(active) != 1 or not active[0]["reason"].startswith("st work defer external: "):
             raise ExternalGateConflict("cannot replace unrelated or multiple active gates")
-        return active[0]
+        return row["status"], active[0]
 
     def _defer_external(self, item_id, previous, who, reason, deadline, matches):
         """sd ungate clears all gates. Recheck ownership after staging notes."""
@@ -201,10 +222,12 @@ class SdTracker(BrTracker):
                 raise RuntimeError(f"sd blockers {verb} failed (exit {result.returncode}): {cause}")
             return observed
 
-        current = self._external_gate(item_id)
+        status, current = self._gate_state(item_id)
         if current != previous:
             raise RuntimeError("external gate changed during deferral")
-        if matches(current):
+        # A matching gate on an item that never projected to blocked (gated
+        # while in_progress) does not hold it; replace it from open.
+        if matches(current) and status == "blocked":
             return current
         if previous and change("ungate") is not None:
             raise RuntimeError("previous gate still active")
@@ -553,6 +576,32 @@ class SdTracker(BrTracker):
             raise RuntimeError('sd msg show answer unreadable')
         return Answer.complete_read(value, how='sd msg show exact receipt')
 
+    def message_receipt(self, ident: str) -> Answer[dict | None]:
+        """One known receipt by ID; only sd's own NOT_FOUND answer is absent.
+
+        The overdue sweep used to confirm a known receipt by listing the
+        recipient's every window, expired mail included: for a lead with
+        thousands of messages that list ran past its 30s deadline on every
+        tend pass, so each pass ended in a client-closed Quipu read and the
+        pending reminder could never be confirmed. `msg show --all-windows`
+        answers the same question in one point read, expired mail included.
+        """
+        result = self._bd('msg', 'show', ident, '--all-windows', '--json')
+        if result.returncode:
+            try:
+                code = json.loads(result.stdout or 'null')['error']['code']
+            except (ValueError, TypeError, KeyError):
+                code = None
+            if code == 'NOT_FOUND':
+                return Answer.complete_read(None, how='sd msg show: no such message in any window')
+            raise RuntimeError(f'sd msg show failed: {_failure_reason(result)}')
+        value = json.loads(result.stdout)
+        if (not isinstance(value, dict) or value.get('id') != ident
+                or not isinstance(value.get('to'), str)
+                or not isinstance(value.get('text'), str)):
+            raise RuntimeError('sd msg show answer unreadable')
+        return Answer.complete_read(value, how='sd msg show exact receipt')
+
     def read_messages(self, ids: list[str], *, weeks: int = 2,
                       all_windows: bool = False) -> Answer[list[dict]]:
         scope = ["--all-windows"] if all_windows else ["--weeks", str(weeks)]
@@ -672,10 +721,11 @@ class SdTracker(BrTracker):
 
         def exact():
             row = self.stranded_read(identifier)
-            labels = set(row.get('labels') or [])
+            labels = {str(label).strip().lower() for label in row.get('labels') or []}
             if (row.get('id') != identifier or row.get('title') != 'P0 orphaned duty: ' + ident
                     or row.get('description') != description or 'orphaned-duty' not in labels
-                    or labels & {'needs-stiwi', 'blocked:human', 'desk', 'decision-needed'}
+                    # Any configured ASK label is an operator intervention.
+                    or labels & operator_policy.current().ask_labels
                     or row.get('priority') != 0
                     or row.get('status') not in {'open', 'closed'}
                     # An operator may re-route the repair and then close it

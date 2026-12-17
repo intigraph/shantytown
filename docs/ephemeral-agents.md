@@ -41,6 +41,42 @@ A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
+### Who may arm, and what a change request does on the forge
+
+Only the reviewed-head path arms. Inside an ephemeral job, `st` refuses to arm
+unless the caller is a review job making its own approve report. A task job
+never arms any PR, including its own. Every identity source is checked: the
+verified principal, `SHANTY_AGENT`, and the workspace or pane the process runs
+in. A job with no ledger entry is refused as well. Claude task jobs also get
+`gh pr merge`, `gh pr review` and `gh api` added to the denies in their
+`settings.local.json` after provisioning. Their provisioned allowlist is kept.
+Codex task rules already forbid these commands.
+
+On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
+review at the reviewed head and reads it back. Even if posting fails, it
+disarms auto-merge and dequeues the PR at its current head, with read-back.
+If the reaper cannot verify the verdict, it still attempts the disarm and
+reports the result. It leaves the job blocked and posts no review.
+
+A later approval can dismiss earlier `st` change reviews. Before each
+dismissal, `st` checks that the approved head is still the current PR head.
+A stale approval leaves the remaining reviews intact. Human reviews and
+reviews at the approved head stand. Each dismissal is read back before arming.
+
+With a shared token, GitHub rejects change requests on agent PRs opened by
+the same account (HTTP 422). The controls then are the one-time disarm and
+the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
+`st` can therefore re-arm the PR. A follow-up should enforce the veto through
+a required GitHub check that stays red until the blocking review is resolved.
+
+Arming re-reads the veto immediately before the forge mutation, including
+before a queue jump. That means the signed verdicts and the GitHub reviews and
+verdict comments. A signed `changes` record at this head refuses. So does a
+reviewer's latest GitHub review requesting changes, or a change request at any
+head with no later approve at this head. An unreadable signed source, when one
+is configured, is UNKNOWN and refuses.
+
 Add the `hold` label when you post blocking review comments, including reviews
 from the shared GitHub login. Remove it only after the blocking findings are
 resolved. `hold` and `do-not-merge` prevent admission even in review-mode-none
@@ -71,11 +107,50 @@ that spawn path; Release Please remains on its existing workflow.
 
 
 `st agent spawn --ephemeral` starts a short-lived, supervised agent for one job:
-review a PR, merge a PR, triage a red CI run, or do one small task. The
+review a PR, merge a PR, triage a red CI run, do one small task, or apply a merged change. The
 administrator or a lead manages these agents, and they report back to the
 administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
+
+## Scoped apply jobs
+
+`st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
+requires the current Forgejo main commit, one inventory group and explicit
+comma-separated tags. A fresh request must match a protected UID slot including
+`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
+Sites using registry profiles must publish an apply AgentType before use.
+
+The operator freezes an additional `apply` object in the launch manifest.
+Set `identity` to `scoped`, `forge_url` to the admission forge, `dispatcher` to
+the absolute neutral execution source path ending in
+`scripts/ansible-apply-dispatch.sh`, `lock_dir` to the manual lane's shared
+lock directory and `preflight_repo` to the declared inventory checkout.
+Supply absolute executable argument arrays for these commands.
+
+- `guard` checks operator holds, deployment policy
+  and scoped play eligibility. It receives the dispatcher's limit, tags, ref
+  and identity flags. Refuse legacy or bootstrap plays and unknown evidence.
+- Optional `stage` builds or stages the pinned artifact after admission.
+- `verify` is the stated read-only probe. Print a short, non-secret measurement
+  before and after. Exit nonzero for an unacceptable result.
+
+The job runs `st agent spawn --run-apply` once. Linux apply jobs use a
+per-launch Unix socket for consumption, turn tokens and reports. The listener
+drops to the controller UID before binding and exits with the harness. Each
+side verifies the other UID with kernel peer credentials. The controller
+consumes the frozen request under the ledger lock before acknowledging its
+digest. A missing acknowledgement stops the job. The reaper reads the retained
+messages from the controller ledger. All commands must work as the job UID
+with no new privileges, including the guard and both probes. No command may
+require local privilege elevation.
+The job uses its existing identity without a separate signing precondition.
+It runs the guard before the baseline and immediately before each stage,
+rehearsal and confirmation. It stages only if configured and uses the same
+dispatcher for rehearsal and confirmation. The dispatcher retains CI, scope,
+locking and rehearsal checks. A failed leg or hold stops the sequence. Report
+the before and after measurements or the blocked step to the lead. Reconcile
+uncertain effects before considering any new request.
 
 ## Terminal reconciliation (staged, disabled by default)
 
@@ -637,6 +712,19 @@ when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
 
+**Forge.** Each repository's forge is resolved the way the launch resolves it:
+the `[ephemeral.forge_by_repo]` mapping, then the shared checkout's origin, then
+the configured self-hosted API probe. Its open PRs are read from that forge with
+the job forge credential, so an unmapped Forgejo repository is recruited rather
+than read from GitHub and held as `pr-unknown`. A resolution that refuses is
+UNKNOWN, and that repository's items are skipped as `pr-unknown`.
+
+**The stop hook.** While recruitment is on, free ephemeral slots are the pool's
+to fill. The administrator's P0-plate stop rank no longer counts them as
+capacity, so it does not ask for a hand spawn into a slot the pool fills itself.
+The rank still counts free crew and the administrator's own slots. With
+`recruit = false`, the slots count as before.
+
 Both ranked fills and ready-work events check the current ready row for
 human asks, blocker kinds and open dependencies. Unreadable dependencies
 keep an event pending. For prerequisites outside the dependency graph,
@@ -685,6 +773,9 @@ samples with their original timestamp. A failed ready read clears them.
 The exporter never queries the tracker. Check observation age before
 interpreting a gap. `st_eph_pool_recruit_total{outcome}` counts ranked fill
 attempts by outcome (full, held, unknown, queued, refused or empty).
+`st_haul_ledger_unreadable_total` counts job-ledger and queue records that
+stop-hook haul selection could not read an item from. Such a record holds
+nothing, so a rising count is the only sign that a job may be missing its hold.
 
 The example Prometheus rule in `examples/alerts/ephemeral-pool.yml` fires after
 30 minutes with live jobs more than two below target while recruitment is
@@ -824,7 +915,11 @@ before any retry.
   that cannot be read is noted and the event is offered as recorded.
 - **Held** (settled, aegis-87h): a triage or fix (`task`) event never
   launches a job on a PR someone has already finished with or is working on:
-  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read);
+  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read),
+    unless a ci-red event's failing checks include one the base branch
+    requires. Auto-merge never fires on a red required check, so holding then
+    left #1419 with no fixer and no merge. An unreadable requirement leaves the
+    event pending;
   - a trusted comment (OWNER, MEMBER or COLLABORATOR) whose first line is
     `APPROVE at head <sha>` names the event's head, and no later trusted
     `REQUEST CHANGES at head <sha>` names the same head;
@@ -878,11 +973,28 @@ before any retry.
   failed escalation stays pending and retries on the next drain without spawning.
   Settlement follows durable escalation; retries use the same notification key. A
   capped PR does not land by itself; a human reviews, fixes or merges it. A
-  merge event for an approved head is never capped. Only drain-admitted reviews
-  count, so a review spawned by hand is not a round, and re-admitting the same
-  head is not a new round either.
+  merge event for an approved head is never capped. The drain counts each admitted head once.
+  A separate limit stops automatic reviews and repairs after three distinct
+  heads receive REQUEST-CHANGES on the item or forge PR. This includes manual
+  review results and archived jobs. If the merge gate requires a review, that
+  review follows the same limit. The pool skips capped items and queued
+  jobs recheck the limit at admission. The result goes to the lead with the
+  administrator as fallback. A manual repair remains available and receives
+  the prior review summaries for the PR as untrusted data.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
-  emitter bug. `--dry-run` prints the spawns and settles nothing.
+  emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
+  refused the same way). `--dry-run` prints the spawns and settles nothing.
+- **Forgejo `ci-green` landing** (no agent): the drain fetches the PR's base
+  and head into the repository's shared checkout, runs `pr-risk.py classify
+  --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
+  merge <record> --diff-bound` as a dry run, and `--execute` only when that
+  dry run says `ready: true` at the event's head. Tier 3 or a dry run that is
+  not ready settles `landing-refused`. An execute that is refused (HTTP 405),
+  times out or replies unreadably is never retried: the PR is read back once,
+  and the event settles `admitted` when it merged at the head, else
+  `landing-unknown` with the state read. Both settle once and exit 2. A missing
+  checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
+  fetch or classify stays pending.
 
 **Bad checkout refused at admission.** An explicit `--checkout` that does not
 exist, is not a git checkout, or has no remote naming `--repo` (owner/name, any
@@ -1061,7 +1173,7 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-lifetime_minutes = 60       # hard deadline per job; 0 = unlimited
+# lifetime_minutes = 60     # optional global override, 0 disables the deadline
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
@@ -1163,6 +1275,11 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read pr|pr-comments|reviews` or
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
+  On GitHub each run carries its `workflow_id`; a cancelled run with a newer run of the
+  same workflow on the same head is marked `superseded_by` that run and listed in
+  `superseded_run_ids`, never in `blocking_run_ids`, whatever state the newer run is in.
+  Only a completed, non-green run that nothing superseded is blocking. Review jobs
+  apply the same rule to `gh pr checks`, which lists a cancelled job as a failure.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
   current PR head. `ci-run` looks up the numeric global run ID in the
   repository's head-SHA-filtered run list (up to three pages of 50 runs).
@@ -1272,21 +1389,49 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   Quipu alone is not enough: any agent can currently write a
   `VerifierRegistration` and enroll its own key. Then
   chaski's rules: a verdict by the PR's author agent never counts, each other
-  agent's latest word counts, any `changes` blocks, an unknown author agent
+  agent's latest word counts, any `changes` blocks unless a trusted approval
+  of the same head was recorded after it (each review job signs under its own
+  name, so a re-review never replaced the first job's word; a tie keeps the
+  veto, and `SHANTY_VERDICT_APPROVAL_SUPERSEDES=off` restores "every veto
+  blocks"), an unknown author agent
   approves nothing. Untrusted approvals are ignored; valid non-author change
   requests still block regardless of signer trust. A Quipu read
   failure is "not approved".
+  Each verify peaks near a gigabyte on the Quipu server, so at most one
+  `POST /verdict/verify` is in flight per host across every st process: a
+  `flock` on `verdict-verify.lock` under `$XDG_STATE_HOME/shantytown`
+  (default `~/.local/state/shantytown`). A waiter gives up after 120 seconds and
+  that verify is "not approved", never skipped. Within one process, a
+  byte-identical verify already in flight waits for that answer instead of
+  asking again; no answer is ever shared through a file, so nothing on disk can
+  stand in for Quipu's trust answer. Each verify appends
+  `waiters`, `wait_ms` and `outcome` (`verified`, `coalesced`, `failed`,
+  `timeout`) to `verdict-verify.jsonl` in the same directory, and a contended
+  one also prints that line to stderr.
 - **Merge job.** It merges only the head its item pins. When it ends without
   merging, its lane frees at once (spacing counts merges only) and, if
   `lane_release` is set, st calls chaski's `lane release` with the request id.
 - **Preflight refusals.** `st repo pr` preflight ignores st's own kit in the
   worktree. When it refuses, it names the category in parentheses (for example
   `tracked or staged change` or `untracked path outside st's kit`), never the
-  path.
+  path. In a repository that tracks no `AGENTS.md` or `CLAUDE.md`, provisioning
+  creates them holding only st's tooling block. Preflight and the ending
+  checkpoint treat those untracked files as kit: they are never committed, a
+  DONE ending still opens its PR at the tested head, and the result names them
+  as left uncommitted. An untracked instruction file with any other text, an
+  empty one or a symlink still refuses.
 - **Authorship.** `st repo pr --create` records `<PR> aegis:authoredByAgent
   "<agent>"` so chaski and the gate can tell author from reviewer. When a task
   job's DONE ending opens its PR, the controller records the same fact for that
-  job and notes the result as `authorship` in the job's `end_publication`.
+  job. Both paths read back the author from the configured verdict graph and
+  store the result in the publication receipt. With no graph configured, the
+  note names the configuration root. GitHub PRs are keyed by their node ID;
+  Forgejo returns none, so a Forgejo PR is keyed by forge, repository and
+  number. A GitHub reply without a node ID, a write failure or an
+  unverified author leaves the PR open. The job prints an error and warns in
+  its ending summary that auto-merge will refuse. Transport errors report
+  the failed step and HTTP status when available. The summary replaces
+  oversized or nonprintable failure notes with a generic warning.
 
 The signer is st on the host, not the agent: ephemeral agents get a new name
 per spawn, so no human could register theirs. Key custody is quipu's v1
@@ -1344,8 +1489,8 @@ The generated worker prompt scopes deployment preflight to the action. Source-on
 edit/test/PR work does not require a per-job Shuttle key: the worker states
 `SKIPPED: per-job Shuttle key check (source-only work)` and continues. An advisory
 `shuttle_run` error is recorded rather than becoming a source-publication gate.
-An actual deploy/apply action still requires its signing key; a missing key remains
-MISSING and the action is refused. Ephemeral jobs cannot perform those actions
+Outside the dedicated scoped apply job, a deployment still requires its signing key; a missing key remains
+MISSING and the action is refused. Source jobs cannot perform those actions
 until the separate signing broker exists. This does not authorize key generation,
 injection, borrowing another identity, or bypassing a publication gate.
 
@@ -2215,6 +2360,19 @@ CI. The handoff includes `--expected-head` with the job's pin; require the nativ
 helper version that implements this option. This remains a handoff rather than
 an automatic merge. Operator holds and deployment safeguards still apply.
 
+### Commit checks in source worktrees
+
+For attended source jobs in linked Git worktrees, the launcher installs a
+`commit-msg` hook in the standard hooks directory. Only marked job gitdirs
+activate it. The hook checks the commit message and staged additions with
+the publication scanner. Correct flagged text and commit again. A custom
+hooks path or an existing foreign hook is preserved and the launcher reports
+the missing early check. Publication independently checks the committed range.
+
+Teardown removes the attended Codex rules file only when its recorded location
+and contents still match the job. A changed file or symlink is retained and
+the cleanup outcome is recorded in the ledger.
+
 ### Publishing an existing-PR task repair
 
 Task PR titles use `type(scope): description` without a tracker ID. For public
@@ -2273,7 +2431,9 @@ The `--timeout` limit applies separately to preparation and checks for each chec
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
-once; closed PRs are ignored. Several open PRs refuse implicit adoption; use
+once. Closed, unmerged PRs are ignored. A merged link or approval of the
+current open head holds the task unless the launcher gives
+`--despite-landed REASON`. Several open PRs refuse implicit adoption. Use
 `--pr N` to select deliberately. A link to a PR in another repository or forge
 is not this job's PR: it is skipped and the task starts a fresh branch. An
 unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
@@ -2458,6 +2618,17 @@ declared test dependencies (for shantytown, pyshacl) are present without changin
 job's Python.
 
 ## Per-repository job bounds (aegis-js1)
+
+Local deadlines default to one hour for review and merge, two hours for
+triage and six hours for task jobs. Registry profiles supply their own defaults.
+An explicit global lifetime overrides these defaults.
+
+The reaper also ends a live job as failed with cause `idle timeout` after
+30 minutes without a completed turn or a write to a nonempty job transcript.
+The clock starts at spawn. With no readable transcript, only completed turns
+reset it. This check remains active even with the deadline disabled. A long
+silent command can therefore time out. Publish-first tasks follow the usual
+checkpoint path before teardown, pushing unfinished work without opening a PR.
 
 `[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
 `[ephemeral.repo_limits."<owner>/<name>".<job>]` overrides those bounds for one
@@ -2748,6 +2919,36 @@ publish capability, broader job scope or exemption from downstream guards.
 An operator repairing the readiness check itself can therefore record that slice
 without silently disabling the publication or credential policy.
 
+### Already-landed items
+
+A fresh task spawn, a queue drain of a task ticket and an enqueue all refuse when
+the item's newest finished task job reported `done` by its own report and
+published nothing: no verified publication, no branch checkpoint and an end
+publication of `no-work`. That job checked the item and found nothing to change,
+and the next job almost always finds the same: in the ledger to 2026-12-16 the run
+after such a report again reported already landed or no change in 11 of 12 cases.
+A retry is not checked; it names its job deliberately.
+
+A crew comment on the item after that report lifts the hold, as it does for a
+blocked report: it is a new instruction. An unreadable comment history lifts
+nothing. `--despite-landed REASON` overrides; the reason is recorded in the job's
+`preflight_overrides`, and queued tickets keep it. The refusal quotes the report's
+first line and says whether the commits it cites are ancestors of
+`origin/HEAD` in the shared checkout, or that this is UNKNOWN.
+
+A task also refuses a merged PR found through item links or a resumed
+publication, and an open PR with approval on its current head. The latter
+check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
+comments, verified signed approvals and native reviews. An old head's approval
+does not count. Unreadable review history is UNKNOWN. A closed, unmerged PR
+does not hold new work.
+
+Use `--despite-landed REASON` for a follow-up slice. This does not make a
+closed PR writable. Omit `--pr` to start fresh after a merge. The existing
+`--no-pr` mode skips link adoption and resume for main-only work.
+A commit mentioning the item alone does not block launch. The check leaves
+closure to the lead because a single merge may cover only part of the item.
+
 ### Measuring refusal reduction
 
 Compare the first natural verdict cohort after installation with the recorded
@@ -2972,22 +3173,39 @@ the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
-A `done` ending finalizes instead of leaving a WIP draft. The title is the newest
-conventional `type(scope): summary` subject the job committed since its base, so
-the automatic `wip(task)` snapshot commit on top of a finished change does not hide
-it; a job with no conventional subject refuses with that reason rather than
-inventing a title. The body is the result summary. Instead of refusing, the public
+A `done` ending finalizes instead of leaving a WIP draft. The title describes the
+whole PR, not its newest commit: it is the most release-significant conventional
+`type(scope): summary` subject the job committed since its base (a breaking `!`
+first, then `feat`, `fix`, `perf`, `refactor`, then any other type; the newest wins
+among equals). A squash merge lands under the PR title, so a perf change titled
+from its last `style` commit was released under Style. The automatic `wip(task)`
+snapshot commit never titles a PR; a job with no conventional subject refuses with
+that reason rather than inventing a title. The body is the result summary. Instead of refusing, the public
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
 title and body updates are sanitized the same way. A new PR is created ready
 for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its title and body replaced and is marked ready for review, then read back. On
+its body replaced and is marked ready for review, then read back. Its title is
+replaced only when it is the WIP placeholder or not conventional: a follow-on job
+keeps the title the PR already carries. A job's own `--publish --pr-title` on an
+existing PR obeys the same rule, and replaces a real title only with
+`--pr-scope-change` and a type at least as significant; otherwise the result
+records `title_kept` and the body still updates. On
 GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows
 must listen on both so CI runs on the final title. On Forgejo the final title has
 no `WIP:` prefix. Blocked, partial and interrupted endings without a PR record
 `end_publication` state `pushed` with the branch and head; a PR that already exists
 (adopted or explicit) keeps its WIP placeholder. A finalized ending records `final: true` on `end_publication`.
+
+A non-`done` ending (including `st agent spawn --stop`) of a job bound to an existing
+PR never pushes to that PR. Its snapshot commit stays in the job worktree, and
+`end_publication` records state `local` with the branch, head, PR and workspace;
+the PR head is byte-identical after the ending. Pushing a stop's WIP commit to the
+PR branch moved approved, armed heads and dropped auto-merge. The job's own
+`--publish` and a `done` ending still update the PR. Teardown keeps a tree that
+holds unpushed commits; preservation cleanup may push them to a `wt/rescue/`
+branch, which is not a PR branch.
 
 A respawn selects the latest verified publication for the same item, repository
 and forge. A PR is adopted, and admission re-reads it and leases its current head;

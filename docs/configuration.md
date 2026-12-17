@@ -131,6 +131,7 @@ Rendered configuration does not prove a natural hook ran or metrics arrived.
 | `SHANTY_BR_BIN` | the `br` executable used by the br tracker backend. May be an installed shared-board transport that preserves the `br` CLI contract (including exit status), or a local executable. Declare it with `SHANTY_BACKEND="br"` in `[env]` so every command uses the same board. | `br` |
 | `SHANTY_SD_STORE` | the local seeds store file the `seeds` backend reads (`sd --store`). Name exactly one of this or `SHANTY_SD_QUIPU`; with neither, the backend REFUSES rather than let `sd` fall back to a default local store and report an empty board. | unset |
 | `SHANTY_SD_QUIPU` | the quipu server URL holding the seeds board (`sd --quipu`). | unset |
+| `SHANTY_SERIAL_AUTO_ENQUEUE` | Set to `1` to rank and enqueue one waiting Quipu approval per PR event drain. See [serial landing](serial-landing.md). | off |
 | `SHANTY_SERIAL_METRICS_URL` | Existing metrics server for Quipu serial auto-arm admission. Missing coordinates hold admission; see [serial landing](serial-landing.md). | unset |
 | `SHANTY_SERIAL_HOLD_FILE` | Existing operator hold file for Quipu serial admission. Missing declaration holds admission; an existing file refuses it. | unset |
 | `SHANTY_SD_PREFIX` | REQUIRED for the seeds backend: the id prefix the seeds store must report (`sd where`). Unset or a mismatch refuses. | none (required) |
@@ -215,8 +216,10 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_LANDING_AUTHOR` | `st agent spawn --drain-events`: the st agent name a Forgejo `ci-green` merge event is classified and landed as through `pr-risk.py` | unset (ci-green landings stay pending) |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
+| `SHANTY_VERDICT_APPROVAL_SUPERSEDES` | Merge-gate verdicts: a trusted non-author APPROVE recorded after another reviewer's REQUEST CHANGES on the same head supersedes it (a tie keeps the veto). `0`/`off`/`false`/`no` restores "any reviewer's veto blocks" for rollback. | on |
 | `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
 | `SHANTY_FORGE_HOST_ALIASES` | `st repo pr`: comma-separated exact origin hostnames allowed for the configured self-hosted forge API host, case-insensitive; no ports or wildcards; requests and credentials still use only `SHANTY_FORGE_URL` | empty (same host only) |
 | `SHANTY_FORGE_TOKEN` | API token for `--backend <forge-backend>` (issue read/write on the repo) | — |
@@ -241,9 +244,122 @@ store configuration, including on peer hosts; configure the receiving store and
 relaunch the pane after changing this setting. Prompts spool locally before the
 existing detached Quipu flush; attributed `[from x]` deliveries are excluded.
 
+## The operator (`[operator]`)
+
+Shantytown names no person in its source. Every label, title prefix and
+matcher that refers to the human who runs a deployment is derived from one
+handle, `name` (default `operator`):
+
+```toml
+[operator]
+name = "operator"            # lowercase handle
+notes_prefix = "operator"    # item-note fields; defaults to name
+repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
+vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namespace spellings
+ignore_handles = ["review"]  # handles in stored labels/titles that are not the operator
+handle_aliases = ["op"]      # further names of the SAME operator; read, never written
+```
+
+`handle_aliases` gives one operator a second name without a second operator.
+Every reader that matches the operator's handle accepts `name` or any alias:
+`needs-<alias>`/`decision-<alias>`/`blocked:needs-<alias>`/`needs-<alias>-decision`
+labels, titles starting with `ASK <alias>`, `<alias>-directive` labels and
+directive IRIs, `<alias>_quote` note fields and `[from <alias>] <alias> ruling:`
+lines. So haul, the Rule Zero feed, dispatch, stranded-work release, the gate
+backstop, directive ranking and `st ops doctor` treat them as the operator's.
+Writes and generated labels, titles and notices still use `name` (and
+`notes_prefix`) only. The stored rank queries take a single `directive_label`
+parameter, so their directive band still reads `<name>-directive` alone. An alias
+must be a lowercase handle, may not repeat `name`, may not also be listed in
+`ignore_handles`, and may not equal a crew member's name (a `[crew.<name>]` or
+`[agents.<name>]` table, or a card in the deployment's `crew/` directory). Any of
+those is refused at load, and the gate paths refuse with
+`operator policy UNKNOWN`, like any other `[operator]` error.
+
+`[operator]` is read on its own, not through the whole-file load, so a mistake
+in another table never resets the operator to the defaults. When `[operator]`
+itself cannot be read (the file is not valid TOML, or the table is invalid),
+there is no safe default: haul, the Rule Zero feed, dispatch, stranded-work
+release and the gate backstop refuse with `operator policy UNKNOWN` until it is
+fixed, rather than classify asks under the name `operator`.
+The Quipu CI classifier still protects its canonical repository. With unreadable
+aliases, auto-merge for other repositories requires the forge's base repository
+name to match the requested owner and repository.
+
+`vocabulary_aliases` lists earlier namespace IRIs that this deployment's stored
+Quechua facts may still use. Reads accept them as the canonical namespace
+(`https://w3id.org/intigraph/quechua/ns#`); nothing is written under them and
+stored facts are never rewritten. Without aliases, Quechua reads use the canonical namespace.
+For episodes and rulings, `st-context` also checks the deployment ontology.
+It lists the predicates checked and counts duplicate links only once before
+applying each section's limit.
+
+**Breaking upgrade: legacy vocabulary is no longer read by default.** Earlier
+releases always read one hard-coded earlier namespace for `blockedOn`,
+`Directive`/`aboutWorkItem`/`trackedBy` and the job catalogue's `sourceKind`,
+`owner` and `enabled`. That namespace is now read only when it is listed in
+`vocabulary_aliases`. A deployment whose stored facts still use it loses those
+facts on upgrade: legacy blocker edges stop holding work back, so blocked work
+reappears in ready lists and haul; directives linked only under it drop out of
+ranking and `st-context`; and a job catalogue spelled in it is refused. Before
+installing this release on such a deployment:
+
+1. Add the earlier namespace to `[operator] vocabulary_aliases` in
+   `shantytown.toml`. An older st refuses the unknown key, so install first and
+   add the key immediately after, before the next tend or haul runs.
+2. Reload the stored rank queries (see below).
+3. Run `st ops doctor`. Its `STORED BLOCKER VOCABULARY` row reads which
+   `blockedOn` spellings the tracker graphs actually hold and exits 1, naming
+   each one, when a spelling is neither canonical nor listed in
+   `vocabulary_aliases`; it exits 2 when the store cannot be read. A missing
+   alias otherwise looks exactly like "no blockers".
+
+The stop hook skips ready rows with nonempty `open_blockers`. Ranked pickup
+also stops if a fresh candidate read reports an open blocker. These checks
+depend on the tracker reporting the edges, so the alias still matters.
+
+The same applies to the operator's handle. Earlier releases built one handle
+into source; it is now `[operator] name` (default `operator`). A deployment
+whose stored items use another handle loses them as asks on upgrade:
+`needs-<old>`/`decision-<old>` labels and titles starting with `ASK <old>` (with or
+without a colon) stop keeping items
+off workers' hauls, `<old>-directive` items drop out of directive ranking, and
+`<old>_quote` notes stop feeding the gate backstop. Set `name` and
+`notes_prefix` to the handles those items use before the next tend or haul.
+`st ops doctor`'s `STORED OPERATOR NAMING` row reads the labels, ASK titles and
+`_quote` note fields the tracker graphs hold and exits 1, naming each spelling,
+when its handle is neither the configured one, one of its `handle_aliases`, nor
+listed in `ignore_handles`
+(for a crew name or a generic word such as `needs-review`); it exits 2 when the
+store or `[operator]` cannot be read.
+
+The rank queries (`queries/seeds-work-rank-v*.ttl`) take the directive label as
+the `directive_label` parameter. Reload the stored queries before installing a
+shantytown that passes it.
+
+Two release identities are repository settings, not source:
+`SHANTY_SHARE_REPOSITORY` (environment, default the project's repository) names
+where the repository share is published, and the repository variable
+`HOMEBREW_TAP_REPO` names the tap that `release.yml` notifies (unset: no
+notification; the tap reconciles on its own schedule).
+
+| Derived from `name` | Default |
+|---|---|
+| ASK labels | `needs-operator`, `decision-operator` (plus `blocked:human`, `desk`, `decision-needed`) |
+| Human-blocked labels | `blocked:needs-operator`, `needs-operator-decision` |
+| ASK title prefix (case-insensitive) | `ASK operator` |
+| Directive label and directive IRI prefix | `operator-directive`, `<ontology>operator-directive-` |
+| Ruling line read by the Stop reminder | `[from operator] operator ruling: ...` |
+| Person recorded by `cy record decision --by` | `person-operator` |
+
+`notes_prefix` names the ask provenance fields the gate backstop reads
+(`<prefix>_quote`, `<prefix>_source`, `<prefix>_ask_at`) and its notices
+(`<PREFIX> ASK NOT STARTED ...`). A deployment that already uses other
+spellings sets them here, never in source. Unknown keys are refused.
+
 ## Gate backstop recipients (`[escalation]`)
 
-The gate backstop sends stalled-gate notices and a Steve ask that has not been
+The gate backstop sends stalled-gate notices and an operator ask that has not been
 started to the administrator. The administrator is the one crew card whose role
 is `administrator`. On a host whose `[host] name` is set, only that host's cards
 and cards with no host count. If two cards hold the role, the backstop refuses:
@@ -756,9 +872,10 @@ retaining their existing order within each group.
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
 
 CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`.
-The PR-event drain sends notices once admission finishes, including refusals
-and caps. A slow launch can delay delivery. The durable inbox uses the same
-backend as `st inbox -d`.
+After discovery and head selection, the PR-event drain processes CI-red events
+first. It sends a notice as soon as each new red event has an admission outcome,
+including a hold, refusal or cap. Discovery and that event's own launch can still
+delay delivery. The durable inbox uses the same backend as `st inbox -d`.
 The recipient is the item's crew assignee (an ephemeral assignee resolves to its
 job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
 `[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
@@ -783,6 +900,9 @@ switch. When enabled, `owner` names the protected Quipu owner-map key,
 list of exact graph IRIs and `references` is an optional disjoint list of
 same-owner reference graph IRIs. `merge` accepts `"atomic"` (the default bound
 mini lifecycle) or `"held"` (standalone UNBOUND proposals, with empty references).
+For Seeds proposal writes in held mode, include both the board graph and its
+`#seeds-provenance` graph in `writable`. Seeds refuses a create if the
+provenance graph is missing.
 Held mode verifies and retains the final local head without merging or retiring;
 a verified hold does not change the job verdict. Duplicate members and unsupported settings
 refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)

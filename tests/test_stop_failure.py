@@ -452,3 +452,163 @@ def test_route_recipient_falls_back_when_the_liveness_probe_raises(tmp_path, cap
         raise OSError("fixture tmux socket gone")
     to, rose, note = stop_failure.route_recipient(registry, "w", probe)
     assert (to, rose) == ("admin", True) and "OSError" in note
+
+
+# The administrator's own safeguard hold once silenced every wake, escalation
+# and tend delivery to it for 33 hours: its notice went to itself, nothing could
+# clear the record but a hand mv, and a /cleared session stayed held.
+ADMIN = Agent(name="fixture-admin", role="administrator", pane="admin-pane")
+
+
+def _hold(root, card, payload=PAYLOAD):
+    registry = FilesRegistry(root / "crew")
+    registry.set(card)
+    settings = root / "settings.json"
+    settings.write_text(json.dumps(runtime.claude_settings_for_role(card.role, root)))
+    FilesLaunches(root / "launched").record(card.name, settings)
+    stop_failure.capture(root, card.name, payload, to=ADMIN.name,
+                         events=FilesEvents(root / "events"), plate=lambda n: (None, None),
+                         deliver=lambda t: "receipt")
+    assert stop_failure.state(root, card.name) == "safeguard-blocked"
+    return registry
+
+
+def _tend_report(root, monkeypatch, registry, box, card):
+    monkeypatch.setattr(cli, "_registry", lambda a: registry)
+    monkeypatch.setattr(cli, "_inbox", lambda *a, **kw: box)
+    monkeypatch.setattr(cli, "_plate", lambda a: lambda n: [])
+    report = SimpleNamespace(findings=[tend.Finding(card.name, "up", tend.SAFEGUARD_BLOCKED)])
+    return cli._safeguard_reports(SimpleNamespace(root=root), [card], report, NullPanes("❯ "))
+
+
+def test_administrator_hold_pages_the_operator_at_once_and_repages(tmp_path, monkeypatch, capsys):
+    registry = _hold(tmp_path, ADMIN)
+    monkeypatch.setenv("SHANTY_OPERATOR", "fixture-operator")
+    box = FilesInbox(tmp_path / "inbox")
+    _tend_report(tmp_path, monkeypatch, registry, box, ADMIN)
+    pages = box.unread("fixture-operator")
+    assert len(pages) == 1 and ADMIN.name in pages[0].body and "req_fixture" in pages[0].body
+    # The next tick inside the re-page interval stays quiet ...
+    _tend_report(tmp_path, monkeypatch, registry, box, ADMIN)
+    assert len(box.unread("fixture-operator")) == 1
+    # ... and a hold still open after it pages again.
+    path = stop_failure._path(tmp_path, ADMIN.name)
+    record = json.loads(path.read_text())
+    record["paged_at"] -= stop_failure.PAGE_AFTER + 1
+    path.write_text(json.dumps(record))
+    _tend_report(tmp_path, monkeypatch, registry, box, ADMIN)
+    assert len(box.unread("fixture-operator")) == 2
+    # A repeated failure does not restart the page clock.
+    before = json.loads(path.read_text())
+    stop_failure.capture(tmp_path, ADMIN.name, PAYLOAD, to=ADMIN.name,
+                         events=FilesEvents(tmp_path / "events"), plate=lambda n: (None, None),
+                         deliver=lambda t: "receipt")
+    after = json.loads(path.read_text())
+    assert (after["at"], after["paged_at"], after["pages"]) == (
+        before["at"], before["paged_at"], before["pages"])
+
+
+def test_worker_hold_pages_only_after_thirty_minutes(tmp_path, monkeypatch):
+    registry = _hold(tmp_path, CARD)
+    registry.set(ADMIN)
+    monkeypatch.setenv("SHANTY_OPERATOR", "fixture-operator")
+    box = FilesInbox(tmp_path / "inbox")
+    _tend_report(tmp_path, monkeypatch, registry, box, CARD)
+    assert box.unread("fixture-operator") == []
+    path = stop_failure._path(tmp_path, CARD.name)
+    record = json.loads(path.read_text())
+    record["at"] -= stop_failure.PAGE_AFTER + 1
+    path.write_text(json.dumps(record))
+    _tend_report(tmp_path, monkeypatch, registry, box, CARD)
+    assert len(box.unread("fixture-operator")) == 1
+
+
+def test_administrator_hold_without_a_declared_operator_is_loud(tmp_path, monkeypatch, capsys):
+    registry = _hold(tmp_path, ADMIN)
+    monkeypatch.delenv("SHANTY_OPERATOR", raising=False)
+    box = FilesInbox(tmp_path / "inbox")
+    _tend_report(tmp_path, monkeypatch, registry, box, ADMIN)
+    assert "page UNKNOWN" in capsys.readouterr().err
+
+
+def test_safeguard_sweep_is_mandatory_in_tend():
+    import inspect
+    source = inspect.getsource(cli)
+    assert ('_sweep("safeguard-report", lambda: _safeguard_reports(a, agents, rep, panes),\n'
+            '               must_run=True)') in source
+
+
+def test_fresh_conversation_downgrades_the_hold_to_an_alert(tmp_path):
+    _hold(tmp_path, ADMIN)
+    # The same conversation stopping cleanly is not yet evidence.
+    assert stop_failure.clear_recovered(tmp_path, ADMIN.name, {"session_id": PAYLOAD["session_id"]}) == ""
+    assert stop_failure.state(tmp_path, ADMIN.name) == "safeguard-blocked"
+    note = stop_failure.clear_recovered(tmp_path, ADMIN.name, {"session_id": "fixture-cleared"})
+    assert "downgraded" in note and "st agent failure --clear" in note
+    assert stop_failure.state(tmp_path, ADMIN.name) == stop_failure.RECOVERED
+    # An alert holds no delivery, and nothing but a clear deletes the record.
+    panes = NullPanes("❯ ")
+    rt = runtime.ClaudeRuntime(panes, lambda card: tmp_path / "settings.json", root=tmp_path)
+    assert "safeguard-blocked" not in cli._automatic_cycle_refusal(ADMIN, ADMIN.pane, panes, rt, tmp_path)
+    assert stop_failure.clear_recovered(tmp_path, ADMIN.name, {}) == ""
+    assert stop_failure._path(tmp_path, ADMIN.name).exists()
+    assert stop_failure.held_since(tmp_path, ADMIN.name) is None
+
+
+def test_repeated_clean_stops_downgrade_the_hold(tmp_path):
+    _hold(tmp_path, CARD)
+    for _ in range(stop_failure.RECOVERY_STOPS - 1):
+        assert stop_failure.clear_recovered(tmp_path, CARD.name) == ""
+        assert stop_failure.state(tmp_path, CARD.name) == "safeguard-blocked"
+    assert stop_failure.clear_recovered(tmp_path, CARD.name)
+    assert stop_failure.state(tmp_path, CARD.name) == stop_failure.RECOVERED
+
+
+def _failure(root, *argv):
+    return cli.main(["--root", str(root), "agent", "failure", *argv])
+
+
+def test_operator_clear_retires_the_hold_with_a_receipt(tmp_path, monkeypatch, capsys):
+    _hold(tmp_path, ADMIN)
+    monkeypatch.delenv("SHANTY_AGENT", raising=False)
+    monkeypatch.setenv("SHANTY_OPERATOR", "fixture-operator")
+    assert _failure(tmp_path, ADMIN.name) == 0
+    assert "safeguard-blocked" in capsys.readouterr().out
+    # A clear with no reason says no and keeps the hold.
+    assert _failure(tmp_path, ADMIN.name, "--clear") != 0
+    assert stop_failure.state(tmp_path, ADMIN.name) == "safeguard-blocked"
+    assert _failure(tmp_path, ADMIN.name, "--clear", "--reason", "reviewed the refusal", "--json") == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["cleared_by"] == "operator:fixture-operator"
+    assert receipt["requests"] == ["req_fixture"]
+    assert stop_failure.state(tmp_path, ADMIN.name) == ""
+    retired = json.loads(Path(receipt["record"]).read_text())
+    assert retired["cleared"]["reason"] == "reviewed the refusal"
+    lines = (tmp_path / "stop-failures.retired" / "receipts.jsonl").read_text().splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["agent"] == ADMIN.name
+    # Nothing left to clear is a refusal, not a second receipt.
+    assert _failure(tmp_path, ADMIN.name, "--clear", "--reason", "again") != 0
+
+
+@pytest.mark.parametrize("caller,held", [
+    (ADMIN.name, ADMIN),              # the held administrator cannot review itself
+    (CARD.name, ADMIN),               # a worker cannot clear the administrator
+    ("fixture-stranger", CARD),       # an unknown name is not a reviewer
+])
+def test_clear_refuses_reviewers_who_are_not_the_administrator_or_operator(
+        tmp_path, monkeypatch, capsys, caller, held):
+    registry = _hold(tmp_path, held)
+    registry.set(ADMIN)
+    registry.set(CARD)
+    monkeypatch.setenv("SHANTY_AGENT", caller)
+    assert _failure(tmp_path, held.name, "--clear", "--reason", "fixture") != 0
+    assert "refused" in capsys.readouterr().err
+    assert stop_failure.state(tmp_path, held.name) == "safeguard-blocked"
+
+
+def test_administrator_clears_a_worker_hold(tmp_path, monkeypatch):
+    registry = _hold(tmp_path, CARD)
+    registry.set(ADMIN)
+    monkeypatch.setenv("SHANTY_AGENT", ADMIN.name)
+    assert _failure(tmp_path, CARD.name, "--clear", "--reason", "reviewed") == 0
+    assert stop_failure.state(tmp_path, CARD.name) == ""

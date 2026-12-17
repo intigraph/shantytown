@@ -139,19 +139,24 @@ arguments or message text and are diagnostic declarations, not identities or
 authorization. Server logging and reader coverage are required to use them in
 a traffic census; sending the headers alone does not establish attribution.
 
-## Technical gates and Steve asks
+## Technical gates and operator asks
 
-`st work defer ITEM bead --reason 'resume_when: closed:TARGET' --dependency-reason 'Required API/schema/artifact from TARGET'` requires a one-line technical dependency. Queue order belongs on the plate. The target inherits the waiting item's priority before the item is deferred; an unconfirmed priority write stops without replaying it. A Steve ask behind a lower-priority target requires Sattler's `--sattler-reason`, recorded with the deferral. Dry runs write nothing.
+`st work defer ITEM bead --reason 'resume_when: closed:TARGET' --dependency-reason 'Required API/schema/artifact from TARGET'` requires a one-line technical dependency. Queue order belongs on the plate. The target inherits the waiting item's priority before the item is deferred; an unconfirmed priority write stops without replaying it. An operator ask behind a lower-priority target requires Sattler's `--sattler-reason`, recorded with the deferral. Dry runs write nothing.
 
 Declare `repo: NAME` and/or `epic: ID` on separate notes lines. Different or unknown scopes flag Sattler through the existing natural tend pass. The pass follows at most eight gate links and performs at most 25 additional exact metadata reads; unreadable/truncated/cyclic chains retain UNKNOWN or a cycle finding and never release work based on those findings. Stall events are delivered once per chain until resolution, with a persistent delivery ledger. No additional timer is installed.
 
-For an original Steve ask, retain these notes using the normal exact item notes update:
+For an original operator ask, retain these notes using the normal exact item notes update:
 
 ```text
-steve_quote: Exact requested work
-steve_source: Original request reference
-steve_ask_at: 2026-10-05T12:00:00Z
+operator_quote: Exact requested work
+operator_source: Original request reference
+operator_ask_at: 2026-10-05T12:00:00Z
 ```
+
+The field prefix is `[operator] notes_prefix` in `shantytown.toml`, which
+defaults to the configured operator `name` (`operator`). A deployment whose items
+already carry another prefix sets `notes_prefix` to it; notes under any other
+prefix are not read as asks.
 
 Use the original full UTC timestamp, never the item's creation/modification date. Optional `work_started_at: ...Z` records actual work start; an `in_progress` item also counts as started. After 72 hours without work the existing tend pass delivers one event to Sattler, then Hammond on the next still-unstarted pass. Failed deliveries stay pending. A quote without complete time/source gets one provenance-UNKNOWN notice to Sattler, without an age claim. Historical unannotated prose is not a registered ask; preserve and annotate its original provenance to track it.
 
@@ -159,7 +164,7 @@ Use the original full UTC timestamp, never the item's creation/modification date
 
 The existing natural `st fleet tend` pass sends at most one gate-backstop digest
 per recipient per pass. Sattler receives the selected stalled chains and pending
-Steve asks together; a verified ask escalation to Hammond remains a later pass.
+operator asks together; a verified ask escalation to Hammond remains a later pass.
 The 12-event and metadata-read budgets remain in force. Pending events and ask
 stages advance only after confirmed digest delivery; failed or indeterminate
 sends retain pending state without retrying within that pass.
@@ -184,7 +189,19 @@ The verdict does not release an item, rewrite priorities, or clear its gate.
 Keep a CI wait `in_progress` and record one exact event in the item's notes:
 `resume_when: ci-terminal:github/example/project@<full commit SHA>` (see the [adapter selectors](migration/provider-neutral-config.md#adapter-identifiers)
 for other forges), or `resume_when: installed:bobbin>=0.1.0`. This is an active
-wait with no defer date. Both the stop hook and the idle-haul sweep suppress
+wait with no defer date. Haul selection also honors an exact CI marker on
+ready work. If a CI marker has a `defer_until` backstop, the wait expires
+at that time. A live ephemeral job of any kind independently holds the item
+through teardown, as does a queued or claimed task ticket for it (the spawn
+guard's source). Haul selection reads the job ledger once per stop and logs
+each hold. A job record with an unknown state holds only the item it names,
+logged as UNKNOWN. A record with no readable item is logged and counted in
+`st_haul_ledger_unreadable_total`, and other items proceed. An unlistable
+ledger or unreadable event observation skips delivery. A Chaski CI event for the same
+item, forge, repository and commit can release the wait directly if it was
+observed strictly after the item's last update. If the timestamps tie,
+the update time is missing or invalid, or no matching event is recorded,
+haul selection checks the exact commit on the forge. Both the stop hook and the idle-haul sweep suppress
 repeat delivery while the event is pending or its observation is UNKNOWN.
 Terminal CI wakes the owner even when it failed or was cancelled; it does not
 approve a merge. An unreadable observation keeps the wait quiet and logs UNKNOWN.

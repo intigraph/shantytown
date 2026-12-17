@@ -5,7 +5,7 @@
 from collections import Counter
 import hashlib
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from urllib.parse import quote
@@ -506,6 +506,73 @@ def commits(read, base, head, *, item_exists=None, public=True):
             line[1:] for line in patch.splitlines() if line.startswith("+"))])
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+
+
+def staged(read, message, *, public):
+    """Use Git's index (including an alternate index for a partial commit)."""
+    item_exists = item_checker()
+    scan([("commit message", message)], item_exists=item_exists, public=public)
+    options = ("--unified=0", "--no-ext-diff", "--no-textconv", "--no-renames")
+    patch = read("diff", "--cached", *options)
+    merging = _merge_heads(read)
+    if merging:
+        # A merge's index differs from HEAD by everything the other side already
+        # published, so merging main into a stale PR was refused for main's own
+        # changelog lines. Only lines new to every parent are this commit's work.
+        patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
+                                             for parent in merging])
+    # The empty revision makes post-image reads use :path from the same index.
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+
+
+def _merge_heads(read):
+    """Return the other parents of a merge in progress, or none for a normal commit."""
+    path = Path(read("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").strip())
+    if not path.is_file():
+        return []
+    heads = path.read_text().split()
+    if not heads or not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head) for head in heads):
+        raise ValueError("unreadable merge parents")
+    return heads
+
+
+def _added_lines(patch):
+    """Map each file header to its added post-image lines in a --unified=0 patch."""
+    added, header, number = {}, None, 0
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            header = None
+        elif header is None and line.startswith("+++ "):
+            header = line
+            added.setdefault(header, {})
+        elif line.startswith("@@ "):
+            hunk = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", line)
+            number = int(hunk[1]) if hunk else 0
+        elif header is not None and line.startswith("+"):
+            added[header][number] = line[1:]
+            number += 1
+    return added
+
+
+def _common_additions(patches):
+    """Rebuild a patch holding only the index lines that every parent lacks."""
+    maps = [_added_lines(patch) for patch in patches]
+    out = []
+    for header, lines in maps[0].items():
+        common = sorted(n for n in lines if all(n in other.get(header, {}) for other in maps[1:]))
+        path = header[4:]
+        out.append(f"diff --git {path} {path}")
+        out.append(header)
+        for index, number in enumerate(common):
+            if not index or number != common[index - 1] + 1:
+                out.append(f"@@ -0,0 +{number} @@")
+            out.append("+" + lines[number])
+    return "\n".join(out)
+
+
+def _scan_patch(read, patch, head, *, item_exists, public):
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
     workflow = False

@@ -5,6 +5,7 @@ import re
 from datetime import timedelta
 from pathlib import Path
 from .deferrals import parse_conditions, parse_stamp
+from . import operator_policy
 from .files import write_json_atomic
 import json
 
@@ -14,10 +15,20 @@ def field(text, name):
     return values[0].strip() if len(values) == 1 else None
 
 
-def steve_ask(notes):
+def _note(key, notes=None):
+    """Item-note field <prefix>_<key> for the deployment's [operator]. With
+    `notes`, the prefix is the first of notes_prefix or an alias's that carries
+    a quote there, so an ask recorded under the operator's other handle is
+    still read as the operator's; without one, the canonical prefix."""
+    prefixes = operator_policy.current().notes_prefixes
+    prefix = next((p for p in prefixes if field(notes, f"{p}_quote")), prefixes[0]) \
+        if notes is not None else prefixes[0]
+    return f"{prefix}_{key}"
+
+
+def operator_ask(notes):
     """Original quote/time/source, never dateModified masquerading as ask time."""
-    quote, source, raw = (field(notes, k) for k in
-                          ('steve_quote', 'steve_source', 'steve_ask_at'))
+    quote, source, raw = (field(notes, _note(k, notes)) for k in ('quote', 'source', 'ask_at'))
     stamp = parse_stamp(raw)
     if (not quote or not source or not raw or not re.fullmatch(
             r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z', raw)):
@@ -45,10 +56,10 @@ def validate_gate(item, target, reason, sattler_reason='', authority='', adminis
             or not 0 <= item.priority <= 4 or not 0 <= target.priority <= 4):
         raise ValueError('gate priorities are UNKNOWN; set both before deferring')
     notes = item.notes or ''
-    if (steve_ask(notes) or field(notes, 'steve_quote')) and target.priority > item.priority:
+    if (operator_ask(notes) or field(notes, _note('quote', notes))) and target.priority > item.priority:
         admin = administrator() if callable(administrator) else administrator
         if not admin or authority != admin or not sattler_reason.strip() or '\n' in sattler_reason.strip():
-            raise ValueError('Steve ask behind lower priority requires Sattler --sattler-reason before inheritance')
+            raise ValueError('Operator ask behind lower priority requires Sattler --sattler-reason before inheritance')
     # A dependency may wait on an exclusive operation without editing its
     # admitted item. Such a write invalidates existing BEGIN/CAS custody.
     raw = getattr(target, 'agent_context', None)
@@ -244,7 +255,7 @@ class Backstop:
                         queue(self.administrator, prefix + ' -> '.join(chain) + ': ' + '; '.join(dict.fromkeys(reasons)),
                               entry, 'delivered', True, row['id'])
                     active[key] = entry
-            ask = steve_ask(notes)
+            ask = operator_ask(notes)
             if ask is not None and ask > self.now:
                 ask = None
             started_stamp = parse_stamp(field(notes, 'work_started_at'))
@@ -254,7 +265,9 @@ class Backstop:
                 key = 'ask:' + row['id'] + ':' + ask.isoformat()
                 previous = self.state.get(key, {})
                 stage = previous.get('stage', 0)
-                message = f"STEVE ASK NOT STARTED {row['id']} since {ask.isoformat()}; source: {field(notes,'steve_source')}; quote: {field(notes,'steve_quote')}"
+                label = operator_policy.current().notes.upper()
+                message = (f"{label} ASK NOT STARTED {row['id']} since {ask.isoformat()}; "
+                           f"source: {field(notes,_note('source', notes))}; quote: {field(notes,_note('quote', notes))}")
                 entry = {'root':row['id'], 'stage':stage}
                 if not cooling:
                     if stage == 0:
@@ -265,11 +278,11 @@ class Backstop:
                         queue(self.human_proxy, message + '; prior administrator delivery verified',
                               entry, 'stage', 2, row['id'])
                 active[key] = entry
-            elif field(notes,'steve_quote') and not ask:
+            elif field(notes,_note('quote', notes)) and not ask:
                 key = 'ask-unknown:' + row['id']
                 entry = {'root':row['id'], 'delivered':self.state.get(key, {}).get('delivered',False)}
                 if not entry['delivered'] and not cooling:
-                    queue(self.administrator, f"STEVE ASK PROVENANCE UNKNOWN {row['id']}: original quote/time/source required; age is UNKNOWN",
+                    queue(self.administrator, f"{operator_policy.current().notes.upper()} ASK PROVENANCE UNKNOWN {row['id']}: original quote/time/source required; age is UNKNOWN",
                           entry, 'delivered', True, row['id'])
                 active[key] = entry
         for recipient, group in pending.items():

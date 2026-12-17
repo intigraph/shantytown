@@ -268,11 +268,34 @@ def test_itemless_digest_one_line_per_repo_per_day(harness):
     notes = notify.itemless_digest(root, now, **opts)
     assert notices == [('lead', 'ITEM-LESS org/project 2026-12-12: 3 PR events got no job '
                         '(PRs #7, #8); no job record or title/body item named a work item',
-                        'itemless:org/project:2026-12-12')]
+                        notify.itemless_key('org/project', '2026-12-12'))]
     assert any('org/other' in n and 'owner UNKNOWN' in n for n in notes)
     # Same day again: the keyed delivery repeats the same key, never a new line.
     notify.itemless_digest(root, now + 60, **opts)
-    assert {k for _o, _t, k in notices} == {'itemless:org/project:2026-12-12'}
+    assert {k for _o, _t, k in notices} == {notify.itemless_key('org/project', '2026-12-12')}
+
+
+def test_itemless_digest_key_passes_the_inbox_key_grammar(harness):
+    """A repo name holds '/', which the delivery-key grammar refuses: the
+    digest went out keyed by it and every delivery failed as UNKNOWN."""
+    from shantytown.inbox import validate_delivery_key
+    root, _ev, _info, options, notices, _reads = harness
+    day = 1797033600.0
+    long_repo = 'org/' + 'r' * 100
+    for repo in ('org/project', long_repo):
+        _itemless(root, repo, 7, day + 60)
+
+    def strict(owner, text, key):
+        validate_delivery_key(key)
+        notices.append((owner, text, key))
+    notes = notify.itemless_digest(root, day + 86400 + 1, registry=options['registry'],
+                                   fallbacks={'org/project': 'lead', long_repo: 'lead'},
+                                   deliver=strict)
+    assert not any('UNKNOWN' in n for n in notes), notes
+    assert len({k for _o, _t, k in notices}) == 2
+    assert notify.itemless_key('a.b/c', 'd') != notify.itemless_key('a/b.c', 'd')
+    with pytest.raises(ValueError):
+        validate_delivery_key('itemless:org/project:2026-12-12')
 
 
 def test_itemless_digest_ignores_other_refusals_and_survives_a_broken_inbox(harness):

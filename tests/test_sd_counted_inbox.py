@@ -128,6 +128,38 @@ def test_counted_snapshot_watermark_failure_reads_full_native(wire):
         box.unread_count('reader')
 
 
+def test_counted_snapshot_replaces_raced_page_once(wire):
+    box = native_box(wire)
+    calls = []
+
+    def raced(recipient):
+        calls.append(recipient)
+        if len(calls) == 1:
+            wire.tx += 1
+            return page(100)
+        return page(1)
+
+    box._tracker.message_inbox = raced
+    assert box.unread_count('reader') == 1
+    assert box.unread_count('reader') == 1
+    assert calls == ['reader', 'reader']
+
+
+def test_counted_snapshot_store_change_is_not_retried(wire):
+    box = native_box(wire)
+    original = box._tracker.message_inbox
+
+    def moved(recipient):
+        wire.store = 'different-store'
+        wire.tx += 1
+        return original(recipient)
+
+    box._tracker.message_inbox = moved
+    with pytest.raises(RuntimeError, match='watermark moved'):
+        box.unread_count('reader')
+    assert wire.calls.count('native') == 1
+
+
 def test_counted_snapshot_movement_stays_unknown(wire):
     box = native_box(wire)
     original = box._tracker.message_inbox
@@ -137,6 +169,7 @@ def test_counted_snapshot_movement_stays_unknown(wire):
     box._tracker.message_inbox = moving
     with pytest.raises(RuntimeError, match='watermark moved'):
         box.unread_count('reader')
+    assert wire.calls.count('native') == 2
 
 
 # --- aegis-n1lu: counts never fall back to the unbounded message listing ------

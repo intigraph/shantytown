@@ -903,7 +903,7 @@ def test_after_turn_hold_gates_live_idle_worker_until_explicit_relaunch(tmp_path
     assert feed_check.free_feedable_workers(reg, panes, _Runtime(), tmp_path) == ["weaver"]
 
 
-@pytest.mark.parametrize("label", ["desk", "needs-stiwi", " DESK ", " Needs-Stiwi "])
+@pytest.mark.parametrize("label", ["desk", "needs-operator", " DESK ", " Needs-Operator "])
 def test_human_surface_ready_work_does_not_trap_the_coordinator(label):
     ready = [
         {"id": "human", "title": "operator account action", "labels": [label]},

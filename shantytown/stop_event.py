@@ -386,9 +386,16 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
             if _ephemeral_bounds(root, me, _my_context_k(reg, panes, me)) == 'unproved':
                 return 1
         return 0
+    recovered = ""
     if root is not None:
-        from .stop_failure import clear_recovered
-        clear_recovered(root, me)
+        from .stop_failure import clear_recovered, state as failure_state
+        if failure_state(root, me) == "safeguard-blocked" and payload is None:
+            # The session_id tells a /cleared conversation from the blocked one.
+            from . import stop_outcome
+            payload = stop_outcome.read_payload()
+        recovered = clear_recovered(root, me, payload)
+        if recovered:
+            print(f"stop_event: {recovered}", file=sys.stderr)
     try:
         from .routing_identity import with_remote_lead
         reg = with_remote_lead(reg, me, root)
@@ -409,6 +416,8 @@ def _send(reg: FilesRegistry, events: FilesEvents, panes, me: str,
         _plate_of(root, me) if root is not None else (None, "?", []))
     outcome = {"label": "unavailable"}
     detail = routing.detail or None
+    if recovered:
+        detail = f"{detail}; {recovered}" if detail else recovered
     if root is not None and item:
         from . import stop_outcome
         command = deployment_default(root, "SHANTY_STOP_JEV_COMMAND")
@@ -838,9 +847,10 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                               tracker=tracker)
         from .frozen import eligible
         active = eligible(active, root=root)
-        from .quiet_waits import ready as quiet_wait_ready
-        active = quiet_wait_ready(active, root=root,
-                                  log=lambda text: print(text, file=sys.stderr))
+        from .feed_check import haul_filter
+        available = haul_filter(root, lambda msg: print(msg, file=sys.stderr))
+
+        active = available(active)
         resume = active[0] if (active and
                                harness_name == "codex") else None
         if active and resume is None:
@@ -881,8 +891,11 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
         mine = []
         if resume is None:
             all_ready = _bd_json(["ready", "--limit", "0"], cwd, root=root, reg=reg)
-            all_ready = eligible(all_ready, root=root)
-            mine = _assigned_to(me, all_ready)
+            # A native blocker on a ready row overrides queue membership
+            # for both assigned work and unowned ranked alternatives.
+            all_ready = [row for row in eligible(all_ready, root=root)
+                         if not row.get("open_blockers")]
+            mine = available(_assigned_to(me, all_ready))
             if not mine:
                 asks = held_asks + _owned_asks(me, all_ready)
                 if asks:
@@ -944,7 +957,7 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                 raise RuntimeError("ranked pickup requires a proven Seeds adapter")
             verdict = haul_governor_verdict(root, card)
             def admit_ranked(rows):
-                return admitted_haul(startable_here(root, reg, rows), card, verdict,
+                return admitted_haul(startable_here(root, reg, available(rows)), card, verdict,
                     lambda msg: print(msg, file=sys.stderr), root=root)
             choice, claimed_by_rank = next_after_anchor(
                 root, all_ready, mine, owner=me, board=tracker.prove_store().graph,

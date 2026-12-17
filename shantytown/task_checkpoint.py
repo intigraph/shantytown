@@ -17,8 +17,11 @@ def _save(root, rec):
         eph.write(root, current)
 
 
-def snapshot(rec, *, git=eph._git):
-    """Commit source changes without accidentally committing the launcher's kit."""
+def snapshot(rec, *, git=eph._git, left=None):
+    """Commit source changes without accidentally committing the launcher's kit.
+
+    Instruction files that carry only st's projected block stay uncommitted;
+    their names are appended to `left` so the ending can report them."""
     ws = rec['workspace']
 
     def read(*args):
@@ -44,6 +47,8 @@ def snapshot(rec, *, git=eph._git):
         if kit or projected:
             if name in staged:
                 raise eph.Refused('checkpoint refuses staged launcher files')
+            if projected and left is not None:
+                left.append(name)
             continue
         if instruction:
             raise eph.Refused('checkpoint instruction changes need an explicit source commit')
@@ -64,14 +69,70 @@ CONVENTIONAL = re.compile(r'(feat|fix|perf|refactor|docs|test|chore|ci|build|sty
                           r'(\([^()\s][^()\r\n]*\))?!?: \S.*')
 
 
+# Release significance, most significant first. A squash merge lands under the
+# PR title, so release-please classes the whole PR by it: a PR titled with its
+# newest commit ("style: satisfy clippy" on top of a perf change) was released
+# under Style, and follow-on jobs renamed a feat PR to fix, refactor, then test.
+SIGNIFICANCE = ('feat', 'fix', 'perf', 'refactor')
+
+
+def significance(title):
+    """Sort key for a conventional title: lower is more release-significant.
+
+    A breaking marker outranks every type because it alone forces a major bump."""
+    title = (title or '').strip()
+    match = CONVENTIONAL.fullmatch(title)
+    if not match:
+        return (2, len(SIGNIFICANCE))
+    kind = match.group(1)
+    breaking = title[match.end(2) if match.group(2) else match.end(1)] == '!'
+    return (0 if breaking else 1, SIGNIFICANCE.index(kind) if kind in SIGNIFICANCE else len(SIGNIFICANCE))
+
+
+def pr_title(subjects):
+    """The PR-wide title among the job's own commit subjects, newest first.
+
+    The most significant conventional subject wins; among equals the newest is
+    the author's latest wording. Non-conventional subjects (the wip snapshot)
+    never title a PR."""
+    titles = [line.strip() for line in subjects if CONVENTIONAL.fullmatch(line.strip())]
+    return min(titles, key=significance, default='')
+
+
+def _real_title(title):
+    """The existing PR title as a keepable conventional title, or '' for a placeholder.
+
+    Forgejo marks drafts with a WIP: prefix, so the title under it is judged."""
+    title = re.sub(r'^(?:WIP:|\[WIP\])\s*', '', (title or '').strip(), flags=re.IGNORECASE)
+    if title == WIP_TITLE or not CONVENTIONAL.fullmatch(title):
+        return ''
+    return title
+
+
+def kept_title(current, proposed, *, scope_change=False):
+    """The title an existing PR should carry after a later publication.
+
+    A PR title describes the whole PR, and the PR already has one. A later job
+    may replace it only by declaring a scope change, and never with a less
+    significant type. A placeholder or non-conventional title is not a choice
+    anyone made, so the proposed title replaces it."""
+    existing = _real_title(current)
+    if not existing:
+        return proposed
+    if scope_change and significance(proposed) <= significance(existing):
+        return proposed
+    return existing
+
+
 def final_metadata(rec, head, summary):
     """Title and body for a DONE ending, taken from the job's own record.
 
     DONE jobs whose own --publish never landed ended as WIP drafts that no title
     check accepts, so CI never ran and each PR needed a hand retitle. Refuse
-    rather than invent a title: the newest conventional subject the job itself
-    committed is what the author chose. The automatic snapshot commit on top of
-    a finished change must not hide that subject and strand the WIP draft.
+    rather than invent a title: the most release-significant conventional
+    subject the job committed is the one that describes the PR (pr_title). The
+    automatic snapshot commit on top of a finished change must not hide it and
+    strand the WIP draft.
     """
     ws = rec.get('workspace')
     if not ws or preflight.git(ws, 'rev-parse', 'HEAD') != head:
@@ -79,7 +140,7 @@ def final_metadata(rec, head, summary):
     base = rec.get('worktree_base_sha')
     span = f'{base}..{head}' if base else head
     subjects = preflight.git(ws, 'log', '--format=%s', '-n', '50', span).splitlines()
-    title = next((line.strip() for line in subjects if CONVENTIONAL.fullmatch(line.strip())), '')
+    title = pr_title(subjects)
     if not CONVENTIONAL.fullmatch(title):
         raise eph.Refused('DONE publication refused: head commit subject is not a conventional '
                           'type(scope): summary title; commit the finished change with one')
@@ -113,7 +174,7 @@ def _sanitize(api, repo, forge, fields):
     return values, public, sorted({kind for _, kind in removed})
 
 
-def update_metadata(rec, receipt, title, body, *, api):
+def update_metadata(rec, receipt, title, body, *, api, scope_change=False):
     """Set the job's own PR title and/or body after a verified publication.
 
     Task jobs may not run `gh pr edit` or `gh api` (exec policy), yet the task
@@ -122,7 +183,11 @@ def update_metadata(rec, receipt, title, body, *, api):
     (aegis-n27d.8.2 M1). The update runs the same gates as finalize(): the
     public-text guard, the item trailer, the head still being the published
     head, and a read-back. It never changes draft state; a DONE ending still
-    finalizes."""
+    finalizes.
+
+    An existing PR title is replaced only with scope_change declared and a type
+    at least as significant (kept_title); otherwise the title is kept and the
+    receipt says why, while the body still updates."""
     from . import task_publication
     if title is None and body is None:
         return receipt
@@ -150,13 +215,25 @@ def update_metadata(rec, receipt, title, body, *, api):
             raise eph.Refused('PR head moved after publication; metadata unchanged')
         return info
 
-    bound(api(path))
+    kept = None
+    info = bound(api(path))
+    if 'title' in patch:
+        wanted = kept_title(info.get('title'), patch['title'], scope_change=scope_change)
+        if wanted != patch['title']:
+            kept = ('existing PR title kept: a later publication replaces it only with '
+                    '--pr-scope-change and a type at least as significant')
+            del patch['title']
+        elif info.get('title') == wanted:
+            del patch['title']
+    if not patch:
+        return {**receipt, 'metadata': [], **({'title_kept': kept} if kept else {})}
     api(path, patch, method='PATCH')
     info = bound(api(path))
     if ('title' in patch and info.get('title') != patch['title']
             or 'body' in patch and (info.get('body') or '').strip() != patch['body'].strip()):
         raise eph.Refused('PR metadata read-back UNKNOWN; inspect the PR before retrying')
-    return {**receipt, 'metadata': sorted(patch), **({'redacted': redacted} if redacted else {})}
+    return {**receipt, 'metadata': sorted(patch), **({'redacted': redacted} if redacted else {}),
+            **({'title_kept': kept} if kept else {})}
 
 
 def finalize(rec, receipt, title, body, *, api):
@@ -183,7 +260,13 @@ def finalize(rec, receipt, title, body, *, api):
         return info
 
     info = bound(api(path))
-    api(path, {'title': title, 'body': body}, method='PATCH')
+    # A follow-on job's DONE ending used to rename a feat PR to its own newest
+    # subject; the PR keeps the title that already describes it.
+    title = kept_title(info.get('title'), title)
+    patch = {'body': body}
+    if info.get('title') != title:
+        patch['title'] = title
+    api(path, patch, method='PATCH')
     if forge != 'forgejo' and info.get('draft'):
         node = info.get('node_id')
         if not isinstance(node, str) or not node:
@@ -410,9 +493,21 @@ def record_author(root, rec, result):
     and could never arm auto-merge. Best-effort: the PR exists either way.
     """
     try:
-        return preflight.record_authorship(result, root=root, actor=rec['name'])
+        return preflight.record_authorship(result, root=root, actor=rec['name'],
+                                            repo=rec['repo'], loud=True)
     except Exception as error:  # noqa: BLE001 - a missing fact is reported, never fatal
-        return f'authorship NOT recorded: {type(error).__name__}'
+        return preflight.authorship_failure(rec['repo'], result.get('number', '?'),
+                                            preflight.authorship_error('author recording', error), loud=True)
+
+
+def _bound_pr(rec, receipt):
+    """The existing PR this job is bound to, or None."""
+    from . import task_publication
+    if rec.get('pr'):
+        return rec['pr']
+    if receipt.get('verified') is True and receipt.get('pr'):
+        return receipt['pr']
+    return task_publication.adopt_pending_pr(rec).get('pr')
 
 
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):
@@ -425,8 +520,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
     outcome = {'state': 'unpublished', 'reason': 'checkpoint interrupted; inspect before retrying'}
     rec['end_publication'] = outcome
     _save(root, rec)
+    left = []
     try:
-        head = snapshot(rec)
+        head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
             raise eph.Refused(rec['publication_refusal'])
         base = rec.get('worktree_base_sha')
@@ -438,6 +534,14 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
         if (receipt.get('verified') is True and receipt.get('head') == head and receipt.get('pr')
                 and verdict != 'done'):
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
+        elif verdict != 'done' and (pr := _bound_pr(rec, receipt)):
+            # A stopped job bound to an existing PR pushed its wip snapshot onto
+            # that PR's branch, which disarmed an approved, armed head. Only the
+            # job's own explicit publication or a DONE ending may move a PR head;
+            # any other ending keeps the work in the worktree, named here.
+            branch = preflight.git(rec['workspace'], 'symbolic-ref', '--short', 'HEAD')
+            outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
+                       'workspace': rec['workspace']}
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -445,7 +549,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             with (api_context() if api_context else nullcontext(api)) as request:
                 receipt = publish(rec, head, api=request, verdict=verdict, summary=summary,
                                   root=root)
-            authorship = receipt.pop('authorship', None)
+            prior = rec.get('publication') or {}
+            if prior.get('authorship') and prior.get('pr') == receipt.get('pr'):
+                receipt.setdefault('authorship', prior['authorship'])
             rec['publication'] = receipt
             if receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -459,10 +565,13 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
                 outcome['final'] = True
             if receipt.get('redacted'):
                 outcome['redacted'] = receipt['redacted']
-            if authorship:
-                outcome['authorship'] = authorship
+        if receipt.get('authorship'):
+            outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
+    if left:
+        # Reported, never committed: provisioning's block is not the job's source.
+        outcome['uncommitted'] = list(left)
     saved = rec.get('branch_checkpoint') or {}
     if outcome['state'] == 'unpublished' and saved.get('head'):
         # This ending's own checkpoint failed; an earlier verified push of the
@@ -472,6 +581,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
     _save(root, rec)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
+    if outcome['state'] == 'local':
+        where = (f" {outcome['branch']} at {outcome['head']} kept in the job worktree; "
+                 f"PR #{outcome['pr']} head unchanged")
     if 'checkpoint' in outcome:
         number = unverified_number(saved.get('pr'))
         if number is not None:
@@ -483,6 +595,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
+    if left:
+        where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
 
 

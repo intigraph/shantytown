@@ -347,7 +347,9 @@ def codex_composer(screen: str) -> str | None:
                    re.search(r'⚠\s+\d+\s+warnings?\s+·\s+f2 to view', strip_attrs(row))
                    or strip_attrs(row).strip().lower() == 'tab to queue message'))
                for row in lines[footer + 1:]):
-        return None
+        # A composer body that merely mentions "codex" is not a footer; the
+        # strict rule-framed reader still decides whether a composer is there.
+        return _codex_footerless_composer(lines)
     for start in range(footer - 1, max(-1, len(lines) - 81), -1):
         if _bold_codex_prompt(lines[start]):
             return '\n'.join(lines[start:codex_body_end(lines, start, footer)]).rstrip()
@@ -356,6 +358,7 @@ def codex_composer(screen: str) -> str | None:
 
 # A row that is nothing but box-drawing rule: Codex frame chrome, not input.
 _CODEX_RULE = re.compile(r'\s*─{20,}\s*')
+_CODEX_WARNING_ROW = re.compile(r'\s*⚠\s+\d+\s+warnings?\s+·\s+f2 to view\s*')
 
 
 def _bold_codex_prompt(raw: str) -> bool:
@@ -383,7 +386,14 @@ def _codex_footerless_composer(lines) -> str | None:
     the footer. Without it, require the whole frame instead: the last row is a
     rule, and the nearest bold `›` above it sits directly under another rule.
     A bare rule, or a prompt glyph without the upper rule, stays NO-BOX.
+
+    The same frame can end on the "⚠ 1 warning · f2 to view" row under the
+    lower rule, still with no model footer. A tend notice sat unsubmitted in
+    that composer for hours while --show printed NO-BOX and tend could neither
+    clear nor redeliver. Only that exact warning row may follow the rule.
     """
+    while lines and _CODEX_WARNING_ROW.fullmatch(strip_attrs(lines[-1])):
+        lines = lines[:-1]
     if not lines or not _CODEX_RULE.fullmatch(strip_attrs(lines[-1])):
         return None
     bottom = len(lines) - 1

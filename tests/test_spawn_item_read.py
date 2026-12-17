@@ -103,6 +103,7 @@ def test_snapshot_comments_project_like_the_graph_query(no_query):
     _row(COMMENTS, comments_folded=2),                 # folded family
     _row(COMMENTS, comments_omitted=3),
     _row([dict(COMMENTS[0], id="1")]),                 # malformed position
+    _row([dict(COMMENTS[0], issue_id="another-item")]),
     _row(COMMENTS, id="another-item"),                 # a different item's row
     None,
 ])
@@ -208,3 +209,22 @@ def test_presence_read_refuses_a_truncated_answer(monkeypatch):
     monkeypatch.setattr(seeds_item, "_query", lambda *a, **k: {"rows": [], "truncated": True})
     with pytest.raises(ValueError):
         seeds_item.present_items(Tracker(_row([])), ["fixture-a1"])
+
+
+def test_launch_cannot_infer_snapshot_identity_from_the_request(monkeypatch):
+    from shantytown import cli
+    raw = _row(COMMENTS)
+    del raw["id"]
+    monkeypatch.setattr(cli, "_tracker", lambda a: Tracker(raw))
+    args = SimpleNamespace()
+    assert cli._spawn_item_context(args, ITEM) == ""
+    assert args._spawn_item_shown is args._spawn_item_snapshot is None
+
+
+def test_wrong_typed_columns_cannot_prove_absence(monkeypatch):
+    from shantytown import seeds_item, query_terms
+    monkeypatch.setenv("ST_SEEDS_TYPED_CELLS", query_terms.FORMAT)
+    result = {"columns": ["other"], "rows": [], "truncated": False}
+    monkeypatch.setattr(seeds_item, "_query", lambda *a, **k: result)
+    with pytest.raises(ValueError, match="presence columns"):
+        seeds_item.present_items(Tracker(_row([])), [ITEM])

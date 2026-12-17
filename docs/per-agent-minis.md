@@ -167,6 +167,25 @@ ledger and spawn plate record `base = "UNBOUND"`, with no invented home identity
 or cut. The default `merge = "atomic"` continues to require a bound descriptor;
 held mode requires the native standalone descriptor.
 
+For example, a standalone Seeds board needs writable membership for both
+the proposal and its provenance. Use the same board IRI for the owner map's
+`graph` and the Seeds `--graph` selector.
+
+```toml
+[ephemeral.mini]
+enabled = true
+owner = "scratch"
+directory = "/private/controller/minis"
+merge = "held"
+writable = ["urn:project:board", "urn:project:board#seeds-provenance"]
+references = []
+```
+
+With UNBOUND-capable `quipu` and `sd` on PATH, run
+`RUN_NATIVE_MINI=1 python -m pytest -q tests/test_mini_native.py` to check
+a scratch launch, proposal write, report and recovery pass. The test supplies
+its own owner map and uses a simulated worker launch.
+
 On report or terminal stop in held mode, the controller reads status and verifies
 the local identity, head, registry and fence state. It records `held-unbound`,
 retains the mini and includes “merge held: proposals retained in mini <name> at

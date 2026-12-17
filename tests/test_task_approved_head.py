@@ -73,7 +73,7 @@ def test_spawn_uses_bound_head_before_settings(store, monkeypatch):
     root, _, launched = store
     repo = cli._resolve_repo('o/n')
     _, head = heads(repo)
-    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg: record(head)['publication_binding'])
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg, task_args=None: record(head)['publication_binding'])
     original = eph.write_attended_settings
     def settings(rec, **kwargs):
         assert git(rec['workspace'], 'rev-parse', 'HEAD') == head
@@ -149,5 +149,8 @@ def test_repair_prompt_allows_merge_and_path_resolution_without_head_switch(job)
                administrator='admin', max_turns=40)
     prompt = eph.prompt(rec)
     assert 'merge the current base branch into this branch' in prompt
+    # A merge into a mergeable PR adds only main's history, which a stale scrub refused.
+    assert 'If the PR reads mergeable, do not merge the base branch' in prompt
+    assert 'If the PR reads\n   mergeable, do not merge the base branch' in eph._PR_TRIAGE
     assert 'git restore --ours --worktree -- <paths>' in prompt
     assert 'fresh controller launch if a head move is needed' not in prompt

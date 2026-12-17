@@ -69,6 +69,15 @@ def candidate(monkeypatch):
     # These API orchestration cases use synthetic SHAs and no source checkout.
     # Real commit scanning is exercised by the scratch and publication suites.
     monkeypatch.setattr("shantytown.publication_text.commits", lambda *a, **kw: None)
+    # CLI dispatch chooses the forge before candidate(), even in a local validation clone.
+    real_git = p.git
+
+    def fixture_git(checkout, *args):
+        if args == ("remote", "get-url", "origin"):
+            return f"https://github.com/{REPO}.git"
+        return real_git(checkout, *args)
+
+    monkeypatch.setattr(p, "git", fixture_git)
     value = {"head": HEAD, "head_ref": "feature", "base": BASE,
              "base_ref": "main", "files": ["src/shared.py"]}
     monkeypatch.setattr(p, "candidate", lambda *a: deepcopy(value))
@@ -444,6 +453,29 @@ def test_cli_create_overlap_no_disposition_is_success(candidate, monkeypatch, tm
     assert rc == 0 and output['created'] and len(forge.writes) == 1
     assert forge.writes[0]['draft'] is False
     assert 'Advisory: PR #1' in forge.writes[0]['body']
+
+
+def test_cli_ephemeral_creation_reports_missing_node(candidate, monkeypatch, tmp_path, capsys):
+    import json
+    from shantytown import publication_receipt
+    from shantytown.cli import main
+
+    forge = Forge()
+    receipts = []
+    monkeypatch.setattr(p, "github", forge)
+    monkeypatch.setenv("SHANTY_AGENT", "eph-task-example")
+    monkeypatch.setattr(publication_receipt, "submit",
+                        lambda root, name, receipt, checkout: receipts.append(receipt))
+    (tmp_path / "shantytown.toml").write_text('[ephemeral]\nverdict_graph = "urn:test:graph"\n')
+    body = tmp_path / "body.md"
+    body.write_text("Concrete change")
+    rc = main(["--root", str(tmp_path), "--backend", "files", "repo", "pr", REPO,
+               "--bead", "project-new", "--create", "--title", "New work", "--body-file", str(body)])
+    output = capsys.readouterr()
+    assert rc == 0 and len(forge.writes) == 1
+    assert f"ERROR authorship NOT recorded for {REPO}#99: create result missing node_id" in output.err
+    assert json.loads(output.out)["authorship"] == receipts[0]["authorship"] == (
+        "NOT recorded: create result missing node_id")
 
 
 def test_duplicate_appears_during_advice_still_prevents_second_post(candidate):

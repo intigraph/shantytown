@@ -73,10 +73,10 @@ def test_original_ask_candidates_are_scoped_without_description(monkeypatch):
  calls=[]
  def query(proof,q,timeout):
   calls.append(q)
-  return dict(rows=wire(status='open',notes='steve_quote: Data\nsteve_ask_at: 2026-10-05T12:00:00Z\nsteve_source: original') if 'AS ?predicate' in q else [dict(subject=S,graph=G)])
+  return dict(rows=wire(status='open',notes='operator_quote: Data\noperator_ask_at: 2026-10-05T12:00:00Z\noperator_source: original') if 'AS ?predicate' in q else [dict(subject=S,graph=G)])
  monkeypatch.setattr(seeds_plate,'_query',query)
  rows=seeds_plate.deferred_rows(PROOF,include_asks=True).exact()
- assert rows[0]['status']=='open' and any('CONTAINS(?markerNotes, "steve_quote:")' in q for q in calls)
+ assert rows[0]['status']=='open' and any('CONTAINS(?markerNotes, "operator_quote:")' in q for q in calls)
  assert all('description' not in q and '?s ?p ?o' not in q for q in calls)
 def test_gate_target_metadata_closed_and_batch_bound(monkeypatch):
  calls=[]
@@ -177,7 +177,7 @@ def test_backstop_splits_candidate_union_without_losing_classes(monkeypatch):
         for predicate in ('scheduledTime', 'deferUntil'):
             assert any('"open"' in q and predicate in q for q in scoped)
         for status in ('open', 'blocked', 'in_progress'):
-            assert any(f'"{status}"' in q and 'steve_quote:' in q for q in scoped)
+            assert any(f'"{status}"' in q and 'operator_quote:' in q for q in scoped)
         for status in ('open', 'blocked'):
             assert any(f'"{status}"' in q and 'resume_when:' in q for q in scoped)
 
@@ -225,7 +225,7 @@ def test_split_candidate_set_equals_union_on_real_graphs(monkeypatch):
                  ('open', seeds_plate.SCHEMA + 'scheduledTime', None),
                  ('open', seeds_plate.SEEDS + 'ontology/deferUntil', None)]
         cases += [(status, None, marker) for marker, statuses in (
-            ('steve_quote:', ('open', 'blocked', 'in_progress')),
+            ('operator_quote:', ('open', 'blocked', 'in_progress')),
             ('resume_when:', ('open', 'blocked'))) for status in statuses]
         for i, (status, date, marker) in enumerate(cases):
             subject = rdf.URIRef(S + str(len(expected)))
@@ -242,7 +242,7 @@ def test_split_candidate_set_equals_union_on_real_graphs(monkeypatch):
             store.add((subject, rdf.RDF.type, rdf.URIRef(seeds_plate.SCHEMA + 'Action')))
             store.add((subject, rdf.URIRef(seeds_plate.SEEDS + 'ontology/status'), rdf.Literal(status)))
             if status == 'closed':
-                store.add((subject, rdf.URIRef(seeds_plate.SEEDS + 'ontology/notes'), rdf.Literal('steve_quote: no')))
+                store.add((subject, rdf.URIRef(seeds_plate.SEEDS + 'ontology/notes'), rdf.Literal('operator_quote: no')))
     queries, found = [], set()
     def query(proof, q, timeout):
         if 'AS ?predicate' in q:

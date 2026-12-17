@@ -64,9 +64,9 @@ def definition_digest(raw: dict) -> str:
 
 
 def resolve(kind, *, expected=None, runner=None):
-    if kind not in (*NAMES, 'merge', 'triage'):
+    if kind not in (*NAMES, 'merge', 'triage', 'apply'):
         raise DefinitionUnavailable(f'unknown job kind {kind!r}')
-    name = NAMES['task'] if kind in ('merge', 'triage') else NAMES[kind]
+    name = NAMES['task'] if kind in ('merge', 'triage', 'apply') else NAMES[kind]
     if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
         raise DefinitionUnavailable('invalid pinned definition digest')
     binary = shutil.which('shuttle')

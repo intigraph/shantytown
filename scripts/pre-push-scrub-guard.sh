@@ -364,7 +364,7 @@ if [ "${1:-}" = "--selftest" ]; then
     if grep -nEq "$TICKET_PATTERNS" "$tmp/clean"; then echo "FAIL ticket fires on clean: $ok"; fail=1; else echo "ok   ticket silent on: $ok"; fi
   done
   if printf 'ssh://git@forge.invalid/x/y.git' | grep -qE "$INTERNAL_HOST_RE"; then echo "ok   recognises the internal forge"; else echo "FAIL internal forge unrecognised"; fail=1; fi
-  if printf 'git@github.com:scbrown/x.git' | grep -qE "$INTERNAL_HOST_RE"; then echo "FAIL treats github as internal"; fail=1; else echo "ok   treats github as public"; fi
+  if printf 'git@github.com:example/x.git' | grep -qE "$INTERNAL_HOST_RE"; then echo "FAIL treats github as internal"; fail=1; else echo "ok   treats github as public"; fi
   # ── THE LIVE CONFIG, not a stand-in (aegis-m3jpf) ──────────────────────────
   # Everything above asserts on a SYNTHETIC pattern, and this file used to say
   # that proving the mechanism was "the only thing this file is now responsible
@@ -740,14 +740,14 @@ PUBLIC_ARTIFACT_RECORD='  {"name": "nvidia-curand-cu12", "sha256": "b32331d4f4df
     for arm in nested_wheel nested_wheel_pair nested_tar nested_tar_pair valid other_repo checksum other_file filename filename_build filename_long_version tar tar_underscore path_version address_path intermediate_address_path malformed_wheel bare10 bare172 bare192 hostport private_host query fragment userinfo relative malformed malformed_label malformed_port escaped unsupported_scheme parser_failure message_version message_address message_mixed ambiguous extra_address extra_field later_leak named_host; do
       mkdir -p src/gpu_runtime || exit 1
       record=$PUBLIC_ARTIFACT_RECORD
-      destination=https://github.com/scbrown/bobbin.git
+      destination=https://github.com/example/bobbin.git
       path=$fixture
       case "$arm" in
         checksum) record=${record/b32331d4/wrongpin} ;;
         extra_address) record="$record 10.255.255.2" ;;
         extra_field) record=${record%\}}', "endpoint": "10.255.255.2"}' ;;
         other_file) path=another.json ;;
-        other_repo) destination=https://github.com/scbrown/another.git ;;
+        other_repo) destination=https://github.com/example/another.git ;;
         nested_wheel) record='pkg-1.10.255.255.1-py3-none-any.whl' ;;
         nested_wheel_pair) record='pkg-1.10.255.255.1-py3-none-any.whl package-10.3.9.90-py3-none-any.whl' ;;
         nested_tar) record='pkg-1.192.168.255.1.tar.gz' ;;

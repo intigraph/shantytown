@@ -279,8 +279,12 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     if forge == 'forgejo':
         info.pop('author_association')
     calls = []
+    page = 'limit=50' if forge == 'forgejo' else 'per_page=100'
+    evidence = [f'repos/owner/repo/issues/7/comments?{page}', f'repos/owner/repo/pulls/7/reviews?{page}']
     def request(path):
         calls.append(path)
+        if path in evidence:
+            return []
         if path == 'repos/owner/repo':
             return dict(full_name='owner/repo', archived=False, mirror=False,
                         permissions={'push': True})
@@ -297,6 +301,7 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
                '--item', 'item-1', '--head', SHA, '--harness', 'claude', '-n') == cli.OK
     assert bool(calls) == (job != "review" or forge == "forgejo")
+    assert [path for path in calls if path in evidence] == (evidence if job == 'task' else [])
     assert not launched
 
 
@@ -462,3 +467,193 @@ def test_unproved_review_history_refuses(which, bad):
     with pytest.raises(eph.Refused, match=f'complete {which[:-1]} history is unproved'):
         lifecycle.land('owner/repo', 7, SHA, request=broken, run=run)
     assert calls == []
+
+
+# The deterministic ci-green lane: classify, dry merge, execute, never an agent.
+
+def ci_green_event(forge='forgejo'):
+    return dict(event(forge), reason='ci-green')
+
+
+def test_ci_green_merge_is_forgejo_only():
+    assert pe.parse(json.dumps(ci_green_event()))['reason'] == 'ci-green'
+    with pytest.raises(ValueError, match='only a Forgejo PR'):
+        pe.parse(json.dumps(ci_green_event('github')))
+    with pytest.raises(ValueError, match='never recruits'):
+        pe.parse(json.dumps(dict(event(job='review'), forge='forgejo', reason='ci-green')))
+
+
+class Lane:
+    """A fake forge and pr-risk: each step's reply is set per case."""
+
+    def __init__(self, tmp_path, *, tier=1, dry=None, execute=None, merged_after=True,
+                 origin='https://forge.example/owner/repo.git'):
+        self.checkout = tmp_path / 'checkout'
+        (self.checkout / '.git').mkdir(parents=True)
+        self.records = tmp_path / 'records'
+        self.tier, self.origin, self.merged_after = tier, origin, merged_after
+        self.dry = dry if dry is not None else dict(ready=True, head=SHA, executed=False)
+        self.execute = execute if execute is not None else (0, dict(ready=True, head=SHA, executed=True))
+        self.calls, self.executed = [], False
+
+    def request(self, path):
+        if path.endswith('/status'):
+            return dict(sha=SHA, state='success', statuses=[{'status': 'success'}])
+        if history(path):
+            return []
+        info = pull()
+        info['base']['ref'] = 'main'
+        return dict(info, merged=self.executed and self.merged_after)
+
+    def run(self, argv, **kwargs):
+        self.calls.append(argv)
+        out = lambda rc, body='', err='': SimpleNamespace(returncode=rc, stdout=body, stderr=err)
+        if argv[0] == 'git':
+            return out(0, self.origin + '\n') if 'get-url' in argv else out(0)
+        command = argv[2]
+        if command == 'classify':
+            return out(0, 'TOOL noise\n' + json.dumps(dict(id='rec-1', tier=self.tier, floor=0, unavailable=None)))
+        if '--execute' in argv:
+            if self.execute == 'timeout':
+                self.executed = True
+                raise subprocess.TimeoutExpired(argv, 300)
+            rc, body = self.execute
+            self.executed = rc == 0 or self.execute[1] == 'lost'
+            return out(rc, json.dumps(body) if isinstance(body, dict) else '',
+                       '' if rc == 0 else 'REFUSED: HTTPError HTTP 405')
+        if isinstance(self.dry, int):
+            return out(self.dry, '', 'REFUSED: PR checks not complete green: build pending')
+        return out(0, json.dumps(self.dry))
+
+    def land(self, **kw):
+        return lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=self.checkout,
+                                       records=self.records, request=self.request, run=self.run,
+                                       environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'}, **kw)
+
+    def helper_calls(self):
+        return [c[2:] for c in self.calls if c[0] != 'git']
+
+
+def test_ci_green_lane_classifies_dry_runs_then_executes(tmp_path):
+    lane = Lane(tmp_path)
+    state, receipt = lane.land()
+    assert state == 'merged' and 'exact-main CI' in receipt
+    record = str(lane.records / f'owner__repo-7-{SHA}.json')
+    merge = ['merge', record, '--checkout', str(lane.checkout), '--diff-bound',
+             '--author', 'landing-bot', '--expected-head', SHA]
+    assert lane.helper_calls() == [
+        ['classify', '--forge', 'forgejo', '--repo', 'owner/repo', '--pr', '7',
+         '--checkout', str(lane.checkout), '--output', record, '--author', 'landing-bot'],
+        merge, [*merge, '--execute']]
+    fetch = next(c for c in lane.calls if 'fetch' in c)
+    assert fetch[-2:] == ['refs/heads/main', 'refs/pull/7/head']
+
+
+def test_ci_green_lane_dry_run_never_runs_the_helper(tmp_path):
+    lane = Lane(tmp_path)
+    assert lane.land(dry_run=True)[0] == 'dry-run'
+    assert lane.calls == []
+
+
+@pytest.mark.parametrize('case', ['tier3', 'not-ready', 'other-head', 'dry-refused'])
+def test_ci_green_lane_refuses_without_execute(tmp_path, case):
+    lane = Lane(tmp_path, tier=3 if case == 'tier3' else 1,
+                dry={'not-ready': dict(ready=False, head=SHA), 'other-head': dict(ready=True, head='c' * 40),
+                     'dry-refused': 2}.get(case))
+    with pytest.raises(lifecycle.LandingSettled) as error:
+        lane.land()
+    assert error.value.outcome == pe.LANDING_REFUSED
+    assert 'no retry' in str(error.value)
+    assert not any('--execute' in c for c in lane.calls)
+    assert len(lane.helper_calls()) == (1 if case == 'tier3' else 2)
+
+
+@pytest.mark.parametrize('case', ['405', 'timeout', 'lost'])
+def test_ci_green_lane_reads_back_a_failed_execute_once(tmp_path, case):
+    lane = Lane(tmp_path, execute={'405': (2, None), 'timeout': 'timeout', 'lost': (0, 'lost')}[case],
+                merged_after=case == 'lost')
+    if case == 'lost':
+        # The reply was unreadable but the forge says merged at the head: that is a merge.
+        assert lane.land()[0] == 'merged'
+    else:
+        with pytest.raises(lifecycle.LandingSettled, match='read back state=open merged=False') as error:
+            lane.land()
+        assert error.value.outcome == pe.LANDING_UNKNOWN
+    assert sum('--execute' in c for c in lane.calls) == 1
+
+
+def test_ci_green_lane_unreadable_readback_is_unknown(tmp_path):
+    lane = Lane(tmp_path, execute=(2, None))
+    reads = []
+    real = lane.request
+    def request(path):
+        reads.append(path)
+        if any('--execute' in c for c in lane.calls):
+            raise OSError('transport')
+        return real(path)
+    lane.request = request
+    with pytest.raises(lifecycle.LandingSettled, match='PR state UNKNOWN') as error:
+        lane.land()
+    assert error.value.outcome == pe.LANDING_UNKNOWN
+
+
+@pytest.mark.parametrize('origin', ['https://forge.example/other/repo.git', 'https://elsewhere.example/owner/repo.git'])
+def test_ci_green_lane_refuses_a_foreign_checkout_before_classify(tmp_path, origin):
+    lane = Lane(tmp_path, origin=origin)
+    request = lane.request
+    class Forge:
+        origin_hosts = frozenset({'forge.example'})
+        def __call__(self, path):
+            return request(path)
+    lane.request = Forge()
+    with pytest.raises(eph.Refused, match='origin') as error:
+        lane.land()
+    assert not isinstance(error.value, lifecycle.LandingSettled)  # a fault stays pending
+    assert lane.helper_calls() == []
+
+
+def test_ci_green_lane_missing_checkout_stays_pending(tmp_path):
+    with pytest.raises(eph.Refused, match='local checkout') as error:
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=None, records=tmp_path,
+                                request=Lane(tmp_path).request, environ={'SHANTY_LANDING_AUTHOR': 'landing-bot'},
+                                run=lambda *a, **k: pytest.fail('helper ran'))
+    assert not isinstance(error.value, lifecycle.LandingSettled)
+
+
+@pytest.mark.parametrize('outcome', ['merged', pe.LANDING_REFUSED, pe.LANDING_UNKNOWN])
+def test_drain_settles_ci_green_landing_once(store, monkeypatch, tmp_path, outcome):
+    from test_ephemeral import _st
+    from shantytown import pr_triage
+    root, _, launched = store
+    stream = tmp_path / 'events.jsonl'
+    stream.write_text(json.dumps(ci_green_event()) + '\n')
+    calls = []
+    def land(repo, pr, head, **kw):
+        calls.append(kw)
+        if outcome == 'merged':
+            return 'merged', 'forge owner/repo#7 merged'
+        raise lifecycle.LandingSettled(outcome, 'tier 3; no retry')
+    monkeypatch.setattr(pr_triage, 'discover', lambda events, **kwargs: ([], []))
+    monkeypatch.setattr(cli, '_lifecycle_api', lambda rec: lambda path: pull())
+    monkeypatch.setattr(cli, '_spawn_auto_merge', lambda *a, **k: pytest.fail('GitHub landing'))
+    monkeypatch.setattr(lifecycle, 'land', lambda *a, **k: pytest.fail('approval landing for ci-green'))
+    monkeypatch.setattr(lifecycle, 'land_ci_green', land)
+    rc = _st(root, '--drain-events', str(stream))
+    eid = pe.parse(json.dumps(ci_green_event()))['event_id']
+    settled = pe.settled(root)[eid]
+    assert settled['outcome'] == ('admitted' if outcome == 'merged' else outcome)
+    assert rc == (cli.OK if outcome == 'merged' else cli.CANNOT_TELL)
+    assert calls[0]['records'].name == 'pr-risk-records'
+    # Settled: a second drain neither lands nor retries.
+    assert _st(root, '--drain-events', str(stream)) == cli.OK
+    assert len(calls) == 1 and not launched
+
+
+@pytest.mark.parametrize('author', [None, '', 'Not An Agent', '-flag'])
+def test_ci_green_lane_refuses_an_unconfigured_author_before_any_read(tmp_path, author):
+    environ = {} if author is None else {'SHANTY_LANDING_AUTHOR': author}
+    with pytest.raises(eph.Refused, match='SHANTY_LANDING_AUTHOR') as error:
+        lifecycle.land_ci_green('owner/repo', 7, SHA, checkout=tmp_path, records=tmp_path,
+                                request=lambda path: pytest.fail('forge read'),
+                                run=lambda *a, **k: pytest.fail('helper ran'), environ=environ)
+    assert not isinstance(error.value, lifecycle.LandingSettled)  # pending until configured

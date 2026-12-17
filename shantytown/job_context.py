@@ -127,6 +127,7 @@ def complete_comments(raw):
     if (not isinstance(rows, list) or type(raw.get("comments_total")) is not int
             or raw["comments_total"] != len(rows)
             or any(not isinstance(row, dict) or type(row.get("id")) is not int
+                   or row.get("issue_id", raw.get("id")) != raw.get("id")
                    or not isinstance(row.get("text"), str) for row in rows)):
         return None
     return rows

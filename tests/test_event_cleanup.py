@@ -979,3 +979,379 @@ def test_tree_status_refuses_work_without_listing_ignored_files(repo, work, refu
     if not refused:
         assert reason == ''
     assert statuses and all('--ignored' not in a for a in statuses)
+
+
+def _project_kit(primary, tree, skills_src, *, instructions=True):
+    """What provisioning leaves in a job tree: skill links outside the tree,
+    the tooling receipt naming them (both excluded, as deployments do), and
+    untracked instruction files holding only the tooling block."""
+    from shantytown.tooling import BEGIN, END
+    exclude = Path(git('-C', primary, 'rev-parse', '--path-format=absolute',
+                       '--git-common-dir')) / 'info' / 'exclude'
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text('/.agents/\n/.claude/skills/\n/.shantytown-tooling.json\n')
+    skills = {}
+    for name in ('bobbin', 'quipu'):
+        src = skills_src / name
+        src.mkdir(parents=True)
+        (src / 'SKILL.md').write_text('skill\n')
+        skills[name] = str(src)
+        for harness in ('.claude', '.agents'):
+            (tree / harness / 'skills').mkdir(parents=True, exist_ok=True)
+            (tree / harness / 'skills' / name).symlink_to(src, target_is_directory=True)
+    (tree / '.shantytown-tooling.json').write_text(json.dumps({'skills': skills}) + '\n')
+    if instructions:
+        block = f'{BEGIN}\n## Crew tooling\n{END}\n'
+        (tree / 'AGENTS.md').write_text(block)
+        (tree / 'CLAUDE.md').write_text(block)
+
+
+def test_ended_clean_tree_with_projected_kit_links_is_reaped(repo):
+    """Every ended job tree carries st's projected skill links; refusing them
+    as nested links kept every clean tree and freed nothing."""
+    root, primary, tree = repo
+    skills_src = tree.parent / 'skills-src'
+    _project_kit(primary, tree, skills_src)
+    assert c.tree_refusal(tree) == ''
+
+    rows = sweep(repo)
+
+    assert not tree.exists(), rows
+    row = next(r for r in rows if r['path'] == str(tree))
+    assert row['reason'] == 'clean remote-backed worktree' and row['bytes'] > 0
+    # Links are removed, never followed: the shared sources survive.
+    assert (skills_src / 'bobbin' / 'SKILL.md').read_text() == 'skill\n'
+    assert (skills_src / 'quipu' / 'SKILL.md').read_text() == 'skill\n'
+
+
+@pytest.mark.parametrize('case', ['foreign-link', 'retargeted-kit-link', 'no-receipt'])
+def test_links_the_receipt_does_not_prove_still_refuse(repo, case):
+    root, primary, tree = repo
+    skills_src = tree.parent / 'skills-src'
+    _project_kit(primary, tree, skills_src)
+    outside = tree.parent / 'outside'
+    outside.mkdir()
+    (outside / 'valuable').write_text('do not follow or delete')
+    if case == 'foreign-link':
+        # Beside the proven kit links, inside the kit's own directory.
+        (tree / '.agents' / 'lib64').symlink_to(outside, target_is_directory=True)
+    elif case == 'retargeted-kit-link':
+        link = tree / '.claude' / 'skills' / 'quipu'
+        link.unlink()
+        link.symlink_to(outside, target_is_directory=True)
+    else:
+        (tree / '.shantytown-tooling.json').unlink()
+
+    links = c.projected_skill_links(tree)
+    with pytest.raises(ValueError, match='nested link or filesystem'):
+        c.allocated(tree, links)
+    rows = sweep(repo)
+
+    assert tree.is_dir()
+    assert (outside / 'valuable').read_text() == 'do not follow or delete'
+    row = next(r for r in rows if r['path'] == str(tree))
+    assert row['bytes'] == 0
+    assert row['reason'] == 'allocation refused: ValueError: nested link or filesystem'
+
+
+def test_allocated_counts_proven_links_without_following_them(repo):
+    _, primary, tree = repo
+    skills_src = tree.parent / 'skills-src'
+    _project_kit(primary, tree, skills_src, instructions=False)
+    (skills_src / 'bobbin' / 'large').write_bytes(b'x' * (1 << 20))
+    links = c.projected_skill_links(tree)
+    assert links == {tree / h / 'skills' / n for h in ('.claude', '.agents')
+                     for n in ('bobbin', 'quipu')}
+    with pytest.raises(ValueError, match='nested link or filesystem'):
+        c.allocated(tree)
+    assert c.allocated(tree, links) < (1 << 20)
+
+
+@pytest.mark.parametrize('content, refused', [
+    ('block', False),
+    ('block-plus-work', True),
+    ('other', True),
+])
+def test_untracked_instruction_files_are_kit_only_as_the_bare_tooling_block(repo, content, refused):
+    from shantytown.tooling import BEGIN, END
+    _, _, tree = repo
+    block = f'{BEGIN}\n## Crew tooling\n{END}\n'
+    text = {'block': block, 'block-plus-work': 'notes\n' + block, 'other': 'notes\n'}[content]
+    (tree / 'CLAUDE.md').write_text(text)
+    (tree / 'AGENTS.md').write_text(block)
+    reason = c.tree_refusal(tree)
+    assert (reason == 'dirty or untracked work, or unreadable status') is refused
+    if not refused:
+        assert reason == ''
+
+
+def _series(body, job):
+    return [line for line in body.splitlines() if f'job="{job}"' in line]
+
+
+def _held(repo, monkeypatch, at=1000, **kw):
+    """A dirty tree a deletion path refused at `at`."""
+    from shantytown import workspace_preservation as preservation
+    root, primary, tree = repo
+    monkeypatch.setattr(preservation.time, 'time', lambda: at)
+    (tree / 'source').write_text('unpublished\n')
+    assert preservation.guard(root, 'worker', tree, run=c.git, **kw)
+    return preservation
+
+
+def test_export_retires_a_held_tree_whose_path_is_gone(repo, monkeypatch):
+    # 2026-12-17: 1,810 of 2,102 exported rows named paths already removed.
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    import shutil
+    shutil.rmtree(tree)
+    assert preservation.sweep(root)
+    assert not _series(c.metrics(root), 'worker')
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['retired'] == 'path gone'
+
+
+def test_export_retires_a_held_tree_proven_clean(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    git('-C', tree, 'checkout', '--', 'source')
+    assert preservation.sweep(root)
+    assert not _series(c.metrics(root), 'worker')
+    assert tree.exists()  # retiring a series never deletes the tree
+
+
+def test_export_rechecks_held_work_so_it_never_ages_into_unknown(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    assert preservation.sweep(root)
+    series = _series(c.metrics(root), 'worker')
+    assert any(s.startswith('st_eph_workspace_unpushed_work{') and s.endswith(' 1') for s in series)
+    assert any(s.startswith('st_eph_workspace_checked_timestamp_seconds{') and float(s.split()[-1]) > 1000
+               for s in series)
+
+
+def test_export_keeps_unpushed_commits_and_names_them(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch, attempt_rescue=False)
+    git('-C', tree, 'commit', '-qam', 'local only')
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert preservation.refresh(root) == dict(gone=0, clean=0, work=1, unknown=0,
+                                              pruned=0, superseded=0)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['reason'] == 'unpushed' and row['checked'] == 5000
+
+
+def test_unreadable_git_state_is_unknown_not_retired(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    broken = lambda *a: subprocess.CompletedProcess(a, 128, '', 'fatal')
+    preservation.refresh(root, run=broken, now=5000)
+    assert 'st_eph_workspace_state_unknown{' in preservation.metrics(root)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['unknown'] and 'deleted' not in row
+
+
+def test_a_returning_path_is_observed_again_and_tombstones_expire(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    away = tree.with_name('away')
+    tree.rename(away)
+    preservation.refresh(root, now=5000)
+    assert not _series(preservation.metrics(root), 'worker')
+    away.rename(tree)  # storage back: its work is still there
+    preservation.refresh(root, now=6000)
+    assert _series(preservation.metrics(root), 'worker')
+    git('-C', tree, 'checkout', '--', 'source')
+    preservation.refresh(root, now=7000)
+    preservation.refresh(root, now=7000 + preservation.TOMBSTONE_TTL_S)
+    assert json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'] == {}
+
+
+def test_an_exhausted_budget_leaves_rows_to_age(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    preservation.refresh(root, now=5000, budget_s=0)
+    assert ' 1000' in preservation.metrics(root)
+
+
+def test_a_guard_during_refresh_keeps_the_newer_observation(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    raced = []
+
+    def racing(*args):
+        if not raced:
+            monkeypatch.setattr(preservation.time, 'time', lambda: 3000)
+            raced.append(preservation.guard(root, 'worker', tree, run=c.git))
+        return c.git(*args)
+    git('-C', tree, 'checkout', '--', 'source')
+    (tree / 'source').write_text('newer work\n')
+    preservation.refresh(root, run=racing, now=5000)
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['checked'] == 3000 and 'deleted' not in row
+
+
+def test_one_series_per_path_across_owners(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 2000)
+    assert preservation.guard(root, 'reaper', tree, run=c.git)
+    preservation.refresh(root, now=2000)
+    body = preservation.metrics(root)
+    assert not _series(body, 'worker') and _series(body, 'reaper')
+
+
+def test_a_hung_git_read_cannot_run_past_the_refresh_budget(repo, monkeypatch):
+    # Each git call had its own 30 s timeout, so one hung row on stale storage
+    # ran up to five of them past the budget, on the governor's publish step.
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    timeouts = []
+
+    def hung(argv, **kw):
+        timeouts.append(kw['timeout'])
+        raise subprocess.TimeoutExpired(argv, kw['timeout'])
+    monkeypatch.setattr(preservation.subprocess, 'run', hung)
+    ticks = iter([0, 0, 4, 9])
+    preservation.refresh(root, now=5000, budget_s=10, clock=lambda: next(ticks, 99))
+    assert timeouts == [6]
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['unknown'] and 'deleted' not in row
+
+
+def test_a_spent_budget_refuses_the_next_git_call():
+    from shantytown import workspace_preservation as preservation
+    with pytest.raises(subprocess.TimeoutExpired):
+        preservation._bounded_git(lambda: 0)('status')
+
+
+def test_a_clean_tombstone_that_holds_work_again_is_exported(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    git('-C', tree, 'checkout', '--', 'source')
+    preservation.refresh(root, now=5000)
+    assert not _series(preservation.metrics(root), 'worker')
+    preservation.refresh(root, now=6000)  # still clean: the tombstone keeps its age
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['deleted'] == 5000 and row['retired'] == 'proven clean'
+    (tree / 'source').write_text('dirty again\n')
+    preservation.refresh(root, now=7000)
+    assert _series(preservation.metrics(root), 'worker')
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert 'deleted' not in row and row['reason'] == 'dirty'
+
+
+@pytest.mark.parametrize('both_legacy', [False, True])
+def test_refresh_preserves_legacy_ownership_order(repo, monkeypatch, both_legacy):
+    root, _, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 1900)
+    assert preservation.guard(root, 'reaper', tree, run=c.git)
+    path = root / 'cleanup/preservation.json'
+    data = json.loads(path.read_text())
+    for row in data['workspaces'].values():
+        if both_legacy or row['checked'] == 1000:
+            del row['guarded']
+    path.write_text(json.dumps(data))
+
+    preservation.refresh(root, now=2500 if both_legacy else 2000)
+    body = preservation.metrics(root)
+    assert _series(body, 'reaper') and not _series(body, 'worker')
+    rows = json.loads(path.read_text())['workspaces'].values()
+    assert sorted(row['guarded'] for row in rows) == [1000, 1900]
+
+
+def test_publish_keeps_stale_evidence_without_waiting_for_refresh(repo, monkeypatch):
+    import fcntl
+    import threading
+    from shantytown import governor_metrics as gm
+
+    root, _, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    pushed = {}
+    monkeypatch.setattr(gm, '_push', lambda url, job, instance, body, **kw:
+                        pushed.update({job: body}))
+    probed = threading.Event()
+
+    def stalled(path):
+        probed.set()
+        time.sleep(1)
+        return False
+
+    monkeypatch.setattr(preservation, '_gone', stalled)
+    with (root / 'cleanup/preservation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # A regression must fail without hanging the test suite.
+        release = threading.Timer(1, fcntl.flock, (lock, fcntl.LOCK_UN))
+        release.start()
+        try:
+            started = time.monotonic()
+            gm.publish(root, [dict(lane='base', readings={}, live=1, blocked=0)],
+                       url='http://gw.invalid', instance='host-a', now=5000)
+            assert time.monotonic() - started < 0.5
+            assert preservation.refresh(root) == {}
+        finally:
+            release.cancel()
+            release.join()
+    assert not probed.is_set()
+    series = _series(pushed[gm.JOB], 'worker')
+    assert any('unpushed_work{' in line and line.endswith(' 1') for line in series)
+    assert any('checked_timestamp_seconds{' in line and line.endswith(' 1000') for line in series)
+
+
+def test_sweep_bounds_a_stalled_path_probe(repo, monkeypatch):
+    root, _, _ = repo
+    preservation = _held(repo, monkeypatch)
+    popen = subprocess.Popen
+
+    def stalled_worker(argv, **kwargs):
+        code = """
+import sys, time
+from pathlib import Path
+from shantytown import workspace_preservation as p
+root = Path(sys.argv[1])
+def stall(path):
+    (root / 'probing').touch()
+    time.sleep(10)
+p._gone = stall
+p._sweep_worker(root, float(sys.argv[2]))
+"""
+        return popen([argv[0], '-c', code, *argv[-2:]], **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', stalled_worker)
+    started = time.monotonic()
+    assert not preservation.sweep(root, budget_s=1.5)
+    assert (root / 'probing').exists()
+    assert time.monotonic() - started < 3
+    assert ' 1000' in c.metrics(root)
+
+
+def test_refresh_skips_busy_write_lock(repo, monkeypatch):
+    import fcntl
+    root, _, _ = repo
+    preservation = _held(repo, monkeypatch)
+    flock = fcntl.flock
+    attempts = []
+
+    def busy_second_lock(fd, flags):
+        assert flags & fcntl.LOCK_NB
+        attempts.append(flags)
+        if len(attempts) == 2:
+            raise BlockingIOError
+        flock(fd, flags)
+
+    monkeypatch.setattr(fcntl, 'flock', busy_second_lock)
+    assert preservation.refresh(root, now=5000) == {}
+    assert len(attempts) == 2
+    assert ' 1000' in c.metrics(root)
+
+
+def test_publish_only_uses_recent_persisted_worktree_counts(tmp_path, monkeypatch):
+    from shantytown import ephemeral, workspace_preservation
+    assert workspace_preservation.sweep(tmp_path)
+    monkeypatch.setattr(ephemeral, 'worktree_metrics', lambda root: pytest.fail('live probe'))
+    assert 'st_eph_worktrees{state="held"} 0' in c.metrics(tmp_path)
+    later = time.time() + 901
+    monkeypatch.setattr(time, 'time', lambda: later)
+    assert 'worktree counts UNKNOWN' in c.metrics(tmp_path)

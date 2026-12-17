@@ -74,6 +74,8 @@ st agent                      one agent
   spawn --pool <status|size N|config|pause|drain|resume>
                               see and manage the ephemeral pool: runtime size, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
+  spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
+  spawn --run-apply  # inside the protected apply job only
   spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead:
                               own worktree, deadline + turn/context budget, counted in the cap
@@ -114,6 +116,9 @@ st agent                      one agent
   memory <agent> <capabilities|inspect|read|query|export|commit|deliver|stage|sync>
                               explicit versioned memory transport; no native root replacement
   history <agent>             captured transcripts, and whether the source survives
+  failure <agent>             a StopFailure hold and its record. --clear --reason TEXT
+                              retires it with a receipt (administrator or operator,
+                              never the held agent); delivery resumes next tend pass.
   remote {list|pair <agent>}  discover existing Codex servers or request a manual pairing code
   stats [agent] [--files]     files/skills plus provider tokens and cache dimensions
   stats --graph               graph-context adoption: what share of dispatches carried a
@@ -161,8 +166,22 @@ PR event draining discovers CI triage from `filter=latest` check runs for the
 current head. Only completed `failure`, `timed_out` or `action_required` checks
 recruit CI repair; cancelled and pending reruns do not. Commit status failures
 also remain eligible. A CI triage launch is attempted once per repository, PR,
-head and failing check set, including a refused or failed launch. A new head or
-changed failing set is eligible again. Old `ci-red` triage events in the stream
+head and failing check set, including a launch that made a job which failed. A
+spawn refused before any job existed (the review cap, the governor, a full
+pool) ran nothing, so it is offered again on every drain until it expires, and
+the lead of the item's assignee gets one inbox notice per PR, head and refusal
+class (the refusal text with its numbers collapsed, so a count or a time in it
+does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
+steps are PR-metadata steps (`Conventional squash title`) that the PR's
+current title now passes is settled `title-fixed-awaiting-event`: no job is
+rerun (a rerun replays the old title) and none is recruited, and the lead of
+the item's owner gets one notice per PR and head that the next
+edited/synchronize event re-runs CI. A title that still fails gets the usual
+repair. Every drain re-reads that head's latest runs: the title step runs
+first, so the tests behind it never ran, and a later run that fails outside
+metadata steps (or a title that fails again) reopens the event and recruits
+the usual repair once. A recheck the reads cannot prove leaves the settlement
+standing and the drain reports UNKNOWN. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
 
@@ -521,7 +540,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-three. Eight verbs at the top level and forty-five grouped commands under five groups
+Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -578,6 +597,15 @@ On Seeds 0.39, `st work defer ITEM external` writes a native `sd blockers gate`.
 The caller owns the recheck, falling back to the assignee when the caller is
 unavailable. Supply a future `--until` or a date marker to set the recheck.
 For an event without a deadline, Seeds supplies its seven-day gate lifetime.
+Seeds projects a gate onto `blocked` only from `open`. For active work,
+one update keeps the assignee and sets `open`, the reason and the hold
+together. This keeps the item out of `ready` even if verification fails.
+For an undated event, reopening or replacing a gate uses a temporary
+seven-day hold. The command clears it after verifying the native gate.
+If interrupted, check the stored date and gate before retrying.
+A matching gate that never blocked the item is replaced. While the gate is
+active on a blocked item, `st work item show` reports
+`blocker_kind: blocked:external` without adding a persistent label.
 The command verifies the active gate and `blocked` status. A recheck is a
 reminder to assess the condition again, not evidence that the event happened.
 
@@ -805,6 +833,28 @@ evaluated by the tend pass, so it inherits the root, the journal and the crash
 isolation. It is a command and not a tend flag for dream's reason: "what runs,
 when, and did it work" has to be readable without running supervision.
 
+The fifty-fourth is **failure**: the reviewed end of a StopFailure hold. A
+safeguard-blocked record suppresses every wake, escalation and tend delivery to
+the held agent until someone reviews it, and the reviewer is the administrator.
+When the administrator itself was held, nothing could clear the record but a
+hand `mv`, and its stop events and alerts went silent for 33 hours. `st agent
+failure <agent>` shows the record; `--clear --reason TEXT` moves it to
+`stop-failures.retired/` with a receipt inside it and a line in
+`receipts.jsonl`. The administrator or the operator may clear a hold; the held
+agent and ephemeral jobs may not. Three more rules close the same silence:
+
+- `st fleet tend` pages the operator (a durable inbox message to
+  `SHANTY_OPERATOR`, else the first `[inbox] operators` name) on the first pass
+  that sees the administrator held, and about any other agent held for 30
+  minutes. It re-pages every 30 minutes until the hold ends. With no operator
+  declared, the pass says the page is UNKNOWN on stderr.
+- A fresh conversation in the held launch (a new `session_id` on a clean Stop,
+  as after `/clear`) or three clean Stops downgrade the hold to the alert
+  `safeguard-recovered`. An alert holds no delivery, and the next stop event
+  carries the note. The record stays until someone clears it.
+- The safeguard sweep is mandatory in every tend pass, so the sweep budget
+  cannot defer a page.
+
 The binary is **`st`**, not `shanty`: `shanty` is Stiwi's own tmux command and ours would shadow it
 on PATH. This doc said `shanty` in all 29 of its examples long after the entry point was `st`, so
 every command a reader copied out of here was uninvokable — the same defect as a wrong count, in the
@@ -1031,8 +1081,9 @@ request rates or the one-hour acceptance target.
 
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
-`--despite-credential`, `--despite-publication`, `--despite-governor`, and
-`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+`--despite-credential`, `--despite-publication`, `--despite-governor`,
+`--despite-red-base` and `--despite-landed`. The last allows a follow-up task
+after a no-change report, a merged PR or approval of the current PR head. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
 

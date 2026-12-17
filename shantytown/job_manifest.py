@@ -67,7 +67,7 @@ def render(directory, bindings, destination, *, catalog_sha256, bindings_sha256)
     output, slots = {}, {}
     uids, users, controllers, keys, requests = set(), set(), set(), set(), set()
     for name, reservation in plan['slots'].items():
-        if (not isinstance(name, str) or not _is_job_name(name, 'review', 'merge', 'triage', 'task')
+        if (not isinstance(name, str) or not _is_job_name(name, 'review', 'merge', 'triage', 'task', 'apply')
                 or not isinstance(reservation, dict) or set(reservation) != {'uid', 'sha256'}
                 or type(reservation['uid']) is not int
                 or not plan['uid_min'] <= reservation['uid'] <= plan['uid_max']):
@@ -82,7 +82,10 @@ def render(directory, bindings, destination, *, catalog_sha256, bindings_sha256)
         controllers.add(row['controller_uid'])
         if name in additions:
             extra = additions[name]
-            if set(row) != IDENTITY_FIELDS or not isinstance(extra, dict) or set(extra) != FIELDS - IDENTITY_FIELDS:
+            fields = FIELDS - IDENTITY_FIELDS
+            if name.startswith('eph-apply-'):
+                fields.add('apply')
+            if set(row) != IDENTITY_FIELDS or not isinstance(extra, dict) or set(extra) != fields:
                 raise IdentityError('add exactly the launch fields to an identity-only slot; never replace a capability')
             row = dict(row, **extra)
             validate_manifest(row, name)
@@ -93,7 +96,7 @@ def render(directory, bindings, destination, *, catalog_sha256, bindings_sha256)
             raw = (json.dumps(row, indent=2, sort_keys=True)+'\n').encode()
             if len(raw) > 65536:
                 raise IdentityError('rendered launch manifest exceeds the helper byte bound')
-        if set(row) == FIELDS:
+        if set(row) != IDENTITY_FIELDS:
             request = (row['controller_root'], row['harness'], json.dumps(row['request'], sort_keys=True))
             if request in requests:
                 raise IdentityError('ambiguous frozen requests would disable slot selection')

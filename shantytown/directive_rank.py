@@ -5,12 +5,19 @@ An unavailable link index means UNKNOWN, never a negative directive claim.
 """
 from __future__ import annotations
 
+from . import operator_policy
 import json
 import re
 from urllib.parse import unquote
 
 MAX_LINKS = 4096
 MAX_BYTES = 512 * 1024
+# A 2 s deadline cancelled this read (HTTP 499) on about 1.7% of calls while
+# the server, under store IO pressure, still finished the same query in ~4 s.
+# Each cancellation drops every row's RDF directive evidence to UNKNOWN for
+# that plate. 5 s covers the observed slow completions; the other plate reads
+# on this path allow 30 s, so this stays the tightest budget in selection.
+LINKS_TIMEOUT = 5
 QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
@@ -22,27 +29,42 @@ class Links(dict):
         self.epics = set()
 
 
-def link_query(onto, graph=None):
+def link_query(onto, graph=None, *, policy):
     from .seeds_plate import _iri
     branches = []
-    for kind in (onto + "Directive", QUECHUA + "Directive", "https://scbrown.github.io/quechua/ns#Directive"):
-        for relation in (onto + "trackedBy", QUECHUA + "trackedBy", QUECHUA + "aboutWorkItem"):
-            branches.append(f"{{ ?d a {_iri(kind)} ; {_iri(relation)} ?t . }}")
+    namespaces = (QUECHUA, *policy.vocabulary_aliases)
+    relations = [onto + "trackedBy"]
+    for ns in namespaces:
+        relations.extend((ns + "trackedBy", ns + "aboutWorkItem"))
+    for ns in (onto, *namespaces):
+        for relation in relations:
+            branches.append(f"{{ ?d a {_iri(ns + 'Directive')} ; {_iri(relation)} ?t . }}")
+    labels = policy.directive_labels
+    prefixes = "".join(f"STRSTARTS(STR(?d), {json.dumps(onto + label + '-')}) || " for label in labels)
     direct = ("{ { " + " UNION ".join(branches) + " } "
               + f"OPTIONAL {{ ?d {_iri(onto + 'directiveKind')} ?kind }} "
-              + f"FILTER(BOUND(?kind) || STRSTARTS(STR(?d), {json.dumps(onto + 'stiwi-directive-')}) || "
+              + f"FILTER(BOUND(?kind) || {prefixes}"
               + f"STRSTARTS(STR(?d), {json.dumps(onto + 'om-')})) }}")
     branches = [direct]
     if graph is not None:
         ephemeral = graph + '#seeds-ephemeral'
+        # Closed evidence leaves accumulate indefinitely. A closed intermediate
+        # can still connect live work in either graph to a directive epic.
+        has_children = " || ".join(
+            f"EXISTS {{ GRAPH {_iri(source)} {{ ?descendant <https://schema.org/isPartOf> ?child }} }}"
+            for source in (graph, ephemeral)
+        )
         for current in (graph, ephemeral):
             shadow = (f"FILTER NOT EXISTS {{ GRAPH {_iri(ephemeral)} {{ ?t a <https://schema.org/Action> }} }} "
                       if current == graph else '')
-            branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> "stiwi-directive" }} '
-                            + shadow + 'BIND("label:stiwi-directive" AS ?d) }')
+            for label in labels:
+                branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> {json.dumps(label)} }} '
+                                + shadow + f'BIND({json.dumps("label:" + label)} AS ?d) }}')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://seeds.local/ontology/issueType> "epic" }} '
                             + shadow + 'BIND("epic" AS ?d) }')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?child <https://schema.org/isPartOf> ?t }} '
+                            + f'FILTER(NOT EXISTS {{ GRAPH {_iri(current)} {{ ?child <https://seeds.local/ontology/status> "closed" }} }} '
+                            + f'|| {has_children}) '
                             + shadow.replace('?t ', '?child ')
                             + 'BIND(CONCAT("parent:", STR(?child)) AS ?d) }')
     return ("SELECT DISTINCT (STR(?d) AS ?directive) (STR(?t) AS ?target) ?kind WHERE { "
@@ -54,11 +76,13 @@ def read_links(root, *, proof=None):
     from .quipu import resolve_onto, resolve_server
     from .query_identity import declared_query_identity, read_headers
     onto = resolve_onto(root=root)
+    policy = operator_policy.current(root)
+    query = link_query(onto, proof.graph if proof else None, policy=policy)
     with declared_query_identity("st-directive-links", operation="directive-links"):
         raw = post((proof.quipu_url if proof else resolve_server(root=root)) + "/query",
-                   json.dumps({"query": link_query(onto, proof.graph if proof else None)}),
+                   json.dumps({"query": query}),
                    {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers()},
-                   timeout=2, max_bytes=MAX_BYTES)
+                   timeout=LINKS_TIMEOUT, max_bytes=MAX_BYTES)
     result = json.loads(raw)
     rows = result.get("rows") if isinstance(result, dict) else None
     if (not isinstance(result, dict) or result.get("error") or result.get("truncated") is not False
@@ -67,6 +91,7 @@ def read_links(root, *, proof=None):
         raise ValueError("directive links completeness UNKNOWN")
     links = Links()
     excluded = set()
+    labels = policy.directive_labels
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("directive", "target")):
             raise ValueError("directive link shape UNKNOWN")
@@ -78,7 +103,7 @@ def read_links(root, *, proof=None):
             if not child or not ID.fullmatch(child):
                 raise ValueError('directive parent identity UNKNOWN')
             key = None
-        elif directive in ('label:stiwi-directive', 'epic') and proof is not None:
+        elif (directive == 'epic' or directive in {'label:' + label for label in labels}) and proof is not None:
             key = directive
         elif directive.startswith(onto):
             key = directive[len(onto):]
@@ -86,7 +111,7 @@ def read_links(root, *, proof=None):
                 if row['kind'] != 'operator':
                     excluded.add(key)
                     continue
-            elif not key.startswith(('stiwi-directive-', 'om-')):
+            elif not key.startswith((*(label + '-' for label in labels), 'om-')):
                 continue
         else:
             continue
@@ -108,7 +133,7 @@ def read_links(root, *, proof=None):
     return links
 
 
-def annotate(rows, links):
+def annotate(rows, links, *, root=None):
     """Copy rows; never let persisted/stale derived flags supply evidence.
 
     links=None preserves UNKNOWN, while an empty complete index proves no RDF
@@ -116,6 +141,7 @@ def annotate(rows, links):
     """
     by_id = {r['id']: r for r in rows}
     result = []
+    directive_labels = operator_policy.current(root).directive_labels
     for row in rows:
         ident = row['id']
         pending, seen, found = [ident], set(), set()
@@ -138,8 +164,9 @@ def annotate(rows, links):
             labels = parent_row.get('labels') or []
             if isinstance(labels, str):
                 labels = labels.split(',')
-            if eligible and 'stiwi-directive' in labels:
-                found.add('label:stiwi-directive' + (f' via {current}' if current != ident else ''))
+            if eligible:
+                found.update('label:' + label + (f' via {current}' if current != ident else '')
+                             for label in directive_labels if label in labels)
             # A dotted identifier alone proves neither ancestry nor epic type.
             parent = parent_row.get('parent_id') or parent_row.get('parent')
             if isinstance(parent, str) and ID.fullmatch(parent):
@@ -166,7 +193,7 @@ def load(root, rows, *, reader=None, log=lambda text: None):
     except Exception as exc:
         log(f"directive links UNKNOWN ({type(exc).__name__}); no derived rank boost")
         links = None
-    marked = annotate(rows, links)
+    marked = annotate(rows, links, root=root)
     from decimal import Decimal
     from .protocols import rank_order
     try:
