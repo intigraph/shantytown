@@ -1105,7 +1105,7 @@ def test_export_retires_a_held_tree_whose_path_is_gone(repo, monkeypatch):
     preservation = _held(repo, monkeypatch)
     import shutil
     shutil.rmtree(tree)
-    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert preservation.sweep(root)
     assert not _series(c.metrics(root), 'worker')
     row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
     assert row['retired'] == 'path gone'
@@ -1115,7 +1115,7 @@ def test_export_retires_a_held_tree_proven_clean(repo, monkeypatch):
     root, primary, tree = repo
     preservation = _held(repo, monkeypatch)
     git('-C', tree, 'checkout', '--', 'source')
-    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert preservation.sweep(root)
     assert not _series(c.metrics(root), 'worker')
     assert tree.exists()  # retiring a series never deletes the tree
 
@@ -1123,10 +1123,10 @@ def test_export_retires_a_held_tree_proven_clean(repo, monkeypatch):
 def test_export_rechecks_held_work_so_it_never_ages_into_unknown(repo, monkeypatch):
     root, primary, tree = repo
     preservation = _held(repo, monkeypatch)
-    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    assert preservation.sweep(root)
     series = _series(c.metrics(root), 'worker')
     assert any(s.startswith('st_eph_workspace_unpushed_work{') and s.endswith(' 1') for s in series)
-    assert any(s.startswith('st_eph_workspace_checked_timestamp_seconds{') and s.endswith(' 5000')
+    assert any(s.startswith('st_eph_workspace_checked_timestamp_seconds{') and float(s.split()[-1]) > 1000
                for s in series)
 
 
@@ -1239,3 +1239,119 @@ def test_a_clean_tombstone_that_holds_work_again_is_exported(repo, monkeypatch):
     assert _series(preservation.metrics(root), 'worker')
     row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
     assert 'deleted' not in row and row['reason'] == 'dirty'
+
+
+@pytest.mark.parametrize('both_legacy', [False, True])
+def test_refresh_preserves_legacy_ownership_order(repo, monkeypatch, both_legacy):
+    root, _, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 1900)
+    assert preservation.guard(root, 'reaper', tree, run=c.git)
+    path = root / 'cleanup/preservation.json'
+    data = json.loads(path.read_text())
+    for row in data['workspaces'].values():
+        if both_legacy or row['checked'] == 1000:
+            del row['guarded']
+    path.write_text(json.dumps(data))
+
+    preservation.refresh(root, now=2500 if both_legacy else 2000)
+    body = preservation.metrics(root)
+    assert _series(body, 'reaper') and not _series(body, 'worker')
+    rows = json.loads(path.read_text())['workspaces'].values()
+    assert sorted(row['guarded'] for row in rows) == [1000, 1900]
+
+
+def test_publish_keeps_stale_evidence_without_waiting_for_refresh(repo, monkeypatch):
+    import fcntl
+    import threading
+    from shantytown import governor_metrics as gm
+
+    root, _, tree = repo
+    preservation = _held(repo, monkeypatch)
+    monkeypatch.setattr(preservation.time, 'time', lambda: 5000)
+    pushed = {}
+    monkeypatch.setattr(gm, '_push', lambda url, job, instance, body, **kw:
+                        pushed.update({job: body}))
+    probed = threading.Event()
+
+    def stalled(path):
+        probed.set()
+        time.sleep(1)
+        return False
+
+    monkeypatch.setattr(preservation, '_gone', stalled)
+    with (root / 'cleanup/preservation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # A regression must fail without hanging the test suite.
+        release = threading.Timer(1, fcntl.flock, (lock, fcntl.LOCK_UN))
+        release.start()
+        try:
+            started = time.monotonic()
+            gm.publish(root, [dict(lane='base', readings={}, live=1, blocked=0)],
+                       url='http://gw.invalid', instance='host-a', now=5000)
+            assert time.monotonic() - started < 0.5
+            assert preservation.refresh(root) == {}
+        finally:
+            release.cancel()
+            release.join()
+    assert not probed.is_set()
+    series = _series(pushed[gm.JOB], 'worker')
+    assert any('unpushed_work{' in line and line.endswith(' 1') for line in series)
+    assert any('checked_timestamp_seconds{' in line and line.endswith(' 1000') for line in series)
+
+
+def test_sweep_bounds_a_stalled_path_probe(repo, monkeypatch):
+    root, _, _ = repo
+    preservation = _held(repo, monkeypatch)
+    popen = subprocess.Popen
+
+    def stalled_worker(argv, **kwargs):
+        code = """
+import sys, time
+from pathlib import Path
+from shantytown import workspace_preservation as p
+root = Path(sys.argv[1])
+def stall(path):
+    (root / 'probing').touch()
+    time.sleep(10)
+p._gone = stall
+p._sweep_worker(root, float(sys.argv[2]))
+"""
+        return popen([argv[0], '-c', code, *argv[-2:]], **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', stalled_worker)
+    started = time.monotonic()
+    assert not preservation.sweep(root, budget_s=1.5)
+    assert (root / 'probing').exists()
+    assert time.monotonic() - started < 3
+    assert ' 1000' in c.metrics(root)
+
+
+def test_refresh_skips_busy_write_lock(repo, monkeypatch):
+    import fcntl
+    root, _, _ = repo
+    preservation = _held(repo, monkeypatch)
+    flock = fcntl.flock
+    attempts = []
+
+    def busy_second_lock(fd, flags):
+        assert flags & fcntl.LOCK_NB
+        attempts.append(flags)
+        if len(attempts) == 2:
+            raise BlockingIOError
+        flock(fd, flags)
+
+    monkeypatch.setattr(fcntl, 'flock', busy_second_lock)
+    assert preservation.refresh(root, now=5000) == {}
+    assert len(attempts) == 2
+    assert ' 1000' in c.metrics(root)
+
+
+def test_publish_only_uses_recent_persisted_worktree_counts(tmp_path, monkeypatch):
+    from shantytown import ephemeral, workspace_preservation
+    assert workspace_preservation.sweep(tmp_path)
+    monkeypatch.setattr(ephemeral, 'worktree_metrics', lambda root: pytest.fail('live probe'))
+    assert 'st_eph_worktrees{state="held"} 0' in c.metrics(tmp_path)
+    later = time.time() + 901
+    monkeypatch.setattr(time, 'time', lambda: later)
+    assert 'worktree counts UNKNOWN' in c.metrics(tmp_path)

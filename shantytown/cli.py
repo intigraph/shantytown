@@ -20320,10 +20320,9 @@ def _tend_once(a, quiet: bool = False) -> int:
     # anything (aegis-qwadc). Deliberate: the sweeps are best-effort notification,
     # while this is the RECORD of the decision this pass just made, and a record
     # that is dropped under load is missing exactly when it is most interesting.
-    # It costs one bounded HTTP PUT to a LAN gateway plus the workspace
-    # preservation re-check, whose every Git call is capped at that refresh's
-    # 30 s budget, so a hung read on stale storage cannot stretch the pass; it
-    # cannot raise, and it is a no-op with ST_GOVERNOR_PUSHGATEWAY unset.
+    # Publication reads persisted workspace evidence and uses bounded HTTP
+    # PUTs. The later sweep owns all workspace probes and preservation locks.
+    # Publishing is a no-op with ST_GOVERNOR_PUSHGATEWAY unset.
     #
     # A DRY RUN PUBLISHES NOTHING. It evaluates and prints, like everything else
     # on a dry run — and its counters must not move, or `st fleet tend --dry-run` would
@@ -20888,6 +20887,9 @@ def _tend_once(a, quiet: bool = False) -> int:
                   f"coordinator: {', '.join(utilized)}", file=sys.stderr)
         # DREAM is event-admitted work, never a timer-created wake. Existing
         # dream haul items are handled by the ordinary work sweeps above.
+        from . import workspace_preservation
+        _sweep("workspace-preservation", lambda: workspace_preservation.sweep(a.root))
+
         # DECLARED JOBS (docs/jobs.md): <root>/jobs/*.toml, evaluated here
         # because this pass already runs every five minutes with the root, the
         # journal and the crash isolation a host cron never had. After dream and

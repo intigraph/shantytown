@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -273,7 +274,7 @@ def retire(root, owner, tree):
 
 # Rows were written only when a deletion path ran, and never again: 2026-12-17
 # the gauge exported 2,102 series, 1,108 "unpushed", of which 1,810 paths were
-# already gone and 109 were clean. Only 172 held work. The exporter now
+# already gone and 109 were clean. Only 172 held work. The sweep now
 # re-observes each retained row so the gauge tracks the disk, not history.
 REFRESH_BUDGET_S = 30
 REFRESH_MIN_AGE_S = 300
@@ -290,9 +291,7 @@ def _gone(path):
 
 def _bounded_git(remaining):
     """Git whose timeout is the refresh budget still left. Each call's own 30 s
-    timeout let one hung row on stale storage run about 150 s past the budget,
-    and the refresh runs on the governor's publish step, ahead of the pass
-    budget."""
+    timeout let one hung row on stale storage run about 150 s past the budget."""
     def run(*args):
         left = remaining()
         if left <= 0:
@@ -318,7 +317,10 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
     if not path.exists():
         return {}
     with (state / 'preservation.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {}
         snapshot = json.loads(path.read_text())['workspaces']
     due = sorted(((key, row) for key, row in snapshot.items()
                   if ('deleted' not in row
@@ -341,7 +343,10 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
             observed[key] = ('unknown', str(error))
     counts = dict(gone=0, clean=0, work=0, unknown=0, pruned=0, superseded=0)
     with (state / 'preservation.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {}
         data = json.loads(path.read_text())
         rows = data['workspaces']
         for key, (kind, value) in observed.items():
@@ -350,6 +355,8 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
             if row != snapshot[key]:
                 continue
             tombstone = row.pop('deleted', None), row.pop('retired', None)
+            # Legacy rows only recorded ownership in their first check.
+            row.setdefault('guarded', row.get('checked', 0))
             row['checked'] = now
             if kind == 'gone':
                 row.update(deleted=now, retired='path gone')
@@ -409,3 +416,35 @@ def metrics(root):
         return '\n'.join(lines) + '\n'
     except (OSError, ValueError, KeyError, TypeError):
         return '# workspace preservation metrics UNKNOWN\n'
+
+
+def sweep(root, *, budget_s=REFRESH_BUDGET_S):
+    """Bound even filesystem probes on a stalled workspace mount."""
+    deadline = time.monotonic() + budget_s
+    worker = subprocess.Popen(
+        [sys.executable, '-m', 'shantytown.workspace_preservation', str(root), str(deadline)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return worker.wait(timeout=max(0, deadline - time.monotonic())) == 0
+    except subprocess.TimeoutExpired:
+        # A process in uninterruptible I/O may not reap immediately after SIGKILL.
+        worker.kill()
+        try:
+            worker.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+        return False
+
+
+def _sweep_worker(root, deadline):
+    from .ephemeral import worktree_metrics
+
+    # Reserve time to persist completed observations before the outer deadline.
+    refresh(root, budget_s=max(0, deadline - time.monotonic() - 1))
+    state = root / 'cleanup'
+    state.mkdir(parents=True, exist_ok=True)
+    _save(state / 'worktree-counts.json', dict(checked=time.time(), body=worktree_metrics(root)))
+
+
+if __name__ == '__main__':
+    _sweep_worker(Path(sys.argv[1]), float(sys.argv[2]))
