@@ -34,6 +34,29 @@ def test_unrecorded_and_malformed_waits_stay_visible(monkeypatch):
         assert quiet_waits.ready([item]) == [item]
 
 
+@pytest.mark.parametrize("notes", [[], {}])
+def test_malformed_falsey_notes_suppress_and_log_unknown(monkeypatch, notes):
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: pytest.fail("unexpected read"))
+    item = row()
+    item["notes"] = notes
+    messages = []
+    assert quiet_waits.ready([item], log=messages.append) == []
+    assert messages == ["quiet-wait work: notes UNKNOWN"]
+
+
+@pytest.mark.parametrize("absent", [True, False])
+def test_empty_or_absent_notes_still_permit_delivery(monkeypatch, absent):
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: pytest.fail("unexpected read"))
+    item = row()
+    if absent:
+        del item["notes"]
+    else:
+        item["notes"] = ""
+    messages = []
+    assert quiet_waits.ready([item], log=messages.append) == [item]
+    assert messages == []
+
+
 def test_reader_failure_retains_wait_and_reports_unknown(monkeypatch):
     def failed(*a, **kw):
         raise OSError("fixture unavailable")

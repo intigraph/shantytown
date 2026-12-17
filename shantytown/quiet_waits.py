@@ -13,7 +13,8 @@ def ready(rows, *, root=None, now=None, log=lambda text: None):
     events = {}
     observed = None
     for row in rows:
-        notes = row.get("notes") or ""
+        # Only absent/null notes mean "no wait"; [] or {} are unreadable, not empty.
+        notes = row.get("notes"); notes = "" if notes is None else notes
         if not isinstance(notes, str):
             waiting[row["id"]] = "notes UNKNOWN"
             continue
