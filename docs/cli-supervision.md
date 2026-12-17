@@ -581,21 +581,27 @@ request; closing the item resolves it too. Observation failures are reported as
 UNKNOWN without changing the outcome of an already successful send or comment.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
-minutes of observed idle time, a holder of in-progress work gets a STALL notice
-to both the administrator and their lead, including the oldest unresolved
-handoff and its time, or the absence of a handoff and live ephemeral job.
+minutes of observed idle time, a holder of in-progress work is reported in a
+STALL notice to their lead, including the oldest unresolved handoff and its
+time, or the absence of a handoff and live ephemeral job. Administrators get
+the stall only when the holder has no lead in the roster, or once the stall is
+four hours old and the lead has not acted on it.
 A live ephemeral job on the item or spawned by the holder suppresses the notice.
 Busy or unreadable panes reset the idle observation; process liveness alone
 cannot establish idleness. The first observation starts the clock, so a restart
 without an observation ledger cannot claim earlier idle time.
 
-Notices use durable inbox receipts independent of generic stop notifications,
-one per recipient, holder and item for each idle stall. Each sweep updates
-the duration, reason, UTC last observation and tick count in the local
-handoff ledger. `st inbox` shows these on the same receipt. The underlying
-transport retains the initial payload for exact retries and acknowledgments.
-Reading a notice keeps it quiet for that stall. Tend marks its receipt read
-when the stall clears. An unreadable pane alone cannot prove recovery.
+Each recipient gets at most one notice an hour: a digest of every stall routed
+to them, capped to fit one inbox message. A new digest supersedes the previous
+one only after the recipient has read it. A recipient whose pane is not live
+(absent, wedged, auth-dead, usage-limited or unreadable), whose previous digest
+is still unread, or whose receipt cannot be read is recorded under
+`undeliverable` in the tend state and sent nothing; nothing is queued for it.
+Notices use durable inbox receipts independent of generic stop notifications.
+While the digest is unread, `st inbox` shows the latest stalls, duration,
+reason, UTC observation time and tick count on the same receipt. Tend marks
+that receipt read when all its stalls clear. An unreadable pane alone cannot
+prove recovery. The transport keeps the original payload for retries.
 Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
