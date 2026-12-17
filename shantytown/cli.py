@@ -20320,8 +20320,10 @@ def _tend_once(a, quiet: bool = False) -> int:
     # anything (aegis-qwadc). Deliberate: the sweeps are best-effort notification,
     # while this is the RECORD of the decision this pass just made, and a record
     # that is dropped under load is missing exactly when it is most interesting.
-    # It costs one bounded HTTP PUT to a LAN gateway, it cannot raise, and it is
-    # a no-op with ST_GOVERNOR_PUSHGATEWAY unset.
+    # It costs one bounded HTTP PUT to a LAN gateway plus the workspace
+    # preservation re-check, whose every Git call is capped at that refresh's
+    # 30 s budget, so a hung read on stale storage cannot stretch the pass; it
+    # cannot raise, and it is a no-op with ST_GOVERNOR_PUSHGATEWAY unset.
     #
     # A DRY RUN PUBLISHES NOTHING. It evaluates and prints, like everything else
     # on a dry run — and its counters must not move, or `st fleet tend --dry-run` would

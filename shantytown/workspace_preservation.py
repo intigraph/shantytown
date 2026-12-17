@@ -288,6 +288,20 @@ def _gone(path):
     return False
 
 
+def _bounded_git(remaining):
+    """Git whose timeout is the refresh budget still left. Each call's own 30 s
+    timeout let one hung row on stale storage run about 150 s past the budget,
+    and the refresh runs on the governor's publish step, ahead of the pass
+    budget."""
+    def run(*args):
+        left = remaining()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(['git', *map(str, args)], 0)
+        return subprocess.run(['git', *map(str, args)], capture_output=True,
+                              text=True, timeout=left)
+    return run
+
+
 def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
             min_age_s=REFRESH_MIN_AGE_S, clock=time.monotonic):
     """Re-observe retained rows, oldest first, within a time budget.
@@ -295,8 +309,9 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
     A row whose path is gone or proven clean is tombstoned, so its series stops.
     Retirement is never permission to delete: every removal path re-guards.
     A row not reached keeps its old timestamp and ages into UNKNOWN."""
+    started = clock()
     if run is None:
-        from .event_cleanup import git as run
+        run = _bounded_git(lambda: budget_s - (clock() - started))
     now = time.time() if now is None else now
     state = Path(root) / 'cleanup'
     path = state / 'preservation.json'
@@ -306,10 +321,11 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
         fcntl.flock(lock, fcntl.LOCK_EX)
         snapshot = json.loads(path.read_text())['workspaces']
     due = sorted(((key, row) for key, row in snapshot.items()
-                  if ('deleted' not in row or row.get('retired') == 'path gone')
+                  if ('deleted' not in row
+                      or row.get('retired') in ('path gone', 'proven clean'))
                   and now - row.get('checked', 0) >= min_age_s),
                  key=lambda item: item[1].get('checked', 0))
-    started, observed = clock(), {}
+    observed = {}
     for key, row in due:
         if clock() - started >= budget_s:
             break
@@ -333,8 +349,7 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
             # A guard that wrote meanwhile holds the newer observation.
             if row != snapshot[key]:
                 continue
-            row.pop('deleted', None)
-            row.pop('retired', None)
+            tombstone = row.pop('deleted', None), row.pop('retired', None)
             row['checked'] = now
             if kind == 'gone':
                 row.update(deleted=now, retired='path gone')
@@ -348,7 +363,9 @@ def refresh(root, *, run=None, now=None, budget_s=REFRESH_BUDGET_S,
                 if row['reason']:
                     counts['work'] += 1
                 else:
-                    row.update(deleted=now, retired='proven clean')
+                    # A tombstone that is still clean keeps its first time, or
+                    # re-checking it would keep it from ever being pruned.
+                    row.update(deleted=tombstone[0] or now, retired='proven clean')
                     counts['clean'] += 1
         # One series per path: an older owner's row for the same tree is history.
         newest = {}

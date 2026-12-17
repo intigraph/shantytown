@@ -1199,3 +1199,43 @@ def test_one_series_per_path_across_owners(repo, monkeypatch):
     preservation.refresh(root, now=2000)
     body = preservation.metrics(root)
     assert not _series(body, 'worker') and _series(body, 'reaper')
+
+
+def test_a_hung_git_read_cannot_run_past_the_refresh_budget(repo, monkeypatch):
+    # Each git call had its own 30 s timeout, so one hung row on stale storage
+    # ran up to five of them past the budget, on the governor's publish step.
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    timeouts = []
+
+    def hung(argv, **kw):
+        timeouts.append(kw['timeout'])
+        raise subprocess.TimeoutExpired(argv, kw['timeout'])
+    monkeypatch.setattr(preservation.subprocess, 'run', hung)
+    ticks = iter([0, 0, 4, 9])
+    preservation.refresh(root, now=5000, budget_s=10, clock=lambda: next(ticks, 99))
+    assert timeouts == [6]
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['unknown'] and 'deleted' not in row
+
+
+def test_a_spent_budget_refuses_the_next_git_call():
+    from shantytown import workspace_preservation as preservation
+    with pytest.raises(subprocess.TimeoutExpired):
+        preservation._bounded_git(lambda: 0)('status')
+
+
+def test_a_clean_tombstone_that_holds_work_again_is_exported(repo, monkeypatch):
+    root, primary, tree = repo
+    preservation = _held(repo, monkeypatch)
+    git('-C', tree, 'checkout', '--', 'source')
+    preservation.refresh(root, now=5000)
+    assert not _series(preservation.metrics(root), 'worker')
+    preservation.refresh(root, now=6000)  # still clean: the tombstone keeps its age
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert row['deleted'] == 5000 and row['retired'] == 'proven clean'
+    (tree / 'source').write_text('dirty again\n')
+    preservation.refresh(root, now=7000)
+    assert _series(preservation.metrics(root), 'worker')
+    row, = json.loads((root / 'cleanup/preservation.json').read_text())['workspaces'].values()
+    assert 'deleted' not in row and row['reason'] == 'dirty'

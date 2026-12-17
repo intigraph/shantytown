@@ -120,9 +120,11 @@ and observations older than 15 minutes report UNKNOWN. Successful worktree
 removal retires its observation; deleted workspaces have no active metric series.
 
 Each export pass also re-observes retained rows, oldest first, within a 30 s
-budget, skipping rows checked in the last 5 minutes. A row whose path is gone,
-or which is now clean, is tombstoned and its series stops; a tombstone whose
-path returns is observed again, and tombstones are dropped after 24 hours. A
+budget, skipping rows checked in the last 5 minutes. Every Git call is capped at
+the budget still left, so a hung read cannot run past it. A row whose path is
+gone, or which is now clean, is tombstoned and its series stops; a gone or clean
+tombstone is checked again and comes back if its path returns or holds work, and
+tombstones are dropped 24 hours after they were made. A
 row whose Git state cannot be read stays as UNKNOWN. When several owners
 guarded the same path, only the latest is exported, so there is one series per
 retained workspace. A row the budget does not reach keeps its old timestamp
