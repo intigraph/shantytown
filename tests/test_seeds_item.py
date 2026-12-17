@@ -333,6 +333,52 @@ def test_historical_and_published_blockers_keep_the_same_native_classification(m
     assert all('<' + iri + '>' in calls[0] for iri in seeds_item.BLOCKED_ON)
 
 
+OLD_NS = "https://old.example/quechua/ns#"
+EPHEMERAL = GRAPH + "#seeds-ephemeral"
+
+
+def _aliased(monkeypatch, aliases):
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, "current",
+                        lambda root=None: config.OperatorPolicy(vocabulary_aliases=aliases))
+
+
+def _dotted_blocker(edge, item_graph, blocker_graph):
+    # A child ID with a dot, still in progress: the shape of the blocker an
+    # item showed in `sd dep list` while `st work item show` printed none.
+    target = seeds_item.SEEDS + "item/test-epic.20"
+    source = rows(graph=item_graph)
+    source.append(dict(graph=item_graph, s=SUBJECT, p=edge, o=target, kind="iri"))
+    source += rows(target, graph=blocker_graph,
+                   **{seeds_item.SEEDS + "ontology/status": "in_progress"})
+    return source
+
+
+@pytest.mark.parametrize("item_graph,blocker_graph",
+                         [(GRAPH, GRAPH), (EPHEMERAL, EPHEMERAL),
+                          (GRAPH, EPHEMERAL), (EPHEMERAL, GRAPH)])
+@pytest.mark.parametrize("edge", [seeds_item.BLOCKS, OLD_NS + "blockedOn"])
+def test_in_progress_dotted_blocker_is_open_in_every_graph(monkeypatch, edge,
+                                                            item_graph, blocker_graph):
+    _aliased(monkeypatch, (OLD_NS,))
+    value, calls = tracker(monkeypatch, _dotted_blocker(edge, item_graph, blocker_graph))
+    item = seeds_item.read_item(value, "test-one", display=True)
+    assert item.open_blockers == ("test-epic.20",)
+    assert item.unreadable_deps == 0
+    assert "<" + OLD_NS + "blockedOn>" in calls[0]
+
+
+@pytest.mark.parametrize("graph", [GRAPH, EPHEMERAL])
+def test_an_unconfigured_earlier_spelling_is_not_read(monkeypatch, graph):
+    # The earlier namespace is read only when [operator] vocabulary_aliases
+    # lists it. Without the alias the edge is not even queried, which is why
+    # `st ops doctor` names any stored spelling that nothing reads.
+    _aliased(monkeypatch, ())
+    value, calls = tracker(monkeypatch, rows(graph=graph))
+    assert seeds_item.read_item(value, "test-one", display=True).open_blockers == ()
+    assert OLD_NS not in calls[0]
+
+
 def test_ask_metadata_is_preserved_by_exact_projection(monkeypatch):
     source = rows(**{
         seeds_item.SEEDS + "ontology/issueType": "ask",
