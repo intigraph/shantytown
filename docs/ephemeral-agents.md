@@ -1396,7 +1396,12 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
 - **Preflight refusals.** `st repo pr` preflight ignores st's own kit in the
   worktree. When it refuses, it names the category in parentheses (for example
   `tracked or staged change` or `untracked path outside st's kit`), never the
-  path.
+  path. In a repository that tracks no `AGENTS.md` or `CLAUDE.md`, provisioning
+  creates them holding only st's tooling block. Preflight and the ending
+  checkpoint treat those untracked files as kit: they are never committed, a
+  DONE ending still opens its PR at the tested head, and the result names them
+  as left uncommitted. An untracked instruction file with any other text, an
+  empty one or a symlink still refuses.
 - **Authorship.** `st repo pr --create` records `<PR> aegis:authoredByAgent
   "<agent>"` so chaski and the gate can tell author from reviewer. When a task
   job's DONE ending opens its PR, the controller records the same fact for that

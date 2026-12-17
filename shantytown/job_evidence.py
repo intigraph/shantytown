@@ -66,6 +66,11 @@ def summary(rec, evidence):
         parts.append(f'SHA: {head}.')
     if local.get('head'):
         parts.append(f"Unpushed work kept locally: {local.get('branch')} at {local['head']}.")
+    left = [name for name in ending.get('uncommitted') or () if name in ('AGENTS.md', 'CLAUDE.md')]
+    if left:
+        # Provisioning's block stays out of the PR; say so, or the dirty
+        # workspace reads as stranded work to whoever inspects it.
+        parts.append(f"Left uncommitted (st tooling block only): {', '.join(left)}.")
     if authorship_failure(rec):
         parts.append(AUTHOR_WARNING)
     pointer = f" Evidence: {evidence}."
