@@ -635,3 +635,17 @@ agents = []
 # repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }
 # vocabulary_aliases = ["https://old.example/quechua/ns#"]
 # ignore_handles = ["review"]
+
+# [directives.<key>] — operator directives bound to a compliance check, which
+# every `st fleet tend` pass evaluates; the administrator's Stop hook blocks once
+# per changed evidence on a FAIL or UNKNOWN (docs/cli-supervision.md). `check` is
+# a built-in (utilization, backlog-ranked, idle-with-ready, hold-scope) with
+# optional `:k=v` thresholds, or `query:<stored query>` whose rows are violations.
+# A directive without `check` is reported UNCHECKED, never PASS.
+# [directives.full-speed]
+# excerpt = "full speed ahead"
+# check = "utilization:min_live_ratio=0.7"
+# action = "launch workers up to the governor cap"
+# [directives.ranked-backlog]
+# excerpt = "keep the backlog ranked"
+# check = "backlog-ranked:max_unranked=25,max_no_repo=25"

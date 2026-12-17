@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
@@ -316,3 +317,33 @@ def test_ledger_round_trip(tmp_path):
     assert led.last("hammond") == "x"
     assert json.loads((tmp_path / "directive-compliance" / "hammond.ledger.json")
                       .read_text()) == {"state": "x"}
+
+
+def _example_directives_block() -> str:
+    """The commented [directives.*] tables in the shipped example, uncommented."""
+    import re
+    example = (Path(__file__).resolve().parents[1] / "docs"
+               / "shantytown.toml.example").read_text()
+    start = example.index("# [directives.full-speed]")
+    lines = []
+    for line in example[start:].splitlines():
+        if not line.startswith("# ") or not re.match(r"# (\[directives\.|\w+ = )", line):
+            break
+        lines.append(line[2:])
+    return "\n".join(lines) + "\n"
+
+
+def test_the_example_directives_parse(tmp_path):
+    # An example that does not parse teaches operators a config st refuses.
+    import tomllib
+    block = _example_directives_block()
+    got = dc.parse(tomllib.loads(block)["directives"])
+    assert [d.key for d in got] == ["full-speed", "ranked-backlog"]
+    assert all(d.check for d in got)
+
+
+def test_the_example_check_would_catch_a_broken_example():
+    import tomllib
+    broken = _example_directives_block().replace("utilization:", "utilisation:")
+    with pytest.raises(ValueError):
+        dc.parse(tomllib.loads(broken)["directives"])
