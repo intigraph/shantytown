@@ -634,6 +634,11 @@ class Requests:
         from .files import write_text_atomic
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(self.path, json.dumps(data, indent=2, sort_keys=True))
+
+    def _save_membership(self, data):
+        # Retry diagnostics also rewrite the ledger. Only membership changes
+        # should wake a roster reader.
+        self._save(data)
         from .roster_events import committed
         committed(self.path.parent.parent)
 
@@ -685,7 +690,7 @@ class Requests:
                 # settings than its file. Context depth is not the reason, so
                 # the depth sweep must not withdraw it (notify.AutoCycler).
                 data[agent]["settings_stale"] = True
-            self._save(data)
+            self._save_membership(data)
             return True
 
     def require_replace(self, agent: str) -> bool | None:
@@ -839,7 +844,7 @@ class Requests:
             if not isinstance(asked, (int, float)) or asked >= started_at:
                 return False
             data.pop(agent)
-            self._save(data)
+            self._save_membership(data)
             return True
 
     def refusal_notifications(self) -> dict:
@@ -886,7 +891,7 @@ class Requests:
                                                  withdrawn_at=time.time())) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._save({name: record for name, record in data.items()
+            self._save_membership({name: record for name, record in data.items()
                         if name not in refused})
             return refused
 
@@ -899,7 +904,7 @@ class Requests:
         with self._locked():
             data = self._load()
             if data.pop(agent, None) is not None:
-                self._save(data)
+                self._save_membership(data)
 
 
 def refusal_summary(record) -> tuple[str, str]:

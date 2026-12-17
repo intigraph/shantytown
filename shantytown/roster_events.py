@@ -1,7 +1,8 @@
 """Opt-in local roster journal. Only committed lifecycle edges wake the producer."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +20,26 @@ EVENT = "shantytown.roster.v1"
 MAX_BYTES = 64 * 1024
 MAX_PENDING = 256
 MAX_CARDS = 256
+_wakeup = ContextVar("roster_wakeup", default=None)
+
+
+@contextmanager
+def delivery_wakeups(root, schedule):
+    """Bind a trusted one-shot scheduler to this writer, scoped to one root."""
+    token = _wakeup.set((Path(root).resolve(), schedule))
+    try:
+        yield
+    finally:
+        _wakeup.reset(token)
+
+
+def _wake(root):
+    binding = _wakeup.get()
+    if binding and binding[0] == Path(root).resolve():
+        due = status(root)["next_due"]
+        if due is not None:
+            binding[1](due)
+
 
 
 def _encode(value):
@@ -143,7 +164,6 @@ def capture(root, reason, *, launched=None):
                 raise ValueError("roster event too large")
             db.execute("INSERT INTO pending(seq, body) VALUES(?,?)", (seq, body))
             db.execute("UPDATE stream SET seq=?, roster=?, unknown=0", (seq, _encode(current)))
-            return event_id
         except Exception:
             # Keep the writer lock until unknown is durable. A concurrent gap
             # repair must never be overwritten by an older failed observation.
@@ -151,14 +171,18 @@ def capture(root, reason, *, launched=None):
             db.execute("UPDATE stream SET unknown=1")
             db.commit()
             raise
+    _wake(root)
+    return event_id
 
 
 def committed(root, *, launched=None):
     # A launch or stop has already succeeded. Never invite a second launch
     # because its downstream notification failed.
-    if root is None or not _path(root).is_file():
+    if root is None:
         return
     try:
+        if not _path(root).is_file():
+            return
         capture(root, "change", launched=launched)
     except Exception as error:
         print(f"roster events UNKNOWN ({type(error).__name__})", file=sys.stderr)
@@ -189,6 +213,18 @@ def deliver_one(root, send, *, now=time.time):
         with db:
             db.execute("DELETE FROM pending WHERE seq=?", (row["seq"],))
         return True
+
+
+def drain(root, send, *, now=time.time, limit=8):
+    """Run on a delivery wake. Leave a continuation only for nonempty backlog."""
+    if not 1 <= limit <= MAX_PENDING:
+        raise ValueError("invalid delivery budget")
+    try:
+        for _ in range(limit):
+            if not deliver_one(root, send, now=now):
+                break
+    finally:
+        _wake(root)
 
 
 def chaski_sender(executable, emitters, label, state):

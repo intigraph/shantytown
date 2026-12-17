@@ -687,8 +687,12 @@ label, state)` with absolute paths to the local chaski-event CLI, its emitter
 configuration and existing database. Authenticate the source through the
 local process and file access boundary. The CLI trusts its caller. Configure
 one external emitter with baseline emission and the exact event type.
-Call `deliver_one(root, send)` on enqueue or recovery, continuing while it
-returns true. A sender must return true only after durable acceptance.
+Wrap each writer and delivery invocation in
+`with delivery_wakeups(root, schedule)`. The injected scheduler must coalesce
+one-shot requests per root, with zero meaning immediate. Queue the wake
+without blocking the lifecycle writer. On wake or recovery call
+`drain(root, send)` to attempt up to eight deliveries and schedule remaining
+work. An empty queue schedules nothing. A sender must return true only after durable acceptance.
 The adapter sends frozen JSON on stdin and requires successful exit,
 `received: true`, the exact source ID and Chaski's label-bound event ID.
 Failures raise and retain the same bytes. Use `status(root)` for seq,

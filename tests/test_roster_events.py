@@ -156,3 +156,30 @@ def test_tmux_metadata_only(monkeypatch):
 
     monkeypatch.setattr(events.subprocess, "run", run)
     assert Tmux().roster_sessions() == {"a": (1, True), "b": (2, False), "c": (3, False)}
+
+
+def test_wake_only_after_commit_and_retry_only_with_backlog(tmp_path, monkeypatch):
+    (tmp_path / "crew").mkdir()
+    calls = []
+    monkeypatch.setattr(Tmux, "roster_sessions", lambda self: calls.append(1) or {})
+    wakes = []
+
+    def schedule(due):
+        wakes.append((due, events.status(tmp_path)["backlog"]))
+
+    with events.delivery_wakeups(tmp_path, schedule):
+        events.adopt(tmp_path, "fleet", "local")
+        assert wakes.pop() == (0, 1)
+        with pytest.raises(ValueError):
+            events.drain(tmp_path, lambda body: False, now=lambda: 10)
+        assert wakes.pop() == (11, 1)
+        FilesRegistry(tmp_path / "crew").set(Agent("a"))
+        assert wakes.pop() == (11, 2)
+        events.drain(tmp_path, lambda body: True, now=lambda: 11, limit=1)
+        assert wakes.pop() == (0, 1)
+        events.drain(tmp_path, lambda body: True)
+        assert not wakes and len(calls) == 2
+        requests = cycle.Requests(tmp_path)
+        requests.request("a", "checkpoint")
+        requests.mark_unknown("a", "diagnostic")
+        assert len(calls) == 3 and wakes == [(0, 1)]
