@@ -3167,6 +3167,15 @@ no `WIP:` prefix. Blocked, partial and interrupted endings without a PR record
 `end_publication` state `pushed` with the branch and head; a PR that already exists
 (adopted or explicit) keeps its WIP placeholder. A finalized ending records `final: true` on `end_publication`.
 
+A non-`done` ending (including `st agent spawn --stop`) of a job bound to an existing
+PR never pushes to that PR. Its snapshot commit stays in the job worktree, and
+`end_publication` records state `local` with the branch, head, PR and workspace;
+the PR head is byte-identical after the ending. Pushing a stop's WIP commit to the
+PR branch moved approved, armed heads and dropped auto-merge. The job's own
+`--publish` and a `done` ending still update the PR. Teardown keeps a tree that
+holds unpushed commits; preservation cleanup may push them to a `wt/rescue/`
+branch, which is not a PR branch.
+
 A respawn selects the latest verified publication for the same item, repository
 and forge. A PR is adopted, and admission re-reads it and leases its current head;
 a branch-only checkpoint is named in the new job's prompt to fetch, verify and merge. An explicit
