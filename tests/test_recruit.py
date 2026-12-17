@@ -6,6 +6,7 @@ import pytest
 
 from shantytown import cli
 from shantytown import ephemeral as eph
+from shantytown import governor_balance as gb
 from shantytown import recruit
 from shantytown.config import Ephemeral
 
@@ -81,19 +82,75 @@ def test_an_eligible_row_has_no_skip_reason():
     assert recruit.skip_reason(row("x"), state(forgejo=frozenset({"o/n"}), forge_token=True)) is None
 
 
-def test_harness_claude_first_then_codex_only_for_p0_p1():
-    refused = set()
-    assert recruit.harness_for({"priority": 2}, lambda h: True, refused) == "claude"
-    no_claude = lambda h: h != "claude"
-    refused = set()
-    assert recruit.harness_for({"priority": 1}, no_claude, refused) == "codex"
-    assert recruit.harness_for({"priority": 2}, no_claude, refused) is None
+@pytest.mark.parametrize("verdict", [gb.BALANCED, gb.REFRESH, gb.UNRATED])
+def test_fill_balances_each_reservation(tmp_path, verdict):
     asked = []
-    refused = set()
-    for p in (0, 1):
-        recruit.harness_for({"priority": p}, lambda h: asked.append(h) or False, refused)
-    # A refusal ends the fill for that harness: each governor is asked once.
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(7)], pol=policy(max_agents=7),
+                  admits=lambda h: asked.append(h) or True, balance=gb.Balance(verdict))
+    assert [t["harness"] for t in out.queued] == ["codex", "claude"] * 3 + ["codex"]
     assert asked == ["claude", "codex"]
+
+
+def test_named_account_preference_only_routes_default_accounts(monkeypatch):
+    from types import SimpleNamespace
+
+    account = SimpleNamespace(harness="claude", default=True)
+    cfg = SimpleNamespace(accounts={"standard": account})
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "standard"))
+    assert cli._spawn_balance(None, cfg).prefer == "claude"
+    account.default = False
+    assert cli._spawn_balance(None, cfg) is None
+
+
+def test_ready_event_counts_previous_tickets_and_live_jobs(tmp_path):
+    pol = policy(max_agents=4)
+    eph.write(tmp_path, dict(name="eph-task-aaaaaa", state=eph.LIVE,
+                             item="busy", job="task", harness="codex"))
+    for item, verdict, expected in [
+            ("a", gb.Balance(gb.REFRESH), "claude"),
+            ("b", gb.Balance(gb.PREFER, "codex"), "codex"),
+            ("c", gb.Balance(gb.BALANCED), "claude")]:
+        event = dict(item=item, event_id=item, revision="v1")
+        ticket, why = recruit.enqueue_ready_work(tmp_path, pol, event, row(item),
+                                                  admits=lambda h: True, balance=verdict)
+        assert ticket and ticket["harness"] == expected, why
+
+
+def test_preference_stops_at_cap(tmp_path):
+    pol = policy(max_agents=4, max_agents_by_harness={"claude": 2})
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(4)], pol=pol,
+                  balance=gb.Balance(gb.PREFER, "base"))
+    assert [t["harness"] for t in out.queued] == ["claude", "claude", "codex", "codex"]
+
+
+def test_relative_load_and_configured_tie(tmp_path):
+    pol = policy(max_agents=5, max_agents_by_harness={"claude": 2, "codex": 6},
+                 harness_by_job={"task": "claude"})
+    out, _ = fill(tmp_path, [row(str(i)) for i in range(5)], pol=pol)
+    assert [t["harness"] for t in out.queued] == ["claude", "codex", "codex", "codex", "claude"]
+
+
+def test_spawn_counts_live_jobs_when_balance_is_stale(store, monkeypatch):
+    root, _, launched = store
+    config = root / "shantytown.toml"
+    config.write_text(config.read_text().replace("max_agents = 1", "max_agents = 2"))
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.REFRESH))
+    for item in ("it-1", "it-2"):
+        assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", item) == cli.OK
+    assert [card.harness for card in launched] == ["codex", "claude"]
+
+
+@pytest.mark.parametrize("refused, override, expected", [
+    ("", None, "claude"), ("claude", None, "codex"), ("", "codex", "codex")])
+def test_spawn_balance(store, monkeypatch, refused, override, expected):
+    root, _, _ = store
+    monkeypatch.setattr(cli, "_fleet_balance", lambda a: gb.Balance(gb.PREFER, "base"))
+    monkeypatch.setattr(cli, "_spawn_governor_refusal",
+                        lambda a, card: "held" if card.harness == refused else "")
+    args = ["--harness", override] if override else []
+    assert _st(root, "--ephemeral", "--job", "task", "--repo", "o/n", "--item", "it-1",
+               *args) == cli.OK
+    assert [r["harness"] for r in eph.live(root)] == [expected]
 
 
 # --- fill ------------------------------------------------------------------------
@@ -121,7 +178,8 @@ def test_fill_queues_ranked_work_into_free_slots_as_pool_tickets(tmp_path):
     ts = eph.tickets(tmp_path)
     assert sorted(t["item"] for t in ts) == ["b", "c"]
     assert {t["requester"] for t in ts} == {"pool"}
-    assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {("task", "o/n", "claude")}
+    assert {(t["job"], t["repo"], t["harness"]) for t in ts} == {
+        ("task", "o/n", "claude"), ("task", "o/n", "codex")}
     assert "2 of 2 free slot(s) filled" in out.line()
 
 
@@ -194,8 +252,10 @@ def test_disk_floor_holds_the_fill(tmp_path):
 def test_governor_refusals_are_the_brake(tmp_path):
     out, _ = fill(tmp_path, [row("a", priority=2), row("b", priority=1)],
                   admits=lambda h: h == "codex")
-    assert [(t["item"], t["harness"]) for t in eph.tickets(tmp_path)] == [("b", "codex")]
-    eph.settle(tmp_path, eph.tickets(tmp_path)[0]["id"])
+    assert sorted((t["item"], t["harness"]) for t in eph.tickets(tmp_path)) == [
+        ("a", "codex"), ("b", "codex")]
+    for ticket in eph.tickets(tmp_path):
+        eph.settle(tmp_path, ticket["id"])
     out, _ = fill(tmp_path, [row("a", priority=0)], admits=lambda h: False)
     assert eph.tickets(tmp_path) == [] and "refused claude, codex" in out.line()
 
@@ -203,7 +263,8 @@ def test_governor_refusals_are_the_brake(tmp_path):
 def test_a_harness_cap_moves_work_to_the_fallback_or_stops(tmp_path):
     pol = policy(max_agents_by_harness={"claude": 0})
     fill(tmp_path, [row("a", priority=2), row("b", priority=0)], pol=pol)
-    assert [(t["item"], t["harness"]) for t in eph.tickets(tmp_path)] == [("b", "codex")]
+    assert sorted((t["item"], t["harness"]) for t in eph.tickets(tmp_path)) == [
+        ("a", "codex"), ("b", "codex")]
 
 
 def test_live_and_queued_items_are_not_recruited_twice(tmp_path):
@@ -715,3 +776,79 @@ def test_no_read_attempt_keeps_original_ready_sample(tmp_path, outcome):
     assert "st_eph_pool_ready_candidates 10\n" in body
     assert f"st_eph_pool_ready_timestamp_seconds {NOW}\n" in body
     assert 'st_eph_pool_skipped{reason="held"} 1' in body
+
+
+# --- forge resolution ------------------------------------------------------------
+#
+# The forge_by_repo mapping is optional: the launch resolves an unmapped repo's
+# forge from its checkout origin. The recruit read every unmapped repo's PRs
+# from GitHub instead, so a self-hosted repo answered 404 and all its ready work
+# sat as pr-unknown while the pool reported nothing to recruit.
+
+def test_an_unmapped_self_hosted_repo_is_read_and_recruited_on_its_own_forge(tmp_path):
+    asked = []
+
+    def heads(repo):
+        asked.append(repo)
+        return []
+    out, _ = fill(tmp_path, [row("a", labels=["repo:o/m"]), row("b")], heads=heads,
+                  forge_token=True, forge_of=lambda repo: "forgejo" if repo == "o/m" else "github")
+    by_item = {t["item"]: t for t in eph.tickets(tmp_path)}
+    assert sorted(by_item) == ["a", "b"] and sorted(asked) == ["o/m", "o/n"]
+    assert by_item["a"]["forge"] == "forgejo" and by_item["b"]["forge"] == "github"
+    assert out.skipped == {}
+
+
+@pytest.mark.parametrize("answer", [None, "gitlab", RuntimeError("probe failed")])
+def test_an_unresolved_forge_is_unknown_and_its_pr_list_is_not_guessed(tmp_path, answer):
+    asked = []
+
+    def forge_of(repo):
+        if repo != "o/m":
+            return "github"
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def heads(repo):
+        asked.append(repo)
+        return []
+    out, _ = fill(tmp_path, [row("a", labels=["repo:o/m"]), row("b")], heads=heads,
+                  forge_of=forge_of)
+    assert [t["item"] for t in eph.tickets(tmp_path)] == ["b"]
+    assert asked == ["o/n"] and out.skipped == {"pr-unknown": 1}
+
+
+def test_a_resolved_self_hosted_repo_still_needs_a_forge_token(tmp_path):
+    out, _ = fill(tmp_path, [row("a", labels=["repo:o/m"])], forge_of=lambda repo: "forgejo")
+    assert eph.tickets(tmp_path) == [] and out.skipped == {"forge-token": 1}
+
+
+def test_the_recruit_resolves_forges_as_the_launch_does(monkeypatch):
+    resolved, reads = [], []
+
+    def request_forge(req, policy=None, *, cfg=None):
+        resolved.append(req.repo)
+        if req.repo == "o/bad":
+            raise eph.Refused("forge checkout repository mismatch")
+        return "forgejo" if req.repo == "o/self" else "github"
+    monkeypatch.setattr(cli, "_request_forge", request_forge)
+    monkeypatch.setattr(cli, "_spawn_api", lambda rec, cfg: lambda path: reads.append(
+        (rec["forge"], path)) or [{"head": {"ref": "wt/x"}}])
+    forge_of, pr_heads = cli._recruit_forge_reader(policy(), None)
+    assert pr_heads("o/self") == ["wt/x"] and pr_heads("o/gh") == ["wt/x"]
+    assert pr_heads("o/bad") is None and forge_of("o/bad") is None
+    assert [forge for forge, _ in reads] == ["forgejo", "github"]
+    # One resolution per repo per fill: the probe can be a remote read.
+    assert sorted(resolved) == ["o/bad", "o/gh", "o/self"]
+
+
+def test_the_job_forge_credential_counts_as_a_forge_token(monkeypatch):
+    for name in ("SHANTY_FORGE_TOKEN", "SHANTY_FORGE_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    class Cfg:
+        credentials = [{"name": "SHANTY_FORGE_TOKEN_FILE", "deliver": "file", "to": ["crew", "jobs"]}]
+    assert cli._recruit_forge_token(policy(), Cfg()) is True
+    Cfg.credentials = []
+    assert cli._recruit_forge_token(policy(), Cfg()) is False

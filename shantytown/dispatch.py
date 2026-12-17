@@ -1136,7 +1136,7 @@ class Dispatcher:
             reason += "\ndefer_window: scheduled"
         reason = canonical_reason(reason, active.render())
 
-        from datetime import datetime, timezone
+        from datetime import datetime, timedelta, timezone
         native_external = kind == "external" and self.external_defer is not None
         previous = None
         if native_external:
@@ -1231,7 +1231,7 @@ class Dispatcher:
                                     datetime.now(timezone.utc).isoformat(), date)
         result.reason = reason
 
-        def write_verified(fields, final=False):
+        def write_verified(fields, final=False, gate=None):
             # A timeout can follow commit. Read once for evidence, but do not
             # retry or claim success after an indeterminate write.
             error = None
@@ -1243,7 +1243,14 @@ class Dispatcher:
                 current = read(item_id)
             except Exception as exc:
                 raise DeferUnconfirmed(f"{item_id}: defer read-back failed: {exc}") from exc
-            absent = missing(current, final)
+            absent = missing(current, final, gate)
+            if "status" in fields and current.status != fields["status"]:
+                absent["status"] = (current.status, fields["status"])
+            if not date and "defer_until" in fields:
+                want = fields["defer_until"]
+                got = current.defer_until
+                if (want and parse_stamp(got) != parse_stamp(want)) or (not want and got):
+                    absent["defer_until"] = (current.defer_until, want)
             if error is not None:
                 raise DeferUnconfirmed(
                     f"{item_id}: defer write failed ({error}); read-back status="
@@ -1271,8 +1278,20 @@ class Dispatcher:
         fields = {"defer_reason": reason}
         if write_until:
             fields["defer_until"] = write_until
+        temporary_hold = False
+        if native_external:
+            # Seeds only projects a gate from open. Reopening alone clears the
+            # date, so even a timeout on the next read could expose ready work.
+            # Include the hold in the same update and retain it across ungate.
+            release = item.status not in ("open", "blocked")
+            if release:
+                fields["status"] = "open"
+            if release or previous:
+                temporary_hold = not deadline
+                fields["defer_until"] = deadline or (
+                    datetime.now(timezone.utc) + timedelta(days=7)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
         write_verified(fields)
-        # Both paths change status only after the condition is durable.
         if native_external:
             try:
                 observed = apply_gate(who, gate_reason, deadline, matches)
@@ -1282,6 +1301,9 @@ class Dispatcher:
                     f"{item_id}: external gate unconfirmed ({exc}). No automatic retry.") from exc
             if absent:
                 raise TrackerWriteLost(item_id, absent, 1)
+            if temporary_hold:
+                # Leave undated events on the native gate lifetime alone.
+                write_verified({"defer_until": ""}, final=True, gate=observed)
         else:
             write_verified({"status": "deferred", "blocker_kind": label}, final=True)
         result.track_attempts = 1

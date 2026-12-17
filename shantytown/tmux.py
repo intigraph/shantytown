@@ -1454,24 +1454,26 @@ class Tmux:
         # off without a single error anywhere (aegis-ihl7ie). Strip it here, at
         # the one call that starts a tmux server.
         from . import panemem, tmux_scope
-        subprocess.run(tmux_scope.launch_argv(self._cmd(*argv)),
-                       check=True, env=panemem.launch_env())
-        # Provenance marker: st launched this session, so st may stop
-        # it. Set immediately; if it fails, tear the session down rather than
-        # leave an un-owned session st created (which its own guard could never
-        # reap — a leak). All-or-nothing: a killable session, or nothing.
-        try:
-            subprocess.run(
-                self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-            from .ephemeral import is_ephemeral_name
-            if name.startswith('st-') and is_ephemeral_name(name[3:]):
-                # Preserve native exit facts until ordinary job teardown.
-                subprocess.run(self._cmd('set-option', '-w', '-t', name,
-                    'remain-on-exit', 'on'), check=True)
-        except Exception:
-            subprocess.run(self._cmd("kill-session", "-t", name),
-                           capture_output=True, text=True)
-            raise
+        from .roster_events import mutation
+        with mutation(self.delivery_root, replaced_pane=name):
+            subprocess.run(tmux_scope.launch_argv(self._cmd(*argv)),
+                           check=True, env=panemem.launch_env())
+            # Provenance marker: st launched this session, so st may stop
+            # it. Set immediately; if it fails, tear the session down rather than
+            # leave an un-owned session st created (which its own guard could never
+            # reap — a leak). All-or-nothing: a killable session, or nothing.
+            try:
+                subprocess.run(
+                    self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
+                from .ephemeral import is_ephemeral_name
+                if name.startswith('st-') and is_ephemeral_name(name[3:]):
+                    # Preserve native exit facts until ordinary job teardown.
+                    subprocess.run(self._cmd('set-option', '-w', '-t', name,
+                        'remain-on-exit', 'on'), check=True)
+            except Exception:
+                subprocess.run(self._cmd("kill-session", "-t", name),
+                               capture_output=True, text=True)
+                raise
         self._bound_memory(name)
         return name
 
@@ -1551,6 +1553,24 @@ class Tmux:
             return None
         first = r.stdout.split()
         return first[0] if first else None
+
+    def roster_sessions(self) -> dict[str, tuple[int, bool]]:
+        """A single local observation. Never capture a screen or export commands."""
+        result = subprocess.run(
+            self._cmd("list-panes", "-a", "-F",
+                      "#{session_name} #{session_created} #{pane_dead} #{pane_current_command}"),
+            capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            if "no server running" in result.stderr.lower():
+                return {}
+            raise OSError("unknown tmux sessions")
+        sessions = {}
+        for line in result.stdout.splitlines():
+            name, created, dead, command = line.split(maxsplit=3)
+            if dead not in ("0", "1") or not created.isdigit():
+                raise ValueError("unknown pane state")
+            sessions.setdefault(name, (int(created), dead == "0" and command not in SHELL_COMMANDS))
+        return sessions
 
     def sessions(self) -> list[str] | None:
         """EVERY session on this socket — ours and not. None if we cannot ask.
@@ -1649,7 +1669,9 @@ class Tmux:
             argv += ["-c", str(Path(cwd).expanduser().resolve())]
         pane_pid = self._pane_pid(name)
         from . import panemem
-        subprocess.run(self._cmd(*argv), check=True, env=panemem.launch_env())
+        from .roster_events import mutation
+        with mutation(self.delivery_root, replaced_pane=name):
+            subprocess.run(self._cmd(*argv), check=True, env=panemem.launch_env())
         # THE SAME BELT kill_session wears, for the same measured reason: a child
         # that ignores SIGHUP can ORPHAN and keep running — burning tokens,
         # invisible to every check st has — while a NEW agent runs in the pane it
@@ -1678,7 +1700,9 @@ class Tmux:
         dead_job = (name.startswith('st-') and is_ephemeral_name(name[3:])
                     and self.exit_observation(name) is not None)
         pane_pid = None if dead_job else self._pane_pid(name)
-        subprocess.run(self._cmd("kill-session", "-t", name), check=True)
+        from .roster_events import mutation
+        with mutation(self.delivery_root):
+            subprocess.run(self._cmd("kill-session", "-t", name), check=True)
         if pane_pid:
             self._kill_tree(pane_pid)
 

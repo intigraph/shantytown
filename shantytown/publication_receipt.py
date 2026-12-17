@@ -36,7 +36,8 @@ def submit(root, name, receipt, workspace):
     rec = eph.read(root, name)
     _bound(rec, name, workspace)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only'}
+            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only', 'authorship'}
+            or not isinstance(receipt.get('authorship', ''), str)
             or receipt.get('verified') is not True
             or not isinstance(receipt.get('head'), str)
             or not eph._SHA.fullmatch(receipt.get('head') or '')
@@ -93,7 +94,8 @@ def merge(root, name, *, api=None):
     if isinstance(receipt, dict) and _branch_only(receipt, name):
         return _merge_branch(root, name, rec, receipt, api=api)
     if (not isinstance(receipt, dict)
-            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only'}
+            or set(receipt) - {'repo', 'pr', 'branch', 'head', 'verified', 'url', 'warnings', 'branch_only', 'authorship'}
+            or not isinstance(receipt.get('authorship', ''), str)
             or receipt.get('repo') != rec.get('repo') or not rec.get('repo')
             or type(receipt.get('pr')) is not int or receipt['pr'] < 1
             or rec.get('pr') and receipt['pr'] != rec['pr']

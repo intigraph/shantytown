@@ -85,6 +85,31 @@ def _codex_bases(rec: dict, state_base: Path, root) -> list[Path]:
     return bases
 
 
+def recent_transcript(rec, root, cutoff):
+    """Check job-specific rollout mtimes without parsing a growing transcript."""
+    from .stats import _claude_project_dir
+
+    if not rec.get("workspace"):
+        return False
+    if rec["harness"] == "codex":
+        state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+        paths = (path for base in _codex_bases(rec, state, root)
+                 for path in base.glob("*/*/*/*.jsonl"))
+    elif rec["harness"] == "claude":
+        base = Path.home() / ".claude" / "projects" / _claude_project_dir(str(rec["workspace"]))
+        paths = base.glob("*.jsonl")
+    else:
+        return False
+    for path in paths:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if info.st_size and cutoff < info.st_mtime:
+            return True
+    return False
+
+
 def _codex_sessions(rec, state_base, root):
     workspace = rec["workspace"]
     seen = set()

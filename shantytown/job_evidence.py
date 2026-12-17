@@ -29,9 +29,27 @@ NEVER_RAN = ("launch refused", "launch failed")
 NEVER_RAN_NOTE = "{cause} before start; the job never ran; result recorded by the st controller."
 
 
+AUTHOR_WARNING = 'Authorship NOT recorded, auto-merge will refuse.'
+
+
+def authorship_failure(rec):
+    for field in ('end_publication', 'publication'):
+        note = (rec.get(field) or {}).get('authorship')
+        if isinstance(note, str) and note.startswith('NOT recorded:'):
+            # Forge verification covers the PR, not the workspace's diagnostic.
+            if len(note) > len('NOT recorded: ') + 500 or not note.isprintable():
+                return 'NOT recorded: invalid receipt diagnostic'
+            return note
+    return None
+
+
 def summary(rec, evidence):
     result = rec['result']
-    publication = rec.get('publication') or rec.get('end_publication') or {}
+    ending = rec.get('end_publication') or {}
+    local = ending if ending.get('state') == 'local' else {}
+    # A local ending's head was never pushed: it is not the PR's SHA.
+    publication = rec.get('publication') or ({'pr': local['pr']} if local else ending)
+    checkpoint = ending if ending.get('state') == 'pushed' else ending.get('checkpoint') or {}
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
     head = publication.get('head') or rec.get('head')
@@ -40,8 +58,21 @@ def summary(rec, evidence):
         parts.append(NEVER_RAN_NOTE.format(cause=result['cause'].capitalize()))
     if repo and pr:
         parts.append(f'PR: {repo}#{pr}.')
+    elif checkpoint.get('branch') and checkpoint.get('head'):
+        # A failed final push can leave only the earlier verified head recoverable.
+        parts.append(f"Checkpoint: {checkpoint['branch']}.")
+        head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')
+    if local.get('head'):
+        parts.append(f"Unpushed work kept locally: {local.get('branch')} at {local['head']}.")
+    left = [name for name in ending.get('uncommitted') or () if name in ('AGENTS.md', 'CLAUDE.md')]
+    if left:
+        # Provisioning's block stays out of the PR; say so, or the dirty
+        # workspace reads as stranded work to whoever inspects it.
+        parts.append(f"Left uncommitted (st tooling block only): {', '.join(left)}.")
+    if authorship_failure(rec):
+        parts.append(AUTHOR_WARNING)
     pointer = f" Evidence: {evidence}."
     if len(pointer) > 400:
         raise ValueError('evidence identifier exceeds receipt budget')

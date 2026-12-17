@@ -27,13 +27,16 @@ def test_local_bootstrap_golden(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(jp, 'from_quipu', lambda: pytest.fail('unexpected registry read'))
     rec = plan(tmp_path, kind)
     assert rec['harness'] == 'codex'
-    assert rec['max_turns'] == 40 and rec['deadline'] == 4600
+    hours = dict(review=1, merge=1, triage=2, task=6)
+    assert rec['max_turns'] == 40 and rec['deadline'] == 1000 + hours[kind] * 3600
     assert 'agent_type' not in rec
     assert eph.job_verdicts(rec) == eph.VERDICTS
     # Every accepted reason still emits precisely the legacy kind argv.
     for reason in pe.JOB_REASONS[kind]:
         event = dict(repo='owner/repo', pr=1, head='a'*40, job=kind,
                      reason=reason, item='test-1', event_id=pe.event_id('owner/repo',1,'a'*40,kind))
+        if reason == 'ci-green':
+            event['forge'] = 'forgejo'  # parse() admits ci-green for Forgejo only
         assert pe.parse(json.dumps(event))['job'] == kind
         if kind == 'merge':
             with pytest.raises(ValueError, match='never spawned'):

@@ -7,6 +7,7 @@ import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
+from . import operator_policy
 from .pr_drain_budget import Exhausted
 
 class ReviewRequired(eph.Refused):
@@ -95,10 +96,29 @@ def admission_policy(repo, info, *, gh):
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
 
 
+QUIPU_REPO = "intigraph/quipu"
+
+
 def quipu_ci_authority(repo, pr, head, info, gh):
     """Classifier inputs control required CI; approval cannot authorize auto-arm."""
-    if repo.casefold() not in {"intigraph/quipu", "scbrown/quipu"}:
-        return
+    # The protected slug is matched directly before any policy read, so an
+    # alias that maps it elsewhere cannot unprotect it, and a broken [operator]
+    # cannot stop the gate from applying to it.
+    if repo.casefold() != QUIPU_REPO:
+        try:
+            policy = operator_policy.current()
+        except operator_policy.Unreadable as exc:
+            # A rename can change both owner and basename. Only the forge's
+            # canonical base identity can rule out a redirect without aliases.
+            base = info.get("base")
+            target = base.get("repo") if isinstance(base, dict) else None
+            slug = target.get("full_name") if isinstance(target, dict) else None
+            if (isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug)
+                    and slug.casefold() == repo.casefold()):
+                return
+            raise eph.Refused(str(exc)) from None
+        if policy.canonical_repo(repo).casefold() != QUIPU_REPO:
+            return
     count = info.get("changed_files")
     base = (info.get("base") or {}).get("sha")
     branch, node_id = (info.get("base") or {}).get("ref"), info.get("node_id")
@@ -215,7 +235,11 @@ def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None,
-        queue_policy=None, priority=lambda: None):
+        queue_policy=None, priority=lambda: None, veto=None, serial_selected=None):
+    """`veto`, when given, is re-read immediately before the forge mutation and
+    returns why arming must not happen ("" when nothing stands). The gate below
+    reads verdicts before the file, release and policy reads; a REQUEST CHANGES
+    signed in that window was otherwise armed over."""
     info = gh(f"repos/{repo}/pulls/{pr}")
     node_id = info.get("node_id")
     branch = (info.get("base") or {}).get("ref")
@@ -229,6 +253,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     held = isinstance(labels, list) and any(
         isinstance(label, dict) and isinstance(label.get("name"), str)
         and label["name"].casefold() in {"hold", "do-not-merge"} for label in labels)
+    if held and serial_selected is not None:
+        return "approved-waiting", "operator hold"
     if held:
         state, _ = disarm(repo, pr, head, gh=gh, run=run, dry_run=dry_run,
                           reason="merge hold")
@@ -282,11 +308,13 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     def enable():
         from . import queue_jump
         if root is None or queue_policy is None or dry_run:
-            return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run)
+            return _enable(repo, pr, head, read_back=read_back, run=run, dry_run=dry_run,
+                           veto=veto)
         with queue_jump.lock(root, repo):
             state, line = read_back()
             if state != "unarmed":
                 return state, line
+            _vetoed(veto)  # before a queue jump too: it is an arm by another route
             note = ""
             if queue_jump.eligible(info, queue_policy, priority):
                 checks = gh(f"repos/{repo}/commits/{head}/check-runs?per_page=100")
@@ -317,16 +345,31 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                 return state, line  # reconcile only; no new arm is requested
         return serial_landing.admit(
             root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
-            perform=enable, dry_run=dry_run)
+            perform=enable, dry_run=dry_run, selected=serial_selected)
     return enable()
 
 
-def _enable(repo, pr, head, *, read_back, run, dry_run):
+def _vetoed(veto):
+    if veto is None:
+        return
+    try:
+        why = veto()
+    except (eph.Refused, Exhausted):
+        raise
+    except Exception as exc:  # noqa: BLE001 - an unread veto may be the standing one
+        raise eph.Refused("UNKNOWN veto state immediately before arming ("
+                          + type(exc).__name__ + "); auto-merge not armed") from exc
+    if why:
+        raise eph.Refused(why + "; auto-merge not armed")
+
+
+def _enable(repo, pr, head, *, read_back, run, dry_run, veto=None):
     if dry_run:
         return "dry-run", f"would enable auto-merge for {repo}#{pr}@{head}"
     state, line = read_back()
     if state != "unarmed":
         return state, line
+    _vetoed(veto)
     # --auto lets GitHub wait for required checks and select its merge queue.
     # --match-head-commit prevents a race between our read and this request.
     r = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--auto", "--squash",

@@ -1,11 +1,11 @@
 [project]
 name = "shantytown"
-version = "0.51.1"
+version = "0.52.2"
 description = "A small harness for running a crew of coding agents."
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{ name = "Steve Brown", email = "scbrown3@gmail.com" }]
+authors = [{ name = "Shantytown contributors" }]
 dependencies = ["cryptography>=50.0.0,<51"]
 
 # Declared for TWO reasons, both of which broke a deploy tonight:

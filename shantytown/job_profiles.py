@@ -5,10 +5,12 @@ import os
 import re
 
 KINDS = ('review', 'merge', 'triage', 'task')
+SPAWN_KINDS = (*KINDS, 'apply')
 # aegis-87h (sattler 2026-12-13): every PR-lifecycle job defaults to codex. The
 # deployed [ephemeral.harness_by_job] already said so; this makes the code agree
 # when that table is absent. An explicit --harness still wins.
-HARNESS = dict(review='codex', merge='codex', triage='codex', task='codex')
+HARNESS = dict(review='codex', merge='codex', triage='codex', task='codex', apply='codex')
+LIFETIME_HOURS = dict(review=1, merge=1, triage=2, task=6, apply=6)
 VERDICTS = ('approve', 'request-changes', 'merged', 'blocked', 'done', 'failed', 'enqueued')
 
 
@@ -52,7 +54,7 @@ def _profile(kind, fields, words):
     return row
 
 
-def from_quipu(reader=None):
+def from_quipu(reader=None, *, kinds=KINDS):
     from types import SimpleNamespace
     from . import agent_types
     from .gate_verdict import Quipu
@@ -60,7 +62,7 @@ def from_quipu(reader=None):
     try:
         client = SimpleNamespace(query=reader) if reader else Quipu(resolve_server(None))
         result = {}
-        for kind in KINDS:
+        for kind in kinds:
             # The pack is published here; default-scope lookalikes are not its data.
             rows = agent_types.read(kind, client, verdict_words=True, graph=agent_types.JOBS_GRAPH)
             if len(rows) > 256:
@@ -79,9 +81,12 @@ def from_quipu(reader=None):
 
 
 def resolve(kind):
-    if kind not in KINDS:
+    if kind not in SPAWN_KINDS:
         raise ProfileUnavailable(f'unknown job kind {kind!r}')
     if not enabled():
-        return dict(kind=kind, harness=HARNESS[kind], turns=40, seconds=3600,
+        return dict(kind=kind, harness=HARNESS[kind], turns=40, seconds=LIFETIME_HOURS[kind] * 3600,
                     verdicts=list(VERDICTS))
+    # Existing registries can keep serving PR jobs before adding apply.
+    if kind == 'apply':
+        return from_quipu(kinds=(kind,))[kind]
     return from_quipu()[kind]

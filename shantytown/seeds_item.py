@@ -14,11 +14,11 @@ from urllib.parse import quote, unquote
 from . import query_terms
 from .beads import _is_placeholder_dep
 from .protocols import WorkItem, blocker_kind, rank_order
-from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, _iri, typed_cells_query as _query
+from .seeds_plate import SCHEMA, SEEDS, BLOCKED_ON, blocked_on, _iri, typed_cells_query as _query
 
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 LABEL = "http://www.w3.org/2000/01/rdf-schema#label"
-BLOCKS = BLOCKED_ON[0]  # stable internal read slot; both wire spellings are accepted
+BLOCKS = BLOCKED_ON[0]  # canonical internal read slot; configured legacy spellings fold onto it
 EDGES = (BLOCKS, SCHEMA + "isPartOf", "http://purl.org/dc/terms/relation",
          "http://www.w3.org/ns/prov#wasDerivedFrom")
 FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
@@ -33,8 +33,12 @@ FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
           SEEDS + "ontology/rank", SEEDS + "ontology/lane", *EDGES)
 TARGET_FIELDS = (TYPE, SCHEMA + "identifier", SCHEMA + "name", LABEL,
                  SEEDS + "ontology/status")
-WIRE_FIELDS = (*FIELDS, BLOCKED_ON[1])
-WIRE_EDGES = (*EDGES, BLOCKED_ON[1])
+def wire_fields():
+    return (*FIELDS, *blocked_on()[1:])
+
+
+def wire_edges():
+    return (*EDGES, *blocked_on()[1:])
 CAP = 10000
 XSD = "http://www.w3.org/2001/XMLSchema#"
 
@@ -82,14 +86,14 @@ UNREPORTED = "unreported"
 
 def _value(row):
     predicate, value, kind = row["p"], row["o"], row["kind"]
-    if predicate not in WIRE_FIELDS:
+    if predicate not in wire_fields():
         raise ValueError("unexpected item predicate")
     if predicate == SEEDS + "ontology/lane":
         return value if kind == XSD + "string" and value in (
             'now', 'next', 'later', 'triage', 'icebox') else None
     if kind == UNREPORTED:
         raise ValueError(f"item field {predicate} has a type the store did not report")
-    if predicate == TYPE or predicate in WIRE_EDGES or predicate == SEEDS + "ontology/unblocks":
+    if predicate == TYPE or predicate in wire_edges() or predicate == SEEDS + "ontology/unblocks":
         if kind != "iri":
             raise ValueError("item reference is not an IRI")
     elif predicate == SEEDS + "ontology/expiresAt":
@@ -157,7 +161,7 @@ def _subject_facts(rows, graphs, subject):
             raise ValueError("item field scope unreadable")
         if row["s"] == subject:
             facts = found.setdefault(row["graph"], {})
-            predicate = BLOCKS if row["p"] in BLOCKED_ON else row["p"]
+            predicate = BLOCKS if row["p"] in blocked_on() else row["p"]
             value = _value(row)
             if predicate == SEEDS + "ontology/lane" and value is None:
                 unreadable_lanes.add((row["o"], row["kind"]))
@@ -182,12 +186,24 @@ def _target_id(subject):
     return identifier
 
 
-def _fields_query(graphs, subject):
-    source_fields = " || ".join(f"?p = {_iri(p)}" for p in WIRE_FIELDS)
+LEGACY = SEEDS + "ontology/revision"
+
+
+def _fields_query(graphs, subject, *, check_schema=False):
+    source_fields = " || ".join(f"?p = {_iri(p)}" for p in wire_fields())
     target_fields = " || ".join(f"?p = {_iri(p)}" for p in TARGET_FIELDS)
-    edges = " || ".join(f"?edge = {_iri(p)}" for p in WIRE_EDGES)
+    edges = " || ".join(f"?edge = {_iri(p)}" for p in wire_edges())
     branches = []
     for graph in graphs:
+        if check_schema:
+            # Match the board-wide legacy ASK even when this item is absent.
+            # A single witness per graph keeps old ledgers within the row cap.
+            branches.append(
+                f"{{ SELECT ?graph ?s ?p ?value WHERE {{ "
+                f"GRAPH {_iri(graph)} {{ ?legacy {_iri(LEGACY)} ?revision }} "
+                f"BIND({_iri(graph)} AS ?graph) BIND({_iri(LEGACY)} AS ?s) "
+                f"BIND({_iri(LEGACY)} AS ?p) BIND({_iri(LEGACY)} AS ?value) "
+                f"}} LIMIT 1 }}")
         branches.append(
             f"{{ GRAPH {_iri(graph)} {{ {_iri(subject)} ?p ?value . "
             f"FILTER({source_fields}) }} BIND({_iri(subject)} AS ?s) "
@@ -222,19 +238,22 @@ def _fields_query(graphs, subject):
             + " UNION ".join(branches) + f" }} LIMIT {CAP}")
 
 
-def read_item(tracker, identifier):
+def read_item(tracker, identifier, *, display=False):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier):
         raise ValueError("item ID must be an opaque identifier, not a path")
     # A positive old-format observation keeps its SDK adapter. An unreadable
     # native projection never authorizes hydration or an empty result.
-    if not tracker._use_remote_projection():
+    if not display and not tracker._use_remote_projection():
         return tracker.get(identifier)
     proof = tracker.prove_store()
+    if not proof.graph:
+        return tracker.get(identifier)
     graphs = (proof.graph, proof.graph + "#seeds-ephemeral")
     subject = SEEDS + "item/" + quote(identifier, safe="")
     # /query's default flat formatter compacts IRI values to CURIEs. Machine
     # identity/predicate readers require the expanded wire representation.
-    result = _query(proof, _fields_query(graphs, subject), tracker.timeout, verbose=True)
+    query = _fields_query(graphs, subject, check_schema=display)
+    result = _query(proof, query, tracker.timeout, verbose=True)
     if query_terms.enabled() and set(result["columns"]) != {"graph", "s", "p", "value"}:
         raise ValueError("unexpected item projection columns")
     rows = result["rows"]
@@ -242,6 +261,11 @@ def read_item(tracker, identifier):
         raise ValueError("item field row ceiling reached")
     if query_terms.enabled():
         rows = [query_terms.item_row(row) for row in rows]
+    if display and any(
+        {"graph": graph, "s": LEGACY, "p": LEGACY, "o": LEGACY, "kind": "iri"} in rows
+        for graph in graphs
+    ):
+        return tracker.get(identifier)
     facts = _subject_facts(rows, graphs, subject)
     if not facts:
         from .tracker_result import ItemNotFound
