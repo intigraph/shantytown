@@ -134,11 +134,11 @@ The **files** adapter is not a toy. It's the proof the abstraction holds — if 
 directory of markdown, it works for someone with no tracker at all, and that's the whole generality
 claim.
 
-**New seeds reach the administrator.** Each fleet tend pass reads the board in creation order
+**New seeds reach the triage recipient.** Each fleet tend pass reads the board in creation order
 past a stored cursor (`shantytown/seed_notify.py`, state in `notify/new-seeds.json`), so a seed is
 seen whoever created it. A burst is held until it has been quiet for two minutes (ten at most) and
 then delivered as ONE notice: id, title, priority, labels, creator and the three most similar open
-items by word overlap, for the administrator to rank, reject, modify or link. Inbox pointers and
+items by word overlap, for the recipient to rank, reject, modify or link. Inbox pointers and
 ephemeral job reports are skipped; the first pass baselines and announces nothing; an undelivered
 notice is retried, never ledgered. The cursor is a floor minus a seven-day lookback and the seen set
 dedupes, so a seed stamped before the last flush but listed after it (clock skew, a slow commit, a
@@ -147,7 +147,10 @@ next one. Burst timing runs on when the sweep first saw a seed, not its stamp, s
 future-stamped seed cannot hold a burst past ten minutes. A corrupt state file is kept aside,
 logged, and recovered by re-announcing every seed inside the lookback; a stand-in host (owner
 unreachable) announces nothing, and the owner catches up when it returns, but an owner outage
-longer than the seven-day lookback drops the seeds stamped before that floor.
+longer than the seven-day lookback drops the seeds stamped before that floor. Every pass that
+changes anything logs one `new-seeds: pass` line naming the ids first seen, the ids skipped with
+their reason (once each) and, for a notice that landed, each id's creation-to-notice lag, so a field
+check can account for every id; a board read failure keeps its own line.
 
 ## Panes
 

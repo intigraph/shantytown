@@ -6,7 +6,7 @@ from collections import Counter
 from functools import cache
 import hashlib
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from urllib.parse import quote
@@ -109,14 +109,14 @@ _CHECKSUM_PRINTF = re.compile(
 
 
 # Structured release pins are public integrity data. Require a named checksum
-# field and nearby artifact evidence so unrelated opaque values still refuse.
+# field; generic checksum names also need nearby artifact evidence.
 _ARTIFACT_FIELD = re.compile(
     r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
     r'(?:artifact|file|url|tag|ref|version)["\']?\s*[:=]\s*[^\s#},]+', re.I)
 _RELEASE_URL = re.compile(r'^\s*https://[^\s/]+/[^\s]*releases/[^\s]+\s*$', re.I)
 _ARTIFACT_CHECKSUM = re.compile(
     r'(?:^\s*(?:-\s*)?|[{,]\s*)["\']?'
-    r'(?P<key>sha256|checksum|[a-z][a-z0-9_]*_sha256)["\']?\s*[:=]\s*'
+    r'(?P<key>sha256|checksum|[a-z][a-z0-9_]*_(?:sha256|sha|digest))["\']?\s*[:=]\s*'
     r'["\']?(?P<digest>[a-f0-9]{64})["\']?(?=\s*(?:[,}#]|$))', re.I)
 
 
@@ -127,14 +127,34 @@ def _artifact_checksums(text):
     for index, line in enumerate(lines):
         nearby = lines[max(0, index - 1):index + 2]
         # Comments cannot supply the evidence for admitting an opaque value.
-        if any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
-               or _RELEASE_URL.fullmatch(part) for part in nearby):
-            for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
-                if re.search(r'(?:^|_)(?:token|secret|key|password|api_key)(?:_|$)',
-                             pin['key'], re.I):
-                    continue
+        artifact = any(_ARTIFACT_FIELD.search(part.split('#', 1)[0])
+                       or _RELEASE_URL.fullmatch(part) for part in nearby)
+        for pin in _ARTIFACT_CHECKSUM.finditer(line.split('#', 1)[0]):
+            if re.search(r'token|secret|key|password|credential|auth', pin['key'], re.I):
+                continue
+            if artifact or pin['key'].lower().endswith(('_sha256', '_sha', '_digest')):
                 spans.add((offset + pin.start('digest'), offset + pin.end('digest')))
         offset += len(line) + 1
+    return spans
+
+
+# Consume angle brackets as a unit so malformed IRIs cannot admit URL suffixes.
+_CONTENT_IRI = re.compile(
+    r"<[^<>]*>|(?<![\w:])(?:urn:|https?://)[^\s<>\"'\\]+", re.I)
+
+
+def _iri_checksums(text):
+    spans = set()
+    for match in _CONTENT_IRI.finditer(text):
+        iri = match.group()
+        value = iri[1:-1] if iri.startswith('<') else iri
+        if re.search(r'\s', value) or not re.match(r'[a-z][a-z0-9+.-]*:', value, re.I):
+            continue
+        for digest in _PATTERNS['digest'].finditer(iri):
+            # '-' and ':' only: a hash after '/' is the shape of a secret path token
+            # (for example a webhook URL), so path segments keep refusing.
+            if digest.start() and iri[digest.start() - 1] in '-:':
+                spans.add((match.start() + digest.start(), match.start() + digest.end()))
     return spans
 
 
@@ -242,16 +262,25 @@ def test_path(path):
             and "tests" in parts[:-1])
 
 
-def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False):
-    """Return token locations without retaining matched text."""
+def findings(fields, *, item_exists=None, workflow_checksums=False, public=True, content_digests=(), release_checksums=False, test_vectors=False, lockfile_checksums=False, spans=False):
+    """Return token locations without retaining matched text.
+
+    With spans=True each hit is (field, kind, start, end) so redact() can
+    replace exactly what the guard would refuse."""
     item_exists = item_exists or item_checker()
     patterns = dict(_PATTERNS)
     # Every configured denylist class names estate-internal detail, so none of
     # them guards an internal target. A hardcoded allowlist of kinds let the
     # deployed host-name and fleet-path classes refuse internal Forgejo repos.
-    # Built-in credential and digest classes stay enforced on every target.
+    # Built-in credential classes stay enforced on every target. The digest
+    # class guards opaque operational digests from public view only: enforcing
+    # it on a private Forgejo repository refused a finished job's tree, so the
+    # job's work never published. Visibility comes from public_target(), which
+    # reads the forge and treats an unreadable answer as a refusal.
     # The policy is still read on internal targets: unreadable configuration
     # refuses everywhere rather than passing silently.
+    if not public:
+        del patterns["digest"]
     denylist = policy().publication_denylist
     for kind, pattern in (denylist.items() if public else ()):
         # Reusing a class must not weaken the built-in digest check.
@@ -260,7 +289,7 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
     for field, text in fields:
         if not isinstance(text, str):
             raise Refused("publication refused: text unreadable")
-        asserted = (_asserted_checksums(text) | _artifact_checksums(text)
+        asserted = (_asserted_checksums(text) | _artifact_checksums(text) | _iri_checksums(text)
                     if release_checksums else set())
         for match in (_BARE_ITEM.finditer(text) if public else ()):
             line = text.count("\n", 0, match.start()) + 1
@@ -272,7 +301,8 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
             except Exception:
                 raise Refused(f"publication refused: item-id at {field} {line}:{column}: tracker unreadable") from None
             if exists:
-                hits.append((field, "item-id", line, column))
+                hits.append((field, "item-id", match.start(), match.end()) if spans
+                            else (field, "item-id", line, column))
         for kind, pattern in patterns.items():
             # Shared cross-repo sha256 test vectors are public fixtures, not
             # opaque operational digests; refusing them blocked every repo
@@ -315,6 +345,9 @@ def findings(fields, *, item_exists=None, workflow_checksums=False, public=True,
                                 or _CHECKSUM_VERIFY.fullmatch(checksum_line))
                     if checksum and checksum.span(1) == (match.start() - start, match.end() - start):
                         continue
+                if spans:
+                    hits.append((field, kind, match.start(), match.end()))
+                    continue
                 line = text.count("\n", 0, match.start()) + 1
                 column = match.start() - text.rfind("\n", 0, match.start())
                 hits.append((field, kind, line, column))
@@ -327,6 +360,35 @@ def scan(fields, *, item_exists=None, workflow_checksums=False, public=True, con
     if hits:
         raise Refused("public publication refused: " + "; ".join(
             f"{field}: {kind} at {line}:{column}" for field, kind, line, column in hits))
+
+
+REDACTED = "[redacted]"
+
+
+def redact(fields, *, item_exists=None, public=True):
+    """Replace every guarded token with a marker instead of refusing the text.
+
+    A DONE job's finished PR stayed a WIP placeholder because its summary named
+    a tracker item and the guard refused the whole body; the PR title lint then
+    failed every CI job. Metadata the job itself wrote is cheaper to sanitize
+    than to strand. Returns (fields, [(field, kind), ...]) and proves the result
+    with scan(), so a pattern redaction cannot remove still refuses."""
+    item_exists = item_exists or item_checker()
+    cleaned, removed = [], []
+    for field, text in fields:
+        hits = findings([(field, text)], item_exists=item_exists, public=public, spans=True)
+        merged = []
+        for _, kind, start, end in sorted(hits, key=lambda hit: hit[2]):
+            removed.append((field, kind))
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        for start, end in reversed(merged):
+            text = text[:start] + REDACTED + text[end:]
+        cleaned.append((field, text))
+    scan(cleaned, item_exists=item_exists, public=public)
+    return cleaned, removed
 
 
 _INVENTORY = "docs/compatibility/legacy-name-contracts.json"
@@ -389,6 +451,73 @@ def commits(read, base, head, *, item_exists=None, public=True):
         raise Refused("publication refused: delta-unreadable") from None
     scan(((f"commit {i}", msg) for i, msg in enumerate(messages.split("\0"), 1)),
          item_exists=item_exists, public=public)
+    _scan_patch(read, patch, head, item_exists=item_exists, public=public)
+
+
+def staged(read, message, *, public):
+    """Use Git's index (including an alternate index for a partial commit)."""
+    item_exists = item_checker()
+    scan([("commit message", message)], item_exists=item_exists, public=public)
+    options = ("--unified=0", "--no-ext-diff", "--no-textconv", "--no-renames")
+    patch = read("diff", "--cached", *options)
+    merging = _merge_heads(read)
+    if merging:
+        # A merge's index differs from HEAD by everything the other side already
+        # published, so merging main into a stale PR was refused for main's own
+        # changelog lines. Only lines new to every parent are this commit's work.
+        patch = _common_additions([patch] + [read("diff", "--cached", *options, parent)
+                                             for parent in merging])
+    # The empty revision makes post-image reads use :path from the same index.
+    _scan_patch(read, patch, "", item_exists=item_exists, public=public)
+
+
+def _merge_heads(read):
+    """Return the other parents of a merge in progress, or none for a normal commit."""
+    path = Path(read("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").strip())
+    if not path.is_file():
+        return []
+    heads = path.read_text().split()
+    if not heads or not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head) for head in heads):
+        raise ValueError("unreadable merge parents")
+    return heads
+
+
+def _added_lines(patch):
+    """Map each file header to its added post-image lines in a --unified=0 patch."""
+    added, header, number = {}, None, 0
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            header = None
+        elif header is None and line.startswith("+++ "):
+            header = line
+            added.setdefault(header, {})
+        elif line.startswith("@@ "):
+            hunk = re.match(r"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,[0-9]+)? @@", line)
+            number = int(hunk[1]) if hunk else 0
+        elif header is not None and line.startswith("+"):
+            added[header][number] = line[1:]
+            number += 1
+    return added
+
+
+def _common_additions(patches):
+    """Rebuild a patch holding only the index lines that every parent lacks."""
+    maps = [_added_lines(patch) for patch in patches]
+    out = []
+    for header, lines in maps[0].items():
+        common = sorted(n for n in lines if all(n in other.get(header, {}) for other in maps[1:]))
+        path = header[4:]
+        out.append(f"diff --git {path} {path}")
+        out.append(header)
+        for index, number in enumerate(common):
+            if not index or number != common[index - 1] + 1:
+                out.append(f"@@ -0,0 +{number} @@")
+            out.append("+" + lines[number])
+    return "\n".join(out)
+
+
+def _scan_patch(read, patch, head, *, item_exists, public):
+    sha = r"[a-f0-9]{40}|[a-f0-9]{64}"
     additions = []
     in_hunk = False
     workflow = False

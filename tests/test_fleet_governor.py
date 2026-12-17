@@ -266,7 +266,9 @@ def test_remote_lock_uses_same_authority_file_and_releases_on_exception(tmp_path
     original = subprocess.Popen
     def launch(argv, **kw):
         assert argv[0] == 'ssh' and argv[-2] == 'user@example.test'
-        return original(['/bin/sh', '-c', argv[-1]], **kw)
+        # Match ssh's process lifetime: killing the transport must also stop
+        # this local helper, rather than orphaning it behind a shell.
+        return original(['/bin/sh', '-c', 'exec ' + argv[-1]], **kw)
     monkeypatch.setattr(fg.subprocess, 'Popen', launch)
     peer = HostPeer(owner, 'user@example.test', str(tmp_path))
     with pytest.raises(RuntimeError, match='caller failed'):
@@ -1074,14 +1076,18 @@ def test_remote_holder_has_bounded_lifetime(tmp_path, release):
 
 
 def test_expired_remote_hold_refuses_caller_launch(tmp_path, monkeypatch):
-    import time
     peer = _owner_helper(monkeypatch, 'exec {HELPER}', str(tmp_path / 'remote'))
     args = SimpleNamespace()
     with cli._held_admission(args, fg.admission_lock(
-            tmp_path, 'laptop', {'desktop': peer}, owner='desktop', hold_seconds=.2)):
-        time.sleep(.3)
-        with pytest.raises(fg.AdmissionUnavailable, match='admission lost'):
-            cli._launch_admitted(args, None, None, None)
+            tmp_path, 'laptop', {'desktop': peer}, owner='desktop')) as admission:
+        # A 200 ms hold could expire during helper startup, before the launch
+        # gate ran. Advance only the caller clock after acquiring the real lock.
+        assert _lock_is_held(tmp_path / 'remote')
+        with monkeypatch.context() as clock:
+            clock.setattr(fg, 'time', SimpleNamespace(monotonic=lambda: admission.deadline))
+            with pytest.raises(fg.AdmissionUnavailable, match='admission lost'):
+                cli._launch_admitted(args, None, None, None)
+        assert admission.process.poll() is None
     assert not _lock_is_held(tmp_path / 'remote')
 
 

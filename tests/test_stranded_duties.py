@@ -43,7 +43,7 @@ def armed(world, monkeypatch):
     monkeypatch.setenv('SHANTY_STRANDED_WORK', 'release')
     world.tracker.stranded_read = lambda _: copy.deepcopy(world.row)
     world.tracker.release_stranded = lambda *_a, **_k: pytest.fail('ASK must remain owned')
-    world.row.update(title='ASK operator: retained decision', labels=['needs-stiwi'])
+    world.row.update(title='ASK operator: retained decision', labels=['needs-operator'])
     world.states['lead'] = 'live'
     world.repairs = {}
     world.attempts = []
@@ -306,7 +306,7 @@ def test_one_sweep_recovers_item_duty_and_reservation_then_explicit_stop_preserv
     from shantytown import cli, stranded_adapter
     world = armed(setup, monkeypatch)
     world.row.update(title='ordinary work', labels=[], revision=1)
-    decision = dict(world.row, id='ask-1', title='ASK operator: retained', labels=['needs-stiwi'])
+    decision = dict(world.row, id='ask-1', title='ASK operator: retained', labels=['needs-operator'])
     world.tracker.stranded_rows = lambda _: copy.deepcopy([world.row, decision])
     world.tracker.stranded_read = lambda ident: copy.deepcopy(world.row if ident == world.row['id'] else decision)
     released = []
@@ -455,6 +455,9 @@ def test_failed_item_projection_stays_unknown_while_independent_duty_recovers(se
     text = item_metrics(world.root, now=1800)
     assert 'item_census_complete 0' in text and 'shantytown_orphaned_work{' not in text
     assert 'shantytown_orphaned_duties{kind="merge-queue"} 0' in metrics(world.root, now=1800)
+    # The crash is named, not left looking like record() found a gap.
+    orphans = json.loads((world.root / 'stranded-work/orphans.json').read_text())
+    assert orphans['incomplete'] == dict(kind='sweep-failed', error='ValueError')
 
 
 def test_stopping_administrator_cannot_repair_to_the_same_stopping_holder(setup, monkeypatch):
@@ -728,12 +731,25 @@ def test_sdk_resolution_cas_reads_back_once_and_preserves_closed_history(duty_re
 
 
 @pytest.mark.parametrize('field,value', [('description', 'other work'), ('labels', []),
-    ('labels', ['orphaned-duty', 'needs-stiwi']), ('assignee', 'other'), ('priority', 2),
+    ('labels', ['orphaned-duty', 'needs-operator']), ('labels', ['orphaned-duty', 'Needs-Operator']),
+    ('labels', ['Orphaned-Duty', 'decision-operator']), ('labels', ['orphaned-duty', ' DESK ']),
+    ('assignee', 'other'), ('priority', 2),
     ('status', 'blocked'), ('revision', 0), ('title', 'other work')])
 def test_sdk_resolution_preserves_operator_changes_and_unknown_revision(duty_resolution_sdk, field, value):
     w = duty_resolution_sdk
     w.row[field] = value
     with pytest.raises((ValueError, RuntimeError)):
+        w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1')
+    assert not w.calls
+
+
+@pytest.mark.parametrize('label', ['needs-reviewer', 'Decision-Reviewer'])
+def test_sdk_resolution_honours_a_configured_operator_name(duty_resolution_sdk, monkeypatch, label):
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, 'current', lambda root=None: config.OperatorPolicy(name='reviewer'))
+    w = duty_resolution_sdk
+    w.row['labels'] = ['orphaned-duty', label]
+    with pytest.raises(ValueError):
         w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1')
     assert not w.calls
 
@@ -748,7 +764,7 @@ def test_sdk_resolution_accepts_operator_rerouted_and_closed_repair(duty_resolut
     assert w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1',
                                        reconcile_only=True)
     assert not w.calls
-    w.row['labels'] = ['orphaned-duty', 'needs-stiwi']
+    w.row['labels'] = ['orphaned-duty', 'needs-operator']
     with pytest.raises(ValueError):
         w.tracker.resolve_duty_issue(w.payload, 'fixture-1', target='admin', evidence='live revision1')
 
@@ -813,3 +829,45 @@ def test_duty_host_scope_must_be_a_valid_name():
                entries=[dict(record(), host='bad host!')])
     with pytest.raises(ValueError):
         validate(bad)
+
+
+def test_busy_admission_census_publishes_without_repairs(setup, monkeypatch):
+    from shantytown import duty_metrics
+
+    world = armed(setup, monkeypatch)
+    install(world, [record(), record("assigned", binding="registry")])
+    world.row.update(title="work", labels=[], status="open")
+    FilesStops(world.root / "stopped").record("worker", 0)
+    monkeypatch.setenv("ST_GOVERNOR_PUSHGATEWAY", "fixture")
+    monkeypatch.setattr(duty_metrics, "physical_hostname", lambda: "test-host")
+    pushes = []
+    monkeypatch.setattr(duty_metrics, "_push", lambda *args: pushes.append(args[-1]))
+    before = Duties(world.root).path.read_bytes()
+    for now in (1801, 3602):
+        sweep(world.root, world.registry, world.tracker, world.panes, None,
+              now=now, census_only=True)
+        for kind in ("duty", "item"):
+            assert f"shantytown_{kind}_census_timestamp_seconds {now}" in pushes[-1]
+            assert f"shantytown_{kind}_census_complete 1" in pushes[-1]
+    assert len(pushes) == 2
+    assert 'shantytown_orphaned_duties{kind="merge-queue"} 2' in pushes[-1]
+    assert not world.attempts and not world.resolutions
+    assert not world.inbox.unread("admin")
+    assert Duties(world.root).path.read_bytes() == before
+    assert not list(world.root.rglob("attention.json"))
+    assert not list(world.root.rglob("release-intents.json"))
+    monkeypatch.setattr(duty_metrics, "publish", lambda *a, **kw: False)
+    with pytest.raises(ValueError, match="publication"):
+        sweep(world.root, world.registry, world.tracker, world.panes, None,
+              now=3700, census_only=True)
+
+
+def test_busy_admission_missing_duty_inventory_does_not_claim_success(setup, monkeypatch):
+    from shantytown import duty_metrics
+    pushes = []
+    monkeypatch.setattr(duty_metrics, "publish", lambda root, now: pushes.append(now) or True)
+    with pytest.raises(ValueError, match="publication"):
+        sweep(setup.root, setup.registry, setup.tracker, setup.panes, None,
+              now=42, census_only=True)
+    assert pushes == [42]
+    assert "shantytown_duty_census_complete 0" in metrics(setup.root, now=42)

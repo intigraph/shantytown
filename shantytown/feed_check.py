@@ -400,7 +400,7 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
     """Of the ready beads, those the COORDINATOR has to hand out: the UNASSIGNED
     ones, only.
 
-    THE THREAD REINTERPRETATION (aegis-wjgt groundwork, Stiwi's call): an
+    THE THREAD REINTERPRETATION (aegis-wjgt groundwork, the operator's call): an
     assigned bead is its worker's OWN QUEUE, not coordinator-dispatch material.
     This used to also count beads assigned to a free worker — which made the
     coordinator the delivery mechanism for work the worker already owned (N
@@ -440,7 +440,90 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
     return out
 
 
-def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
+HAUL_METRICS = "haul.json"
+
+
+def _count_unreadable(root, files, log) -> None:
+    """st_haul_ledger_unreadable_total: a bad record no longer stops the fleet,
+    so the only trace left of it must be visible somewhere other than stderr."""
+    from . import ephemeral
+    from .files import write_json_atomic
+    path = ephemeral.ledger_dir(root) / HAUL_METRICS
+    try:
+        with ephemeral.lock(root):
+            try:
+                state = json.loads(path.read_text())
+            except FileNotFoundError:
+                state = {}
+            state["unreadable_total"] = int(state.get("unreadable_total", 0)) + len(files)
+            write_json_atomic(path, state)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        log(f"haul: unreadable-ledger metric UNKNOWN ({type(exc).__name__})")
+
+
+def haul_metrics(root) -> str:
+    from . import ephemeral
+    try:
+        state = json.loads((ephemeral.ledger_dir(root) / HAUL_METRICS).read_text())
+        total = int(state.get("unreadable_total", 0))
+    except FileNotFoundError:
+        total = 0
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "# haul ledger metrics UNKNOWN\n"
+    return ("# TYPE st_haul_ledger_unreadable_total counter\n"
+            f"st_haul_ledger_unreadable_total {total}\n")
+
+
+def haul_filter(root, log):
+    """One stop's haul exclusions: the ledger is read once and each item is
+    judged once, however many candidate lists the stop asks about. A stop
+    once repeated every ledger and forge read, and every log line, three times."""
+    from . import ephemeral, quiet_waits
+    holds = None
+    decided: dict[str, bool] = {}
+
+    def available(rows):
+        nonlocal holds
+        rows = list(rows)
+        if root is not None and holds is None:
+            try:
+                held, unknown, unreadable = ephemeral.haul_holds(root)
+            except OSError as exc:
+                held, unknown, unreadable = None, {}, []
+                reason = f"live job UNKNOWN ({type(exc).__name__})"
+            for name in unreadable:
+                log(f"haul: job record {name} unreadable; no item to hold, others proceed")
+            if unreadable:
+                _count_unreadable(root, unreadable, log)
+            holds = ({item: f"live job UNKNOWN ({why})" for item, why in unknown.items()}
+                     | {item: "held by " + ", ".join(on) for item, on in held.items()}
+                     if held is not None else reason)
+        fresh = []
+        for row in rows:
+            identifier = row.get("id")
+            if identifier in decided:
+                continue
+            why = holds if isinstance(holds, str) else (holds or {}).get(identifier)
+            if why:
+                log(f"haul: {identifier} {why}")
+                decided[identifier] = False
+            else:
+                fresh.append(row)
+        if fresh:
+            served = {row.get("id") for row in quiet_waits.ready(fresh, root=root, log=log)}
+            for row in fresh:
+                decided[row.get("id")] = row.get("id") in served
+        return [row for row in rows if decided.get(row.get("id"))]
+
+    return available
+
+
+def haul_candidates(rows, *, root, log):
+    """Items in `rows` that nothing holds: no live job, no queued task, no pending CI wake."""
+    return haul_filter(root, log)(rows)
+
+
+def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str, list[str]]:
     """worker name -> the READY beads already assigned to them: each worker's
     own queue (the HAUL, in tracker-native terms — aegis-wjgt).
 
@@ -470,14 +553,20 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
     someone owns it would hide that; the fix is resetting the status to `open`.
     """
     out: dict[str, list[str]] = {}
-    for b in list(in_progress_beads) + list(ready_beads):
+    rows = list(in_progress_beads) + list(ready_beads)
+    # Occupancy-only callers have no deployment root and need no event I/O.
+    if root is not None:
+        rows = haul_candidates([b for b in rows if b.get("assignee")], root=root,
+                               log=log or (lambda msg: print(msg, file=sys.stderr)))
+    for b in rows:
         assignee = b.get("assignee")
         # A message is not a queue; NEITHER is a decision-gated bead. A worker
         # whose only ready item is a decision-needed bead has NO real queue, so
         # it must stay on the coordinator's feedable free list rather than read
         # as self-feeding (aegis-2og7d) — the same reasoning as messages above.
         if (is_deploy_operation(b) or not assignee or is_board_message(b.get("title", ""))
-                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))):
+                or is_ask(b) or is_decision(b.get("labels")) or is_anchor(b.get("labels"))
+                or is_unfeedable(b.get("title", ""), b.get("labels"))):
             continue
         name = assignee.split("/")[-1]
         if not name:
@@ -549,7 +638,7 @@ def held_reason(free: list[str], held: list[tuple[str, str, str]]) -> str:
     the coordinator cannot tell them apart from silence, and the one it will
     assume is the one that makes it act.
 
-    IT DOES NOT FORBID THE PRIORITY BUMP (ruled by Stiwi on aegis-diasw, which
+    IT DOES NOT FORBID THE PRIORITY BUMP (ruled by the operator on aegis-diasw, which
     withdrew the decision that would have removed the escape hatch from `st go`).
     The hatch is legitimate BECAUSE the bump is recorded — bd history carries
     priority per revision with timestamps, so an inflation is visible and
@@ -828,6 +917,17 @@ class TrackerAdapter:
         else:
             value = self._legacy("bd", "ready", "--json", "--limit", "0")
         return Answer.complete_read(value, how=f"{self.kind} ready --limit 0")
+
+    def recruitment_ready(self) -> Answer[list[dict]]:
+        """Complete ready snapshot with the plate reader's directive evidence."""
+        rows = self.ready().exact()
+        annotate = getattr(self.tracker, "directive_rows", None)
+        if callable(annotate):
+            rows = annotate(rows)
+        else:
+            from .directive_rank import annotate
+            rows = annotate(rows, None)
+        return Answer.complete_read(rows, how="directive-annotated ready snapshot")
 
     def active(self) -> Answer[list[dict]]:
         if self.tracker is not None:

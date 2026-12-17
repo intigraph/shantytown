@@ -99,8 +99,9 @@ def _codex_box(screen: str) -> tuple[str, str, str] | None:
     for start in range(end - 1, max(-1, end - 81), -1):
         if not plain[start].lstrip().startswith("›"):
             continue
-        raw = "\n".join(rows[start:end]).rstrip()
-        text = "\n".join(plain[start:end]).lstrip()[1:].strip()
+        stop = triage.codex_body_end(rows, start, end)
+        raw = "\n".join(rows[start:stop]).rstrip()
+        text = "\n".join(plain[start:stop]).lstrip()[1:].strip()
         if not text or text == "Ask Codex to do anything":
             return EMPTY, raw, ""
         # Other suggestions need their actual dim attribute; typed runs win.

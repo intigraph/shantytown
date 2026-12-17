@@ -347,6 +347,8 @@ The graph comes from the verified `sd where` result. Local stores and a positive
 identified legacy revision ledger retain the SDK adapter. A failed format probe,
 malformed field, ambiguous graph membership, truncated response or exhausted
 field/byte budget remains UNKNOWN; it does not authorize a hydration fallback.
+For remote `st work item show`, the item query checks both graphs for a legacy
+revision in the same request, avoiding a separate schema query and watermark.
 The projection sends the SDK's caller-declared attribution headers when present.
 
 Producer capacity admission supports an optional `capacity_read(id)` observation
@@ -409,7 +411,10 @@ open another applier or replace the configured primary URL.
 
 When enabled, every Seeds board read that goes through `seeds_plate._query`
 (owner rows, unblocked IDs, inbox counts, windows and markers, schema checks)
-uses the projection and skips the watermark cache. Any refusal is reported on
+uses the projection and skips the watermark cache. The inbox (list, stop) and
+haul active-item snapshots also skip their two `/watermark` fences while the
+projection serves that board, and read live through it instead; a latched
+reader refusal or an explicit primary scope keeps the fence. Any refusal is reported on
 stderr (`st: seeds push read refused (...)`) and that read falls back to the
 existing direct read. A refusal of the reader itself (SDK missing, timed out or
 exiting nonzero) is latched for that board binding for the rest of the
@@ -432,15 +437,21 @@ An unknown lane value or unsupported lane datatype emits one stderr warning
 naming the item and value, and displays the lane as `null` (UNKNOWN). Other
 fields retain their validation. Reading a lane does not add it to the live-lane
 candidate query, which selects only `now` and `next`.
-These reads
-declare a bounded verbose primary read under `QUIPU_AGENT=st-typed-cells` before
-dispatch, whether push reads are enabled or disabled. Episode and ruling
-context reads are outside the Seeds projection and declare their primary route
-under `QUIPU_AGENT=st-context-root`. These reads bypass neither a failed push
-attempt nor the primary-profiling refusal: they never attempt push or retry on
-error. An incomplete or failed typed/ROOT read leaves its section UNKNOWN.
-Ordinary board projections retain their existing push route. Lossless typed
-cells in the push protocol remain a separate contract change.
+By default, item and comment reads declare a bounded verbose primary read
+under `QUIPU_AGENT=st-typed-cells`. Episode and ruling context always use
+the separate `st-context-root` primary route outside the board projection.
+
+To opt in to strict RDF cells, first verify the installed primary advertises
+`quipu.query/rdf-terms-v2` and the admitted SDK and reader accept an explicit
+`rdf-terms-v2` projection query. Check the response contract on a known
+board fixture through both routes. Missing proof leaves compatibility unknown.
+With `ST_SEEDS_TYPED_CELLS=rdf-terms-v2`, item and comment reads select the
+strict HTTP media type if push is off or strict SDK projection if push is on.
+The SDK owns scope and freshness. Primary profiling on the projection refuses.
+An unavailable peer, incomplete response or malformed cell leaves the read
+unknown. Neither strict route retries through another representation.
+Blank node labels are local to a response. Restore the default
+`ST_SEEDS_TYPED_CELLS=0` before downgrading either peer.
 
 ### Optional Python read-dispatch budget
 
@@ -556,8 +567,13 @@ UNKNOWN, never permission to return retained rows.
 
 The initial projection, entity repairs, whole restarts and recovery from short
 watermark timeouts share three total attempts and one overall allowance of three
-times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms;
-watermark requests retain their original `min(timeout, 2)` cap. Non-timeout proof
+times the caller's per-request timeout. Recovery backs off by 100ms, then 200ms.
+When the caller timeout and remaining deadline both allow four seconds and
+at least two recovery tokens remain, a projection
+can use one four-second watermark request in place of two two-second attempts.
+A timeout then consumes both tokens, leaving one final request under the
+default allowance (4 + 2 seconds). Shorter callers, single-attempt projections
+and standalone inbox and haul fences retain the two-second cap or less. Non-timeout proof
 failures and an exhausted budget remain UNKNOWN, without stale-row fallback. The
 request cap remains per request, not an end-to-end latency promise. Query-only
 admission keeps its existing direct transport and read budget. Cache hits retain
@@ -624,3 +640,101 @@ fixture allowlist. With neither denylist configured, CI explicitly reports the
 skip. The repository supplies the mechanism; each deployment owns its list and
 fixture exceptions. This check does not modify runtime configuration or replace
 the pre-push guard.
+
+## Local roster events (experimental, off by default)
+
+The files registry and tmux can produce a local stream without tracker,
+peer, or pane-content reads. No CLI command enables it. A trusted owner
+can call `roster_events.adopt(root, producer, host)` once on a private
+writable root with a complete local card projection. Use a unique stable
+producer per deployment and host. Adoption creates `roster-events.sqlite3`
+and queues one snapshot. Repeated adoption preserves the epoch and cursor.
+Keep the database across restarts. A lost database requires explicit consumer
+re-adoption under a new epoch.
+
+Card writes and retirement, job card removal, launch, stop, confirmed process
+transitions, session teardown, holds and cycle writes trigger local observation.
+An unchanged projection emits nothing. A launch increments the instance even
+if it reuses a pane. No periodic roster read, heartbeat or idle wake is required.
+A generation is one distinct committed projection. Adopt with writers
+quiescent and upgrade all writers together. Keep the adjacent
+`roster-events.lock` file with the database on a local filesystem supporting
+`flock`. Covered writers serialize through that lock. Same-thread nested
+writes and repair are refused before the inner operation. One durable marker
+in the stream row precedes each mutation. Completing the observation clears
+it in the same transaction as the pending event, including a no-change
+completion with no event. An unsuccessful operation may have partial effects,
+so an exception leaves the marker set. A missing database with a surviving
+lock file also blocks writes. Losing both files is indistinguishable from
+never adopting the producer.
+
+On restart inspect `status(root)`. An `interrupted` marker means continuity
+is unknown, even if the current files and pane births look unchanged.
+Ordinary writes, deltas and `capture(root, "restart")` cannot clear it.
+Drain already committed receipts in order. After checking that cards, holds,
+cycle state and tmux are authoritative and no external operation is still
+running, call `capture(root, "gap")`. This queues one replacement snapshot
+and assigns fresh instances to every row. A failed repair preserves the
+marker. A clean restart can use `capture(root, "restart")` for a snapshot
+without resetting unchanged instances. Resume pending delivery from
+`next_due` even if a crash prevented the scheduling callback.
+
+Files and tmux cannot commit atomically with SQLite. A snapshot establishes
+current truth only. Consumers must reconcile outstanding actions across a
+gap before resuming, since transient holds, exits or launches cannot be
+reconstructed. External card edits and unsignalled pane changes need an
+owned lifecycle signal before cutover.
+
+Each event has exactly three fields. The type is `shantytown.roster.v1`,
+the ID is `shantytown.roster.v1:<producer>:<epoch>:<sequence>`, and the payload
+contains `producer`, `host`, `epoch`, a contiguous positive `sequence`,
+`snapshot`, `upsert` keyed by name and sorted `removed` names. Replace the
+whole local projection on a snapshot. Otherwise apply removals and upserts
+together. Rows carry role, reports_to, pane address, instance, held, cycling
+and state (up/down/unknown). Up means an observed non-shell, non-dead pane.
+It does not establish readiness for input. Cycling records request presence.
+Cycle refusal, expiry, work classification and alert routing require separate
+consumer reconciliation before retirement. No command, checkpoint, note,
+credential or screen text belongs in this stream.
+
+The limits are 256 local cards, 64 KiB per encoded envelope and 256 pending
+events. An unreadable source or overflow marks the journal unknown and
+requires explicit repair after the fault clears. Treat a missing or unreadable
+journal after adoption as unknown. Never infer an empty roster from silence.
+
+### Receipt and delivery contract
+
+A trusted local delivery owner supplies `chaski_sender(executable, emitters,
+label, state)` with absolute paths to the local chaski-event CLI, its emitter
+configuration and existing database. Authenticate the source through the
+local process and file access boundary. The CLI trusts its caller. Configure
+one external emitter with baseline emission and the exact event type.
+Wrap each writer and delivery invocation in
+`with delivery_wakeups(root, schedule)`. The injected scheduler must coalesce
+one-shot requests per root, with zero meaning immediate. Queue the wake
+without blocking the lifecycle writer. On wake or recovery call
+`drain(root, send)` to attempt up to eight deliveries and schedule remaining
+work. An empty queue schedules nothing. A sender must return true only after durable acceptance.
+The adapter sends frozen JSON on stdin and requires successful exit,
+`received: true`, the exact source ID and Chaski's label-bound event ID.
+Failures raise and retain the same bytes. Use `status(root)` for seq,
+unknown, backlog and next_due (Unix seconds). Schedule a one-shot retry only
+for backlog, with persisted exponential delay from one to 300 seconds.
+There is no installed drain, scheduler, listener or cross-host transport.
+
+Chaski's command sink passes the outer event as JSON on stdin. Decode the
+source envelope from its evidence string. Exit zero only after durable
+acceptance. Fan-out must persist independent progress for both consumers.
+Each commits cursor and state before ACK, accepts exact duplicates, rejects
+conflicting reuse and never regresses on stale input. Bound gap buffering
+and stay unknown until an authoritative snapshot. An idle stream does not
+expire merely because its last change is old. Verify transport health
+separately. Alert and ACK changes and pane input, submit and exit need their
+own triggers and cancellable one-shot deadlines. Recheck at send time.
+
+Keep the current delivery authority during shadow tests. Activation requires
+verified local access and cross-host delivery, recovery and rollback rehearsal,
+and natural events at both receivers with no missed or duplicate pages or
+false clears. Roll back by stopping the shadow owner and reverting producer
+hooks while retaining journal and cursors. Only owned configuration may
+retire the prior readers after approval.

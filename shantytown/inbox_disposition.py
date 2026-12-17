@@ -43,6 +43,7 @@ def deadline(value, *, now=None):
 class Dispositions:
     def __init__(self, root, backend):
         # A backend flip must not suppress records from another inbox store.
+        self.root = root
         self.directory = Path(root) / 'inbox-dispositions' / backend
 
     def _path(self, message):
@@ -144,7 +145,9 @@ class ControlledInbox:
         for message in rows:
             if self.dispositions.visible(message):
                 selected.setdefault(message.id, message)
-        return list(selected.values())
+        # Dispositions bind the original transport payload even as a stall ages.
+        from .action_handoffs import Handoffs
+        return Handoffs(self.dispositions.root).current_messages(list(selected.values()))
 
     def unread(self, me):
         return self._visible(me, self.raw.unread(me))

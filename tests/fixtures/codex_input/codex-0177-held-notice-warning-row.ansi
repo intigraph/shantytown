@@ -1,0 +1,24 @@
+[38;2;238;238;238m[48;2;68;68;68m      → st work item update item-1 --lane later --rank -132
+
+[39m[49m
+[2m▸ Worked for 1m 6s • 11:57 AM
+[0m
+[2m• [0mVerified [38;2;166;227;161mitem-1[39m is [1m[38;2;243;139;168mLater / Product[0m, rank [1m[38;2;243;139;168m-132[0m. It remains open at P1,
+  with the example template first in scope.
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m [from st fleet tend] Cycle REFUSED and withdrawn. There is no durable handoff
+  on item-1 since launch. Fill in one notes file using this template.
+      <item>: <current state and exact next action>
+      Landed: <commit/PR; distinguish installed/running>
+      Local: <worktree, branch, dirty/unpublished work and evidence>
+      Decisions: <constraints and holds; or none>
+      Next: <one exact action and its success check>
+      Rollback: <recovery; owned background tasks; pending outcomes>
+  Submit one NEW request. It posts the file for you.
+  `st agent cycle --self --checkpoint-file <notes> --checkpoint-bead item-
+  1 --quipu-node <existing-node> --no-in-place`
+  Once accepted, end your turn so the idle waiter can run. Do not poll or
+  reissue an accepted request.
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[39m                                                       ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view

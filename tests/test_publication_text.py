@@ -566,6 +566,39 @@ def test_internal_forgejo_commit_with_tracker_id_publishes_but_public_github_ref
         assert not any(c[2] == 'push' for c in calls)
 
 
+@pytest.mark.parametrize('visibility', ['forgejo-private', 'github-private', 'github-public'])
+def test_added_digest_refuses_only_on_a_public_target(repair, visibility):
+    # Before: a finished job's tree for a private Forgejo repository was refused
+    # with "added lines: digest", although nobody outside the estate reads it.
+    from shantytown import ephemeral as eph, task_publication as pub
+    rec, _, info, git_run, calls, _, _ = repair
+    ws = rec['workspace']
+    Path(ws, 'pins.txt').write_text('value ' + 'ab' * 32 + '\n')
+    assert git('-C', ws, 'add', 'pins.txt').returncode == 0
+    assert git('-C', ws, 'commit', '-m', 'chore: add pins').returncode == 0
+    head = git('-C', ws, 'rev-parse', 'HEAD').stdout.strip()
+    forgejo = visibility == 'forgejo-private'
+    origin = 'https://git.example.test/o/n.git\n' if forgejo else 'https://github.com/o/n.git\n'
+    def run(*args):
+        calls.append(args)
+        if args[2:4] == ('remote', 'get-url'):
+            return subprocess.CompletedProcess(args, 0, origin, '')
+        return git(*args)
+    if forgejo:
+        rec['forge'] = 'forgejo'
+        answer = dict(full_name='o/n', private=True, internal=False)
+    else:
+        answer = dict(full_name='o/n', visibility=visibility.split('-')[1])
+    def api(path):
+        return answer if path == 'repos/o/n' else info
+    if visibility == 'github-public':
+        with pytest.raises(eph.Refused, match='added lines: digest'):
+            pub.publish(rec, head, gh=api, git=run)
+        assert not any(c[2] == 'push' for c in calls)
+    else:
+        assert pub.publish(rec, head, gh=api, git=run)['verified']
+
+
 @pytest.mark.parametrize('info', [
     {}, dict(full_name='other/repo', private=False, internal=False),
     dict(full_name='owner/repo', private='false', internal=False),
@@ -759,9 +792,10 @@ def test_secret_controls_apply_at_every_visibility(publication_policy, public, s
               'digest': 'ab' * 32, 'configured': 'synthetic-sensitive-value'}
     with (publication_policy / 'shantytown.toml').open('a') as stream:
         stream.write("credential = 'synthetic-sensitive-value'\n")
-    if secret == 'configured' and not public:
-        # Configured classes name estate-internal detail; internal targets
-        # skip them. Built-in credential classes are the cross-target guard.
+    if secret in ('configured', 'digest') and not public:
+        # Configured classes and opaque digests are private only from public
+        # view; internal targets skip them. Built-in credential classes are
+        # the cross-target guard.
         guard.scan([('added lines', values[secret])], public=public)
         return
     with pytest.raises(guard.Refused):
@@ -920,14 +954,21 @@ def test_public_target_refuses_every_configured_kind(deployed_denylist, kind):
 
 
 @pytest.mark.parametrize('text,kind', [
-    ('ghp_' + 'A1b2' * 9, 'token'), ('a1' * 32, 'digest'),
+    ('ghp_' + 'A1b2' * 9, 'token'),
     ('-----BEGIN ' + 'OPENSSH PRIVATE KEY-----', 'private-key'),
 ])
-def test_internal_target_still_refuses_builtin_classes(deployed_denylist, text, kind):
+def test_internal_target_still_refuses_credential_classes(deployed_denylist, text, kind):
     with pytest.raises(guard.Refused) as error:
         guard.scan([('PR body', 'safe\n' + text)], public=False)
     assert kind + ' at 2:1' in str(error.value)
     assert text not in str(error.value)
+
+
+def test_opaque_digest_refuses_only_on_public_target(deployed_denylist):
+    text = 'safe\n' + 'a1' * 32
+    assert guard.findings([('PR body', text)], public=False) == []
+    with pytest.raises(guard.Refused, match='digest at 2:1'):
+        guard.scan([('PR body', text)], public=True)
 
 
 LOCK_SUM = hashlib.sha256(b'crate').hexdigest()
@@ -1051,3 +1092,121 @@ def test_artifact_checksum_exception_keeps_metadata_and_denylist(publication_pol
         stream.write("digest = '[a-f0-9]{64}'\n")
     with pytest.raises(guard.Refused, match='configured-digest'):
         guard.scan([('added lines', text)], release_checksums=True)
+
+
+@pytest.mark.parametrize('line', [
+    'brief_static_artifact_src: /srv/artifacts/tool-dist.tar.gz\nbrief_static_artifact_sha256: HASH',
+    'release_sha: HASH',
+    '"release_digest": "HASH",',
+    "release_sha256 = 'HASH'",
+    '"template": "SELECT ?p WHERE { <http://example.org/ontology/owned-work-head-HASH> a ex:Fact ; ex:source \\"urn:example:owned-work:HASH\\" }"',
+    '<custom:artifact-HASH>',
+    '<urn:example:object:HASH>',
+])
+def test_named_pins_and_content_addressed_iris(line):
+    assert guard.findings([('added lines', line.replace('HASH', 'a' * 64))],
+                          release_checksums=True, item_exists=lambda _: False) == []
+
+
+@pytest.mark.parametrize('line', [
+    'The digest is HASH', 'token: HASH', 'api_key = "HASH"',
+    'Authorization: Bearer HASH', 'secret_sha256: HASH', 'auth_digest: HASH',
+    'credential_sha: HASH', 'file: tool.tar.gz\nauth_sha256: HASH',
+    'key_sha256: HASH', 'password_digest: HASH', 'mytoken_sha256: HASH',
+    '<http://example.org/has space/HASH>', 'plain-prefix-HASH',
+    'https://hooks.example.org/services/HASH', '<https://example.org/hook/HASH>',
+    'https://example.org/artifacts/HASH', '<custom:artifact/HASH>',
+    'https://example.org/x?token=HASH',
+])
+def test_named_pin_exceptions_keep_sensitive_values_refused(line):
+    assert guard.findings([('added lines', line.replace('HASH', 'a' * 64))],
+                          release_checksums=True, item_exists=lambda _: False)
+
+
+def test_bare_python_checksum_assertion_under_tests():
+    line = "                         '" + 'a' * 64 + "')"
+    guard.commits(_added('tests/test_pins.py', line), 'b' * 40, 'a' * 40,
+                  item_exists=lambda _: False)
+
+
+def test_commit_lint_is_worktree_scoped_and_reads_the_index(tmp_path, publication_policy, monkeypatch):
+    from shantytown import job_commit
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.org")):
+        assert git("-C", shared, "config", key, value).returncode == 0
+    assert git("-C", shared, "commit", "--allow-empty", "-m", "base").returncode == 0
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    assert job_commit.install(job, public=True) == "installed"
+    assert job_commit.install(job, public=True) == "installed"
+
+    def commit(ws, message):
+        return git("-C", ws, "commit", "--allow-empty", "-m", message)
+
+    private = "node.example.test"
+    assert commit(shared, private).returncode == 0
+    result = commit(job, private)
+    assert result.returncode and "internal-host" in result.stderr and private not in result.stderr
+    source = job / "source"
+    source.write_text("# " + private + "\n")
+    assert git("-C", job, "add", "source").returncode == 0
+    source.write_text("clean\n")
+    result = commit(job, "fix: repair")
+    assert result.returncode and "internal-host" in result.stderr and private not in result.stderr
+    assert git("-C", job, "add", "source").returncode == 0
+    result = commit(job, "fix: repair")
+    assert result.returncode == 0, result.stderr
+
+
+def test_commit_lint_judges_a_merge_by_its_own_additions(tmp_path, publication_policy, monkeypatch):
+    from shantytown import job_commit
+    monkeypatch.setenv("SHANTY_ROOT", str(publication_policy))
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    for key, value in (("user.name", "Example"), ("user.email", "test@example.org")):
+        assert git("-C", shared, "config", key, value).returncode == 0
+    assert git("-C", shared, "commit", "--allow-empty", "-m", "base").returncode == 0
+    main = git("-C", shared, "branch", "--show-current").stdout.strip()
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    assert job_commit.install(job, public=True) == "installed"
+    (job / "own").write_text("clean\n")
+    assert git("-C", job, "add", "own").returncode == 0
+    assert git("-C", job, "commit", "-m", "fix: own work").returncode == 0
+
+    def upstream(name, text):
+        (shared / name).write_text(text)
+        assert git("-C", shared, "add", name).returncode == 0
+        assert git("-C", shared, "commit", "-m", "upstream").returncode == 0
+
+    private = "node.example.test"
+    # Main's history already carries the token: merging it forward adds nothing.
+    upstream("CHANGELOG.md", "intro\n* fixed on " + private + "\n")
+    result = git("-C", job, "merge", "--no-edit", main)
+    assert result.returncode == 0, result.stderr
+    assert git("-C", job, "rev-parse", "HEAD^2").returncode == 0
+
+    # A line the merge itself introduces is the job's own and still refuses.
+    upstream("CHANGELOG.md", "intro\n* fixed on " + private + "\n* more\n")
+    assert git("-C", job, "merge", "--no-commit", "--no-ff", main).returncode == 0
+    (job / "CHANGELOG.md").write_text("intro\n* fixed on " + private + "\n* more\nsee " + private + "\n")
+    assert git("-C", job, "add", "CHANGELOG.md").returncode == 0
+    result = git("-C", job, "commit", "--no-edit")
+    assert result.returncode and "internal-host at 1:5" in result.stderr and private not in result.stderr
+    (job / "CHANGELOG.md").write_text("intro\n* fixed on " + private + "\n* more\n")
+    assert git("-C", job, "add", "CHANGELOG.md").returncode == 0
+    result = git("-C", job, "commit", "--no-edit")
+    assert result.returncode == 0, result.stderr
+
+
+def test_foreign_commit_hook_is_preserved(tmp_path):
+    from shantytown import job_commit
+    shared, job = tmp_path / "shared", tmp_path / "job"
+    assert git("init", "-q", shared).returncode == 0
+    assert git("-C", shared, "-c", "user.name=Example", "-c", "user.email=test@example.org",
+               "commit", "--allow-empty", "-m", "base").returncode == 0
+    assert git("-C", shared, "worktree", "add", "-b", "repair", job).returncode == 0
+    hook = shared / ".git/hooks/commit-msg"
+    hook.write_text("foreign")
+    assert "preserved" in job_commit.install(job, public=True)
+    assert hook.read_text() == "foreign"

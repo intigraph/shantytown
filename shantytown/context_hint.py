@@ -23,8 +23,23 @@ def policy(root, card):
         return None, None
     cfg, error = config.load_or_default(Path(root))
     # A malformed window must not turn an armed hint silently OFF.
-    return (sb.ContextLimits(), str(error)) if error else (
-        cfg.session_budget.context_for(card.role, card.name), None)
+    if error:
+        return sb.ContextLimits(), str(error)
+    return cfg.session_budget.context_for(card.role, card.name, _harness(root, card)), None
+
+
+def _harness(root, card):
+    """The harness this card runs, by the launcher's own resolver; None if unknown.
+
+    The same ladder the launcher uses (card, role, fleet, default), so a window
+    keyed by harness follows a card that changes harness and covers agents named
+    at launch. An unresolvable card loses only the harness window, never the hint.
+    """
+    try:
+        from . import harness
+        return harness.name_for(card, root=Path(root))
+    except Exception:
+        return None
 
 
 def _path(root, card):

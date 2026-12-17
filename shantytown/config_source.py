@@ -115,7 +115,7 @@ def _fetch(server, entity, fragment_class=None):
     # No deployment root: using the normal root resolver here would recursively
     # load this very configuration. Both selectors were already resolved locally.
     client = QuipuRegistry(server=server, onto="urn:st:config:", timeout=1.0,
-                           client_label="shantytown-config")
+                           client_label="shantytown-config", read_operation="reconcile")
     rows = client._query_answer(
         f"SELECT ?value WHERE {{ <{entity}> <{VALUE}> ?value }}").exact()
     if len(rows) != 1 or not isinstance(rows[0].get("value"), str):

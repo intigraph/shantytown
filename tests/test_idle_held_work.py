@@ -397,3 +397,57 @@ def test_prompt_lead_with_background_shell_still_needs_continuation(tmp_path):
     clock["t"] += 16 * 60
     assert mk().sweep(agents) == ["ellie"]
     assert len(pushed) == 1
+
+
+def test_failed_work_read_is_logged_not_silent(tmp_path):
+    reg = _Reg([ADMIN, LEAD])
+    logged, pushed = [], []
+
+    def boom():
+        raise TimeoutError("tracker read timed out")
+    alerter = LeadStallAlerter(tmp_path, reg, _Panes({"p-s": "", "p-e": IDLE}), _Runtime(),
+                               push=lambda *a: pushed.append(a) or "admin",
+                               in_progress=boom, ready=lambda: [], live_jobs=lambda: [],
+                               threshold_min=15, now=lambda: 1000.0, log=logged.append)
+    assert alerter.sweep(reg.all().exact()) == []
+    assert pushed == []
+    assert any("work read FAILED (TimeoutError, timeout)" in m and "UNKNOWN" in m for m in logged)
+
+
+def test_failed_read_logs_class_and_category_never_the_message(tmp_path):
+    reg = _Reg([ADMIN, LEAD])
+    logged = []
+    secret = "https://user:hunter2-token@tracker.example/api?key=abc /home/someone/private"
+
+    def boom():
+        raise OSError(secret)
+    alerter = LeadStallAlerter(tmp_path, reg, _Panes({"p-s": "", "p-e": IDLE}), _Runtime(),
+                               push=lambda *a: "admin", in_progress=boom, ready=lambda: [],
+                               live_jobs=lambda: [], threshold_min=15, now=lambda: 1000.0,
+                               log=logged.append)
+    alerter.sweep(reg.all().exact())
+    (line,) = logged
+    assert "(OSError, unreachable)" in line
+    for fragment in ("hunter2", "tracker.example", "/home/someone", "key=abc"):
+        assert fragment not in line
+
+
+def test_an_open_episode_survives_a_failed_read_intact(tmp_path):
+    reg, clock, pushed, mk = _world(tmp_path)
+    agents = reg.all().exact()
+    assert mk().sweep(agents) == []                  # the episode starts at t=1000
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    clock["t"] += 10 * 60
+
+    def boom():
+        raise TimeoutError("tracker read timed out")
+    failing = mk()
+    failing._in_progress = boom
+    assert failing.sweep(agents) == []               # failed read: no notice ...
+    after = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert after == before                           # ... and the ledger is untouched
+    clock["t"] += 6 * 60                             # 16 min after the ORIGINAL start
+    assert mk().sweep(agents) == ["ellie"]           # the episode kept its start time
+    clock["t"] += 30 * 60
+    assert mk().sweep(agents) == []                  # and still one notice
+    assert len(pushed) == 1

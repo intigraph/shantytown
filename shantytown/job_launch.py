@@ -25,7 +25,15 @@ BASE = (Path('/Library/Application Support/Shantytown/jobs') if sys.platform == 
         else Path('/etc/shantytown/jobs'))
 HELPER = Path('/usr/local/libexec/st-job-launcher')
 OWNER = 0
-_NAME = re.compile(r'eph-(review|merge|triage|task)-[0-9a-f]{6}')
+class _JobName:
+    """Registered job principals: hex or configured list names (aegis-j91)."""
+    @staticmethod
+    def fullmatch(name):
+        from .ephemeral import is_job_name
+        return is_job_name(name, 'review', 'merge', 'triage', 'task', 'apply')
+
+
+_NAME = _JobName()
 IDENTITY_FIELDS = {'version', 'principal', 'controller_uid', 'uid', 'gid', 'username', 'home', 'root'}
 FIELDS = IDENTITY_FIELDS | {'controller_root', 'workspace', 'settings', 'harness', 'request', 'argv', 'environment', 'review'}
 ENVIRONMENT = {'PATH', 'LANG', 'LC_ALL', 'TERM', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}
@@ -77,7 +85,8 @@ def validate_manifest(spec, name, *, allow_identity=False):
     """Shared data-only validation for reviewed renderers and protected loading."""
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise IdentityError('invalid registered job principal')
-    schemas = (FIELDS, IDENTITY_FIELDS) if allow_identity else (FIELDS,)
+    fields = FIELDS | {'apply'} if name.startswith('eph-apply-') else FIELDS
+    schemas = (fields, IDENTITY_FIELDS) if allow_identity else (fields,)
     if (not isinstance(spec, dict) or set(spec) not in schemas or type(spec['version']) is not int or spec['version'] != 1
             or spec['principal'] != name):
         raise IdentityError('invalid job manifest schema')
@@ -106,6 +115,8 @@ def validate_manifest(spec, name, *, allow_identity=False):
     if spec['harness'] not in ('codex', 'claude') or not isinstance(spec['request'], dict):
         raise IdentityError('invalid job request/harness')
     expected = {'job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id'}
+    if name.startswith('eph-apply-'):
+        expected.update(('limit', 'tags'))
     if set(spec['request']) != expected or not name.startswith('eph-' + str(spec['request']['job']) + '-'):
         raise IdentityError('job principal/request mismatch')
     if (Path(spec['controller_root']).is_relative_to(Path(spec['root']))
@@ -126,6 +137,9 @@ def validate_manifest(spec, name, *, allow_identity=False):
     for key in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR'):
         if key in env and not Path(env[key]).is_relative_to(home):
             raise IdentityError('harness configuration must belong to the job')
+    if 'apply' in spec:
+        from .job_apply import validate_policy
+        validate_policy(spec)
     if spec['review'] is not None:
         from . import job_review
         job_review.policy(spec)
@@ -133,7 +147,10 @@ def validate_manifest(spec, name, *, allow_identity=False):
 
 
 def request_fields(req):
-    return {key: getattr(req, key) for key in ('job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id')}
+    keys = ('job', 'item', 'repo', 'pr', 'checkout', 'head', 'request_id')
+    if req.job == 'apply':
+        keys += ('limit', 'tags')
+    return {key: getattr(req, key) for key in keys}
 
 
 def inventory():
@@ -242,6 +259,8 @@ def check_native(spec, *, consumed_digest=None, lifecycle=False):
     from . import actor_identity
     if sys.platform != 'darwin' and not sys.platform.startswith('linux'):
         raise IdentityError('unsupported native job platform')
+    if spec.get('request', {}).get('job') == 'apply' and not sys.platform.startswith('linux'):
+        raise IdentityError('apply requires Linux peer credentials')
     row = actor_identity._policy(actor_identity.POLICY_PATH, for_principal=spec['principal'])
     if row is None or row['uid'] != spec['uid'] or row['home'] != spec['home']:
         raise IdentityError('missing or mismatching protected actor binding')
@@ -365,7 +384,8 @@ def main(argv=None):
                     signal.signal(signal.SIGALRM, prior_handler)
                 if len(raw) > 16384:
                     raise IdentityError('job message exceeds input bound')
-                job_mailbox.submit(BASE, spec, digest, json.loads(raw), trust=protected)
+                message = json.loads(raw)
+                job_mailbox.submit(BASE, spec, digest, message, trust=protected)
                 print('QUEUED ' + digest)
             else:
                 print(json.dumps(job_mailbox.read(BASE, spec, digest, trust=protected)))
@@ -395,6 +415,9 @@ def main(argv=None):
             # launch must not overwrite an already running job's observation.
             from . import job_metadata
             job_metadata.publish_spawn_plate(spec)
+            if spec['request']['job'] == 'apply':
+                from . import job_apply_mailbox
+                job_apply_mailbox.start(spec, digest)
             execute(spec)
     except (IdentityError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         print('refused: ' + type(error).__name__, file=sys.stderr)
@@ -517,6 +540,8 @@ def execute(spec):
     env = dict(spec['environment'], HOME=spec['home'], USER=spec['username'],
                LOGNAME=spec['username'], SHANTY_AGENT=spec['principal'], SHANTY_ROOT=spec['root'],
                SEEDS_PRIORITY='background')
+    task = f"eph-{spec['request']['job']}-{spec['request']['item']}"
+    env.update(SHANTY_TASK=task, QUIPU_TASK=task, QUIPU_AGENT=spec['principal'])
     from .actor_identity import config_environment
     env.update(config_environment())
     env.update(credentials)
@@ -620,6 +645,11 @@ def mailbox_call(spec, digest, operation, value=None):
     if operation not in ('submit', 'poll'):
         raise IdentityError('invalid job mailbox operation')
     from . import job_mailbox
+    if spec.get('request', {}).get('job') == 'apply':
+        from . import job_apply_mailbox
+        if operation == 'submit':
+            return job_apply_mailbox.submit(spec, digest, value)
+        return job_apply_mailbox.poll(spec, digest)
     protected(HELPER)
     raw = None if operation == 'poll' else json.dumps(job_mailbox.payload(value))
     if raw is not None and len(raw.encode()) > 16384:

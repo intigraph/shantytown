@@ -177,7 +177,8 @@ def test_home_environment_removes_selectors_without_mutating_parent():
     assert env['SD_MINI'] == 'foreign.db'
 
 
-def test_spawn_publishes_binding_before_launch(store, monkeypatch):
+@pytest.mark.parametrize('held', [False, True])
+def test_spawn_publishes_binding_before_launch(store, monkeypatch, held):
     from shantytown import cli, ephemeral, plate_publish
     from test_ephemeral import _st
     root, panes, launched = store
@@ -185,7 +186,12 @@ def test_spawn_publishes_binding_before_launch(store, monkeypatch):
         stream.write('\n[ephemeral.mini]\nenabled = true\nowner = "fixture-owner"\n'
                      'directory = "/private/minis"\nwritable = ["urn:renamed:board"]\n'
                      'references = ["urn:renamed:reference"]\n')
-    native = Native()
+    native = UnboundNative() if held else Native()
+    if held:
+        config = (root / 'shantytown.toml').read_text()
+        config = config.replace('references = ["urn:renamed:reference"]',
+                                'references = []\nmerge = "held"')
+        (root / 'shantytown.toml').write_text(config)
     enroll = mini.enroll
     def enrolled(root, rec, policy):
         native.descriptor['fork_name'] = rec['name']
@@ -195,7 +201,95 @@ def test_spawn_publishes_binding_before_launch(store, monkeypatch):
     (rec,) = ephemeral.records(root)
     data = json.loads(plate_publish.plate_path(root, rec['name']).read_text())
     assert data['mini']['identity'] == identity('mini')
+    if held:
+        assert data['mini']['base'] == 'UNBOUND'
+    assert [c[0] for c in native.calls] == ['register']
     assert launched
 
 
 from test_ephemeral import store  # noqa: E402, F401
+
+
+def held_settings():
+    return dict(settings(), merge='held', references=[])
+
+
+class UnboundNative(Native):
+    def __init__(self):
+        super().__init__()
+        self.descriptor.update(home=None, base='UNBOUND', state='unbound',
+                               writable=settings()['writable'], references=[])
+        self.status_state = dict(registry='unbound', mini_fenced=False)
+
+    def __call__(self, argv, **kwargs):
+        assert argv[2] in ('register', 'status'), 'held proposals must never merge or retire'
+        result = super().__call__(argv, **kwargs)
+        value = json.loads(result.stdout)
+        if argv[2] == 'status':
+            value['state'] = self.status_state
+            value['descriptor']['mini_head'] = value['mini_head']
+        return SimpleNamespace(returncode=result.returncode, stdout=json.dumps(value))
+
+
+def test_held_enrollment_and_stop_retain_unbound_head(tmp_path):
+    native = UnboundNative()
+    rec = dict(name='eph-task-abc123', item='fixture-item')
+    mini.enroll(tmp_path, rec, held_settings(), run=native)
+    assert rec['mini']['base'] == 'UNBOUND'
+    assert 'UNBOUND' in mini.proposal_instructions(rec)
+    result = mini.settle(tmp_path, rec, run=native)
+    assert result['phase'] == 'held-unbound'
+    assert result['selected_head'] == dict(identity('mini'), tx=2)
+    assert result['status']['state']['mini_fenced'] is False
+    assert json.loads((tmp_path / 'minis' / rec['name'] / 'journal.json').read_text()) == result
+    assert mini.settle(tmp_path, rec, run=native) == result
+    assert [c[0] for c in native.calls] == ['register', 'status']
+    assert mini.unmerged(tmp_path, rec)
+
+
+@pytest.mark.parametrize('state', [{}, dict(registry='unbound', mini_fenced=None),
+                                   dict(registry='retired', mini_fenced=True)])
+def test_held_status_must_prove_registry_and_fence(tmp_path, state):
+    native = UnboundNative()
+    rec = dict(name='eph-task-abc123', item='fixture-item')
+    mini.enroll(tmp_path, rec, held_settings(), run=native)
+    native.status_state = state
+    assert mini.settle(tmp_path, rec, run=native)['phase'] == 'unknown'
+    assert [c[0] for c in native.calls] == ['register', 'status']
+
+
+@pytest.mark.parametrize('change', [dict(merge='automatic'), dict(merge=True),
+                                    dict(merge='held', typo=True)])
+def test_held_config_refuses_invalid_mode_and_unknown_keys(change):
+    with pytest.raises(ConfigError):
+        _ephemeral('config', {'mini': dict(held_settings(), **change)})
+
+
+def test_unbound_descriptor_requires_explicit_held_mode(tmp_path):
+    native = UnboundNative()
+    with pytest.raises(Refused):
+        mini.enroll(tmp_path, dict(name='eph-task-abc123', item='fixture-item'),
+                    dict(settings(), references=[]), run=native)
+    assert [c[0] for c in native.calls] == ['register']
+
+
+@pytest.mark.parametrize('cause,verdict', [('report', 'done'), ('stop', 'failed')])
+def test_held_finish_preserves_job_verdict(tmp_path, monkeypatch, cause, verdict):
+    from shantytown import ephemeral
+    from shantytown.events import FilesEvents
+    from test_ephemeral import _rec, NOW
+    rec = _rec(tmp_path, name='eph-task-abc123')
+    native = UnboundNative()
+    mini.enroll(tmp_path, rec, held_settings(), run=native)
+    ephemeral.write(tmp_path, rec)
+    settle = mini.settle
+    monkeypatch.setattr(mini, 'settle', lambda root, record: settle(root, record, run=native))
+    result, _ = ephemeral.finish(
+        tmp_path, rec['name'], verdict, 'job finished', cause,
+        persist_event=FilesEvents(tmp_path / 'events').persist, comment=lambda *a: None,
+        schedule_teardown=lambda n: None, now=NOW)
+    assert result['result']['verdict'] == verdict
+    assert ('merge held: proposals retained in mini eph-task-abc123 at head mini@mini-epoch#2'
+            in result['result']['summary'])
+    assert result['mini_outcome']['phase'] == 'held-unbound'
+    assert [c[0] for c in native.calls] == ['register', 'status']

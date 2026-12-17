@@ -24,10 +24,12 @@ def home_environment(env=None):
 
 
 def configuration(value):
-    if not isinstance(value, dict) or set(value) - {'enabled', 'owner', 'directory', 'writable', 'references'}:
+    if not isinstance(value, dict) or set(value) - {'enabled', 'owner', 'directory', 'writable', 'references', 'merge'}:
         raise ValueError('mini needs enabled, owner, directory, writable and references settings')
     if type(value.get('enabled', False)) is not bool:
         raise ValueError('mini.enabled must be true or false')
+    if value.get('merge', 'atomic') not in ('atomic', 'held'):
+        raise ValueError('mini.merge must be atomic or held')
     if not value.get('enabled', False):
         return dict(value)
     owner = value.get('owner')
@@ -82,15 +84,27 @@ def descriptor(value, journal, *, require_head=True):
     keys = {'schema', 'outcome', 'fork_name', 'owner', 'home', 'mini', 'base',
             'writable', 'references', 'mini_head', 'merged_head', 'holds',
             'remainder', 'merge_id', 'receipt', 'error'}
+    unbound = isinstance(value, dict) and value.get('base') == 'UNBOUND'
+    if unbound:
+        keys = keys | {'state'}
     if (not isinstance(value, dict) or set(value) != keys
             or value['schema'] != 'quipu-mini-descriptor/v1'
             or value['outcome'] != ('OK' if require_head else 'UNKNOWN')
             or value['fork_name'] != journal['name'] or value['owner'] != journal['owner']
-            or not _identity(value['home']) or not _identity(value['mini'])
-            or value['home']['store_id'] == value['mini']['store_id']
+            or not _identity(value['mini'])
+            or (value['home'] is not None if unbound else
+                not _identity(value['home']) or value['home']['store_id'] == value['mini']['store_id'])
             or (not _cursor(value['mini_head'], value['mini']) if require_head else value['mini_head'] is not None)
             or value['error'] is not None):
         raise Refused('mini descriptor identity or schema unproven')
+    if unbound:
+        if (journal.get('merge') != 'held' or value['state'] != 'unbound'
+                or value['writable'] != journal['writable']
+                or value['references'] != [] or journal['references'] != []):
+            raise Refused('unbound mini requires held mode and exact standalone membership')
+        return value
+    if journal.get('merge') == 'held':
+        raise Refused('held mode requires an UNBOUND mini')
     base = value['base']
     if (not isinstance(base, dict) or set(base) != {'local_tx', 'catalog_revision', 'owner_generation',
                                                    'policy_revision', 'digest', 'shapes_hash'}
@@ -140,7 +154,8 @@ def enroll(root, rec, policy, *, run=None):
     journal = dict(schema='shantytown-mini-journal/v1', name=rec['name'], item=rec['item'],
                    session=rec.get('session'), owner=settings['owner'],
                    filename=rec['name'] + '.db', writable=settings['writable'],
-                   references=settings['references'], phase='registering',
+                   references=settings['references'], merge=settings.get('merge', 'atomic'),
+                   phase='registering',
                    timestamp=datetime.now(timezone.utc).isoformat())
     path = directory / 'journal.json'
     _save(path, journal)
@@ -191,7 +206,7 @@ def settle(root, rec, *, run=None):
             or journal.get('identity') != binding.get('identity')
             or journal.get('base') != binding.get('base')):
         raise Refused('foreign or incomplete mini journal; custody retained')
-    if journal['phase'] in ('retired', 'held', 'unknown', 'registration-unknown', 'registering'):
+    if journal['phase'] in ('held-unbound', 'retired', 'held', 'unknown', 'registration-unknown', 'registering'):
         return journal
     try:
         if journal['phase'] == 'active':
@@ -200,6 +215,17 @@ def settle(root, rec, *, run=None):
             head = status.get('mini_head')
             if code or status.get('outcome') != 'OK' or not _cursor(head, journal['identity']):
                 raise Refused('mini final head UNKNOWN')
+            if journal.get('merge') == 'held':
+                state = status.get('state')
+                if (journal['base'] != 'UNBOUND'
+                        or not isinstance(state, dict)
+                        or state.get('registry') != 'unbound'
+                        or type(state.get('mini_fenced')) is not bool
+                        or status['descriptor']['mini_head'] != head):
+                    raise Refused('held mini status or fence unproven')
+                journal.update(phase='held-unbound', selected_head=head, status=status)
+                _save(path, journal)
+                return journal
             journal.update(phase='merging', selected_head=head,
                            incoming=f"{head['store_id']}@{head['log_epoch']}#{head['tx']}",
                            merge_timestamp=datetime.now(timezone.utc).isoformat())
@@ -265,9 +291,11 @@ def proposal_instructions(rec):
     if not binding:
         return ''
     command = shlex.join(['sd', '--mini', binding['file'], '--mini-descriptor', binding['descriptor']])
+    hold = (' Base UNBOUND; merge held until an explicit lead decision.'
+            if binding.get('base') == 'UNBOUND' else '')
     return ('\n\nMini mode: item edits and draft closes are LOCAL PROPOSALS. Use ' + command
             + ' for proposal exploration and edits. Controller dispatch, plate, inbox and stop '
-              'remain home-authoritative. Do not merge or retire the mini yourself.\n')
+              'remain home-authoritative.' + hold + ' Do not merge or retire the mini yourself.\n')
 
 
 # Stranded-mini recovery. A job that dies before a clean stop leaves an open
@@ -308,6 +336,13 @@ def registrations(owner, *, run=None):
     """
     code, value = _control(owner, None, 'list', run=run or subprocess.run)
     listing = value.get('listing')
+    if (not code and value.get('outcome') == 'OK' and value.get('owner') == owner
+            and value.get('base') == 'UNBOUND' and isinstance(listing, list)
+            and all(isinstance(row, dict) and row.get('owner') == owner
+                    and isinstance(row.get('name'), str) and _identity(
+                        {k: row.get(k) for k in ('store_id', 'log_epoch')})
+                    for row in listing)):
+        return [dict(entry=row, state='unbound') for row in listing]
     rows = listing.get('registrations') if isinstance(listing, dict) else None
     if (code or value.get('outcome') != 'OK' or value.get('owner') != owner
             or not isinstance(rows, list) or listing.get('schema') != 'quipu-mini-list/v1'
@@ -372,14 +407,16 @@ def recover(root, policy, *, live, report=None, run=None):
     for row in registrations(owner, run=run):
         entry = row.get('entry') if isinstance(row, dict) else None
         name = entry.get('name') if isinstance(entry, dict) else None
-        if not isinstance(name, str) or row.get('state') == 'retired' or name in live:
+        if not isinstance(name, str) or row.get('state') in ('retired', 'unbound') or name in live:
             continue
         if not is_ephemeral_name(name):
             # Another writer's registration: no journal here proves it is dead.
             findings.append(dict(name=name[:128], outcome='foreign', state=row.get('state')))
             continue
         with run_lock(root, name):
-            findings.append(_recover_one(root, owner, name, row, run, report))
+            finding = _recover_one(root, owner, name, row, run, report)
+            if finding is not None:
+                findings.append(finding)
     return findings
 
 
@@ -391,6 +428,8 @@ def _recover_one(root, owner, name, row, run, report):
         journal = None
     except (OSError, ValueError):
         journal = {}
+    if journal and journal.get('phase') == 'held-unbound':
+        return None
     finding = dict(name=name, state=row.get('state'), item=(journal or {}).get('item'))
     if journal and journal.get('phase') in ('active', 'merging', 'retiring'):
         rec = dict(name=name, item=journal.get('item'),
@@ -399,6 +438,8 @@ def _recover_one(root, owner, name, row, run, report):
             journal = settle(root, rec, run=run)
         except (OSError, ValueError, KeyError, TypeError, Refused, subprocess.SubprocessError) as error:
             journal = dict(journal, phase='unknown', diagnostic=type(error).__name__)
+        if journal.get('phase') == 'held-unbound':
+            return None
         if journal.get('phase') == 'retired':
             return dict(finding, outcome='retired',
                         merge_id=(journal.get('receipt') or {}).get('merge_id'))

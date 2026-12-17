@@ -30,7 +30,7 @@ def workable(row):
     title = row.get("title") or ""
     return not (is_ask(row) or is_board_message(title) or is_decision(labels) or is_anchor(labels)
                 or is_unfeedable(title, labels) or is_ops_record(row) or row.get("blocked_by")
-                or row.get("blocked_count")
+                or row.get("blocked_count") or row.get("open_blockers")
                 or any(l.startswith(("blocked:", "parked:")) for l in labels))
 
 

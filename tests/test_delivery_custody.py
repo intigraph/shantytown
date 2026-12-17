@@ -909,3 +909,39 @@ def test_idle_retry_that_finds_busy_pane_retains_untouched_retry(monkeypatch, tm
     assert record['state'] == 'deferred'
     assert not record['recovery_attempted']
     assert len(f[-1].unread('worker')) == 1
+
+
+@pytest.mark.parametrize('state', ['deferred', 'queued', 'unknown'])
+def test_changed_runtime_same_session_orphans_once_without_resend(tmp_path, monkeypatch, state):
+    f = fixtures(tmp_path, monkeypatch, state=state, messages=[BODY])
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        record = next(custody.records())
+        record['runtime'] = 'previous-runtime'
+        custody.save(record)
+    monkeypatch.setattr(f[0], 'send', lambda *_: pytest.fail('cross-runtime resend'))
+    observe(tmp_path, f, READY, 1000)
+    [record] = records(tmp_path)
+    assert record['state'] == 'orphaned'
+    assert record['pointer'] == f[-1].unread('worker')[0].id
+    observe(tmp_path, f, READY, 1001)
+    assert len(f[-1].unread('worker')) == 1
+    assert keys(f[1]) == []
+
+
+@pytest.mark.parametrize('current', [None, '', 'raises'])
+def test_unknown_runtime_does_not_end_custody(tmp_path, monkeypatch, current):
+    f = fixtures(tmp_path, monkeypatch, state='unknown', messages=[BODY])
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        record = next(custody.records())
+        record['runtime'] = 'previous-runtime'
+        custody.save(record)
+    def runtime(_):
+        if current == 'raises':
+            raise OSError('runtime unreadable')
+        return current
+    monkeypatch.setattr(f[0], 'runtime_identity', runtime)
+    with delivery.Custody(tmp_path, 'worker') as custody:
+        delivery._end_custody(custody, list(custody.records()), f[0], 'worker', READY,
+                              phase='orphan', readable=True)
+    assert records(tmp_path)[0]['state'] == 'unknown'
+    assert keys(f[1]) == []

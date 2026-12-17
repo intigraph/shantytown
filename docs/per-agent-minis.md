@@ -160,6 +160,41 @@ A repeated stop reuses settled evidence. Neither stop nor teardown deletes minis
 Recovery of an unknown or held journal requires controller reconciliation; it
 never automatically retries an uncertain write or abandons a proposal.
 
+For standalone proposal stores, set `merge = "held"` explicitly in
+`[ephemeral.mini]` and leave `references` empty. The owner map must select a
+catalog-free owner. Registration still materializes once; the journal, launch
+ledger and spawn plate record `base = "UNBOUND"`, with no invented home identity
+or cut. The default `merge = "atomic"` continues to require a bound descriptor;
+held mode requires the native standalone descriptor.
+
+For example, a standalone Seeds board needs writable membership for both
+the proposal and its provenance. Use the same board IRI for the owner map's
+`graph` and the Seeds `--graph` selector.
+
+```toml
+[ephemeral.mini]
+enabled = true
+owner = "scratch"
+directory = "/private/controller/minis"
+merge = "held"
+writable = ["urn:project:board", "urn:project:board#seeds-provenance"]
+references = []
+```
+
+With UNBOUND-capable `quipu` and `sd` on PATH, run
+`RUN_NATIVE_MINI=1 python -m pytest -q tests/test_mini_native.py` to check
+a scratch launch, proposal write, report and recovery pass. The test supplies
+its own owner map and uses a simulated worker launch.
+
+On report or terminal stop in held mode, the controller reads status and verifies
+the local identity, head, registry and fence state. It records `held-unbound`,
+retains the mini and includes “merge held: proposals retained in mini <name> at
+head <h>” in the result. The hold leaves the job verdict unchanged. An unverified
+status remains UNKNOWN and blocks the result. No merge, receipt lookup or
+retirement runs in held mode; retirement requires an explicit lead decision.
+Repeated endings reuse the recorded evidence. Tend skips `held-unbound` journals
+and standalone UNBOUND listings without recovery leases, merge or retirement.
+
 This first adapter does **not** enroll isolated UID jobs: it refuses before
 registration until their protected descriptor/file projection is implemented.
 Existing home launches are unchanged. This is source support, not authorization

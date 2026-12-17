@@ -60,28 +60,55 @@ def owned_scope(root, agent, pane_pid, cgroup_path):
     try:
         pids = panemem.scope_pids(cgroup_path)
         anchors = [int(pane_pid)]
-        for pid in pids:
-            if panemem._is_descendant(pid, int(pane_pid)):
-                continue
-            try:
-                env = dict(part.split(b'=', 1) for part in
-                           Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-                           if b'=' in part)
-            except (FileNotFoundError, PermissionError):
-                # Environment access is not ownership proof. A protected child
-                # can still belong to an attributed runtime discovered later;
-                # the final ancestry check refuses every unproven process.
-                continue
-            if (env.get(b'SHANTY_AGENT') == agent.encode()
-                    and env.get(b'SHANTY_ROOT') == str(root).encode()):
-                anchors.append(pid)
-        foreign = [pid for pid in pids if not any(
-            panemem._is_descendant(pid, anchor) for anchor in anchors)]
+        checked, previous = set(), None
+        # Walk until two consecutive walks agree and attribute nothing new. A
+        # single attribution pass followed by a separate ancestry pass refused
+        # live crew scopes: a double-forked hook worker was still a pane
+        # descendant when its environment check was skipped, its intermediate
+        # parent exited, and the final pass saw a reparented tree nobody had
+        # checked. Every process left foreign here has had its identity examined.
+        while True:
+            foreign = [pid for pid in pids if not any(
+                panemem._is_descendant(pid, anchor) for anchor in anchors)]
+            attributed = [pid for pid in foreign if pid not in checked
+                          and _carries_identity(pid, root, agent)]
+            checked.update(foreign)
+            if not attributed and foreign == previous:
+                break
+            anchors.extend(attributed)
+            previous = foreign
         if foreign:
-            return False, f'{len(foreign)} processes lack matching crew provenance'
+            return False, (f'{len(foreign)} processes lack matching crew provenance '
+                           f'(e.g. {_describe(foreign[0])})')
         return True, 'pane tree plus attributed reparented runtime trees'
     except (OSError, ValueError) as exc:
         return False, f'cannot verify reparented runtime ownership: {exc}'
+
+
+def _carries_identity(pid, root, agent):
+    try:
+        env = dict(part.split(b'=', 1) for part in
+                   Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+                   if b'=' in part)
+    except (FileNotFoundError, PermissionError):
+        # Environment access is not ownership proof. A protected child can
+        # still belong to an attributed runtime discovered later; the ancestry
+        # check refuses every unproven process.
+        return False
+    return (env.get(b'SHANTY_AGENT') == agent.encode()
+            and env.get(b'SHANTY_ROOT') == str(root).encode())
+
+
+def _describe(pid):
+    """Name one refused process: a bare count paged an operator with nothing
+    to look at once the offending tree had exited."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text()
+        comm = stat[stat.index('(') + 1:stat.rindex(')')]
+        ppid = stat.rsplit(') ', 1)[1].split()[1]
+        return f'pid {pid} {comm} ppid {ppid}'
+    except (OSError, ValueError, IndexError):
+        return f'pid {pid}'
 
 
 def reconcile(root, held, pane_pids, *, run=subprocess.run):

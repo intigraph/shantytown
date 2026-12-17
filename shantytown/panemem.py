@@ -356,6 +356,16 @@ def _cgroup_path_of_pid(pid: int | str) -> str | None:
     return None
 
 
+def _under_user_manager(cgroup_path: str, uid: int | None = None) -> bool:
+    """Is this cgroup a unit of THIS user's systemd manager (user@UID.service)?
+
+    Only those units answer `systemctl --user`; a login session scope sits
+    beside the manager, under user-UID.slice, and belongs to the system one.
+    """
+    uid = os.getuid() if uid is None else uid
+    return f"user@{uid}.service" in cgroup_path.split("/")
+
+
 def scope_pids(cgroup_path):
     """Include delegated descendants: an empty parent is not an empty scope."""
     root = Path(f"/sys/fs/cgroup{cgroup_path}")
@@ -466,6 +476,21 @@ def resolve_pane_scope(
             path = _cgroup_path_of_pid(pane_pid)
             if not path:
                 return None, f"pid {pane_pid} left no readable cgroup path"
+            if not _under_user_manager(path):
+                # A logind session-N.scope belongs to the SYSTEM manager, so
+                # `systemctl --user set-property` cannot reach it ("Unit not
+                # found"). Measured: an eph launch read the pane while it was
+                # still in its tmux server's session-7.scope, passed the
+                # exclusivity check there, and the launch was refused; a
+                # minute later the same pane sat in its own tmux-spawn scope.
+                # Such a scope is "not yet", the same as the caller's.
+                last_why = (f"scope {seen} is not under this user's systemd "
+                            "manager, so its properties cannot be set; tmux "
+                            "never moved the pane into a scope of its own")
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(poll_s)
+                continue
             ok, last_why = scope_is_exclusive_to(pane_pid, path)
             if ok:
                 return seen, "ok"

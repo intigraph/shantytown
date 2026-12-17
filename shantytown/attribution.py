@@ -1,18 +1,18 @@
 """WHO IS SPEAKING. One format, one place (aegis-5vxmz).
 
-Stiwi, 2026-08-02: "crew comms could be more clear afa who is saying what, some
+The operator, 2026-08-02: "crew comms could be more clear afa who is saying what, some
 of those msgs could seem as they're from me. st should insert agent name into
 all send keys."
 
 send-keys types into the recipient's pane at the SAME prompt the human uses, so
 an unattributed agent message is INDISTINGUISHABLE FROM THE OPERATOR. That is a
-safety property, not a cosmetic one: Stiwi's word carries authority no agent has
+safety property, not a cosmetic one: the operator's word carries authority no agent has
 — approvals, one-way doors, permission to push a public repo, standing
 directives that override the reloaded instructions. An unsigned coordinator
 message can be read as an operator approval, and the recipient has no way to
 tell. Measured the same day: arnold's pane held "got the telegram, confirming
 receipt — close 6te9n" — first person, naming the bead and the action, reading
-exactly like Stiwi confirming the one fact aegis-6te9n was blocked on. It was
+exactly like the operator confirming the one fact aegis-6te9n was blocked on. It was
 model-generated GHOST text. Attribution does not stop ghosts; it makes an
 unsigned line a visible ANOMALY rather than the norm.
 

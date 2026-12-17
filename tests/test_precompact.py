@@ -1,6 +1,6 @@
 """The handoff that lands BEFORE compaction (aegis-902vnu).
 
-Stiwi, 2026-09-03: "you should be handing off before compaction same with all st
+The operator, 2026-09-03: "you should be handing off before compaction same with all st
 agents". st already had handoff messages at 400k/600k; what it did not have was
 any relationship between those lines and the moment a harness actually compacts.
 These tests pin the three things that close it:

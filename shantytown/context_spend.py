@@ -1,6 +1,6 @@
 """How much of the model's CONTEXT WINDOW this session is sitting in.
 
-Stiwi, 2026-09-14 (aegis-b2nwi9): *"we need to see hints coming in to cycle when
+The operator, 2026-09-14 (aegis-b2nwi9): *"we need to see hints coming in to cycle when
 you start hitting a configurable percentage of your model's context setting."*
 
 `session_budget` already ceilings ITEMS and HOURS. Neither is a proxy for context:

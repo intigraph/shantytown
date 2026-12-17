@@ -75,6 +75,7 @@ def test_capture_and_storage_errors_do_not_change_delivery(tmp_path, capsys):
 
 def test_only_launch_panes_collect_screens(tmp_path):
     assert trace.for_launch(None, 'st-eph-task-abc123', BODY) is None
+    assert trace.for_launch(tmp_path, 'st-eph-task-dilo-3', BODY) is not None
     assert trace.for_launch(tmp_path, 'st-worker', BODY) is None
     assert trace.for_launch(tmp_path, 'st-eph-task-../../foreign', BODY) is None
 

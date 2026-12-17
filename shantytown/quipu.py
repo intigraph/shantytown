@@ -1,6 +1,6 @@
 """quipu — identity from the graph. The source of truth.
 
-Stiwi: "quipu should be the source of truth." The hierarchy is a **query, not a
+The operator: "quipu should be the source of truth." The hierarchy is a **query, not a
 thing to store**: the graph holds `aegis:reports_to` edges, and role
 (worker / lead / administrator) is *derived* from the shape of those edges — it
 is a projection, never a stored field. See `docs/agent-card.md`.
@@ -154,6 +154,18 @@ class QuipuUnreachable(CouldNotLook):
     """quipu could not be reached or returned an error. NOT 'nobody exists' —
     'I could not look'. Callers must surface this as cannot-tell / exit 2, never
     swallow it into an empty registry."""
+
+
+class QuipuTransportUnavailable(QuipuUnreachable):
+    """POSITIVE outage: no answer was ever received.
+
+    Raised only when the connection failed before any response (refused, reset,
+    DNS, timeout before a status line), or when quipu itself shed the read with a
+    retry time ("not now"). A body that could not be decoded, a 200 that is not a
+    query answer, or any other protocol failure is NOT this class: those are
+    answers, so a caller that may bridge an outage must refuse them. A subclass
+    of QuipuUnreachable, so every existing `except QuipuUnreachable` arm is
+    unchanged."""
 
 
 class QuipuWriteRejected(Exception):
@@ -542,7 +554,8 @@ class QuipuRegistry:
     _ALL = None      # set below, from all_query()
 
     def __init__(self, server: str | None = None, timeout: float = 5.0,
-                 root=None, onto: str | None = None, client_label: str | None = None):
+                 root=None, onto: str | None = None, client_label: str | None = None,
+                 read_operation: str | None = None):
         # ONE resolver, shared with QuipuEvents: explicit -> [env] in toml ->
         # $QUIPU_SERVER -> DEFAULT_SERVER. Reading deployment config is the point — the
         # address survived only as long as some shell kept exporting it, so a cron
@@ -552,6 +565,7 @@ class QuipuRegistry:
         self.root = root
         self.timeout = timeout
         self.client_label = client_label
+        self.read_operation = read_operation
         # The NAMESPACE comes from the deployment too. A wrong one cannot be caught
         # by any wrong-service check: it asks the real quipu about entities that do
         # not exist, and gets a truthful empty answer.
@@ -581,12 +595,15 @@ class QuipuRegistry:
             # and silently corrupts crew names and hierarchy edges.
             data=json.dumps({"query": sparql, "verbose": True}).encode(),
             headers={**request_headers(), **(
-                {"X-Quipu-Client": self.client_label} if self.client_label else {})},
+                {"X-Quipu-Client": self.client_label} if self.client_label else {}),
+                **({"X-Quipu-Operation": self.read_operation} if self.read_operation else {})},
         )
         from .quipu_read_budget import open_read, ReadBudgetRefused
+        answered = False  # a response began: later failures are not an outage
         try:
             with open_read(self.server, req, timeout=self.timeout,
                            opener=urllib.request.urlopen) as resp:
+                answered = True
                 body = json.loads(resp.read())
         except ReadBudgetRefused as error:
             raise QuipuQueryRejected(f"local read refused: {error}") from error
@@ -613,12 +630,14 @@ class QuipuRegistry:
                 quipu_busy.observe(self.server, e)
                 seconds = quipu_busy.retry_after_seconds(e.headers.get("Retry-After")
                                                          if e.headers is not None else None)
-                raise QuipuUnreachable(
+                raise QuipuTransportUnavailable(
                     f"quipu busy (HTTP {e.code}); retry after {seconds}s") from e
             detail = _http_error_detail(e)
             raise QuipuQueryRejected(
                 f"quipu rejected the query (HTTP {e.code}): {detail}") from e
         except (urllib.error.URLError, OSError, ValueError) as e:
+            if not answered and not isinstance(e, ValueError):
+                raise QuipuTransportUnavailable(f"quipu at {self.server} unreachable: {e}") from e
             raise QuipuUnreachable(f"quipu at {self.server} unreachable: {e}") from e
         if isinstance(body, dict) and body.get("error"):
             # A 200 carrying an error body is still a query rejection, not

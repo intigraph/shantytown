@@ -339,6 +339,9 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
         assert current == {'uid': 51001, 'gid': 51001, 'groups': []}
         assert 'PRIVATE_CONTROLLER_CREDENTIAL' not in environment
         assert environment['SEEDS_PRIORITY'] == 'background'
+        assert environment['SHANTY_TASK'] == 'eph-task-sample-1'
+        assert environment['QUIPU_TASK'] == 'eph-task-sample-1'
+        assert environment['QUIPU_AGENT'] == 'eph-task-123abc'
         assert environment['HOME'] == '/private/job'
         assert environment['SHANTY_ROOT'] == '/private/job-store'
         assert '/private/control' not in environment.values()
@@ -347,7 +350,8 @@ def test_irreversible_drop_order_and_failure_never_execs(monkeypatch, platform, 
     spec = dict(uid=51001, gid=51001, home='/private/job', username='_stjobs',
                 principal='eph-task-123abc', root='/private/job-store', controller_root='/private/control',
                 workspace='/private/job/work',
-                argv=['/usr/bin/true'], environment={})
+                argv=['/usr/bin/true'], environment={},
+                request={'job': 'task', 'item': 'sample-1'})
     if fails:
         with pytest.raises(PermissionError): jobs.execute(spec)
         assert events == ['groups', 'gid', 'uid']
@@ -662,7 +666,7 @@ def test_expanding_inventory_preserves_only_complete_launch_capabilities(capabil
                 jobs.load(value['principal'])
 
 
-def render_fixture(capability, count):
+def render_fixture(capability, count, names=None):
     import hashlib
     from shantytown.job_manifest import render
     original, _, path = capability
@@ -672,7 +676,7 @@ def render_fixture(capability, count):
     bindings = {}
     for index in range(count):
         uid = 60000 + index
-        name = f'eph-task-{uid:06x}'
+        name = names[index] if names else f'eph-task-{uid:06x}'
         home = '/var/lib/shantytown/agents/crew-' + name
         identity = dict(version=1, principal=name, controller_uid=51000,
             uid=uid, gid=uid, username=f'_stjobs_{uid:06x}', home=home,
@@ -946,3 +950,18 @@ def test_rejected_uid_reservation_cannot_overwrite_a_live_job_plate(metadata, mo
     monkeypatch.setattr(jobs, 'execute', lambda *a: pytest.fail('harness executed'))
     assert jobs.main(['launch', spec['principal'], digest]) == 1
     assert not plate_publish.plate_path(spec['root'], spec['principal']).exists()
+
+
+@pytest.mark.parametrize('name', ['eph-task-raptor', 'eph-task-dilo-3'])
+def test_renderer_slot_accepts_list_allocated_names(capability, name):
+    """aegis-j91: a reviewed slot may carry a configured list name."""
+    *_, output, run = render_fixture(capability, 1, names=[name])
+    assert run()['bound'] == 1
+
+
+@pytest.mark.parametrize('name', ['eph-other-raptor', 'eph-task-RAPTOR'])
+def test_renderer_slot_refuses_other_names(capability, name):
+    *_, output, run = render_fixture(capability, 1, names=[name])
+    with pytest.raises(IdentityError, match='invalid renderer slot reservation'):
+        run()
+    assert not output.exists()

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .answer import Answer
+from . import operator_policy
 from .deferral_notes import MARKER_PREFIX, merge_deferral_notes
 from .ask_visibility import is_ask
 from .inbox import is_board_message, is_unworkable
@@ -244,7 +245,9 @@ class FilesRegistry:
         # repointed at `st-*` by a projection, which would leave every card
         # addressing a session that does not exist while the real ones ran on.
         existing.setdefault("pane", tier_pane_for(agent.name))
-        write_text_atomic(p, json.dumps(existing, indent=2, sort_keys=True))
+        from .roster_events import mutation
+        with mutation(self.root.parent):
+            write_text_atomic(p, json.dumps(existing, indent=2, sort_keys=True))
 
     def restore_selection(self, agent: Agent) -> None:
         """Restore an exact account choice, including formerly absent fields.
@@ -263,7 +266,9 @@ class FilesRegistry:
                 existing.pop(key, None)
             else:
                 existing[key] = value
-        write_text_atomic(path, json.dumps(existing, indent=2, sort_keys=True))
+        from .roster_events import mutation
+        with mutation(self.root.parent):
+            write_text_atomic(path, json.dumps(existing, indent=2, sort_keys=True))
 
     def all(self) -> Answer[list[Agent]]:
         """Every agent. RAISES if there is no registry to read.
@@ -304,6 +309,7 @@ class FilesTracker:
     """A work item is a json file. That's the whole tracker."""
 
     _structured_defer = True
+    _supports_closed_children = True
 
     def __init__(self, root: Path):
         # NO mkdir here. Constructing a tracker must not touch the disk.
@@ -346,6 +352,8 @@ class FilesTracker:
             rank=d.get("rank"), due_at=d.get("due_at"), created_at=d.get("created_at"),
             issue_type=d.get("issue_type"), unblocks=d.get("unblocks"),
             default=d.get("default"), expires_at=d.get("expires_at"),
+            open_blockers=tuple(d.get("open_blockers") or ()),
+            unreadable_deps=d.get("unreadable_deps", 0),
             blocker_kind=blocker_kind(d.get("labels")),
             labels=tuple(d.get("labels") or ()),
             defer_until=(d.get("defer_until") or None),
@@ -402,6 +410,11 @@ class FilesTracker:
         item_id = f"st-{n}"
         d = {"title": title, "status": "open", "revision": 1}
         d.update({k: v for k, v in fields.items() if v is not None})
+        # Producers pass labels as the comma string the sd/br CLIs take. Stored
+        # raw, get() turned "dream,dream-cycle" into one label per character, so
+        # a lead-stop dream cycle lost every label that identifies it as one.
+        if isinstance(d.get("labels"), str):
+            d["labels"] = [v.strip() for v in d["labels"].split(",") if v.strip()]
         write_json_atomic(self._path(item_id), d)
         return self.get(item_id)
 
@@ -468,7 +481,7 @@ def plate(tracker: FilesTracker, agent: str) -> WorkItem | None:
                                        it.id, None, rank=it.rank,
                                        due_at=it.due_at, created_at=it.created_at,
                                        lane=getattr(it, "lane", None),
-                                       directive="stiwi-directive" in it.labels))
+                                       directive=bool(set(operator_policy.current().directive_labels) & set(it.labels))))
     return mine[0]
 
 

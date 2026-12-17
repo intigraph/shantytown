@@ -76,7 +76,13 @@ now records them itself:
   governed graph-extract path, confirm the target graph and vocabulary, and
   verify read-back. This command never applies the proposal.
 - The writer checks the authenticated served vocabulary and public capture
-  profiles before writing, then verifies the emitted statements by read-back.
+  profiles per statement, then verifies the emitted statements by read-back.
+  Messages require only the served `OperatorMessage` class. Directive typing
+  requires `quechua-capture-directive` and the public `q:Directive` class.
+  Once the message exists, work links use `quechua-capture-workitem` independently.
+  Each profile is probed at most once per flush. The administrator anchor counts
+  owed statements and alerts when any remain for more than 30 minutes from
+  message receipt, independently of the tracking deadline.
   Missing terms, refused writes and unproved read-back stay owed in the spool.
   OperatorMessage still uses the served legacy profile; no public equivalent
   was served at inspection. A public profile needs a reviewed proposal before
@@ -362,7 +368,9 @@ closes. Undated messages sort after dated messages in both views; ties use stabl
 message IDs. Explicit `--read-id` selection still reads only those receipts.
 
 The membership count and selected metadata are separate observations, not an
-atomic snapshot; concurrent changes can require retrying a read. Unsupported
+atomic snapshot. If the same store advances during a standalone counted
+message-graph read, the reader discards the page and retries once within the
+same bounds. A second change leaves the count UNKNOWN. Unsupported
 owner statuses, duplicate receipts across graphs, legacy format uncertainty and
 transport failures remain UNKNOWN. These bounds never authorize bulk draining
 an operator’s inbox; reading and acknowledging stay separate actions.
@@ -415,7 +423,7 @@ not false. The separate semantic report schema cannot authorize a live rank arm.
 
 Deterministic bands use proven open blockers, not a stored blocked/deferred
 status or a `blocked:*` claim. Positive open blockers, explicit
-`blocked:human`/`desk`/`needs-stiwi`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
+`blocked:human`/`desk`/`needs-<operator>`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
 with positive blockers it stays blocked.
 With proven zero blockers, other blocked labels produce a visible stale-gate
 flag. An open or deferred P0 behind a proven stale gate is immediate.
@@ -587,3 +595,61 @@ Run `python3 -m pytest -q tests/test_history_archiver.py tests/test_history_corp
 to exercise both directions: unshaped canaries are removed from results while
 ordinary dialogue controls survive, and a contaminated current derivative
 makes the scrub fail.
+
+### Bounded duplicate-history and catalog retention
+
+`python3 -m shantytown.history_retention --state-root /path/to/.shanty --dry-run`
+prints a JSON inventory without writing or deleting anything. This is an explicit
+maintenance tool, separate from the capture hook and the existing archive-only
+`st-history-retain.sh`. No timer, launch hook or automatic cleanup invokes it.
+The default horizons are 30 days and 2 GiB of logical file bytes across the
+recognized transcript and catalog leaves. Old eligible files expire regardless
+of size; above the size cap, eligible files are selected oldest first, including
+younger files. `--max-age-days` and `--max-bytes` override these bounds.
+
+Candidates are source-identical regular files directly under `history/<agent>`,
+rebuildable regular `history-scrubbed/<agent>` derivatives whose raw archive is
+still present, and files under a terminal Codex job home's
+`cache/remote_plugin_catalog`. Catalog selection requires the DONE job record,
+no crew card, and the existing live-reader custody check. Sessions, credentials,
+plugin installations, runtime databases, ephemeral custody archives under
+`history/codex`, relocated symlinks, preserved predecessors and unknown sources
+are excluded. The newest file per agent **and kind** is always retained. A
+protected floor can exceed the cap; `over_cap_bytes` reports that excess rather
+than deleting protected records. Totals describe this candidate scope, not the
+whole `.shanty` directory. This tool does not compact the append-only manifest.
+
+Selection requires `--references /path/to/references.json`, a deployment-provided
+complete export of all open items (including full descriptions, notes **and
+comments**) and every anchor. The tool does not choose or crawl a tracker.
+The exporter must finish all pages, include anchors' linked item text, and
+refresh the export during an apply. Its schema is:
+
+```json
+{
+  "schema": "shantytown-retention-references/v1",
+  "state_root": "/path/to/.shanty",
+  "captured_at": 1796997600,
+  "complete": true,
+  "open_items": [{"id": "project-123", "text": "full item and comment text"}],
+  "anchors": [{"id": "project-123", "agent": "example", "text": "full linked item text"}]
+}
+```
+
+`captured_at` is the actual export completion Unix timestamp. Do not stamp an
+incomplete or cached title-only list as complete. Missing, malformed, wrong-root,
+future or older-than-60-second evidence selects nothing and returns exit 2.
+A path, directory, relative path, transcript basename or session UUID citation
+protects its file; an anchor conservatively protects that agent's entire
+candidate inventory. Percent-encoded path citations are decoded for matching.
+Reports omit item/comment contents.
+
+`--apply` is a separate, explicit destructive invocation for an authorized
+maintenance owner; the default and `--dry-run` never delete. Apply holds the
+existing job-ledger lock, shares transcript publication locks, reloads reference
+evidence and inventory, and rechecks custody and file identity before each
+unlink. Unknown or changed evidence keeps that file. The input export's
+completeness is an exporter contract, not something the local filesystem can
+prove. Deployments without a complete exporter must remain in report-only mode.
+Apply reports every removal or refusal; it does not claim transaction-wide
+rollback or permission to remove the last copy of a session.

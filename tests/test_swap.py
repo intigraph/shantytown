@@ -92,7 +92,7 @@ def test_dispatch_protocol_guard_rejects_tracker_advisory_and_backend_leaks():
 def test_tracker_interface_is_three_functions():
     """Anything more and the tracker is driving the harness.
 
-    Was two. Widened to three on 2026-07-16 by Stiwi's direction: `st task`
+    Was two. Widened to three on 2026-07-16 by the operator's direction: `st task`
     creates work, and creation cannot go through get/update — update() needs an
     id that does not exist yet.
 

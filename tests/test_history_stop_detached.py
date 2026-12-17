@@ -20,6 +20,7 @@ def wait_for(path):
 def test_detached_worker_does_not_hold_harness_pipes_and_is_single_flight(tmp_path):
     hook = tmp_path / HOOK.name
     shutil.copy2(HOOK, hook)
+    shutil.copy2(HOOK.with_name('history_worker.py'), tmp_path)
     capture = tmp_path / 'st-history-capture.sh'
     capture.write_text('''#!/bin/bash
 printf '%s\\n' "$*" >> "$ST_HISTORY_DIR/started"

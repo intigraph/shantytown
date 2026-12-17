@@ -1,4 +1,4 @@
-"""aegis-6vto.4: plates are served from Now, then Next by rank (Stiwi 2026-11-11).
+"""aegis-6vto.4: plates are served from Now, then Next by rank (the operator 2026-11-11).
 
 P0-P4 stays severity. Later and unlaned items keep the previous order, so a
 board without lanes plates exactly as before.

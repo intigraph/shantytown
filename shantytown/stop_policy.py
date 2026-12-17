@@ -30,7 +30,7 @@ and it defeats the throttle at exactly the moment the throttle is working.
 
 The fix is to remove the PUSH, not the escape hatch: `st go`'s refusal still
 offers the bump, because bd history records priority per revision so an inflation
-is auditable after the fact (ruled by Stiwi, who withdrew the decision that would
+is auditable after the fact (ruled by the operator, who withdrew the decision that would
 have reworded it). What this rank removes is the blocking hook demanding an action
 the governor forbids — nobody is herded toward the hatch, so a bump becomes a
 judgement someone made rather than one the mechanism extracted.
@@ -123,22 +123,35 @@ class Capacity:
     Unassigned work needs a crew member or an ephemeral slot; the
     administrator's own items need a self slot. A coordinator is not told to
     execute unassigned work itself — it is told to hand it out.
+
+    pool_recruits — `[ephemeral] recruit` is on: the pool fills its own free
+                    slots from ranked ready work. Those slots are then not the
+                    administrator's to fill, so they make no item startable
+                    here. Counting them told the administrator to hand-spawn
+                    P0s the pool had already declined for a stated reason
+                    (claimed, reported done or blocked, review-capped).
     """
     free_crew: tuple = ()
     ephemeral_slots: int = 0
     self_slots: int = 0
+    pool_recruits: bool = False
+
+    @property
+    def spawnable_slots(self) -> int:
+        """Ephemeral slots the administrator is asked to fill by hand."""
+        return 0 if self.pool_recruits else self.ephemeral_slots
 
     def can_start(self, item: "P0Item") -> bool:
         if item.owner:
             return self.self_slots > 0
-        return bool(self.free_crew) or self.ephemeral_slots > 0
+        return bool(self.free_crew) or self.spawnable_slots > 0
 
     def describe(self) -> str:
         parts = []
         if self.free_crew:
             parts.append(f"free crew: {', '.join(sorted(self.free_crew))}")
-        if self.ephemeral_slots:
-            parts.append(f"{self.ephemeral_slots} free ephemeral slot(s)")
+        if self.spawnable_slots:
+            parts.append(f"{self.spawnable_slots} free ephemeral slot(s)")
         if self.self_slots:
             parts.append(f"{self.self_slots} free slot(s) of your own")
         return "; ".join(parts) or "none"
@@ -405,7 +418,7 @@ def p0_state(inp: Inputs) -> str:
     own = any(item.owner for item in inp.p0_startable)
     crew = c.free_crew if unassigned else ()
     return (f"{ids}|crew={','.join(sorted(crew))}"
-            f"|eph={c.ephemeral_slots if unassigned else 0}"
+            f"|eph={c.spawnable_slots if unassigned else 0}"
             f"|self={c.self_slots if own else 0}")
 
 
@@ -564,7 +577,8 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
             inp.p0_plate = plate
             inp.capacity = Capacity(
                 free_crew=tuple(inp.free_feedable), ephemeral_slots=slots,
-                self_slots=max(0, cfg.fleet.admin_self_slots - in_flight))
+                self_slots=max(0, cfg.fleet.admin_self_slots - in_flight),
+                pool_recruits=bool(cfg.ephemeral.recruit))
             inp.p0_last = (p0_ledger or P0Ledger(root)).last(me)
     except Exception as exc:      # noqa: BLE001 — fail open: no plate, no block
         print(f"stop_policy: P0-plate read FAILED ({exc!r}) — rank 2a is OFF "
@@ -809,6 +823,9 @@ def run(root, me: str, **kw) -> int:
     """Gather, decide, emit. Returns the process exit code (always 0 — a stop hook
     that exits non-zero is a stop hook that breaks the agent)."""
     import time
+    from . import halt
+    if halt.active(root, now=kw.get("now")) is not None:
+        return 0  # aegis-c3wr: no Rule Zero wakes while the fleet is halted
     try:
         reg = kw.get("reg") or FilesRegistry(root / "crew")
         try:
@@ -855,7 +872,7 @@ def run(root, me: str, **kw) -> int:
     payload = _drain_payload(root, me, kw)
     reason = verdict.reason if not payload else f"{verdict.reason}\n\n{payload}"
     # THE ROOT ENFORCES THIS RULE ON THE CREW AND HAD NO CHANNEL FOR ITSELF
-    # (aegis-902vnu item 3, Stiwi: "same with all st agents"). This block payload
+    # (aegis-902vnu item 3, the operator: "same with all st agents"). This block payload
     # is the one message a coordinator reads every turn, so it is where its own
     # depth belongs. Prepended, not appended — the drain below it is long, and a
     # handoff line at the bottom of a workflow digest is a line nobody reaches.

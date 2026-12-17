@@ -98,7 +98,7 @@ def test_existing_ready_or_active_work_is_haul_not_a_competing_dispatch(tmp_path
 def test_order_and_structured_gates_do_not_invent_ready_work():
     candidates = [row('later'), row('urgent', priority=0),
                   row('blocked', labels=['blocked:external']),
-                  row('human', title='ASK Stiwi: choose'),
+                  row('human', title='ASK operator: choose'),
                   row('owned', assignee='other'), row('parked', labels=['parked:gate']),
                   row('deferred', defer_until='2099-01-01'), row('epic', issue_type='epic')]
     assert [r['id'] for r in ordered(candidates)] == ['urgent', 'later']

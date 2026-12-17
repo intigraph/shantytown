@@ -23,7 +23,7 @@ import uuid
 # screen, and 8,324 non-terminal records belonged to sessions that no longer
 # exist. Nothing could ever act on them (every action needs a session match),
 # yet they kept the backlog non-empty, so the backlog watch latched fleet-wide.
-#   orphaned  the record's session is not the pane's current session: the body
+#   orphaned  the record's session or runtime has positively changed: the body
 #             cannot be in this composer. Its durable inbox pointer, if any,
 #             still carries the message.
 #   dequeued  a queued body that the pane, observed idle with an empty composer,
@@ -371,7 +371,9 @@ def _end_custody(custody, records, panes, pane, screen, *, phase,
     unreadable inbox, or a pointer write whose outcome is unknown, leaves them
     non-terminal; no pointer is ever minted blindly a second time.
 
-    Session identity is read once. An unreadable one decides nothing, and a
+    Session and runtime identities are read once. Unknown identities decide
+    nothing; a positively changed runtime also ends custody after an in-pane
+    process replacement, even if the tmux session survived. A
     record with no recorded session is left alone. 'dequeued' needs all three
     observations at once: not busy, an empty or placeholder composer, and no
     queue preview carrying this body. A composer holding text decides nothing,
@@ -386,8 +388,16 @@ def _end_custody(custody, records, panes, pane, screen, *, phase,
     if current is None:
         return
     if phase == 'orphan':
+        try:
+            runtime = panes.runtime_identity(pane)
+        except Exception:
+            runtime = None
         _orphan(custody, [r for r in records if r['state'] not in TERMINAL
-                          and r.get('session') is not None and r['session'] != current],
+                          and r.get('session') is not None
+                          and (r['session'] != current
+                               or (isinstance(runtime, str) and bool(runtime)
+                                   and isinstance(r.get('runtime'), str)
+                                   and bool(r['runtime']) and r['runtime'] != runtime))],
                 card=card, box=box, messages=messages, readable=readable)
         return
     idle_and_empty = (not triage.mid_flight(screen) and triage.input_state(screen)

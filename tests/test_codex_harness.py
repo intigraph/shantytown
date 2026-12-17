@@ -104,6 +104,9 @@ def test_codex_remote_control_is_explicit_and_attaches_to_managed_daemon(tmp_pat
         "XDG_DATA_HOME", Path.home() / ".local" / "share")) / "shantytown" / "codex" / "packages" / "app-server-daemon"
     if __import__("sys").platform.startswith("linux"):
         assert f"-m shantytown.codex_packages --home {daemon_home} --durable {durable}" in launch
+        # The daemon, not the TUI, talks to OpenAI: its launch must carry the
+        # role's standalone release so a TUI-only upgrade cannot pass as one.
+        assert f"--durable {durable} --standalone {cfg.parent / 'packages' / 'standalone'}" in launch
         assert launch.index("codex remote-control stop") < launch.index("-m shantytown.codex_packages")
         assert launch.index("-m shantytown.codex_packages") < launch.index("-m shantytown.codex_ready")
         assert "--migrate-stopped" in launch

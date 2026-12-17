@@ -112,6 +112,7 @@ def test_cli_injects_native_edge_writer_without_widening_tracker(tmp_path, monke
     monkeypatch.setattr(queue_policy, 'enabled', lambda _: False)
     monkeypatch.setattr(queue_policy, 'setting', lambda *_: None)
     wired = cli._wire(SimpleNamespace(root=tmp_path))
+    assert wired.external_defer == tracker.prepare_external_defer
     result = wired.defer('item-1', 'bead', 'resume_when: closed:item-2',
                          dependency_reason='Required tested code path')
     assert result.dependency == 'item-2'

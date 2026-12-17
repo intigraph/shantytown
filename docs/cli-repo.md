@@ -323,3 +323,32 @@ branch. Fresh topics at main are not considered merged topics.
 Use `git config branch.<topic>.st-keep true` to retain a named recovery or parked
 branch. An untracked alias is not pruned merely because it shares a merged PR's
 head SHA; the merged PR must name that same topic, or its upstream must be gone.
+
+## Repository hygiene
+
+`st hygiene [paths ...]` (also `st ops hygiene`) scans explicit paths.
+`st hygiene --roots`, or no paths, scans `[hygiene].roots` and the selected
+registry's agent workspaces. With no configured roots it scans the workspace
+containing the store. Registry failures and partial reads are UNKNOWN.
+
+It reports files outside Git, repositories without remotes or without a push
+remote on a configured Forgejo host, untracked and modified files, and local
+branch or detached HEAD commits absent from every remote-tracking ref. Git's
+ignore rules still apply to untracked files. Exemptions match absolute paths
+with shell globs and come from configuration. A repository exemption skips the
+repository; file exemptions suppress its dirty-file findings.
+
+The sweep does not fetch or push. Unpushed counts carry `as of last fetch`
+with the UTC modification time of `FETCH_HEAD`, or an explicit UNKNOWN timestamp
+when it is missing. Refresh remote refs with your usual fetch before acting on
+these counts; they are local observations, not a live remote census.
+
+Exit status is **0** clean, **2** findings, **3** UNKNOWN (including an unreadable
+path, failed Git operation, absent Forgejo host configuration, or scan limit).
+`--json` emits `exit_code`, `repositories` and `findings`. A mixed result retains
+findings and exits 3 if any observation is UNKNOWN. Remote URLs and Git error
+output are not printed because they may contain credentials.
+
+This command provides the read-only sweep. Session Stop enforcement, scheduled
+host metrics and repository creation require separate integration; invoking the
+command alone does not enforce those policies.

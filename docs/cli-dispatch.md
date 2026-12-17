@@ -307,7 +307,9 @@ refuses before creation. Native lane caps remain authoritative under races.
 Seeds currently lacks `create --lane`: a failed or uncertain follow-on write
 prints the created ID and returns UNKNOWN. Reconcile that ID; repeating create
 would duplicate the request. Successful intake requires verified lane/rank and
-a complete post-write queue observation. Dry runs perform no writes.
+a complete post-write queue observation showing the same ID and rank in Next.
+If the two reads disagree, the command withholds the position and reports the
+created ID for reconciliation. Dry runs perform no writes.
 
 With enforcement on, fresh `st go` refuses anything outside Now or behind the
 head of the target's ranked plate. Existing active custody retains precedence;
@@ -450,7 +452,7 @@ the stop without claiming new work; it does not retry through a global issue
 listing. Proven legacy boards retain the existing CLI path. The global ready-work
 priority advisory is unchanged.
 
-Both haul triggers honour a current deliberate-stop stamp and a gaming hold before
+Both haul triggers honour a current deliberate-stop stamp and a full gaming hold before
 claiming or resuming work. A held pass spends neither delivery dedup nor the resume
 backoff. Release the hold through the existing lifecycle or gaming controls.
 

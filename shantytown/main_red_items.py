@@ -1,7 +1,9 @@
 """Drain-owned triage mint ledger. Caller holds pr_events.lock throughout."""
+from copy import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import subprocess
 
 from .files import FilesTracker, write_json_atomic
 from .pr_events import ledger_path
@@ -11,28 +13,40 @@ CAP = 3
 PARENT = "aegis-dja"
 
 
-def _find(tracker, key):
+def _find(tracker, key, item=None):
     marker = "idempotency-key: " + key
-    if isinstance(tracker, FilesTracker):
+    if isinstance(tracker, SdTracker):
+        # A lost create acknowledgement has no safe title-based recovery path.
+        # Keep the reservation until an exact ID can be reconciled locally.
+        if not item:
+            raise RuntimeError("main-red mint outcome UNKNOWN; reconcile reserved key " + key)
+        reader = copy(tracker)
+        reader.timeout = min(tracker.timeout, 5)
+        try:
+            result = reader._bd("show", item, "--json")
+            if result.returncode:
+                raise RuntimeError("main-red exact-ID recovery read UNKNOWN")
+            page = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError("main-red exact-ID recovery read UNKNOWN") from error
+        if isinstance(page, dict) and "issues" in page:
+            if page.get("has_more") or page.get("truncated"):
+                raise RuntimeError("main-red exact-ID recovery completeness UNKNOWN")
+            page = page["issues"]
+        rows = page if isinstance(page, list) else [page]
+        if (len(rows) != 1 or not isinstance(rows[0], dict)
+                or rows[0].get("id") != item):
+            raise RuntimeError("main-red exact-ID recovery completeness UNKNOWN")
+    elif isinstance(tracker, FilesTracker):
         rows = [json.loads(p.read_text()) | {"id": p.stem}
                 for p in tracker.root.glob("*.json")]
-    elif isinstance(tracker, SdTracker):
-        # Exact marker scope, including closed/deferred seeds: no whole-board scan.
-        result = tracker._bd("search", "main red:", "--desc-contains=" + marker,
-                             "--all", "--deferred", "--limit=2", "--json")
-        if result.returncode:
-            raise RuntimeError("main-red keyed recovery read UNKNOWN")
-        page = json.loads(result.stdout)
-        # sd search --json answers {"issues": [...], "has_more": bool, ...}.
-        rows = page.get("issues") if isinstance(page, dict) else None
-        if (not isinstance(rows, list) or page.get("has_more") is not False
-                or page.get("truncated") or len(rows) >= 2):
-            raise RuntimeError("main-red keyed recovery completeness UNKNOWN")
     else:
         raise RuntimeError("main-red mint recovery unsupported by selected tracker")
     matches = [r["id"] for r in rows if marker in (r.get("description") or "").splitlines()]
     if len(matches) > 1:
         raise RuntimeError("multiple main-red items share the mint key")
+    if item and matches != [item]:
+        raise RuntimeError("main-red cached item marker UNKNOWN")
     return matches[0] if matches else None
 
 
@@ -41,7 +55,8 @@ def mint(root, ev, tracker, now, *, dry_run=False):
 
     Write intent BEFORE calling the board: a crash cannot free a daily slot or
     silently duplicate a seed. A submitting intent is recovered by its board
-    marker; an empty read cannot prove a timed-out write will never land.
+    marker where bounded recovery is available; an empty read cannot prove a
+    timed-out write will never land.
     """
     path = ledger_path(root).with_name("main-red-mints.json")
     try:
@@ -52,10 +67,11 @@ def mint(root, ev, tracker, now, *, dry_run=False):
         raise ValueError("main-red mint ledger UNKNOWN")
     key = hashlib.sha256(json.dumps([ev["repo"], ev["head"]]).encode()).hexdigest()
     existing = state.get(key)
-    if existing and existing.get("item"):
-        return existing["item"], "reused"
     if existing:
-        item = _find(tracker, key)
+        cached = existing.get("item")
+        if cached and any(k != key and row.get("item") == cached for k, row in state.items()):
+            raise RuntimeError("main-red cached item collision UNKNOWN")
+        item = _find(tracker, key, cached)
         if item:
             if not dry_run:
                 existing["item"] = item

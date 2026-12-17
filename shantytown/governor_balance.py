@@ -2,7 +2,7 @@
 
 The per-lane governor answers "is THIS lane ahead of its own trajectory". That is a
 different question from "of the lanes with room, which one should we feed", and nothing
-answered the second one. Stiwi, 2026-09-16 ~18:20Z, verbatim:
+answered the second one. The operator, 2026-09-16 ~18:20Z, verbatim:
 
     "We've used a lot of our claude limit, which is fine but letd ensure we stay
      balanced, and maybe add a balance governor in st"
@@ -10,7 +10,7 @@ answered the second one. Stiwi, 2026-09-16 ~18:20Z, verbatim:
 WHAT WAS MEASURED AT DIRECTIVE TIME, and why it is the shape of this module. base
 (claude) read seven_day 31% used at 11% elapsed — 2.74x pace. codex read 59% at 9%
 elapsed, WHICH WAS A LIE: zero codex agents had been live for hours, so the codex probe
-had not refreshed since Stiwi reset that limit. The per-lane governor held codex DOWN on
+had not refreshed since the operator reset that limit. The per-lane governor held codex DOWN on
 a stale number while claude, the genuinely exhausted lane, ran everything. So the
 balance view is not merely a nicety on top of the per-lane view; without freshness it
 would have recommended exactly the wrong lane with more confidence than before.
@@ -18,7 +18,7 @@ would have recommended exactly the wrong lane with more confidence than before.
 Hence the ordering of the rules in `balance()`: STALENESS IS CHECKED BEFORE PACE, and a
 stale lane produces REFRESH, never a preference and never a restriction. This module can
 only ever say "prefer" or "cannot say". It does not hold, cap or drain anything — the
-per-lane governor remains the only brake, per Stiwi's standing rule — so the worst a bug
+per-lane governor remains the only brake, per the operator's standing rule — so the worst a bug
 here can do is route work to the wrong lane that the per-lane governor still gates.
 
 This is deliberately PURE: it takes paces and returns a verdict. Reading usage, deciding
