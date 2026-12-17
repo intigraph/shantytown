@@ -585,13 +585,25 @@ def spawn_refusals(root) -> set[str]:
             if steps and steps[-1] in ("spawn-refused", "refused") and "spawning" in steps}
 
 
+def refusal_class(why) -> str:
+    """The refusal text with its numbers (counts, times, ids) collapsed.
+
+    The notice key binds its text: deliver_once refuses a second body under
+    the same key. Keyed on the raw text, a refusal that carries a count or a
+    time ("3/3 rounds", "retry after 06:12") would notify the lead on every
+    drain (review of #1426); keyed on the class, with the raw text in the
+    body, the second drain's body differs and the delivery is UNKNOWN."""
+    return re.sub(r"[0-9]+", "N", " ".join(str(why).split()))[:400]
+
+
 def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
     """(delivery key, text) of the one lead notice for a refused CI repair.
 
-    One notice per (PR, head, refusal text): the key is a digest because the
-    repository's '/' fails the delivery-key grammar, and the text carries no
-    time so a retried delivery binds the same receipt."""
-    why = " ".join(str(why).split())[:400]
+    One notice per (PR, head, refusal class): the key is a digest because the
+    repository's '/' fails the delivery-key grammar, and the text is built
+    from the same class and carries no time, so a retried delivery binds the
+    same receipt."""
+    why = refusal_class(why)
     digest = hashlib.sha256(json.dumps(
         [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"], why]).encode()).hexdigest()
     text = (f"{label} on {ev['item']}: the CI repair spawn was refused before any job ran "
@@ -600,17 +612,17 @@ def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
     return "spawn-refused:" + digest[:40], text
 
 
-def title_fixed_notice(ev: dict, label: str, jobs: list[int]) -> tuple[str, str]:
+def title_fixed_notice(ev: dict, label: str) -> tuple[str, str]:
     """(delivery key, text) of the one notice for a head that failed only on
     a title the PR has since fixed. One per (PR, head): a re-run of the job
-    replays the old title and fails under a new job id, so a key with job ids
-    in it would notify (or rerun) on every drain."""
+    replays the old title and fails under a new job id, so neither the key nor
+    the text (which the key binds) may carry job ids."""
     digest = hashlib.sha256(json.dumps(
         [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"]]).encode()).hexdigest()
-    text = (f"{label} on {ev['item']}: CI failed only on the PR title "
-            f"(job {', '.join(map(str, jobs))}), and the title now passes; the next "
-            "edited/synchronize event re-runs CI. Rerunning the failed job replays the "
-            "old title, so no job was rerun and no repair was recruited.")
+    text = (f"{label} on {ev['item']}: CI failed only on the PR title, and the title "
+            "now passes; the next edited/synchronize event re-runs CI. Rerunning the "
+            "failed job replays the old title, so no job was rerun and no repair was "
+            "recruited. A later run that fails outside the title step is repaired as usual.")
     return "title-fixed:" + digest[:40], text
 
 

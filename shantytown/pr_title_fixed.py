@@ -40,31 +40,56 @@ def title_only(ev: dict, info: dict, api) -> tuple[list[int], str]:
     failed steps are all metadata steps that the PR's CURRENT metadata passes.
     Anything else, including a read that cannot prove it, is ([], reason): the
     caller recruits the usual repair, as before this check existed."""
+    ids, why, _proved = _classify(ev, info, api)
+    return ids, why
+
+
+def still_title_only(ev: dict, info: dict, api) -> tuple[bool | None, str]:
+    """Whether a head settled as title-only still is, read from its latest runs.
+
+    The settlement is keyed by the failing check NAMES, not run ids, and the
+    title step runs first in the test matrix, so the tests behind it were
+    skipped. When the next edited/synchronize run fails a real test in the same
+    jobs, discovery emits the same event id; a permanent settlement left that
+    head red with no fixer, the #1419 deadlock again (review of #1426).
+    True: still title-only. False: the latest runs fail outside metadata
+    steps, or the current title fails again, so the usual repair is due.
+    None: the reads prove neither; the settlement stands until they do."""
+    ids, why, proved = _classify(ev, info, api)
+    if ids:
+        return True, ''
+    return (False if proved else None), why
+
+
+def _classify(ev: dict, info: dict, api) -> tuple[list[int], str, bool]:
+    """(ids, why not, whether the runs read PROVE it is not title-only)."""
     failing = ev.get('failing') or []
     if (ev.get('reason') != 'ci-red' or ev.get('forge', 'github') != 'github' or not failing
             or any(not str(name).startswith('check:') for name in failing)):
-        return [], 'not a check-run failure'
+        return [], 'not a check-run failure', False
     head, repo = ev['head'], ev['repo']
     checks = api(f'repos/{repo}/commits/{head}/check-runs?filter=latest&per_page=100')
     runs = checks.get('check_runs') if isinstance(checks, dict) else None
     if not isinstance(runs, list) or checks.get('total_count') != len(runs) or len(runs) > 100:
-        return [], 'latest-check coverage unproved'
+        return [], 'latest-check coverage unproved', False
     ids = []
     for name in sorted({str(n)[len('check:'):] for n in failing}):
         matches = [r for r in runs if isinstance(r, dict) and r.get('name') == name
                    and r.get('head_sha') == head and r.get('status') == 'completed']
         if len(matches) != 1 or type(matches[0].get('id')) is not int:
-            return [], f'check {name!r} is not one completed run at this head'
+            return [], f'check {name!r} is not one completed run at this head', False
         job = api(f"repos/{repo}/actions/jobs/{matches[0]['id']}")
         steps = job.get('steps') if isinstance(job, dict) else None
         if (not isinstance(steps, list) or job.get('head_sha') != head
                 or job.get('conclusion') != 'failure'):
-            return [], f'check {name!r} is not a failed Actions job at this head'
+            return [], f'check {name!r} is not a failed Actions job at this head', False
         failed = {s.get('name') for s in steps if isinstance(s, dict)
                   and s.get('conclusion') in ('failure', 'timed_out', 'cancelled')}
-        if not failed or not failed <= METADATA_STEPS.keys():
-            return [], f'check {name!r} failed outside metadata steps'
+        if not failed:
+            return [], f'check {name!r} names no failed step', False
+        if not failed <= METADATA_STEPS.keys():
+            return [], f'check {name!r} failed outside metadata steps', True
         if not all(METADATA_STEPS[step](info) for step in failed):
-            return [], f'check {name!r}: the current PR metadata still fails its rule'
+            return [], f'check {name!r}: the current PR metadata still fails its rule', True
         ids.append(matches[0]['id'])
-    return ids, ''
+    return ids, '', False

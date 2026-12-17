@@ -7261,7 +7261,11 @@ def _drain_events(a, discovery=None) -> int:
         rounds = pe.review_rounds(a.root)
         # Merge gates can turn either merge event into a review. Without its
         # history a capped review reaches spawn and retries on every drain.
-        pending_prs = [e for e in events if e["event_id"] not in done and e.get("pr")
+        # A title-fixed settlement can reopen this drain, so its PR needs its
+        # review history too, or a reopened repair would bypass the round cap.
+        pending_prs = [e for e in events if (e["event_id"] not in done or
+                                             done[e["event_id"]].get("outcome") == pe.TITLE_FIXED)
+                       and e.get("pr")
                        and e["job"] in ("review", "task", "triage", "merge", "auto-merge")
                        and not pe.is_thread(e)]
         targets = {pe.scope(e) for e in pending_prs}
@@ -7300,6 +7304,13 @@ def _drain_events(a, discovery=None) -> int:
 
         for ev in admissions():
             eid = ev["event_id"]
+            if eid in done and done[eid].get("outcome") == pe.TITLE_FIXED:
+                reopen = _drain_title_fixed_reopen(ev)
+                if reopen is None:
+                    rc = CANNOT_TELL
+                if not reopen:
+                    continue
+                del done[eid]
             if eid in done:
                 if ev["job"] != "auto-merge" or done[eid].get("outcome") != "admitted":
                     continue
@@ -8030,12 +8041,41 @@ def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
     if a.dry_run:
         print(f"  would settle {label}: {detail}")
         return True
-    key, text = pe.title_fixed_notice(ev, label, jobs)
+    key, text = pe.title_fixed_notice(ev, label)
     if not _drain_event_lead_notice(a, ev, label, key, text, "title-fixed notice"):
         print(f"  pending {label}: {detail}; notice UNKNOWN, offered again", file=sys.stderr)
         return False
     pe.settle(a.root, ev, pe.TITLE_FIXED, time.time(), detail)
     print(f"  settled {label} {pe.TITLE_FIXED}: {detail}")
+    return True
+
+
+def _drain_title_fixed_reopen(ev) -> bool | None:
+    """Whether a ci-red event settled title-fixed must be repaired after all.
+
+    The settlement is keyed by failing check names, so a later run that fails a
+    real test in the same jobs is the SAME event; settling it for good left
+    that head red with no fixer. True when the latest runs prove a failure
+    outside metadata steps (or the title fails again): the caller recruits as
+    usual. False while it is still title-only. None when the reads prove
+    neither: the settlement stands, and the drain says UNKNOWN."""
+    from . import pr_title_fixed
+    label = f"{ev['job']} {ev['repo']}#{ev['pr']}@{ev['head'][:12]}"
+    api = _lifecycle_api(ev)
+    try:
+        info = api(f"repos/{ev['repo']}/pulls/{ev['pr']}")
+        if not isinstance(info, dict):
+            raise ValueError("PR read is not an object")
+        still, why = pr_title_fixed.still_title_only(ev, info, api)
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+        still, why = None, f"{type(error).__name__}: {str(error)[:160]}"
+    if still is None:
+        print(f"  note: {label} title-fixed recheck UNKNOWN ({why}); settlement stands",
+              file=sys.stderr)
+        return None
+    if still:
+        return False
+    print(f"  reopened {label}: title-fixed no longer holds ({why}); repairing as usual")
     return True
 
 

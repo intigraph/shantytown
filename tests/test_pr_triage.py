@@ -868,11 +868,61 @@ def test_a_title_only_failure_with_a_fixed_title_settles_with_one_notice_and_no_
         assert inbox.sent == {} and len(launched) == 1 and pe.TITLE_FIXED not in outcomes
 
 
+def test_a_real_failure_after_a_title_fixed_settlement_recruits_one_triage(
+        store, tmp_path, monkeypatch, capsys):
+    """The settlement is keyed by failing check names, and the title step runs
+    first, so the tests behind it never ran. The edited/synchronize run then
+    fails a real test in the same job: the same event id. Settled for good,
+    that head stayed red with no fixer; it must reopen and recruit once."""
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(title="fix(ranking): exclude closed leaves")
+    job, steps = [41], list(TITLE_FAIL)
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=steps, job=job))
+    inbox = _Inbox()
+    monkeypatch.setattr(cli, "_inbox", lambda a, default=None: inbox)
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert launched == [] and len(inbox.sent) == 1
+    job[0] = 4242
+    steps[:] = [("Conventional squash title", "success"), ("Test", "failure")]
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1 and "reopened triage o/n#7" in capsys.readouterr().out
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == 1 and len(inbox.sent) == 1
+
+
+def test_an_unreadable_title_fixed_recheck_keeps_the_settlement(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(title="fix(ranking): exclude closed leaves")
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=TITLE_FAIL))
+    monkeypatch.setattr(cli, "_inbox", lambda a, default=None: _Inbox())
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure"))  # the job read now fails
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert launched == []
+
+
+@pytest.mark.parametrize("second,same", [
+    ("review cap reached (4/4 rounds); retry after 06:12", True),
+    ("governor hold: weekly budget", False),
+])
+def test_a_refusal_notice_is_keyed_by_refusal_class(second, same):
+    ev = _ev(job="triage", reason="ci-red")
+    first = pe.refusal_notice(ev, "o/n#7", "review cap reached (3/3 rounds); retry after 05:47")
+    # deliver_once binds the body to the key: equal keys need equal bodies.
+    assert (first == pe.refusal_notice(ev, "o/n#7", second)) is same
+    assert (first[0] == pe.refusal_notice(ev, "o/n#7", second)[0]) is same
+
+
 def test_a_title_fixed_notice_is_keyed_by_pr_and_head_only():
     ev = _ev(job="triage", reason="ci-red")
-    assert pe.title_fixed_notice(ev, "o/n#7", [41])[0] == pe.title_fixed_notice(ev, "o/n#7", [4242])[0]
-    assert pe.title_fixed_notice(ev, "o/n#7", [41])[0] != pe.title_fixed_notice(
-        dict(ev, head=NEWER), "o/n#7", [41])[0]
+    assert pe.title_fixed_notice(ev, "o/n#7") != pe.title_fixed_notice(dict(ev, head=NEWER), "o/n#7")
+    assert "41" not in pe.title_fixed_notice(ev, "o/n#7")[1]
 
 
 def test_an_undelivered_title_fixed_notice_stays_pending(store, tmp_path, monkeypatch):
