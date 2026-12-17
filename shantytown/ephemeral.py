@@ -317,17 +317,31 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None, strict=False) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
     files that can match are opened; hot records are always all returned."""
     out = []
-    for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
+    directory = ledger_dir(root)
+    if strict:
+        # glob can silently turn a permission failure into an empty ledger.
         try:
-            out.append(json.loads(p.read_text()))
+            paths = sorted(p for p in directory.iterdir() if p.match(f"{PREFIX}*.json"))
+        except FileNotFoundError:
+            paths = []
+    else:
+        paths = sorted(directory.glob(f"{PREFIX}*.json"))
+    for p in paths:
+        try:
+            record = json.loads(p.read_text())
+            if strict and record.get("state") not in (LAUNCHING, LIVE, ENDING, DONE):
+                raise ValueError("unknown job state")
+            out.append(record)
         except (OSError, ValueError):
+            if strict:
+                raise
             continue
     if include_archive:
         from .ephemeral_archive import archived_records
@@ -347,9 +361,9 @@ def review_history(root, items, targets):
     return pe.change_requests(records(root, include_archive=True, where=relevant))
 
 
-def live(root) -> list[dict]:
+def live(root, *, strict=False) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
-    return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+    return [r for r in records(root, strict=strict) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
 def unreserve(root, name: str) -> bool:

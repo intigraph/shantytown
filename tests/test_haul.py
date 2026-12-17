@@ -849,3 +849,63 @@ def test_legacy_or_unreadable_marker_revision_allows_resume(tmp_path, old_revisi
     marker.write_text(json.dumps(dict(anchor="test-1", revision=old_revision,
                                       at=1000, prompts=10)))
     assert stop_event._allow_haul_resume(tmp_path, "billy", "test-1", now=1001, revision=1)
+
+
+def test_live_job_holds_stop_until_teardown(tmp_path, monkeypatch, capsys):
+    from shantytown import ephemeral, feed_check
+    item = dict(id="work", assignee="billy", status="in_progress")
+    job = dict(name="eph-task-123456", item="work", job="task", state="live")
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    common = dict(reg=_Reg([codex]), in_progress=[item])
+    ephemeral.write(tmp_path, job)
+    assert ephemeral.task_holders(tmp_path, "work")
+    messages = []
+    assert feed_check.hauls([], [item], root=tmp_path, log=messages.append) == {}
+    assert any("work" in m and "live job" in m for m in messages)
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    ephemeral.write(tmp_path, dict(job, state="done"))
+    assert "work" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
+
+
+def test_unreadable_job_cannot_look_idle(tmp_path, capsys):
+    from shantytown import ephemeral, feed_check
+    ephemeral.ledger_dir(tmp_path).mkdir()
+    (ephemeral.ledger_dir(tmp_path) / "eph-task-123456.json").write_text("{")
+    assert feed_check.hauls(READY, root=tmp_path) == {}
+    message = capsys.readouterr().err
+    assert "UNKNOWN" in message and READY[0]["id"] in message
+
+
+def test_ci_event_resumes_once_then_backs_off(tmp_path, monkeypatch, capsys):
+    from shantytown import quiet_waits, deferrals
+    from test_resume_forge_events import fake_ci
+    codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
+    item = dict(id="work", assignee="billy", status="in_progress", revision=1,
+                notes="resume_when: ci-terminal:github/example/project@" + "a" * 40)
+    common = dict(reg=_Reg([codex]), in_progress=[item])
+    reader = fake_ci(run_status="queued", conclusion=None)
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda rows, now, root:
+        deferrals.evaluate(rows, now, root=root, forge_reader=reader))
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+    reader = fake_ci(run_status="completed", conclusion="failure")
+    assert "HAUL RESUME" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
+    assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
+
+
+def test_ready_ci_wait_skips_to_sibling_and_expires(tmp_path, monkeypatch, capsys):
+    from shantytown import quiet_waits, feed_check
+    item = dict(id="waiting", assignee="billy", status="open",
+                notes="resume_when: ci-terminal:github/example/project@" + "a" * 40,
+                defer_until="2099-01-01T00:00:00Z")
+    monkeypatch.setattr(quiet_waits, "evaluate", lambda *a, **kw: [])
+    claims = []
+    _haul_at(monkeypatch, capsys, tmp_path, ready=[item, *READY], claims=claims)
+    assert claims == [READY[0]["id"]]
+    def failed(*args, **kwargs):
+        raise OSError
+    monkeypatch.setattr(quiet_waits, "evaluate", failed)
+    assert feed_check.hauls([item], root=tmp_path) == {}
+    message = capsys.readouterr().err
+    assert "waiting" in message and "UNKNOWN" in message
+    item["defer_until"] = "2000-01-01T00:00:00Z"
+    assert feed_check.hauls([item], root=tmp_path) == {"billy": ["waiting"]}

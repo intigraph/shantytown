@@ -440,7 +440,27 @@ def dispatchable(free: set, ready_beads) -> list[tuple[str, str]]:
     return out
 
 
-def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
+def haul_candidates(rows, *, root, log):
+    """Read the hot ledger once per batch, before spending any forge reads."""
+    from . import ephemeral, quiet_waits
+    if not rows:
+        return []
+    if root is not None:
+        try:
+            jobs = {job["item"]: job["name"] for job in ephemeral.live(root, strict=True)
+                    if job.get("item")}
+        except Exception as exc:
+            for row in rows:
+                log(f"haul: {row.get('id')} live job UNKNOWN ({type(exc).__name__})")
+            return []
+        for row in rows:
+            if row.get("id") in jobs:
+                log(f"haul: {row['id']} held by live job {jobs[row['id']]}")
+        rows = [row for row in rows if row.get("id") not in jobs]
+    return quiet_waits.ready(rows, root=root, log=log)
+
+
+def hauls(ready_beads, in_progress_beads=(), *, root=None, log=None) -> dict[str, list[str]]:
     """worker name -> the READY beads already assigned to them: each worker's
     own queue (the HAUL, in tracker-native terms — aegis-wjgt).
 
@@ -470,7 +490,12 @@ def hauls(ready_beads, in_progress_beads=()) -> dict[str, list[str]]:
     someone owns it would hide that; the fix is resetting the status to `open`.
     """
     out: dict[str, list[str]] = {}
-    for b in list(in_progress_beads) + list(ready_beads):
+    rows = list(in_progress_beads) + list(ready_beads)
+    # Occupancy-only callers have no deployment root and need no event I/O.
+    if root is not None:
+        rows = haul_candidates([b for b in rows if b.get("assignee")], root=root,
+                               log=log or (lambda msg: print(msg, file=sys.stderr)))
+    for b in rows:
         assignee = b.get("assignee")
         # A message is not a queue; NEITHER is a decision-gated bead. A worker
         # whose only ready item is a decision-needed bead has NO real queue, so
