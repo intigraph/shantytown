@@ -55,6 +55,40 @@ def test_duplicate_and_capped_receipts_refuse_and_absent_remains_read_only():
     assert inbox([]).find_delivery_receipt('worker', '[overdue:fixture]', 'msg-1') is None
 
 
+class PointTracker(Tracker):
+    def __init__(self, value):
+        super().__init__([])
+        self.value, self.points = value, []
+
+    def message_receipt(self, ident):
+        self.points.append(ident)
+        return Answer.complete_read(self.value, how='exact receipt fixture')
+
+
+def point_inbox(value):
+    legacy = SimpleNamespace(find_delivery_receipt=lambda *args: None,
+                             find_delivery=lambda *args: None)
+    return MessageGraphInbox(legacy, PointTracker(value))
+
+
+def test_known_receipt_uses_the_point_read_and_never_lists_the_history():
+    # Listing every window of a long-lived recipient ran past the read deadline
+    # on each tend pass; a known receipt ID needs only its own message.
+    box = point_inbox(row())
+    result = box.find_delivery_receipt('worker', '[overdue:fixture]', 'msg-1')
+    assert (result.id, result.to, result.read) == ('msg-1', 'worker', False)
+    assert box._tracker.points == ['msg-1'] and box._tracker.calls == []
+    assert point_inbox(None).find_delivery_receipt('worker', '[overdue:fixture]', 'msg-1') is None
+
+
+@pytest.mark.parametrize('change', [{'to': 'other'}, {'text': 'other marker'}])
+def test_point_read_still_refuses_a_wrong_recipient_or_marker(change):
+    value = row()
+    value.update(change)
+    with pytest.raises(RuntimeError):
+        point_inbox(value).find_delivery_receipt('worker', '[overdue:fixture]', 'msg-1')
+
+
 def test_legacy_exact_receipt_stays_on_existing_reader():
     calls = []
     box = inbox([])

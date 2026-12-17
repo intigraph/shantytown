@@ -1,6 +1,6 @@
 """The ONE vocabulary for context-high handoff, and the only place it is worded.
 
-Why this module exists (aegis-x6yoq, Stiwi 2026-08-29 direct):
+Why this module exists (aegis-x6yoq, the operator 2026-08-29 direct):
 
     "the crew is still having trouble understanding how to switchover and handoff
      when st fleet tend mentions the context is high, lets make that more obvious, maybe
@@ -21,7 +21,7 @@ So the fix is not better wording in six places. It is ONE wording in one place:
   * every context-high remedy names `st agent cycle --self`, and no message anywhere
     instructs `/clear`;
   * the texts are POINTERS, not essays. These fire on a timer, into every pane,
-    for the life of the fleet. Stiwi's second ask was to cut them: "can we shorten
+    for the life of the fleet. The operator's second ask was to cut them: "can we shorten
     this ticket in file warning text its hilariously long and fires all the time."
     A message re-pushed every few minutes is read once and skipped forever after,
     which means a long one does not merely waste space — it trains agents to skip
@@ -127,7 +127,7 @@ def coordinator_self_handoff(depth_k: float | int, threshold_k: float | int) -> 
     Every surface above tells a WORKER what to do. Nothing told the coordinator,
     and the coordinator is the one agent whose stop hook is a block payload it
     reads every turn — so it enforced the handoff rule on the fleet while having
-    no channel that applied it to itself. Stiwi's directive is explicit that it
+    no channel that applied it to itself. The operator's directive is explicit that it
     covers "all st agents"; a root exempted by omission is the loudest possible
     counter-example to the rule it is delivering.
 

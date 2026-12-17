@@ -1,0 +1,15 @@
+groups:
+  - name: ephemeral-pool
+    rules:
+      - alert: EphemeralPoolBelowTarget
+        expr: |
+          (st_eph_pool_live < st_eph_pool_target - 2)
+          and (st_eph_pool_enabled == 1)
+          and (st_eph_pool_ready_candidates > 0)
+          and (time() - st_eph_pool_ready_timestamp_seconds <= 3600)
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: Ephemeral pool more than two jobs below target with ready work
+          description: Check queued tickets, harness admission and the last recruitment outcome.

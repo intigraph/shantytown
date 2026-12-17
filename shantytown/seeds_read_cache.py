@@ -132,7 +132,23 @@ def _generation(directory: Path, name=_GENERATION) -> int:
     return value
 
 
-def invalidate_stale(*, message_only=False) -> None:
+def _agent_generation_name(agent: str) -> str:
+    return "agent-generation-" + hashlib.sha256(agent.encode()).hexdigest()[:16]
+
+
+def agent_generation(agent: str) -> int | None:
+    """This agent's own board-write generation, or None when it cannot be read.
+
+    The host-wide generation changes for other agents' writes too. Track
+    this agent's potentially hook-changing writes separately so unrelated
+    activity does not force another plate read."""
+    try:
+        return _generation(_directory(), _agent_generation_name(agent))
+    except (*_CACHE_ERRORS, ValueError):
+        return None
+
+
+def invalidate_stale(*, message_only=False, hook_change=True) -> None:
     """Invalidate stale reads; message-only writes preserve board owner displays.
 
     Bumps the affected bounded-staleness generations and drops shared watermark
@@ -165,6 +181,9 @@ def invalidate_stale(*, message_only=False) -> None:
         # successful window mutation may preserve a bounded owner display;
         # every ordinary/uncertain write still invalidates both generations.
         names = (_GENERATION,) if message_only else (_GENERATION, _OWNER_GENERATION)
+        agent = os.environ.get("SHANTY_AGENT")
+        if agent and not message_only and hook_change:
+            names += (_agent_generation_name(agent),)
         for name in names:
             fd, temporary = tempfile.mkstemp(prefix="incoming-", dir=directory)
             try:
@@ -439,7 +458,9 @@ def repair_entities(change):
     scope = _PROJECTION.get()
     budget = scope["budget"]
     if budget["remaining"] <= 0:
-        raise ValueError("owner projection retry budget reached")
+        # A consistency outcome: the store kept changing under this read. Never
+        # a store refusal shared with other readers (aegis-a5pr).
+        raise RepairBudgetExhausted("owner projection retry budget reached")
     projection_timeout(1)
     budget["remaining"] -= 1
     # Unchanged entities have been certified through this target. A repair
@@ -467,6 +488,11 @@ def direct_reads():
 
 class WatermarkMoved(ValueError):
     """A changed observation; owner membership changes require full restart."""
+
+
+class RepairBudgetExhausted(WatermarkMoved):
+    """Entity repairs used the projection's recovery tokens while the store kept
+    changing: report the read as moved, never as a store refusal."""
 
 
 class ProjectionInvalidated(WatermarkMoved):
@@ -583,28 +609,30 @@ def _watermark(server: str, timeout: int, opener) -> tuple[str, int]:
 
 
 def _watermark_live(server: str, timeout: int, opener) -> tuple[str, int]:
+    scope = _PROJECTION.get()
+    budget = scope.get("budget") if scope is not None else None
     while True:
+        available = projection_timeout(timeout)
+        # A busy server can still finish the original read while a retry
+        # queues behind it. Pool two timeout slots only when a final attempt
+        # would remain. A normal fast success must leave repair tokens intact.
+        pooled = budget is not None and budget["remaining"] >= 2 and available >= 4
         try:
-            return _watermark_once(server, projection_timeout(timeout), opener)
+            return _watermark_once(server, available, opener, cap=4 if pooled else 2)
         except (TimeoutError, URLError) as error:
             timed_out = isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError)
-            scope = _PROJECTION.get()
-            budget = scope.get("budget") if scope is not None else None
             if not timed_out or budget is None or budget["remaining"] <= 0:
                 raise
-            # The request cap remains min(timeout, 2). Recovery consumes the
-            # same tokens as a full restart or entity repair; no inner retry
-            # loop can multiply the projection's admission/time budget.
-            budget["remaining"] -= 1
+            budget["remaining"] -= 2 if pooled else 1
             if not projection_pause(budget):
                 raise
 
 
-def _watermark_once(server: str, timeout: int, opener) -> tuple[str, int]:
+def _watermark_once(server: str, timeout: float, opener, *, cap=2) -> tuple[str, int]:
     headers = {"X-Quipu-Client": "seeds", **read_headers()}
     headers["X-Quipu-Operation"] = "cache-watermark"
     request = Request(server.rstrip("/") + "/watermark", headers=headers)
-    with open_read(server, request, timeout=min(timeout, 2), opener=opener) as response:
+    with open_read(server, request, timeout=min(timeout, cap), opener=opener) as response:
         if response.status != 200:
             raise ValueError("watermark unavailable")
         body = response.read(4097)

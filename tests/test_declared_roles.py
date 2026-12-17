@@ -1,4 +1,4 @@
-"""A DECLARED role outranks the shape (aegis-nyce0l, Stiwi P1).
+"""A DECLARED role outranks the shape (aegis-nyce0l, the operator P1).
 
 `derive_agents` computed the single `Agent.role` from the shape of `reports_to`
 alone, so a role could only ever be one of three — administrator, lead, worker —

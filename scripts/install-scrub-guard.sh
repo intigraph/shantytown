@@ -254,7 +254,7 @@ emit_metrics() {
   # TWO PUBLISH PATHS, AND THE SECOND ONE IS NOT OPTIONAL (sattler, 2026-09-05).
   # The first version gated on `[ -w "$dir" ]` alone. On this host the textfile
   # directory is root-owned and NOT writable while the .prom file inside it is
-  # braino-owned and IS — the established shape, because collectors render to
+  # owned by the operator account and IS — the established shape, because collectors render to
   # /tmp and a `sudo mv` in the crontab does the one privileged step. So a
   # direct run against the real path found the DIRECTORY unwritable, printed
   # "not writable — coverage not published", and skipped a file it could have
@@ -522,7 +522,7 @@ if [ "${1:-}" = "--selftest" ]; then
 
   # ── PUBLISHING INTO A ROOT-OWNED DIRECTORY (sattler, 2026-09-05) ──────────
   # The real textfile directory is root-owned and NOT writable; the .prom file
-  # inside it is braino-owned and IS. The first gate tested the directory only,
+  # inside it is owned by the operator account and IS. The first gate tested the directory only,
   # so a direct run printed "not writable — coverage not published" over a file
   # it could have written, and every metric assertion above still PASSED —
   # because they all run against a tmp dir the selftest itself created writable.
@@ -709,7 +709,7 @@ fi
 #     --check --root ~/workspace   public armed:  0   unarmed: 13   EXIT 1
 #
 # 16-for-16 was a true number and a green report that was structurally blind to a
-# whole tree. ~/workspace/gastown is a PUBLIC scbrown repo and had no pre-push
+# whole tree. ~/workspace/gastown is a PUBLIC repo and had no pre-push
 # hook at all; a push went to it that day with no scrub guard in the path.
 #
 # A default you must remember to override is the thing that failed here, so the

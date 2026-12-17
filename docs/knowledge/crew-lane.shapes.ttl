@@ -16,42 +16,21 @@ a:minCapacityShare a rdf:Property ; rdfs:domain a:CrewLane .
 a:laneExecutor a rdf:Property ; rdfs:domain a:CrewLane .
 a:unattendedAfterHours a rdf:Property ; rdfs:domain a:CrewLane .
 
-# Validate the complete post-write lane graph. Candidate-only validation cannot
-# enforce cross-lane invariants. Persist in the pinned server shape set.
+# Core-only: Quipu refuses SHACL-SPARQL at registry load. Selector uniqueness
+# holds by identity (the lane IRI is minted from its selector) and the share cap
+# is enforced by the one serialized writer, shantytown.crew_lanes.write, over the
+# whole prospective lane set. Consumers re-check both (crew_lanes.read_lanes).
 a:CrewLaneShape a sh:NodeShape ;
+    rdfs:comment "Core-only. Write lanes only through shantytown.crew_lanes.write, which validates the whole prospective lane set (unique selectors by identity, minimum capacity shares summing to at most one). Consumers re-check both and treat a violation as UNKNOWN." ;
     sh:targetClass a:CrewLane ;
     sh:nodeKind sh:IRI ;
+    sh:pattern "^http://aegis\\.gastown\\.local/ontology/crew-lane-[a-z0-9][a-z0-9-]*$" ;
     sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ; ] ;
     sh:property [ sh:path a:laneLead ; sh:class a:CrewMember ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] ;
-    sh:property [ sh:path a:laneSelectorLabel ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^lane:.+$" ; ] ;
+    sh:property [ sh:path a:laneSelectorLabel ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^lane:[a-z0-9][a-z0-9-]*$" ; ] ;
     sh:property [ sh:path a:laneEpic ; sh:class a:WorkItem ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] ;
     sh:property [ sh:path a:priorityBand ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "milestone" "normal" "never-starved" ) ; ] ;
     sh:property [ sh:path a:minCapacityShare ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:decimal ; sh:minInclusive 0 ; sh:maxInclusive 1 ; ] ;
-    sh:property [ sh:path a:laneExecutor ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "ephemeral-codex" "crew" ) ; sh:defaultValue "ephemeral-codex" ; ] ;
-    sh:property [ sh:path a:unattendedAfterHours ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ; sh:minInclusive 1 ; sh:defaultValue 8 ; ] ;
-    sh:property [ sh:path prov:wasDerivedFrom ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] ;
-    sh:sparql [
-        sh:message "Lane selector labels must be unique across crew lanes." ;
-        sh:select """
-PREFIX a: <http://aegis.gastown.local/ontology/>
-SELECT $this WHERE {
-  $this a:laneSelectorLabel ?label .
-  ?other a a:CrewLane ; a:laneSelectorLabel ?label .
-  FILTER (?other != $this)
-}
-""" ;
-    ] ;
-    sh:sparql [
-        sh:message "The sum of crew lane minimum capacity shares must not exceed one." ;
-        sh:select """
-PREFIX a: <http://aegis.gastown.local/ontology/>
-SELECT $this WHERE {
-  { SELECT $this (SUM(?share) AS ?total) WHERE {
-      $this a a:CrewLane .
-      ?lane a a:CrewLane ; a:minCapacityShare ?share .
-      FILTER (DATATYPE(?share) = <http://www.w3.org/2001/XMLSchema#decimal>)
-  } GROUP BY $this }
-  FILTER (?total > 1)
-}
-""" ;
-    ] .
+    sh:property [ sh:path a:laneExecutor ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "ephemeral-codex" "crew" ) ; ] ;
+    sh:property [ sh:path a:unattendedAfterHours ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ; sh:minInclusive 1 ; ] ;
+    sh:property [ sh:path prov:wasDerivedFrom ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ; ] .

@@ -30,6 +30,7 @@ def test_ending_posts_one_bounded_pointer_and_preserves_full_result(tmp_path):
     assert len(created) == len(comments) == 1
     assert created[0][0] == rec['item']
     assert 'full report ' * 200 in created[0][1]
+    assert 'Publication: ' + json.dumps(rec['publication'], sort_keys=True) in created[0][1]
     assert 'Exit observation: exited' in created[0][1]
     assert comments[0][0] == rec['item']
     assert len(comments[0][1]) <= 600
@@ -108,6 +109,10 @@ def test_finish_links_closed_child_without_adding_open_work(tmp_path, monkeypatc
     child = tracker.get(child_id)
     assert child.description == eph.report_text(saved)
     assert child.status == 'closed' and child.close_reason
+    from shantytown import event_cleanup
+    monkeypatch.setattr(event_cleanup, 'cleanup', lambda *a, **kw: [dict(bytes=1, path='tree')])
+    receipt = eph._reap(tmp_path, saved, 'sweep', git=None, busy=None, now=NOW)
+    assert receipt['item'] == child_id
     assert json.loads(tracker._path(child_id).read_text())['parent'] == parent.id
     assert [p.stem for p in tracker.root.glob('*.json')
             if tracker.get(p.stem).status == 'open'] == [parent.id]
@@ -141,7 +146,8 @@ def test_seeds_creates_closed_in_one_write_and_checks_readback(monkeypatch, stat
     [args] = writes
     assert args[0] == 'create'
     assert {'--parent=work-1', '--description=full result', '--status=closed'} <= set(args)
-    assert any(arg.startswith('--close-reason=') and arg.split('=', 1)[1] for arg in args)
+    assert '--reason=Completed run evidence' in args
+    assert not any(arg.startswith('--close-reason') for arg in args)
 
 
 def test_unsupported_tracker_refused_before_child_creation(monkeypatch):
@@ -149,3 +155,180 @@ def test_unsupported_tracker_refused_before_child_creation(monkeypatch):
     monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
     with pytest.raises(RuntimeError, match='cannot create closed evidence children'):
         cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'example'}, 'result')
+
+
+@pytest.mark.parametrize('repo_size, oversized', [(105, False), (200, False), (200, True)])
+def test_fallback_event_preserves_pointer_or_reports_unknown_and_tears_down(tmp_path, repo_size, oversized):
+    rec = _rec(tmp_path, spawned_by='worker', publication={
+        'repo': 'org/' + 'r' * repo_size, 'pr': 42, 'head': 'a' * 40})
+    child = 'run-' + 'x' * (600 if oversized else 365)
+    events, comments, ended = [], [], []
+    _, problems = eph.finish(
+        tmp_path, rec['name'], 'done', 'complete', 'report',
+        persist_event=lambda **kw: events.append(kw),
+        comment=lambda item, body: comments.append(body),
+        create_evidence=lambda record, body: child,
+        schedule_teardown=ended.append, now=NOW)
+    assert ended == [rec['name']]
+    [event] = events
+    assert event['rose'] and len(event['detail']) <= 600
+    if oversized:
+        assert problems and not comments
+        assert 'UNKNOWN' in event['detail']
+    else:
+        assert not problems
+        assert len(comments) == 1 and event['detail'].endswith(comments[0])
+        assert '#42' in comments[0] and 'a' * 40 in comments[0]
+        assert comments[0].endswith(f'Evidence: {child}.')
+
+
+def test_evidence_write_outlives_the_generic_read_bound(monkeypatch):
+    """Two review publications failed when one loaded sd create outran the
+    tracker's generic 30 s bound; the evidence write runs under its own."""
+    from shantytown.job_evidence import EVIDENCE_WRITE_TIMEOUT_S
+    from shantytown.sd import SdTracker
+    tracker = SdTracker(timeout=30)
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    bounds = []
+
+    def submit(*args):
+        bounds.append(tracker.timeout)
+        return SimpleNamespace(returncode=0, stdout='{"id":"work-1.1"}')
+
+    monkeypatch.setattr(tracker, '_bd', submit)
+    monkeypatch.setattr(tracker, 'get', lambda key: (bounds.append(tracker.timeout), SimpleNamespace(
+        id=key, status='closed', description='full result'))[1])
+    assert cli._spawn_result_evidence(None)({'item': 'work-1', 'name': 'x'}, 'full result') == 'work-1.1'
+    # read, create, read: only the write is widened, and it stays under the
+    # 120 s harness tool-call limit the whole report command runs inside.
+    assert bounds == [30, EVIDENCE_WRITE_TIMEOUT_S, 30]
+    assert 34 < EVIDENCE_WRITE_TIMEOUT_S <= 60
+
+
+def test_timed_out_evidence_write_names_its_cause_without_the_command(tmp_path):
+    import subprocess
+    rec = _rec(tmp_path)
+    calls = []
+
+    def create(record, body):
+        calls.append(body)
+        raise subprocess.TimeoutExpired(['sd', 'create', '--description=' + body], 60)
+
+    for _ in range(2):
+        saved, problems = eph.finish(
+            tmp_path, rec['name'], 'done', 'secret-ish full body', 'report',
+            persist_event=lambda **kw: None, comment=lambda *a: pytest.fail('no comment'),
+            create_evidence=create, schedule_teardown=lambda name: None, now=NOW)
+        assert any('report evidence UNKNOWN (TimeoutExpired after 60 s)' in p for p in problems)
+    assert len(calls) == 1
+    receipt = eph.read(tmp_path, rec['name'])['report_evidence']
+    assert receipt == {'kind': 'child', 'state': 'unknown', 'error': 'TimeoutExpired after 60 s'}
+    assert 'secret-ish' not in json.dumps(receipt) and not any('secret-ish' in p for p in problems)
+
+
+@pytest.mark.parametrize('cause, never_ran', [
+    ('launch refused', True), ('launch failed', True), ('report', False),
+])
+def test_summary_says_plainly_when_the_job_never_ran(tmp_path, cause, never_ran):
+    rec = _rec(tmp_path)
+    comments = []
+    _, problems = eph.finish(
+        tmp_path, rec['name'], 'failed', 'account admission busy', cause,
+        persist_event=lambda **kw: None,
+        comment=lambda item, body: comments.append(body),
+        create_evidence=lambda record, body: 'run-9',
+        schedule_teardown=lambda name: None, now=NOW)
+    assert problems == []
+    [body] = comments
+    assert body.startswith('Ephemeral ') and body.endswith('Evidence: run-9.')
+    assert ('the job never ran; result recorded by the st controller' in body) is never_ran
+    if never_ran:
+        assert f'{cause.capitalize()} before start' in body
+
+
+def _sd_writes(monkeypatch):
+    """An SdTracker whose store calls record the actor each write declared."""
+    from shantytown.sd import SdTracker
+    from shantytown import work_item
+    tracker = SdTracker()
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
+    monkeypatch.setattr(work_item, 'comment_verified', lambda *a: True)
+    monkeypatch.setattr(tracker, 'get', lambda key: SimpleNamespace(
+        id=key, status='closed', description='full result'))
+    seen = []
+
+    def store(*args, **kwargs):
+        seen.append((args[0], getattr(tracker, 'declared_actor', None)))
+        return SimpleNamespace(returncode=0, stdout='{"id":"work-1.1"}', stderr='')
+
+    # `_bd` is the store seam (see BeadsTracker._bd_for); _bd_in reads the
+    # declaration, so recording it at the seam is what the store would get.
+    monkeypatch.setattr(tracker, '_bd', store)
+    return tracker, seen
+
+
+def test_controller_recorded_result_writes_carry_the_job_actor(monkeypatch):
+    tracker, seen = _sd_writes(monkeypatch)
+    rec = {'item': 'work-1', 'name': 'eph-task-example'}
+    assert cli._spawn_result_evidence(None)(rec, 'full result') == 'work-1.1'
+    cli._spawn_item_comment(None, actor=rec['name'])('work-1', 'Ephemeral task: FAILED.')
+    assert [verb for verb, actor in seen] == ['create', 'comments']
+    assert all(actor == 'eph-task-example' for verb, actor in seen)
+    # The declaration is scoped to the job's own writes; nothing leaks after.
+    assert getattr(tracker, 'declared_actor', None) is None
+
+
+def test_an_item_comment_without_a_job_keeps_the_process_actor(monkeypatch):
+    tracker, seen = _sd_writes(monkeypatch)
+    cli._spawn_item_comment(None)('work-1', 'queue ticket expired')
+    assert seen == [('comments', None)]
+
+
+@pytest.mark.parametrize('cause', ['report', 'died', 'launch refused'])
+def test_every_ending_writes_the_result_under_the_job_not_the_controller(
+        tmp_path, monkeypatch, cause):
+    # A summary was once authored by the lead whose process ended the job:
+    # every ending, whoever's process runs it, must name the job on its writes.
+    tracker, seen = _sd_writes(monkeypatch)
+    monkeypatch.setenv('SHANTY_AGENT', 'lead-process')
+    rec = _rec(tmp_path)
+    legs = {}
+
+    def finish(root, name, verdict, summary, cause, **kw):
+        legs.update(kw)
+        return eph.read(root, name), []
+
+    monkeypatch.setattr(eph, 'finish', finish)
+    monkeypatch.setattr(cli, '_panes', lambda a: None)
+    monkeypatch.setattr(cli, '_spawn_result_route', lambda *a: (None, None, None))
+    monkeypatch.setattr(cli, '_spawn_lane_release', lambda *a: '')
+    monkeypatch.setattr(cli, '_spawn_release_assignee', lambda *a: '')
+    cli._spawn_end(SimpleNamespace(root=tmp_path), rec['name'], 'done', 'result', cause,
+                   detached=True, drain=False)
+    legs['create_evidence'](rec, 'full result')
+    legs['comment'](rec['item'], 'Ephemeral task: DONE.')
+    assert [verb for verb, _ in seen] == ['create', 'comments']
+    assert all(actor == rec['name'] for _, actor in seen)
+    assert getattr(tracker, 'declared_actor', None) is None
+
+@pytest.mark.parametrize('suffix', ['', '\nINJECTED', 'INJECTED' * 100, '\x1bINJECTED'])
+def test_missing_evidence_still_warns_of_authorship_failure(tmp_path, suffix):
+    rec = _rec(tmp_path, job='task', repo='example/project', pr=7)
+    rec['publication'] = {'repo': rec['repo'], 'pr': 7, 'head': 'a' * 40,
+                          'authorship': 'NOT recorded: missing node_id' + suffix}
+    eph.write(tmp_path, rec)
+    events = []
+
+    def unavailable(*args):
+        raise TimeoutError('no acknowledgement')
+
+    saved, _ = eph.finish(tmp_path, rec['name'], 'done', 'complete', 'report',
+                          persist_event=lambda **event: events.append(event),
+                          comment=unavailable, create_evidence=unavailable,
+                          schedule_teardown=lambda name: None, now=NOW)
+    reason = 'invalid receipt diagnostic' if suffix else 'missing node_id'
+    assert f'authorship NOT recorded: {reason}; auto-merge will refuse' in saved['result']['summary']
+    assert 'INJECTED' not in saved['result']['summary']
+    assert 'INJECTED' not in events[0]['detail']
+    assert 'auto-merge will refuse' in events[0]['detail']
+    assert 'evidence UNKNOWN' in events[0]['detail']

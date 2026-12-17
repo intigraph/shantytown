@@ -167,11 +167,11 @@ pass duration or the duration of runtime startup and notification sweeps.
 
 ## Gaming hold
 
-`st fleet hold gaming` sets a persistent local manual hold; `st fleet hold gaming --clear`
-clears that override without overriding a detected game. The hold refuses new
-launches, replacement cycles, dispatch and tend respawns. Existing sessions stay
-running; the coordinator gets a deduplicated recommendation to keep leads only
-and defer heavy local work. Clearing the hold resumes normal budget policy.
+`st fleet hold gaming --set` sets a persistent manual hold. By default, manual
+and detected gaming holds defer heavy local builds while launches, dispatch
+and respawns continue. Set `effect = "full"` on the Steam detector to pause
+those operations too. `st fleet hold gaming --clear` removes the manual hold
+without overriding a detected game.
 
 Automatic detection is opt-in: `st fleet hold gaming --enable-detection`, then schedule
 `st fleet hold gaming --probe` every minute using the deployment's normal scheduler.
@@ -195,7 +195,7 @@ long as it runs, and one appearing after the ceiling expires re-arms the hold. A
 than three minutes is UNKNOWN and does not enforce an automatic hold; a manual
 hold remains effective. `--disable-detection` does not clear a manual override.
 
-Every launch surface — `st agent new`, `st fleet start`, `st attach`, `st agent cycle` and the
+For full holds, every launch surface — `st agent new`, `st fleet start`, `st attach`, `st agent cycle` and the
 `st agent harness --now` relaunch — takes `--despite-hold`, which overrides the hold
 for that one command and says so on stderr. The hold stays in force for
 everything else. Refusals print the flag with the operator's own command line
@@ -208,7 +208,13 @@ an agent cannot decide the game is over.
 
 `st fleet hold gaming --status` is a read-only gate for local build/reindex wrappers:
 exit 1 means defer, 0 means clear/off, and 2 means unknown. Never interpret 2 as
-proof of absence. `--probe --metrics <path.prom>` writes an atomic textfile for
+proof of absence. Two narrower reads share those exit codes.
+`--builds-status` is the builds-held gate (heavy local builds, CI build pools).
+It answers exactly what `--status` answers. `--launch-status` is the
+launch/deploy-hold gate. It exits 1 only while a full-effect hold holds
+launches, so a deploy is not deferred by a builds-only hold such as media
+playback. `--status` keeps its aggregate exit code until consumers migrate.
+Deploys should read `--launch-status` and build pools `--builds-status`. `--probe --metrics <path.prom>` writes an atomic textfile for
 Prometheus, including hold state, probe freshness and session start. The probe
 and tend both retry coordinator advisory delivery until accepted, then dedupe
 repeats. Initial clear does not send a spurious session-ended notification.
@@ -228,7 +234,10 @@ Scope ownership follows the pane's process tree and reparented runtimes whose
 launch environment matches both the agent and deployment. A descendant's
 protected environment does not prevent ownership proof through that ancestry.
 A protected process with no matching ancestor remains unproven; the governor
-refuses to change that scope's limits.
+refuses to change that scope's limits. The check re-walks the scope until two
+walks agree, so a hook worker reparented while the check runs is attributed by
+its own environment rather than refused. A refusal names one unproven process
+(pid, command name, parent pid).
 
 ## Configurable quiet-time detectors
 
@@ -259,8 +268,8 @@ separately from routine budget advice. Failed pane deliveries remain pending.
 An unknown detector or failed slowdown verification warns the administrator;
 a continuous hold lasting 30 minutes warns once and never clears automatically.
 Before honouring a hold copied from notes, run `st fleet hold all --status`.
-Each detector declares its hold `effect`. `full` (the default, and the only effect
-gaming accepts) holds launches, dispatch and respawns. `no-heavy-builds` holds none of
+Each detector declares its hold `effect`. Steam defaults to `no-heavy-builds`.
+Other detectors default to `full`, which holds launches, dispatch and respawns. `no-heavy-builds` holds none of
 them: agents keep launching and working, and only heavy local builds (cargo
 build/test/clippy and the other heavy-work wrappers) are refused. A media session
 needs only the CPU kept free; under a full hold, 20 minutes of playback refused ~15
@@ -272,9 +281,9 @@ observation. UNKNOWN alone does not hold builds; full-effect gaming is unchanged
 gauge `aegis_quiet_time_build_hold_active` carries that same decision for an external
 build policy (Yupana). It is its own metric, not an `effect` label on
 `aegis_quiet_time_hold_active`, so existing rules on the launch-hold series do not
-start matching film playback. A builds-only hold does not CPU-throttle crew panes
-(`aegis_quiet_time_throttled` stays 0): the rule is "still do work, just refrain from
-heavy builds", and the heavy builds are refused outright instead. A builds-only hold
+start matching film playback. A builds-only hold leaves crew CPU limits unchanged.
+Steam shader compilation without a game still throttles crew CPU and defers
+heavy builds under either effect. A builds-only hold
 and its lift are announced to crew panes like any other hold. Failed observations
 still render `UNKNOWN detectors: media` and export `probe_ok=0`. Each detector
 keeps its last good state and observation time in `state.json`, plus the last 16
@@ -289,6 +298,7 @@ not override another active reason or the budget governor.
 [[quiet_time.detector]]
 name = "gaming"
 kind = "steam"
+effect = "no-heavy-builds"
 enabled = true
 # Steam defaults; presence stays authoritative regardless of weak activity.
 game_executable = "reaper"
@@ -448,7 +458,7 @@ a slow SSH connection to a busy owner is never mistaken for an unreachable one.
 When the owner is unreachable, or none is configured, the launching host takes
 its own lock and admits against fresh censuses of reachable peers plus the last
 census of each unreachable one. Real policy still refuses: FULL STOP, a frozen
-account, the account cap, and a gaming hold (unless `--despite-hold`). Every
+account, the account cap, and a full gaming hold (unless `--despite-hold`). Every
 launch admitted without a fresh census of every host prints one line, for example
 `admission: rig-a unreachable; admitted locally against rig-a's last census (age
 14h, 3 live)`. While the owner is unreachable, `st fleet tend` on the launching
@@ -509,6 +519,17 @@ consume the following 120-second best-effort admission budget. A slow cycle
 cannot skip this observation. Census failures remain incomplete/unknown, and
 no in-flight mutation is interrupted to enforce a wall-clock deadline.
 
+An operator-stop notice whose delivery is uncertain (send raised, or a pass
+died mid-send) is first read back from the keyed inbox. If that does not prove
+delivery, the notice is resent once per pass, after the pass's first-time
+notices have used the budget. Each stop generation gets at most three resends,
+and the least recently attempted notice goes first. The attempts persist in
+`stranded-work/notice-intents.json`. Once the bound is reached, the notice is
+only read back. Work is never released while its notice is UNKNOWN. After each
+pass the sweep logs `stranded-owner delivery_s=… release_s=… sends=…`, so
+delivery and release latency can be told apart from census cost in the
+sweep's `wall_s`.
+
 Idle crew wakes run on every fleet-owner tend pass, even when optional sweeps
 rotate. A claimed wake item remains the retry target while the pane stays idle,
 including after failed delivery and across tend restarts; retrying does not claim
@@ -517,7 +538,9 @@ Non-owner hosts retain local supervision but do not run this shared-board sweep.
 
 ### Ranking action lists
 
-The owner tend sweep repeats open, unlaned work every pass: a total count
+The owner tend sweep sends both new-seed batches and unranked reminders
+to the role selected by `[triage] recipient_role` (default `administrator`).
+It repeats open, unlaned work every pass: a total count
 and the oldest ten items, even if those items were previously announced.
 New-seed notices show current priority, board lane, team lane, directive
 link evidence and a suggested `st work item update` command. Directive P0
@@ -530,7 +553,20 @@ work outside Now/Next, and ordinary work occupying Now/Next while directives
 wait. These notices advise; they do not rewrite lanes or ranks.
 
 Directive evidence uses a bounded flat read of operator links, labels and
-parent relations, with local ancestry resolution. Plate ordering preserves
+parent relations and epic types. An explicit `directiveKind` must be
+`operator`. Older directives without a kind retain the legacy name check.
+A direct link applies to its target. Inheritance requires a recorded parent
+path to a typed epic, so a dotted ID alone cannot promote work. Resolving
+paths locally keeps the read count independent of the number of candidates.
+The read omits parent edges from closed leaves so completed evidence
+items do not exhaust the budget. It keeps closed intermediates with children
+in either the shared or ephemeral graph to preserve paths for active work.
+The query requests one overflow row beyond 4,096 and has a two-second,
+512 KiB budget. Incomplete reads discard graph evidence, while explicit
+local labels remain usable. Administrator READY witnesses use the same
+snapshot evidence after priority and exact rank, before date and ID ties.
+
+Plate ordering preserves
 lifecycle, readiness, lane and explicit rank before applying the signal;
 Now/Next continue to suppress priority ordering. A tracker invocation reads
 its directive index at most once for plate/queue selection. Capacity-only
@@ -548,17 +584,28 @@ request; closing the item resolves it too. Observation failures are reported as
 UNKNOWN without changing the outcome of an already successful send or comment.
 
 The normal tend pass separately observes prompt-idle pane state. After 15
-minutes of observed idle time, a holder of in-progress work gets a STALL notice
-to both the administrator and their lead, including the oldest unresolved
-handoff and its time, or the absence of a handoff and live ephemeral job.
+minutes of observed idle time, a holder of in-progress work is reported in a
+STALL notice to their lead, including the oldest unresolved handoff and its
+time, or the absence of a handoff and live ephemeral job. Administrators get
+the stall only when the holder has no lead in the roster, or once the stall is
+four hours old and the lead has not acted on it.
 A live ephemeral job on the item or spawned by the holder suppresses the notice.
 Busy or unreadable panes reset the idle observation; process liveness alone
 cannot establish idleness. The first observation starts the clock, so a restart
 without an observation ledger cannot claim earlier idle time.
 
-Notices use durable inbox receipts independent of generic stop notifications,
-with a separate hourly limit for each recipient. Partial delivery retries the
-same payload and receipt identity. Build requests include the exact task spawn
+Each recipient gets at most one notice an hour: a digest of every stall routed
+to them, capped to fit one inbox message. A new digest supersedes the previous
+one only after the recipient has read it. A recipient whose pane is not live
+(absent, wedged, auth-dead, usage-limited or unreadable), whose previous digest
+is still unread, or whose receipt cannot be read is recorded under
+`undeliverable` in the tend state and sent nothing; nothing is queued for it.
+Notices use durable inbox receipts independent of generic stop notifications.
+While the digest is unread, `st inbox` shows the latest stalls, duration,
+reason, UTC observation time and tick count on the same receipt. Tend marks
+that receipt read when all its stalls clear. An unreadable pane alone cannot
+prove recovery. The transport keeps the original payload for retries.
+Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
 merge, the full `--head` SHA. Missing bindings are never guessed. Apply has no

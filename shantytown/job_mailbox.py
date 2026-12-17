@@ -36,7 +36,8 @@ def payload(value):
                     or any(not isinstance(v, str) or len(v) > 256 for v in proof.values())
                     or not re.fullmatch(r'[0-9a-f]{40}', proof['head'])
                     or not re.fullmatch(re.escape(ontology_base()) + r'gate_approval\.[0-9a-f]{32}', proof['record'])
-                    or not re.fullmatch(r'st-job-verifier\.eph-review-[0-9a-f]{6}', proof['signer'])):
+                    or not proof['signer'].startswith('st-job-verifier.')
+                    or not _is_job_name(proof['signer'][len('st-job-verifier.'):], 'review')):
                 raise IdentityError('invalid job review proof reference')
     else:
         if (set(value) != {'kind', 'token', 'context_k'}
@@ -78,6 +79,26 @@ def validate(state, spec, digest):
     return state
 
 
+def update(state, value):
+    if value['kind'] == 'report':
+        if state['result'] is not None and state['result'] != value:
+            raise IdentityError('job result already submitted; no replacement')
+        state['result'] = value
+    else:
+        token = value['token']
+        if token in state['turns']:
+            if state['turns'][token] != value['context_k']:
+                raise IdentityError('job turn token reused with different content')
+        elif len(state['turns']) >= MAX_TURNS:
+            raise IdentityError('job turn mailbox exhausted')
+        else:
+            state['turns'][token] = value['context_k']
+    raw = json.dumps(state, sort_keys=True).encode()
+    if len(raw) > MAX_BYTES:
+        raise IdentityError('job mailbox exceeds its bound')
+    return raw
+
+
 def submit(base, spec, digest, value, *, trust, owner=0):
     value = payload(value)
     directory = Path(base) / 'messages'
@@ -89,22 +110,7 @@ def submit(base, spec, digest, value, *, trust, owner=0):
             raise IdentityError('invalid protected job mailbox lock')
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read(base, spec, digest, trust=trust)
-        if value['kind'] == 'report':
-            if state['result'] is not None and state['result'] != value:
-                raise IdentityError('job result already submitted; no replacement')
-            state['result'] = value
-        else:
-            token = value['token']
-            if token in state['turns']:
-                if state['turns'][token] != value['context_k']:
-                    raise IdentityError('job turn token reused with different content')
-            elif len(state['turns']) >= MAX_TURNS:
-                raise IdentityError('job turn mailbox exhausted')
-            else:
-                state['turns'][token] = value['context_k']
-        raw = json.dumps(state, sort_keys=True).encode()
-        if len(raw) > MAX_BYTES:
-            raise IdentityError('job mailbox exceeds its bound')
+        raw = update(state, value)
         # A private fixed temp file under the immutable directory; do not adopt
         # an interrupted/unverified temp file. Lock serializes all submissions.
         target = directory / (spec['principal'] + '.json')
@@ -126,3 +132,9 @@ def submit(base, spec, digest, value, *, trust, owner=0):
             # automatic deletion/retry can manufacture an acknowledged result.
             raise
     return state
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

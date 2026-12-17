@@ -16,12 +16,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from . import operator_policy, query_terms
 from .seeds_plate import (SCHEMA, SEEDS, _iri, typed_cells_query as _query,
                           root_context_query as _root_query)
 
 PROV = "http://www.w3.org/ns/prov#"
 RDFS = "http://www.w3.org/2000/01/rdf-schema#"
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
 EPISODES = 8
 COMMENTS = 3
 RULINGS = 10
@@ -52,14 +54,24 @@ def _value(cell):
 
 def _rows(proof, query, timeout, *, root=False):
     read = _root_query if root else _query
-    return [{k: _value(v) for k, v in row.items()}
-            for row in read(proof, query, timeout, verbose=True)["rows"]]
+    result = read(proof, query, timeout, verbose=True)
+    if result.get("partial") or result.get("truncated") or result.get("has_more"):
+        raise ValueError("incomplete context response")
+    if not root and query_terms.enabled() and set(result["columns"]) != {
+            "position", "when", "author", "gist"}:
+        raise ValueError("unexpected comment projection columns")
+    return [{k: _value(v) for k, v in row.items()} for row in result["rows"]]
 
 
-def episodes_query(subject: str, about: str, limit: int = EPISODES) -> str:
-    return ("SELECT ?act ?when ?label ?who "
+def _links(variable, predicates, subject):
+    return " UNION ".join(
+        f"{{ {variable} {_iri(predicate)} {_iri(subject)} }}" for predicate in predicates)
+
+
+def episodes_query(subject: str, about: tuple[str, ...], limit: int = EPISODES) -> str:
+    return ("SELECT DISTINCT ?act ?when ?label ?who "
             f"(SUBSTR(STR(?summary), 1, {GIST}) AS ?gist) WHERE {{ "
-            f"?act {_iri(about)} {_iri(subject)} . "
+            f"{_links('?act', about, subject)} "
             f"OPTIONAL {{ ?act {_iri(PROV + 'generatedAtTime')} ?when }} "
             f"OPTIONAL {{ ?act {_iri(RDFS + 'label')} ?label }} "
             f"OPTIONAL {{ ?act {_iri(PROV + 'wasAssociatedWith')} ?who }} "
@@ -67,9 +79,25 @@ def episodes_query(subject: str, about: str, limit: int = EPISODES) -> str:
             f"ORDER BY DESC(?when) LIMIT {limit}")
 
 
-def rulings_query(subject: str, tracked_by: str, limit: int = RULINGS) -> str:
-    return ("SELECT ?ruling ?label ?type WHERE { "
-            f"?ruling {_iri(tracked_by)} {_iri(subject)} . "
+def _episodes(proof, subject, about, timeout):
+    # DISTINCT removes dual links before LIMIT. Multiple metadata values
+    # can still produce several rows for the same activity.
+    query = episodes_query(subject, about, EPISODES + 1)
+    rows = _rows(proof, query, timeout, root=True)
+    if len(rows) > EPISODES:
+        raise ValueError("episode read exceeded its bound")
+    episodes = {}
+    for row in rows:
+        act = row.get("act")
+        if not isinstance(act, str) or not act.strip():
+            raise ValueError("missing episode identifier")
+        episodes.setdefault(act, row)
+    return list(episodes.values())
+
+
+def rulings_query(subject: str, tracked_by: tuple[str, ...], limit: int = RULINGS) -> str:
+    return ("SELECT DISTINCT ?ruling ?label ?type WHERE { "
+            f"{_links('?ruling', tracked_by, subject)} "
             f"OPTIONAL {{ ?ruling {_iri(RDFS + 'label')} ?label }} "
             f"OPTIONAL {{ ?ruling {_iri(TYPE)} ?type }} }} LIMIT {limit}")
 
@@ -115,12 +143,15 @@ def context(tracker, item_id: str, *, onto: str, timeout: int = 5) -> Context:
     result.sections.append(_section(
         "comments", f"{item_iri} in {proof.graph}",
         lambda: _rows(proof, comments_query(proof.graph, item_iri), timeout)))
+    namespaces = tuple(dict.fromkeys((QUECHUA, onto, *operator_policy.current().vocabulary_aliases)))
+    about = tuple(ns + "aboutWorkItem" for ns in namespaces)
+    tracked = tuple(ns + "trackedBy" for ns in namespaces)
     result.sections.append(_section(
-        "episodes", f"?act <{onto}aboutWorkItem> <{subject}>",
-        lambda: _rows(proof, episodes_query(subject, onto + "aboutWorkItem"), timeout, root=True)))
+        "episodes", f"?act (<{'>|<'.join(about)}>) <{subject}>",
+        lambda: _episodes(proof, subject, about, timeout)))
     result.sections.append(_section(
-        "rulings", f"?ruling <{onto}trackedBy> <{subject}>",
-        lambda: _rows(proof, rulings_query(subject, onto + "trackedBy"), timeout, root=True)))
+        "rulings", f"?ruling (<{'>|<'.join(tracked)}>) <{subject}>",
+        lambda: _rows(proof, rulings_query(subject, tracked), timeout, root=True)))
     return result
 
 

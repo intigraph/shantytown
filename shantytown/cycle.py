@@ -478,7 +478,7 @@ def checkpoint_since(comments, who: str, since) -> bool:
     borrows the harness-neutral policy rather than inventing a parallel one.
 
     ANY comment by the agent counts, not only a marked one. The directive
-    (Stiwi 2026-09-03) asks for a handoff written by the agent; a gate that
+    (the operator 2026-09-03) asks for a handoff written by the agent; a gate that
     accepted only its own machine-written marker would refuse the exact behaviour
     it exists to produce.
 
@@ -505,7 +505,7 @@ def checkpoint_since(comments, who: str, since) -> bool:
 @dataclass
 class DurableGate:
     """Is there a DURABLE handoff on the held bead, written since the last
-    relaunch? (aegis-902vnu, Stiwi 2026-09-03: "you should be handing off before
+    relaunch? (aegis-902vnu, the operator 2026-09-03: "you should be handing off before
     compaction same with all st agents".)
 
     Separate from `assess`'s checkpoint gate, and the difference is the whole
@@ -576,7 +576,7 @@ def stuck_after() -> float:
     judges it by its pane (up/down), and marks the request stale in its JSON.
 
     A request is consumed by `st fleet tend`. On a host where nothing consumes
-    it (measured: the MacBook, 00:33Z to past 02:55Z on 2026-09-30) it used to
+    it (measured: the second host, 00:33Z to past 02:55Z on 2026-09-30) it used to
     read as a cycle in flight FOREVER, and `st fleet watch` treats a cycle in
     flight as cannot-tell, so the peer administrator became unwatchable.
     Seconds, from $SHANTY_CYCLE_STUCK_AFTER; a bad value falls back to 30 min."""
@@ -635,6 +635,13 @@ class Requests:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(self.path, json.dumps(data, indent=2, sort_keys=True))
 
+    def _save_membership(self, data):
+        # Retry diagnostics also rewrite the ledger. Only membership changes
+        # should wake a roster reader.
+        from .roster_events import mutation
+        with mutation(self.path.parent.parent):
+            self._save(data)
+
     def request(self, agent: str, checkpoint: str, checkpoint_bead: str = "",
                 quipu_nodes: list | None = None,
                 no_in_place: bool = False, auto: bool = False,
@@ -683,7 +690,7 @@ class Requests:
                 # settings than its file. Context depth is not the reason, so
                 # the depth sweep must not withdraw it (notify.AutoCycler).
                 data[agent]["settings_stale"] = True
-            self._save(data)
+            self._save_membership(data)
             return True
 
     def require_replace(self, agent: str) -> bool | None:
@@ -837,7 +844,7 @@ class Requests:
             if not isinstance(asked, (int, float)) or asked >= started_at:
                 return False
             data.pop(agent)
-            self._save(data)
+            self._save_membership(data)
             return True
 
     def refusal_notifications(self) -> dict:
@@ -884,7 +891,7 @@ class Requests:
                                                  withdrawn_at=time.time())) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._save({name: record for name, record in data.items()
+            self._save_membership({name: record for name, record in data.items()
                         if name not in refused})
             return refused
 
@@ -897,7 +904,7 @@ class Requests:
         with self._locked():
             data = self._load()
             if data.pop(agent, None) is not None:
-                self._save(data)
+                self._save_membership(data)
 
 
 def refusal_summary(record) -> tuple[str, str]:
@@ -927,7 +934,7 @@ def requires_checkpoint_bead(role: str, checkpoint_bead: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# HOW a cycle is performed. Three mechanisms, one policy (Stiwi, 2026-09-21).
+# HOW a cycle is performed. Three mechanisms, one policy (the operator, 2026-09-21).
 # ---------------------------------------------------------------------------
 #
 # Until now there was exactly one: stop the session, start a new one. It is the
@@ -936,7 +943,7 @@ def requires_checkpoint_bead(role: str, checkpoint_bead: str) -> bool:
 # prompt, whose only problem is that its conversation is too long.
 #
 # It also had a cost nobody had named: `kill_session` DETACHES EVERY ATTACHED
-# CLIENT. A cycle therefore ejected the human watching it. Stiwi, verbatim:
+# CLIENT. A cycle therefore ejected the human watching it. The operator, verbatim:
 # "it kicked me out of claude code and i had to reattach". Two of the three
 # mechanisms below fix that outright, because neither destroys the session.
 #

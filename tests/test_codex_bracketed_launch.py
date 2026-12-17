@@ -98,3 +98,40 @@ def test_launch_body_selection():
     assert tmux._codex_launch_body('owen', STARTUP)
     assert tmux._codex_launch_body('owen', STARTUP + '\n')
     assert tmux._codex_launch_body('st-eph-task-abc123', BODY)
+    # Configured name lists give eph-<job>-<short> and, once taken, -<N>.
+    assert tmux._codex_launch_body('st-eph-task-dilo', BODY)
+    assert tmux._codex_launch_body('st-eph-task-dilo-3', BODY)
+    assert not tmux._codex_launch_body('st-eph-task-dilo-x', BODY)
+
+
+def test_a_long_crew_body_is_one_framed_paste_submitted_after_the_composer_settles(monkeypatch):
+    # A multi-line notice longer than one chunk to an ordinary crew Codex pane.
+    panes, calls = transport(monkeypatch, [READY])
+    body = ('[from st fleet tend] UNRANKED SEEDS (3):\n' + (BODY + '\n') * 40).rstrip('\n')
+    assert len(body) > tmux._SEND_CHUNK
+    frames = iter(['› [Pasted Content 1073 chars] #1', '› [Pasted Content 1073 chars] #2'])
+
+    def capture(*args, **kwargs):
+        raw = [c for c in calls if 'send-keys' in c]
+        if not raw:
+            return READY
+        if any(c[-1] == 'Enter' for c in raw):
+            return BUSY
+        # Still ingesting: the composer repaints before it settles.
+        return next(frames, OWNED)
+    monkeypatch.setattr(panes, 'capture', capture)
+    panes._send('masrani', body)
+    raw = [c for c in calls if 'send-keys' in c]
+    assert raw[0][-7:] == START
+    assert sum(c[-7:] == END for c in raw) == 1
+    end = next(i for i, c in enumerate(raw) if c[-7:] == END)
+    assert raw[end + 1][-1] == 'Enter'
+    assert sum(c[-1] == 'Enter' for c in keys(calls)) == 1
+
+
+def test_a_body_within_one_chunk_keeps_the_unframed_transport(monkeypatch):
+    panes, calls = transport(monkeypatch, [READY, BUSY])
+    panes._send('masrani', 'x' * tmux._SEND_CHUNK)
+    assert not any(c[-7:] in (START, END) for c in calls)
+    assert not tmux._codex_framed_body('masrani', 'x' * tmux._SEND_CHUNK)
+    assert tmux._codex_framed_body('masrani', 'x' * (tmux._SEND_CHUNK + 1))

@@ -1473,3 +1473,35 @@ def test_sweep_measurement_survives_failure(monkeypatch, capsys):
     line = capsys.readouterr().err
     assert 'sweep=test wall_s=' in line
     assert 'cgroup_bytes_before=100 cgroup_bytes_after=UNKNOWN' in line
+
+
+@pytest.mark.parametrize("role", ["administrator", "worker"])
+@pytest.mark.parametrize("result", ["published", "failed", "dry-run", "non-owner", "off"])
+def test_busy_admission_census_only(tmp_path, monkeypatch, role, result):
+    from shantytown import fleet_governor, stranded_adapter
+
+    root = _roster(tmp_path, {"w": {"role": role, "pane": "p-w"}})
+    monkeypatch.setattr(cli, "Tmux", lambda *a, **k: _Panes())
+    monkeypatch.setenv("SHANTY_STRANDED_WORK", "off" if result == "off" else "release")
+    monkeypatch.setattr(cli, "runs_fleet_sweeps", lambda *a, **k: result != "non-owner")
+    monkeypatch.setattr(cli, "_administrator_launch", lambda a, card: role == "administrator")
+    monkeypatch.setattr(tend_mod.Tender, "pass_over", lambda *a, **k: pytest.fail("launch"))
+    locks, calls = [], []
+
+    def busy(root, host, peers, **kwargs):
+        locks.append(kwargs.get("local_required"))
+        raise fleet_governor.AdmissionUnavailable("account admission busy")
+
+    def census(root, registry, tracker, panes, inbox, *, census_only):
+        assert census_only and inbox is None
+        calls.append(root)
+        if result == "failed":
+            raise ValueError("inventory unavailable")
+        return []
+
+    monkeypatch.setattr(fleet_governor, "admission_lock", busy)
+    monkeypatch.setattr(stranded_adapter, "sweep", census)
+    rc = cli._tend_once(_Args(root, backend="files", dry_run=result == "dry-run"))
+    assert len(locks) == 1
+    assert calls == ([] if result in {"dry-run", "non-owner", "off"} else [root])
+    assert rc == (cli.REFUSED if result == "failed" else cli.CANNOT_TELL)

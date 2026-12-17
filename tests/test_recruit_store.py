@@ -19,17 +19,17 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Li
 
 @pytest.fixture
 def private_store(tmp_path, monkeypatch):
-    # CI/guard fixture namespaces may themselves be beneath a mutable /tmp or
-    # group-writable harness directory. Model immutable OUTER ancestors only;
+    # A sandbox can expose /tmp as both writable and owned by an unmapped
+    # UID. Model trusted OUTER ancestors only, strictly above tmp_path;
     # every created controller directory/file and every nofollow open is real.
     fstat = os.fstat
-    outer = {(p.stat().st_dev, p.stat().st_ino) for p in tmp_path.parents
-             if p.stat().st_mode & 0o022}
+    outer = {(p.stat().st_dev, p.stat().st_ino) for p in tmp_path.parents}
     def fixture_ancestry(fd):
         meta = fstat(fd)
         if (meta.st_dev, meta.st_ino) in outer:
             fields = list(meta)
             fields[0] &= ~0o022
+            fields[4] = 0  # st_uid
             return os.stat_result(fields)
         return meta
     monkeypatch.setattr(rs.os, 'fstat', fixture_ancestry)

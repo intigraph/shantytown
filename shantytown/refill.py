@@ -43,7 +43,7 @@ def ranked(rows, order):
     return head + [r for r in rows if r['id'] not in position]
 
 
-# aegis-6vto.6 (Stiwi 2026-11-11, two-week trial): about 20% of live capacity
+# aegis-6vto.6 (the operator 2026-11-11, two-week trial): about 20% of live capacity
 # for Now (interrupts and new asks), 60% for Next in rank order, 20% for Later
 # oldest-first. Unused Now share works Next. A missing lane is UNLANED (6vto.4
 # plate semantics): it is served inside the Next share after laned Next items,

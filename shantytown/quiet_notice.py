@@ -32,24 +32,67 @@ def is_notice(text):
     return body.startswith(_NOTICE_STARTS) and NOTICE_MARK in body
 
 
-def metrics(root):
-    """Pending operational delivery is visible to the normal alerting tier."""
+def _pending_reasons(data):
+    """reason -> (count, oldest epoch) for every delivery still owed."""
+    deferred = data.get('deferred') or {}
+    since = data.get('since')
+    out = {}
+    for name in data.get('pending', []):
+        entry = deferred.get(name) or {}
+        # Journaled but not yet attempted (a crash between journal and push).
+        reason = str(entry.get('reason', 'unattempted'))
+        first = entry.get('first_deferred', since)
+        count, oldest = out.get(reason, (0, None))
+        if isinstance(first, (int, float)):
+            oldest = first if oldest is None else min(oldest, first)
+        out[reason] = (count + 1, oldest)
+    if data.get('page_pending'):
+        count, oldest = out.get('page', (0, None))
+        out['page'] = (count + 1, since if isinstance(since, (int, float)) else oldest)
+    return out
+
+
+def metrics(root, *, now=None):
+    """Pending operational delivery is visible to the normal alerting tier.
+
+    The count alone fired twice for one slow busy-Codex confirmation with no
+    way to tell a slow pane from a dead one, so the age and reason ride along."""
+    now = time.time() if now is None else now
+    path = Path(root)/'notify/quiet_time_delivery.json'
     try:
-        data = json.loads((Path(root)/'notify/quiet_time_delivery.json').read_text())
-        pending = len(data.get('pending', [])) + int(bool(data.get('page_pending')))
+        data = json.loads(path.read_text())
+        reasons = _pending_reasons(data)
     except FileNotFoundError:
-        pending = 0
+        reasons = {}
     except (OSError, ValueError, TypeError, AttributeError):
-        pending = 1  # unreadable is not successful delivery
-    return ('# TYPE aegis_quiet_time_notice_pending gauge\n'
-            f'aegis_quiet_time_notice_pending {pending}\n')
+        # Unreadable is not successful delivery. Its age is the last write we
+        # can see, so an alert on age still fires while the ledger stays broken.
+        try:
+            written = path.stat().st_mtime
+        except OSError:
+            written = now
+        reasons = {'unreadable': (1, written)}
+    pending = sum(count for count, _ in reasons.values())
+    starts = [oldest for _, oldest in reasons.values() if oldest is not None]
+    oldest = max(0, int(now - min(starts))) if starts else 0
+    lines = ['# TYPE aegis_quiet_time_notice_pending gauge',
+             f'aegis_quiet_time_notice_pending {pending}',
+             '# HELP aegis_quiet_time_notice_pending_oldest_seconds Age of the oldest undelivered quiet-time notice.',
+             '# TYPE aegis_quiet_time_notice_pending_oldest_seconds gauge',
+             f'aegis_quiet_time_notice_pending_oldest_seconds {oldest}',
+             '# TYPE aegis_quiet_time_notice_pending_by_reason gauge']
+    lines += [f'aegis_quiet_time_notice_pending_by_reason{{reason="{reason}"}} {count}'
+              for reason, (count, _) in sorted(reasons.items())]
+    return '\n'.join(lines) + '\n'
 
 
 def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
-          push=None, page=None):
-    from .notify import push_to_admin, push_to_own_pane
-    push = push or push_to_own_pane
-    page = page or push_to_admin
+          push=None, page=None, log=print):
+    from . import notify
+    # Only the real pane push can say why it refused; an injected one is opaque.
+    reasoned = push is None
+    push = push or notify.push_to_own_pane
+    page = page or notify.push_to_admin
     now = time.time() if now is None else now
     path = Path(root) / 'notify' / 'quiet_time_delivery.json'
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +151,8 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
                     pass  # custody unreadable: the notice itself still goes out
             else:
                 data['pending'] = []
+            # A new notice owes a new delivery; an old deferral is not its age.
+            data['deferred'] = {}
             data['page_pending'] = unknown
             data['page_kind'] = 'unknown'
             data['page_message'] = 'quiet-time observation UNKNOWN; inspect scheduled probe and current hold status.'
@@ -137,9 +182,22 @@ def sweep(root, status, reg, panes, *, slowdown_unknown=False, now=None,
             if data.get('page_kind') == 'long':
                 data['warned'] = True
             write_json_atomic(path, data)
+        deferred = data.setdefault('deferred', {})
         for name in list(data.get('pending', [])):
-            if push(reg, panes, name, data['message']):
+            why = []
+            if (push(reg, panes, name, data['message'], deferred=why) if reasoned
+                    else push(reg, panes, name, data['message'])):
                 data['pending'].remove(name)
+                deferred.pop(name, None)
                 write_json_atomic(path, data)
                 sent.append(name)
+                continue
+            # A slow busy-Codex confirmation kept this pending, and the pending
+            # alert fired twice with nothing saying why: record when and why,
+            # and say so on every retry.
+            reason = why[-1] if why else 'not-delivered'
+            entry = deferred.setdefault(name, {'first_deferred': now})
+            entry['reason'] = reason
+            write_json_atomic(path, data)
+            log(f'quiet-time transition deferred: {name} ({reason})')
         return sent

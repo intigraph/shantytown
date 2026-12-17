@@ -855,3 +855,61 @@ def test_protected_hook_rejects_foreign_explicit_root(tmp_path, monkeypatch, cap
                         lambda *a: (_ for _ in ()).throw(AssertionError('unexpected submit')))
     assert stop_event.main(['send', '--root', str(tmp_path / 'foreign')]) == 1
     assert json.loads(capsys.readouterr().out)['decision'] == 'block'
+
+
+# ── a partial crew roster must be used AND said to be partial ───────────────────
+def _workflow_capture(monkeypatch):
+    from shantytown import workflow
+    seen = {}
+
+    def classify(agents, panes, plate, **_kw):
+        seen["agents"] = [a.name for a in agents]
+        return []
+    monkeypatch.setattr(workflow, "classify", classify)
+    monkeypatch.setattr(workflow, "fold_events", lambda c, e, **_kw: c)
+    return seen
+
+
+class _Card:
+    def __init__(self, name, role="worker"):
+        self.name, self.role = name, role
+
+
+class _Roster:
+    def __init__(self, answer):
+        self._answer = answer
+
+    def get(self, name):
+        return _Card(name, "administrator")
+
+    def all(self):
+        if isinstance(self._answer, BaseException):
+            raise self._answer
+        return self._answer
+
+
+def test_partial_roster_is_prioritized_and_flagged(monkeypatch, capsys):
+    from shantytown.answer import Answer
+    seen = _workflow_capture(monkeypatch)
+    roster = Answer.capped([_Card("boss"), _Card("w1"), _Card("w2")],
+                           how="test", caveat="cap 3 of 5")
+    stop_event._compose_workflow(_Roster(roster), None, None, None, [], "boss")
+    assert seen["agents"] == ["w1", "w2"]          # the cards read are still used
+    err = capsys.readouterr().err
+    assert "crew roster is PARTIAL" in err and "cap 3 of 5" in err
+
+
+def test_complete_roster_has_no_partial_note(monkeypatch, capsys):
+    from shantytown.answer import Answer
+    seen = _workflow_capture(monkeypatch)
+    roster = Answer.complete_read([_Card("boss"), _Card("w1")], how="test")
+    stop_event._compose_workflow(_Roster(roster), None, None, None, [], "boss")
+    assert seen["agents"] == ["w1"]
+    assert "PARTIAL" not in capsys.readouterr().err
+
+
+def test_unreadable_roster_says_events_only(monkeypatch, capsys):
+    seen = _workflow_capture(monkeypatch)
+    stop_event._compose_workflow(_Roster(OSError("gone")), None, None, None, [], "boss")
+    assert seen["agents"] == []
+    assert "crew registry UNREADABLE (OSError)" in capsys.readouterr().err

@@ -1,6 +1,6 @@
 """Moving ceiling-held work to another harness with headroom (aegis-qbl).
 
-Stiwi, 2026-10-14: *"Don't wait on usage ceilings move to claude this should be
+The operator, 2026-10-14: *"Don't wait on usage ceilings move to claude this should be
 a built in st capability"*. Measured the same morning: kelly held aegis-z2k, on
 the P0 9lb path, "at the existing session ceiling", and harding handed three
 items to other crew by hand when she reached hers. Work that waits for a
@@ -22,7 +22,7 @@ Two signals st already reads, and only those two:
 
 To a LIVE, non-retired agent on the OTHER harness that is not itself at a ceiling, limited,
 held (agent hold or gaming quiet time) or the source, and whose plate count is
-under the cap, counting active non-held work only (Stiwi 2026-10-14, "Max like 10"). Among those, the one with the
+under the cap, counting active non-held work only (the operator 2026-10-14, "Max like 10"). Among those, the one with the
 most room, then by name, so the choice is reproducible.
 
 ## How it moves
@@ -44,7 +44,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-#: Plate cap per crew member (Stiwi 2026-10-14). A target at the cap gets nothing.
+#: Plate cap per crew member (the operator 2026-10-14). A target at the cap gets nothing.
 PLATE_CAP = 10
 TARGET_HARNESS = "claude"
 

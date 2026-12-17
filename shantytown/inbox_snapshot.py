@@ -44,7 +44,8 @@ def read(server, graph, recipient, legacy_read, timeout, fetch, *, counted=False
         if serves(server, graph):
             result = _validate(fetch())
         else:
-            result = _read(server, identity, timeout, fetch)
+            result = _read(server, identity, timeout, fetch,
+                           retry_counted=counted and scope is None)
     except Exception as error:
         unknown = RuntimeError(f'inbox snapshot UNKNOWN: {error}')
         if scope is not None:
@@ -75,7 +76,7 @@ def _validate(value):
     return value
 
 
-def _read(server, identity, timeout, fetch):
+def _read(server, identity, timeout, fetch, *, retry_counted=False):
     # Missing freshness evidence disables reuse, never the original full read.
     # Policy/quota refusals retain their gate instead of taking another path.
     try:
@@ -96,6 +97,12 @@ def _read(server, identity, timeout, fetch):
         pass
     result = _validate(fetch())
     after = cache._watermark_once(server, timeout, urlopen)
+    if retry_counted and before[0] == after[0] and before[1] < after[1]:
+        # An unrelated write can race the first bounded page. Discard it
+        # and require a stable interval for the replacement as well.
+        before = after
+        result = _validate(fetch())
+        after = cache._watermark_once(server, timeout, urlopen)
     if before != after:
         raise RuntimeError('watermark moved during inbox read')
     if directory is not None and path is not None:

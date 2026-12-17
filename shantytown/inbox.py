@@ -1,6 +1,6 @@
 """inbox — messages addressed to an agent. A THIRD type, kept OFF the plate.
 
-Stiwi, 2026-07-19: *"an inbox concept we can map to beads or other ticket
+The operator, 2026-07-19: *"an inbox concept we can map to beads or other ticket
 modules."* So the concept is a PROTOCOL with two implementations, selected by the
 same `--backend {files,beads}` switch the tracker already uses. There is no second
 selection mechanism, and there is no hardcoded store.
@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
 from .protocols import WorkItem
+from . import operator_policy
 
 
 @dataclass(frozen=True)
@@ -118,9 +119,12 @@ def is_board_message(title: str, labels=()) -> bool:
 # in live use), so match the FAMILY, not one spelling; a canonicalization is a
 # separate cleanup, and until it lands under-matching would silently reopen the
 # hole this closes.
-_DECISION_LABELS = frozenset({
-    "decision-needed", "decision-stiwi", "decision", "needs-stiwi-decision",
-})
+_DECISION_LABELS = frozenset({"decision-needed", "decision"})
+
+
+def _decision_labels():
+    operator = operator_policy.current()
+    return _DECISION_LABELS | operator.decision_labels | operator.needs_decision_labels
 
 
 def is_decision(labels) -> bool:
@@ -129,7 +133,7 @@ def is_decision(labels) -> bool:
     A third kind of thing that must never be auto-fed to a worker with "execute
     and close" — the same class of mistake as putting a message on a plate, one
     level up. aegis-2og7d: the haul advance fed two one-way-door forge-token
-    revokes on Stiwi's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
+    revokes on the operator's PERSONAL account (aegis-nmc0 -> weaver, aegis-w4nn ->
     harding) each with "read it and execute; close it when done", during the
     live apz9 approval-forging incident. Both agents held; the trap only has to
     win once. Executing revokes a production credential on a human's identity
@@ -139,7 +143,7 @@ def is_decision(labels) -> bool:
     (feed_check.hauls) and coordinator dispatch (feed_check.dispatchable) so the
     three cannot disagree about what a worker may be handed — the same single-
     predicate discipline as is_message, for the same drift reason."""
-    return any((lbl or "").strip().lower() in _DECISION_LABELS
+    return any((lbl or "").strip().lower() in _decision_labels()
                for lbl in (labels or []))
 
 
@@ -222,9 +226,7 @@ def is_anchor(labels) -> bool:
 # unsafe, it is impossible.
 # Human-only work can be OPEN/ready on a decision desk without blocked:human.
 # Counting it as available work produces false Rule Zero/priority alerts.
-_HUMAN_BLOCKED_LABELS = frozenset({
-    "blocked:human", "blocked:external", "desk", "needs-stiwi",
-})
+_HUMAN_BLOCKED_LABELS = frozenset({"blocked:human", "blocked:external", "desk"})
 
 # Labels/titles for beads that are RECORDS, not work: a session handoff is a
 # report someone wrote, and an ANCHOR bead says "do not close" in its own title
@@ -270,7 +272,7 @@ def is_unfeedable(title, labels) -> bool:
     if any(t.startswith(p) for p in _RECORD_TITLE_PREFIXES):
         return True
     low = {(lbl or "").strip().lower() for lbl in (labels or [])}
-    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | _RECORD_LABELS))
+    return (is_anchor(labels) or bool(low & (_HUMAN_BLOCKED_LABELS | operator_policy.current().needs_labels | _RECORD_LABELS))
             or is_ops_label_set(low))
 
 
@@ -764,7 +766,7 @@ class TrackerInbox:
                 note = (f" NOTE: {len(body)} chars but {typed_size} BYTES "
                         f"(non-ASCII) — the cap counts bytes, so trimming to "
                         f"{budget} chars is not enough.")
-            # SHORTENED (aegis-x6yoq). Stiwi: "can we shorten this ticket in file
+            # SHORTENED (aegis-x6yoq). The operator: "can we shorten this ticket in file
             # warning text its hilariously long and fires all the time." It fires on
             # every over-cap durable send, and the sender already knows what an inbox
             # is — what they need is the number and the way out, not the design
@@ -978,9 +980,16 @@ class MessageGraphInbox:
         if not self._is_window(receipt_id):
             return self._legacy.find_delivery_receipt(me, marker, receipt_id)
         name = me.split("/")[-1]
-        # Delivery evidence never expires: an old receipt must still be found.
-        rows = self._tracker.list_messages(name, unread=False, all_windows=True,
-                                           include_expired=True).exact()
+        point = getattr(self._tracker, "message_receipt", None)
+        if callable(point):
+            # A known ID is a point read. Listing every window timed out for
+            # recipients with long histories (see SdTracker.message_receipt).
+            value = point(receipt_id).exact()
+            rows = [] if value is None else [value]
+        else:
+            # Delivery evidence never expires: an old receipt must still be found.
+            rows = self._tracker.list_messages(name, unread=False, all_windows=True,
+                                               include_expired=True).exact()
         if len(rows) >= 10000:
             raise RuntimeError("message receipt read budget reached")
         found = [v for v in rows if v.get("id") == receipt_id]

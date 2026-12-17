@@ -14,6 +14,11 @@ from pathlib import Path
 from .files import write_json_atomic
 
 
+# A late rotation slot can delay recruitment for multiple passes. Both
+# notifications bypass rotation while remaining subject to the time budget.
+RESERVED = frozenset({"overdue-sweep", "new-seeds"})
+
+
 class SweepRotation:
     def __init__(self, root: Path, *, dry_run=False, log=lambda message: None):
         self.path = Path(root) / "notify" / "tend-sweep-rotation.json"
@@ -55,11 +60,11 @@ class SweepRotation:
         if self.waiting:
             if label == self.cursor:
                 self.waiting = False
-            elif label != "overdue-sweep":
+            elif label not in RESERVED:
                 self.rotated.append(label)
                 return "rotation"
-            # The shared notifier runs first after supervision (crs7). Keep a
-            # different saved cursor intact for all other best-effort work.
+            # Reserved sweeps run first after supervision. Keep
+            # a different saved cursor intact for all other best-effort work.
         if not within_budget:
             if self.next_cursor is None:
                 self.next_cursor = self._cursor(label)

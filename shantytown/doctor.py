@@ -1,6 +1,6 @@
 """st ops doctor — what tools are here, what version, what's missing, what's stale.
 
-The out-of-box feature (Stiwi's ask: "I want `st` to facilitate
+The out-of-box feature (the operator's ask: "I want `st` to facilitate
 installing these other tools"). DETECT is the product; install is a flag. Detect
 is where the value measured out — "most users need to know the state far more
 often than they need a fresh install" — so this module earns its slot on the
@@ -407,7 +407,7 @@ def _install_steps(spec: ToolSpec, health: Health) -> tuple[str, ...]:
     if spec.name == "beads":
         return ("go install github.com/steveyegge/beads/cmd/bd@latest",)
     if spec.name == "desirepath":
-        return ("go install github.com/scbrown/desire-path/cmd/dp@latest",)
+        return ("go install github.com/intigraph/desire-path/cmd/dp@latest",)
     if spec.toolchain == "cargo":
         # Prefer a published release binary; cargo is the fallback when none.
         return (f"cargo install --git https://github.com/{spec.release.split(':',1)[1]}",)

@@ -76,7 +76,13 @@ now records them itself:
   governed graph-extract path, confirm the target graph and vocabulary, and
   verify read-back. This command never applies the proposal.
 - The writer checks the authenticated served vocabulary and public capture
-  profiles before writing, then verifies the emitted statements by read-back.
+  profiles per statement, then verifies the emitted statements by read-back.
+  Messages require only the served `OperatorMessage` class. Directive typing
+  requires `quechua-capture-directive` and the public `q:Directive` class.
+  Once the message exists, work links use `quechua-capture-workitem` independently.
+  Each profile is probed at most once per flush. The administrator anchor counts
+  owed statements and alerts when any remain for more than 30 minutes from
+  message receipt, independently of the tracking deadline.
   Missing terms, refused writes and unproved read-back stay owed in the spool.
   OperatorMessage still uses the served legacy profile; no public equivalent
   was served at inspection. A public profile needs a reviewed proposal before
@@ -362,7 +368,9 @@ closes. Undated messages sort after dated messages in both views; ties use stabl
 message IDs. Explicit `--read-id` selection still reads only those receipts.
 
 The membership count and selected metadata are separate observations, not an
-atomic snapshot; concurrent changes can require retrying a read. Unsupported
+atomic snapshot. If the same store advances during a standalone counted
+message-graph read, the reader discards the page and retries once within the
+same bounds. A second change leaves the count UNKNOWN. Unsupported
 owner statuses, duplicate receipts across graphs, legacy format uncertainty and
 transport failures remain UNKNOWN. These bounds never authorize bulk draining
 an operator’s inbox; reading and acknowledging stay separate actions.
@@ -415,7 +423,7 @@ not false. The separate semantic report schema cannot authorize a live rank arm.
 
 Deterministic bands use proven open blockers, not a stored blocked/deferred
 status or a `blocked:*` claim. Positive open blockers, explicit
-`blocked:human`/`desk`/`needs-stiwi`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
+`blocked:human`/`desk`/`needs-<operator>`, keep a blocked band. Parked-by-design work with proven zero blockers is later;
 with positive blockers it stays blocked.
 With proven zero blockers, other blocked labels produce a visible stale-gate
 flag. An open or deferred P0 behind a proven stale gate is immediate.

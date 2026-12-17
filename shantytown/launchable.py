@@ -29,6 +29,7 @@ is shared between the roster column and `role set`.
 from __future__ import annotations
 from typing import NamedTuple
 
+from .ephemeral import is_ephemeral_name
 from .workspace import unlaunchable
 
 # --- what the CARD lacks (intent) -------------------------------------------
@@ -92,7 +93,14 @@ def launch_gaps(card) -> list[Gap]:
         # not the only one — the label follows the fault it actually found.
         gaps.append(Gap("no workspace" if not getattr(card, "workspace", None)
                         else "bad workspace", why, blocking=True))
-    if not getattr(card, "dangerous", False):
+    # An ephemeral job card is never re-armed by tend and carries
+    # dangerous=False ON PURPOSE: its permissions come from the job profile
+    # (an allowlist, auto mode, or Codex approval_policy=never), not from this
+    # field. Flagging it put every live job under "CANNOT WORK" while it was
+    # working. A job that really does prompt still shows MANUAL in the posture
+    # column, which reads the running process rather than the card.
+    if not getattr(card, "dangerous", False) and not is_ephemeral_name(
+            getattr(card, "name", None)):
         gaps.append(Gap("MANUAL MODE", (
             f"{card.name} carries no `dangerous`, so it launches in MANUAL MODE "
             f"— a human must approve EVERY bash call. An unattended agent that "
@@ -110,6 +118,12 @@ def launch_gaps(card) -> list[Gap]:
 
 BYPASS = "bypass"      # observed: permission prompts are off
 MANUAL = "MANUAL"      # observed: a live ready pane with NO bypass line
+# observed: a Codex process launched with approval_policy=never. Nothing ever
+# asks a human; a command outside its sandbox fails instead. Not BYPASS (the
+# sandbox still holds) and not MANUAL (no keystroke is ever awaited). Attended
+# ephemeral Codex jobs launch exactly this way, and reading them as MANUAL put
+# every one of them on the "a human must approve EVERY bash call" list.
+NO_PROMPT = "noask"
 UNKNOWN = "?"          # not live, or nothing we can read — never rounded to either
 
 # MEASURED off live crew panes 2026-08-01, verbatim:
@@ -153,4 +167,24 @@ def observed_posture(plain: str, ui_up: bool, cmdline: str | None = None) -> str
     # This is process truth, not the card's requested intent.
     if cmdline and "--dangerously-bypass-approvals-and-sandbox" in cmdline.split():
         return BYPASS
+    if cmdline and _codex_approval_policy(cmdline) == "never":
+        return NO_PROMPT
     return MANUAL if cmdline else UNKNOWN
+
+
+def _codex_approval_policy(cmdline: str) -> str | None:
+    """The last `-c approval_policy=...` on a launch line, unquoted, or None.
+
+    The launcher types `-c approval_policy="never"`; the shell strips the quotes
+    before argv, and the reconstructed line may carry either spelling. Codex
+    applies overrides in order, so the LAST one is the one running.
+    """
+    tokens = cmdline.split()
+    policy = None
+    for flag, value in zip(tokens, tokens[1:]):
+        if flag not in ("-c", "--config"):
+            continue
+        key, sep, raw = value.partition("=")
+        if sep and key == "approval_policy":
+            policy = raw.strip("\"'")
+    return policy

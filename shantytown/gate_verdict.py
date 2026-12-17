@@ -55,6 +55,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -258,6 +259,26 @@ def pr_iri(node_id: str) -> str:
     return f"{ontology_base()}github.b" + hashlib.sha256((node_id or "").encode()).hexdigest()[:32]
 
 
+def forgejo_pr_node(repo: str, number: int) -> str:
+    """Forgejo's PR create and read return no GraphQL node_id, so authorship
+    keyed only on node_id was never written for a Forgejo PR and every such
+    publication reported "NOT recorded". (forge, repo, number) is what any
+    Forgejo reader already holds; pr_iri hashes it like any non-GitHub key."""
+    return f"forgejo:{repo}#{number}"
+
+
+def review_node(info: dict, *, forge: str | None, repo: str, number: int) -> str:
+    """The PR key a review verdict is recorded and read under: the forge's
+    node_id when the reply carries one, else the same (forge, repo, number)
+    key Forgejo authorship uses, so the author check and the reviewer's
+    approval meet on one IRI. A Forgejo review wrote no verdict record while
+    this was node_id only. Empty means a GitHub reply is malformed."""
+    node = (info or {}).get("node_id")
+    if isinstance(node, str) and node:
+        return node
+    return forgejo_pr_node(repo, number) if forge == "forgejo" else ""
+
+
 def outcome_word(verdict: str | None) -> str | None:
     word = (verdict or "").strip().lower()
     return "approve" if word in APPROVE_WORDS else "changes" if word in CHANGES_WORDS else None
@@ -411,7 +432,157 @@ class Quipu:
 
     def verify(self, payload: dict) -> dict:
         from .quipu import request_headers
-        return self._post("/verdict/verify", payload, request_headers())
+        return single_flight_verify(
+            payload, lambda: self._post("/verdict/verify", payload, request_headers()))
+
+
+# Quipu recycle #138: four st processes on one host each POSTed /verdict/verify
+# at once, and every verify peaks at 0.7-1.4 GB on the server. An in-process
+# mutex cannot see the other processes, so the host serialises on a flock under
+# the st state dir. A waiter that gives up raises VerdictError, which every
+# caller already reads as "not approved": queueing never skips a check and never
+# turns into a trusted answer.
+VERIFY_WAIT_S = 120.0
+_METRICS_MAX_BYTES = 1_000_000
+
+
+class _Flight:
+    def __init__(self):
+        self.done = threading.Event()
+        self.answer: dict | None = None
+
+
+# Identical verifies coalesce only inside one process, in memory. An earlier
+# cut shared answers through files in the user-writable state dir, so any
+# same-uid process could plant {"trusted": true} for a payload and skip Quipu's
+# registration and revocation check. Nothing on disk stands in for a Quipu
+# trust answer; across processes the flock only serialises.
+_FLIGHTS: dict[str, _Flight] = {}
+_FLIGHTS_GUARD = threading.Lock()
+
+
+def verify_state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "shantytown"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _waiters(tickets: Path, mine: Path) -> int:
+    """Other live processes queued or in flight; a killed waiter's ticket is pruned."""
+    count = 0
+    for t in tickets.iterdir():
+        if t == mine:
+            continue
+        try:
+            pid = int(t.name.split("-", 1)[0])
+        except ValueError:
+            continue
+        if _alive(pid):
+            count += 1
+        else:
+            t.unlink(missing_ok=True)
+    return count
+
+
+def _record(state: Path, line: dict) -> None:
+    import sys
+    metrics = state / "verdict-verify.jsonl"
+    try:
+        if metrics.exists() and metrics.stat().st_size > _METRICS_MAX_BYTES:
+            metrics.replace(metrics.with_suffix(".jsonl.1"))
+        with metrics.open("a") as fh:
+            fh.write(json.dumps(line, sort_keys=True) + "\n")
+    except OSError:
+        pass
+    if line["waiters"] or line["outcome"] != "verified":
+        print("st gate verdict: verify " + " ".join(f"{k}={line[k]}" for k in sorted(line)),
+              file=sys.stderr)
+
+
+def single_flight_verify(payload: dict, call, *, state: Path | None = None,
+                         wait: float | None = None, clock=time.monotonic) -> dict:
+    """Run `call` (one POST /verdict/verify) with at most one in flight per host.
+
+    A byte-identical payload already in flight in this process waits for that
+    answer instead of asking again. Raises VerdictError when the bounded wait
+    expires: fail closed, like any other unreadable verify."""
+    state = state or verify_state_dir()
+    wait = VERIFY_WAIT_S if wait is None else wait
+    key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    started = clock()
+    with _FLIGHTS_GUARD:
+        flight = _FLIGHTS.get(key)
+        leader = flight is None
+        if leader:
+            flight = _FLIGHTS[key] = _Flight()
+    if not leader:
+        # The leader's own wait and HTTP timeout bound it; a follower that
+        # outlives both, or whose leader failed, asks for itself under the lock.
+        if flight.done.wait(wait + VERIFY_TIMEOUT_S) and flight.answer is not None:
+            state.mkdir(parents=True, exist_ok=True)
+            _record(state, {"target": str(payload.get("target_ref", ""))[:200], "waiters": 0,
+                            "wait_ms": int((clock() - started) * 1000), "outcome": "coalesced"})
+            return flight.answer
+        return _locked_verify(payload, call, state=state,
+                              wait=max(0.0, wait - (clock() - started)), clock=clock)
+    try:
+        flight.answer = _locked_verify(payload, call, state=state, wait=wait, clock=clock)
+        return flight.answer
+    finally:
+        with _FLIGHTS_GUARD:
+            _FLIGHTS.pop(key, None)
+        flight.done.set()
+
+
+def _locked_verify(payload: dict, call, *, state: Path, wait: float, clock) -> dict:
+    import fcntl
+    state.mkdir(parents=True, exist_ok=True)
+    tickets = state / "verdict-verify.waiters"
+    tickets.mkdir(exist_ok=True)
+    ticket = tickets / f"{os.getpid()}-{secrets.token_hex(4)}"
+    ticket.touch()
+    started = clock()
+    line = {"target": str(payload.get("target_ref", ""))[:200], "waiters": 0}
+    try:
+        line["waiters"] = _waiters(tickets, ticket)
+        with (state / "verdict-verify.lock").open("a") as lock:
+            delay = 0.01
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if clock() - started >= wait:
+                        line.update(outcome="timeout", wait_ms=int((clock() - started) * 1000))
+                        _record(state, line)
+                        raise VerdictError(
+                            f"quipu /verdict/verify not attempted: another verify on this host "
+                            f"held the single-flight lock past {wait:.0f}s") from None
+                    time.sleep(min(delay, max(0.0, wait - (clock() - started))))
+                    delay = min(delay * 2, 0.25)
+            try:
+                line["wait_ms"] = int((clock() - started) * 1000)
+                try:
+                    answer = call()
+                except VerdictError:
+                    line["outcome"] = "failed"
+                    _record(state, line)
+                    raise
+                line["outcome"] = "verified"
+                _record(state, line)
+                return answer
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        ticket.unlink(missing_ok=True)
 
 
 def write(record: GateApproval, *, quipu, graph: str | None, seed: bytes, verifier: str) -> str:
@@ -535,7 +706,7 @@ def reconcile_signers(*, quipu, signers: dict, dry_run: bool = False) -> list[st
 def valid_job_pin(name, pin):
     """A registered per-job key is authority for one reviewer and PR head only."""
     return (isinstance(pin, dict) and set(pin) == {'public_key', 'principal', 'repo', 'pr', 'pr_node', 'head', 'author_agent'}
-            and isinstance(pin['principal'], str) and re.fullmatch(r'eph-review-[0-9a-f]{6}', pin['principal'])
+            and isinstance(pin['principal'], str) and _is_job_name(pin['principal'], 'review')
             and name == 'st-job-verifier.' + pin['principal']
             and isinstance(pin['public_key'], str) and _HEX_KEY.fullmatch(pin['public_key'])
             and isinstance(pin['repo'], str) and _REPO.fullmatch(pin['repo'])
@@ -584,6 +755,43 @@ def gates_query(pr: str, head: str, graph: str) -> str:
             + f"FILTER(?t IN ({classes})) }} }}")
 
 
+#: More heads than this with verdict records cannot be read as one history.
+HISTORY_HEADS = 32
+
+
+def heads_query(pr: str, graph: str) -> str:
+    """Every head that has a verdict record about the PR."""
+    classes = ", ".join("<" + iri + ">" for iri in (*aliases("GateApproval"), *aliases("Decision")))
+    return (f"SELECT DISTINCT ?head WHERE {{ GRAPH <{_graph(graph)}> {{ "
+            f"?v a ?t ; <{ontology_base()}aboutGitHubEntity> <{pr}> . "
+            + pattern("?v", "commitSha", "?head")
+            + f"FILTER(?t IN ({classes})) }} }} LIMIT {HISTORY_HEADS + 1}")
+
+
+def history(quipu, *, repo: str, pr: int, node_id: str, graph: str, signers: dict,
+            current: str | None = None, current_state: dict | None = None) -> list[dict]:
+    """Each counted verdict on the PR at ANY head: {verdict, head, at, by}.
+
+    Every head is read through approval(), so the rules for trust, vetoes and
+    the author agent are the same as for the current head; `current_state`, the
+    caller's approval() of `current`, is reused rather than verified twice.
+    Raises VerdictError when the heads cannot be listed completely."""
+    heads = sorted({_cell(r, "head") for r in quipu.query(heads_query(pr_iri(node_id), graph))} - {None})
+    if len(heads) > HISTORY_HEADS:
+        raise VerdictError(f"more than {HISTORY_HEADS} heads carry verdicts; history is unproved")
+    rows = []
+    for head in heads:
+        if not _SHA.fullmatch(head):
+            continue
+        state = (current_state if head == current and current_state is not None else
+                 approval(quipu, repo=repo, pr=pr, node_id=node_id, head=head, graph=graph,
+                          signers=signers))
+        # A superseded veto stays in the history: ruling B orders it itself.
+        for word in (*state["approvals"], *state["blocking"], *state.get("superseded", ())):
+            rows.append({"verdict": word["verdict"], "head": head, "at": word["at"], "by": word["by"]})
+    return rows
+
+
 def verdicts_query(gates: list[str], graph: str) -> str:
     values = " ".join(json.dumps(g) for g in gates)
     return (f"SELECT (STR(?ver) AS ?verdict) ?target ?verifier ?sig WHERE {{ VALUES ?target {{ {values} }} "
@@ -606,8 +814,24 @@ def author_agent(quipu, node_id: str, *, graph: str) -> str | None:
     return next(iter(agents)) if len(agents) == 1 else None
 
 
+# Rollback switch for the supersession rule in approval(). On by the lead's
+# ruling: a later trusted non-author approval of a head supersedes another
+# reviewer's earlier REQUEST CHANGES on it. Off restores "any reviewer's
+# veto blocks", the rule that held #1419's approved head forever.
+SUPERSEDE_ENV = "SHANTY_VERDICT_APPROVAL_SUPERSEDES"
+
+
+def approval_supersedes() -> bool:
+    """SUPERSEDE_ENV, on unless explicitly 0/off/false/no. Read from the
+    environment only: every st command already carries deployment [env] into
+    it (deployment.command_environment), and approval() is also called inside
+    sandboxed adapters that must not load or resolve a deployment root."""
+    value = (os.environ.get(SUPERSEDE_ENV) or "").strip().lower()
+    return value not in ("0", "off", "false", "no")
+
+
 def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
-             signers: dict) -> dict:
+             signers: dict, supersede: bool | None = None) -> dict:
     """The verified agent-verdict approval state of exactly `head`.
 
     The rules are chaski #49's (`github_routes.approval`), plus the signature:
@@ -617,7 +841,9 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     latest word on the head
     counts; an approval with no `changes` approves; an unknown author agent
     approves nothing (fail closed). Raises VerdictError when Quipu cannot be
-    read, which the caller treats as "not approved".
+    read, which the caller treats as "not approved". With `supersede` (default
+    approval_supersedes()), a `changes` recorded strictly before the newest
+    trusted approval of the head no longer blocks; it is listed as superseded.
 
     Trust is BOTH Quipu's `trusted` and a valid signature under a key pinned in
     `signers` (trusted_signers()), whose id is not an agent in this PR. Every
@@ -711,9 +937,21 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     if the_author and the_author in words:
         ignored.append({"record": words.pop(the_author)["record"], "why": "by the PR's author agent"})
     approvals = [w for w in words.values() if w["verdict"] == "approve"]
-    blocking = [w for w in words.values() if w["verdict"] == "changes"]
+    # The newest word on this head wins across reviewers, as ruling B already
+    # reads verdicts (outstanding_change_request). Each review job signs under
+    # its own name, so per-reviewer latest words left an earlier job's REQUEST
+    # CHANGES vetoing a later job's APPROVE of the same head forever (#1419).
+    # Only a trusted, non-author approval reaches `approvals`, and a tie keeps
+    # the veto. SUPERSEDE_ENV off: every veto blocks.
+    if supersede is None:
+        supersede = approval_supersedes()
+    newest_approval = max((w["at"] for w in approvals), default="") if supersede else ""
+    changes = [w for w in words.values() if w["verdict"] == "changes"]
+    blocking = [w for w in changes if w["at"] >= newest_approval]
     return {"approved": bool(approvals) and not blocking and the_author is not None,
-            "approvals": approvals, "blocking": blocking, "author_agent": the_author,
+            "approvals": approvals, "blocking": blocking,
+            "superseded": [w for w in changes if w not in blocking],
+            "author_agent": the_author,
             "author_agent_unknown": the_author is None, "ignored": ignored}
 
 
@@ -742,3 +980,9 @@ def work_request(description: str | None) -> dict | None:
             return obj
         start = description.find("{", start + 1)
     return None
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

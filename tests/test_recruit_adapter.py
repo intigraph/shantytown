@@ -182,3 +182,20 @@ def test_existing_fixed_file_tracker_is_a_second_native_exact_id_backend(entry,t
     candidate=other.resolve_ready('pull_request',c.event)
     assert candidate.item==item.id
     assert other.native_binding(item.id)==c.custody
+
+
+@pytest.mark.parametrize('name',['eph-review-raptor','eph-review-raptor-2'])
+def test_list_allocated_review_receipt_is_a_spawn(entry,monkeypatch,name):
+    """aegis-j91: the controller may report a configured list name."""
+    c=entry;e=c.entry;candidate=e.resolve_ready('pull_request',c.event)
+    original=adapter.recruit_endpoint.exchange
+    monkeypatch.setattr(adapter.recruit_endpoint,'exchange',lambda *a,**k:original(*a,**k)|{'name':name})
+    assert json.loads(e.spawn(candidate))['name']==name
+
+
+@pytest.mark.parametrize('name',['eph-task-raptor','eph-review-RAPTOR'])
+def test_non_review_receipt_name_is_not_a_spawn(entry,monkeypatch,name):
+    c=entry;e=c.entry;candidate=e.resolve_ready('pull_request',c.event)
+    original=adapter.recruit_endpoint.exchange
+    monkeypatch.setattr(adapter.recruit_endpoint,'exchange',lambda *a,**k:original(*a,**k)|{'name':name})
+    with pytest.raises(IdentityError,match='retain attempt'):e.spawn(candidate)

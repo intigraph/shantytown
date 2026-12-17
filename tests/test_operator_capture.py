@@ -212,7 +212,10 @@ def test_seed_link_writes_directive_and_tracked_by(tmp_path):
     linked = oc.track(tmp_path, f"{ONTO}{record.key}", SEED, writer=w)
     assert linked.directive and linked.tracked_by == [SEED]
     assert w.calls[1:] == [(record.key, "directive"), (record.key, f"tracked:{SEED}")]
-    assert f"q:aboutWorkItem a:{SEED}" in oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    # The work item is a full IRI: Quipu's SPARQL parser rejects a prefixed name
+    # whose local part has dots, and the read-back reuses this exact pattern.
+    emitted = oc.turtle(ONTO, linked, f"tracked:{SEED}")
+    assert f"q:aboutWorkItem <{ONTO}{SEED}> ." in emitted and f"a:{SEED}" not in emitted
     oc.track(tmp_path, record.key, SEED, writer=w)
     assert len(w.calls) == 3                               # relinking is not a second edge
 
@@ -331,7 +334,7 @@ def _cli_store(tmp_path, **card):
     return tmp_path
 
 
-def _inbox(monkeypatch, root, *, operator, sender="stiwi"):
+def _inbox(monkeypatch, root, *, operator, sender="operator-a"):
     from shantytown import cli
     monkeypatch.setattr(cli, "_panes", lambda a: _NoPanes())
     spawned = []
@@ -346,7 +349,7 @@ def _inbox(monkeypatch, root, *, operator, sender="stiwi"):
 
 def test_st_inbox_from_the_operator_is_captured_and_flushed_detached(tmp_path, monkeypatch):
     root = _cli_store(tmp_path)
-    rc, spawned = _inbox(monkeypatch, root, operator="stiwi")
+    rc, spawned = _inbox(monkeypatch, root, operator="operator-a")
     found = oc.records(root)
     assert [(r.text, r.recipient, r.channel) for r in found] == [("ship it", "dearing", "inbox")]
     assert spawned == [found[0].key]
@@ -363,7 +366,7 @@ def test_st_inbox_without_a_matching_operator_captures_nothing(tmp_path, monkeyp
 def test_st_inbox_relayed_off_host_is_captured_by_the_far_side_only(tmp_path, monkeypatch):
     root = _cli_store(tmp_path, host="far-host")
     monkeypatch.setenv("SHANTY_HOST", "this-host")
-    _inbox(monkeypatch, root, operator="stiwi")
+    _inbox(monkeypatch, root, operator="operator-a")
     assert not oc.spool_dir(root).exists() or oc.records(root) == []
 
 
@@ -411,7 +414,7 @@ def test_st_task_directive_refuses_an_unlinkable_ref_before_creating(tmp_path, m
     created = []
     monkeypatch.setattr(cli, "_tracker", lambda a: created.append(1) or (_ for _ in ()).throw(AssertionError))
     rc = cli.main(["--root", str(tmp_path), "task", "x",
-                   "--directive", "http://aegis.gastown.local/ontology/stiwi-directive-hand-minted"])
+                   "--directive", "http://aegis.gastown.local/ontology/operator-directive-hand-minted"])
     assert rc == cli.REFUSED and not created
     assert "not an operator message key" in capsys.readouterr().err
 
@@ -439,7 +442,7 @@ def test_an_env_only_operator_sender_is_claimed_not_verbatim(tmp_path, monkeypat
     """`SHANTY_AGENT=<operator> st inbox ...` from any agent shell must not mint
     the vocabulary real operator directives carry."""
     root = _cli_store(tmp_path)
-    _inbox(monkeypatch, root, operator="stiwi")
+    _inbox(monkeypatch, root, operator="operator-a")
     (record,) = oc.records(root)
     assert record.source_kind == oc.CLAIMED_KIND
     ttl = oc.turtle(ONTO, record, "message")
@@ -448,9 +451,9 @@ def test_an_env_only_operator_sender_is_claimed_not_verbatim(tmp_path, monkeypat
 
 def test_an_authenticated_operator_sender_is_verbatim(tmp_path, monkeypatch):
     from shantytown import actor_identity
-    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda **k: "stiwi")
+    monkeypatch.setattr(actor_identity, "authenticated_actor", lambda **k: "operator-a")
     root = _cli_store(tmp_path)
-    _inbox(monkeypatch, root, operator="stiwi")
+    _inbox(monkeypatch, root, operator="operator-a")
     (record,) = oc.records(root)
     assert record.source_kind == oc.SOURCE_KIND
     assert 'a:sourceKind "operator-verbatim"' in oc.turtle(ONTO, record, "message")
@@ -527,7 +530,7 @@ def test_a_relayed_off_host_send_is_captured_by_the_far_side(tmp_path, monkeypat
 
     monkeypatch.setattr(subprocess, "run", ssh)
     monkeypatch.setenv("SHANTY_HOST", "this-host")
-    _inbox(monkeypatch, near, operator="stiwi")
+    _inbox(monkeypatch, near, operator="operator-a")
     assert remote, "the send did not relay"
     assert not oc.spool_dir(near).exists() or oc.records(near) == []
     (record,) = oc.records(far)
@@ -782,7 +785,8 @@ def test_reclassification_is_dry_run_and_preserves_confirmed_records(tmp_path, c
     assert oc.reclassify(tmp_path, apply=True) == []
 
 
-def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, monkeypatch):
+@pytest.fixture
+def capture_registry(monkeypatch):
     import rdflib
     from shantytown import quipu
     class Registry:
@@ -798,6 +802,82 @@ def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, 
             self.graph.parse(data=turtle, format='turtle')
     registry = Registry()
     monkeypatch.setattr(quipu, 'QuipuRegistry', lambda **kw: registry)
+    return registry
+
+
+def test_missing_directive_profile_isolated_and_alerted(tmp_path, monkeypatch, capture_registry):
+    import rdflib
+    from urllib.error import HTTPError
+    from shantytown import quipu_auth
+
+    registry = capture_registry
+    registry.server = "https://example.org"
+    registry.timeout = 1
+    monkeypatch.setattr(quipu_auth, "write_headers", lambda server: {})
+    calls = []
+
+    def serve(req, timeout):
+        from io import BytesIO
+        name = json.loads(req.data).get("name")
+        calls.append(name)
+        if name is None:
+            return BytesIO(json.dumps({"classes": [ONTO + "OperatorMessage"]}).encode())
+        raise HTTPError(req.full_url, 400, "missing", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", serve)
+    for index in range(20):
+        record = oc.capture(tmp_path, f"instruction {index}", recipient="admin",
+                            session="test", channel="pane-prompt", received_at=AT,
+                            deliver=False)
+        record.directive = True
+        oc._save(tmp_path, record)
+    initial = oc.notices(tmp_path, now=AT)
+    done, failures = oc.flush(tmp_path)
+    assert done == len(failures) == 20
+    assert "40 statements" in " ".join(initial)
+    assert calls == [None, "quechua-capture-directive"]
+    assert all("directive:" in f and "quechua-capture-directive" in f and "HTTP 400" in f
+               for f in failures)
+    for record in oc.records(tmp_path):
+        assert record.owed() == ["directive"]
+        subject = rdflib.URIRef(ONTO + record.key)
+        assert (subject, rdflib.RDF.type, rdflib.URIRef(ONTO + "OperatorMessage")) in registry.graph
+        assert (subject, rdflib.RDFS.comment, rdflib.Literal(record.text)) in registry.graph
+    boundary = AT.replace(microsecond=0) + timedelta(minutes=30)
+    assert "CAPTURE ALERT" not in " ".join(oc.notices(tmp_path, now=boundary))
+    late = boundary + timedelta(seconds=1)
+    assert "CAPTURE ALERT (20 statements" in " ".join(oc.notices(tmp_path, now=late))
+    assert oc.flush(tmp_path, writer=Writer()) == (20, [])
+    assert "CAPTURE ALERT" not in " ".join(oc.notices(tmp_path, now=late))
+
+
+@pytest.mark.parametrize(("missing", "owed"), [
+    ("quechua-capture-directive", "directive"),
+    ("quechua-capture-workitem", "tracked:" + SEED),
+])
+def test_missing_profile_only_holds_its_statement(tmp_path, monkeypatch, capture_registry, missing, owed):
+    def shape(registry, name=None):
+        if name is None:
+            return {"classes": [ONTO + "OperatorMessage", oc.QUECHUA + "Directive"]}
+        if name == missing:
+            raise oc.CaptureRefused("HTTP 400")
+        return {"turtle": f"@prefix q: <{oc.QUECHUA}> . q:Directive q:verbatimText "
+                          "q:traceabilityDueAt ; q:aboutWorkItem q:WorkItem ."}
+
+    monkeypatch.setattr(oc, "_shape", shape)
+    record = oc.capture(tmp_path, TEXT, recipient="admin", session="s", channel="inbox",
+                        received_at=AT, deliver=False)
+    record.directive = True
+    record.tracked_by = [SEED]
+    oc._save(tmp_path, record)
+    done, failures = oc.flush(tmp_path)
+    assert done == 2 and len(failures) == 1 and missing in failures[0]
+    assert oc.load(tmp_path, record.key).owed() == [owed]
+
+
+def test_public_directive_writer_checks_vocabulary_and_exact_readback(tmp_path, monkeypatch, capture_registry):
+    import rdflib
+    registry = capture_registry
     def shape(registry, name=None):
         if name is None:
             return {'classes': [ONTO + 'OperatorMessage', oc.QUECHUA + 'Directive']}

@@ -1,5 +1,6 @@
 """Real Git preservation and refusal controls for stash-aware job reclamation."""
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -322,6 +323,77 @@ def test_ignored_paths_that_are_not_proven_kit_keep_the_tree(project, tmp_path, 
     assert result[0].endswith(f'kept ({reason})') and tree.exists()
 
 
+def _admits_within(root, seconds=2.0):
+    """Whether a spawn's admission (the ephemeral ledger lock) gets in within `seconds`."""
+    import threading
+    got = threading.Event()
+
+    def admit():
+        with eph.lock(root):
+            got.set()
+    thread = threading.Thread(target=admit, daemon=True)
+    thread.start()
+    return got.wait(seconds)
+
+
+@pytest.mark.parametrize('orphan', [True, False])
+def test_a_spawn_admits_within_2s_while_a_reap_is_mid_tree(project, monkeypatch, orphan):
+    root, _, tree = project
+    if not orphan:
+        eph.write(root, {'name': tree.name, 'state': eph.DONE})
+    probes = []
+    real_inspect, real_git = ew.inspect_tree, event_cleanup.git
+
+    def inspect(*args, **kwargs):
+        probes.append(('inspect', _admits_within(root)))
+        return real_inspect(*args, **kwargs)
+
+    def git(*args):
+        if 'remove' in args:
+            mark = (eph.read(root, tree.name) or {}).get('worktree_reaping')
+            probes.append(('remove', _admits_within(root)))
+            probes.append(('marked', orphan or (mark or {}).get('pid') == os.getpid()))
+        return real_git(*args)
+    monkeypatch.setattr(ew, 'inspect_tree', inspect)
+    monkeypatch.setattr(event_cleanup, 'git', git)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed') and not tree.exists()
+    assert {name for name, _ in probes} == {'inspect', 'remove', 'marked'}
+    assert all(ok for _, ok in probes), probes
+    if not orphan:
+        rec = eph.read(root, tree.name)
+        assert 'worktree_reaping' not in rec
+        assert rec['worktree_teardowns'][-1]['result'] == 'removed orphan'
+
+
+def test_a_live_reaping_mark_or_a_state_change_keeps_the_tree(project, monkeypatch):
+    root, _, tree = project
+    eph.write(root, {'name': tree.name, 'state': eph.DONE,
+                     'worktree_reaping': {'pid': 1, 'at': 0}})  # pid 1 is always alive
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith('kept (reap in progress by pid 1)') and tree.exists()
+    eph.write(root, {'name': tree.name, 'state': eph.DONE})
+    real = ew.inspect_tree
+
+    def respawned(*args, **kwargs):  # decided outside the lock, then the job came back
+        eph.write(root, {'name': tree.name, 'state': eph.LIVE})
+        return real(*args, **kwargs)
+    monkeypatch.setattr(ew, 'inspect_tree', respawned)
+    # interval_s=0: the first pass recorded an attempt; retry now, not next interval.
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False, interval_s=0)
+    assert result[0].endswith('kept (job state changed)') and tree.exists()
+    assert 'worktree_reaping' not in eph.read(root, tree.name)
+
+
+def test_a_dead_reapers_mark_does_not_hold_the_tree(project):
+    root, _, tree = project
+    eph.write(root, {'name': tree.name, 'state': eph.DONE,
+                     'worktree_reaping': {'pid': 2 ** 22 + 12345, 'at': 0}})
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed') and not tree.exists()
+    assert 'worktree_reaping' not in eph.read(root, tree.name)
+
+
 def _kept_tree(tmp_path, primary, name):
     tree = tmp_path / 'project-wt' / name
     git(primary, 'worktree', 'add', '-qb', 'wt/' + name, str(tree))
@@ -458,3 +530,33 @@ def test_derived_names_a_book_dir_only_beside_book_toml(tmp_path):
     assert event_cleanup.derived(tmp_path / 'book')
     assert event_cleanup.derived(tmp_path / '.pytest_cache')
     assert not event_cleanup.derived(tmp_path / 'books')
+
+
+def test_one_stash_read_per_inspection_and_fresh_proof_after_claim(project, monkeypatch):
+    root, _, tree = project
+    reads = []
+    original = sr.kit_stashes
+
+    def observe(*args, **kwargs):
+        reads.append(tree.exists())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sr, 'kit_stashes', observe)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert result[0].endswith(': removed')
+    assert reads == [True, True]
+
+
+def test_new_stash_between_inspection_and_claim_keeps_tree(project, monkeypatch):
+    root, _, tree = project
+    claim = ew._claim
+
+    def changed(*args, **kwargs):
+        stash(tree)
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(ew, '_claim', changed)
+    result = ew.reap_worktrees(root, pane_alive=lambda _: False)
+    assert 'kept (worktree changed or in use)' in result[0]
+    assert tree.exists()
+    assert git(tree, 'stash', 'list')

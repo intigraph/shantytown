@@ -43,6 +43,8 @@ st attach --no-start          attach only if already running; never create a ses
 st work                       the item and the board
   item <show|update|comment|close> <id>
                               exact-ID operations on the configured work tracker
+  recheck <item> unblocked    remove lapsed gates and verify the item reopened
+  recheck <item> still-blocked --who <party> --reason <condition> --recheck-at <future RFC3339>
   repool <item>               hand an item back to the pool: status -> open AND
                               assignee cleared, one verified write. Clearing the
                               assignee alone leaves it in_progress — off `bd ready`,
@@ -56,9 +58,11 @@ st work                       the item and the board
   cost [bead] [--sync]        parser-owned cost reads and closed-bead/metric publication
   triage [item ...]             preview Jev board suggestions; --publish comments only
   dream [--run]               inspect or run one bounded spare-capacity reflection cycle
-  jobs [new|list|check|run|history]
+  jobs [new|declare|list|check|run|history]
                               jobs declared in Quipu ([jobs] graph); `new` writes one
-                              (--weekly DAY HH:MM | --every), Chaski fires it. Cron and
+                              (--weekly DAY HH:MM | --every), Chaski fires it; `declare`
+                              writes one Chaski ScheduledJob node (enabled false) and
+                              prints the job_digest to pin. Cron and
                               interval job files are refused; other <root>/jobs/*.toml
                               files are deprecated; see docs/jobs.md
   directive [list|mark|dismiss|track|flush|reclassify]
@@ -70,7 +74,9 @@ st agent                      one agent
   spawn --pool <status|size N|config|pause|drain|resume>
                               see and manage the ephemeral pool: runtime size, pause (spawns queue),
                               drain (spawns refused, live jobs finish), resume. docs/ephemeral-agents.md
-  spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N]
+  spawn --ephemeral --job apply --item <id> --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS
+  spawn --run-apply  # inside the protected apply job only
+  spawn --ephemeral --job <review|merge|triage|task> --item <id> [--harness] [--repo R --pr N | --no-pr]
                               an EPHEMERAL agent for one job, managed by the administrator or a lead:
                               own worktree, deadline + turn/context budget, counted in the cap
                               and the governor, reports its verdict to the administrator and the
@@ -110,6 +116,9 @@ st agent                      one agent
   memory <agent> <capabilities|inspect|read|query|export|commit|deliver|stage|sync>
                               explicit versioned memory transport; no native root replacement
   history <agent>             captured transcripts, and whether the source survives
+  failure <agent>             a StopFailure hold and its record. --clear --reason TEXT
+                              retires it with a receipt (administrator or operator,
+                              never the held agent); delivery resumes next tend pass.
   remote {list|pair <agent>}  discover existing Codex servers or request a manual pairing code
   stats [agent] [--files]     files/skills plus provider tokens and cache dimensions
   stats --graph               graph-context adoption: what share of dispatches carried a
@@ -128,7 +137,11 @@ st fleet                      the whole crew
                               SURVIVAL band — which agents a usage throttle spares.
   init                        scaffold a NEW deployment (wizard): store, cards, hooks, config
   hold gaming [--clear|--status]
-                              hold local launches during a gaming session
+                              defer heavy builds during gaming by default;
+                              --launch-status / --builds-status split the exit code
+  halt [--set --reason R [--until T] [--resume-below P]|--clear|--status]
+                              fleet halt: no feeds, stop-hook wakes or ephemeral launches
+                              until T, until usage < P, or --clear; [halt] at = auto-enter
   window plan|drain|clear|release|abort <id>
                               transactional fleet-maintenance ledger + relaunch lease
   dashboard [admin]           live, tier-scoped view: roster/state/work, self-refreshing
@@ -146,15 +159,29 @@ st ops                        the installation
   subscribe                   watch quipu entity events; route governed workflows to the admin
   hooks <register|list|check> keep tools' registered hook bundles rendered, and check they are
   help <topic>                rationale pages: handoff/cycle, haul, inbox
-st <launch cmd> --despite-hold  launch THROUGH a gaming hold, for that one command
+st <launch cmd> --despite-hold  launch THROUGH a full gaming hold, for that one command
 ```
 
 PR event draining discovers CI triage from `filter=latest` check runs for the
 current head. Only completed `failure`, `timed_out` or `action_required` checks
 recruit CI repair; cancelled and pending reruns do not. Commit status failures
 also remain eligible. A CI triage launch is attempted once per repository, PR,
-head and failing check set, including a refused or failed launch. A new head or
-changed failing set is eligible again. Old `ci-red` triage events in the stream
+head and failing check set, including a launch that made a job which failed. A
+spawn refused before any job existed (the review cap, the governor, a full
+pool) ran nothing, so it is offered again on every drain until it expires, and
+the lead of the item's assignee gets one inbox notice per PR, head and refusal
+class (the refusal text with its numbers collapsed, so a count or a time in it
+does not notify on every drain); an expired refusal is not offered again. A failure whose only failed
+steps are PR-metadata steps (`Conventional squash title`) that the PR's
+current title now passes is settled `title-fixed-awaiting-event`: no job is
+rerun (a rerun replays the old title) and none is recruited, and the lead of
+the item's owner gets one notice per PR and head that the next
+edited/synchronize event re-runs CI. A title that still fails gets the usual
+repair. Every drain re-reads that head's latest runs: the title step runs
+first, so the tests behind it never ran, and a later run that fails outside
+metadata steps (or a title that fails again) reopens the event and recruits
+the usual repair once. A recheck the reads cannot prove leaves the settlement
+standing and the drain reports UNKNOWN. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
 
@@ -203,11 +230,18 @@ context_threshold_pct = 60
 
 [session_budget.context_by_agent.alice]
 context_window = 200000
+
+# Capacity of the model a harness runs, for every card on that harness,
+# including ephemeral agents. Agent and role declarations still win.
+[session_budget.context_by_harness.codex]
+context_window = 258400
 ```
 
 Declare the actual deployment window; transcript model names can omit window
 variants. Role and agent overrides inherit global settings; an agent override takes
-precedence over its role. Use agent declarations for mixed-model crews. Without an explicit window, Codex uses the server-provided `model_context_window`
+precedence over its role. Use harness windows for mixed-harness crews and agent
+declarations for exceptions. An explicit fleet window would otherwise also apply
+to harnesses whose transcripts report their own capacity. Without an explicit window, Codex uses the server-provided `model_context_window`
 from the same usage record. Claude needs a declaration; missing capacity reports
 UNKNOWN. Enabling any context setting enables coverage for the whole crew:
 otherwise undeclared agents use a 50% threshold with no assumed capacity. A
@@ -506,7 +540,7 @@ which does not prove enforcement is active. Missing, malformed or unparseable
 records remain `UNKNOWN` with null counts. Reading this report changes neither
 the audit file nor queue enforcement mode.
 
-Fifty-one. Eight verbs at the top level and forty-three grouped commands under five groups
+Fifty-four. Eight verbs at the top level and forty-six grouped commands under five groups
 (`work`, `agent`, `fleet`, `repo`, `ops`). A group is a namespace and runs nothing, so it earns no
 slot; the count is the leaves. The flat spellings from before the grouping (st cycle for
 st agent cycle, and so on) still parse into the same handler, print one line on stderr saying
@@ -536,7 +570,10 @@ trust rewrites preserve the fingerprint while the notify remains unchanged.
 The twenty-sixth is **dream**: the inspect/preview/manual-run surface for bounded
 background reflection. Cycles require explicit admission; `tend` never creates
 them because an interval elapsed. Status shows the last cycle, rotation and
-capacity policy without running supervision.
+capacity policy without running supervision. With lead Stop cycles enabled,
+`st fleet tend` shows each participating lead's latest result. The owning lead
+can file a reviewed batch with `st work dream --file-proposals CYCLE FILE`.
+See [Dream](dream.md) for the JSON format and admission rules.
 
 The twenty-seventh is **defer**: the tracker already knew how to hide work, but bare
 deferral did not require the deferrer to state whether the blocker was a bead, human,
@@ -556,13 +593,35 @@ deferral and removes old blocker-kind labels. The dependency controls readiness.
 A date-only bead request refuses before writing; no unchecked `blocked:bead`
 label is added. Dry runs validate the gate without writing either item or edge.
 
+On Seeds 0.39, `st work defer ITEM external` writes a native `sd blockers gate`.
+The caller owns the recheck, falling back to the assignee when the caller is
+unavailable. Supply a future `--until` or a date marker to set the recheck.
+For an event without a deadline, Seeds supplies its seven-day gate lifetime.
+Seeds projects a gate onto `blocked` only from `open`. For active work,
+one update keeps the assignee and sets `open`, the reason and the hold
+together. This keeps the item out of `ready` even if verification fails.
+For an undated event, reopening or replacing a gate uses a temporary
+seven-day hold. The command clears it after verifying the native gate.
+If interrupted, check the stored date and gate before retrying.
+A matching gate that never blocked the item is replaced. While the gate is
+active on a blocked item, `st work item show` reports
+`blocker_kind: blocked:external` without adding a persistent label.
+The command verifies the active gate and `blocked` status. A recheck is a
+reminder to assess the condition again, not evidence that the event happened.
+
+Re-deferring the same request leaves its gate intact. To change a gate, the
+command checks for a single gate created by this path, stages the new notes,
+checks the gate again, then clears and replaces it. These are separate writes.
+If interrupted, inspect the item's notes and `sd show ITEM --json` gate list
+before retrying. Multiple or unrelated active gates require separate resolution.
+
 CI, review and merge waits stay `in_progress`, including P0 and milestone work.
 Record the exact head/run/review wake on the item. `st work defer` refuses both
 `ci-terminal:`/`pr-merged:` conditions and explicit CI/review/merge waits before
 any write, even with a 24-hour backstop, `--window` or `--dry-run`. Historical
 CI/PR deferrals remain readable; this does not manufacture green CI or release
 any existing gate. Record real technical prerequisites as dependency edges;
-external non-CI gates name their event with `blocked:external`.
+external non-CI gates name their event with `st work defer ITEM external`.
 
 Other admitted asynchronous waits still require a testable condition and the
 existing backstop. A real scheduled appointment may use `--window --until <UTC time>`; this never bypasses CI, human decisions, dependency checks or resume gates.
@@ -583,7 +642,7 @@ and parked labels, future deadlines and other open dependencies
 continue to hold the item. The scheduled sweep reads the complete item and its
 condition again before reopening it.
 
-A `blocked:external` hold can be satisfied by an unambiguous `closed:`,
+A legacy `blocked:external` hold can be satisfied by an unambiguous `closed:`,
 `release:` or `installed:` condition only when its evaluator returns a definite
 MET. An unmet condition, an UNKNOWN read, additional prose or a human/access
 hold keeps the item deferred. A `date:` review never grants that permission.
@@ -773,6 +832,28 @@ patrols on harness session crons that died with the session. A job file is
 evaluated by the tend pass, so it inherits the root, the journal and the crash
 isolation. It is a command and not a tend flag for dream's reason: "what runs,
 when, and did it work" has to be readable without running supervision.
+
+The fifty-fourth is **failure**: the reviewed end of a StopFailure hold. A
+safeguard-blocked record suppresses every wake, escalation and tend delivery to
+the held agent until someone reviews it, and the reviewer is the administrator.
+When the administrator itself was held, nothing could clear the record but a
+hand `mv`, and its stop events and alerts went silent for 33 hours. `st agent
+failure <agent>` shows the record; `--clear --reason TEXT` moves it to
+`stop-failures.retired/` with a receipt inside it and a line in
+`receipts.jsonl`. The administrator or the operator may clear a hold; the held
+agent and ephemeral jobs may not. Three more rules close the same silence:
+
+- `st fleet tend` pages the operator (a durable inbox message to
+  `SHANTY_OPERATOR`, else the first `[inbox] operators` name) on the first pass
+  that sees the administrator held, and about any other agent held for 30
+  minutes. It re-pages every 30 minutes until the hold ends. With no operator
+  declared, the pass says the page is UNKNOWN on stderr.
+- A fresh conversation in the held launch (a new `session_id` on a clean Stop,
+  as after `/clear`) or three clean Stops downgrade the hold to the alert
+  `safeguard-recovered`. An alert holds no delivery, and the next stop event
+  carries the note. The record stays until someone clears it.
+- The safeguard sweep is mandatory in every tend pass, so the sweep budget
+  cannot defer a page.
 
 The binary is **`st`**, not `shanty`: `shanty` is Stiwi's own tmux command and ours would shadow it
 on PATH. This doc said `shanty` in all 29 of its examples long after the entry point was `st`, so
@@ -968,7 +1049,10 @@ identities through repository-scoped head-SHA lookup, bounded task pagination an
 fresh internal PR evidence; see [ephemeral agents](ephemeral-agents.md).
 Forgejo landing is synchronous through the installed native `pr-risk.py merge
 --forge forgejo --expected-head` helper after a successful, nonempty combined
-status. The helper retains review, holds and serialization policy. This never
+status. Shantytown runs the helper with its Python interpreter, so a
+read-only script needs no executable bit. A nonzero exit leaves the outcome
+unconfirmed and requires inspection before retrying. The helper retains
+review, holds and serialization policy. This never
 arms Forgejo merge-when-checks. A merge is acknowledged only after PR read-back;
 exact-main CI verification remains a handoff.
 
@@ -997,7 +1081,22 @@ request rates or the one-hour acceptance target.
 
 
 Ephemeral spawn readiness overrides accept a nonempty reason:
-`--despite-credential`, `--despite-publication`, `--despite-governor`, and
-`--despite-red-base`. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
+`--despite-credential`, `--despite-publication`, `--despite-governor`,
+`--despite-red-base` and `--despite-landed`. The last allows a follow-up task
+after a no-change report, a merged PR or approval of the current PR head. See [Deterministic spawn preflight](ephemeral-agents.md#deterministic-spawn-preflight)
 for the checked declarations, UNKNOWN results, retained boundaries and ledger
 attribution. An override changes readiness admission, not the job's authority.
+
+### Re-checking lapsed Seeds gates
+
+With external unlock reminders enabled, the reminder reader inspects the exact
+item for each pending Seeds unlock. A blocked item with all gates lapsed appears
+on its owner's anchor and at Stop. A missing or down owner sends the reminder
+to the administrator. Ranking shows the oldest lapses, identifies missing live
+owners and raises P0 and P1 lapses. Acknowledging delivery keeps the duty open.
+
+Use `st work recheck <item> still-blocked --who human --reason "waiting for approval" --recheck-at <future-RFC3339>`
+to replace the expired condition. Use `st work recheck <item> unblocked` once
+the condition has been met. Both commands check current gates and verify the
+result. Seeds gate commands have no revision precondition. Coordinate concurrent
+edits and inspect the item before retrying an uncertain result.

@@ -61,7 +61,7 @@ def test_marker_only_writer_output_resumes_once_when_condition_is_met(tmp_path):
     assert w.released == ["waiter"]
 
 
-@pytest.mark.parametrize("prose", ["Needs Stiwi sign-off", "Waiting for owner judgement."])
+@pytest.mark.parametrize("prose", ["Needs the operator sign-off", "Waiting for owner judgement."])
 def test_reason_prose_is_still_a_judgement_gate(tmp_path, prose):
     w = World(tmp_path, prose)
     w.sweep()
@@ -84,7 +84,7 @@ def test_unmet_and_unknown_closure_reads_stay_held(tmp_path, answer):
 
 
 @pytest.mark.parametrize("suffix", [
-    "\nNeeds Stiwi sign-off",
+    "\nNeeds the operator sign-off",
     "\nresume_when: closed:another-blocker",
     "\ngate_scope_flag: human approval still required",
     "\nunknown_field: pending",
@@ -121,14 +121,14 @@ def test_duplicate_provenance_envelopes_are_not_discarded(tmp_path):
 
 
 def test_historical_prose_is_not_erased_by_a_new_closed_marker(tmp_path):
-    w = World(tmp_path, old_notes="Needs Stiwi sign-off")
+    w = World(tmp_path, old_notes="Needs the operator sign-off")
     w.sweep()
     assert not w.released
 
 
 def test_fresh_read_finds_new_prose_before_mutation(tmp_path):
     w = World(tmp_path)
-    w.sweep(fresh=lambda row: dict(row, notes=row["notes"] + "\nNeeds Stiwi sign-off"))
+    w.sweep(fresh=lambda row: dict(row, notes=row["notes"] + "\nNeeds the operator sign-off"))
     assert not w.released
 
 
@@ -156,7 +156,7 @@ def test_met_external_condition_never_clears_human_or_access_holds(tmp_path, mon
 
 @pytest.mark.parametrize("condition", MECHANICAL)
 def test_met_external_condition_never_discards_prose(tmp_path, monkeypatch, condition):
-    w = World(tmp_path, "Needs Stiwi sign-off", condition=condition, kind="external")
+    w = World(tmp_path, "Needs the operator sign-off", condition=condition, kind="external")
     monkeypatch.setattr(resume_kinds, "evaluate", lambda *_: (True, "private fact met"))
     w.sweep()
     assert not w.released

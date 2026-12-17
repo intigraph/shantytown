@@ -173,8 +173,14 @@ class ReviewAdapter:
                 or receipt['state'] != 'launched' or receipt['live'] is not True
                 or receipt['operation'] != hashlib.sha256(recruit_request.message(body)).hexdigest()
                 or receipt['head'] != request.head or not isinstance(receipt['name'], str)
-                or not re.fullmatch('eph-review-[0-9a-f]{6}', receipt['name'])):
+                or not _is_job_name(receipt['name'], 'review')):
             # The send may already have spent its nonce. Never retry or accept
             # prepared/refused/mismatched output as a confirmed spawned job.
             raise IdentityError('controller launch receipt unproved; retain attempt')
         return json.dumps(receipt, sort_keys=True, separators=(',', ':'))
+
+
+def _is_job_name(name, *kinds):
+    """The shared allocated-job-name rule (aegis-j91); imported lazily, no cycle."""
+    from .ephemeral import is_job_name
+    return is_job_name(name, *kinds)

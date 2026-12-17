@@ -105,7 +105,7 @@ def test_compose_omits_SHANTY_ROOT_when_the_runtime_has_no_root():
 
 
 def test_compose_enables_remote_control_BY_DEFAULT(monkeypatch):
-    """Remote Control is on for every agent, named after the agent (Stiwi
+    """Remote Control is on for every agent, named after the agent (the operator
     2026-07-19). A fleet you cannot reach is a fleet you cannot run: a crew
     session sat unreachable for a day with an unsubmitted prompt in its input
     line and no way to drive it from outside. Default, not opt-in — the agent you

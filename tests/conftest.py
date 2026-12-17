@@ -65,6 +65,9 @@ def _no_host_verdict_signers(monkeypatch, tmp_path):
     Tests of signer custody install their own explicit fixture after this."""
     from shantytown import gate_verdict
     monkeypatch.setattr(gate_verdict, "TRUSTED_SIGNERS_PATH", tmp_path / "no-host-signers.json")
+    # The verify single-flight lock is host-wide by design; a test must not
+    # queue behind (or write metrics into) the operator's real state dir.
+    monkeypatch.setattr(gate_verdict, "verify_state_dir", lambda: tmp_path / "verify-state")
 
 
 @pytest.fixture(autouse=True)
@@ -496,3 +499,25 @@ def _no_host_job_worktree_inventory(monkeypatch):
     scanner = ephemeral_worktrees.inventory
     monkeypatch.setattr(ephemeral_worktrees, 'inventory', lambda: iter(()))
     return scanner
+
+
+@pytest.fixture
+def full_gaming_hold():
+    """Exercise the opt-in launch refusal without changing other detector defaults."""
+    from shantytown import gaming
+
+    def hold(root):
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / 'shantytown.toml').open('a') as stream:
+            stream.write('\n[[quiet_time.detector]]\nname="gaming"\nkind="steam"\neffect="full"\n')
+        gaming.manual(root)
+
+    return hold
+
+
+@pytest.fixture(autouse=True)
+def _neutral_operator_policy(monkeypatch):
+    """Tests see the neutral [operator] defaults, never this host's deployment
+    config. A test that needs another policy sets its own."""
+    from shantytown import config, operator_policy
+    monkeypatch.setattr(operator_policy, '_load', lambda root=None: (config.OperatorPolicy(), None))

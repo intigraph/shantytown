@@ -138,3 +138,113 @@ def test_declared_typed_reads_preserve_the_expanded_wire_cells(monkeypatch):
 def test_declared_verbose_contract_cannot_be_downgraded(reader):
     with pytest.raises(ValueError, match="verbose"):
         reader(PROOF, "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1", 3, verbose=False)
+
+
+def strict_rows(query):
+    from shantytown import query_terms as terms
+
+    def uri(value):
+        return {"type": "uri", "value": value}
+
+    def literal(value, kind="string"):
+        return {"type": "literal", "value": value, "datatype": seeds_item.XSD + kind}
+
+    if "parentItem" in query:
+        rows = [dict(position=literal("2", "integer"), when=None,
+                     author=uri("urn:author"), gist=literal("urn:author"))]
+    else:
+        assert "SELECT ?graph ?s ?p ?value" in query
+        rows = [dict(graph=uri(GRAPH), s=uri(SUBJECT), p=uri(r["p"]),
+                     value=uri(r["o"]) if r["kind"] == "iri" else
+                     literal(r["o"], r["kind"].removeprefix(seeds_item.XSD)))
+                for r in item_rows()]
+    return dict(contract=terms.CONTRACT, result_kind="select", columns=list(rows[0]),
+                rows=rows, count=len(rows), truncated=False)
+
+
+def test_strict_item_and_context_same_fixture_both_transports(monkeypatch):
+    from shantytown import query_terms as terms
+    monkeypatch.setenv("ST_SEEDS_TYPED_CELLS", terms.FORMAT)
+    calls = []
+
+    def direct(request, *, timeout):
+        query = json.loads(request.data)["query"]
+        root = "aboutWorkItem" in query or "trackedBy" in query
+        calls.append("root" if root else "direct")
+        if root:
+            assert request.get_header("Accept") is None
+            result = dict(rows=[], count=0, truncated=False)
+        else:
+            assert request.get_header("Accept") == terms.MEDIA
+            result = strict_rows(query)
+        response = io.BytesIO(json.dumps(result).encode())
+        response.status = 200
+        response.headers = {"Content-Type": terms.MEDIA}
+        return response
+
+    def sdk(command, **kwargs):
+        calls.append("sdk")
+        assert command[-1] == "read-stream-query"
+        args = json.loads(kwargs["input"])
+        assert args["term_format"] == terms.FORMAT
+        result = strict_rows(args["query"])
+        return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
+
+    monkeypatch.setattr(seeds_plate, "urlopen", direct)
+    monkeypatch.setattr(seeds_push_read.subprocess, "run", sdk)
+    rendered = []
+    for push in ("0", "1"):
+        monkeypatch.setenv("ST_SEEDS_PUSH_READS", push)
+        ctx = work_context.context(Tracker(), "test-one", onto=ONTO)
+        assert ctx.item.title == "https://literal.example/title"
+        assert not any(s.unknown for s in ctx.sections)
+        rendered.append(work_context.render(ctx).encode())
+    assert rendered[0] == rendered[1]
+    assert calls == ["direct", "direct", "root", "root", "sdk", "sdk", "root", "root"]
+
+
+@pytest.mark.parametrize("bad", [None, {}, {"type": "literal", "value": "urn:example"},
+                                  {"type": "uri", "value": "not an iri"}])
+def test_strict_never_retries_unknown_or_far_scope(monkeypatch, bad):
+    from shantytown import query_terms as terms
+    monkeypatch.setenv("ST_SEEDS_TYPED_CELLS", terms.FORMAT)
+    monkeypatch.setenv("ST_SEEDS_PUSH_READS", "1")
+    monkeypatch.setattr(seeds_plate, "urlopen", lambda *a, **k: pytest.fail("fallback"))
+    answer = strict_rows("SELECT ?graph ?s ?p ?value")
+    if bad is None:
+        del answer["rows"][0]["value"]
+    else:
+        answer["rows"][0]["value"] = bad
+    monkeypatch.setattr(seeds_push_read, "read", lambda *a, **k: answer)
+    with pytest.raises(ValueError):
+        seeds_item.read_item(Tracker(), "test-one")
+    with seeds_read_cache.direct_reads(), pytest.raises(ValueError, match="profiling"):
+        seeds_item.read_item(Tracker(), "test-one")
+
+
+def test_strict_unavailable_reader_never_retries_on_primary(monkeypatch):
+    from shantytown import query_terms as terms
+    monkeypatch.setenv("ST_SEEDS_TYPED_CELLS", terms.FORMAT)
+    monkeypatch.setenv("ST_SEEDS_PUSH_READS", "1")
+    monkeypatch.setattr(seeds_plate, "urlopen", lambda *a, **k: pytest.fail("fallback"))
+
+    def refuse(*args, **kwargs):
+        raise seeds_push_read.ReaderUnavailable("unsupported version")
+
+    monkeypatch.setattr(seeds_push_read, "read", refuse)
+    with pytest.raises(seeds_push_read.ReaderUnavailable):
+        seeds_item.read_item(Tracker(), "test-one")
+
+
+def test_strict_select_preserves_typed_lexicals_duplicates_and_unbound():
+    from shantytown import query_terms as terms
+    row = dict(blank={"type": "bnode", "value": "b0"}, missing=None,
+               language={"type": "literal", "value": "un", "xml:lang": "fr",
+                         "datatype": terms.LANG})
+    for kind, value in [("dateTime", "2025-12-01T12:00:00Z"), ("date", "2025-12-01"),
+                        ("integer", "0001"), ("integer", "ill-typed")]:
+        row[kind + str(len(row))] = {"type": "literal", "value": value,
+                             "datatype": seeds_item.XSD + kind}
+    answer = dict(contract=terms.CONTRACT, result_kind="select", columns=list(row),
+                  rows=[row, row], count=2, truncated=False)
+    assert terms.validate(answer) == answer
