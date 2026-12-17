@@ -136,9 +136,11 @@ def test_waiting_head_does_not_reenter_drain_without_manual_go(store, tmp_path, 
     assert not launched
 
 
-@pytest.mark.parametrize('fault', ['clear', 'queued', 'unserved', 'young', 'stale',
+@pytest.mark.parametrize('fault', ['clear', 'queued', 'armed', 'missing-arms', 'unserved', 'young', 'stale',
                                  'ambiguous', 'moved', 'hold', 'partial', 'credential', 'restart', 'rounding', 'future'])
 def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
+    if fault in ("armed", "missing-arms"):
+        monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
     home = tmp_path
     credential = home / '.config/aegis/pushgateway_password'
     credential.parent.mkdir(parents=True)
@@ -174,9 +176,12 @@ def test_existing_machine_reader_contract(tmp_path, monkeypatch, fault):
     def run(argv, **kw):
         nodes = [dict(pullRequest=dict(number=8, headRefOid='c'*40))] if fault=='queued' else []
         return CompletedProcess(argv, 0, json.dumps(dict(data=dict(repository=dict(
-            nameWithOwner=REPO, mergeQueue=dict(entries=dict(nodes=nodes, totalCount=len(nodes),
+            nameWithOwner=REPO, pullRequests=dict(totalCount=1, pageInfo=dict(hasNextPage=False),
+                nodes=[dict(number=9, headRefOid=HEAD, autoMergeRequest={"enabledAt": "now"})]
+                if fault == "armed" else []),
+            mergeQueue=dict(entries=dict(nodes=nodes, totalCount=len(nodes),
             pageInfo=dict(hasNextPage=fault=='partial'))))))), '')
-    if fault in ('stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart', 'future'):
+    if fault in ('missing-arms', 'stale', 'ambiguous', 'moved', 'partial', 'credential', 'restart', 'future'):
         with pytest.raises(ValueError):
             serial.machine_read(gh=gh, run=run, get=get, now=lambda: clock, home=home,
                                         witness=dict(git_sha=MERGE, since=clock-2500, start=clock-3000))
@@ -402,3 +407,30 @@ def test_rank_by_priority_then_age_then_number_or_abort(tmp_path, monkeypatch, s
     serial.drain(tmp_path, machine=lambda _: snapshot(), inspect=inspect,
                  arm=lambda row, _: calls.append(row["pr"]) or ("enqueued", "ok"))
     assert calls == ([] if expected is None else [expected])
+
+
+def test_empty_event_stream_drains_retained_approval(store, tmp_path, monkeypatch, capsys):
+    import subprocess
+    from types import SimpleNamespace
+    from shantytown import cli, work_item
+    from test_ephemeral import _st
+
+    root, _, launched = store
+    forge = RankedForge()
+    stream = tmp_path / "events.jsonl"
+    stream.write_text("")
+    serial.admit(root, REPO, 7, HEAD, read=None, perform=lambda: pytest.fail("no proof"))
+    monkeypatch.setenv("SHANTY_SERIAL_AUTO_ENQUEUE", "1")
+    monkeypatch.setattr(serial, "machine_read", lambda **kw: snapshot())
+    monkeypatch.setattr(cli, "_gh_json", forge.gh)
+    monkeypatch.setattr(cli, "_spawn_review_mode", lambda *a, **kw: "non-author")
+    monkeypatch.setattr(cli, "_spawn_verdict_policy", lambda _: (SimpleNamespace(verdict_graph="graph"), None))
+    monkeypatch.setattr(cli, "_spawn_verdict_approval", lambda *a, **kw: {"approved": True})
+    monkeypatch.setattr(cli, "_drain_event_job_item", lambda *_: "it-1")
+    monkeypatch.setattr(work_item, "exact", lambda *_: SimpleNamespace(priority=1))
+    original = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: forge.run(argv, **kw)
+                        if argv[0] == "gh" else original(argv, **kw))
+    assert _st(root, "--drain-events", str(stream)) == cli.OK
+    assert f"serial-landing {REPO}#7@{HEAD} enqueued" in capsys.readouterr().out
+    assert len(forge.calls) == 1 and not launched

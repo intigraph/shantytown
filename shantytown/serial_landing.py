@@ -170,9 +170,9 @@ def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None, s
                 state["serving"] = snapshot.get("witness")
         except Exception:
             snapshot = None
-        why = decision(repo, pr, head, snapshot)
-        reserved = state["reservation"]
-        if reserved and (reserved["pr"], reserved["head"]) != (pr, head):
+        why = (decision(repo, None, None, snapshot) if selected is not None
+               else decision(repo, pr, head, snapshot))
+        if reserved:
             # Only an exact terminal observation can release an unknown effect.
             terminal = snapshot.get("previous") if isinstance(snapshot, dict) else None
             identity = (isinstance(snapshot, dict) and snapshot.get("repo") == REPO
@@ -188,7 +188,7 @@ def admit(root, repo, pr, head, *, read, perform, dry_run=False, machine=None, s
             else:
                 state["reservation"] = None
         if selected is not None and not why:
-            why = decision(repo, None, None, snapshot) or selected(snapshot["merge_sha"])
+            why = selected(snapshot["merge_sha"])
         if why:
             if not dry_run:
                 _save(path, state)
@@ -311,7 +311,15 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
     at, start, scraped = process()
     # A stable process cannot change its compiled git SHA. Re-read serving and
     # main identities around the metrics and native queue reads to detect drift.
-    answer = run(['gh', 'api', 'graphql', '-f', 'query=' + _QUEUE],
+    query = _QUEUE
+    if automatic():
+        # Auto-merge requests can precede native queue membership.
+        query = query.replace("nameWithOwner", """nameWithOwner
+          pullRequests(first:100, states:OPEN, baseRefName:"main") {
+            totalCount pageInfo { hasNextPage }
+            nodes { number headRefOid autoMergeRequest { enabledAt } }
+          }""")
+    answer = run(['gh', 'api', 'graphql', '-f', 'query=' + query],
                  capture_output=True, text=True, timeout=60)
     if answer.returncode:
         raise ValueError('queue UNKNOWN')
@@ -325,6 +333,16 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
             or (entries.get('pageInfo') or {}).get('hasNextPage') is not False):
         raise ValueError('complete queue UNKNOWN')
     queued = [dict(pr=n['pullRequest']['number'], head=n['pullRequest']['headRefOid']) for n in nodes]
+    armed = []
+    if automatic():
+        pulls = repository.get("pullRequests") or {}
+        rows = pulls.get("nodes")
+        if (not isinstance(rows, list) or pulls.get("totalCount") != len(rows)
+                or (pulls.get("pageInfo") or {}).get("hasNextPage") is not False
+                or len({row["number"] for row in rows}) != len(rows)):
+            raise ValueError("complete arm coverage UNKNOWN")
+        armed = [dict(pr=row["number"], head=row["headRefOid"]) for row in rows
+                 if row["autoMergeRequest"] is not None]
     after_at, after_start, after_scraped = process()
     if after_start != start or after_at-at > 90:
         raise ValueError('serving process changed or observation expired')
@@ -349,7 +367,7 @@ def machine_read(*, gh, run, get=_http_json, now=time.time, home=None, witness=N
               and scraped > witness['since'] and after_scraped > witness['since']
               and 0 < start <= at-35*60)
     return dict(repo=REPO, branch='main', complete=True, merge_sha=merge,
-                deployed_sha=after.get('git_sha'), queued=queued, armed=[], order=[],
+                deployed_sha=after.get('git_sha'), queued=queued, armed=armed, order=[],
                 stable=stable, witness=witness, hold=held,
                 previous=dict(pr=merged_pr.get('number'), head=(merged_pr.get('head') or {}).get('sha'),
                               state='merged', merge_sha=merge))
@@ -367,10 +385,16 @@ def candidate(row, base, *, gh, run, verdict, priority):
         raise ValueError("PR identity UNKNOWN")
     if info["head"]["sha"] != head:
         return "head changed after approval"
-    if info["state"] != "open" or info["draft"] is not False:
-        return "closed or draft"
+    if info["state"] == "closed":
+        return "closed"
+    if info["state"] != "open" or type(info["draft"]) is not bool:
+        raise ValueError("PR state UNKNOWN")
+    if info["draft"]:
+        return "draft"
     if info["base"]["ref"] != "main" or info["base"]["sha"] != base:
         raise ValueError("base changed")
+    if not info["head"]["ref"] or not isinstance(info["labels"], list):
+        raise ValueError("branch or labels UNKNOWN")
     if release_branch(info):
         return "release PR"
     if {label["name"].casefold() for label in info["labels"]} & {"hold", "do-not-merge"}:
@@ -401,6 +425,11 @@ def candidate(row, base, *, gh, run, verdict, priority):
         raise ValueError("reviews UNKNOWN")
     signed = verdict(pr, info["node_id"], head)
     comments = eph.pr_comments(gh, REPO, pr)
+    for comment in comments:
+        first = comment["body"].split("\n", 1)[0].strip()
+        if eph._VERDICT_COMMENT.fullmatch(first) and (
+                not comment.get("author_association") or not comment.get("created_at")):
+            raise ValueError("verdict comment UNKNOWN")
     rows = eph.review_verdicts(reviews, comments, signed)
     for entry in rows:
         stamp = datetime.fromisoformat(entry["at"])
@@ -435,9 +464,13 @@ def drain(root, *, machine, inspect, arm, log=print):
     """Rank retained approvals once. Admission rechecks under the serial lock."""
     if not automatic():
         return
+    from .pr_drain_budget import Exhausted
+
     rows = []
+    reported = set()
 
     def report(row, reason):
+        reported.add(row["pr"])
         log(f"serial-landing {REPO}#{row['pr']}@{row['head']} {reason}")
 
     try:
@@ -456,12 +489,23 @@ def drain(root, *, machine, inspect, arm, log=print):
                     report(row, "skipped: " + why)
                 return
         ranked = []
+        obsolete = []
         for row in rows:
             key = inspect(row, proof["merge_sha"])
             if isinstance(key, str):
                 report(row, "skipped: " + key)
+                if key in {"closed", "head changed after approval"}:
+                    obsolete.append(row)
             else:
                 ranked.append((key, row))
+        if obsolete:
+            with _locked(root) as path:
+                state = _read(path)
+                for row in obsolete:
+                    number = str(row["pr"])
+                    if state["waiting"].get(number) == row:
+                        del state["waiting"][number]
+                _save(path, state)
         if not ranked:
             return
         ranked.sort()
@@ -484,4 +528,7 @@ def drain(root, *, machine, inspect, arm, log=print):
         if not rows:
             log(f"serial-landing state UNKNOWN ({type(exc).__name__})")
         for row in rows:
-            report(row, f"skipped: UNKNOWN ({type(exc).__name__})")
+            if row["pr"] not in reported:
+                report(row, f"skipped: UNKNOWN ({type(exc).__name__})")
+        if isinstance(exc, Exhausted):
+            raise
