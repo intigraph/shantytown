@@ -279,8 +279,12 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     if forge == 'forgejo':
         info.pop('author_association')
     calls = []
+    page = 'limit=50' if forge == 'forgejo' else 'per_page=100'
+    evidence = [f'repos/owner/repo/issues/7/comments?{page}', f'repos/owner/repo/pulls/7/reviews?{page}']
     def request(path):
         calls.append(path)
+        if path in evidence:
+            return []
         if path == 'repos/owner/repo':
             return dict(full_name='owner/repo', archived=False, mirror=False,
                         permissions={'push': True})
@@ -297,6 +301,7 @@ def test_pr_spawn_uses_configured_forge(store, monkeypatch, forge, job):
     assert _st(root, '--ephemeral', '--job', job, '--repo', 'owner/repo', '--pr', '7',
                '--item', 'item-1', '--head', SHA, '--harness', 'claude', '-n') == cli.OK
     assert bool(calls) == (job != "review" or forge == "forgejo")
+    assert [path for path in calls if path in evidence] == (evidence if job == 'task' else [])
     assert not launched
 
 

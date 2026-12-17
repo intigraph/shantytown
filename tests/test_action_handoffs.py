@@ -337,3 +337,83 @@ def test_tend_sweep_reads_the_named_receipt(tmp_path, monkeypatch):
     box.mark_read('lead', [m.id for m in box.unread('lead')])
     assert [r[0] for r in run(4600)] == ['lead']
     assert len(box.unread('lead')) == 1
+
+
+@pytest.mark.parametrize('backend', ['files', 'message-graph'])
+def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypatch, capsys, backend):
+    from shantytown import action_handoffs, cli, ephemeral, notify
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
+    args = NS(root=tmp_path, backend='files', count=True)
+    if backend == 'message-graph':
+        from test_message_graph_inbox import _box
+        raw, tracker = _box()
+
+        def counted(to):
+            rows = [m for m in tracker.msgs if m['to'] == to and m['read_at'] is None]
+            return dict(messages=rows, total=len(rows), has_more=False)
+
+        tracker.message_inbox = counted
+        monkeypatch.setattr(cli, '_raw_inbox', lambda *_: raw)
+    box = cli._inbox(args)
+    crew = [Agent(name='holder', reports_to='lead'), Agent(name='lead')]
+    states = {'holder': NS(state='idle'), 'lead': NS(state='busy')}
+    active = [dict(id='work-123', assignee='holder', status='in_progress')]
+    monkeypatch.setattr(notify, 'agent_states', lambda *_: states)
+    monkeypatch.setattr(ephemeral, 'live', lambda _: [])
+
+    def tick(hour):
+        monkeypatch.setattr(action_handoffs, 'time', NS(time=lambda: hour * 3600))
+        return action_handoffs.tend_sweep(tmp_path, crew, None, None, NS(),
+                                          lambda: active, lambda: box)
+
+    def count(expected):
+        assert cli._inbox_read(args, 'lead') == cli.OK
+        assert capsys.readouterr().out.strip() == str(expected)
+
+    tick(0)
+    count(0)
+    assert len(tick(1)) == 1
+    first, = box.raw.unread('lead')
+    for hour in range(2, 7):
+        assert tick(hour) == []
+    count(1)
+    total, rows = box.unread_view('lead')
+    assert total == len(rows) == 1
+    assert rows[0].id == first.id
+    assert 'idle 6h on work-123' in rows[0].body
+    assert 'last seen 1970-01-01 06:00:00Z, ticks 6' in rows[0].body
+    Handoffs(tmp_path).observe(NS(get=lambda _: NS(**active[0])), 'holder',
+                               'please apply work-123', target='target', now=22000)
+    active.append(dict(active[0], id='work-456'))
+    for hour in range(7, 25):
+        tick(hour)
+    count(1)
+    if backend == 'message-graph':
+        assert len(tracker.sent) == 1
+        assert tracker.list_calls == []
+    assert len(box.raw.unread('lead')) == 1
+    updated, = box.unread_selected('lead', [first.id])
+    assert 'idle 24h on work-123, waiting on target: apply' in updated.body
+    assert 'work-456' in updated.body
+    assert 'ticks 24' in updated.body
+    active.pop()
+    tick(25)
+    count(1)
+    ordinary = box.deliver('lead', 'ordinary mail')
+    states['holder'].state = 'busy'
+    tick(26)
+    assert box.unread('lead') == [ordinary]
+    assert box.get_message('lead', first.id).read
+    states['holder'].state = 'idle'
+    tick(27)
+    tick(28)
+    new, = [m for m in box.unread('lead') if m.id != ordinary.id]
+    assert new.id != first.id
+    box.mark_read('lead', [new.id])
+    del states['holder']
+    tick(29)
+    states['holder'] = NS(state='idle')
+    tick(30)
+    assert box.unread('lead') == [ordinary]
+    assert len(tick(31)) == 1

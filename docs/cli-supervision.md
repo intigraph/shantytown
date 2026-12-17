@@ -598,6 +598,10 @@ one only after the recipient has read it. A recipient whose pane is not live
 is still unread, or whose receipt cannot be read is recorded under
 `undeliverable` in the tend state and sent nothing; nothing is queued for it.
 Notices use durable inbox receipts independent of generic stop notifications.
+While the digest is unread, `st inbox` shows the latest stalls, duration,
+reason, UTC observation time and tick count on the same receipt. Tend marks
+that receipt read when all its stalls clear. An unreadable pane alone cannot
+prove recovery. The transport keeps the original payload for retries.
 Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for

@@ -753,9 +753,10 @@ retaining their existing order within each group.
 workspace preservation metrics (default: `administrator`). See lifecycle cleanup.
 
 CI-red inbox notices are opt-in: set `[env] SHANTY_CI_RED_NOTIFY = "true"`.
-The PR-event drain sends notices once admission finishes, including refusals
-and caps. A slow launch can delay delivery. The durable inbox uses the same
-backend as `st inbox -d`.
+After discovery and head selection, the PR-event drain processes CI-red events
+first. It sends a notice as soon as each new red event has an admission outcome,
+including a hold, refusal or cap. Discovery and that event's own launch can still
+delay delivery. The durable inbox uses the same backend as `st inbox -d`.
 The recipient is the item's crew assignee (an ephemeral assignee resolves to its
 job's `reports_to`), then the crew or ephemeral owner of the PR head branch.
 `[env] SHANTY_CI_RED_FALLBACKS` may contain a JSON object mapping repository
@@ -780,6 +781,9 @@ switch. When enabled, `owner` names the protected Quipu owner-map key,
 list of exact graph IRIs and `references` is an optional disjoint list of
 same-owner reference graph IRIs. `merge` accepts `"atomic"` (the default bound
 mini lifecycle) or `"held"` (standalone UNBOUND proposals, with empty references).
+For Seeds proposal writes in held mode, include both the board graph and its
+`#seeds-provenance` graph in `writable`. Seeds refuses a create if the
+provenance graph is missing.
 Held mode verifies and retains the final local head without merging or retiring;
 a verified hold does not change the job verdict. Duplicate members and unsupported settings
 refuse configuration. See [per-agent minis](per-agent-minis.md#default-off-controller-adapter)

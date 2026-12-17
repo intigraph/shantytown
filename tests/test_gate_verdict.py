@@ -23,6 +23,7 @@ from shantytown import cli, config  # noqa: E402
 from shantytown import ephemeral as eph  # noqa: E402
 from shantytown import gate_verdict as gv  # noqa: E402
 from shantytown import pr_preflight  # noqa: E402
+from test_pr_preflight import candidate  # noqa: E402,F401
 
 HEAD = "a" * 40
 NODE = "PR_kwDOExample42"
@@ -462,13 +463,74 @@ def test_st_repo_pr_records_authored_by_agent_for_chaski(q):
     assert gv.author_agent(q, NODE, graph=GRAPH) is None     # two authors: none (fail closed)
 
 
-def test_authorship_is_off_by_default_and_needs_an_agent(q):
+def test_forgejo_create_without_node_id_records_authorship(q, candidate):
+    """Forgejo's create reply has no node_id; authorship used to fail every
+    Forgejo publication with "create result missing node_id"."""
+    from test_forgejo_publication import Forgejo, REPO
+    api = Forgejo()
+    result = pr_preflight.run(".", REPO, "main", "project-new", "Body", "Title", [],
+                              create=True, api=api)
+    node = gv.forgejo_pr_node(REPO, 99)
+    assert result["node_id"] == node
+    note = pr_preflight.record_authorship(result, actor="lex", quipu=q,
+                                          policy=config.Ephemeral(verdict_graph=GRAPH))
+    assert note.startswith("recorded ") and "authoredByAgent lex" in note
+    assert gv.author_agent(q, node, graph=GRAPH) == "lex"
+    # Keyed per repository and number: another PR has no author from this write.
+    assert gv.author_agent(q, gv.forgejo_pr_node(REPO, 98), graph=GRAPH) is None
+
+
+def test_github_create_without_node_id_still_fails_loudly(q):
+    """The Forgejo fallback must not hide a genuinely malformed GitHub reply."""
+    assert pr_preflight.created_node(lambda *a: None, "o/n", {"number": 5}) is None
+    note = pr_preflight.record_authorship({"created": "u", "number": 5, "node_id": None},
+                                          actor="lex", quipu=q, repo="o/n",
+                                          policy=config.Ephemeral(verdict_graph=GRAPH))
+    assert note == "NOT recorded: create result missing node_id" and q.knots == []
+
+
+def test_authorship_is_off_by_default_and_needs_an_agent(q, tmp_path, capsys):
     assert pr_preflight.record_authorship({"created": "u", "node_id": NODE}, actor="lex",
-                                          quipu=q, policy=config.Ephemeral()) == ""
+                                          quipu=q, root=tmp_path) == (
+        f"authorship off: no verdict_graph configured at {tmp_path}")
+    assert capsys.readouterr().err == ""
     assert "no agent identity" in pr_preflight.record_authorship(
         {"created": "u", "node_id": NODE}, actor="", quipu=q,
         policy=config.Ephemeral(verdict_graph=GRAPH))
     assert q.knots == []
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("missing", "create result missing node_id"),
+    ("write", "write failed (HTTPError): HTTP 403"),
+    ("empty", "read-back expected eph-task-example, got no unique author"),
+    ("different", "read-back expected eph-task-example, got other"),
+    ("read", "read-back failed (HTTPError): HTTP 403"),
+    ("success", None),
+])
+def test_ephemeral_authorship_verifies_runtime_graph(q, tmp_path, monkeypatch, capsys, fault, reason):
+    actor = "eph-task-example"
+    monkeypatch.setenv("SHANTY_AGENT", actor)
+    monkeypatch.setenv("SHANTY_ROOT", str(tmp_path))
+    (tmp_path / "shantytown.toml").write_text(f'[ephemeral]\nverdict_graph = "{GRAPH}"\n')
+
+    def unavailable(*args, **kwargs):
+        from urllib.error import HTTPError
+        cause = HTTPError("https://example.org/?token=SENTINEL", 403, "private SENTINEL", {}, None)
+        raise gv.VerdictError("response SENTINEL") from cause
+
+    if fault in ("write", "read"):
+        monkeypatch.setattr(q, "knot" if fault == "write" else "query", unavailable)
+    if fault in ("empty", "different"):
+        monkeypatch.setattr(gv, "author_agent", lambda *a, **kw: None if fault == "empty" else "other")
+    result = {"number": 7, "node_id": None if fault == "missing" else NODE}
+    note = pr_preflight.record_authorship(result, root=".", repo="owner/repo", actor=actor, quipu=q)
+    if reason:
+        assert note == f"NOT recorded: {reason}"
+        assert capsys.readouterr().err == f"ERROR authorship NOT recorded for owner/repo#7: {reason}\n"
+    else:
+        assert note == f"recorded {gv.pr_iri(NODE)} authoredByAgent {actor}"
+        assert capsys.readouterr().err == ""
 
 
 def test_config_reads_and_refuses_the_verdict_keys(tmp_path):

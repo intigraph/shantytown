@@ -258,6 +258,14 @@ def pr_iri(node_id: str) -> str:
     return f"{ontology_base()}github.b" + hashlib.sha256((node_id or "").encode()).hexdigest()[:32]
 
 
+def forgejo_pr_node(repo: str, number: int) -> str:
+    """Forgejo's PR create and read return no GraphQL node_id, so authorship
+    keyed only on node_id was never written for a Forgejo PR and every such
+    publication reported "NOT recorded". (forge, repo, number) is what any
+    Forgejo reader already holds; pr_iri hashes it like any non-GitHub key."""
+    return f"forgejo:{repo}#{number}"
+
+
 def outcome_word(verdict: str | None) -> str | None:
     word = (verdict or "").strip().lower()
     return "approve" if word in APPROVE_WORDS else "changes" if word in CHANGES_WORDS else None

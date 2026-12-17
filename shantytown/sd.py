@@ -545,6 +545,32 @@ class SdTracker(BrTracker):
             raise RuntimeError('sd msg show answer unreadable')
         return Answer.complete_read(value, how='sd msg show exact receipt')
 
+    def message_receipt(self, ident: str) -> Answer[dict | None]:
+        """One known receipt by ID; only sd's own NOT_FOUND answer is absent.
+
+        The overdue sweep used to confirm a known receipt by listing the
+        recipient's every window, expired mail included: for a lead with
+        thousands of messages that list ran past its 30s deadline on every
+        tend pass, so each pass ended in a client-closed Quipu read and the
+        pending reminder could never be confirmed. `msg show --all-windows`
+        answers the same question in one point read, expired mail included.
+        """
+        result = self._bd('msg', 'show', ident, '--all-windows', '--json')
+        if result.returncode:
+            try:
+                code = json.loads(result.stdout or 'null')['error']['code']
+            except (ValueError, TypeError, KeyError):
+                code = None
+            if code == 'NOT_FOUND':
+                return Answer.complete_read(None, how='sd msg show: no such message in any window')
+            raise RuntimeError(f'sd msg show failed: {_failure_reason(result)}')
+        value = json.loads(result.stdout)
+        if (not isinstance(value, dict) or value.get('id') != ident
+                or not isinstance(value.get('to'), str)
+                or not isinstance(value.get('text'), str)):
+            raise RuntimeError('sd msg show answer unreadable')
+        return Answer.complete_read(value, how='sd msg show exact receipt')
+
     def read_messages(self, ids: list[str], *, weeks: int = 2,
                       all_windows: bool = False) -> Answer[list[dict]]:
         scope = ["--all-windows"] if all_windows else ["--weeks", str(weeks)]

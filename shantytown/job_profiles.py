@@ -9,6 +9,7 @@ KINDS = ('review', 'merge', 'triage', 'task')
 # deployed [ephemeral.harness_by_job] already said so; this makes the code agree
 # when that table is absent. An explicit --harness still wins.
 HARNESS = dict(review='codex', merge='codex', triage='codex', task='codex')
+LIFETIME_HOURS = dict(review=1, merge=1, triage=2, task=6)
 VERDICTS = ('approve', 'request-changes', 'merged', 'blocked', 'done', 'failed', 'enqueued')
 
 
@@ -82,6 +83,6 @@ def resolve(kind):
     if kind not in KINDS:
         raise ProfileUnavailable(f'unknown job kind {kind!r}')
     if not enabled():
-        return dict(kind=kind, harness=HARNESS[kind], turns=40, seconds=3600,
+        return dict(kind=kind, harness=HARNESS[kind], turns=40, seconds=LIFETIME_HOURS[kind] * 3600,
                     verdicts=list(VERDICTS))
     return from_quipu()[kind]

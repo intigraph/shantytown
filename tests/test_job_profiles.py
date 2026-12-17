@@ -27,7 +27,8 @@ def test_local_bootstrap_golden(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(jp, 'from_quipu', lambda: pytest.fail('unexpected registry read'))
     rec = plan(tmp_path, kind)
     assert rec['harness'] == 'codex'
-    assert rec['max_turns'] == 40 and rec['deadline'] == 4600
+    hours = dict(review=1, merge=1, triage=2, task=6)
+    assert rec['max_turns'] == 40 and rec['deadline'] == 1000 + hours[kind] * 3600
     assert 'agent_type' not in rec
     assert eph.job_verdicts(rec) == eph.VERDICTS
     # Every accepted reason still emits precisely the legacy kind argv.

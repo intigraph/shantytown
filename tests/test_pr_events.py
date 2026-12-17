@@ -40,7 +40,7 @@ def offline_source_checkout(monkeypatch):
 def _publication_binding(monkeypatch):
     # These tests exercise drain admission/replay with an offline forge. Real
     # launch-time metadata validation lives in test_task_publication.
-    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg:
+    monkeypatch.setattr(cli, '_spawn_task_publication_binding', lambda rec, *, cfg, task_args=None:
                         dict(repo=rec['repo'], pr=rec['pr'], branch='feature/fix', head=rec.get('head') or HEAD))
 
 
@@ -1055,22 +1055,74 @@ def test_unrelated_auto_merge_refusal_does_not_recruit_review(store, tmp_path, m
 
 @pytest.mark.parametrize('enabled,dry_run,want', [(False, False, 0), (True, False, 1), (True, True, 0)])
 def test_ci_red_notification_flag_and_dry_run(store, tmp_path, monkeypatch, enabled, dry_run, want):
-    from shantytown import ci_red_notify
     root, _, _ = store
-    calls = []
     def read(path):
 
         return [] if '/comments?' in path else {'state': 'open', 'head': {'sha': HEAD}}
 
     monkeypatch.setattr(cli, '_lifecycle_api', lambda ev: read)
-    monkeypatch.setattr(ci_red_notify, 'drain', lambda *args, **kwargs: calls.append(pe._ledger(root)))
+    from types import SimpleNamespace
+    tracker = SimpleNamespace(get=lambda item: SimpleNamespace(assignee=None))
+    monkeypatch.setattr(cli, '_tracker', lambda a: tracker)
     if enabled:
         monkeypatch.setenv('SHANTY_CI_RED_NOTIFY', 'true')
     events = _write(tmp_path / 'events.jsonl', _ev(reason='ci-red', forge='forgejo'))
     _st(root, '--drain-events', str(events), *(['--dry-run'] if dry_run else []))
-    assert len(calls) == want
+    outcomes = [r['outcome'] for r in pe._ledger(root)]
+    assert outcomes.count('notify-owner-unknown') == want
     if want:
-        assert calls[0][-1]['outcome'] in ('admitted', 'refused', 'launch-failure')
+        assert outcomes[-2] in ('admitted', 'refused', 'launch-failure')
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_discovered_red_reaches_inbox_before_unrelated_admissions(store, tmp_path, monkeypatch, fail_first):
+    from types import SimpleNamespace
+    from shantytown import pr_triage
+    from shantytown.inbox import FilesInbox
+
+    root, _, _ = store
+    inbox = FilesInbox(root / "inbox")
+    red = _ev(job="triage", reason="ci-red", failing=["check:lint"],
+              event_id=pe.triage_id("o/n", 7, HEAD, ["check:lint"]))
+    path = _write(tmp_path / "events.jsonl", _ev(reason="ci-red"))
+    repairs = [_ev(job="triage", pr=8, reason="pr-old"), red,
+               _ev(job="triage", pr=9, reason="pr-old")]
+    monkeypatch.setattr(pr_triage, "discover", lambda *a, **kw: (repairs, []))
+    monkeypatch.setenv("SHANTY_CI_RED_NOTIFY", "true")
+    monkeypatch.setattr(cli, "_drain_event_job_item", lambda *a: None)
+    tracker = SimpleNamespace(get=lambda item: SimpleNamespace(assignee="boss"))
+    monkeypatch.setattr(cli, "_tracker", lambda a: tracker)
+    monkeypatch.setattr(cli, "_inbox", lambda *a, **kw: inbox)
+    monkeypatch.setattr(cli, "_lifecycle_api", lambda ev: lambda path, *args: {
+        "state": "open", "head": {"sha": HEAD}})
+    elapsed = 0
+    receipts = []
+    deliver = inbox.deliver_once
+
+    def hold(a, pe, ev, info):
+        nonlocal elapsed
+        if ev["pr"] != 7:
+            elapsed += 90
+        return "approved at head"
+
+    def send(*args, **kwargs):
+        assert pe.settled(root)[red["event_id"]]["outcome"] == "held"
+        receipts.append(elapsed)
+        if fail_first and len(receipts) == 1:
+            raise OSError("offline")
+        return deliver(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_drain_event_held", hold)
+    monkeypatch.setattr(inbox, "deliver_once", send)
+    _st(root, "--drain-events", str(path))
+    assert elapsed == 180
+    assert receipts == [0]
+    assert len(inbox.unread("boss")) == (0 if fail_first else 1)
+    _st(root, "--drain-events", str(path))
+    assert len(receipts) == (2 if fail_first else 1)
+    message, = inbox.unread("boss")
+    assert "refused: approved at head" in message.body
+    assert red["event_id"][:12] in message.body
 
 
 # --- chaski ready-work (aegis-fh6.1.2) ---------------------------------------

@@ -445,7 +445,7 @@ def landed_result(root, item: str, now: float) -> dict | None:
     measured and rejected: a commit on the default branch naming the item was
     followed by real work in 71 of 82 runs, and a merged PR from an earlier job
     on the item in about 16 of 20 (multi-slice items). Refusing on those would
-    hold legitimate follow-up work, so they are not evidence here."""
+    hold legitimate follow-up work. Resolved PRs have a separate launch guard."""
     best = None
     for rec in records(root, include_archive=True,
                        where=lambda row: row.get("job") == "task" and row.get("item") == item):
@@ -951,7 +951,8 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
         raise Refused("no administrator card on this host; nobody would receive "
                       "the result, so nothing is spawned")
     try:
-        profile = job_profiles.resolve(req.job) if job_profiles.enabled() else None
+        registry = job_profiles.enabled()
+        profile = job_profiles.resolve(req.job)
     except job_profiles.ProfileUnavailable as error:
         raise Refused(str(error)) from error
     harness = harness_for(req, policy, profile=profile)
@@ -989,9 +990,9 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
     bounds.update(((getattr(policy, "repo_limits", {}) or {}).get(req.repo or "", {}) or {})
                   .get(req.job, {}))
     declared = getattr(policy, "declared_bounds", ())
-    seconds = (profile["seconds"] if profile and "lifetime_minutes" not in declared
+    seconds = (profile["seconds"] if "lifetime_minutes" not in declared
                and policy.lifetime_minutes == 60 else policy.lifetime_minutes * 60)
-    turns = (profile["turns"] if profile and "max_turns" not in declared
+    turns = (profile["turns"] if "max_turns" not in declared
              and policy.max_turns == 40 else policy.max_turns)
     seconds = bounds["lifetime_minutes"] * 60 if "lifetime_minutes" in bounds else seconds
     max_turns = bounds.get("max_turns", turns)
@@ -1023,7 +1024,7 @@ def plan(req: Request, *, root, policy, actor, administrator, host, now,
                     (req.repo, req.pr, req.head) and j.get("repair_bundle")]
         if previous:
             record["resume_repair"] = max(previous, key=lambda j: j["spawned_at"])["repair_bundle"]
-    if profile is not None:
+    if registry:
         record["agent_type"] = profile
     if prefixes := (getattr(policy, "repo_limits", {}).get(req.repo or "", {})
                     .get("writable_tracked", [])):
@@ -1729,6 +1730,15 @@ _DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
          "Bash(gh pr review:*)", "Bash(gh api:*)", "Bash(gh pr edit:*)"]
 
 
+#: A task job never merges, reviews or arms auto-merge on any PR, its own
+#: included: one armed its own PR over an independent REQUEST CHANGES with the
+#: shared operator token. The Codex task rules already forbid these commands;
+#: this is the Claude spelling. `gh api` is denied whole because arming is a
+#: plain GraphQL or REST call through it. Merging belongs to the reviewed-head
+#: path in st, which these denies do not reach.
+_TASK_DENY = ["Bash(gh pr merge:*)", "Bash(gh pr review:*)", "Bash(gh api:*)"]
+
+
 def _attended_rules(rec: dict) -> dict | None:
     job, repo, pr = rec.get("job"), rec.get("repo"), rec.get("pr")
     if job not in ("review", "merge") or not repo or not pr:
@@ -1930,13 +1940,17 @@ def reapply_attended_settings(root, name) -> Path | None:
     dialog (the file no longer matched kit_settings_sha256), so the job never
     started (aegis-e579 finding 3). Keep provisioning's file, replace its
     permission allowlist with the job's exact one, union the denies, and
-    record the new sha256 for the guard. A job st wrote no settings for is
-    left alone (None)."""
+    record the new sha256 for the guard. A Claude task job keeps
+    provisioning's allowlist and gains only the task denies. Any other job st
+    wrote no settings for is left alone (None)."""
     rec = read(root, name)
     if not rec or not rec.get("kit_settings_sha256") or not rec.get("workspace"):
         return None
     job = attended_settings(rec, unattended=False)
-    if job is None:
+    # A Claude task keeps provisioning's allowlist and gains the task denies;
+    # deny rules hold under --dangerously-skip-permissions as well.
+    task = job is None and rec.get("job") == "task" and rec.get("harness") == "claude"
+    if job is None and not task:
         return None
     path = Path(rec["workspace"]) / ".claude" / "settings.local.json"
     if path.is_symlink() or path.parent.is_symlink():
@@ -1952,8 +1966,13 @@ def reapply_attended_settings(root, name) -> Path | None:
         raise Refused(f"{path} is not a JSON object after provisioning")
     perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
     deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
-    cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
-                          "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
+    if task:
+        allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
+        cfg["permissions"] = {**perms, "allow": list(allow),
+                              "deny": sorted(set(deny) | set(_TASK_DENY))}
+    else:
+        cfg["permissions"] = {"allow": list(job["permissions"]["allow"]),
+                              "deny": sorted(set(deny) | set(job["permissions"]["deny"]))}
     body = json.dumps(cfg, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     emitted = body.encode("utf-8")
@@ -2941,8 +2960,10 @@ _PR_TRIAGE = """JOB: repair the existing internal PR {repo}#{pr}, observed at he
    in-repository PR with no hold/do-not-merge label. If the head moved, report blocked.
    Read through `st agent spawn --read pr|pr-comments|review-comments|reviews`, `--read ci-runs --read-id <exact-full-PR-head-SHA>` for bounded run/job discovery, then `--read commit|ci-run|ci-log --read-id <id>`
    (inline review comments are `review-comments`); direct `gh api` is forbidden.
-2. Work ONLY in your own source worktree, already at the leased PR head. Fetch origin
-   and merge the current base branch into this branch to resolve conflicts; never rebase or force-push.
+2. Work ONLY in your own source worktree, already at the leased PR head. If the PR reads
+   mergeable, do not merge the base branch: it adds nothing the forge cannot merge itself.
+   Only when it conflicts, fetch origin and merge the current base branch into this branch
+   to resolve conflicts; never rebase or force-push.
    Resolve conflicted paths by editing them or with `git restore --ours --worktree -- <paths>`
    (or `--theirs`), then `git add` and commit the merge. Do not switch branches.
    Fix red checks and address standing change requests. Run focused tests before publishing.
@@ -3150,7 +3171,8 @@ def prompt(rec: dict) -> str:
                    "Work in this worktree on any branch except main. "
                    "The controller has already checked out that head before provisioning. "
                    "Do not switch or check out another head: head-move-needs-controller. "
-                   "You may fetch origin and merge the current base branch into this branch, "
+                   "If the PR reads mergeable, do not merge the base branch. Only when it "
+                   "conflicts, fetch origin and merge the current base branch into this branch, "
                    "resolve conflicts, and commit a descendant of the leased PR head. "
                    "Resolve paths by editing or `git restore --ours --worktree -- <paths>` "
                    "(or `--theirs`), then `git add` and commit; no branch switch is needed. "
@@ -3908,6 +3930,7 @@ def on_stop(root, name: str, context_k: float | None, now: float) -> str:
         if rec is None or rec.get("state") not in (LAUNCHING, LIVE):
             return ""
         rec["turns"] = int(rec.get("turns", 0)) + 1
+        rec["last_turn_at"] = now
         write(root, rec)
     if rec["deadline"] is not None and now >= rec["deadline"]:
         return "timeout"
@@ -3936,6 +3959,8 @@ def apply_mailbox(root, name, state, now):
         if type(prior) is not int or prior < 0 or count < prior:
             raise Refused('job mailbox turn counter regressed')
         rec['turns'] = int(rec.get('turns', 0)) + count - prior
+        if count > prior:  # Re-reading the same mailbox is not progress.
+            rec['last_turn_at'] = now
         rec['uid_mailbox_turns'] = count
         contexts = [value for value in state['turns'].values() if value is not None]
         context = max(contexts, default=0)
@@ -4361,6 +4386,9 @@ def notify(rec: dict, *, persist_event, comment, card_of=None, is_up=None,
         text = f"Result evidence UNKNOWN on item {rec['item']}; inspect the job ledger."
     else:
         text = report_text(rec)
+    from .job_evidence import AUTHOR_WARNING, authorship_failure
+    if authorship_failure(rec) and AUTHOR_WARNING not in text[:600]:
+        text = AUTHOR_WARNING + " " + text
     to, why = result_recipient(rec, card_of=card_of, is_up=is_up,
                                assignee_of=assignee_of)
     if rec.get("review_capped"):
@@ -4985,6 +5013,9 @@ def finish(root, name: str, verdict: str, summary: str, cause: str, *,
                     summary = (summary + '\n' + note).strip()
             except Exception as error:  # A checkpoint failure must never suppress the result.
                 summary += '\nend publication UNKNOWN: ' + type(error).__name__
+        from .job_evidence import authorship_failure
+        if current and (failure := authorship_failure(current)):
+            summary += f'\nauthorship {failure}; auto-merge will refuse'
     if residuals:
         verdict = "done"
     rec = record_result(root, name, verdict, summary, cause, now, residuals=residuals)
@@ -5027,9 +5058,27 @@ def detached_teardown(root, name: str, delay: float = 2.0) -> None:
 #: as blocked (aegis-e579 B). Nobody answers an unattended job; without this it
 #: idles to its deadline. Several reap ticks, so one slow frame cannot end it.
 PROMPT_WAIT_S = 300
+IDLE_TIMEOUT_S = 30 * 60
+
 #: The approval footers, read off live panes: Codex 0.161's command approval
 #: and Claude Code's tool-permission prompt.
 APPROVAL_MARKERS = ("Press enter to confirm or esc to cancel", "Do you want to proceed?")
+
+
+def _idle(root, rec, now):
+    from .job_usage import recent_transcript
+
+    cutoff = now - IDLE_TIMEOUT_S
+    if rec.get("last_turn_at", rec["spawned_at"]) > cutoff:
+        return False
+    # A single tool-heavy turn can run for hours without a Stop hook.
+    if recent_transcript(rec, root, cutoff):
+        return False
+    # The sweep snapshot can predate a Stop or even an entire job ending.
+    current = read(root, rec["name"])
+    return bool(current and current["state"] == LIVE
+                and current["spawned_at"] == rec["spawned_at"]
+                and current.get("last_turn_at", current["spawned_at"]) <= cutoff)
 
 
 def awaiting_approval(screen: str) -> bool:
@@ -5294,6 +5343,8 @@ def reap(root, *, pane_alive, end, now: float, dry_run: bool = False,
                 _prompt_clock(root, name, now)
             elif waiting is False and since is not None and not dry_run:
                 _prompt_clock(root, name, None)
+        if not cause and rec["state"] == LIVE and _idle(root, rec, now):
+            cause = "idle timeout"
         if not cause:
             continue
         if not dry_run:

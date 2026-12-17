@@ -123,22 +123,35 @@ class Capacity:
     Unassigned work needs a crew member or an ephemeral slot; the
     administrator's own items need a self slot. A coordinator is not told to
     execute unassigned work itself — it is told to hand it out.
+
+    pool_recruits — `[ephemeral] recruit` is on: the pool fills its own free
+                    slots from ranked ready work. Those slots are then not the
+                    administrator's to fill, so they make no item startable
+                    here. Counting them told the administrator to hand-spawn
+                    P0s the pool had already declined for a stated reason
+                    (claimed, reported done or blocked, review-capped).
     """
     free_crew: tuple = ()
     ephemeral_slots: int = 0
     self_slots: int = 0
+    pool_recruits: bool = False
+
+    @property
+    def spawnable_slots(self) -> int:
+        """Ephemeral slots the administrator is asked to fill by hand."""
+        return 0 if self.pool_recruits else self.ephemeral_slots
 
     def can_start(self, item: "P0Item") -> bool:
         if item.owner:
             return self.self_slots > 0
-        return bool(self.free_crew) or self.ephemeral_slots > 0
+        return bool(self.free_crew) or self.spawnable_slots > 0
 
     def describe(self) -> str:
         parts = []
         if self.free_crew:
             parts.append(f"free crew: {', '.join(sorted(self.free_crew))}")
-        if self.ephemeral_slots:
-            parts.append(f"{self.ephemeral_slots} free ephemeral slot(s)")
+        if self.spawnable_slots:
+            parts.append(f"{self.spawnable_slots} free ephemeral slot(s)")
         if self.self_slots:
             parts.append(f"{self.self_slots} free slot(s) of your own")
         return "; ".join(parts) or "none"
@@ -405,7 +418,7 @@ def p0_state(inp: Inputs) -> str:
     own = any(item.owner for item in inp.p0_startable)
     crew = c.free_crew if unassigned else ()
     return (f"{ids}|crew={','.join(sorted(crew))}"
-            f"|eph={c.ephemeral_slots if unassigned else 0}"
+            f"|eph={c.spawnable_slots if unassigned else 0}"
             f"|self={c.self_slots if own else 0}")
 
 
@@ -564,7 +577,8 @@ def gather(root, me: str, *, reg=None, panes=None, runtime=None,
             inp.p0_plate = plate
             inp.capacity = Capacity(
                 free_crew=tuple(inp.free_feedable), ephemeral_slots=slots,
-                self_slots=max(0, cfg.fleet.admin_self_slots - in_flight))
+                self_slots=max(0, cfg.fleet.admin_self_slots - in_flight),
+                pool_recruits=bool(cfg.ephemeral.recruit))
             inp.p0_last = (p0_ledger or P0Ledger(root)).last(me)
     except Exception as exc:      # noqa: BLE001 — fail open: no plate, no block
         print(f"stop_policy: P0-plate read FAILED ({exc!r}) — rank 2a is OFF "

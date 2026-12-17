@@ -41,6 +41,42 @@ A valid current-head
 change request from another reviewer blocks even if unsigned, unpinned or
 untrusted; signer diagnostics cannot hide a veto.
 
+### Who may arm, and what a change request does on the forge
+
+Only the reviewed-head path arms. Inside an ephemeral job, `st` refuses to arm
+unless the caller is a review job making its own approve report. A task job
+never arms any PR, including its own. Every identity source is checked: the
+verified principal, `SHANTY_AGENT`, and the workspace or pane the process runs
+in. A job with no ledger entry is refused as well. Claude task jobs also get
+`gh pr merge`, `gh pr review` and `gh api` added to the denies in their
+`settings.local.json` after provisioning. Their provisioned allowlist is kept.
+Codex task rules already forbid these commands.
+
+On a verified `request-changes` report, `st` posts a GitHub `REQUEST_CHANGES`
+review at the reviewed head and reads it back. Even if posting fails, it
+disarms auto-merge and dequeues the PR at its current head, with read-back.
+If the reaper cannot verify the verdict, it still attempts the disarm and
+reports the result. It leaves the job blocked and posts no review.
+
+A later approval can dismiss earlier `st` change reviews. Before each
+dismissal, `st` checks that the approved head is still the current PR head.
+A stale approval leaves the remaining reviews intact. Human reviews and
+reviews at the approved head stand. Each dismissal is read back before arming.
+
+With a shared token, GitHub rejects change requests on agent PRs opened by
+the same account (HTTP 422). The controls then are the one-time disarm and
+the veto when `st` arms auto-merge. Command prefix deny rules can be bypassed
+with `bash -c`, a Python subprocess, or `curl` with the token. A caller outside
+`st` can therefore re-arm the PR. A follow-up should enforce the veto through
+a required GitHub check that stays red until the blocking review is resolved.
+
+Arming re-reads the veto immediately before the forge mutation, including
+before a queue jump. That means the signed verdicts and the GitHub reviews and
+verdict comments. A signed `changes` record at this head refuses. So does a
+reviewer's latest GitHub review requesting changes, or a change request at any
+head with no later approve at this head. An unreadable signed source, when one
+is configured, is UNKNOWN and refuses.
+
 Add the `hold` label when you post blocking review comments, including reviews
 from the shared GitHub login. Remove it only after the blocking findings are
 resolved. `hold` and `do-not-merge` prevent admission even in review-mode-none
@@ -630,6 +666,19 @@ when the controller has no forge token; and items with an open PR whose head
 branch names the item. A repository whose open PR list cannot be read is
 skipped, not guessed.
 
+**Forge.** Each repository's forge is resolved the way the launch resolves it:
+the `[ephemeral.forge_by_repo]` mapping, then the shared checkout's origin, then
+the configured self-hosted API probe. Its open PRs are read from that forge with
+the job forge credential, so an unmapped Forgejo repository is recruited rather
+than read from GitHub and held as `pr-unknown`. A resolution that refuses is
+UNKNOWN, and that repository's items are skipped as `pr-unknown`.
+
+**The stop hook.** While recruitment is on, free ephemeral slots are the pool's
+to fill. The administrator's P0-plate stop rank no longer counts them as
+capacity, so it does not ask for a hand spawn into a slot the pool fills itself.
+The rank still counts free crew and the administrator's own slots. With
+`recruit = false`, the slots count as before.
+
 Both ranked fills and ready-work events check the current ready row for
 human asks, blocker kinds and open dependencies. Unreadable dependencies
 keep an event pending. For prerequisites outside the dependency graph,
@@ -1058,7 +1107,7 @@ retention reason; `--reap -n` previews without removing trees.
 ```toml
 [ephemeral]
 max_agents = 2              # live ephemeral agents per host; 0 disables spawning
-lifetime_minutes = 60       # hard deadline per job; 0 = unlimited
+# lifetime_minutes = 60     # optional global override, 0 disables the deadline
 max_turns = 40              # Stop-hook turns before the budget ends the job; 0 = unlimited
 max_context_k = 300         # context ceiling in k tokens
 merge_spacing_minutes = 10  # minimum gap between merge jobs on one repo
@@ -1283,7 +1332,15 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
 - **Authorship.** `st repo pr --create` records `<PR> aegis:authoredByAgent
   "<agent>"` so chaski and the gate can tell author from reviewer. When a task
   job's DONE ending opens its PR, the controller records the same fact for that
-  job and notes the result as `authorship` in the job's `end_publication`.
+  job. Both paths read back the author from the configured verdict graph and
+  store the result in the publication receipt. With no graph configured, the
+  note names the configuration root. GitHub PRs are keyed by their node ID;
+  Forgejo returns none, so a Forgejo PR is keyed by forge, repository and
+  number. A GitHub reply without a node ID, a write failure or an
+  unverified author leaves the PR open. The job prints an error and warns in
+  its ending summary that auto-merge will refuse. Transport errors report
+  the failed step and HTTP status when available. The summary replaces
+  oversized or nonprintable failure notes with a generic warning.
 
 The signer is st on the host, not the agent: ephemeral agents get a new name
 per spawn, so no human could register theirs. Key custody is quipu's v1
@@ -2283,7 +2340,9 @@ The `--timeout` limit applies separately to preparation and checks for each chec
 A task spawn may name an existing PR with `--pr N`. Without that flag, it
 adopts the single open PR linked by a full PR URL or `owner/repo#N` in the
 item description, notes, full comments, or item briefing. Repeated links count
-once; closed PRs are ignored. Several open PRs refuse implicit adoption; use
+once. Closed, unmerged PRs are ignored. A merged link or approval of the
+current open head holds the task unless the launcher gives
+`--despite-landed REASON`. Several open PRs refuse implicit adoption. Use
 `--pr N` to select deliberately. A link to a PR in another repository or forge
 is not this job's PR: it is skipped and the task starts a fresh branch. An
 unreadable comment snapshot leaves adoption UNKNOWN and grants no implicit PR
@@ -2468,6 +2527,17 @@ declared test dependencies (for shantytown, pyshacl) are present without changin
 job's Python.
 
 ## Per-repository job bounds (aegis-js1)
+
+Local deadlines default to one hour for review and merge, two hours for
+triage and six hours for task jobs. Registry profiles supply their own defaults.
+An explicit global lifetime overrides these defaults.
+
+The reaper also ends a live job as failed with cause `idle timeout` after
+30 minutes without a completed turn or a write to a nonempty job transcript.
+The clock starts at spawn. With no readable transcript, only completed turns
+reset it. This check remains active even with the deadline disabled. A long
+silent command can therefore time out. Publish-first tasks follow the usual
+checkpoint path before teardown, pushing unfinished work without opening a PR.
 
 `[ephemeral.limits.<job>]` sets a job type's `lifetime_minutes` and `max_turns`.
 `[ephemeral.repo_limits."<owner>/<name>".<job>]` overrides those bounds for one
@@ -2775,12 +2845,18 @@ nothing. `--despite-landed REASON` overrides; the reason is recorded in the job'
 first line and says whether the commits it cites are ancestors of
 `origin/HEAD` in the shared checkout, or that this is UNKNOWN.
 
-Two weaker signals were measured and are deliberately not refusals. A commit on the
-default branch naming the item was followed by real work in 71 of 82 runs, and a
-merged PR from an earlier job on the item in about 16 of 20, because many items
-land in several slices. The check does not close the item either: a read-only job
-can report `done` on an item whose acceptance must stay open, and the Seeds close
-path verifies its own reason. Closing stays with the lead the refusal names.
+A task also refuses a merged PR found through item links or a resumed
+publication, and an open PR with approval on its current head. The latter
+check covers explicit, adopted and resumed PRs. It recognizes trusted verdict
+comments, verified signed approvals and native reviews. An old head's approval
+does not count. Unreadable review history is UNKNOWN. A closed, unmerged PR
+does not hold new work.
+
+Use `--despite-landed REASON` for a follow-up slice. This does not make a
+closed PR writable. Omit `--pr` to start fresh after a merge. The existing
+`--no-pr` mode skips link adoption and resume for main-only work.
+A commit mentioning the item alone does not block launch. The check leaves
+closure to the lead because a single merge may cover only part of the item.
 
 ### Measuring refusal reduction
 

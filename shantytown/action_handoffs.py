@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -76,7 +77,7 @@ class Handoffs:
                     target=target, action=action[1].lower(), since=now,
                     reference=reference, **bindings(body)))
 
-    def sweep(self, agents, states, active, jobs, deliver, *, now=None, unread=None):
+    def sweep(self, agents, states, active, jobs, deliver, *, now=None, unread=None, retire=None):
         """Armed by the normal tend sweep; delivery never enters the stop stream.
 
         One digest per recipient, routed to the stalled agent's lead. Fanning
@@ -101,19 +102,25 @@ class Handoffs:
             digests = data.setdefault('digest', {})
             undeliverable = data.setdefault('undeliverable', {})
             lines = {}
+            # A missing pane restarts the idle clock, but cannot establish
+            # recovery. Keep its last observation until we can tell.
+            uncertain = set()
             for card in agents:
                 state = states.get(card.name)
                 if state is None or state.state not in ('idle', 'saturated'):
                     data['idle'].pop(card.name, None)
-                    continue
-                since = data['idle'].setdefault(card.name, now)
-                if now - since < 900:
-                    continue
+                    if state is not None:
+                        continue
+                since = data['idle'].setdefault(card.name, now) if state else now
                 for item in active:
                     if item.get('assignee') != card.name or item.get('status') != 'in_progress':
                         continue
                     if any(j.get('item') == item['id'] or j.get('requester') == card.name
                            or j.get('spawned_by') == card.name for j in jobs):
+                        continue
+                    pair = json.dumps([card.name, item['id']])
+                    if now - since < 900:
+                        uncertain.add(pair)
                         continue
                     line = stall_line(card.name, item, data['pending'], now - since)
                     # A lead missing from the roster cannot act, so it counts as none.
@@ -123,20 +130,36 @@ class Handoffs:
                         recipients += admins
                     for recipient in dict.fromkeys(recipients):
                         if recipient != card.name:
-                            lines.setdefault(recipient, []).append(line)
-            # An ambiguous send is retried even after its stalls cleared.
-            waiting = {name for name, row in digests.items() if row.get('pending')}
-            for recipient in sorted(set(lines) | waiting):
+                            lines.setdefault(recipient, {})[pair] = line
+            for recipient in sorted(set(lines) | set(digests)):
                 digest = digests.setdefault(recipient, {'generation': 0})
+                current = lines.get(recipient, {})
+                observed = bool(current)
+                for pair, line in digest.get('lines', {}).items():
+                    if pair in uncertain:
+                        current[pair] = line
+                if observed:
+                    digest.update(last_seen=now, ticks=digest.get('ticks', 0) + 1)
+                digest['lines'] = current
+                if not current and not digest.get('pending'):
+                    if retire and digest.get('message') and 'original' in digest:
+                        retire(recipient, digest['message'], digest['original'])
+                    digests.pop(recipient)
+                    undeliverable.pop(recipient, None)
+                    continue
+                # A lost acknowledgement must retry the immutable envelope,
+                # even if its stalls have since cleared.
                 notice = digest.get('pending')
                 if notice is None:
+                    if not observed:
+                        continue
                     previous = digest.get('at')
                     if previous is not None and now - previous < 3600:
                         continue
                     reason = drain_refusal(recipient, states, digest.get('message'), unread)
                     if reason:
                         undeliverable[recipient] = {'at': now, 'reason': reason,
-                                                    'stalls': len(lines[recipient])}
+                                                    'stalls': len(current)}
                         continue
                     generation = digest['generation'] + 1
                     # Persist the exact payload before sending: an ambiguous
@@ -144,16 +167,38 @@ class Handoffs:
                     # The creation time keeps a lost state file from reusing a
                     # (recipient, generation) key for a different body.
                     notice = digest['pending'] = {
-                        'body': digest_body(lines[recipient]), 'generation': generation,
+                        'body': digest_body(list(current.values())), 'generation': generation,
                         'key': json.dumps(['stall-digest', recipient, generation, now])}
                     write_json_atomic(self.path, data)
                 message = deliver(recipient, notice['body'], notice['key'])
-                digest.update(generation=notice['generation'], at=now, message=message)
+                digest.update(generation=notice['generation'], at=now, message=message,
+                              original=notice['body'])
                 digest.pop('pending')
                 undeliverable.pop(recipient, None)
                 write_json_atomic(self.path, data)
                 rows.append((recipient, notice['body']))
         return rows
+
+
+    def current_messages(self, messages):
+        """Show the latest digest without changing the transport receipt."""
+        if not any((m.body or '').startswith(('STALL: ', 'STALL digest,')) for m in messages):
+            return messages
+        try:
+            digests = json.loads(self.path.read_text()).get('digest', {})
+        except FileNotFoundError:
+            return messages
+        result = []
+        for message in messages:
+            row = digests.get(message.to)
+            if (row and row.get('lines') and row.get('message') == message.id
+                    and row.get('original') == message.body):
+                at = datetime.fromtimestamp(row['last_seen'], timezone.utc)
+                body = digest_body(list(row['lines'].values()))
+                message = replace(message, body=(
+                    f"{body} [last seen {at:%Y-%m-%d %H:%M:%SZ}, ticks {row['ticks']}]"))
+            result.append(message)
+        return result
 
 
 def stall_line(name, item, pending, age):
@@ -234,7 +279,7 @@ def observe(root, tracker, actor, body, **kwargs):
 
 
 def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
-    from . import ephemeral
+    from . import ephemeral, inbox_count_cache
     from .notify import agent_states
     projection = getattr(tracker, 'active_rows', None)
     answer = projection([a.name for a in agents]) if callable(projection) else None
@@ -247,10 +292,20 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
             box = inbox()
         return box
 
+    def retire(recipient, ident, original):
+        message = mailbox().get_message(recipient, ident)
+        if (message is None or message.id != ident or message.to != recipient
+                or message.body != original):
+            raise RuntimeError('stall receipt binding UNKNOWN')
+        mailbox().mark_read(recipient, [ident])
+        inbox_count_cache.invalidate(recipient)
+
     def deliver(recipient, body, key):
         import hashlib
         key = 'action-stall:' + hashlib.sha256(key.encode()).hexdigest()
-        return mailbox().deliver_once(recipient, body, key, frm='st fleet tend').id
+        message = mailbox().deliver_once(recipient, body, key, frm='st fleet tend')
+        inbox_count_cache.invalidate(recipient)
+        return message.id
 
     def unread(recipient, message):
         # A named-receipt read: listing an undrained inbox is what timed out.
@@ -259,7 +314,7 @@ def tend_sweep(root, agents, panes, runtime, tracker, fallback_active, inbox):
         return any(m.id == message for m in found)
 
     return Handoffs(root).sweep(agents, agent_states(agents, panes, runtime),
-                                active, ephemeral.live(root), deliver, unread=unread)
+                                active, ephemeral.live(root), deliver, unread=unread, retire=retire)
 
 
 def bindings(body):
