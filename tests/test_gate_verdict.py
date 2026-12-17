@@ -219,6 +219,84 @@ def test_a_later_changes_verdict_blocks_and_the_latest_word_per_reviewer_counts(
     assert _approval(q)["approved"]
 
 
+def test_a_later_approve_by_another_reviewer_of_the_same_head_supersedes_its_veto(
+        q, monkeypatch, tmp_path):
+    """#1419: one review job requested changes, a later lead-authorized
+    re-review by another job approved the same head, and the drain still
+    held auto-merge on the first job's veto. Default: supersession on."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    first = _approval(q)
+    assert not first["approved"] and [b["by"] for b in first["blocking"]] == ["eph-review-rcrcrc"]
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert out["approved"] and out["blocking"] == []
+    assert [s["by"] for s in out["superseded"]] == ["eph-review-rcrcrc"]
+    # Ruling B still sees the superseded veto and orders it before the approval.
+    rows = gv.history(q, repo="o/n", pr=5, node_id=NODE, graph=GRAPH, signers=PINNED,
+                      current=HEAD, current_state=out)
+    assert {(r["by"], r["verdict"]) for r in rows} == {
+        ("eph-review-rcrcrc", "changes"), ("eph-review-apapap", "approve")}
+    assert eph.outstanding_change_request(HEAD, eph.review_verdicts([], [], dict(out, history=rows))) == ""
+
+
+@pytest.mark.parametrize("value", ["off", "0", "false", "NO"])
+def test_supersession_switched_off_lets_any_veto_block(q, monkeypatch, tmp_path, value):
+    """The rollback switch: off restores "any reviewer's veto blocks"."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(gv.SUPERSEDE_ENV, value)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+    assert out["superseded"] == []
+
+
+@pytest.mark.parametrize("value,on", [(None, True), ("on", True), ("true", True),
+                                      ("off", False), ("no", False)])
+def test_supersession_is_on_unless_explicitly_switched_off(monkeypatch, tmp_path, value, on):
+    monkeypatch.chdir(tmp_path)
+    if value is None:
+        monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(gv.SUPERSEDE_ENV, value)
+    assert gv.approval_supersedes() is on
+
+
+def test_the_deployment_file_switches_supersession_off(monkeypatch, tmp_path):
+    root = tmp_path / ".shanty"
+    root.mkdir()
+    (root / "shantytown.toml").write_text(f'[env]\n{gv.SUPERSEDE_ENV} = "off"\n')
+    monkeypatch.delenv(gv.SUPERSEDE_ENV, raising=False)
+    from shantytown.deployment import command_environment
+    with command_environment(root):
+        assert gv.approval_supersedes() is False
+    assert gv.approval_supersedes() is True
+
+
+def test_a_veto_recorded_after_or_with_the_newest_approval_still_blocks(q):
+    gv.write(_record(by="eph-review-apapap"), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+
+
+def test_an_untrusted_later_approve_cannot_supersede_a_veto(q):
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    rogue = b"\x07" * 32
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=rogue, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+
+
 # --- the guarded merge accepts it --------------------------------------------------
 
 def _pr(**kw):

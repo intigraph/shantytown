@@ -50,12 +50,15 @@ LEDGER = "pr-events.jsonl"
 # outcome nobody saw. A new head is a new event and re-arms the landing.
 LANDING_REFUSED = "landing-refused"
 LANDING_UNKNOWN = "landing-unknown"
+# A head red only on a title the PR has since fixed: no job can clear it, the
+# next edited/synchronize event does (see pr_title_fixed).
+TITLE_FIXED = "title-fixed-awaiting-event"
 # Outcomes that end an event. "refused" (dates the first refusal),
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
 SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
-            "held", LANDING_REFUSED, LANDING_UNKNOWN)
+            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -559,6 +562,70 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
     return retry
 
 
+def spawn_refusals(root) -> set[str]:
+    """Event ids whose latest spawn attempt was refused before any job existed.
+
+    A refusal (the review cap, the governor, a full pool) ran nothing, so it
+    is not a failed repair. Latching it with the attempted heads left a red PR
+    with no fixer and no notice (#1419: "review cap reached; lead
+    intervention required" existed only as a journal line). "refused" is
+    what older drains wrote for this case; reading it frees those heads too.
+    An "expired" record ends the trail: PENDING_TTL_S still bounds retries."""
+    trail: dict[str, list[str]] = {}
+    for r in _ledger(root):
+        outcome = r.get("outcome")
+        steps = trail.setdefault(r["event_id"], [])
+        if outcome == "preflight-deferred":
+            if steps and steps[-1] == "spawning":
+                steps.pop()
+        elif outcome in ("spawning", "spawn-refused", "refused", "launch-failure", "admitted",
+                         "expired"):
+            steps.append(outcome)
+    return {eid for eid, steps in trail.items()
+            if steps and steps[-1] in ("spawn-refused", "refused") and "spawning" in steps}
+
+
+def refusal_class(why) -> str:
+    """The refusal text with its numbers (counts, times, ids) collapsed.
+
+    The notice key binds its text: deliver_once refuses a second body under
+    the same key. Keyed on the raw text, a refusal that carries a count or a
+    time ("3/3 rounds", "retry after 06:12") would notify the lead on every
+    drain (review of #1426); keyed on the class, with the raw text in the
+    body, the second drain's body differs and the delivery is UNKNOWN."""
+    return re.sub(r"[0-9]+", "N", " ".join(str(why).split()))[:400]
+
+
+def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
+    """(delivery key, text) of the one lead notice for a refused CI repair.
+
+    One notice per (PR, head, refusal class): the key is a digest because the
+    repository's '/' fails the delivery-key grammar, and the text is built
+    from the same class and carries no time, so a retried delivery binds the
+    same receipt."""
+    why = refusal_class(why)
+    digest = hashlib.sha256(json.dumps(
+        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"], why]).encode()).hexdigest()
+    text = (f"{label} on {ev['item']}: the CI repair spawn was refused before any job ran "
+            f"({why}). The drain offers it again on every drain for "
+            f"{PENDING_TTL_S // 3600}h; clear the refusal or fix the PR by hand.")
+    return "spawn-refused:" + digest[:40], text
+
+
+def title_fixed_notice(ev: dict, label: str) -> tuple[str, str]:
+    """(delivery key, text) of the one notice for a head that failed only on
+    a title the PR has since fixed. One per (PR, head): a re-run of the job
+    replays the old title and fails under a new job id, so neither the key nor
+    the text (which the key binds) may carry job ids."""
+    digest = hashlib.sha256(json.dumps(
+        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"]]).encode()).hexdigest()
+    text = (f"{label} on {ev['item']}: CI failed only on the PR title, and the title "
+            "now passes; the next edited/synchronize event re-runs CI. Rerunning the "
+            "failed job replays the old title, so no job was rerun and no repair was "
+            "recruited. A later run that fails outside the title step is repaired as usual.")
+    return "title-fixed:" + digest[:40], text
+
+
 def first_refused(root) -> dict[str, float]:
     """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on."""
     out: dict[str, float] = {}
@@ -699,7 +766,8 @@ def live_holder(ev: dict, live: list[dict]) -> str | None:
     return None
 
 
-def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str | None:
+def held(ev: dict, info: dict, comments: list, live: list[dict], claim,
+         red_required: list[str] | tuple = ()) -> str | None:
     """Why a triage/fix event must not launch a job now, or None (aegis-87h).
 
     Measured 2026-12-13: a ci-red triage pushed a docs commit onto an armed
@@ -707,10 +775,14 @@ def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str |
     and two fix jobs worked the PR while its author was revising it. The owner
     still gets the CI-red notice; only the automatic job is withheld.
 
-    `claim` is the item's (status, assignee, is_crew) or None when unread."""
+    `claim` is the item's (status, assignee, is_crew) or None when unread.
+
+    `red_required` names the failing checks the base branch requires. Armed
+    auto-merge can never fire on those, so arming holds repair only while
+    they are pending or green: #1419 sat armed and red with no fixer."""
     if ev.get("job") not in ("task", "triage") or is_main_red(ev) or is_thread(ev):
         return None
-    if isinstance(info, dict) and info.get("auto_merge"):
+    if isinstance(info, dict) and info.get("auto_merge") and not red_required:
         return "PR is armed for auto-merge"
     when = approved_at_head(comments, ev["head"])
     if when:
