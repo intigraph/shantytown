@@ -431,7 +431,138 @@ class Quipu:
 
     def verify(self, payload: dict) -> dict:
         from .quipu import request_headers
-        return self._post("/verdict/verify", payload, request_headers())
+        return single_flight_verify(
+            payload, lambda: self._post("/verdict/verify", payload, request_headers()))
+
+
+# Quipu recycle #138: four st processes on one host each POSTed /verdict/verify
+# at once, and every verify peaks at 0.7-1.4 GB on the server. An in-process
+# mutex cannot see the other processes, so the host serialises on a flock under
+# the st state dir. A waiter that gives up raises VerdictError, which every
+# caller already reads as "not approved": queueing never skips a check and never
+# turns into a trusted answer.
+VERIFY_WAIT_S = 120.0
+# A coalesced answer is one the lock holder obtained while this caller waited,
+# for the byte-identical payload. Older answers are never reused, so a cache
+# entry cannot outlive the request that produced it.
+_RESULT_TTL_S = 600.0
+_METRICS_MAX_BYTES = 1_000_000
+
+
+def verify_state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "shantytown"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _waiters(tickets: Path, mine: Path) -> int:
+    """Other live processes queued or in flight; a killed waiter's ticket is pruned."""
+    count = 0
+    for t in tickets.iterdir():
+        if t == mine:
+            continue
+        try:
+            pid = int(t.name.split("-", 1)[0])
+        except ValueError:
+            continue
+        if _alive(pid):
+            count += 1
+        else:
+            t.unlink(missing_ok=True)
+    return count
+
+
+def _record(state: Path, line: dict) -> None:
+    import sys
+    metrics = state / "verdict-verify.jsonl"
+    try:
+        if metrics.exists() and metrics.stat().st_size > _METRICS_MAX_BYTES:
+            metrics.replace(metrics.with_suffix(".jsonl.1"))
+        with metrics.open("a") as fh:
+            fh.write(json.dumps(line, sort_keys=True) + "\n")
+    except OSError:
+        pass
+    if line["waiters"] or line["outcome"] != "verified":
+        print("st gate verdict: verify " + " ".join(f"{k}={line[k]}" for k in sorted(line)),
+              file=sys.stderr)
+
+
+def single_flight_verify(payload: dict, call, *, state: Path | None = None,
+                         wait: float | None = None, clock=time.monotonic) -> dict:
+    """Run `call` (one POST /verdict/verify) with at most one in flight per host.
+
+    Raises VerdictError when the bounded wait expires: fail closed, like any
+    other unreadable verify."""
+    import fcntl
+    state = state or verify_state_dir()
+    wait = VERIFY_WAIT_S if wait is None else wait
+    state.mkdir(parents=True, exist_ok=True)
+    tickets, results = state / "verdict-verify.waiters", state / "verdict-verify.results"
+    tickets.mkdir(exist_ok=True)
+    results.mkdir(exist_ok=True)
+    key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    ticket = tickets / f"{os.getpid()}-{secrets.token_hex(4)}"
+    ticket.touch()
+    started, wall = clock(), time.time()
+    line = {"target": str(payload.get("target_ref", ""))[:200], "waiters": 0}
+    try:
+        line["waiters"] = _waiters(tickets, ticket)
+        with (state / "verdict-verify.lock").open("a") as lock:
+            delay = 0.01
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if clock() - started >= wait:
+                        line.update(outcome="timeout", wait_ms=int((clock() - started) * 1000))
+                        _record(state, line)
+                        raise VerdictError(
+                            f"quipu /verdict/verify not attempted: another verify on this host "
+                            f"held the single-flight lock past {wait:.0f}s") from None
+                    time.sleep(min(delay, max(0.0, wait - (clock() - started))))
+                    delay = min(delay * 2, 0.25)
+            try:
+                line["wait_ms"] = int((clock() - started) * 1000)
+                cached = results / key
+                try:
+                    entry = json.loads(cached.read_text())
+                    if entry.get("at", 0) >= wall and isinstance(entry.get("answer"), dict):
+                        line["outcome"] = "coalesced"
+                        _record(state, line)
+                        return entry["answer"]
+                except (OSError, ValueError, AttributeError):
+                    pass
+                try:
+                    answer = call()
+                except VerdictError:
+                    line["outcome"] = "failed"
+                    _record(state, line)
+                    raise
+                tmp = results / f".{key}.{ticket.name}"
+                try:
+                    tmp.write_text(json.dumps({"at": time.time(), "answer": answer}))
+                    tmp.replace(cached)
+                    for old in results.iterdir():
+                        if time.time() - old.stat().st_mtime > _RESULT_TTL_S:
+                            old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                line["outcome"] = "verified"
+                _record(state, line)
+                return answer
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        ticket.unlink(missing_ok=True)
 
 
 def write(record: GateApproval, *, quipu, graph: str | None, seed: bytes, verifier: str) -> str:

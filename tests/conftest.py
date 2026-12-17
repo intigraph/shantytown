@@ -65,6 +65,9 @@ def _no_host_verdict_signers(monkeypatch, tmp_path):
     Tests of signer custody install their own explicit fixture after this."""
     from shantytown import gate_verdict
     monkeypatch.setattr(gate_verdict, "TRUSTED_SIGNERS_PATH", tmp_path / "no-host-signers.json")
+    # The verify single-flight lock is host-wide by design; a test must not
+    # queue behind (or write metrics into) the operator's real state dir.
+    monkeypatch.setattr(gate_verdict, "verify_state_dir", lambda: tmp_path / "verify-state")
 
 
 @pytest.fixture(autouse=True)
