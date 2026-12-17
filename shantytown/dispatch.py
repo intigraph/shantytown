@@ -1268,6 +1268,20 @@ class Dispatcher:
                     "edge or update may have landed. No automatic retry.") from exc
             result.track_attempts = 1
             return result
+        if native_external and item.status not in ("open", "blocked"):
+            # sd projects a gate onto `blocked` only from `open`. Gating an
+            # in_progress item left it in_progress with no blocker kind, and a
+            # later reopen made it ready while the gate was still active.
+            # Reopening also clears defer_until, so release before writing it.
+            try:
+                self.tracker.update(item_id, status="open")
+                released = read(item_id)
+            except Exception as exc:
+                raise DeferUnconfirmed(
+                    f"{item_id}: release before external gate unconfirmed ({exc}). "
+                    "No automatic retry.") from exc
+            if released.status != "open":
+                raise TrackerWriteLost(item_id, {"status": (released.status, "open")}, 1)
         fields = {"defer_reason": reason}
         if write_until:
             fields["defer_until"] = write_until

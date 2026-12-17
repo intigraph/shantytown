@@ -255,6 +255,9 @@ def _command(args, tracker):
             item = read_item(tracker, args.item, display=True)
         else:
             item = exact(tracker, args.item)
+        if isinstance(tracker, SdTracker):
+            from dataclasses import replace
+            item = replace(item, blocker_kind=tracker.external_blocker_kind(item))
         result = asdict(item)
         result.pop("assignee_missing", None)
         return result
