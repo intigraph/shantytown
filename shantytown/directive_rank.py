@@ -12,6 +12,12 @@ from urllib.parse import unquote
 
 MAX_LINKS = 4096
 MAX_BYTES = 512 * 1024
+# A 2 s deadline cancelled this read (HTTP 499) on about 1.7% of calls while
+# the server, under store IO pressure, still finished the same query in ~4 s.
+# Each cancellation drops every row's RDF directive evidence to UNKNOWN for
+# that plate. 5 s covers the observed slow completions; the other plate reads
+# on this path allow 30 s, so this stays the tightest budget in selection.
+LINKS_TIMEOUT = 5
 QUECHUA = "https://w3id.org/intigraph/quechua/ns#"
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
@@ -76,7 +82,7 @@ def read_links(root, *, proof=None):
         raw = post((proof.quipu_url if proof else resolve_server(root=root)) + "/query",
                    json.dumps({"query": query}),
                    {"Content-Type": "application/json", "X-Quipu-Client": "st", **read_headers()},
-                   timeout=2, max_bytes=MAX_BYTES)
+                   timeout=LINKS_TIMEOUT, max_bytes=MAX_BYTES)
     result = json.loads(raw)
     rows = result.get("rows") if isinstance(result, dict) else None
     if (not isinstance(result, dict) or result.get("error") or result.get("truncated") is not False
