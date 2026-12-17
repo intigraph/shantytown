@@ -369,7 +369,17 @@ def _only_tooling_block_changed(checkout_root, checkout, name):
     shown = subprocess.run(["git", "-C", str(checkout), "show", "HEAD:" + name],
                            capture_output=True, timeout=30)
     if shown.returncode:
-        return False
+        # A repository that tracks no AGENTS.md/CLAUDE.md gets both files
+        # created by provisioning, holding only st's block. Treating them as
+        # source refused every DONE ending in such a repository, so no PR
+        # opened for a pushed, tested head. Only a path that HEAD verifiably
+        # lacks qualifies; any other failed read stays a refusal.
+        listed = subprocess.run(["git", "-C", str(checkout), "ls-tree", "-z", "HEAD", "--", name],
+                                capture_output=True, timeout=30)
+        if listed.returncode or listed.stdout:
+            return False
+        from .tooling import is_committed_plus_block
+        return is_committed_plus_block("", path.read_bytes().decode()) is not None
     head, work = shown.stdout.decode(), path.read_bytes().decode()
     return head != work and _without_tooling_block(head) == _without_tooling_block(work)
 
@@ -406,8 +416,9 @@ def require_clean_source(checkout):
             raise refuse("invalid projection receipt") from None
         checked = set()
         for record in raw[:-1].split(b"\0"):
-            if record.startswith(b" M ") and record[3:] in KIT_INSTRUCTIONS:
-                # Worktree-only modification (never staged): st's tooling block.
+            if record[:3] in (b" M ", b"?? ") and record[3:] in KIT_INSTRUCTIONS:
+                # Worktree-only modification (never staged) or a file provisioning
+                # created in a repository that tracks none: st's tooling block.
                 if not _only_tooling_block_changed(checkout_root, checkout,
                                                    record[3:].decode("ascii")):
                     raise refuse("instruction file changed outside st's tooling block")

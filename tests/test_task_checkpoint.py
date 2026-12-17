@@ -262,11 +262,14 @@ SUMMARY = 'Finished the module change; focused tests pass.'
 @pytest.mark.parametrize('ending', [False, True])
 @pytest.mark.parametrize('item', ['project-new', 'project-new.2'])
 @pytest.mark.parametrize('fault', [None, 'existing', 'auth', 'forbidden', 'rate', 'transport', 'malformed', 'base', 'origin', 'repo', 'changed', 'lost'])
-def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault, guard_case=None, done=False):
+def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monkeypatch, forge, ending, item, fault, guard_case=None, done=False, untracked_instructions=False):
     import json
     from urllib.parse import parse_qs, urlsplit
     from shantytown import cli, pr_preflight as p
     root, ws, rec = source
+    if untracked_instructions:
+        _track_no_instructions(ws, rec)
+        eph.write(root, rec)
     # Preflight refreshes the base before scanning; keep that fetch real and local.
     remote = ws.parent / 'origin.git'
     git(ws, 'clone', '--bare', str(ws), str(remote))
@@ -460,6 +463,13 @@ def test_checkpoint_real_preflight_preserves_binding_and_transport(source, monke
     if receipt.get('authorship', '').startswith('NOT recorded:'):
         assert 'auto-merge will refuse' in events[0]['detail']
     assert any('wt%2F' in path for path in calls)
+    if untracked_instructions:
+        # Reported, never committed: the PR head is the tested head alone.
+        assert result['end_publication']['uncommitted'] == ['AGENTS.md', 'CLAUDE.md']
+        assert 'left uncommitted (st tooling block only): AGENTS.md, CLAUDE.md' in result['result']['summary']
+        assert 'Left uncommitted (st tooling block only): AGENTS.md, CLAUDE.md.' in comments[0][1]
+        assert git(ws, 'status', '--porcelain', '--untracked-files=all') == '?? AGENTS.md\n?? CLAUDE.md'
+        assert git(ws, 'ls-tree', '--name-only', head, 'AGENTS.md', 'CLAUDE.md') == ''
 
 
 def test_ending_adapter_construction_failure_still_records_result_and_teardown(source, monkeypatch):
@@ -500,6 +510,73 @@ def test_checkpoint_and_finish_visibility_secret_matrix(source, monkeypatch, for
 def test_done_ending_without_pr_creates_final_conventional_pr(source, monkeypatch, forge, fault, visibility):
     test_checkpoint_real_preflight_preserves_binding_and_transport(
         source, monkeypatch, forge, True, 'project-new', fault, (visibility, 'clean'), done=True)
+
+
+def _track_no_instructions(ws, rec):
+    """Reshape the fixture as a repository that tracks no AGENTS.md or CLAUDE.md,
+    then project st's block the way provisioning does: both files untracked."""
+    from shantytown.tooling import instruction_text
+    git(ws, 'rm', '-q', 'AGENTS.md')
+    git(ws, 'commit', '-q', '--amend', '-m', 'initial')
+    rec['worktree_base_sha'] = git(ws, 'rev-parse', 'HEAD')
+    git(ws, 'branch', '-f', 'main', 'HEAD')
+    for name in ('AGENTS.md', 'CLAUDE.md'):
+        (ws / name).write_text(instruction_text('', 'projected tooling'))
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_done_ending_opens_pr_with_provisioned_untracked_instruction_files(source, monkeypatch, forge):
+    """A DONE job in a repository that tracks no instruction files used to end
+    'unpublished' because provisioning's untracked AGENTS.md/CLAUDE.md were
+    taken for uncommitted source; the PR now opens at the tested head."""
+    test_checkpoint_real_preflight_preserves_binding_and_transport(
+        source, monkeypatch, forge, True, 'project-new', None, ('private', 'clean'), done=True,
+        untracked_instructions=True)
+
+
+def test_snapshot_leaves_provisioned_untracked_instruction_files_and_reports_them(source):
+    _, ws, rec = source
+    _track_no_instructions(ws, rec)
+    (ws / 'module.py').write_text('unfinished\n')
+    left = []
+    head = checkpoint.snapshot(rec, left=left)
+    assert left == ['AGENTS.md', 'CLAUDE.md']
+    assert git(ws, 'show', 'HEAD:module.py') == 'unfinished'
+    assert git(ws, 'ls-tree', '--name-only', head, 'AGENTS.md', 'CLAUDE.md') == ''
+
+
+@pytest.mark.parametrize('content', [
+    f'# my own rules\n\n{BEGIN}\nprojected tooling\n{END}\n',  # a real edit beside the block
+    '# my own rules\n',                                           # no block at all
+    '',                                                            # empty
+])
+def test_untracked_instruction_file_with_real_content_still_refuses(source, content):
+    from shantytown import pr_preflight as p
+    _, ws, rec = source
+    _track_no_instructions(ws, rec)
+    (ws / 'AGENTS.md').write_text(content)
+    with pytest.raises(eph.Refused, match='instruction changes need an explicit source commit'):
+        checkpoint.snapshot(rec)
+    assert git(ws, 'rev-parse', 'HEAD') == rec['worktree_base_sha']
+    with pytest.raises(p.Refused):
+        p.require_clean_source(ws)
+
+
+def test_provisioned_untracked_instruction_files_pass_the_clean_source_gate(source):
+    from shantytown import pr_preflight as p
+    _, ws, rec = source
+    _track_no_instructions(ws, rec)
+    p.require_clean_source(ws)
+
+
+def test_untracked_instruction_symlink_still_refuses(source):
+    from shantytown import pr_preflight as p
+    _, ws, rec = source
+    _track_no_instructions(ws, rec)
+    (ws / 'CLAUDE.md').unlink()
+    (ws / 'CLAUDE.md').symlink_to('AGENTS.md')
+    with pytest.raises(p.Refused):
+        p.require_clean_source(ws)
 
 
 @pytest.mark.parametrize('failure', [None, 'token=SENTINEL'])

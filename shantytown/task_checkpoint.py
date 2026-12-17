@@ -17,8 +17,11 @@ def _save(root, rec):
         eph.write(root, current)
 
 
-def snapshot(rec, *, git=eph._git):
-    """Commit source changes without accidentally committing the launcher's kit."""
+def snapshot(rec, *, git=eph._git, left=None):
+    """Commit source changes without accidentally committing the launcher's kit.
+
+    Instruction files that carry only st's projected block stay uncommitted;
+    their names are appended to `left` so the ending can report them."""
     ws = rec['workspace']
 
     def read(*args):
@@ -44,6 +47,8 @@ def snapshot(rec, *, git=eph._git):
         if kit or projected:
             if name in staged:
                 raise eph.Refused('checkpoint refuses staged launcher files')
+            if projected and left is not None:
+                left.append(name)
             continue
         if instruction:
             raise eph.Refused('checkpoint instruction changes need an explicit source commit')
@@ -515,8 +520,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
     outcome = {'state': 'unpublished', 'reason': 'checkpoint interrupted; inspect before retrying'}
     rec['end_publication'] = outcome
     _save(root, rec)
+    left = []
     try:
-        head = snapshot(rec)
+        head = snapshot(rec, left=left)
         if rec.get('publication_refusal'):
             raise eph.Refused(rec['publication_refusal'])
         base = rec.get('worktree_base_sha')
@@ -563,6 +569,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             outcome['authorship'] = receipt['authorship']
     except Exception as error:  # Ending and retention must survive failed publication.
         outcome['reason'] = f'{type(error).__name__}: {error}'[:300]
+    if left:
+        # Reported, never committed: provisioning's block is not the job's source.
+        outcome['uncommitted'] = list(left)
     saved = rec.get('branch_checkpoint') or {}
     if outcome['state'] == 'unpublished' and saved.get('head'):
         # This ending's own checkpoint failed; an earlier verified push of the
@@ -586,6 +595,8 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
             pr_note = 'no PR until done'
         where += f"; last pushed checkpoint {saved['branch']} at {saved['head']}; {pr_note}"
 
+    if left:
+        where += '; left uncommitted (st tooling block only): ' + ', '.join(left)
     return 'end publication: ' + outcome['state'] + where + ('; ' + outcome['reason'] if 'reason' in outcome else '')
 
 
