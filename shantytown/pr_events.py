@@ -50,12 +50,15 @@ LEDGER = "pr-events.jsonl"
 # outcome nobody saw. A new head is a new event and re-arms the landing.
 LANDING_REFUSED = "landing-refused"
 LANDING_UNKNOWN = "landing-unknown"
+# A head red only on a title the PR has since fixed: no job can clear it, the
+# next edited/synchronize event does (see pr_title_fixed).
+TITLE_FIXED = "title-fixed-awaiting-event"
 # Outcomes that end an event. "refused" (dates the first refusal),
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
 SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
-            "held", LANDING_REFUSED, LANDING_UNKNOWN)
+            "held", TITLE_FIXED, LANDING_REFUSED, LANDING_UNKNOWN)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -566,7 +569,8 @@ def spawn_refusals(root) -> set[str]:
     is not a failed repair. Latching it with the attempted heads left a red PR
     with no fixer and no notice (#1419: "review cap reached; lead
     intervention required" existed only as a journal line). "refused" is
-    what older drains wrote for this case; reading it frees those heads too."""
+    what older drains wrote for this case; reading it frees those heads too.
+    An "expired" record ends the trail: PENDING_TTL_S still bounds retries."""
     trail: dict[str, list[str]] = {}
     for r in _ledger(root):
         outcome = r.get("outcome")
@@ -574,7 +578,8 @@ def spawn_refusals(root) -> set[str]:
         if outcome == "preflight-deferred":
             if steps and steps[-1] == "spawning":
                 steps.pop()
-        elif outcome in ("spawning", "spawn-refused", "refused", "launch-failure", "admitted"):
+        elif outcome in ("spawning", "spawn-refused", "refused", "launch-failure", "admitted",
+                         "expired"):
             steps.append(outcome)
     return {eid for eid, steps in trail.items()
             if steps and steps[-1] in ("spawn-refused", "refused") and "spawning" in steps}
@@ -595,26 +600,18 @@ def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
     return "spawn-refused:" + digest[:40], text
 
 
-def title_reruns(root) -> dict[str, set[int]]:
-    """event_id -> the Actions job ids already rerun for it. One rerun per
-    failed run: a rerun that fails again on code is a new run id, and the
-    event then recruits the usual repair."""
-    out: dict[str, set[int]] = {}
-    for r in _ledger(root):
-        if r.get("outcome") == "title-rerun" and isinstance(r.get("jobs"), list):
-            out.setdefault(r["event_id"], set()).update(
-                j for j in r["jobs"] if type(j) is int)
-    return out
-
-
-def note_title_rerun(root, ev: dict, jobs: list[int], now: float, detail: str) -> None:
-    p = ledger_path(root)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    rec = {"event_id": ev["event_id"], "repo": ev["repo"], "pr": ev["pr"], "head": ev["head"],
-           "job": ev["job"], "item": ev["item"], "outcome": "title-rerun", "at": now,
-           "jobs": sorted(jobs), "detail": detail[:300]}
-    with open(p, "a") as fh:
-        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+def title_fixed_notice(ev: dict, label: str, jobs: list[int]) -> tuple[str, str]:
+    """(delivery key, text) of the one notice for a head that failed only on
+    a title the PR has since fixed. One per (PR, head): a re-run of the job
+    replays the old title and fails under a new job id, so a key with job ids
+    in it would notify (or rerun) on every drain."""
+    digest = hashlib.sha256(json.dumps(
+        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"]]).encode()).hexdigest()
+    text = (f"{label} on {ev['item']}: CI failed only on the PR title "
+            f"(job {', '.join(map(str, jobs))}), and the title now passes; the next "
+            "edited/synchronize event re-runs CI. Rerunning the failed job replays the "
+            "old title, so no job was rerun and no repair was recruited.")
+    return "title-fixed:" + digest[:40], text
 
 
 def first_refused(root) -> dict[str, float]:

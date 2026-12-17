@@ -25,7 +25,8 @@ def queue_answer(pr, *, queued=False, state=None, head=None):
 
 
 def forge(pr, *, status='success', conclusion='success', queue=None, reads=None,
-          required=None, steps=None):
+          required=None, steps=None, job=None):
+    job = job if job is not None else [41]
     def gh(path, *args):
         if reads is not None:
             reads.append(path)
@@ -40,15 +41,15 @@ def forge(pr, *, status='success', conclusion='success', queue=None, reads=None,
         if '/status' in path:
             return dict(state=status)
         if '/check-runs' in path:
-            return dict(total_count=1, check_runs=[dict(id=41, name='test', head_sha=pr['head']['sha'],
+            return dict(total_count=1, check_runs=[dict(id=job[0], name='test', head_sha=pr['head']['sha'],
                 status='completed' if conclusion else 'in_progress', conclusion=conclusion)])
         if required is not None and path == 'repos/o/n/branches/main':
             return dict(name='main', protected=True,
                         protection=dict(required_status_checks=dict(contexts=list(required))))
         if required is not None and path == 'repos/o/n/rules/branches/main':
             return []
-        if steps is not None and path == 'repos/o/n/actions/jobs/41':
-            return dict(id=41, head_sha=pr['head']['sha'], conclusion='failure', steps=[
+        if steps is not None and path == f'repos/o/n/actions/jobs/{job[0]}':
+            return dict(id=job[0], head_sha=pr['head']['sha'], conclusion='failure', steps=[
                 dict(name=name, conclusion=result) for name, result in steps])
         if '/issues/' in path and '/comments' in path:
             page = int(path.split('&page=')[1]) if '&page=' in path else 1
@@ -293,6 +294,44 @@ def test_a_refused_spawn_is_retried_next_drain_and_told_to_the_lead_once(
     assert attempts == [HEAD] * 3 and len(launched) == 1
     assert _st(root, '--drain-events', str(path)) == cli.OK
     assert attempts == [HEAD] * 3 and len(launched) == 1
+
+
+def test_an_expired_spawn_refusal_is_not_offered_again(store, tmp_path, monkeypatch, capsys):
+    """The retry of a refused spawn is bounded: at PENDING_TTL_S plus one
+    second the event expires, and a refusal that clears later launches
+    nothing for that head."""
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    clock = [NOW]
+    monkeypatch.setattr(cli.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion='failure'))
+    monkeypatch.setattr(cli, '_inbox', lambda a, default=None: _Inbox())
+    original = cli._cmd_spawn
+    attempts, refuse = [], [True]
+    def spawn(ns):
+        if not ns.drain_events:
+            attempts.append(ns.head)
+            if refuse[0]:
+                print('st: refused: review cap reached; lead intervention required')
+                return cli.CANNOT_TELL
+        return original(ns)
+    monkeypatch.setattr(cli, '_cmd_spawn', spawn)
+    path = _write(tmp_path / 'events', _ev())
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert attempts == [HEAD]
+    eid = next(r['event_id'] for r in pe._ledger(root) if r.get('outcome') == 'spawn-refused')
+    assert eid in pe.spawn_refusals(root)
+    clock[0] = NOW + pe.PENDING_TTL_S + 1
+    _st(root, '--drain-events', str(path))
+    assert attempts == [HEAD, HEAD]
+    assert pe.settled(root)[eid]['outcome'] == 'expired' and eid not in pe.spawn_refusals(root)
+    assert 'expired' in capsys.readouterr().err
+    refuse[0] = False
+    clock[0] += 60
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    # The stream's own task event may run now; the expired triage may not.
+    assert 'triage' not in [r.get('job') for r in eph.records(root)]
+    assert 'already settled 1' in capsys.readouterr().out
 
 
 def test_an_undelivered_refusal_notice_is_unknown_and_retried(store, tmp_path, monkeypatch, capsys):
@@ -790,46 +829,67 @@ def test_armed_pr_with_unreadable_required_checks_is_pending_not_launched(store,
 TITLE_FAIL = [("Set up job", "success"), ("Conventional squash title", "failure"), ("Install", "skipped")]
 
 
-@pytest.mark.parametrize("title,steps,reruns", [
+@pytest.mark.parametrize("title,steps,fixed", [
     ("fix(ranking): exclude closed leaves", TITLE_FAIL, True),
-    ("Exclude closed leaves", TITLE_FAIL, False),           # the title still fails
+    ("Exclude closed leaves", TITLE_FAIL, False),           # the title still fails: retitle
     ("fix(ranking): exclude closed leaves", [("Conventional squash title", "success"),
                                               ("Test", "failure")], False),
 ])
-def test_a_title_only_failure_with_a_fixed_title_reruns_once_and_recruits_no_task(
-        store, tmp_path, monkeypatch, capsys, title, steps, reruns):
+def test_a_title_only_failure_with_a_fixed_title_settles_with_one_notice_and_no_rerun(
+        store, tmp_path, monkeypatch, capsys, title, steps, fixed):
     """#1419 went red on "Conventional squash title" against its title before
-    the retitle; a title edit does not re-run the step."""
+    the retitle; a title edit does not re-run the step, and rerunning the job
+    replays the old title and fails again under a NEW job id. The second
+    drain sees that new id: no rerun, no loop, exactly one notice."""
     root, _, launched = store
     monkeypatch.setattr(cli.time, "time", lambda: NOW)
     pr = info(title=title)
-    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=steps))
-    posted = []
-    monkeypatch.setattr(cli, "_gh_post", posted.append)
+    job = [41]
+    reads = []
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=steps, job=job,
+                                               reads=reads))
+    inbox = _Inbox()
+    monkeypatch.setattr(cli, "_inbox", lambda a, default=None: inbox)
     pe.settle(root, _ev(), "admitted", NOW)
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.OK
+    job[0] = 4242                                   # what a rerun of the job would leave
     assert _st(root, "--drain-events", str(path)) == cli.OK
-    if reruns:
-        assert posted == ["repos/o/n/actions/jobs/41/rerun"]
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert not any("rerun" in path for path in reads)
+    outcomes = [r.get("outcome") for r in pe._ledger(root)]
+    if fixed:
         assert launched == [] and eph.records(root) == []
-        assert "already rerun" in capsys.readouterr().out
+        assert outcomes.count(pe.TITLE_FIXED) == 1
+        (key, (to, body, frm)), = inbox.sent.items()
+        assert key.startswith("title-fixed:") and to == "boss" and frm == "pr-events"
+        assert "next edited/synchronize event re-runs CI" in body and "o/n#7" in body
     else:
-        assert posted == [] and len(launched) == 1
+        assert inbox.sent == {} and len(launched) == 1 and pe.TITLE_FIXED not in outcomes
 
 
-def test_a_failed_rerun_request_stays_pending(store, tmp_path, monkeypatch):
+def test_a_title_fixed_notice_is_keyed_by_pr_and_head_only():
+    ev = _ev(job="triage", reason="ci-red")
+    assert pe.title_fixed_notice(ev, "o/n#7", [41])[0] == pe.title_fixed_notice(ev, "o/n#7", [4242])[0]
+    assert pe.title_fixed_notice(ev, "o/n#7", [41])[0] != pe.title_fixed_notice(
+        dict(ev, head=NEWER), "o/n#7", [41])[0]
+
+
+def test_an_undelivered_title_fixed_notice_stays_pending(store, tmp_path, monkeypatch):
     root, _, launched = store
     monkeypatch.setattr(cli.time, "time", lambda: NOW)
     pr = info(title="fix(ranking): exclude closed leaves")
     monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=TITLE_FAIL))
-    def down(path):
-        raise RuntimeError("HTTP 403")
-    monkeypatch.setattr(cli, "_gh_post", down)
+    inbox = _Inbox(fail=True)
+    monkeypatch.setattr(cli, "_inbox", lambda a, default=None: inbox)
     pe.settle(root, _ev(), "admitted", NOW)
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
-    assert launched == [] and pe.title_reruns(root) == {}
+    assert launched == [] and pe.TITLE_FIXED not in [r.get("outcome") for r in pe._ledger(root)]
+    inbox.fail = False
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert launched == [] and len(inbox.sent) == 1
+    assert [r.get("outcome") for r in pe._ledger(root)].count(pe.TITLE_FIXED) == 1
 
 
 def test_discovered_triage_still_launches_without_a_hold(store, tmp_path, monkeypatch):

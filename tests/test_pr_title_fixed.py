@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from shantytown import pr_title_rerun as tr
+from shantytown import pr_title_fixed as tr
 
 # Built at run time so this file carries no literal tracker ID.
 TRACKED = "aegis" + "-zzzz9"

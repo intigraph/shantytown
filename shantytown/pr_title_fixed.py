@@ -1,15 +1,22 @@
-"""Rerun a CI job that failed only on PR metadata the author has since fixed.
+"""Recognise a CI failure on PR metadata that the PR has since fixed.
 
 #1419 went red at 04:31Z because "Conventional squash title" ran against the
 title the PR had before it was retitled. Editing the title does not re-run the
 step, so the head stayed red with a passing title, and the only repair the
-drain knew was a code job that had nothing to change. A rerun is the fix.
+drain knew was a code job that had nothing to change.
+
+Rerunning the failed job does not help: a rerun replays the ORIGINAL event
+payload, title included, so it fails again on the old title (measured on
+#1419), and each attempt gets a new job id, so "rerun once per job" looped.
+Only a new edited/synchronize event carries the current title. The drain
+therefore recruits nothing and tells the owner once that the next such event
+clears it.
 """
 from __future__ import annotations
 
 import re
 
-# Keep in step with scripts/check-pr-title.py: tests/test_pr_title_rerun.py
+# Keep in step with scripts/check-pr-title.py: tests/test_pr_title_fixed.py
 # feeds both the same titles. The script runs before the package is installed
 # in CI, so it cannot import this module.
 TYPES = ('feat', 'fix', 'perf', 'refactor', 'docs', 'test', 'chore', 'ci', 'build')
@@ -27,7 +34,7 @@ METADATA_STEPS = {'Conventional squash title': lambda info: title_ok(info.get('t
 
 
 def title_only(ev: dict, info: dict, api) -> tuple[list[int], str]:
-    """(job ids to rerun, why not) for a ci-red event on GitHub.
+    """(failed job ids, why not) for a ci-red event on GitHub.
 
     Ids only when every failing check is an Actions job at this head whose
     failed steps are all metadata steps that the PR's CURRENT metadata passes.

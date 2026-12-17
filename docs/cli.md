@@ -168,9 +168,13 @@ head and failing check set, including a launch that made a job which failed. A
 spawn refused before any job existed (the review cap, the governor, a full
 pool) ran nothing, so it is offered again on every drain until it expires, and
 the lead of the item's assignee gets one inbox notice per PR, head and refusal
-text. A failure whose only failed steps are PR-metadata steps (`Conventional
-squash title`) that the PR's current title now passes reruns that job once
-instead of recruiting a repair. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
+text; an expired refusal is not offered again. A failure whose only failed
+steps are PR-metadata steps (`Conventional squash title`) that the PR's
+current title now passes is settled `title-fixed-awaiting-event`: no job is
+rerun (a rerun replays the old title) and none is recruited, and the lead of
+the item's owner gets one notice per PR and head that the next
+edited/synchronize event re-runs CI. A title that still fails gets the usual
+repair. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
 

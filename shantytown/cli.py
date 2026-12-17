@@ -7235,7 +7235,6 @@ def _drain_events(a, discovery=None) -> int:
         settled = {k: v for k, v in settled.items() if k not in retryable}
         # A refused spawn ran nothing, so it is offered again, not latched.
         respawn = pe.spawn_refusals(a.root)
-        reruns = pe.title_reruns(a.root)
         active = [*eph.live(a.root), *eph.tickets(a.root)]
         triaged = {(r["repo"], r["pr"]) for r in settled.values()
                    if r.get("job") == "triage" and r.get("outcome") == "admitted"}
@@ -7539,11 +7538,11 @@ def _drain_events(a, discovery=None) -> int:
                     continue
             if (ev["job"] == "triage" and ev["reason"] == "ci-red" and not thread
                     and not main_red and ev.get("forge", "github") == "github"):
-                rerun = _drain_event_title_rerun(a, pe, ev, label, pr_info, reruns.get(eid, set()))
-                if rerun is not None:
-                    if not rerun:
+                fixed = _drain_event_title_fixed(a, pe, ev, label, pr_info)
+                if fixed is not None:
+                    if not fixed:
                         rc = CANNOT_TELL
-                    counts["pending"] += 1
+                    counts["held" if fixed else "pending"] += 1
                     continue
             reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
             changes = pe.change_rounds(history, ev["item"], pe.scope(ev)) if not thread and not main_red else 0
@@ -8005,60 +8004,54 @@ def _drain_event_red_required(ev, info) -> list[str]:
     return ci_red_notify.required_failing(names, required, forge)
 
 
-def _drain_event_title_rerun(a, pe, ev, label, info, done) -> bool | None:
-    """Rerun a CI job that failed only on metadata the PR has since fixed.
+def _drain_event_title_fixed(a, pe, ev, label, info) -> bool | None:
+    """Settle a CI failure on PR metadata the PR has since fixed.
 
-    None: not that case (or not provably), so the caller recruits as usual.
-    True: rerun requested or already requested for these runs. False: the
-    rerun request failed; the event stays pending and is offered again."""
-    from . import pr_title_rerun
-    if not info or not pr_title_rerun.title_ok(info.get("title")):
+    None: not that case (or not provably), so the caller recruits as usual;
+    a title that still fails the rule gets the usual repair (a retitle).
+    True: settled pe.TITLE_FIXED after the owner was told once per (PR, head).
+    False: the notice is UNKNOWN; the event stays pending and is offered again.
+
+    No job is rerun: a rerun replays the original event payload, title
+    included, and fails again under a new job id (#1419, run 49976197149)."""
+    from . import pr_title_fixed
+    if not info or not pr_title_fixed.title_ok(info.get("title")):
         return None
-    api = _lifecycle_api(ev)
     try:
-        jobs, why_not = pr_title_rerun.title_only(ev, info, api)
+        jobs, _why_not = pr_title_fixed.title_only(ev, info, _lifecycle_api(ev))
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
         print(f"  note: {label} title-only check UNKNOWN ({error}); recruiting as usual",
               file=sys.stderr)
         return None
     if not jobs:
         return None
-    if set(jobs) <= done:
-        print(f"  pending {label}: metadata-only failure already rerun "
-              f"({', '.join(map(str, jobs))}); no task")
-        return True
+    detail = (f"failed only on a title the PR now passes (job {', '.join(map(str, jobs))}); "
+              "the next edited/synchronize event re-runs CI; no job recruited")
     if a.dry_run:
-        print(f"  would rerun {label} jobs {', '.join(map(str, jobs))}: failed only on "
-              "PR metadata the current PR passes; no task")
+        print(f"  would settle {label}: {detail}")
         return True
-    for job in jobs:
-        try:
-            _gh_post(f"repos/{ev['repo']}/actions/jobs/{job}/rerun")
-        except (RuntimeError, OSError) as error:
-            print(f"  pending {label}: rerun of job {job} failed ({error}); offered again",
-                  file=sys.stderr)
-            return False
-    detail = "failed only on PR metadata the current PR passes; reran the job, no task"
-    pe.note_title_rerun(a.root, ev, jobs, time.time(), detail)
-    print(f"  rerun {label} jobs {', '.join(map(str, jobs))}: {detail}")
+    key, text = pe.title_fixed_notice(ev, label, jobs)
+    if not _drain_event_lead_notice(a, ev, label, key, text, "title-fixed notice"):
+        print(f"  pending {label}: {detail}; notice UNKNOWN, offered again", file=sys.stderr)
+        return False
+    pe.settle(a.root, ev, pe.TITLE_FIXED, time.time(), detail)
+    print(f"  settled {label} {pe.TITLE_FIXED}: {detail}")
     return True
-
-
-def _gh_post(path):
-    """A bodiless POST (a rerun answers 201 with no JSON)."""
-    import subprocess
-    r = subprocess.run(["gh", "api", "--method", "POST", path],
-                       capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
-        raise RuntimeError(f"gh api {path} failed: {(r.stderr or '').strip()[:160]}")
 
 
 def _drain_event_refusal_notice(a, pe, ev, label, why) -> bool:
     """Tell the lead of the item's assignee, once per (PR, head, refusal),
     that a CI repair spawn was refused. False when delivery is UNKNOWN; the
     next refusal retries under the same key."""
-    from . import ephemeral as eph, ci_red_notify
     key, text = pe.refusal_notice(ev, label, why)
+    return _drain_event_lead_notice(a, ev, label, key, text, "refused-spawn notice")
+
+
+def _drain_event_lead_notice(a, ev, label, key, text, what) -> bool:
+    """Deliver `text` once under `key` to the lead of the item's owner (the
+    owner itself when it has no lead, else the administrator). False when
+    delivery is UNKNOWN, so the caller leaves the event to retry."""
+    from . import ephemeral as eph, ci_red_notify
     if a.dry_run:
         return True
     try:
@@ -8084,10 +8077,10 @@ def _drain_event_refusal_notice(a, pe, ev, label, why) -> bool:
             raise RuntimeError("no lead, owner or administrator to tell")
         _inbox(a, default="beads").deliver_once(lead, text, key, frm="pr-events")
     except Exception as error:  # noqa: BLE001 - an undelivered notice is UNKNOWN, never silent
-        print(f"  ⚠ refused-spawn notice for {label} NOT delivered "
+        print(f"  ⚠ {what} for {label} NOT delivered "
               f"({type(error).__name__}: {str(error)[:160]})", file=sys.stderr)
         return False
-    print(f"  told {lead}: {label} spawn refused")
+    print(f"  told {lead}: {label} {what}")
     return True
 
 

@@ -1337,7 +1337,9 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   chaski's rules: a verdict by the PR's author agent never counts, each other
   agent's latest word counts, any `changes` blocks unless a trusted approval
   of the same head was recorded after it (each review job signs under its own
-  name, so a re-review never replaced the first job's word), an unknown author agent
+  name, so a re-review never replaced the first job's word; a tie keeps the
+  veto, and `SHANTY_VERDICT_APPROVAL_SUPERSEDES=off` restores "every veto
+  blocks"), an unknown author agent
   approves nothing. Untrusted approvals are ignored; valid non-author change
   requests still block regardless of signer trust. A Quipu read
   failure is "not approved".

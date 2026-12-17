@@ -663,8 +663,27 @@ def author_agent(quipu, node_id: str, *, graph: str) -> str | None:
     return next(iter(agents)) if len(agents) == 1 else None
 
 
+# Rollback switch for the supersession rule in approval(). On by the lead's
+# ruling: a later trusted non-author approval of a head supersedes another
+# reviewer's earlier REQUEST CHANGES on it. Off restores "any reviewer's
+# veto blocks", the rule that held #1419's approved head forever.
+SUPERSEDE_ENV = "SHANTY_VERDICT_APPROVAL_SUPERSEDES"
+
+
+def approval_supersedes() -> bool:
+    """SUPERSEDE_ENV from deployment [env] or the environment; on unless
+    explicitly 0/off/false/no."""
+    from .deployment import deployment_default, resolve_root
+    try:
+        root = resolve_root()[0]
+    except (OSError, ValueError):
+        root = None
+    value = (deployment_default(root, SUPERSEDE_ENV) or "").strip().lower()
+    return value not in ("0", "off", "false", "no")
+
+
 def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
-             signers: dict) -> dict:
+             signers: dict, supersede: bool | None = None) -> dict:
     """The verified agent-verdict approval state of exactly `head`.
 
     The rules are chaski #49's (`github_routes.approval`), plus the signature:
@@ -674,7 +693,9 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     latest word on the head
     counts; an approval with no `changes` approves; an unknown author agent
     approves nothing (fail closed). Raises VerdictError when Quipu cannot be
-    read, which the caller treats as "not approved".
+    read, which the caller treats as "not approved". With `supersede` (default
+    approval_supersedes()), a `changes` recorded strictly before the newest
+    trusted approval of the head no longer blocks; it is listed as superseded.
 
     Trust is BOTH Quipu's `trusted` and a valid signature under a key pinned in
     `signers` (trusted_signers()), whose id is not an agent in this PR. Every
@@ -773,8 +794,10 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     # its own name, so per-reviewer latest words left an earlier job's REQUEST
     # CHANGES vetoing a later job's APPROVE of the same head forever (#1419).
     # Only a trusted, non-author approval reaches `approvals`, and a tie keeps
-    # the veto.
-    newest_approval = max((w["at"] for w in approvals), default="")
+    # the veto. SUPERSEDE_ENV off: every veto blocks.
+    if supersede is None:
+        supersede = approval_supersedes()
+    newest_approval = max((w["at"] for w in approvals), default="") if supersede else ""
     changes = [w for w in words.values() if w["verdict"] == "changes"]
     blocking = [w for w in changes if w["at"] >= newest_approval]
     return {"approved": bool(approvals) and not blocking and the_author is not None,
