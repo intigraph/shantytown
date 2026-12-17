@@ -1302,3 +1302,93 @@ def test_malformed_or_overlong_resume_lineage_refuses(source):
         rec['resume_branch'] = {'branch': 'wt/eph-task-old', 'head': 'a' * 40, 'lineage': lineage}
         with pytest.raises(eph.Refused, match='lineage'):
             checkpoint.reconcile_resumed_pr(rec, api=None)
+
+
+def _pr_bound_job(source, monkeypatch):
+    """A job bound to an existing PR whose branch lives on a real bare remote.
+
+    The stand-in for the PR push really moves the remote branch, so a stop
+    that still published would change the head these tests compare."""
+    from shantytown import task_publication
+    root, ws, rec = source
+    remote = ws.parent / 'origin.git'
+    git(ws.parent, 'init', '-q', '--bare', str(remote))
+    git(ws, 'remote', 'add', 'origin', str(remote))
+    pr_branch = 'feature/approved'
+    git(ws, 'push', '-q', 'origin', f'HEAD:refs/heads/{pr_branch}')
+    approved = git(ws, 'rev-parse', 'HEAD')
+    rec.update(pr=7, publication_binding=dict(repo=rec['repo'], pr=7, branch=pr_branch, head=approved))
+    eph.write(root, rec)
+    pushes = []
+
+    def push(record, head, **kwargs):
+        pushes.append(head)
+        git(ws, 'push', '-q', 'origin', f'{head}:refs/heads/{pr_branch}')
+        return dict(repo=record['repo'], pr=7, branch=pr_branch, head=head, verified=True)
+    monkeypatch.setattr(task_publication, 'publish', push)
+    monkeypatch.setattr(checkpoint, 'push_branch', lambda *a, **k: pytest.fail('pushed a branch'))
+
+    def remote_head():
+        return git(ws, 'ls-remote', 'origin', f'refs/heads/{pr_branch}').split()[0]
+    return root, ws, rec, approved, pushes, remote_head
+
+
+def _stop(root, rec, monkeypatch):
+    monkeypatch.setattr(eph, 'run_end', lambda *a: None)
+    monkeypatch.setattr(eph, 'notify', lambda *a, **k: [])
+    eph.finish(root, rec['name'], 'failed', 'stopped by operator', 'stopped',
+               persist_event=lambda *a: None, comment=lambda *a: None,
+               schedule_teardown=lambda name: None, now=2)
+    return eph.read(root, rec['name'])
+
+
+def test_stop_on_a_pr_bound_job_keeps_edits_local_and_the_pr_head_unchanged(source, monkeypatch):
+    root, ws, rec, approved, pushes, remote_head = _pr_bound_job(source, monkeypatch)
+    (ws / 'module.py').write_text('unfinished\n')
+    saved = _stop(root, rec, monkeypatch)
+    assert remote_head() == approved and pushes == []
+    head = git(ws, 'rev-parse', 'HEAD')
+    assert head != approved and git(ws, 'show', 'HEAD:module.py') == 'unfinished'
+    assert saved['end_publication'] == {'state': 'local', 'head': head, 'branch': f"wt/{rec['name']}",
+                                        'pr': 7, 'workspace': str(ws)}
+    assert f"PR #7 head unchanged" in saved['result']['summary']
+
+
+def test_stop_on_a_pr_bound_job_without_edits_pushes_nothing(source, monkeypatch):
+    root, ws, rec, approved, pushes, remote_head = _pr_bound_job(source, monkeypatch)
+    saved = _stop(root, rec, monkeypatch)
+    assert remote_head() == approved and pushes == []
+    assert git(ws, 'rev-parse', 'HEAD') == approved
+    assert saved['end_publication']['state'] == 'local'
+
+
+def test_pr_bound_job_with_only_a_pending_receipt_is_kept_local(source, monkeypatch):
+    from shantytown import task_publication
+    root, ws, rec, approved, pushes, remote_head = _pr_bound_job(source, monkeypatch)
+    for key in ('pr', 'publication_binding'):
+        rec.pop(key)
+    monkeypatch.setattr(task_publication, 'adopt_pending_pr', lambda r: {**r, 'pr': 9})
+    (ws / 'module.py').write_text('unfinished\n')
+    note = checkpoint.preserve(root, rec, api=lambda *a, **k: pytest.fail('forge'), verdict='blocked')
+    assert remote_head() == approved and pushes == [] and 'PR #9 head unchanged' in note
+
+
+def test_done_on_a_pr_bound_job_still_publishes_to_its_pr(source, monkeypatch):
+    root, ws, rec, approved, pushes, remote_head = _pr_bound_job(source, monkeypatch)
+    (ws / 'module.py').write_text('finished\n')
+    git(ws, 'commit', '-qam', 'fix(module): finish the change')
+    head = git(ws, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(checkpoint, 'finalize', lambda rec, receipt, *a, **k: {**receipt, 'final': True})
+    note = checkpoint.preserve(root, rec, api=lambda *a, **k: {}, verdict='done', summary=SUMMARY)
+    assert note == 'end publication: published', note
+    assert pushes == [head] and remote_head() == head
+
+
+def test_local_ending_summary_does_not_name_the_unpushed_head_as_the_prs():
+    from shantytown import job_evidence
+    rec = dict(job='task', repo='owner/repo', result={'verdict': 'failed', 'cause': 'stopped'},
+               end_publication={'state': 'local', 'head': 'b' * 40, 'branch': 'wt/job', 'pr': 7,
+                                'workspace': '/tmp/ws'})
+    text = job_evidence.summary(rec, 'ev-1')
+    assert 'PR: owner/repo#7.' in text and 'SHA: ' not in text
+    assert f"Unpushed work kept locally: wt/job at {'b' * 40}." in text

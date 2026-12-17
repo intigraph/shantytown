@@ -417,6 +417,16 @@ def record_author(root, rec, result):
                                             preflight.authorship_error('author recording', error), loud=True)
 
 
+def _bound_pr(rec, receipt):
+    """The existing PR this job is bound to, or None."""
+    from . import task_publication
+    if rec.get('pr'):
+        return rec['pr']
+    if receipt.get('verified') is True and receipt.get('pr'):
+        return receipt['pr']
+    return task_publication.adopt_pending_pr(rec).get('pr')
+
+
 def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary=''):
     """One attempt per ending; a refusal remains evidence, never a retry route."""
     if (rec.get('job') != 'task' or rec.get('uid_binding') or not rec.get('workspace')
@@ -440,6 +450,14 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
         if (receipt.get('verified') is True and receipt.get('head') == head and receipt.get('pr')
                 and verdict != 'done'):
             outcome = {'state': 'published', 'head': head, 'pr': receipt['pr']}
+        elif verdict != 'done' and (pr := _bound_pr(rec, receipt)):
+            # A stopped job bound to an existing PR pushed its wip snapshot onto
+            # that PR's branch, which disarmed an approved, armed head. Only the
+            # job's own explicit publication or a DONE ending may move a PR head;
+            # any other ending keeps the work in the worktree, named here.
+            branch = preflight.git(rec['workspace'], 'symbolic-ref', '--short', 'HEAD')
+            outcome = {'state': 'local', 'head': head, 'branch': branch, 'pr': pr,
+                       'workspace': rec['workspace']}
         else:
             if receipt.get('verified') and receipt.get('pr'):
                 rec['pr'] = receipt['pr']
@@ -476,6 +494,9 @@ def preserve(root, rec, *, api=None, api_context=None, verdict=None, summary='')
     _save(root, rec)
     where = (f" {outcome['branch']} at {outcome['head']}; no PR until done"
              if outcome['state'] == 'pushed' else '')
+    if outcome['state'] == 'local':
+        where = (f" {outcome['branch']} at {outcome['head']} kept in the job worktree; "
+                 f"PR #{outcome['pr']} head unchanged")
     if 'checkpoint' in outcome:
         number = unverified_number(saved.get('pr'))
         if number is not None:
