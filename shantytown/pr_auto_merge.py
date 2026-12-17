@@ -215,7 +215,7 @@ def disarm(repo, pr, head, *, gh, reason, run=subprocess.run, dry_run=False):
 
 def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
         run=subprocess.run, dry_run=False, release_bots=None, root=None, serial_read=None,
-        queue_policy=None, priority=lambda: None, veto=None):
+        queue_policy=None, priority=lambda: None, veto=None, serial_selected=None):
     """`veto`, when given, is re-read immediately before the forge mutation and
     returns why arming must not happen ("" when nothing stands). The gate below
     reads verdicts before the file, release and policy reads; a REQUEST CHANGES
@@ -233,6 +233,8 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
     held = isinstance(labels, list) and any(
         isinstance(label, dict) and isinstance(label.get("name"), str)
         and label["name"].casefold() in {"hold", "do-not-merge"} for label in labels)
+    if held and serial_selected is not None:
+        return "approved-waiting", "operator hold"
     if held:
         state, _ = disarm(repo, pr, head, gh=gh, run=run, dry_run=dry_run,
                           reason="merge hold")
@@ -323,7 +325,7 @@ def arm(repo, pr, head, *, gh, review_mode="non-author", verdict=None,
                 return state, line  # reconcile only; no new arm is requested
         return serial_landing.admit(
             root, repo, pr, head, read=serial_read, machine=lambda witness: serial_landing.machine_read(gh=gh, run=run, witness=witness),
-            perform=enable, dry_run=dry_run)
+            perform=enable, dry_run=dry_run, selected=serial_selected)
     return enable()
 
 
