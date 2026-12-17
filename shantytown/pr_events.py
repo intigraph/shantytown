@@ -26,14 +26,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 JOBS = ("review", "task", "triage", "auto-merge", "merge")
-REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
+REASONS = ("new-head-unreviewed", "changes-requested", "green-and-approved", "ci-green", "ci-red", "review-satisfied", "pr-old", "pr-dirty", "pr-blocked")
 # Which reasons may recruit which job. A line pairing `merge` with `ci-red` is
 # an emitter bug, and acting on it would merge on a red head.
 JOB_REASONS = {
     "review": ("new-head-unreviewed",),
     "task": ("changes-requested", "ci-red"),
     "triage": ("pr-old", "pr-dirty", "pr-blocked", "ci-red"),
-    "merge": ("green-and-approved",),  # old append-only producer records
+    # ci-green is Forgejo only (parse() refuses it elsewhere): there no one
+    # waits on CI, and the drain lands it through the deterministic pr-risk lane.
+    "merge": ("green-and-approved", "ci-green"),
     "auto-merge": ("review-satisfied",),
 }
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -42,12 +44,18 @@ _ITEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _ID = re.compile(r"[0-9a-f]{64}")
 
 LEDGER = "pr-events.jsonl"
+# A Forgejo ci-green landing ends once: a tier-3 or not-ready refusal, or an
+# execute whose reply was lost, is recorded with the PR state it read back and
+# never retried: a blind retry of a lost merge reply repeats a write whose first
+# outcome nobody saw. A new head is a new event and re-arms the landing.
+LANDING_REFUSED = "landing-refused"
+LANDING_UNKNOWN = "landing-unknown"
 # Outcomes that end an event. "refused" (dates the first refusal),
 # "spawning" (intent, written before the spawn), "launch-failure" (one spawn
 # that made a job which then failed to launch) and "malformed" (a bad line
 # already reported, keyed by line_id) are also written; none settles an event.
 SETTLING = ("awaiting-lead-approval", "approved-waiting", "admitted", "superseded", "expired", "launch-failed", "capped",
-            "held")
+            "held", LANDING_REFUSED, LANDING_UNKNOWN)
 # Failed launches an event gets before it is settled "launch-failed" and raised
 # to the administrator. Before this a launch failure only left the event
 # pending, so every drain made one more job: bobbin#259's merge event
@@ -369,6 +377,9 @@ def parse(line: str) -> dict:
         raise ValueError(f"reason {reason!r} is not one of {'|'.join(REASONS)}")
     if reason not in JOB_REASONS[job]:
         raise ValueError(f"reason {reason} never recruits a {job} job")
+    if reason == "ci-green" and forge != "forgejo":
+        # GitHub merges still need an approval: green alone is not admission there.
+        raise ValueError("reason ci-green merges only a Forgejo PR")
     item = ev.get("item")
     if item is not None and (not isinstance(item, str) or not _ITEM.fullmatch(item)):
         raise ValueError(f"item {item!r} is not a work item id")

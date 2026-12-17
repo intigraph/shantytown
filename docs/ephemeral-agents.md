@@ -929,7 +929,19 @@ before any retry.
   administrator as fallback. A manual repair remains available and receives
   the prior review summaries for the PR as untrusted data.
 - A `merge` event whose reason is not `green-and-approved` is refused as an
-  emitter bug. `--dry-run` prints the spawns and settles nothing.
+  emitter bug, except `ci-green` on a Forgejo PR (a GitHub `ci-green` merge is
+  refused the same way). `--dry-run` prints the spawns and settles nothing.
+- **Forgejo `ci-green` landing** (no agent): the drain fetches the PR's base
+  and head into the repository's shared checkout, runs `pr-risk.py classify
+  --author $SHANTY_LANDING_AUTHOR` into `<ledger>/pr-risk-records/`, then `pr-risk.py
+  merge <record> --diff-bound` as a dry run, and `--execute` only when that
+  dry run says `ready: true` at the event's head. Tier 3 or a dry run that is
+  not ready settles `landing-refused`. An execute that is refused (HTTP 405),
+  times out or replies unreadably is never retried: the PR is read back once,
+  and the event settles `admitted` when it merged at the head, else
+  `landing-unknown` with the state read. Both settle once and exit 2. A missing
+  checkout, an unset `SHANTY_LANDING_AUTHOR`, a foreign origin or a failed
+  fetch or classify stays pending.
 
 **Bad checkout refused at admission.** An explicit `--checkout` that does not
 exist, is not a git checkout, or has no remote naming `--repo` (owner/name, any

@@ -7184,7 +7184,7 @@ def _drain_events(a, discovery=None) -> int:
     rc = OK
     counts = {"admitted": 0, "superseded": 0, "pending": 0, "expired": 0,
               "launch-failed": 0, "capped": 0, "held": 0, "minted": 0, "mint-reused": 0,
-              "mint-capped": 0}
+              "mint-capped": 0, "landing": 0}
     with pe.lock(a.root):
         reported = pe.malformed_seen(a.root)
         for lid, problem in problems:
@@ -7365,7 +7365,13 @@ def _drain_events(a, discovery=None) -> int:
                                   lambda name: registry.get(name).role,
                                   require_verified=cfg.ephemeral.require_verified_identity,
                                   admit=eph.JOB_MANAGERS)
-                    if ev.get("forge") == "forgejo":
+                    if ev.get("forge") == "forgejo" and ev["reason"] == "ci-green":
+                        from .forge_lifecycle import land_ci_green
+                        _state, receipt = land_ci_green(
+                            ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run,
+                            checkout=_spawn_checkout({"repo": ev["repo"]}),
+                            records=pe.ledger_path(a.root).parent / "pr-risk-records")
+                    elif ev.get("forge") == "forgejo":
                         from .forge_lifecycle import land
                         _state, receipt = land(ev["repo"], ev["pr"], ev["head"], dry_run=a.dry_run)
                     else:
@@ -7400,7 +7406,16 @@ def _drain_events(a, discovery=None) -> int:
                 except Exhausted:
                     raise
                 except Exception as error:
+                    from .forge_lifecycle import LandingSettled
                     rc = CANNOT_TELL
+                    if isinstance(error, LandingSettled):
+                        # Tier 3, not ready, or a lost execute reply: recorded
+                        # with what was read back and never offered again.
+                        if not a.dry_run:
+                            pe.settle(a.root, ev, error.outcome, time.time(), str(error))
+                        counts["landing"] += 1
+                        print(f"  {error.outcome} {label}: {error}", file=sys.stderr)
+                        continue
                     _drain_event_pending(a, pe, ev, label, refused, counts, str(error)[:300])
                     continue
             if ev["job"] == "review" and ev.get("forge", "github") == "github":
@@ -7598,7 +7613,8 @@ def _drain_events(a, discovery=None) -> int:
           f"held {counts['held']}, already settled "
           f"{len({e['event_id'] for e in events} & set(done))}, "
           f"minted {counts['minted']}, mint-reused {counts['mint-reused']}, "
-          f"mint-capped {counts['mint-capped']}")
+          f"mint-capped {counts['mint-capped']}"
+          + (f", landing refused or unknown {counts['landing']}" if counts["landing"] else ""))
     return rc
 
 
