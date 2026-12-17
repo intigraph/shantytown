@@ -634,6 +634,8 @@ class Requests:
         from .files import write_text_atomic
         self.path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(self.path, json.dumps(data, indent=2, sort_keys=True))
+        from .roster_events import committed
+        committed(self.path.parent.parent)
 
     def request(self, agent: str, checkpoint: str, checkpoint_bead: str = "",
                 quipu_nodes: list | None = None,

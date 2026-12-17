@@ -101,6 +101,8 @@ class OwnedWork:
                                observed_at=now, expires_at=now + LEASE, launched_at=now,
                                graph_revision=self._graph_revision(data),
                                graph_observed_at=now)
+        from .roster_events import committed
+        committed(self.root.parent, launched=agent)
 
     def heartbeat(self, agent, *, now=None):
         agent, now = _agent(agent), _time(time.time() if now is None else now)
@@ -136,6 +138,8 @@ class OwnedWork:
                                reason=reason, notice="pending", event=uuid.uuid4().hex,
                                graph_revision=self._graph_revision(data),
                                graph_observed_at=at)
+        from .roster_events import committed
+        committed(self.root.parent)
 
     def wake(self, agent, *, now=None):
         """A new input can invalidate an earlier empty queue, not a receipt."""
@@ -169,6 +173,9 @@ class OwnedWork:
                 graph_revision=self._graph_revision(data),
                 reason=reason,
                 notice='delivered', process_observation=True)
+        from .roster_events import committed
+        if not old.get("process_observation"):
+            committed(self.root.parent)
 
     def confirmed_live(self, agent, *, now):
         # Do not turn a process observation into authority to undo operator intent.
@@ -180,6 +187,8 @@ class OwnedWork:
                     data[agent] = dict(generation=uuid.uuid4().hex, state='live',
                         observed_at=now, expires_at=now + LEASE, launched_at=None,
                         graph_observed_at=now, graph_revision=self._graph_revision(data))
+            from .roster_events import committed
+            committed(self.root.parent)
 
     def pending(self, *, now=None):
         """Fair local scheduling order; no remote reads or liveness inference."""
