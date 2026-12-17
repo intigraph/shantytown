@@ -417,3 +417,53 @@ def test_tend_updates_one_receipt_and_retires_only_that_stall(tmp_path, monkeypa
     tick(30)
     assert box.unread('lead') == [ordinary]
     assert len(tick(31)) == 1
+
+
+def two_leads():
+    crew = [Agent(name='w0', reports_to='alpha'), Agent(name='w1', reports_to='beta'),
+            Agent(name='alpha'), Agent(name='beta'), Agent(name='admin', role='administrator')]
+    active = [dict(id=f'work-{n}', assignee=f'w{n}', status='in_progress') for n in range(2)]
+    states = {a.name: NS(state='idle' if a.name.startswith('w') else 'busy') for a in crew}
+    return crew, active, states
+
+
+def test_a_recipient_that_always_fails_does_not_starve_the_next(tmp_path):
+    crew, active, states = two_leads()
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    attempts = []
+    def deliver(recipient, body, key):
+        if recipient == 'alpha':
+            attempts.append(key)
+            raise RuntimeError('message too long')
+        return mailbox.deliver(recipient, body, key)
+    store.sweep(crew, states, active, [], deliver, now=0, unread=mailbox.unread)
+    with pytest.raises(RuntimeError, match='too long'):
+        store.sweep(crew, states, active, [], deliver, now=900, unread=mailbox.unread)
+    assert [r[0] for r in mailbox.sent] == ['beta']
+    with store.state() as data:
+        assert data['undeliverable']['alpha']['reason'] == 'error'
+        assert data['digest']['alpha']['pending']['key'] == attempts[0]
+    with pytest.raises(RuntimeError):
+        store.sweep(crew, states, active, [], deliver, now=1800, unread=mailbox.unread)
+    assert attempts == [attempts[0]] * 2  # the exact pending envelope is retried
+    assert [r[0] for r in mailbox.sent] == ['beta']
+
+
+def test_a_failed_retirement_does_not_starve_the_next(tmp_path):
+    crew, active, states = two_leads()
+    store, mailbox = Handoffs(tmp_path), Mailbox([])
+    for at in (0, 900):
+        store.sweep(crew, states, active, [], mailbox.deliver, now=at, unread=mailbox.unread)
+    retired = []
+    def retire(recipient, ident, original):
+        if recipient == 'alpha':
+            raise RuntimeError('stall receipt binding UNKNOWN')
+        retired.append(recipient)
+    states.update(w0=NS(state='busy'), w1=NS(state='busy'))
+    with pytest.raises(RuntimeError, match='binding'):
+        store.sweep(crew, states, active, [], mailbox.deliver, now=1000,
+                    unread=mailbox.unread, retire=retire)
+    assert retired == ['beta']
+    with store.state() as data:
+        assert set(data['digest']) == {'alpha'}
+        assert data['undeliverable']['alpha']['reason'] == 'error'

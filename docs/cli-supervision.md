@@ -602,7 +602,10 @@ While the digest is unread, `st inbox` shows the latest stalls, duration,
 reason, UTC observation time and tick count on the same receipt. Tend marks
 that receipt read when all its stalls clear. An unreadable pane alone cannot
 prove recovery. The transport keeps the original payload for retries.
-Partial delivery retries the same payload and receipt identity. Build requests include the exact task spawn
+Partial delivery retries the same payload and receipt identity. A send or
+retirement that fails for one recipient is recorded as `undeliverable` with
+reason `error` and retried on the next sweep; the other recipients are still
+served, and tend reports the first error after that. Build requests include the exact task spawn
 command. Review and merge requests include a spawn command when the request
 supplies the repository (`--repo` or a GitHub pull URL), PR number and, for
 merge, the full `--head` SHA. Missing bindings are never guessed. Apply has no

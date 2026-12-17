@@ -105,6 +105,18 @@ class Handoffs:
             # A missing pane restarts the idle clock, but cannot establish
             # recovery. Keep its last observation until we can tell.
             uncertain = set()
+            # One recipient whose send or retirement keeps failing, such as a
+            # body the inbox refuses, aborted the whole sweep before every
+            # recipient sorted after it, every hour. Its exact pending notice
+            # stays persisted for retry; the first error is raised once the
+            # other recipients have been served.
+            errors = []
+
+            def failed(recipient, error, stalls):
+                errors.append(error)
+                undeliverable[recipient] = {'at': now, 'reason': 'error', 'stalls': stalls,
+                                            'error': type(error).__name__}
+                write_json_atomic(self.path, data)
             for card in agents:
                 state = states.get(card.name)
                 if state is None or state.state not in ('idle', 'saturated'):
@@ -145,7 +157,11 @@ class Handoffs:
                 digest['lines'] = current
                 if not current and not digest.get('pending'):
                     if retire and digest.get('message') and 'original' in digest:
-                        retire(recipient, digest['message'], digest['original'])
+                        try:
+                            retire(recipient, digest['message'], digest['original'])
+                        except Exception as error:
+                            failed(recipient, error, 0)
+                            continue
                     digests.pop(recipient)
                     undeliverable.pop(recipient, None)
                     continue
@@ -172,13 +188,19 @@ class Handoffs:
                         'body': digest_body(list(current.values())), 'generation': generation,
                         'key': json.dumps(['stall-digest', recipient, generation, now])}
                     write_json_atomic(self.path, data)
-                message = deliver(recipient, notice['body'], notice['key'])
+                try:
+                    message = deliver(recipient, notice['body'], notice['key'])
+                except Exception as error:
+                    failed(recipient, error, len(current))
+                    continue
                 digest.update(generation=notice['generation'], at=now, message=message,
                               original=notice['body'])
                 digest.pop('pending')
                 undeliverable.pop(recipient, None)
                 write_json_atomic(self.path, data)
                 rows.append((recipient, notice['body']))
+        if errors:
+            raise errors[0]
         return rows
 
     def current_messages(self, messages):
