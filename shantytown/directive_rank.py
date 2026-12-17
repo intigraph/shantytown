@@ -33,10 +33,11 @@ def link_query(onto, graph=None, *, policy):
     for ns in (onto, *namespaces):
         for relation in relations:
             branches.append(f"{{ ?d a {_iri(ns + 'Directive')} ; {_iri(relation)} ?t . }}")
-    label = policy.directive_label
+    labels = policy.directive_labels
+    prefixes = "".join(f"STRSTARTS(STR(?d), {json.dumps(onto + label + '-')}) || " for label in labels)
     direct = ("{ { " + " UNION ".join(branches) + " } "
               + f"OPTIONAL {{ ?d {_iri(onto + 'directiveKind')} ?kind }} "
-              + f"FILTER(BOUND(?kind) || STRSTARTS(STR(?d), {json.dumps(onto + label + '-')}) || "
+              + f"FILTER(BOUND(?kind) || {prefixes}"
               + f"STRSTARTS(STR(?d), {json.dumps(onto + 'om-')})) }}")
     branches = [direct]
     if graph is not None:
@@ -50,8 +51,9 @@ def link_query(onto, graph=None, *, policy):
         for current in (graph, ephemeral):
             shadow = (f"FILTER NOT EXISTS {{ GRAPH {_iri(ephemeral)} {{ ?t a <https://schema.org/Action> }} }} "
                       if current == graph else '')
-            branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> {json.dumps(label)} }} '
-                            + shadow + f'BIND({json.dumps("label:" + label)} AS ?d) }}')
+            for label in labels:
+                branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://schema.org/keywords> {json.dumps(label)} }} '
+                                + shadow + f'BIND({json.dumps("label:" + label)} AS ?d) }}')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?t <https://seeds.local/ontology/issueType> "epic" }} '
                             + shadow + 'BIND("epic" AS ?d) }')
             branches.append(f'{{ GRAPH {_iri(current)} {{ ?child <https://schema.org/isPartOf> ?t }} '
@@ -83,7 +85,7 @@ def read_links(root, *, proof=None):
         raise ValueError("directive links completeness UNKNOWN")
     links = Links()
     excluded = set()
-    label = policy.directive_label
+    labels = policy.directive_labels
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("directive", "target")):
             raise ValueError("directive link shape UNKNOWN")
@@ -95,7 +97,7 @@ def read_links(root, *, proof=None):
             if not child or not ID.fullmatch(child):
                 raise ValueError('directive parent identity UNKNOWN')
             key = None
-        elif directive in ('label:' + label, 'epic') and proof is not None:
+        elif (directive == 'epic' or directive in {'label:' + label for label in labels}) and proof is not None:
             key = directive
         elif directive.startswith(onto):
             key = directive[len(onto):]
@@ -103,7 +105,7 @@ def read_links(root, *, proof=None):
                 if row['kind'] != 'operator':
                     excluded.add(key)
                     continue
-            elif not key.startswith((label + '-', 'om-')):
+            elif not key.startswith((*(label + '-' for label in labels), 'om-')):
                 continue
         else:
             continue
@@ -133,7 +135,7 @@ def annotate(rows, links, *, root=None):
     """
     by_id = {r['id']: r for r in rows}
     result = []
-    label = operator_policy.current(root).directive_label
+    directive_labels = operator_policy.current(root).directive_labels
     for row in rows:
         ident = row['id']
         pending, seen, found = [ident], set(), set()
@@ -156,8 +158,9 @@ def annotate(rows, links, *, root=None):
             labels = parent_row.get('labels') or []
             if isinstance(labels, str):
                 labels = labels.split(',')
-            if eligible and label in labels:
-                found.add('label:' + label + (f' via {current}' if current != ident else ''))
+            if eligible:
+                found.update('label:' + label + (f' via {current}' if current != ident else '')
+                             for label in directive_labels if label in labels)
             # A dotted identifier alone proves neither ancestry nor epic type.
             parent = parent_row.get('parent_id') or parent_row.get('parent')
             if isinstance(parent, str) and ID.fullmatch(parent):

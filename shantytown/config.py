@@ -304,16 +304,61 @@ class OperatorPolicy:
         ignore_handles      handles in stored labels, ASK titles or note fields
                             that are not the operator (a crew name, a generic
                             word); `st ops doctor` does not report them
+        handle_aliases      further handles of the SAME operator (one person,
+                            two names). Readers accept name or any alias in
+                            labels, ASK titles and note fields; every write and
+                            generated label still uses `name`
+
+    The singular properties below are what writers emit; the plural ones are
+    what readers match. Before handle_aliases, a person known by two handles had
+    items titled "ASK <other>" that haul and the Rule Zero feed read as ordinary
+    work, and the only config fix was to rename the operator.
     """
     name: str = "operator"
     notes_prefix: str = ""
     repository_aliases: tuple[tuple[str, str], ...] = ()
     vocabulary_aliases: tuple[str, ...] = ()
     ignore_handles: tuple[str, ...] = ()
+    handle_aliases: tuple[str, ...] = ()
 
     @property
     def notes(self) -> str:
         return self.notes_prefix or self.name.replace("-", "_")
+
+    @property
+    def handles(self) -> tuple[str, ...]:
+        """name first, then each alias: every handle that means the operator."""
+        return (self.name, *self.handle_aliases)
+
+    @property
+    def notes_prefixes(self) -> tuple[str, ...]:
+        """notes first, then the note-field prefix each alias would derive."""
+        return tuple(dict.fromkeys(
+            (self.notes, *(a.replace("-", "_") for a in self.handle_aliases))))
+
+    @property
+    def ask_title_prefixes(self) -> tuple[str, ...]:
+        return tuple(f"ask {h}" for h in self.handles)
+
+    @property
+    def needs_labels(self) -> frozenset:
+        return frozenset(f"needs-{h}" for h in self.handles)
+
+    @property
+    def decision_labels(self) -> frozenset:
+        return frozenset(f"decision-{h}" for h in self.handles)
+
+    @property
+    def blocked_labels(self) -> frozenset:
+        return frozenset(f"blocked:needs-{h}" for h in self.handles)
+
+    @property
+    def needs_decision_labels(self) -> frozenset:
+        return frozenset(f"needs-{h}-decision" for h in self.handles)
+
+    @property
+    def directive_labels(self) -> tuple[str, ...]:
+        return tuple(f"{h}-directive" for h in self.handles)
 
     @property
     def ask_title_prefix(self) -> str:
@@ -346,8 +391,8 @@ class OperatorPolicy:
     @property
     def ask_labels(self) -> frozenset:
         """Labels that make an item an ASK for the operator (ask_visibility)."""
-        return frozenset({self.needs_label, "blocked:human", "desk", "decision-needed",
-                          self.decision_label})
+        return (self.needs_labels | self.decision_labels
+                | {"blocked:human", "desk", "decision-needed"})
 
     def canonical_repo(self, repo: str) -> str:
         folded = repo.casefold()
@@ -800,7 +845,7 @@ def _resolve(data: dict, path: Path) -> Config:
                   inbox_store=_inbox_store(path, _table(path, data, "inbox")),
                   inbox_legacy_read=_inbox_legacy_read(path, _table(path, data, "inbox")),
                   inbox_operators=_inbox_operators(path, _table(path, data, "inbox")),
-                  operator=_operator(path, _table(path, data, "operator")),
+                  operator=_operator(path, _table(path, data, "operator"), data),
                   path=path)
 
 
@@ -843,10 +888,30 @@ def _inbox_legacy_read(path: Path, tbl: dict) -> bool:
     return enabled
 
 
-def _operator(path: Path, tbl: dict) -> OperatorPolicy:
+def _crew_names(path: Path, data: dict) -> set[str]:
+    """Crew names an operator alias could collide with: [crew.<name>] and
+    [agents.<name>] in this file, and the local card files beside it."""
+    names = set()
+    for key in ("crew", "agents"):
+        table = data.get(key)
+        if isinstance(table, dict):
+            names.update(n for n in table if isinstance(n, str))
+    cards = path.parent / "crew"
+    try:
+        names.update(p.stem for p in cards.glob("*.json"))
+    except OSError as exc:
+        raise ConfigError(f"{path}: operator.handle_aliases cannot be checked against "
+                          f"crew cards in {cards} ({exc})") from exc
+    return names
+
+
+def _operator(path: Path, tbl: dict, data: dict | None = None) -> OperatorPolicy:
+    """`data` is the whole file, read only to check handle_aliases against the
+    crew; a caller holding the table alone passes None and gets the same check
+    against the card directory."""
     _refuse_unknown(path, "operator", tbl,
                     {"name", "notes_prefix", "repository_aliases", "vocabulary_aliases",
-                     "ignore_handles"})
+                     "ignore_handles", "handle_aliases"})
     name = tbl.get("name", "operator")
     if type(name) is not str or not _OPERATOR_NAME.fullmatch(name):
         raise ConfigError(f"{path}: operator.name must be a lowercase handle like 'operator'")
@@ -866,9 +931,28 @@ def _operator(path: Path, tbl: dict) -> OperatorPolicy:
     if not isinstance(ignore, list) or not all(
             type(h) is str and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", h) for h in ignore):
         raise ConfigError(f"{path}: operator.ignore_handles must be lowercase handles")
+    handles = tbl.get("handle_aliases", [])
+    if not isinstance(handles, list) or not all(
+            type(h) is str and _OPERATOR_NAME.fullmatch(h) for h in handles):
+        raise ConfigError(f"{path}: operator.handle_aliases must be lowercase handles like 'operator'")
+    # An alias makes every reader treat that handle's asks as the operator's,
+    # so a name that also means "not the operator" or a crew member would hand
+    # one person's work to the other. Refuse rather than pick a winner.
+    if name in handles or len(set(handles)) != len(handles):
+        raise ConfigError(f"{path}: operator.handle_aliases must not repeat operator.name or each other")
+    both = sorted(set(handles) & set(ignore))
+    if both:
+        raise ConfigError(f"{path}: operator.handle_aliases {both} also listed in "
+                          "operator.ignore_handles; a handle cannot be the operator and not")
+    if handles:
+        crew = sorted(set(handles) & _crew_names(path, data or {}))
+        if crew:
+            raise ConfigError(f"{path}: operator.handle_aliases {crew} name a crew member; "
+                              "an alias must be the operator's own handle")
     return OperatorPolicy(name=name, notes_prefix=notes,
                           repository_aliases=tuple(sorted(aliases.items())),
-                          vocabulary_aliases=tuple(vocab), ignore_handles=tuple(ignore))
+                          vocabulary_aliases=tuple(vocab), ignore_handles=tuple(ignore),
+                          handle_aliases=tuple(handles))
 
 
 def _inbox_operators(path: Path, tbl: dict) -> tuple[str, ...]:

@@ -256,7 +256,24 @@ notes_prefix = "operator"    # item-note fields; defaults to name
 repository_aliases = { "old-owner/quipu" = "intigraph/quipu" }  # renamed repositories
 vocabulary_aliases = ["https://old.example/quechua/ns#"]        # earlier namespace spellings
 ignore_handles = ["review"]  # handles in stored labels/titles that are not the operator
+handle_aliases = ["op"]      # further names of the SAME operator; read, never written
 ```
+
+`handle_aliases` gives one operator a second name without a second operator.
+Every reader that matches the operator's handle accepts `name` or any alias:
+`needs-<alias>`/`decision-<alias>`/`blocked:needs-<alias>`/`needs-<alias>-decision`
+labels, titles starting with `ASK <alias>`, `<alias>-directive` labels and
+directive IRIs, `<alias>_quote` note fields and `[from <alias>] <alias> ruling:`
+lines. So haul, the Rule Zero feed, dispatch, stranded-work release, the gate
+backstop, directive ranking and `st ops doctor` treat them as the operator's.
+Writes and generated labels, titles and notices still use `name` (and
+`notes_prefix`) only. The stored rank queries take a single `directive_label`
+parameter, so their directive band still reads `<name>-directive` alone. An alias
+must be a lowercase handle, may not repeat `name`, may not also be listed in
+`ignore_handles`, and may not equal a crew member's name (a `[crew.<name>]` or
+`[agents.<name>]` table, or a card in the deployment's `crew/` directory). Any of
+those is refused at load, and the gate paths refuse with
+`operator policy UNKNOWN`, like any other `[operator]` error.
 
 `[operator]` is read on its own, not through the whole-file load, so a mistake
 in another table never resets the operator to the defaults. When `[operator]`
@@ -306,7 +323,8 @@ off workers' hauls, `<old>-directive` items drop out of directive ranking, and
 `notes_prefix` to the handles those items use before the next tend or haul.
 `st ops doctor`'s `STORED OPERATOR NAMING` row reads the labels, ASK titles and
 `_quote` note fields the tracker graphs hold and exits 1, naming each spelling,
-when its handle is neither the configured one nor listed in `ignore_handles`
+when its handle is neither the configured one, one of its `handle_aliases`, nor
+listed in `ignore_handles`
 (for a crew name or a generic word such as `needs-review`); it exits 2 when the
 store or `[operator]` cannot be read.
 

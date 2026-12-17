@@ -15,14 +15,20 @@ def field(text, name):
     return values[0].strip() if len(values) == 1 else None
 
 
-def _note(key):
-    """Item-note field <notes>_<key> for the deployment's [operator]."""
-    return f"{operator_policy.current().notes}_{key}"
+def _note(key, notes=None):
+    """Item-note field <prefix>_<key> for the deployment's [operator]. With
+    `notes`, the prefix is the first of notes_prefix or an alias's that carries
+    a quote there, so an ask recorded under the operator's other handle is
+    still read as the operator's; without one, the canonical prefix."""
+    prefixes = operator_policy.current().notes_prefixes
+    prefix = next((p for p in prefixes if field(notes, f"{p}_quote")), prefixes[0]) \
+        if notes is not None else prefixes[0]
+    return f"{prefix}_{key}"
 
 
 def operator_ask(notes):
     """Original quote/time/source, never dateModified masquerading as ask time."""
-    quote, source, raw = (field(notes, _note(k)) for k in ('quote', 'source', 'ask_at'))
+    quote, source, raw = (field(notes, _note(k, notes)) for k in ('quote', 'source', 'ask_at'))
     stamp = parse_stamp(raw)
     if (not quote or not source or not raw or not re.fullmatch(
             r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z', raw)):
@@ -50,7 +56,7 @@ def validate_gate(item, target, reason, sattler_reason='', authority='', adminis
             or not 0 <= item.priority <= 4 or not 0 <= target.priority <= 4):
         raise ValueError('gate priorities are UNKNOWN; set both before deferring')
     notes = item.notes or ''
-    if (operator_ask(notes) or field(notes, _note('quote'))) and target.priority > item.priority:
+    if (operator_ask(notes) or field(notes, _note('quote', notes))) and target.priority > item.priority:
         admin = administrator() if callable(administrator) else administrator
         if not admin or authority != admin or not sattler_reason.strip() or '\n' in sattler_reason.strip():
             raise ValueError('Operator ask behind lower priority requires Sattler --sattler-reason before inheritance')
@@ -261,7 +267,7 @@ class Backstop:
                 stage = previous.get('stage', 0)
                 label = operator_policy.current().notes.upper()
                 message = (f"{label} ASK NOT STARTED {row['id']} since {ask.isoformat()}; "
-                           f"source: {field(notes,_note('source'))}; quote: {field(notes,_note('quote'))}")
+                           f"source: {field(notes,_note('source', notes))}; quote: {field(notes,_note('quote', notes))}")
                 entry = {'root':row['id'], 'stage':stage}
                 if not cooling:
                     if stage == 0:
@@ -272,7 +278,7 @@ class Backstop:
                         queue(self.human_proxy, message + '; prior administrator delivery verified',
                               entry, 'stage', 2, row['id'])
                 active[key] = entry
-            elif field(notes,_note('quote')) and not ask:
+            elif field(notes,_note('quote', notes)) and not ask:
                 key = 'ask-unknown:' + row['id']
                 entry = {'root':row['id'], 'delivered':self.state.get(key, {}).get('delivered',False)}
                 if not entry['delivered'] and not cooling:
