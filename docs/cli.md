@@ -164,8 +164,13 @@ PR event draining discovers CI triage from `filter=latest` check runs for the
 current head. Only completed `failure`, `timed_out` or `action_required` checks
 recruit CI repair; cancelled and pending reruns do not. Commit status failures
 also remain eligible. A CI triage launch is attempted once per repository, PR,
-head and failing check set, including a refused or failed launch. A new head or
-changed failing set is eligible again. Old `ci-red` triage events in the stream
+head and failing check set, including a launch that made a job which failed. A
+spawn refused before any job existed (the review cap, the governor, a full
+pool) ran nothing, so it is offered again on every drain until it expires, and
+the lead of the item's assignee gets one inbox notice per PR, head and refusal
+text. A failure whose only failed steps are PR-metadata steps (`Conventional
+squash title`) that the PR's current title now passes reruns that job once
+instead of recruiting a repair. A new head or changed failing set is eligible again. Old `ci-red` triage events in the stream
 cannot override the current check state. Age and conflict triage keep their
 separate discovery rules.
 

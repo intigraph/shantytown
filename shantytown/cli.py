@@ -4508,7 +4508,7 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         readback = gv.approval(quipu, repo=record.repo, pr=record.pr, node_id=node,
                                head=record.head, graph=policy.verdict_graph,
                                signers=gv.trusted_signers())
-        visible = readback["approvals"] + readback["blocking"]
+        visible = readback["approvals"] + readback["blocking"] + readback.get("superseded", [])
         if not any(row["record"] == iri for row in visible):
             reason = next((row["why"] for row in readback["ignored"]
                            if row["record"] == iri), "exact record not visible to merge reader")
@@ -7233,6 +7233,9 @@ def _drain_events(a, discovery=None) -> int:
         retryable -= {r["event_id"] for r in repairs
                       if (r["repo"], r["pr"], r["head"]) in capped_heads}
         settled = {k: v for k, v in settled.items() if k not in retryable}
+        # A refused spawn ran nothing, so it is offered again, not latched.
+        respawn = pe.spawn_refusals(a.root)
+        reruns = pe.title_reruns(a.root)
         active = [*eph.live(a.root), *eph.tickets(a.root)]
         triaged = {(r["repo"], r["pr"]) for r in settled.values()
                    if r.get("job") == "triage" and r.get("outcome") == "admitted"}
@@ -7318,7 +7321,8 @@ def _drain_events(a, discovery=None) -> int:
                 del done[eid]
             # CI repair is once per observed failing set, including refusals
             # and crashes. Reoffering the same red head caused triage storms.
-            if ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried and eid not in retryable:
+            if (ev['job'] == 'triage' and ev['reason'] == 'ci-red' and eid in tried
+                    and eid not in retryable and eid not in respawn):
                 print(f"  skipped triage {ev['repo']}#{ev['pr']}: failing state already attempted")
                 continue
             if pe.is_ready_work(ev):
@@ -7533,6 +7537,14 @@ def _drain_events(a, discovery=None) -> int:
                     counts["held"] += 1
                     print(f"  held {label}: {why_held}; no {ev['job']} job launched")
                     continue
+            if (ev["job"] == "triage" and ev["reason"] == "ci-red" and not thread
+                    and not main_red and ev.get("forge", "github") == "github"):
+                rerun = _drain_event_title_rerun(a, pe, ev, label, pr_info, reruns.get(eid, set()))
+                if rerun is not None:
+                    if not rerun:
+                        rc = CANNOT_TELL
+                    counts["pending"] += 1
+                    continue
             reviewed = set() if thread else rounds.setdefault(pe.scope(ev), set())
             changes = pe.change_rounds(history, ev["item"], pe.scope(ev)) if not thread and not main_red else 0
             if not thread and not main_red and (pe.capped(ev, reviewed) or changes >= pe.MAX_REVIEW_ROUNDS):
@@ -7548,7 +7560,7 @@ def _drain_events(a, discovery=None) -> int:
                 counts["admitted"] += 1
                 print(f"  would spawn {' '.join(spawn)}  ({ev['reason']})")
                 continue
-            if eid not in tried or eid in retryable:
+            if eid not in tried or eid in retryable or eid in respawn:
                 pe.settle(a.root, ev, "spawning", time.time())
             before = {r.get("name") for r in eph.records(a.root)}
             ns, out, detail = None, CANNOT_TELL, ""
@@ -7595,10 +7607,18 @@ def _drain_events(a, discovery=None) -> int:
                 why = detail or "spawn refused (reason above)"
                 made = pe.new_jobs(ev, before, eph.records(a.root))
                 if ev['job'] == 'triage' and ev['reason'] == 'ci-red':
-                    pe.settle(a.root, ev, "launch-failure" if made else "refused", time.time(), why)
-                    counts['pending'] += 1
-                    print(f"  triage attempt failed {label}: {why}; "
-                          "same failing state will not be offered again", file=sys.stderr)
+                    if made:
+                        pe.settle(a.root, ev, "launch-failure", time.time(), why)
+                        counts['pending'] += 1
+                        print(f"  triage attempt failed {label}: {why}; "
+                              "same failing state will not be offered again", file=sys.stderr)
+                        continue
+                    # Nothing ran: offered again next drain (bounded by
+                    # PENDING_TTL_S), and the lead hears about it once.
+                    pe.settle(a.root, ev, "spawn-refused", time.time(), why)
+                    if not _drain_event_refusal_notice(a, pe, ev, label, why):
+                        rc = CANNOT_TELL
+                    _drain_event_pending(a, pe, ev, label, refused, counts, why)
                     continue
                 if made and _drain_event_launch_failed(a, pe, ev, label, made, why, counts):
                     continue
@@ -7923,8 +7943,12 @@ def _drain_event_held(a, pe, ev, info) -> str:
     read raises Exhausted and defers the drain. An unreadable item only skips
     the crew-claim part, noted on stderr. The live-job check is local."""
     from . import ephemeral as eph
-    if info.get("auto_merge"):
+    red = _drain_event_red_required(ev, info) if info.get("auto_merge") else []
+    if info.get("auto_merge") and not red:
         return pe.held(ev, info, [], [], None) or ""
+    if red:
+        print(f"  armed {ev['repo']}#{ev['pr']} is red on required {', '.join(red)}; "
+              "auto-merge cannot fire, so the hold does not apply")
     comments = []
     if info:                       # the PR itself was readable
         from . import pr_preflight
@@ -7957,7 +7981,114 @@ def _drain_event_held(a, pe, ev, info) -> str:
     except Exception as error:  # noqa: BLE001 - any tracker failure leaves the claim unread
         print(f"  note: {ev['item']} claim unreadable ({type(error).__name__}); "
               "crew-claim hold not checked", file=sys.stderr)
-    return pe.held(ev, info, comments, eph.live(a.root), claim) or ""
+    return pe.held(ev, info, comments, eph.live(a.root), claim, red_required=red) or ""
+
+
+def _drain_event_red_required(ev, info) -> list[str]:
+    """The event's failing checks that the PR's base branch requires.
+
+    Only a ci-red event names failing checks; any other armed event is held
+    as before. An unreadable requirement is UNKNOWN (_HoldUnknown), never
+    "nothing required": that would hold an undeliverable PR forever."""
+    if ev.get("reason") != "ci-red" or not ev.get("failing"):
+        return []
+    from . import ci_red_notify
+    branch = (info.get("base") or {}).get("ref")
+    if not isinstance(branch, str) or not branch:
+        raise _HoldUnknown("base branch unproved; required checks unreadable")
+    forge = ev.get("forge", "github")
+    try:
+        required = ci_red_notify.required_contexts(ev["repo"], branch, forge, _lifecycle_api(ev))
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+        raise _HoldUnknown(f"required checks unreadable ({error})") from error
+    names = [str(n).split(":", 1)[1] for n in ev["failing"] if ":" in str(n)]
+    return ci_red_notify.required_failing(names, required, forge)
+
+
+def _drain_event_title_rerun(a, pe, ev, label, info, done) -> bool | None:
+    """Rerun a CI job that failed only on metadata the PR has since fixed.
+
+    None: not that case (or not provably), so the caller recruits as usual.
+    True: rerun requested or already requested for these runs. False: the
+    rerun request failed; the event stays pending and is offered again."""
+    from . import pr_title_rerun
+    if not info or not pr_title_rerun.title_ok(info.get("title")):
+        return None
+    api = _lifecycle_api(ev)
+    try:
+        jobs, why_not = pr_title_rerun.title_only(ev, info, api)
+    except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+        print(f"  note: {label} title-only check UNKNOWN ({error}); recruiting as usual",
+              file=sys.stderr)
+        return None
+    if not jobs:
+        return None
+    if set(jobs) <= done:
+        print(f"  pending {label}: metadata-only failure already rerun "
+              f"({', '.join(map(str, jobs))}); no task")
+        return True
+    if a.dry_run:
+        print(f"  would rerun {label} jobs {', '.join(map(str, jobs))}: failed only on "
+              "PR metadata the current PR passes; no task")
+        return True
+    for job in jobs:
+        try:
+            _gh_post(f"repos/{ev['repo']}/actions/jobs/{job}/rerun")
+        except (RuntimeError, OSError) as error:
+            print(f"  pending {label}: rerun of job {job} failed ({error}); offered again",
+                  file=sys.stderr)
+            return False
+    detail = "failed only on PR metadata the current PR passes; reran the job, no task"
+    pe.note_title_rerun(a.root, ev, jobs, time.time(), detail)
+    print(f"  rerun {label} jobs {', '.join(map(str, jobs))}: {detail}")
+    return True
+
+
+def _gh_post(path):
+    """A bodiless POST (a rerun answers 201 with no JSON)."""
+    import subprocess
+    r = subprocess.run(["gh", "api", "--method", "POST", path],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"gh api {path} failed: {(r.stderr or '').strip()[:160]}")
+
+
+def _drain_event_refusal_notice(a, pe, ev, label, why) -> bool:
+    """Tell the lead of the item's assignee, once per (PR, head, refusal),
+    that a CI repair spawn was refused. False when delivery is UNKNOWN; the
+    next refusal retries under the same key."""
+    from . import ephemeral as eph, ci_red_notify
+    key, text = pe.refusal_notice(ev, label, why)
+    if a.dry_run:
+        return True
+    try:
+        registry = _registry(a)
+        fallbacks = json.loads(_deployment_default(a, "SHANTY_CI_RED_FALLBACKS") or "{}")
+        owner = ci_red_notify.recipient(
+            ev, {}, registry=registry, jobs=eph.records(a.root),
+            assignee=lambda item: _tracker(a).get(item).assignee,
+            fallbacks=fallbacks if isinstance(fallbacks, dict) else {},
+            read=lambda name: eph.read(a.root, name))
+        lead = None
+        if owner:
+            reports_to = getattr(registry.get(owner), "reports_to", None)
+            try:
+                lead = registry.get(reports_to).name if reports_to else None
+            except (LookupError, ValueError, OSError):
+                lead = None
+            lead = lead or owner
+        if not lead:
+            cfg, _err = config.load_or_default(Path(a.root))
+            lead, _ = _spawn_administrator(FilesRegistry(Path(a.root) / "crew"), cfg)
+        if not lead:
+            raise RuntimeError("no lead, owner or administrator to tell")
+        _inbox(a, default="beads").deliver_once(lead, text, key, frm="pr-events")
+    except Exception as error:  # noqa: BLE001 - an undelivered notice is UNKNOWN, never silent
+        print(f"  ⚠ refused-spawn notice for {label} NOT delivered "
+              f"({type(error).__name__}: {str(error)[:160]})", file=sys.stderr)
+        return False
+    print(f"  told {lead}: {label} spawn refused")
+    return True
 
 
 def _drain_budget_exhausted():

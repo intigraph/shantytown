@@ -866,7 +866,11 @@ before any retry.
   that cannot be read is noted and the event is offered as recorded.
 - **Held** (settled, aegis-87h): a triage or fix (`task`) event never
   launches a job on a PR someone has already finished with or is working on:
-  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read);
+  - the PR is armed for auto-merge (`auto_merge` set on the forge's PR read),
+    unless a ci-red event's failing checks include one the base branch
+    requires. Auto-merge never fires on a red required check, so holding then
+    left #1419 with no fixer and no merge. An unreadable requirement leaves the
+    event pending;
   - a trusted comment (OWNER, MEMBER or COLLABORATOR) whose first line is
     `APPROVE at head <sha>` names the event's head, and no later trusted
     `REQUEST CHANGES at head <sha>` names the same head;
@@ -1331,7 +1335,9 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   Quipu alone is not enough: any agent can currently write a
   `VerifierRegistration` and enroll its own key. Then
   chaski's rules: a verdict by the PR's author agent never counts, each other
-  agent's latest word counts, any `changes` blocks, an unknown author agent
+  agent's latest word counts, any `changes` blocks unless a trusted approval
+  of the same head was recorded after it (each review job signs under its own
+  name, so a re-review never replaced the first job's word), an unknown author agent
   approves nothing. Untrusted approvals are ignored; valid non-author change
   requests still block regardless of signer trust. A Quipu read
   failure is "not approved".

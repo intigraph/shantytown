@@ -24,7 +24,8 @@ def queue_answer(pr, *, queued=False, state=None, head=None):
         headRefOid=head or pr['head']['sha'], isInMergeQueue=queued, mergeQueueEntry=entry))))
 
 
-def forge(pr, *, status='success', conclusion='success', queue=None, reads=None):
+def forge(pr, *, status='success', conclusion='success', queue=None, reads=None,
+          required=None, steps=None):
     def gh(path, *args):
         if reads is not None:
             reads.append(path)
@@ -39,8 +40,16 @@ def forge(pr, *, status='success', conclusion='success', queue=None, reads=None)
         if '/status' in path:
             return dict(state=status)
         if '/check-runs' in path:
-            return dict(total_count=1, check_runs=[dict(name='test', head_sha=pr['head']['sha'],
+            return dict(total_count=1, check_runs=[dict(id=41, name='test', head_sha=pr['head']['sha'],
                 status='completed' if conclusion else 'in_progress', conclusion=conclusion)])
+        if required is not None and path == 'repos/o/n/branches/main':
+            return dict(name='main', protected=True,
+                        protection=dict(required_status_checks=dict(contexts=list(required))))
+        if required is not None and path == 'repos/o/n/rules/branches/main':
+            return []
+        if steps is not None and path == 'repos/o/n/actions/jobs/41':
+            return dict(id=41, head_sha=pr['head']['sha'], conclusion='failure', steps=[
+                dict(name=name, conclusion=result) for name, result in steps])
         if '/issues/' in path and '/comments' in path:
             page = int(path.split('&page=')[1]) if '&page=' in path else 1
             return pr.get('verdict_comments', [])[(page - 1) * 100:page * 100]
@@ -236,28 +245,91 @@ def test_latest_nonfailure_never_recruits(conclusion):
     assert any('filter=latest' in path for path in calls)
 
 
+class _Inbox:
+    def __init__(self, fail=False):
+        self.sent, self.fail = {}, fail
+
+    def deliver_once(self, to, body, key, frm=None):
+        if self.fail:
+            raise RuntimeError('store down')
+        assert self.sent.setdefault(key, (to, body, frm)) == (to, body, frm)
+
+
 @pytest.mark.parametrize('conclusion', ['failure', 'timed_out', 'action_required'])
-def test_latest_failure_attempted_once_even_after_refusal(store, tmp_path, monkeypatch, conclusion):
+def test_a_refused_spawn_is_retried_next_drain_and_told_to_the_lead_once(
+        store, tmp_path, monkeypatch, capsys, conclusion):
+    """#1419: "spawn refused (review cap reached; lead intervention required)"
+    ran nothing, yet was latched like a failed job for that head, and the
+    lead intervention it asked for existed only as a journal line."""
     root, panes, launched = store
     pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
     monkeypatch.setattr(cli.time, 'time', lambda: NOW)
     monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion=conclusion))
+    inbox = _Inbox()
+    monkeypatch.setattr(cli, '_inbox', lambda a, default=None: inbox)
     path = _write(tmp_path / 'events', _ev())
     original = cli._cmd_spawn
     attempts = []
-    def refuse(ns):
+    refuse = [True]
+    def spawn(ns):
         if not ns.drain_events:
             attempts.append(ns.head)
-            return cli.CANNOT_TELL
+            if refuse[0]:
+                print('st: refused: review cap reached; lead intervention required')
+                return cli.CANNOT_TELL
         return original(ns)
-    monkeypatch.setattr(cli, '_cmd_spawn', refuse)
+    monkeypatch.setattr(cli, '_cmd_spawn', spawn)
     assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
-    assert attempts == [HEAD]
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert attempts == [HEAD, HEAD] and launched == []
+    (sent,) = inbox.sent.items()
+    key, (to, body, frm) = sent
+    assert key.startswith('spawn-refused:') and to == 'boss' and frm == 'pr-events'
+    assert 'refused before any job ran' in body and 'o/n#7' in body
+    assert 'same failing state will not be offered again' not in capsys.readouterr().err
+    # Once the refusal clears, the same failing state launches its repair once.
+    refuse[0] = False
     assert _st(root, '--drain-events', str(path)) == cli.OK
-    assert attempts == [HEAD]
-    pr['head']['sha'] = NEWER
+    assert attempts == [HEAD] * 3 and len(launched) == 1
+    assert _st(root, '--drain-events', str(path)) == cli.OK
+    assert attempts == [HEAD] * 3 and len(launched) == 1
+
+
+def test_an_undelivered_refusal_notice_is_unknown_and_retried(store, tmp_path, monkeypatch, capsys):
+    root, panes, launched = store
+    pr = info(); pr['created_at'] = '2026-11-28T12:00:00Z'
+    monkeypatch.setattr(cli.time, 'time', lambda: NOW)
+    monkeypatch.setattr(cli, '_gh_json', forge(pr, conclusion='failure'))
+    inbox = _Inbox(fail=True)
+    monkeypatch.setattr(cli, '_inbox', lambda a, default=None: inbox)
+    original = cli._cmd_spawn
+    monkeypatch.setattr(cli, '_cmd_spawn', lambda ns: cli.CANNOT_TELL if not ns.drain_events
+                        else original(ns))
+    path = _write(tmp_path / 'events', _ev())
     assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
-    assert attempts == [HEAD, NEWER]
+    assert 'NOT delivered' in capsys.readouterr().err
+    inbox.fail = False
+    assert _st(root, '--drain-events', str(path)) == cli.CANNOT_TELL
+    assert len(inbox.sent) == 1
+
+
+def test_a_launched_failure_is_still_attempted_once_per_failing_state(tmp_path):
+    ev = _ev(job='triage', reason='ci-red')
+    pe.settle(tmp_path, ev, 'spawning', 1)
+    pe.settle(tmp_path, ev, 'launch-failure', 2, 'eph-triage-x: died')
+    assert pe.spawn_refusals(tmp_path) == set()
+    pe.settle(tmp_path, ev, 'spawning', 3)
+    pe.settle(tmp_path, ev, 'spawn-refused', 4, 'pool full')
+    assert pe.spawn_refusals(tmp_path) == {ev['event_id']}
+    pe.settle(tmp_path, ev, 'spawning', 5)          # a crash after this intent
+    assert pe.spawn_refusals(tmp_path) == set()
+
+
+def test_a_refusal_latched_by_an_older_drain_is_freed(tmp_path):
+    ev = _ev(job='triage', reason='ci-red')
+    pe.settle(tmp_path, ev, 'spawning', 1)
+    pe.settle(tmp_path, ev, 'refused', 2, 'review cap reached')
+    assert pe.spawn_refusals(tmp_path) == {ev['event_id']}
 
 
 def test_failing_set_identity_is_stable_and_rearms_for_different_checks():
@@ -658,7 +730,8 @@ def test_discovered_triage_is_held_on_an_armed_or_approved_pr(store, tmp_path, m
     else:
         pr["verdict_comments"] = [{"author_association": "MEMBER", "created_at": "t",
                                    "body": f"APPROVE at head {HEAD}\n\nok"}]
-    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success"))
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure" if reason == "ci-red" else "success",
+                                               required=["other"]))
     pe.settle(root, _ev(), "admitted", NOW)
     path = _write(tmp_path / "events", _ev())
     assert _st(root, "--drain-events", str(path)) == cli.OK
@@ -670,6 +743,93 @@ def test_discovered_triage_is_held_on_an_armed_or_approved_pr(store, tmp_path, m
     # Same head next drain: settled, no relaunch.
     assert _st(root, "--drain-events", str(path)) == cli.OK
     assert launched == []
+
+
+@pytest.mark.parametrize("required,launches", [(["test"], True), (["other"], False)])
+def test_armed_pr_red_on_a_required_check_recruits_triage(
+        store, tmp_path, monkeypatch, capsys, required, launches):
+    """#1419: armed auto-merge held every repair while required checks were
+    red. Auto-merge can never fire on red, so arming deadlocked the PR."""
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(auto_merge={"merge_method": "squash"})
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", required=required))
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert len(launched) == int(launches)
+    out = capsys.readouterr().out
+    assert ("no triage job launched" in out) == (not launches)
+    if launches:
+        assert "auto-merge cannot fire" in out
+
+
+def test_armed_pr_with_pending_checks_is_still_held(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(auto_merge={"merge_method": "squash"})
+    pr["mergeable_state"] = "dirty"
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion=None, required=["test"]))
+    pe.settle(root, _ev(), "admitted", NOW)
+    assert _st(root, "--drain-events", str(_write(tmp_path / "events", _ev()))) == cli.OK
+    assert launched == []
+    assert any(r.get("outcome") == "held" for r in pe.settled(root).values())
+
+
+def test_armed_pr_with_unreadable_required_checks_is_pending_not_launched(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(auto_merge={"merge_method": "squash"})
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure"))
+    pe.settle(root, _ev(), "admitted", NOW)
+    assert _st(root, "--drain-events", str(_write(tmp_path / "events", _ev()))) == cli.CANNOT_TELL
+    assert launched == [] and not any(
+        r.get("outcome") == "held" for r in pe.settled(root).values())
+
+
+TITLE_FAIL = [("Set up job", "success"), ("Conventional squash title", "failure"), ("Install", "skipped")]
+
+
+@pytest.mark.parametrize("title,steps,reruns", [
+    ("fix(ranking): exclude closed leaves", TITLE_FAIL, True),
+    ("Exclude closed leaves", TITLE_FAIL, False),           # the title still fails
+    ("fix(ranking): exclude closed leaves", [("Conventional squash title", "success"),
+                                              ("Test", "failure")], False),
+])
+def test_a_title_only_failure_with_a_fixed_title_reruns_once_and_recruits_no_task(
+        store, tmp_path, monkeypatch, capsys, title, steps, reruns):
+    """#1419 went red on "Conventional squash title" against its title before
+    the retitle; a title edit does not re-run the step."""
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(title=title)
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=steps))
+    posted = []
+    monkeypatch.setattr(cli, "_gh_post", posted.append)
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    assert _st(root, "--drain-events", str(path)) == cli.OK
+    if reruns:
+        assert posted == ["repos/o/n/actions/jobs/41/rerun"]
+        assert launched == [] and eph.records(root) == []
+        assert "already rerun" in capsys.readouterr().out
+    else:
+        assert posted == [] and len(launched) == 1
+
+
+def test_a_failed_rerun_request_stays_pending(store, tmp_path, monkeypatch):
+    root, _, launched = store
+    monkeypatch.setattr(cli.time, "time", lambda: NOW)
+    pr = info(title="fix(ranking): exclude closed leaves")
+    monkeypatch.setattr(cli, "_gh_json", forge(pr, conclusion="failure", steps=TITLE_FAIL))
+    def down(path):
+        raise RuntimeError("HTTP 403")
+    monkeypatch.setattr(cli, "_gh_post", down)
+    pe.settle(root, _ev(), "admitted", NOW)
+    path = _write(tmp_path / "events", _ev())
+    assert _st(root, "--drain-events", str(path)) == cli.CANNOT_TELL
+    assert launched == [] and pe.title_reruns(root) == {}
 
 
 def test_discovered_triage_still_launches_without_a_hold(store, tmp_path, monkeypatch):

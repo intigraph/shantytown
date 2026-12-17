@@ -559,6 +559,64 @@ def blocked_triages(root, jobs: list[dict]) -> set[str]:
     return retry
 
 
+def spawn_refusals(root) -> set[str]:
+    """Event ids whose latest spawn attempt was refused before any job existed.
+
+    A refusal (the review cap, the governor, a full pool) ran nothing, so it
+    is not a failed repair. Latching it with the attempted heads left a red PR
+    with no fixer and no notice (#1419: "review cap reached; lead
+    intervention required" existed only as a journal line). "refused" is
+    what older drains wrote for this case; reading it frees those heads too."""
+    trail: dict[str, list[str]] = {}
+    for r in _ledger(root):
+        outcome = r.get("outcome")
+        steps = trail.setdefault(r["event_id"], [])
+        if outcome == "preflight-deferred":
+            if steps and steps[-1] == "spawning":
+                steps.pop()
+        elif outcome in ("spawning", "spawn-refused", "refused", "launch-failure", "admitted"):
+            steps.append(outcome)
+    return {eid for eid, steps in trail.items()
+            if steps and steps[-1] in ("spawn-refused", "refused") and "spawning" in steps}
+
+
+def refusal_notice(ev: dict, label: str, why: str) -> tuple[str, str]:
+    """(delivery key, text) of the one lead notice for a refused CI repair.
+
+    One notice per (PR, head, refusal text): the key is a digest because the
+    repository's '/' fails the delivery-key grammar, and the text carries no
+    time so a retried delivery binds the same receipt."""
+    why = " ".join(str(why).split())[:400]
+    digest = hashlib.sha256(json.dumps(
+        [ev.get("forge") or "github", ev["repo"], ev["pr"], ev["head"], why]).encode()).hexdigest()
+    text = (f"{label} on {ev['item']}: the CI repair spawn was refused before any job ran "
+            f"({why}). The drain offers it again on every drain for "
+            f"{PENDING_TTL_S // 3600}h; clear the refusal or fix the PR by hand.")
+    return "spawn-refused:" + digest[:40], text
+
+
+def title_reruns(root) -> dict[str, set[int]]:
+    """event_id -> the Actions job ids already rerun for it. One rerun per
+    failed run: a rerun that fails again on code is a new run id, and the
+    event then recruits the usual repair."""
+    out: dict[str, set[int]] = {}
+    for r in _ledger(root):
+        if r.get("outcome") == "title-rerun" and isinstance(r.get("jobs"), list):
+            out.setdefault(r["event_id"], set()).update(
+                j for j in r["jobs"] if type(j) is int)
+    return out
+
+
+def note_title_rerun(root, ev: dict, jobs: list[int], now: float, detail: str) -> None:
+    p = ledger_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"event_id": ev["event_id"], "repo": ev["repo"], "pr": ev["pr"], "head": ev["head"],
+           "job": ev["job"], "item": ev["item"], "outcome": "title-rerun", "at": now,
+           "jobs": sorted(jobs), "detail": detail[:300]}
+    with open(p, "a") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
 def first_refused(root) -> dict[str, float]:
     """event_id -> when it was first left pending, the clock PENDING_TTL_S runs on."""
     out: dict[str, float] = {}
@@ -699,7 +757,8 @@ def live_holder(ev: dict, live: list[dict]) -> str | None:
     return None
 
 
-def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str | None:
+def held(ev: dict, info: dict, comments: list, live: list[dict], claim,
+         red_required: list[str] | tuple = ()) -> str | None:
     """Why a triage/fix event must not launch a job now, or None (aegis-87h).
 
     Measured 2026-12-13: a ci-red triage pushed a docs commit onto an armed
@@ -707,10 +766,14 @@ def held(ev: dict, info: dict, comments: list, live: list[dict], claim) -> str |
     and two fix jobs worked the PR while its author was revising it. The owner
     still gets the CI-red notice; only the automatic job is withheld.
 
-    `claim` is the item's (status, assignee, is_crew) or None when unread."""
+    `claim` is the item's (status, assignee, is_crew) or None when unread.
+
+    `red_required` names the failing checks the base branch requires. Armed
+    auto-merge can never fire on those, so arming holds repair only while
+    they are pending or green: #1419 sat armed and red with no fixer."""
     if ev.get("job") not in ("task", "triage") or is_main_red(ev) or is_thread(ev):
         return None
-    if isinstance(info, dict) and info.get("auto_merge"):
+    if isinstance(info, dict) and info.get("auto_merge") and not red_required:
         return "PR is armed for auto-merge"
     when = approved_at_head(comments, ev["head"])
     if when:

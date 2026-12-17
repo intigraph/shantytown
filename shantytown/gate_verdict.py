@@ -635,7 +635,8 @@ def history(quipu, *, repo: str, pr: int, node_id: str, graph: str, signers: dic
         state = (current_state if head == current and current_state is not None else
                  approval(quipu, repo=repo, pr=pr, node_id=node_id, head=head, graph=graph,
                           signers=signers))
-        for word in (*state["approvals"], *state["blocking"]):
+        # A superseded veto stays in the history: ruling B orders it itself.
+        for word in (*state["approvals"], *state["blocking"], *state.get("superseded", ())):
             rows.append({"verdict": word["verdict"], "head": head, "at": word["at"], "by": word["by"]})
     return rows
 
@@ -767,9 +768,19 @@ def approval(quipu, *, repo: str, pr: int, node_id: str, head: str, graph: str,
     if the_author and the_author in words:
         ignored.append({"record": words.pop(the_author)["record"], "why": "by the PR's author agent"})
     approvals = [w for w in words.values() if w["verdict"] == "approve"]
-    blocking = [w for w in words.values() if w["verdict"] == "changes"]
+    # The newest word on this head wins across reviewers, as ruling B already
+    # reads verdicts (outstanding_change_request). Each review job signs under
+    # its own name, so per-reviewer latest words left an earlier job's REQUEST
+    # CHANGES vetoing a later job's APPROVE of the same head forever (#1419).
+    # Only a trusted, non-author approval reaches `approvals`, and a tie keeps
+    # the veto.
+    newest_approval = max((w["at"] for w in approvals), default="")
+    changes = [w for w in words.values() if w["verdict"] == "changes"]
+    blocking = [w for w in changes if w["at"] >= newest_approval]
     return {"approved": bool(approvals) and not blocking and the_author is not None,
-            "approvals": approvals, "blocking": blocking, "author_agent": the_author,
+            "approvals": approvals, "blocking": blocking,
+            "superseded": [w for w in changes if w not in blocking],
+            "author_agent": the_author,
             "author_agent_unknown": the_author is None, "ignored": ignored}
 
 

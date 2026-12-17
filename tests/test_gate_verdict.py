@@ -219,6 +219,45 @@ def test_a_later_changes_verdict_blocks_and_the_latest_word_per_reviewer_counts(
     assert _approval(q)["approved"]
 
 
+def test_a_later_approve_by_another_reviewer_of_the_same_head_supersedes_its_veto(q):
+    """#1419: one review job requested changes, a later lead-authorized
+    re-review by another job approved the same head, and the drain still
+    held auto-merge on the first job's veto."""
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    first = _approval(q)
+    assert not first["approved"] and [b["by"] for b in first["blocking"]] == ["eph-review-rcrcrc"]
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert out["approved"] and out["blocking"] == []
+    assert [s["by"] for s in out["superseded"]] == ["eph-review-rcrcrc"]
+    # Ruling B still sees the superseded veto and orders it before the approval.
+    rows = gv.history(q, repo="o/n", pr=5, node_id=NODE, graph=GRAPH, signers=PINNED,
+                      current=HEAD, current_state=out)
+    assert {(r["by"], r["verdict"]) for r in rows} == {
+        ("eph-review-rcrcrc", "changes"), ("eph-review-apapap", "approve")}
+    assert eph.outstanding_change_request(HEAD, eph.review_verdicts([], [], dict(out, history=rows))) == ""
+
+
+def test_a_veto_recorded_after_or_with_the_newest_approval_still_blocks(q):
+    gv.write(_record(by="eph-review-apapap"), quipu=q, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+
+
+def test_an_untrusted_later_approve_cannot_supersede_a_veto(q):
+    gv.write(_record(by="eph-review-rcrcrc", outcome="changes"), quipu=q, graph=GRAPH,
+             seed=SEED, verifier=SIGNER)
+    rogue = b"\x07" * 32
+    gv.write(_record(by="eph-review-apapap", recorded_at="2026-10-28T08:10:00Z"),
+             quipu=q, graph=GRAPH, seed=rogue, verifier=SIGNER)
+    out = _approval(q)
+    assert not out["approved"] and [b["by"] for b in out["blocking"]] == ["eph-review-rcrcrc"]
+
+
 # --- the guarded merge accepts it --------------------------------------------------
 
 def _pr(**kw):
