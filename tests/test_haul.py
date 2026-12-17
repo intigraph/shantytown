@@ -876,13 +876,21 @@ def test_unreadable_job_cannot_look_idle(tmp_path, capsys):
     assert "UNKNOWN" in message and READY[0]["id"] in message
 
 
-def test_ci_event_resumes_once_then_backs_off(tmp_path, monkeypatch, capsys):
-    from shantytown import quiet_waits, deferrals
+@pytest.mark.parametrize("prior_green", [False, True])
+def test_ci_event_resumes_once_then_backs_off(tmp_path, monkeypatch, capsys, prior_green):
+    from shantytown import quiet_waits, deferrals, pr_events
     from test_resume_forge_events import fake_ci
     codex = Agent(name="billy", role="worker", pane="p-b", harness="codex")
     item = dict(id="work", assignee="billy", status="in_progress", revision=1,
                 notes="resume_when: ci-terminal:github/example/project@" + "a" * 40)
     common = dict(reg=_Reg([codex]), in_progress=[item])
+    if prior_green:
+        # Without updated_at, the ledger cannot distinguish a rerun on this head.
+        event = dict(item="work", repo="example/project", pr=7, forge="github",
+                     head="a" * 40, job="merge", reason="green-and-approved",
+                     observed_at="2024-01-02T00:00:00Z")
+        event["event_id"] = pr_events.event_id(event["repo"], 7, event["head"], event["job"])
+        pr_events.settle(tmp_path, pr_events.parse(json.dumps(event)), "admitted", 1)
     reader = fake_ci(run_status="queued", conclusion=None)
     monkeypatch.setattr(quiet_waits, "evaluate", lambda rows, now, root:
         deferrals.evaluate(rows, now, root=root, forge_reader=reader))

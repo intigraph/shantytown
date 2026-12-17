@@ -194,8 +194,10 @@ ready work. If a CI marker has a `defer_until` backstop, the wait expires
 at that time. A live ephemeral job independently holds the item through
 teardown. Haul selection logs each hold and skips delivery when the job
 ledger or event observation is unreadable. A Chaski CI event for the same
-item, forge, repository and commit can release the wait directly. Older
-ledger entries without a CI reason still use the exact forge reader. Both the stop hook and the idle-haul sweep suppress
+item, forge, repository and commit can release the wait directly if it was
+observed at or after the item's last update. If the update time is missing
+or invalid, or the ledger lacks a matching CI observation, haul selection
+checks the exact commit on the forge. Both the stop hook and the idle-haul sweep suppress
 repeat delivery while the event is pending or its observation is UNKNOWN.
 Terminal CI wakes the owner even when it failed or was cancelled; it does not
 approve a merge. An unreadable observation keeps the wait quiet and logs UNKNOWN.

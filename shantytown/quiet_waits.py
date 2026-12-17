@@ -48,7 +48,7 @@ def ready(rows, *, root=None, now=None, log=lambda text: None):
             when = observed.get((row["id"], conditions[0].arg))
             # An earlier run on the same head cannot release a newly armed wait.
             updated = parse_stamp(row.get("updated_at"))
-            if when and when <= now and (not row.get("updated_at") or updated and when >= updated):
+            if updated and when and updated <= when <= now:
                 continue
         # The event reader expects deferred rows. Never change tracker state.
         candidates.append(dict(row, status="deferred", defer_until=None))
