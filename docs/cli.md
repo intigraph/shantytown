@@ -581,13 +581,15 @@ On Seeds 0.39, `st work defer ITEM external` writes a native `sd blockers gate`.
 The caller owns the recheck, falling back to the assignee when the caller is
 unavailable. Supply a future `--until` or a date marker to set the recheck.
 For an event without a deadline, Seeds supplies its seven-day gate lifetime.
-Seeds projects a gate onto `blocked` only from `open`, so an active
-(`in_progress`, `hooked`) item is first returned to `open`, keeping its
-assignee, before the reason and recheck date are written; reopening clears a
-date deferral. A matching gate left on an item that never became `blocked` is
-replaced. `st work item show` reports `blocker_kind: blocked:external` while
-such a gate is active on a `blocked` item; no label is written, so a lapsed
-gate leaves none behind.
+Seeds projects a gate onto `blocked` only from `open`. For active work,
+one update keeps the assignee and sets `open`, the reason and the hold
+together. This keeps the item out of `ready` even if verification fails.
+For an undated event, reopening or replacing a gate uses a temporary
+seven-day hold. The command clears it after verifying the native gate.
+If interrupted, check the stored date and gate before retrying.
+A matching gate that never blocked the item is replaced. While the gate is
+active on a blocked item, `st work item show` reports
+`blocker_kind: blocked:external` without adding a persistent label.
 The command verifies the active gate and `blocked` status. A recheck is a
 reminder to assess the condition again, not evidence that the event happened.
 

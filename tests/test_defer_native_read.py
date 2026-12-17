@@ -54,7 +54,7 @@ class NativePartial(PartialBr, SdTracker):
             self.hydrations += 1
             raise subprocess.TimeoutExpired('SDK comment hydration', 30)
         result = super()._bd_for(item_id, *args)
-        if "--status=open" in args:
+        if "--status=open" in args and not any(a.startswith("--defer=") for a in args):
             # Measured on sd 0.43.1: reopening clears the date deferral.
             self.row.pop("defer_until", None)
         return result
