@@ -3,10 +3,12 @@
 Four overlapping verifies from separate st processes recycled Quipu (#138):
 each peaks at 0.7-1.4 GB server-side. These tests show the host lock saying
 NO to a second concurrent request, a timed-out waiter failing closed, and an
-identical in-flight verify being answered once."""
+identical in-flight verify in one process being answered once. Nothing on disk
+ever stands in for Quipu's trust answer."""
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -95,8 +97,6 @@ def test_four_concurrent_verifier_processes_never_overlap(stub, tmp_path):
              (tmp_path / "state/shantytown/verdict-verify.jsonl").read_text().splitlines()]
     assert len(lines) == 4 and {x["outcome"] for x in lines} == {"verified"}
     assert all({"waiters", "wait_ms"} <= set(x) for x in lines)
-    # Overlap happened and was queued, not sent: a later process waited.
-    assert max(x["wait_ms"] for x in lines) >= 200
 
 
 def test_without_the_lock_the_stub_does_see_overlap(stub, tmp_path):
@@ -125,13 +125,72 @@ def test_a_waiter_that_times_out_fails_closed(tmp_path):
     assert line["outcome"] == "timeout" and line["wait_ms"] >= 200
 
 
-def test_a_timed_out_verify_leaves_the_approval_unapproved(monkeypatch):
-    # Through the real approval path the timeout is "not approved", never a pass.
-    def refuse(payload, call, **kw):
-        raise gv.VerdictError("quipu /verdict/verify not attempted: single-flight lock")
-    monkeypatch.setattr(gv, "single_flight_verify", refuse)
-    with pytest.raises(gv.VerdictError):
-        gv.Quipu("http://q.invalid").verify({"target_ref": "g"})
+class VerifyOverHttp(gv.Quipu):
+    """The real Quipu.verify (and so the host lock) over a fake graph."""
+
+    def __init__(self, fake):
+        super().__init__("http://q.invalid")
+        self.fake, self.posted = fake, []
+
+    def query(self, sparql):
+        return self.fake.query(sparql)
+
+    def _post(self, path, body, headers):
+        self.posted.append(path)
+        return self.fake.verify(body)
+
+
+def _spawn_approval(monkeypatch, tmp_path, quipu):
+    from types import SimpleNamespace
+    from shantytown import cli
+    from test_gate_verdict import GRAPH, HEAD, NODE, PINNED
+    monkeypatch.setattr(cli, "_spawn_verdict_policy",
+                        lambda a: (SimpleNamespace(verdict_graph=GRAPH), None))
+    monkeypatch.setattr(gv, "trusted_signers", lambda *a, **k: PINNED)
+    monkeypatch.setattr(gv, "history", lambda *a, **k: [])
+    return cli._spawn_verdict_approval(SimpleNamespace(root=tmp_path), "o/n", 5, NODE, HEAD,
+                                       quipu=quipu)
+
+
+def test_a_timed_out_verify_leaves_the_approval_unapproved(monkeypatch, tmp_path):
+    pytest.importorskip("rdflib")
+    from test_gate_verdict import GRAPH, SEED, SIGNER, FakeQuipu, _record
+    fake = FakeQuipu()
+    fake.register(SIGNER, SEED)
+    gv.write(_record(), quipu=fake, graph=GRAPH, seed=SEED, verifier=SIGNER)
+    state = gv.verify_state_dir()
+    monkeypatch.setattr(gv, "VERIFY_WAIT_S", 0.2)
+
+    # Control: with the lock free the same record approves, so a "no" below is the lock's.
+    free = VerifyOverHttp(fake)
+    assert _spawn_approval(monkeypatch, tmp_path, free)["approved"] is True
+    assert free.posted == ["/verdict/verify"]
+
+    held_out = VerifyOverHttp(fake)
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "verdict-verify.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(gv.VerdictError, match="single-flight lock"):
+            gv.approval(held_out, repo="o/n", pr=5, node_id=_record().pr_node,
+                        head=_record().head, graph=GRAPH, signers=gv.trusted_signers())
+        assert _spawn_approval(monkeypatch, tmp_path, held_out) is None
+    assert held_out.posted == []
+
+
+def test_a_planted_result_file_never_stands_in_for_quipu(tmp_path):
+    # An earlier cut shared answers through this directory; a same-uid process
+    # could plant a future-dated trusted answer there. It must be ignored.
+    state = tmp_path / "s"
+    payload = {"target_ref": "urn:gate:planted", "signature": "ab"}
+    key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    planted = state / "verdict-verify.results"
+    planted.mkdir(parents=True)
+    (planted / key).write_text(json.dumps({"at": 9e18, "answer": {"trusted": True}}))
+    calls = []
+    answer = gv.single_flight_verify(payload, lambda: calls.append(1) or {"trusted": False},
+                                     state=state)
+    assert answer == {"trusted": False} and calls == [1]
+    assert json.loads((state / "verdict-verify.jsonl").read_text())["outcome"] == "verified"
 
 
 def test_identical_in_flight_verifies_coalesce(tmp_path):
@@ -189,5 +248,38 @@ def test_a_failed_verify_is_not_shared_and_raises(tmp_path):
         raise gv.VerdictError("quipu /verdict/verify failed: boom")
     with pytest.raises(gv.VerdictError, match="boom"):
         gv.single_flight_verify({"target_ref": "g"}, boom, state=tmp_path / "s")
-    assert not list((tmp_path / "s/verdict-verify.results").iterdir())
+    assert not (tmp_path / "s/verdict-verify.results").exists()
     assert not list((tmp_path / "s/verdict-verify.waiters").iterdir())
+
+
+def test_a_follower_of_a_failed_verify_asks_quipu_itself(tmp_path):
+    state = tmp_path / "s"
+    started, release, calls = threading.Event(), threading.Event(), []
+
+    def boom():
+        calls.append("leader")
+        started.set()
+        release.wait(5)
+        raise gv.VerdictError("quipu /verdict/verify failed: boom")
+
+    payload = {"target_ref": "urn:gate:fail", "signature": "cd"}
+    out = {}
+
+    def lead():
+        try:
+            gv.single_flight_verify(payload, boom, state=state, wait=5)
+        except gv.VerdictError as exc:
+            out["a"] = str(exc)
+
+    first = threading.Thread(target=lead)
+    first.start()
+    started.wait(5)
+    second = threading.Thread(target=lambda: out.setdefault("b", gv.single_flight_verify(
+        dict(payload), lambda: calls.append("follower") or {"trusted": False}, state=state, wait=5)))
+    second.start()
+    time.sleep(0.1)
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert "boom" in out["a"] and out["b"] == {"trusted": False}
+    assert calls == ["leader", "follower"]

@@ -1394,8 +1394,10 @@ as the record chaski #49 routes on (`shantytown/gate_verdict.py`):
   `POST /verdict/verify` is in flight per host across every st process: a
   `flock` on `verdict-verify.lock` under `$XDG_STATE_HOME/shantytown`
   (default `~/.local/state/shantytown`). A waiter gives up after 120 seconds and
-  that verify is "not approved", never skipped. A waiter whose byte-identical
-  verify was answered while it queued reuses that answer. Each verify appends
+  that verify is "not approved", never skipped. Within one process, a
+  byte-identical verify already in flight waits for that answer instead of
+  asking again; no answer is ever shared through a file, so nothing on disk can
+  stand in for Quipu's trust answer. Each verify appends
   `waiters`, `wait_ms` and `outcome` (`verified`, `coalesced`, `failed`,
   `timeout`) to `verdict-verify.jsonl` in the same directory, and a contended
   one also prints that line to stderr.

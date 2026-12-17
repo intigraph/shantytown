@@ -55,6 +55,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -442,11 +443,22 @@ class Quipu:
 # caller already reads as "not approved": queueing never skips a check and never
 # turns into a trusted answer.
 VERIFY_WAIT_S = 120.0
-# A coalesced answer is one the lock holder obtained while this caller waited,
-# for the byte-identical payload. Older answers are never reused, so a cache
-# entry cannot outlive the request that produced it.
-_RESULT_TTL_S = 600.0
 _METRICS_MAX_BYTES = 1_000_000
+
+
+class _Flight:
+    def __init__(self):
+        self.done = threading.Event()
+        self.answer: dict | None = None
+
+
+# Identical verifies coalesce only inside one process, in memory. An earlier
+# cut shared answers through files in the user-writable state dir, so any
+# same-uid process could plant {"trusted": true} for a payload and skip Quipu's
+# registration and revocation check. Nothing on disk stands in for a Quipu
+# trust answer; across processes the flock only serialises.
+_FLIGHTS: dict[str, _Flight] = {}
+_FLIGHTS_GUARD = threading.Lock()
 
 
 def verify_state_dir() -> Path:
@@ -499,19 +511,45 @@ def single_flight_verify(payload: dict, call, *, state: Path | None = None,
                          wait: float | None = None, clock=time.monotonic) -> dict:
     """Run `call` (one POST /verdict/verify) with at most one in flight per host.
 
-    Raises VerdictError when the bounded wait expires: fail closed, like any
-    other unreadable verify."""
-    import fcntl
+    A byte-identical payload already in flight in this process waits for that
+    answer instead of asking again. Raises VerdictError when the bounded wait
+    expires: fail closed, like any other unreadable verify."""
     state = state or verify_state_dir()
     wait = VERIFY_WAIT_S if wait is None else wait
-    state.mkdir(parents=True, exist_ok=True)
-    tickets, results = state / "verdict-verify.waiters", state / "verdict-verify.results"
-    tickets.mkdir(exist_ok=True)
-    results.mkdir(exist_ok=True)
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    started = clock()
+    with _FLIGHTS_GUARD:
+        flight = _FLIGHTS.get(key)
+        leader = flight is None
+        if leader:
+            flight = _FLIGHTS[key] = _Flight()
+    if not leader:
+        # The leader's own wait and HTTP timeout bound it; a follower that
+        # outlives both, or whose leader failed, asks for itself under the lock.
+        if flight.done.wait(wait + VERIFY_TIMEOUT_S) and flight.answer is not None:
+            state.mkdir(parents=True, exist_ok=True)
+            _record(state, {"target": str(payload.get("target_ref", ""))[:200], "waiters": 0,
+                            "wait_ms": int((clock() - started) * 1000), "outcome": "coalesced"})
+            return flight.answer
+        return _locked_verify(payload, call, state=state,
+                              wait=max(0.0, wait - (clock() - started)), clock=clock)
+    try:
+        flight.answer = _locked_verify(payload, call, state=state, wait=wait, clock=clock)
+        return flight.answer
+    finally:
+        with _FLIGHTS_GUARD:
+            _FLIGHTS.pop(key, None)
+        flight.done.set()
+
+
+def _locked_verify(payload: dict, call, *, state: Path, wait: float, clock) -> dict:
+    import fcntl
+    state.mkdir(parents=True, exist_ok=True)
+    tickets = state / "verdict-verify.waiters"
+    tickets.mkdir(exist_ok=True)
     ticket = tickets / f"{os.getpid()}-{secrets.token_hex(4)}"
     ticket.touch()
-    started, wall = clock(), time.time()
+    started = clock()
     line = {"target": str(payload.get("target_ref", ""))[:200], "waiters": 0}
     try:
         line["waiters"] = _waiters(tickets, ticket)
@@ -532,30 +570,12 @@ def single_flight_verify(payload: dict, call, *, state: Path | None = None,
                     delay = min(delay * 2, 0.25)
             try:
                 line["wait_ms"] = int((clock() - started) * 1000)
-                cached = results / key
-                try:
-                    entry = json.loads(cached.read_text())
-                    if entry.get("at", 0) >= wall and isinstance(entry.get("answer"), dict):
-                        line["outcome"] = "coalesced"
-                        _record(state, line)
-                        return entry["answer"]
-                except (OSError, ValueError, AttributeError):
-                    pass
                 try:
                     answer = call()
                 except VerdictError:
                     line["outcome"] = "failed"
                     _record(state, line)
                     raise
-                tmp = results / f".{key}.{ticket.name}"
-                try:
-                    tmp.write_text(json.dumps({"at": time.time(), "answer": answer}))
-                    tmp.replace(cached)
-                    for old in results.iterdir():
-                        if time.time() - old.stat().st_mtime > _RESULT_TTL_S:
-                            old.unlink(missing_ok=True)
-                except OSError:
-                    pass
                 line["outcome"] = "verified"
                 _record(state, line)
                 return answer
