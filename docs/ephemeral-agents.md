@@ -3150,17 +3150,25 @@ the worktree and an `end_publication` ledger entry with state `unpublished` and
 the reason; successful attempts record `published`, head and PR. Unchanged jobs
 record `no-work`. Interrupted attempts remain unpublished pending inspection.
 
-A `done` ending finalizes instead of leaving a WIP draft. The title is the newest
-conventional `type(scope): summary` subject the job committed since its base, so
-the automatic `wip(task)` snapshot commit on top of a finished change does not hide
-it; a job with no conventional subject refuses with that reason rather than
-inventing a title. The body is the result summary. Instead of refusing, the public
+A `done` ending finalizes instead of leaving a WIP draft. The title describes the
+whole PR, not its newest commit: it is the most release-significant conventional
+`type(scope): summary` subject the job committed since its base (a breaking `!`
+first, then `feat`, `fix`, `perf`, `refactor`, then any other type; the newest wins
+among equals). A squash merge lands under the PR title, so a perf change titled
+from its last `style` commit was released under Style. The automatic `wip(task)`
+snapshot commit never titles a PR; a job with no conventional subject refuses with
+that reason rather than inventing a title. The body is the result summary. Instead of refusing, the public
 text guard redacts what it finds in the final title and body (tracker IDs, configured
 classes, credentials, digests) to `[redacted]`, re-scans the result, and records the
 redacted classes as `redacted` on `end_publication`. A job's own `--publish`
 title and body updates are sanitized the same way. A new PR is created ready
 for review, after the ending pushes the branch at the final head; an existing job PR (including one already published at this head) has
-its title and body replaced and is marked ready for review, then read back. On
+its body replaced and is marked ready for review, then read back. Its title is
+replaced only when it is the WIP placeholder or not conventional: a follow-on job
+keeps the title the PR already carries. A job's own `--publish --pr-title` on an
+existing PR obeys the same rule, and replaces a real title only with
+`--pr-scope-change` and a type at least as significant; otherwise the result
+records `title_kept` and the body still updates. On
 GitHub the edit emits `edited` and the undraft emits `ready_for_review`; workflows
 must listen on both so CI runs on the final title. On Forgejo the final title has
 no `WIP:` prefix. Blocked, partial and interrupted endings without a PR record

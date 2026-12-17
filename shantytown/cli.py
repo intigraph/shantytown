@@ -2239,6 +2239,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--read-id", help="CI job id, CI run id or full current PR head SHA for --read")
     sp.add_argument("--pr-title", default=None,
                     help="with --publish: set the job's own PR title (conventional type(scope): summary)")
+    sp.add_argument("--pr-scope-change", action="store_true",
+                    help="with --publish --pr-title: declare that the PR's scope changed, so an existing "
+                         "PR title may be replaced by one at least as release-significant")
     sp.add_argument("--pr-body-file", default=None, type=Path,
                     help="with --publish: set the job's own PR body from this file (- for stdin)")
     sp_mode.add_argument("--close-superseded", type=int, metavar="REPLACEMENT_PR",
@@ -5945,7 +5948,8 @@ def _cmd_spawn(a, *, recruitment=None) -> int:
                     raw = sys.stdin.read(70000) if str(body_file) == "-" else body_file.read_text(encoding="utf-8")[:70000]
                     body = raw
                 try:
-                    result = update_metadata(rec, result, title, body, api=_publication_api(rec))
+                    result = update_metadata(rec, result, title, body, api=_publication_api(rec),
+                                             scope_change=getattr(a, "pr_scope_change", False))
                 except eph.Refused as error:
                     # The push itself is published and verified; only metadata failed.
                     result = {**result, "metadata_refused": str(error)[:300]}

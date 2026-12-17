@@ -538,7 +538,8 @@ def test_done_missing_node_warns_without_retracting_pr(source, monkeypatch, caps
     assert f'authorship {note}; auto-merge will refuse' in saved['result']['summary']
 
 
-def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public'):
+def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visibility='public',
+                 title=None):
     """A job PR already published as the WIP draft, at the tested head."""
     from types import SimpleNamespace
     from shantytown import publication_text as guard, task_publication
@@ -555,7 +556,7 @@ def _existing_pr(source, monkeypatch, forge, *, draft=True, readback=None, visib
     pushed = []
     monkeypatch.setattr(task_publication, 'publish', lambda record, h, **kw: pushed.append(h) or dict(
         repo=record['repo'], pr=7, branch=branch, head=h, verified=True))
-    title = ('WIP: ' if forge == 'forgejo' and draft else '') + checkpoint.WIP_TITLE
+    title = ('WIP: ' if forge == 'forgejo' and draft else '') + (title or checkpoint.WIP_TITLE)
     pull = dict(number=7, state='open', draft=draft, node_id='PR_node7', title=title,
                 body=checkpoint.WIP_BODY, head=dict(ref=branch, sha=head, repo={'full_name': rec['repo']}),
                 base=dict(ref='main', repo={'full_name': rec['repo']}))
@@ -1392,3 +1393,89 @@ def test_local_ending_summary_does_not_name_the_unpushed_head_as_the_prs():
     text = job_evidence.summary(rec, 'ev-1')
     assert 'PR: owner/repo#7.' in text and 'SHA: ' not in text
     assert f"Unpushed work kept locally: wt/job at {'b' * 40}." in text
+
+
+# --- a PR title describes the whole PR, not its newest commit ---
+# A feat PR was renamed fix -> refactor -> test by successive jobs, and a perf
+# PR was created and released as "style: satisfy clippy" from its last commit.
+
+FEAT = 'feat(module): measure the phases'
+
+
+def test_pr_title_takes_the_most_significant_commit_not_the_newest():
+    newest_first = ['style(module): satisfy the linter', 'test(module): cover it',
+                    FEAT, 'fix(module): mark the handler', 'wip(task): preserve unfinished source changes']
+    assert checkpoint.pr_title(newest_first) == FEAT
+    assert checkpoint.pr_title(['refactor(a): newer', 'perf(a): older']) == 'perf(a): older'
+    assert checkpoint.pr_title(['test(a): newer', 'fix(a): middle', 'fix(a): older']) == 'fix(a): middle'
+    assert checkpoint.pr_title(['fix(a): newer', 'feat(a)!: drop the old flag', 'feat(a): newest feat']) \
+        == 'feat(a)!: drop the old flag'
+    assert checkpoint.pr_title(['wip(task): preserve unfinished source changes']) == ''
+
+
+def test_done_creation_with_mixed_commits_titles_the_most_significant_type(source):
+    _, ws, rec = source
+    for subject in ('fix(module): mark the handler', FEAT, 'refactor(module): extract it',
+                    'style(module): satisfy the linter'):
+        (ws / 'module.py').write_text(subject + '\n')
+        git(ws, 'commit', '-qam', subject)
+    head = git(ws, 'rev-parse', 'HEAD')
+    assert checkpoint.final_metadata(rec, head, SUMMARY)[0] == FEAT
+
+
+@pytest.mark.parametrize('current, proposed, scope_change, kept', [
+    (FEAT, 'test(module): cover it', False, FEAT),
+    (FEAT, 'test(module): cover it', True, FEAT),        # never a less significant subject
+    (FEAT, 'feat(module): rescope it', False, FEAT),     # equal, but no declared scope change
+    (FEAT, 'feat(module): rescope it', True, 'feat(module): rescope it'),
+    ('fix(module): narrow', FEAT, True, FEAT),
+    (checkpoint.WIP_TITLE, 'test(module): cover it', False, 'test(module): cover it'),
+    ('WIP: ' + checkpoint.WIP_TITLE, 'fix(a): b', False, 'fix(a): b'),
+    ('WIP: ' + FEAT, 'test(module): cover it', False, FEAT),
+    ('Some hand title', 'fix(a): b', False, 'fix(a): b'),
+])
+def test_kept_title_rule(current, proposed, scope_change, kept):
+    assert checkpoint.kept_title(current, proposed, scope_change=scope_change) == kept
+
+
+@pytest.mark.parametrize('forge', ['github', 'forgejo'])
+def test_follow_on_done_publication_leaves_a_feat_title_unchanged(source, monkeypatch, forge):
+    """The fixture's follow-on job commits a fix; the PR it resumes already says feat."""
+    root, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, forge, draft=False, title=FEAT)
+    rec['publication'] = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    eph.write(root, rec)
+    note = checkpoint.preserve(root, rec, api=api, verdict='done', summary=SUMMARY)
+    assert note == 'end publication: published', note
+    assert writes == [('patch', {'body': SUMMARY})]
+    assert api(f"repos/{rec['repo']}/pulls/7")['title'] == FEAT
+
+
+def test_follow_on_done_publication_still_undrafts_a_forgejo_feat_title(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'forgejo', title=FEAT)
+    assert api(f"repos/{rec['repo']}/pulls/7")['title'] == 'WIP: ' + FEAT
+    checkpoint.publish(rec, head, api=api, verdict='done', summary=SUMMARY)
+    assert writes[0][1]['title'] == FEAT
+    assert api(f"repos/{rec['repo']}/pulls/7")['draft'] is False
+
+
+@pytest.mark.parametrize('scope_change', [False, True])
+def test_follow_on_metadata_update_does_not_rename_to_a_test_commit(source, monkeypatch, scope_change):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, 'test(module): cover it', BODY, api=api,
+                                     scope_change=scope_change)
+    assert [set(w[1]) for w in writes] == [{'body'}]
+    assert 'title_kept' in got and got['metadata'] == ['body']
+    assert api(f"repos/{rec['repo']}/pulls/7")['title'] == FEAT
+
+
+def test_declared_scope_change_may_retitle_with_an_equal_type(source, monkeypatch):
+    _, rec, head, api, writes, _ = _existing_pr(source, monkeypatch, 'github', draft=False, title=FEAT)
+    receipt = dict(repo=rec['repo'], pr=7, branch=f"wt/{rec['name']}", head=head, verified=True)
+    got = checkpoint.update_metadata(rec, receipt, 'feat(module): rescope it', None, api=api,
+                                     scope_change=True)
+    assert writes == [('patch', {'title': 'feat(module): rescope it'})] and 'title_kept' not in got
+    # Undeclared, the same title is kept: the rule can say no.
+    writes.clear()
+    got = checkpoint.update_metadata(rec, receipt, FEAT.replace('measure', 'time'), None, api=api)
+    assert writes == [] and 'title_kept' in got
