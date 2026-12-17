@@ -558,6 +558,9 @@ parent relations and epic types. An explicit `directiveKind` must be
 A direct link applies to its target. Inheritance requires a recorded parent
 path to a typed epic, so a dotted ID alone cannot promote work. Resolving
 paths locally keeps the read count independent of the number of candidates.
+The read omits parent edges from closed leaves so completed evidence
+items do not exhaust the budget. It keeps closed intermediates with children
+in either the shared or ephemeral graph to preserve paths for active work.
 The query requests one overflow row beyond 4,096 and has a two-second,
 512 KiB budget. Incomplete reads discard graph evidence, while explicit
 local labels remain usable. Administrator READY witnesses use the same
