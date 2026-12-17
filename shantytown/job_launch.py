@@ -259,6 +259,8 @@ def check_native(spec, *, consumed_digest=None, lifecycle=False):
     from . import actor_identity
     if sys.platform != 'darwin' and not sys.platform.startswith('linux'):
         raise IdentityError('unsupported native job platform')
+    if spec.get('request', {}).get('job') == 'apply' and not sys.platform.startswith('linux'):
+        raise IdentityError('apply requires Linux peer credentials')
     row = actor_identity._policy(actor_identity.POLICY_PATH, for_principal=spec['principal'])
     if row is None or row['uid'] != spec['uid'] or row['home'] != spec['home']:
         raise IdentityError('missing or mismatching protected actor binding')
@@ -383,10 +385,6 @@ def main(argv=None):
                 if len(raw) > 16384:
                     raise IdentityError('job message exceeds input bound')
                 message = json.loads(raw)
-                if message == {'kind': 'consume-apply'}:
-                    consume_apply(spec, digest)
-                    print('CONSUMED ' + digest)
-                    return 0
                 job_mailbox.submit(BASE, spec, digest, message, trust=protected)
                 print('QUEUED ' + digest)
             else:
@@ -417,30 +415,13 @@ def main(argv=None):
             # launch must not overwrite an already running job's observation.
             from . import job_metadata
             job_metadata.publish_spawn_plate(spec)
+            if spec['request']['job'] == 'apply':
+                from . import job_apply_mailbox
+                job_apply_mailbox.start(spec, digest)
             execute(spec)
     except (IdentityError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         print('refused: ' + type(error).__name__, file=sys.stderr)
         return 1
-
-
-def consume_apply(spec, digest):
-    """Only the protected manifest selects the controller, record and request."""
-    if spec['request']['job'] != 'apply':
-        raise IdentityError('apply capability required')
-    uid = spec['controller_uid']
-    # Never open a controller-writable ledger as root.
-    drop_identity({'uid': uid, 'gid': pwd.getpwuid(uid).pw_gid})
-    from . import ephemeral as eph
-    root = Path(spec['controller_root'])
-    with eph.lock(root):
-        rec = eph.read(root, spec['principal'])
-        if (not rec or rec.get('name') != spec['principal'] or rec.get('job') != 'apply'
-                or rec.get('state') != eph.LIVE
-                or rec.get('uid_binding') != {'uid': spec['uid'], 'sha256': digest}
-                or 'apply_consumed' in rec):
-            raise IdentityError('apply request unavailable or already consumed')
-        rec['apply_consumed'] = digest
-        eph.write(root, rec)
 
 
 def consume(spec, digest):
@@ -664,9 +645,13 @@ def mailbox_call(spec, digest, operation, value=None):
     if operation not in ('submit', 'poll'):
         raise IdentityError('invalid job mailbox operation')
     from . import job_mailbox
+    if spec.get('request', {}).get('job') == 'apply':
+        from . import job_apply_mailbox
+        if operation == 'submit':
+            return job_apply_mailbox.submit(spec, digest, value)
+        return job_apply_mailbox.poll(spec, digest)
     protected(HELPER)
-    consuming = operation == 'submit' and value == {'kind': 'consume-apply'}
-    raw = None if operation == 'poll' else json.dumps(value if consuming else job_mailbox.payload(value))
+    raw = None if operation == 'poll' else json.dumps(job_mailbox.payload(value))
     if raw is not None and len(raw.encode()) > 16384:
         raise IdentityError('job message exceeds input bound')
     answer = subprocess.run(['/usr/bin/sudo', '-n', '--', str(HELPER), operation, spec['principal'], digest],
@@ -675,8 +660,7 @@ def mailbox_call(spec, digest, operation, value=None):
     if answer.returncode != 0 or len(answer.stdout.encode()) > job_mailbox.MAX_BYTES:
         raise IdentityError('job mailbox operation unproved')
     if operation == 'submit':
-        expected = 'CONSUMED ' if consuming else 'QUEUED '
-        if answer.stdout.strip() != expected + digest:
+        if answer.stdout.strip() != 'QUEUED ' + digest:
             raise IdentityError('job message was not acknowledged')
         return None
     return job_mailbox.validate(json.loads(answer.stdout), spec, digest)

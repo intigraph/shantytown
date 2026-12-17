@@ -135,8 +135,15 @@ Supply absolute executable argument arrays for these commands.
 - `verify` is the stated read-only probe. Print a short, non-secret measurement
   before and after. Exit nonzero for an unacceptable result.
 
-The job runs `st agent spawn --run-apply` once. The authenticated launcher
-consumes the frozen request under the controller ledger lock before any probe.
+The job runs `st agent spawn --run-apply` once. Linux apply jobs use a
+per-launch Unix socket for consumption, turn tokens and reports. The listener
+drops to the controller UID before binding and exits with the harness. Each
+side verifies the other UID with kernel peer credentials. The controller
+consumes the frozen request under the ledger lock before acknowledging its
+digest. A missing acknowledgement stops the job. The reaper reads the retained
+messages from the controller ledger. All commands must work as the job UID
+with no new privileges, including the guard and both probes. No command may
+require local privilege elevation.
 The job uses its existing identity without a separate signing precondition.
 It runs the guard before the baseline and immediately before each stage,
 rehearsal and confirmation. It stages only if configured and uses the same

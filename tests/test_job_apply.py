@@ -1,12 +1,14 @@
 import json
 import os
+import sys
+import secrets
 import shutil
 import subprocess
 from subprocess import CompletedProcess
 
 import pytest
 
-from shantytown import cli, config, ephemeral as eph, job_apply as apply, job_launch
+from shantytown import cli, config, ephemeral as eph, job_apply as apply, job_apply_mailbox as mailbox, job_launch
 from shantytown.actor_identity import IdentityError
 
 DIGEST = "d" * 64
@@ -52,8 +54,7 @@ def test_merged_ref_requires_positive_evidence():
 
 
 @pytest.fixture
-def spec(tmp_path, monkeypatch):
-    monkeypatch.setattr(job_launch, "protected", lambda path: None)
+def manifest(tmp_path):
     name = "eph-apply-123abc"
     home = tmp_path / "home"
     home.mkdir()
@@ -61,20 +62,19 @@ def spec(tmp_path, monkeypatch):
     binding = {"uid": 51001, "sha256": DIGEST}
     eph.write(root, dict(name=name, job="apply", state=eph.LIVE, uid_binding=binding))
 
-    def submit(argv, **kwargs):
-        assert argv[-3:] == ["submit", name, DIGEST]
-        assert json.loads(kwargs["input"]) == {"kind": "consume-apply"}
-        job_launch.consume_apply(manifest, DIGEST)
-        return CompletedProcess(argv, 0, "CONSUMED " + DIGEST, "")
-
-    monkeypatch.setattr(job_launch, "drop_identity", lambda user: None)
-    monkeypatch.setattr(job_launch.subprocess, "run", submit)
     manifest = dict(home=str(home), principal=name, request=job_launch.request_fields(request()),
                 controller_root=str(root), controller_uid=os.getuid(),
                 uid=51001, environment={"PATH": "/usr/bin"}, review=None,
                 apply=dict(dispatcher=SCRIPT, lock_dir=str(tmp_path), preflight_repo="/opt/site",
                            identity="scoped", forge_url="https://forge.example",
                            guard=["/opt/check"], verify=["/opt/version", "web"]))
+    return manifest
+
+
+@pytest.fixture
+def spec(manifest, monkeypatch):
+    monkeypatch.setattr(job_launch, "protected", lambda path: None)
+    monkeypatch.setattr(mailbox, "submit", mailbox.receive)
     return manifest
 
 
@@ -186,3 +186,75 @@ def test_protected_manifest_requires_scope_and_matching_kind(spec):
     del spec["request"]["tags"]
     with pytest.raises(IdentityError):
         job_launch.validate_manifest(spec, name)
+
+
+@pytest.mark.parametrize("field", ["guard", "stage", "verify"])
+def test_privileged_command_refused(spec, field):
+    spec["apply"][field] = ["/usr/bin/sudo", "/usr/bin/true"]
+    with pytest.raises(IdentityError, match="job UID"):
+        apply.run(spec, DIGEST, pytest.fail)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer credentials and prctl")
+def test_unprivileged_apply_mailbox_and_replay(manifest, tmp_path):
+    # No root-owned deployment fixture is needed. Exercise the transport and
+    # dispatch loop with real executables after the manifest validation boundary.
+    digest = secrets.token_hex(32)
+    root, name = manifest["controller_root"], manifest["principal"]
+    manifest["uid"] = os.getuid()
+    rec = eph.read(root, name)
+    rec["uid_binding"] = dict(uid=os.getuid(), sha256=digest)
+    eph.write(root, rec)
+    probe = tmp_path / "probe"
+    probe.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+assert 'NoNewPrivs:\\t1' in Path('/proc/self/status').read_text()
+with open('calls', 'a') as out:
+    print(os.geteuid(), sys.argv[-1], file=out)
+print('healthy')
+""")
+    probe.chmod(0o700)
+    manifest["apply"].update(dispatcher=str(probe), guard=[str(probe), "guard"],
+                             stage=[str(probe), "stage"], verify=[str(probe), "verify"])
+    child = """
+import ctypes, json, sys
+from shantytown import job_apply, job_launch
+from shantytown.actor_identity import IdentityError
+assert ctypes.CDLL(None).prctl(38, 1, 0, 0, 0) == 0
+spec, digest = json.loads(sys.stdin.read())
+try:
+    print(job_apply._dispatch(spec, digest))
+except IdentityError as error:
+    sys.exit(str(error))
+job_launch.mailbox_call(spec, digest, 'submit', dict(kind='report', verdict='done', summary='ok'))
+"""
+    parent = os.getpid()
+    reader, ready = os.pipe()
+    pid = os.fork()
+    if not pid:
+        try:
+            os.close(reader)
+            mailbox.serve(manifest, digest, parent, ready)
+        finally:
+            os._exit(0)
+    os.close(ready)
+    try:
+        with os.fdopen(reader, 'rb') as stream:
+            assert stream.read(1) == b"1"
+        def run():
+            return subprocess.run([sys.executable, "-c", child], text=True, timeout=20,
+                                  input=json.dumps([manifest, digest]), capture_output=True)
+        first = run()
+        assert first.returncode == 0, first.stderr
+        assert "healthy -> healthy" in first.stdout
+        assert mailbox.poll(manifest, digest)["result"]["summary"] == "ok"
+        again = run()
+        assert again.returncode and "already consumed" in again.stderr
+        assert (tmp_path / "home/calls").read_text().splitlines() == [
+            f"{os.getuid()} {leg}" for leg in ("scoped", "verify", "scoped", "stage",
+                                               "scoped", "--dry-run", "scoped", "--confirm", "verify")]
+    finally:
+        import signal
+        os.kill(pid, signal.SIGTERM)
+        os.waitpid(pid, 0)

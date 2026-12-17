@@ -65,6 +65,8 @@ def validate_policy(spec):
                 or any(not isinstance(a, str) or not a or "\0" in a for a in argv)
                 or not Path(argv[0]).is_absolute()):
             raise IdentityError("invalid apply command")
+        if Path(argv[0]).name in ("sudo", "doas", "su", "pkexec"):
+            raise IdentityError("apply commands must run as the job UID")
     try:
         eph.validate(eph.Request(**spec["request"]))
     except (eph.Refused, TypeError, AttributeError) as error:
@@ -73,14 +75,19 @@ def validate_policy(spec):
 
 def run(spec, digest, invoke=subprocess.run):
     validate_policy(spec)
-    policy, req = spec["apply"], spec["request"]
-    home = Path(spec["home"])
+    policy = spec["apply"]
     job_launch.protected(policy["dispatcher"])
     for field in ("guard", "stage", "verify"):
         if field in policy:
             job_launch.protected(policy[field][0])
     if not Path(policy["lock_dir"]).is_dir():
         raise eph.Refused("shared dispatcher locks unavailable")
+    return _dispatch(spec, digest, invoke)
+
+
+def _dispatch(spec, digest, invoke=subprocess.run):
+    policy, req = spec["apply"], spec["request"]
+    home = Path(spec["home"])
     # Inherited dispatcher overrides could switch the repo, lock namespace or agent.
     env = dict(HOME=str(home), PATH=spec["environment"]["PATH"], ST_AGENT=spec["principal"],
                APPLY_REPO=req["repo"], FORGE_URL=policy["forge_url"],

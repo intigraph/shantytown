@@ -258,12 +258,14 @@ def ledger_entries(directory, *, since: float | None = None, on_error=None,
         os.close(fd)
 
 
-def write(root, rec: dict, *, _run_update: bool = False) -> None:
+def write(root, rec: dict, *, _run_update: bool = False, _apply_update: bool = False) -> None:
     # Run helpers own this field. Codex trust setup used to erase it with a
     # pre-start snapshot; later stale snapshots can also regress signed steps.
     current = read(root, rec["name"])
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
+    if not _apply_update and current is not None and "apply_messages" in current:
+        rec = dict(rec, apply_messages=current["apply_messages"])
     # A stale lifecycle snapshot must never rearm a consumed deployment.
     if current is not None and "apply_consumed" in current:
         rec = dict(rec, apply_consumed=current["apply_consumed"])
