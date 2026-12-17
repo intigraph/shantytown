@@ -1,5 +1,6 @@
 """Opt-in, durable CI notices after PR event admission has finished."""
 import fnmatch
+import hashlib
 import json
 import time
 from urllib.parse import quote
@@ -228,6 +229,14 @@ def drain(root, events, *, registry, jobs, assignee, fallbacks, api_for, deliver
             record(ev, 'failed', max(attempts, previous.get('attempts', 0) + 1), str(error))
 
 
+def itemless_key(repo, day):
+    """The digest's delivery key. The repository name cannot go in verbatim:
+    its '/' fails the delivery-key grammar, so every digest was refused and
+    reported as delivery UNKNOWN, and a long name could pass the 128-character
+    cap. A digest of the name keeps one key per repository and day."""
+    return f"itemless:{day}:{hashlib.sha256(repo.encode()).hexdigest()[:32]}"
+
+
 def itemless_digest(root, now, *, registry, fallbacks, deliver):
     """Once a day per repository, one line to its owner: how many PR events in
     the previous UTC day stayed item-less (no job, no minted item). Counted by
@@ -263,7 +272,7 @@ def itemless_digest(root, now, *, registry, fallbacks, deliver):
             notes.append(f"item-less digest {repo} {day}: owner UNKNOWN; {len(rows)} events")
             continue
         try:
-            deliver(owner, text, f'itemless:{repo}:{day}')
+            deliver(owner, text, itemless_key(repo, day))
             notes.append(f"item-less digest {repo} {day} -> {owner}: {len(rows)} events")
         except Exception as error:  # noqa: BLE001 -- a broken inbox must not stop the drain
             notes.append(f"item-less digest {repo} {day}: delivery UNKNOWN ({bounded(error, 120)})")
