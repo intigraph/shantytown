@@ -264,16 +264,35 @@ def _pre_handoff_message(depth_k) -> str:
     return handoff_text.write_your_handoff_now(depth_k, CYCLE_THRESHOLD_K)
 
 
-def push_to_own_pane(reg, panes, agent: str, message: str) -> str | None:
+def deferral_reason(exc: PaneNotAgent) -> str:
+    """A bounded label for why a pane refused a send, for ledgers and metrics."""
+    from .tmux import PaneInMode, PaneSubmissionUnverified, PaneTaskList
+    if isinstance(exc, PaneSubmissionUnverified):
+        # A busy Codex pane retains the body for idle recovery; every other
+        # unverified submission may have typed keys. Operators act differently.
+        return 'busy-codex' if 'busy Codex' in str(exc) else 'submission-unverified'
+    if isinstance(exc, PaneInMode):
+        return 'pane-in-mode'
+    if isinstance(exc, PaneTaskList):
+        return 'task-list'
+    return 'pane-not-agent'
+
+
+def push_to_own_pane(reg, panes, agent: str, message: str, *,
+                     deferred: list | None = None) -> str | None:
     """Deliver `message` into the AGENT'S OWN pane (aegis-bik9) — the cycle remedy
     goes to the saturated agent itself, not to a coordinator. Returns the agent
     name on a delivered push, None when its pane is unreachable (a failed push
-    stays pending, never a silent success)."""
+    stays pending, never a silent success). A caller that passes `deferred`
+    receives the reason for a None, so a retried delivery is not a silent one."""
+    note = deferred.append if deferred is not None else (lambda reason: None)
     try:
         card = reg.get(agent)
     except LookupError:
+        note('no-card')
         return None
     if not card.pane or not panes.exists(card.pane):
+        note('pane-gone')
         return None
     # ATTRIBUTED (aegis-5vxmz) — and this is the one that most needed it. The
     # cycle prompt orders an agent to CHECKPOINT AND /clear, and the haul
@@ -282,7 +301,8 @@ def push_to_own_pane(reg, panes, agent: str, message: str) -> str | None:
     # like it came from the operator.
     try:
         panes.send(card.pane, attribute(message, ST_TEND))
-    except PaneNotAgent:
+    except PaneNotAgent as exc:
+        note(deferral_reason(exc))
         return None
     return agent
 
