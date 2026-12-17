@@ -938,6 +938,7 @@ def test_chaski_wakes_only_matching_wait_once(tmp_path, monkeypatch, capsys):
     send(head="b" * 40)
     send(item="other")
     send(observed_at="2023-12-31T00:00:00Z")
+    send(observed_at=item["updated_at"])  # A prior run can finish in the same second.
     send(job="task", reason="changes-requested")
     assert _haul_at(monkeypatch, capsys, tmp_path, **common)[1] is None
     send()

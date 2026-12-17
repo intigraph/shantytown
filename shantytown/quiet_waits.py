@@ -46,9 +46,9 @@ def ready(rows, *, root=None, now=None, log=lambda text: None):
                 waiting[row["id"]] = "CI event ledger UNKNOWN"
                 continue
             when = observed.get((row["id"], conditions[0].arg))
-            # An earlier run on the same head cannot release a newly armed wait.
+            # A same-second rerun can tie the old result, so let the forge decide ties.
             updated = parse_stamp(row.get("updated_at"))
-            if updated and when and updated <= when <= now:
+            if updated and when and updated < when <= now:
                 continue
         # The event reader expects deferred rows. Never change tracker state.
         candidates.append(dict(row, status="deferred", defer_until=None))
