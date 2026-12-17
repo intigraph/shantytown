@@ -2942,7 +2942,12 @@ Never retry, change scope, obtain credentials or invoke deployment tools directl
    and `gh pr diff {pr} --repo {repo}`. Record the head SHA you reviewed.
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
-3. Review for correctness, tests that can fail, security and scope. Check CI with `gh pr checks {pr} --repo {repo}`.
+3. Review for correctness, tests that can fail, security and scope. Check CI with
+   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
+   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
+   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
+   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
+   current head counts against CI; a pending newer run is pending, not red.
 4. Post ONE verdict comment on the PR naming the exact head SHA, headed APPROVE or REQUEST CHANGES with numbered
    findings: `gh pr comment {pr} --repo {repo} --body-file -`. (One shared forge account: a forge approval is
    impossible and does not count. The approval that counts is the signed verdict record st writes in step 5.)
@@ -2954,7 +2959,12 @@ Never retry, change scope, obtain credentials or invoke deployment tools directl
    and `gh pr diff {pr} --repo {repo}`. Record the head SHA you reviewed. Read files only inside your worktree.
 2. If you (or the agent identity you run as) authored any commit on it, report --verdict blocked: a review must be independent.
    The commit authors are in the `commits` field of step 1's output; that is the command for them (never git).
-3. Review for correctness, tests that can fail, security and scope. Check CI with `gh pr checks {pr} --repo {repo}`.
+3. Review for correctness, tests that can fail, security and scope. Check CI with
+   `gh pr checks {pr} --repo {repo} --json name,workflow,state,bucket,startedAt,link`. It lists a CANCELLED job as a
+   failure. A cancelled run with a NEWER run of the same workflow and check name on the same head (later startedAt,
+   higher run id in its link), whatever state that newer run is in, is SUPERSEDED: report it as superseded and
+   never block or request changes on it. Only a non-cancelled failure, or a cancelled run nothing replaced, on the
+   current head counts against CI; a pending newer run is pending, not red.
 4. Do NOT comment on the PR, push, merge or edit anything: your permissions allow only the commands above.
    st posts your summary as the ONE verdict comment on the PR.
 5. Report once, the summary as ONE quoted argument (never a file), headed APPROVE or REQUEST CHANGES with numbered findings:

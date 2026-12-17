@@ -1268,6 +1268,11 @@ A task job edits source, so it needs more than a review's sandbox:
   `st agent spawn --read pr|pr-comments|reviews` or
   `st agent spawn --read commit --read-id <full-current-PR-head-SHA>`.
   Discover CI runs and job IDs with `st agent spawn --read ci-runs --read-id <full-current-head-SHA>`.
+  On GitHub each run carries its `workflow_id`; a cancelled run with a newer run of the
+  same workflow on the same head is marked `superseded_by` that run and listed in
+  `superseded_run_ids`, never in `blocking_run_ids`, whatever state the newer run is in.
+  Only a completed, non-green run that nothing superseded is blocking. Review jobs
+  apply the same rule to `gh pr checks`, which lists a cancelled job as a failure.
   For Forgejo, `ci-runs` returns the combined commit status after verifying the
   current PR head. `ci-run` looks up the numeric global run ID in the
   repository's head-SHA-filtered run list (up to three pages of 50 runs).
