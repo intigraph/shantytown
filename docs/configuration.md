@@ -216,6 +216,7 @@ What `st` puts INTO an agent's session at launch — read by the agent, not by `
 | `SHANTY_JOB_DEFINITIONS` | Job definition source: `local` retains compatibility lifecycles and recruitment defaults; `quipu` reads AgentType profiles and requires published digest-pinned Shuttle lifecycles. Failed reads refuse without fallback. Enable only after registry admission. | `local` |
 | `SHANTY_RANKER` | `policy` to weight the admin workflow by Yupana blast radius; else rule-based | — |
 | `SHANTY_FORGE_URL` | a self-hosted forge: `st ops doctor`'s release checks, and the base URL for `--backend <forge-backend>` (issues as work items; pair with `SHANTY_FORGE_TOKEN` and `--repo owner/name`) | `http://localhost:3000` |
+| `SHANTY_LANDING_AUTHOR` | `st agent spawn --drain-events`: the st agent name a Forgejo `ci-green` merge event is classified and landed as through `pr-risk.py` | unset (ci-green landings stay pending) |
 | `SHANTY_FORGE_LOG_READER` | Controller executable for bound Forgejo CI task logs; absolute path, argv described below | undeclared (logs refused) |
 | `SHANTY_CI_RED_NOTIFY` | Deliver durable CI-red notices after PR-event admission | off |
 | `SHANTY_CI_RED_FALLBACKS` | JSON object mapping repository slugs to fallback crew leads | `{}` |
