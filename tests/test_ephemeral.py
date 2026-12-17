@@ -5741,3 +5741,30 @@ def test_transcript_activity_protects_long_first_turn(tmp_path, monkeypatch, har
         eph.reap(tmp_path, pane_alive=lambda _: True, end=lambda *a: ended.append(a),
                  now=NOW + elapsed)
     assert ended == [(rec["name"], "failed", "idle timeout")]
+
+
+def test_apply_preview_requires_exact_main_and_bound_uid(store, monkeypatch, capsys):
+    from shantytown import job_launch
+    root, _, launched = store
+    forge = "https://forge.example"
+    monkeypatch.setenv("SHANTY_FORGE_URL", forge)
+    monkeypatch.setattr(cli, "_request_forge", lambda *a, **kw: "forgejo")
+    monkeypatch.setattr(cli, "_spawn_api", lambda *a: lambda path: {"name": "main", "commit": {"id": HEAD}})
+    args = ["--ephemeral", "--job", "apply", "--repo", "o/n", "--item", "it-1",
+            "--limit", "web", "--tags", "frontend", "--dry-run"]
+    assert _st(root, *args) == cli.REFUSED
+    assert "--ref" in capsys.readouterr().err
+    assert _st(root, *args, "--ref", HEAD) == cli.REFUSED
+    assert "distinct protected job UID" in capsys.readouterr().err
+    (root / "shantytown.toml").write_text(
+        "[ephemeral]\nmax_agents=1\nunattended=true\nunattended_uid_ready=true\nrequire_verified_identity=true\n")
+
+    def select(req, **options):
+        assert (req.head, req.limit, req.tags) == (HEAD, "web", "frontend")
+        assert not options["native_probe"]
+        return dict(principal="eph-apply-123abc", uid=51001, apply={"forge_url": forge}), "a"*64
+
+    monkeypatch.setattr(job_launch, "select", select)
+    assert _st(root, *args, "--ref", HEAD) == cli.OK
+    assert "st agent spawn --run-apply" in capsys.readouterr().out
+    assert not launched and not eph.records(root)

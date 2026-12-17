@@ -1114,7 +1114,7 @@ class CodexHarness:
         no_prompt = (isinstance(job_record, dict)
                      and job_record.get("name") == card.name
                      and job_record.get("harness") == "codex"
-                     and job_record.get("job") in ("task", "triage", "review", "merge")
+                     and job_record.get("job") in eph.JOBS
                      and job_record.get("state") in (eph.LAUNCHING, eph.LIVE))
         if no_prompt:
             flags += ' -c approval_policy="never"'

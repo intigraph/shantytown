@@ -1675,7 +1675,7 @@ _EPHEMERAL_KEYS = {"pool", "foreground_signal", "mini", "forge_by_repo", "task_p
                    "review_enqueue_attended_uid", "review_enqueue_attended_dir",
                    "max_agents_by_harness", "track_shares", "queue_ttl_minutes",
                    "disk_floor_gb", "disk_path", "release_bots", "queue_jump_label", "queue_jump_priority", "names"}
-EPHEMERAL_JOBS = ("review", "merge", "triage", "task")
+EPHEMERAL_JOBS = ("review", "merge", "triage", "task", "apply")
 
 
 def _ephemeral(path: Path, tbl: dict) -> Ephemeral:

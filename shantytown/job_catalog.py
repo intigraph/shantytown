@@ -14,7 +14,7 @@ from .job_manifest import document, pinned
 
 def render(first_uid, count, controller_uid, kind, retained, output):
     if (type(first_uid) is not int or type(count) is not int or type(controller_uid) is not int
-            or kind not in ('review', 'merge', 'triage', 'task')
+            or kind not in ('review', 'merge', 'triage', 'task', 'apply')
             or not 10000 <= first_uid <= first_uid+count-1 <= 0xffffff
             or not 1 <= count <= 1024 or not 10000 <= controller_uid <= 0xffffffff
             or first_uid <= controller_uid < first_uid+count or len(retained)+count > 1024):
@@ -70,7 +70,7 @@ def main(argv=None):
     parser.add_argument('--first-uid', type=int, required=True)
     parser.add_argument('--count', type=int, required=True)
     parser.add_argument('--controller-uid', type=int, required=True)
-    parser.add_argument('--kind', choices=('review', 'merge', 'triage', 'task'), required=True)
+    parser.add_argument('--kind', choices=('review', 'merge', 'triage', 'task', 'apply'), required=True)
     parser.add_argument('--retain', type=Path, action='append', default=[])
     parser.add_argument('--retain-sha256', action='append', default=[])
     parser.add_argument('--output', type=Path, required=True)

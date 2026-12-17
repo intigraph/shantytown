@@ -107,11 +107,50 @@ that spawn path; Release Please remains on its existing workflow.
 
 
 `st agent spawn --ephemeral` starts a short-lived, supervised agent for one job:
-review a PR, merge a PR, triage a red CI run, or do one small task. The
+review a PR, merge a PR, triage a red CI run, do one small task, or apply a merged change. The
 administrator or a lead manages these agents, and they report back to the
 administrator. This is step 3
 of the GitHub → quipu → chaski → st pipeline (aegis-c01c). chaski's routing
 rules call this command; the administrator or a lead can also run it by hand.
+
+## Scoped apply jobs
+
+`st agent spawn --ephemeral --job apply --item ID --repo OWNER/NAME --ref SHA --limit GROUP --tags TAGS`
+requires the current Forgejo main commit, one inventory group and explicit
+comma-separated tags. A fresh request must match a protected UID slot including
+`head`, `limit` and `tags`. Apply has no attended fallback or deferred queue.
+Sites using registry profiles must publish an apply AgentType before use.
+
+The operator freezes an additional `apply` object in the launch manifest.
+Set `identity` to `scoped`, `forge_url` to the admission forge, `dispatcher` to
+the absolute neutral execution source path ending in
+`scripts/ansible-apply-dispatch.sh`, `lock_dir` to the manual lane's shared
+lock directory and `preflight_repo` to the declared inventory checkout.
+Supply absolute executable argument arrays for these commands.
+
+- `guard` checks operator holds, deployment policy
+  and scoped play eligibility. It receives the dispatcher's limit, tags, ref
+  and identity flags. Refuse legacy or bootstrap plays and unknown evidence.
+- Optional `stage` builds or stages the pinned artifact after admission.
+- `verify` is the stated read-only probe. Print a short, non-secret measurement
+  before and after. Exit nonzero for an unacceptable result.
+
+The job runs `st agent spawn --run-apply` once. Linux apply jobs use a
+per-launch Unix socket for consumption, turn tokens and reports. The listener
+drops to the controller UID before binding and exits with the harness. Each
+side verifies the other UID with kernel peer credentials. The controller
+consumes the frozen request under the ledger lock before acknowledging its
+digest. A missing acknowledgement stops the job. The reaper reads the retained
+messages from the controller ledger. All commands must work as the job UID
+with no new privileges, including the guard and both probes. No command may
+require local privilege elevation.
+The job uses its existing identity without a separate signing precondition.
+It runs the guard before the baseline and immediately before each stage,
+rehearsal and confirmation. It stages only if configured and uses the same
+dispatcher for rehearsal and confirmation. The dispatcher retains CI, scope,
+locking and rehearsal checks. A failed leg or hold stops the sequence. Report
+the before and after measurements or the blocked step to the lead. Reconcile
+uncertain effects before considering any new request.
 
 ## Terminal reconciliation (staged, disabled by default)
 
@@ -1422,8 +1461,8 @@ The generated worker prompt scopes deployment preflight to the action. Source-on
 edit/test/PR work does not require a per-job Shuttle key: the worker states
 `SKIPPED: per-job Shuttle key check (source-only work)` and continues. An advisory
 `shuttle_run` error is recorded rather than becoming a source-publication gate.
-An actual deploy/apply action still requires its signing key; a missing key remains
-MISSING and the action is refused. Ephemeral jobs cannot perform those actions
+Outside the dedicated scoped apply job, a deployment still requires its signing key; a missing key remains
+MISSING and the action is refused. Source jobs cannot perform those actions
 until the separate signing broker exists. This does not authorize key generation,
 injection, borrowing another identity, or bypassing a publication gate.
 

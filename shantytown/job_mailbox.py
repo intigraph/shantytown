@@ -79,6 +79,26 @@ def validate(state, spec, digest):
     return state
 
 
+def update(state, value):
+    if value['kind'] == 'report':
+        if state['result'] is not None and state['result'] != value:
+            raise IdentityError('job result already submitted; no replacement')
+        state['result'] = value
+    else:
+        token = value['token']
+        if token in state['turns']:
+            if state['turns'][token] != value['context_k']:
+                raise IdentityError('job turn token reused with different content')
+        elif len(state['turns']) >= MAX_TURNS:
+            raise IdentityError('job turn mailbox exhausted')
+        else:
+            state['turns'][token] = value['context_k']
+    raw = json.dumps(state, sort_keys=True).encode()
+    if len(raw) > MAX_BYTES:
+        raise IdentityError('job mailbox exceeds its bound')
+    return raw
+
+
 def submit(base, spec, digest, value, *, trust, owner=0):
     value = payload(value)
     directory = Path(base) / 'messages'
@@ -90,22 +110,7 @@ def submit(base, spec, digest, value, *, trust, owner=0):
             raise IdentityError('invalid protected job mailbox lock')
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read(base, spec, digest, trust=trust)
-        if value['kind'] == 'report':
-            if state['result'] is not None and state['result'] != value:
-                raise IdentityError('job result already submitted; no replacement')
-            state['result'] = value
-        else:
-            token = value['token']
-            if token in state['turns']:
-                if state['turns'][token] != value['context_k']:
-                    raise IdentityError('job turn token reused with different content')
-            elif len(state['turns']) >= MAX_TURNS:
-                raise IdentityError('job turn mailbox exhausted')
-            else:
-                state['turns'][token] = value['context_k']
-        raw = json.dumps(state, sort_keys=True).encode()
-        if len(raw) > MAX_BYTES:
-            raise IdentityError('job mailbox exceeds its bound')
+        raw = update(state, value)
         # A private fixed temp file under the immutable directory; do not adopt
         # an interrupted/unverified temp file. Lock serializes all submissions.
         target = directory / (spec['principal'] + '.json')

@@ -39,7 +39,7 @@ def review_contract_turtle():
 
 def read(kind, quipu, *, verdict_words=False, graph=None):
     """Read recruitment fields for one exact supported AgentType."""
-    if kind not in ('task', 'review', 'merge', 'triage'):
+    if kind not in ('task', 'review', 'merge', 'triage', 'apply'):
         raise Refused(f'unknown job kind {kind!r}')
     fields = dict(harness='harness', turns='turnBudget', seconds='lifetimeSeconds',
                   profile='capabilityProfile', verdict='verdictShape')
