@@ -847,9 +847,8 @@ def _haul(reg: FilesRegistry, panes, me: str, root: Path, *, payload=None) -> in
                               tracker=tracker)
         from .frozen import eligible
         active = eligible(active, root=root)
-        from .feed_check import haul_candidates
-        def available(rows):
-            return haul_candidates(rows, root=root, log=lambda msg: print(msg, file=sys.stderr))
+        from .feed_check import haul_filter
+        available = haul_filter(root, lambda msg: print(msg, file=sys.stderr))
 
         active = available(active)
         resume = active[0] if (active and

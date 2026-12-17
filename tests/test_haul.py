@@ -867,13 +867,82 @@ def test_live_job_holds_stop_until_teardown(tmp_path, monkeypatch, capsys):
     assert "work" in _haul_at(monkeypatch, capsys, tmp_path, **common)[1]["reason"]
 
 
-def test_unreadable_job_cannot_look_idle(tmp_path, capsys):
+def test_unreadable_job_record_without_item_is_counted_and_others_proceed(tmp_path, capsys):
     from shantytown import ephemeral, feed_check
     ephemeral.ledger_dir(tmp_path).mkdir()
     (ephemeral.ledger_dir(tmp_path) / "eph-task-123456.json").write_text("{")
+    assert feed_check.hauls(READY, root=tmp_path) == {"billy": [READY[0]["id"]]}
+    assert "eph-task-123456.json unreadable" in capsys.readouterr().err
+    assert "st_haul_ledger_unreadable_total 1" in feed_check.haul_metrics(tmp_path)
+    feed_check.hauls(READY, root=tmp_path)
+    assert "st_haul_ledger_unreadable_total 2" in feed_check.haul_metrics(tmp_path)
+
+
+def test_unknown_state_job_holds_only_the_item_it_names(tmp_path, capsys):
+    from shantytown import ephemeral, feed_check
+    ephemeral.write(tmp_path, dict(name="eph-task-123456", item="work", job="task",
+                                   state="exploded"))
+    rows = [dict(id="work", assignee="billy"), dict(id="other", assignee="billy")]
+    assert feed_check.hauls(rows, root=tmp_path) == {"billy": ["other"]}
+    assert "haul: work live job UNKNOWN" in capsys.readouterr().err
+    assert "st_haul_ledger_unreadable_total 0" in feed_check.haul_metrics(tmp_path)
+
+
+def test_unlistable_ledger_holds_every_item(tmp_path, monkeypatch, capsys):
+    from shantytown import ephemeral, feed_check
+    def denied(root):
+        raise PermissionError
+    monkeypatch.setattr(ephemeral, "haul_holds", denied)
     assert feed_check.hauls(READY, root=tmp_path) == {}
-    message = capsys.readouterr().err
-    assert "UNKNOWN" in message and READY[0]["id"] in message
+    assert f"{READY[0]['id']} live job UNKNOWN (PermissionError)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("job", ["review", "merge", "triage"])
+def test_live_job_of_any_kind_holds_the_item(tmp_path, job):
+    from shantytown import ephemeral, feed_check
+    ephemeral.write(tmp_path, dict(name=f"eph-{job}-123456", item="work", job=job,
+                                   state="live"))
+    messages = []
+    assert feed_check.hauls([dict(id="work", assignee="billy")], root=tmp_path,
+                            log=messages.append) == {}
+    assert any(f"live job eph-{job}-123456" in m for m in messages)
+
+
+@pytest.mark.parametrize("state", ["queued", "claimed"])
+def test_task_ticket_holds_the_item_like_the_spawn_guard(tmp_path, state):
+    from shantytown import ephemeral, feed_check
+    ticket = ephemeral.ticket_for(ephemeral.Request(job="task", item="work"),
+                                  harness="codex", priority=None, requester=None,
+                                  now=1.0, token=lambda: "a" * 12)
+    ticket["state"] = state
+    ephemeral.enqueue(tmp_path, ticket)
+    assert ephemeral.task_holders(tmp_path, "work")
+    messages = []
+    rows = [dict(id="work", assignee="billy"), dict(id="other", assignee="billy")]
+    assert feed_check.hauls(rows, root=tmp_path, log=messages.append) == {"billy": ["other"]}
+    assert any("queued task ticket q-" + "a" * 12 in m for m in messages)
+
+
+def test_one_stop_reads_the_ledger_and_judges_each_item_once(tmp_path, monkeypatch):
+    from shantytown import ephemeral, feed_check, quiet_waits
+    reads, judged = [], []
+    real_holds, real_ready = ephemeral.haul_holds, quiet_waits.ready
+    monkeypatch.setattr(ephemeral, "haul_holds",
+                        lambda root: reads.append(root) or real_holds(root))
+    def ready(rows, **kwargs):
+        judged.extend(row["id"] for row in rows)
+        return real_ready(rows, **kwargs)
+    monkeypatch.setattr(quiet_waits, "ready", ready)
+    ephemeral.write(tmp_path, dict(name="eph-task-123456", item="held", job="task",
+                                   state="live"))
+    messages = []
+    available = feed_check.haul_filter(tmp_path, messages.append)
+    a, b, held = (dict(id=i, assignee="billy") for i in ("a", "b", "held"))
+    assert available([held, a]) == [a]
+    assert available([a, b, held]) == [a, b]
+    assert available([b]) == [b]
+    assert reads == [tmp_path] and judged == ["a", "b"]
+    assert len([m for m in messages if "held" in m]) == 1
 
 
 @pytest.mark.parametrize("prior_green", [False, True])

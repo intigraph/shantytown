@@ -317,31 +317,17 @@ def provision_worktree(root, name: str, repo, *, ensure=None) -> str:
         return ensure(shared, name)
 
 
-def records(root, *, include_archive: bool = False, where=None, strict=False) -> list[dict]:
+def records(root, *, include_archive: bool = False, where=None) -> list[dict]:
     """Hot ledger records: every job not yet archived (aegis-wye3.2).
 
     History readers pass include_archive=True. `where(row)` then narrows the
     ARCHIVED part by its index row (ephemeral_archive.INDEX_KEYS), so only the
     files that can match are opened; hot records are always all returned."""
     out = []
-    directory = ledger_dir(root)
-    if strict:
-        # glob can silently turn a permission failure into an empty ledger.
+    for p in sorted(ledger_dir(root).glob(f"{PREFIX}*.json")):
         try:
-            paths = sorted(p for p in directory.iterdir() if p.match(f"{PREFIX}*.json"))
-        except FileNotFoundError:
-            paths = []
-    else:
-        paths = sorted(directory.glob(f"{PREFIX}*.json"))
-    for p in paths:
-        try:
-            record = json.loads(p.read_text())
-            if strict and record.get("state") not in (LAUNCHING, LIVE, ENDING, DONE):
-                raise ValueError("unknown job state")
-            out.append(record)
+            out.append(json.loads(p.read_text()))
         except (OSError, ValueError):
-            if strict:
-                raise
             continue
     if include_archive:
         from .ephemeral_archive import archived_records
@@ -361,9 +347,9 @@ def review_history(root, items, targets):
     return pe.change_requests(records(root, include_archive=True, where=relevant))
 
 
-def live(root, *, strict=False) -> list[dict]:
+def live(root) -> list[dict]:
     """Every job not yet torn down. ENDING counts: its pane may still be up."""
-    return [r for r in records(root, strict=strict) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
+    return [r for r in records(root) if r.get("state") in (LAUNCHING, LIVE, ENDING)]
 
 
 def unreserve(root, name: str) -> bool:
@@ -400,6 +386,54 @@ def task_holders(root, item: str, *, ticket: str | None = None,
     held += [f"{t['id']} ({t.get('state')} ticket)" for t in tickets(root)
              if source_job(t) and t.get("item") == item and t.get("id") != ticket]
     return held
+
+
+def _listed(directory: Path, pattern: str) -> list[Path]:
+    # glob turns a permission failure into an empty listing, which would serve
+    # every held item; only a missing directory really means "none".
+    try:
+        return sorted(p for p in directory.iterdir() if p.match(pattern))
+    except FileNotFoundError:
+        return []
+
+
+def haul_holds(root) -> tuple[dict, dict, list[str]]:
+    """What holds an item out of haul delivery: (holds, unknown, unreadable).
+
+    `holds` maps an item to the live jobs (any kind) and queued or claimed
+    task tickets on it: the union of what a worker is already doing and the
+    spawn guard's task_holders. `unknown` maps an item to why one of its
+    records could not be judged. `unreadable` names files from which not even
+    an item could be read. Per record, not per batch: one corrupt file once
+    stopped haul delivery for every worker. Raises OSError only when a
+    directory cannot be listed, since then nothing at all is known."""
+    holds: dict[str, list[str]] = {}
+    unknown: dict[str, str] = {}
+    unreadable: list[str] = []
+    sources = ((ledger_dir(root), f"{PREFIX}*.json", (LAUNCHING, LIVE, ENDING), (DONE,)),
+               (queue_dir(root), f"{TICKET_PREFIX}*.json", (QUEUED, CLAIMED), ()))
+    for directory, pattern, holding, idle in sources:
+        ticket = directory == queue_dir(root)
+        for p in _listed(directory, pattern):
+            try:
+                rec = json.loads(p.read_text())
+            except FileNotFoundError:
+                continue  # torn down or settled between listing and reading
+            except (OSError, ValueError):
+                unreadable.append(p.name)
+                continue
+            item = rec.get("item") if isinstance(rec, dict) else None
+            if not isinstance(item, str) or not item:
+                if not isinstance(rec, dict) or rec.get("state") not in idle + holding:
+                    unreadable.append(p.name)
+                continue  # an itemless job (a sweep, a dream) holds nothing
+            state = rec.get("state")
+            if state not in holding + idle:
+                unknown[item] = f"{p.name} state {state!r} UNKNOWN"
+            elif state in holding and (not ticket or source_job(rec)):
+                label = f"queued task ticket {rec.get('id')}" if ticket else f"live job {rec.get('name')}"
+                holds.setdefault(item, []).append(f"{label} ({state})")
+    return holds, unknown, unreadable
 
 
 #: How long a blocked task report holds its item against a fresh spawn.
