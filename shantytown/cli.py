@@ -3807,7 +3807,7 @@ def _launched_now(a, card_name: str, settings_path=None) -> None:
         account_state.record(a.root, _registry(a).get(card_name), cfg, _panes(a))
     _stops(a).forget(card_name)
     from .owned_work import OwnedWork
-    OwnedWork(a.root).launch(card_name)
+    OwnedWork(a.root).launch(card_name, roster_recorded=True)
     from .ephemeral import is_ephemeral_name
     if is_ephemeral_name(card_name):
         from .task_order_projection import initialize
@@ -9331,7 +9331,9 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
             return _launch_refused(a, f"offload preparation failed: {exc}")
     # Deliver through the seam. Panes stays runtime-blind — sees a finished string.
     _check_admission(a)
-    runtime.start(card, session)
+    from .roster_events import mutation
+    with mutation(a.root, launched=card.name):
+        runtime.start(card, session)
     # STAMP WHAT IT LAUNCHED ON, before we report anything. The
     # agent has now read its --settings and will never read them again; this
     # records which bytes that was, so a later rewrite of the file is DETECTABLE
@@ -20390,14 +20392,14 @@ def _tend_once(a, quiet: bool = False) -> int:
         card_verdicts.clear()
 
     def _respawn(card, session):
-        runtime.start(card, session)
+        from .roster_events import mutation
+        with mutation(a.root, launched=card.name):
+            runtime.start(card, session)
         # It is UP again, so the deliberate-stop record is history (#29). tend
         # respawning an `st agent stop`ped agent is correct and unchanged — a stop is not
         # a retirement — but the record must not outlive the stop it describes, or
         # this agent's NEXT crash reads as somebody's decision.
         _stops(a).forget(card.name)
-        from .roster_events import committed
-        committed(a.root, launched=card.name)
 
     # Recovery must not hold account admission through every project's remote
     # landing-proof scan. Optional refreshes share one start budget; an in-flight
@@ -21250,7 +21252,9 @@ def _tend_reauth(a) -> int:
     # The spawn also stamps what it launched with (same record `st agent new` writes),
     # so the relaunched agent's settings verdict is measured, not `unknown`.
     def _spawn(card, session):
-        runtime.start(card, session)
+        from .roster_events import mutation
+        with mutation(a.root, launched=card.name):
+            runtime.start(card, session)
         # Best-effort, same contract as `st agent new`: an unstamped agent reports
         # `unknown`, which is the state it is in — never fail the launch.
         _launched_now(a, card.name, runtime.settings_path(card))

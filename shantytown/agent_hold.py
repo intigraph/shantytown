@@ -28,21 +28,21 @@ def reason(root, agent):
 
 def hold(root, agent, actor, note=""):
     holds = store(root)
-    if holds.get(agent) is None:
-        holds.record(agent, time.time(), by=actor, reason=note)
-    if holds.get(agent) is None:
-        raise OSError("could not persist after-turn hold")
-    from .roster_events import committed
-    committed(root)
+    from .roster_events import mutation
+    with mutation(root):
+        if holds.get(agent) is None:
+            holds.record(agent, time.time(), by=actor, reason=note)
+        if holds.get(agent) is None:
+            raise OSError("could not persist after-turn hold")
 
 
 def clear(root, agent):
     holds = store(root)
-    holds.forget(agent)
-    if (holds.root / f"{agent}.json").exists():
-        raise OSError("could not clear after-turn hold")
-    from .roster_events import committed
-    committed(root)
+    from .roster_events import mutation
+    with mutation(root):
+        holds.forget(agent)
+        if (holds.root / f"{agent}.json").exists():
+            raise OSError("could not clear after-turn hold")
 
 
 def finish_turn(root, agent):

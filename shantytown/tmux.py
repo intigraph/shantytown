@@ -1454,24 +1454,26 @@ class Tmux:
         # off without a single error anywhere (aegis-ihl7ie). Strip it here, at
         # the one call that starts a tmux server.
         from . import panemem, tmux_scope
-        subprocess.run(tmux_scope.launch_argv(self._cmd(*argv)),
-                       check=True, env=panemem.launch_env())
-        # Provenance marker: st launched this session, so st may stop
-        # it. Set immediately; if it fails, tear the session down rather than
-        # leave an un-owned session st created (which its own guard could never
-        # reap — a leak). All-or-nothing: a killable session, or nothing.
-        try:
-            subprocess.run(
-                self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
-            from .ephemeral import is_ephemeral_name
-            if name.startswith('st-') and is_ephemeral_name(name[3:]):
-                # Preserve native exit facts until ordinary job teardown.
-                subprocess.run(self._cmd('set-option', '-w', '-t', name,
-                    'remain-on-exit', 'on'), check=True)
-        except Exception:
-            subprocess.run(self._cmd("kill-session", "-t", name),
-                           capture_output=True, text=True)
-            raise
+        from .roster_events import mutation
+        with mutation(self.delivery_root, replaced_pane=name):
+            subprocess.run(tmux_scope.launch_argv(self._cmd(*argv)),
+                           check=True, env=panemem.launch_env())
+            # Provenance marker: st launched this session, so st may stop
+            # it. Set immediately; if it fails, tear the session down rather than
+            # leave an un-owned session st created (which its own guard could never
+            # reap — a leak). All-or-nothing: a killable session, or nothing.
+            try:
+                subprocess.run(
+                    self._cmd("set-environment", "-t", name, _OWNED_ENV, name), check=True)
+                from .ephemeral import is_ephemeral_name
+                if name.startswith('st-') and is_ephemeral_name(name[3:]):
+                    # Preserve native exit facts until ordinary job teardown.
+                    subprocess.run(self._cmd('set-option', '-w', '-t', name,
+                        'remain-on-exit', 'on'), check=True)
+            except Exception:
+                subprocess.run(self._cmd("kill-session", "-t", name),
+                               capture_output=True, text=True)
+                raise
         self._bound_memory(name)
         return name
 
@@ -1667,7 +1669,9 @@ class Tmux:
             argv += ["-c", str(Path(cwd).expanduser().resolve())]
         pane_pid = self._pane_pid(name)
         from . import panemem
-        subprocess.run(self._cmd(*argv), check=True, env=panemem.launch_env())
+        from .roster_events import mutation
+        with mutation(self.delivery_root, replaced_pane=name):
+            subprocess.run(self._cmd(*argv), check=True, env=panemem.launch_env())
         # THE SAME BELT kill_session wears, for the same measured reason: a child
         # that ignores SIGHUP can ORPHAN and keep running — burning tokens,
         # invisible to every check st has — while a NEW agent runs in the pane it
@@ -1676,8 +1680,6 @@ class Tmux:
         # guarantee the old tree is gone.
         if pane_pid:
             self._kill_tree(pane_pid)
-        from .roster_events import committed
-        committed(self.delivery_root)
 
     def kill_session(self, name: str) -> None:
         """Destroy the session AND the process tree in its pane. IDEMPOTENT.
@@ -1698,7 +1700,9 @@ class Tmux:
         dead_job = (name.startswith('st-') and is_ephemeral_name(name[3:])
                     and self.exit_observation(name) is not None)
         pane_pid = None if dead_job else self._pane_pid(name)
-        subprocess.run(self._cmd("kill-session", "-t", name), check=True)
+        from .roster_events import mutation
+        with mutation(self.delivery_root):
+            subprocess.run(self._cmd("kill-session", "-t", name), check=True)
         if pane_pid:
             self._kill_tree(pane_pid)
 

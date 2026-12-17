@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -127,8 +129,71 @@ def adopt(root, producer, host):
     return capture(root, "bootstrap")
 
 
+_writers = threading.local()
+_INTERRUPTED = 2
+
+
+@contextmanager
+def _writer(root):
+    # SQLite must release its transaction to make the intent durable. Keep a
+    # separate process lock across that commit so repair cannot race a live edge.
+    path = _path(root).resolve().with_suffix(".lock")
+    active = getattr(_writers, "active", set())
+    if path in active:
+        raise RuntimeError("nested roster mutation")
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _writers.active = active | {path}
+        try:
+            yield
+        finally:
+            _writers.active = active
+
+
+@contextmanager
+def mutation(root, *, launched=None, replaced_pane=None):
+    """Fence an external write. An exceptional exit has ambiguous effects."""
+    if root is None:
+        yield
+        return
+    try:
+        _path(root).lstat()
+    except FileNotFoundError:
+        if _path(root).with_suffix(".lock").exists():
+            raise ValueError("adopted roster journal missing") from None
+        yield
+        return
+    with _writer(root):
+        with closing(_connect(root)) as db, db:
+            changed = db.execute("UPDATE stream SET unknown=? WHERE unknown=0",
+                                 (_INTERRUPTED,))
+            if changed.rowcount != 1:
+                raise ValueError("roster needs recovery")
+        yield
+        # A downstream failure cannot safely invite a second launch.
+        try:
+            event_id = _capture(root, "change", launched, replaced_pane, completing=True)
+        except Exception as error:
+            print(f"roster events UNKNOWN ({type(error).__name__})", file=sys.stderr)
+            return
+    if event_id:
+        try:
+            _wake(root)
+        except Exception as error:
+            print(f"roster wake UNKNOWN ({type(error).__name__})", file=sys.stderr)
+
+
 def capture(root, reason, *, launched=None):
-    """Serialize observation and enqueue. A failed observation requires recovery."""
+    """Only explicit gap reconciliation may retire an interrupted intent."""
+    _path(root).lstat()
+    with _writer(root):
+        event_id = _capture(root, reason, launched)
+    if event_id:
+        _wake(root)
+    return event_id
+
+
+def _capture(root, reason, launched, replaced_pane=None, *, completing=False):
     if reason not in {"bootstrap", "change", "restart", "gap"}:
         raise ValueError("unsupported roster trigger")
     with closing(_connect(root)) as db, db:
@@ -137,7 +202,12 @@ def capture(root, reason, *, launched=None):
         seq = stream["seq"] + 1
         if reason == "bootstrap" and seq != 1:
             return
-        if stream["unknown"] and reason == "change":
+        interrupted = stream["unknown"] == _INTERRUPTED
+        if completing and not interrupted:
+            raise ValueError("missing roster intent")
+        if interrupted and not completing and reason != "gap":
+            raise ValueError("interrupted roster mutation requires gap reconciliation")
+        if stream["unknown"] and reason == "change" and not completing:
             raise ValueError("roster needs recovery")
         db.execute("SAVEPOINT observation")
         try:
@@ -145,10 +215,15 @@ def capture(root, reason, *, launched=None):
             current = _local(Path(root), stream["host"])
             for name, row in current.items():
                 previous = old.get(name, {})
-                row["instance"] = (seq if name == launched or previous.get("birth") != row["birth"]
-                                   else previous.get("instance", seq))
+                # The same tmux session and birth can hide a replacement.
+                reset = (reason == "gap" or name == launched
+                         or (replaced_pane is not None and row["pane"] == replaced_pane)
+                         or previous.get("pane") != row["pane"]
+                         or previous.get("birth") != row["birth"])
+                row["instance"] = seq if reset else previous.get("instance", seq)
             snapshot = reason != "change"
             if not snapshot and old == current:
+                db.execute("UPDATE stream SET unknown=0")
                 return
             if db.execute("SELECT count(*) FROM pending").fetchone()[0] >= MAX_PENDING:
                 raise ValueError("roster backlog full")
@@ -168,10 +243,9 @@ def capture(root, reason, *, launched=None):
             # Keep the writer lock until unknown is durable. A concurrent gap
             # repair must never be overwritten by an older failed observation.
             db.execute("ROLLBACK TO observation")
-            db.execute("UPDATE stream SET unknown=1")
+            db.execute("UPDATE stream SET unknown=1 WHERE unknown=0")
             db.commit()
             raise
-    _wake(root)
     return event_id
 
 
@@ -190,7 +264,7 @@ def committed(root, *, launched=None):
 
 def status(root):
     with closing(_connect(root)) as db:
-        return dict(db.execute("""SELECT seq, unknown,
+        return dict(db.execute("""SELECT seq, unknown != 0 AS unknown, unknown = 2 AS interrupted,
             (SELECT count(*) FROM pending) AS backlog,
             (SELECT due FROM pending ORDER BY seq LIMIT 1) AS next_due FROM stream""").fetchone())
 
