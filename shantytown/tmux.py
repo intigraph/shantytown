@@ -1552,6 +1552,24 @@ class Tmux:
         first = r.stdout.split()
         return first[0] if first else None
 
+    def roster_sessions(self) -> dict[str, tuple[int, bool]]:
+        """A single local observation. Never capture a screen or export commands."""
+        result = subprocess.run(
+            self._cmd("list-panes", "-a", "-F",
+                      "#{session_name} #{session_created} #{pane_dead} #{pane_current_command}"),
+            capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            if "no server running" in result.stderr.lower():
+                return {}
+            raise OSError("unknown tmux sessions")
+        sessions = {}
+        for line in result.stdout.splitlines():
+            name, created, dead, command = line.split(maxsplit=3)
+            if dead not in ("0", "1") or not created.isdigit():
+                raise ValueError("unknown pane state")
+            sessions.setdefault(name, (int(created), dead == "0" and command not in SHELL_COMMANDS))
+        return sessions
+
     def sessions(self) -> list[str] | None:
         """EVERY session on this socket — ours and not. None if we cannot ask.
 
@@ -1658,6 +1676,8 @@ class Tmux:
         # guarantee the old tree is gone.
         if pane_pid:
             self._kill_tree(pane_pid)
+        from .roster_events import committed
+        committed(self.delivery_root)
 
     def kill_session(self, name: str) -> None:
         """Destroy the session AND the process tree in its pane. IDEMPOTENT.

@@ -60,7 +60,7 @@ def _interval_hours() -> float:
 
 def _dp_signal() -> str:
     """OPTIONAL: surface desirepath's recorded FAILED tool calls as pre-identified
-    improvement candidates. dp (github.com/scbrown/desire-path) records the
+    improvement candidates. dp (github.com/intigraph/desire-path) records the
     capabilities something reached for that did not exist — and a RECURRING failed
     tool call IS an improvement issue ("X was reached for N times and does not
     exist — add it, or an alias that routes to what does").

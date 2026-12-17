@@ -273,9 +273,9 @@ def test_a_files_backed_dispatch_gets_no_tag(tmp_path):
 def test_a_forge_coordinate_is_named_without_a_minus_C(tmp_path):
     """The forge adapter's `.repo` is `owner/name` — a coordinate, not a directory.
     Worth naming (same question), but there is no -C and nothing to compare."""
-    d, _ = _dispatch(tmp_path, Path("scbrown/shantytown"), workspace=None)
+    d, _ = _dispatch(tmp_path, Path("legacy-owner/shantytown"), workspace=None)
     text = d.go("na-2mn", "ellie", dry_run=True).text
-    assert "scbrown/shantytown" in text
+    assert "legacy-owner/shantytown" in text
     assert "bd -C" not in text
 
 

@@ -46,6 +46,19 @@ def checkpoint(card):
 
 
 def sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, census_only=False):
+    try:
+        return _sweep(root, registry, tracker, panes, inbox, now=now, dry_run=dry_run,
+                      census_only=census_only)
+    except Exception as error:
+        # Item projection reads (watermark races, a mid-deploy module skew)
+        # fail after invalidate(); say so instead of looking like record().
+        if not dry_run:
+            from . import item_orphan_metrics
+            item_orphan_metrics.failed(root, error)
+        raise
+
+
+def _sweep(root, registry, tracker, panes, inbox, *, now=None, dry_run=False, census_only=False):
     selected = mode()
     if selected == 'off':
         return []  # No board, process, stop-store or credential read by default.

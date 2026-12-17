@@ -264,16 +264,35 @@ def _pre_handoff_message(depth_k) -> str:
     return handoff_text.write_your_handoff_now(depth_k, CYCLE_THRESHOLD_K)
 
 
-def push_to_own_pane(reg, panes, agent: str, message: str) -> str | None:
+def deferral_reason(exc: PaneNotAgent) -> str:
+    """A bounded label for why a pane refused a send, for ledgers and metrics."""
+    from .tmux import PaneInMode, PaneSubmissionUnverified, PaneTaskList
+    if isinstance(exc, PaneSubmissionUnverified):
+        # A busy Codex pane retains the body for idle recovery; every other
+        # unverified submission may have typed keys. Operators act differently.
+        return 'busy-codex' if 'busy Codex' in str(exc) else 'submission-unverified'
+    if isinstance(exc, PaneInMode):
+        return 'pane-in-mode'
+    if isinstance(exc, PaneTaskList):
+        return 'task-list'
+    return 'pane-not-agent'
+
+
+def push_to_own_pane(reg, panes, agent: str, message: str, *,
+                     deferred: list | None = None) -> str | None:
     """Deliver `message` into the AGENT'S OWN pane (aegis-bik9) — the cycle remedy
     goes to the saturated agent itself, not to a coordinator. Returns the agent
     name on a delivered push, None when its pane is unreachable (a failed push
-    stays pending, never a silent success)."""
+    stays pending, never a silent success). A caller that passes `deferred`
+    receives the reason for a None, so a retried delivery is not a silent one."""
+    note = deferred.append if deferred is not None else (lambda reason: None)
     try:
         card = reg.get(agent)
     except LookupError:
+        note('no-card')
         return None
     if not card.pane or not panes.exists(card.pane):
+        note('pane-gone')
         return None
     # ATTRIBUTED (aegis-5vxmz) — and this is the one that most needed it. The
     # cycle prompt orders an agent to CHECKPOINT AND /clear, and the haul
@@ -282,7 +301,8 @@ def push_to_own_pane(reg, panes, agent: str, message: str) -> str | None:
     # like it came from the operator.
     try:
         panes.send(card.pane, attribute(message, ST_TEND))
-    except PaneNotAgent:
+    except PaneNotAgent as exc:
+        note(deferral_reason(exc))
         return None
     return agent
 
@@ -1553,7 +1573,7 @@ class StalledAlerter:
     # aegis-es1tt: an anchor waiting on an owner/human DECISION is not a neglected
     # one — it is correctly parked, and telling its holder to "close it" is the
     # wrong action (the weaver/0lq5 care note). These label prefixes mark that
-    # class (decision-stiwi, blocked, blocked-on-human, awaiting-…). Matched on
+    # class (decision-<operator>, blocked, blocked-on-human, awaiting-…). Matched on
     # the labels bd already returns with each in_progress item, so it costs nothing.
     _BLOCKED_LABEL_PREFIXES = ("decision", "blocked", "awaiting", "needs-decision")
 
@@ -1581,7 +1601,7 @@ class StalledAlerter:
         escalated. Each stage fires ONCE per episode.
 
         CARE (aegis-es1tt): an anchor carrying a decision/blocked label (e.g.
-        decision-stiwi) is EXCLUDED — it is waiting on an owner answer already
+        decision-<operator>) is EXCLUDED — it is waiting on an owner answer already
         requested, and 'close it' is the wrong instruction. A worker holding
         ONLY such anchors is left entirely alone.
 
@@ -2878,7 +2898,7 @@ def _checkpoint_nudge(bead: str, since: str) -> str:
 class AutoCycler:
     """PERFORM the cycle the CycleDriver only asks for (aegis-zl7jwm).
 
-    Steve 2026-10-07: "actually cycle agents when context is deep." The prompt
+    Operator 2026-10-07: "actually cycle agents when context is deep." The prompt
     alone left four agents past the 400k line with nothing acting on it, and a
     deep turn costs about 3x a fresh one. The deep agent is the one least able to
     notice it should cycle, so the prompt is not enough on its own.

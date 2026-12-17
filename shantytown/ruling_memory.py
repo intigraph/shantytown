@@ -12,11 +12,17 @@ import sys
 from pathlib import Path
 import re
 import shlex
+
+from . import operator_policy
 import stat
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 20000
-MARKER = re.compile(r'^(?:\[from stiwi\]\s*)?Stiwi\s+(?:ruling|decided)\s*:\s*(\S[^\n]{5,999})$', re.I)
+def marker(root=None):
+    """'[from <name>] <Name> ruling: ...' for the deployment's [operator]."""
+    name = re.escape(operator_policy.current(root).name)
+    return re.compile(r'^(?:\[from ' + name + r'\]\s*)?' + name
+                      + r'\s+(?:ruling|decided)\s*:\s*(\S[^\n]{5,999})$', re.I)
 SCOPE = re.compile(r'^[A-Za-z][A-Za-z0-9_:/#.?=-]{0,255}$')
 
 
@@ -68,9 +74,9 @@ def _text(content):
     return ''
 
 
-def _ruling(text):
+def _ruling(text, root=None):
     lines = text.strip().splitlines()
-    match = MARKER.fullmatch(lines[0]) if lines else None
+    match = marker(root).fullmatch(lines[0]) if lines else None
     if not match or match[1].rstrip().endswith('?'):
         return None
     fields = {}
@@ -132,7 +138,7 @@ def _success(output, kind):
                if isinstance(b, dict) and b.get('type') == 'text')
 
 
-def pending(payload):
+def pending(payload, root=None):
     """Only explicit user markers and paired positive write receipts qualify.
 
     Any incomplete/unknown transcript returns via the caller's fail-open seam.
@@ -145,7 +151,7 @@ def pending(payload):
         if codex and row.get('type') != 'response_item':
             continue
         if message.get('role') == 'user':
-            ruling = _ruling(_text(message.get('content')))
+            ruling = _ruling(_text(message.get('content')), root)
             if ruling:
                 key = hashlib.sha256(json.dumps(ruling, sort_keys=True).encode()).hexdigest()
                 rulings[key] = ruling
@@ -178,8 +184,8 @@ def pending(payload):
     return rulings
 
 
-def command(ruling):
-    words = ['cy', 'record', 'decision', '--chose', ruling['chose'], '--by', 'person-stiwi']
+def command(ruling, root=None):
+    words = ['cy', 'record', 'decision', '--chose', ruling['chose'], '--by', operator_policy.current(root).person_id]
     result = shlex.join(words)
     for flag in ('about', 'topic'):
         value = ruling.get(flag)
@@ -195,7 +201,7 @@ def check(root, me, payload):
         return None
     from .stop_policy import P0Ledger
     try:
-        rulings = pending(payload)
+        rulings = pending(payload, root)
         if not rulings:
             return None
         session = hashlib.sha256(payload['session_id'].encode()).hexdigest()
@@ -207,7 +213,7 @@ def check(root, me, payload):
             if ledger.last(me) == state:
                 return None
             ledger.record(me, state)
-        commands = '\n'.join(command(r) for r in list(rulings.values())[:4])
+        commands = '\n'.join(command(r, root) for r in list(rulings.values())[:4])
         return ('Possible explicit ruling by the operator; no confirmed subsequent Quipu write '
                 'receipt in this bounded session transcript. Held once for this ruling state; '
                 'the same state will not block again. Verify the attribution and scope, '

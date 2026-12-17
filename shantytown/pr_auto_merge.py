@@ -7,6 +7,7 @@ import subprocess
 from urllib.parse import quote
 
 from . import ephemeral as eph
+from . import operator_policy
 from .pr_drain_budget import Exhausted
 
 class ReviewRequired(eph.Refused):
@@ -95,10 +96,29 @@ def admission_policy(repo, info, *, gh):
         raise eph.Refused("BLOCKED: required checks/merge queue policy is unproved") from exc
 
 
+QUIPU_REPO = "intigraph/quipu"
+
+
 def quipu_ci_authority(repo, pr, head, info, gh):
     """Classifier inputs control required CI; approval cannot authorize auto-arm."""
-    if repo.casefold() not in {"intigraph/quipu", "scbrown/quipu"}:
-        return
+    # The protected slug is matched directly before any policy read, so an
+    # alias that maps it elsewhere cannot unprotect it, and a broken [operator]
+    # cannot stop the gate from applying to it.
+    if repo.casefold() != QUIPU_REPO:
+        try:
+            policy = operator_policy.current()
+        except operator_policy.Unreadable as exc:
+            # A rename can change both owner and basename. Only the forge's
+            # canonical base identity can rule out a redirect without aliases.
+            base = info.get("base")
+            target = base.get("repo") if isinstance(base, dict) else None
+            slug = target.get("full_name") if isinstance(target, dict) else None
+            if (isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug)
+                    and slug.casefold() == repo.casefold()):
+                return
+            raise eph.Refused(str(exc)) from None
+        if policy.canonical_repo(repo).casefold() != QUIPU_REPO:
+            return
     count = info.get("changed_files")
     base = (info.get("base") or {}).get("sha")
     branch, node_id = (info.get("base") or {}).get("ref"), info.get("node_id")

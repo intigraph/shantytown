@@ -21,8 +21,8 @@ def test_task_limits_override_only_the_task_job(tmp_path):
     assert policy.limits == {"task": {"lifetime_minutes": 90, "max_turns": 60}}
     common = dict(root=tmp_path, policy=policy, actor=None, administrator="sattler",
                   host="host-a", now=1000.0, role_of=lambda _: "administrator")
-    task = eph.plan(eph.Request(job="task", item="aegis-za4f", repo="scbrown/shantytown"), **common)
-    review = eph.plan(eph.Request(job="review", item="aegis-za4f", repo="scbrown/shantytown",
+    task = eph.plan(eph.Request(job="task", item="demo-za4f", repo="legacy-owner/shantytown"), **common)
+    review = eph.plan(eph.Request(job="review", item="demo-za4f", repo="legacy-owner/shantytown",
                                   pr=1), **common)
     assert (task["deadline"], task["max_turns"]) == (1000.0 + 90 * 60, 60)
     assert (review["deadline"], review["max_turns"]) == (1000.0 + 10 * 60, 2)

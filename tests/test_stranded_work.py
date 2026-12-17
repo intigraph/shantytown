@@ -84,7 +84,7 @@ def test_observation_mode_never_releases(world):
 
 @pytest.mark.parametrize('change', [dict(defer_until='1970-01-01T00:00:01Z'),
     dict(status='deferred'), dict(labels=['blocked:human']), dict(blocker_kind='external'),
-    dict(labels=['needs-stiwi']), dict(title='ASK operator: keep parked'),
+    dict(labels=['needs-operator']), dict(title='ASK operator: keep parked'),
     dict(labels='malformed'), dict(priority=None), dict(title='inbox: message')])
 def test_parked_and_unproven_items_never_observed_or_mutated(world, change):
     world.row.update(change)
@@ -285,8 +285,8 @@ def test_operator_release_fake_positive_control(world):
     assert len(world.writes) == 1 and world.row['assignee'] == ''
 
 
-@pytest.mark.parametrize('ask', [dict(title='ASK Stiwi: decide'), dict(title='ASK operator: retained'),
-    dict(labels=['desk']), dict(labels=['needs-stiwi']), dict(labels=['decision-needed']),
+@pytest.mark.parametrize('ask', [dict(title='ASK operator: decide'), dict(title='ASK operator: retained'),
+    dict(labels=['desk']), dict(labels=['needs-operator']), dict(labels=['decision-needed']),
     dict(labels=['blocked:human']), dict(blocker_kind='blocked:human')])
 def test_operator_release_never_takes_ask_or_desk_class_items(world, ask):
     """A decision held for a person is not capacity; it stays with its owner."""
@@ -500,7 +500,7 @@ def test_release_readback_still_refuses_a_changed_governed_field(monkeypatch):
         tracker.release_stranded(row, 'audit', operator_stopped=True)
 
 
-@pytest.mark.parametrize('title', ['DESK: publish v0.17 - needs GO', 'desk - decide', 'ASK Stiwi: x'])
+@pytest.mark.parametrize('title', ['DESK: publish v0.17 - needs GO', 'desk - decide', 'ASK operator: x'])
 def test_operator_release_never_takes_desk_titled_items(world, title):
     world.row.update(status='open', title=title, labels=[])
     world.observation.update(state='operator-stopped', intentional_stop=True)
