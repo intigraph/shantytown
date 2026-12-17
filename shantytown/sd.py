@@ -168,6 +168,26 @@ class SdTracker(BrTracker):
 
     def _external_gate(self, item_id):
         """Only a single gate created by this deferral path may be replaced."""
+        return self._gate_state(item_id)[1]
+
+    def external_blocker_kind(self, item):
+        """The blocker kind an active deferral gate implies for a blocked item.
+
+        The native gate writes no blocker-kind label, so show read back
+        blocker_kind None for a gated item. Deriving it from the active gate
+        keeps a lapsed gate from leaving a stale label behind.
+        """
+        if item.blocker_kind is not None or item.status != "blocked":
+            return item.blocker_kind
+        try:
+            gate = self._external_gate(item.id)
+        except Exception:
+            # Display derivation only: an unreadable ledger keeps the old None.
+            return None
+        from .protocols import BLOCKER_KIND_LABELS
+        return BLOCKER_KIND_LABELS["external"] if gate else None
+
+    def _gate_state(self, item_id):
         result = self._bd_for(item_id, "show", item_id, "--comments-limit", "0", "--json")
         if result.returncode:
             raise RuntimeError("could not read external gate")
@@ -184,10 +204,10 @@ class SdTracker(BrTracker):
             elif state != "lapsed":
                 raise RuntimeError("external gate state indeterminate")
         if not active:
-            return None
+            return row["status"], None
         if len(active) != 1 or not active[0]["reason"].startswith("st work defer external: "):
             raise ExternalGateConflict("cannot replace unrelated or multiple active gates")
-        return active[0]
+        return row["status"], active[0]
 
     def _defer_external(self, item_id, previous, who, reason, deadline, matches):
         """sd ungate clears all gates. Recheck ownership after staging notes."""
@@ -202,10 +222,12 @@ class SdTracker(BrTracker):
                 raise RuntimeError(f"sd blockers {verb} failed (exit {result.returncode}): {cause}")
             return observed
 
-        current = self._external_gate(item_id)
+        status, current = self._gate_state(item_id)
         if current != previous:
             raise RuntimeError("external gate changed during deferral")
-        if matches(current):
+        # A matching gate on an item that never projected to blocked (gated
+        # while in_progress) does not hold it; replace it from open.
+        if matches(current) and status == "blocked":
             return current
         if previous and change("ungate") is not None:
             raise RuntimeError("previous gate still active")
