@@ -266,6 +266,18 @@ def forgejo_pr_node(repo: str, number: int) -> str:
     return f"forgejo:{repo}#{number}"
 
 
+def review_node(info: dict, *, forge: str | None, repo: str, number: int) -> str:
+    """The PR key a review verdict is recorded and read under: the forge's
+    node_id when the reply carries one, else the same (forge, repo, number)
+    key Forgejo authorship uses, so the author check and the reviewer's
+    approval meet on one IRI. A Forgejo review wrote no verdict record while
+    this was node_id only. Empty means a GitHub reply is malformed."""
+    node = (info or {}).get("node_id")
+    if isinstance(node, str) and node:
+        return node
+    return forgejo_pr_node(repo, number) if forge == "forgejo" else ""
+
+
 def outcome_word(verdict: str | None) -> str | None:
     word = (verdict or "").strip().lower()
     return "approve" if word in APPROVE_WORDS else "changes" if word in CHANGES_WORDS else None

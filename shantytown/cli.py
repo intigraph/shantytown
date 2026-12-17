@@ -4399,8 +4399,9 @@ def _spawn_task_approval(a, rec, info, api):
 
     if approved_at_head(history(f'issues/{pr}/comments'), head):
         return True
-    if not forgejo and info.get('node_id'):
-        verdict = _spawn_verdict_approval(a, repo, pr, info['node_id'], head)
+    from .gate_verdict import review_node
+    if node := review_node(info, forge=rec.get('forge'), repo=repo, number=pr):
+        verdict = _spawn_verdict_approval(a, repo, pr, node, head)
         if verdict and verdict.get('approved') and not verdict.get('blocking'):
             return True
     author = (info.get('user') or {}).get('login')
@@ -4479,7 +4480,8 @@ def _spawn_write_verdict(a, rec, verdict, head, evidence, *, gh=None, quipu=None
         gh = gh or _lifecycle_api(rec)
         info = gh(f"repos/{rec['repo']}/pulls/{rec['pr']}")
         quipu = quipu or _spawn_quipu(a)
-        node = info.get("node_id") or ""
+        node = gv.review_node(info, forge=rec.get("forge"), repo=rec["repo"],
+                              number=int(rec["pr"]))
         try:
             author = (gv.author_agent(quipu, node, graph=policy.verdict_graph)
                       if node else None)
