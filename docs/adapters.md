@@ -656,12 +656,34 @@ Card writes and retirement, job card removal, launch, stop, confirmed process
 transitions, session teardown, holds and cycle writes trigger local observation.
 An unchanged projection emits nothing. A launch increments the instance even
 if it reuses a pane. No periodic roster read, heartbeat or idle wake is required.
-A generation is one distinct committed projection. The files, tmux and journal
-do not share a transaction. Concurrent mutations can coalesce, and a crash
-before capture can lose intermediate transitions. Call `capture(root, "restart")`
-on producer restart or `capture(root, "gap")` for an explicit repair. Both
-enqueue an authoritative snapshot. External card edits and unsignalled pane
-changes need an owned lifecycle signal before cutover.
+A generation is one distinct committed projection. Adopt with writers
+quiescent and upgrade all writers together. Keep the adjacent
+`roster-events.lock` file with the database on a local filesystem supporting
+`flock`. Covered writers serialize through that lock. Same-thread nested
+writes and repair are refused before the inner operation. One durable marker
+in the stream row precedes each mutation. Completing the observation clears
+it in the same transaction as the pending event, including a no-change
+completion with no event. An unsuccessful operation may have partial effects,
+so an exception leaves the marker set. A missing database with a surviving
+lock file also blocks writes. Losing both files is indistinguishable from
+never adopting the producer.
+
+On restart inspect `status(root)`. An `interrupted` marker means continuity
+is unknown, even if the current files and pane births look unchanged.
+Ordinary writes, deltas and `capture(root, "restart")` cannot clear it.
+Drain already committed receipts in order. After checking that cards, holds,
+cycle state and tmux are authoritative and no external operation is still
+running, call `capture(root, "gap")`. This queues one replacement snapshot
+and assigns fresh instances to every row. A failed repair preserves the
+marker. A clean restart can use `capture(root, "restart")` for a snapshot
+without resetting unchanged instances. Resume pending delivery from
+`next_due` even if a crash prevented the scheduling callback.
+
+Files and tmux cannot commit atomically with SQLite. A snapshot establishes
+current truth only. Consumers must reconcile outstanding actions across a
+gap before resuming, since transient holds, exits or launches cannot be
+reconstructed. External card edits and unsignalled pane changes need an
+owned lifecycle signal before cutover.
 
 Each event has exactly three fields. The type is `shantytown.roster.v1`,
 the ID is `shantytown.roster.v1:<producer>:<epoch>:<sequence>`, and the payload

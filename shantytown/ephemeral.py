@@ -4927,12 +4927,9 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
         except (job_launch.IdentityError, OSError, subprocess.SubprocessError) as error:
             raise Refused('job UID termination unproven; lane retained: ' + type(error).__name__) from None
     card = Path(root) / "crew" / f"{name}.json"
-    try:
-        card.unlink()
-        from .roster_events import committed
-        committed(root)
-    except FileNotFoundError:
-        pass
+    from .roster_events import mutation
+    with mutation(root):
+        card.unlink(missing_ok=True)
     # st's own per-agent runtime state (the published plate) under crew/<name>/.
     shutil.rmtree(Path(root) / "crew" / name, ignore_errors=True)
     try:

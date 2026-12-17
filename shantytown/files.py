@@ -245,9 +245,9 @@ class FilesRegistry:
         # repointed at `st-*` by a projection, which would leave every card
         # addressing a session that does not exist while the real ones ran on.
         existing.setdefault("pane", tier_pane_for(agent.name))
-        write_text_atomic(p, json.dumps(existing, indent=2, sort_keys=True))
-        from .roster_events import committed
-        committed(self.root.parent)
+        from .roster_events import mutation
+        with mutation(self.root.parent):
+            write_text_atomic(p, json.dumps(existing, indent=2, sort_keys=True))
 
     def restore_selection(self, agent: Agent) -> None:
         """Restore an exact account choice, including formerly absent fields.
@@ -266,7 +266,9 @@ class FilesRegistry:
                 existing.pop(key, None)
             else:
                 existing[key] = value
-        write_text_atomic(path, json.dumps(existing, indent=2, sort_keys=True))
+        from .roster_events import mutation
+        with mutation(self.root.parent):
+            write_text_atomic(path, json.dumps(existing, indent=2, sort_keys=True))
 
     def all(self) -> Answer[list[Agent]]:
         """Every agent. RAISES if there is no registry to read.

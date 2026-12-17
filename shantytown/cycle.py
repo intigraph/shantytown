@@ -638,9 +638,9 @@ class Requests:
     def _save_membership(self, data):
         # Retry diagnostics also rewrite the ledger. Only membership changes
         # should wake a roster reader.
-        self._save(data)
-        from .roster_events import committed
-        committed(self.path.parent.parent)
+        from .roster_events import mutation
+        with mutation(self.path.parent.parent):
+            self._save(data)
 
     def request(self, agent: str, checkpoint: str, checkpoint_bead: str = "",
                 quipu_nodes: list | None = None,

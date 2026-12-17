@@ -183,3 +183,130 @@ def test_wake_only_after_commit_and_retry_only_with_backlog(tmp_path, monkeypatc
         requests.request("a", "checkpoint")
         requests.mark_unknown("a", "diagnostic")
         assert len(calls) == 3 and wakes == [(0, 1)]
+
+
+@pytest.mark.parametrize("point", ["before", "after", "queued"])
+def test_process_death_at_commit_boundaries(fleet, point):
+    import os
+    import subprocess
+    import sys
+
+    root, registry, _ = fleet
+    drain(root)
+    # Bypass context-manager cleanup, including the lock release and scheduler.
+    child = """
+import os, sys
+from pathlib import Path
+from shantytown import files, roster_events as events
+from shantytown.protocols import Agent
+root, point = Path(sys.argv[1]), sys.argv[2]
+events.Tmux.roster_sessions = lambda self: {}
+write = files.write_text_atomic
+def crash(*args):
+    assert events.status(root)["interrupted"]
+    if point == "before":
+        os._exit(42)
+    write(*args)
+    if point == "after":
+        os._exit(42)
+files.write_text_atomic = crash
+with events.delivery_wakeups(root, lambda due: os._exit(42)):
+    files.FilesRegistry(root / "crew").set(Agent("a"))
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(root), point],
+                            env=dict(os.environ, HOME=str(root)), timeout=10)
+    assert result.returncode == 42
+    assert (root / "crew/a.json").exists() == (point != "before")
+    events.adopt(root, "fleet", "local")
+    if point == "queued":
+        assert not events.status(root)["unknown"]
+        assert events.status(root)["next_due"] == 0
+        registry.set(Agent("a"))
+        replay, = drain(root)
+        assert replay["payload"]["sequence"] == 2
+        assert not replay["payload"]["snapshot"]
+        return
+    assert events.status(root)["interrupted"] and not drain(root)
+    for reason in ("restart", "change"):
+        with pytest.raises(ValueError, match="gap"):
+            events.capture(root, reason)
+    with pytest.raises(ValueError, match="recovery"):
+        registry.set(Agent("b"))
+    assert not (root / "crew/b.json").exists()
+    events.capture(root, "gap")
+    registry.set(Agent("b"))
+    snapshot, delta = [row["payload"] for row in drain(root)]
+    assert snapshot["snapshot"] and snapshot["sequence"] == 2
+    assert list(snapshot["upsert"]) == (["a"] if point == "after" else [])
+    assert not delta["snapshot"] and delta["sequence"] == 3
+
+
+def test_reused_pane_and_failed_repair(fleet, monkeypatch):
+    root, registry, sessions = fleet
+    sessions["desk"] = (10, True)
+    registry.set(Agent("a", pane="desk"))
+    panes = Tmux(root=root)
+    monkeypatch.setattr(panes, "exists", lambda name: True)
+    monkeypatch.setattr(panes, "_pane_pid", lambda name: None)
+
+    def run(argv, **kwargs):
+        assert "respawn-window" in argv
+        assert events.status(root)["interrupted"]
+
+    monkeypatch.setattr(events.subprocess, "run", run)
+    panes.respawn("desk")
+    _, first, second = drain(root)
+    assert first["payload"]["upsert"]["a"]["instance"] == 2
+    assert second["payload"]["upsert"]["a"]["instance"] == 3
+
+    def fail(*args, **kwargs):
+        raise OSError("ambiguous launch")
+
+    monkeypatch.setattr(events.subprocess, "run", fail)
+    with pytest.raises(OSError):
+        panes.respawn("desk")
+    with monkeypatch.context() as patch:
+        patch.setattr(events, "MAX_PENDING", 0)
+        with pytest.raises(ValueError, match="backlog"):
+            events.capture(root, "gap")
+    assert events.status(root)["interrupted"] and not drain(root)
+    events.capture(root, "gap")
+    repair, = drain(root)
+    assert repair["payload"]["snapshot"]
+    assert repair["payload"]["upsert"]["a"]["instance"] == 4
+
+
+def test_nested_and_concurrent_writers(fleet):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    root, registry, _ = fleet
+    registry.set(Agent("a"))
+    drain(root)
+    started = Event()
+
+    def second():
+        started.set()
+        agent_hold.clear(root, "a")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with events.mutation(root):
+            with pytest.raises(RuntimeError, match="nested"):
+                events.capture(root, "gap")
+            with pytest.raises(RuntimeError, match="nested"):
+                registry.set(Agent("b"))
+            agent_hold.store(root).record("a", 1, by="owner", reason="")
+            future = pool.submit(second)
+            assert started.wait(5)
+            assert events.status(root)["interrupted"]
+        future.result(timeout=5)
+    assert not (root / "crew/b.json").exists()
+    assert [e["payload"]["upsert"]["a"]["held"] for e in drain(root)] == [True, False]
+
+
+def test_missing_adopted_journal_refuses_write(fleet):
+    root, registry, _ = fleet
+    events._path(root).unlink()
+    with pytest.raises(ValueError, match="missing"):
+        registry.set(Agent("a"))
+    assert not (root / "crew/a.json").exists()
