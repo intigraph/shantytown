@@ -46,7 +46,9 @@ def authorship_failure(rec):
 def summary(rec, evidence):
     result = rec['result']
     ending = rec.get('end_publication') or {}
-    publication = rec.get('publication') or ending
+    local = ending if ending.get('state') == 'local' else {}
+    # A local ending's head was never pushed: it is not the PR's SHA.
+    publication = rec.get('publication') or ({'pr': local['pr']} if local else ending)
     checkpoint = ending if ending.get('state') == 'pushed' else ending.get('checkpoint') or {}
     repo = publication.get('repo') or rec.get('repo')
     pr = publication.get('pr') or rec.get('pr')
@@ -62,6 +64,8 @@ def summary(rec, evidence):
         head = checkpoint['head']
     if head:
         parts.append(f'SHA: {head}.')
+    if local.get('head'):
+        parts.append(f"Unpushed work kept locally: {local.get('branch')} at {local['head']}.")
     if authorship_failure(rec):
         parts.append(AUTHOR_WARNING)
     pointer = f" Evidence: {evidence}."
