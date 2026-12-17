@@ -246,6 +246,8 @@ class FilesRegistry:
         # addressing a session that does not exist while the real ones ran on.
         existing.setdefault("pane", tier_pane_for(agent.name))
         write_text_atomic(p, json.dumps(existing, indent=2, sort_keys=True))
+        from .roster_events import committed
+        committed(self.root.parent)
 
     def restore_selection(self, agent: Agent) -> None:
         """Restore an exact account choice, including formerly absent fields.

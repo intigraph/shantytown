@@ -32,6 +32,8 @@ def hold(root, agent, actor, note=""):
         holds.record(agent, time.time(), by=actor, reason=note)
     if holds.get(agent) is None:
         raise OSError("could not persist after-turn hold")
+    from .roster_events import committed
+    committed(root)
 
 
 def clear(root, agent):
@@ -39,6 +41,8 @@ def clear(root, agent):
     holds.forget(agent)
     if (holds.root / f"{agent}.json").exists():
         raise OSError("could not clear after-turn hold")
+    from .roster_events import committed
+    committed(root)
 
 
 def finish_turn(root, agent):

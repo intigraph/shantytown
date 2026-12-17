@@ -4860,6 +4860,8 @@ def teardown(root, name: str, *, kill_session, git=_git, now: float | None = Non
     card = Path(root) / "crew" / f"{name}.json"
     try:
         card.unlink()
+        from .roster_events import committed
+        committed(root)
     except FileNotFoundError:
         pass
     # st's own per-agent runtime state (the published plate) under crew/<name>/.

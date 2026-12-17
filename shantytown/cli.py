@@ -9328,6 +9328,8 @@ def _launch_admitted(a, card, panes, runtime, *, dry_run: bool = False,
     if _observe_live(runtime, panes, session, card, trust_guard=_job_trust_guard(a, card),
                      note=note):
         verified = _verify_live_hooks(a, card, runtime, panes, session)
+        from .roster_events import committed
+        committed(a.root)
         from . import ephemeral as _eph
         if verified == OK:
             a._startup_delivered = bool(_deliver_startup_inbox(a, card, panes, session))
@@ -20376,6 +20378,8 @@ def _tend_once(a, quiet: bool = False) -> int:
         # a retirement — but the record must not outlive the stop it describes, or
         # this agent's NEXT crash reads as somebody's decision.
         _stops(a).forget(card.name)
+        from .roster_events import committed
+        committed(a.root, launched=card.name)
 
     # Recovery must not hold account admission through every project's remote
     # landing-proof scan. Optional refreshes share one start budget; an in-flight
