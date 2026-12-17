@@ -264,6 +264,9 @@ def write(root, rec: dict, *, _run_update: bool = False) -> None:
     current = read(root, rec["name"])
     if not _run_update and current is not None and "shuttle_run" in current:
         rec = dict(rec, shuttle_run=current["shuttle_run"])
+    # A stale lifecycle snapshot must never rearm a consumed deployment.
+    if current is not None and "apply_consumed" in current:
+        rec = dict(rec, apply_consumed=current["apply_consumed"])
     p = _path(root, rec["name"])
     if not p.exists():
         # An archived record is updated where it lies: writing it to the hot
@@ -2882,7 +2885,7 @@ _JOBS = {
     "apply": """JOB: scoped deployment of {repo} at {head}, limit={limit} tags={tags}.
 Run exactly once: st agent spawn --run-apply
 Report the printed before -> after recap. Only a successful verified run permits done.
-On any hold, refusal, missing key, failure or uncertainty report blocked to the lead.
+On any hold, refusal, failure or uncertainty report blocked to the lead.
 Never retry, change scope, obtain credentials or invoke deployment tools directly.""",
     "review": """JOB: an INDEPENDENT, NON-AUTHOR review of {repo}#{pr}.
 1. Read the PR at its current head: `gh pr view {pr} --repo {repo} --json headRefOid,author,title,body,files,commits`

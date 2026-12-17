@@ -1,10 +1,8 @@
 """Run the manual dispatcher for one frozen, protected deployment request."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 from urllib.parse import urlsplit
 
@@ -73,11 +71,10 @@ def validate_policy(spec):
         raise IdentityError("invalid frozen apply request") from error
 
 
-def run(spec, invoke=subprocess.run):
+def run(spec, digest, invoke=subprocess.run):
     validate_policy(spec)
     policy, req = spec["apply"], spec["request"]
     home = Path(spec["home"])
-    key = home / ".config/shuttle/keys" / (spec["principal"] + ".pk8")
     job_launch.protected(policy["dispatcher"])
     for field in ("guard", "stage", "verify"):
         if field in policy:
@@ -102,29 +99,20 @@ def run(spec, invoke=subprocess.run):
         return result.stdout.strip()
 
     def guard():
-        try:
-            info = key.lstat()
-        except OSError:
-            raise eph.Refused("MISSING per-job Shuttle key") from None
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != spec["uid"] or not info.st_size
-                or info.st_mode & 0o077 or not os.access(key, os.R_OK)):
-            raise eph.Refused("per-job Shuttle key unproved")
         call("scope and hold check", policy["guard"] + scope)
 
     # An interrupted dispatch may already have changed the target. Never resume it.
-    with (home / ".apply-started").open("x"):
-        pass
+    job_launch.mailbox_call(spec, digest, "submit", {"kind": "consume-apply"})
     guard()
     before = call("before probe", policy["verify"])
     if not before:
         raise eph.Refused("before probe returned no evidence")
     print(f"before: {before[:300]}", flush=True)
     if "stage" in policy:
-        call("stage", policy["stage"], 3600)
         guard()
+        call("stage", policy["stage"], 3600)
     for label, flag in (("rehearsal", "--dry-run"), ("apply", "--confirm")):
-        if label == "apply":
-            guard()
+        guard()
         call(label, [policy["dispatcher"], *scope, flag], 10800)
         print(f"{label} succeeded", flush=True)
     after = call("verify", policy["verify"])
@@ -139,7 +127,7 @@ def execute():
         bound = job_launch.local_job()
         if not bound or bound[0]["request"]["job"] != "apply":
             raise IdentityError("protected apply job required")
-        print(run(bound[0]))
+        print(run(*bound))
         return True
     except (IdentityError, eph.Refused) as error:
         print(f"blocked: {error}")

@@ -382,7 +382,12 @@ def main(argv=None):
                     signal.signal(signal.SIGALRM, prior_handler)
                 if len(raw) > 16384:
                     raise IdentityError('job message exceeds input bound')
-                job_mailbox.submit(BASE, spec, digest, json.loads(raw), trust=protected)
+                message = json.loads(raw)
+                if message == {'kind': 'consume-apply'}:
+                    consume_apply(spec, digest)
+                    print('CONSUMED ' + digest)
+                    return 0
+                job_mailbox.submit(BASE, spec, digest, message, trust=protected)
                 print('QUEUED ' + digest)
             else:
                 print(json.dumps(job_mailbox.read(BASE, spec, digest, trust=protected)))
@@ -416,6 +421,26 @@ def main(argv=None):
     except (IdentityError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         print('refused: ' + type(error).__name__, file=sys.stderr)
         return 1
+
+
+def consume_apply(spec, digest):
+    """Only the protected manifest selects the controller, record and request."""
+    if spec['request']['job'] != 'apply':
+        raise IdentityError('apply capability required')
+    uid = spec['controller_uid']
+    # Never open a controller-writable ledger as root.
+    drop_identity({'uid': uid, 'gid': pwd.getpwuid(uid).pw_gid})
+    from . import ephemeral as eph
+    root = Path(spec['controller_root'])
+    with eph.lock(root):
+        rec = eph.read(root, spec['principal'])
+        if (not rec or rec.get('name') != spec['principal'] or rec.get('job') != 'apply'
+                or rec.get('state') != eph.LIVE
+                or rec.get('uid_binding') != {'uid': spec['uid'], 'sha256': digest}
+                or 'apply_consumed' in rec):
+            raise IdentityError('apply request unavailable or already consumed')
+        rec['apply_consumed'] = digest
+        eph.write(root, rec)
 
 
 def consume(spec, digest):
@@ -640,7 +665,8 @@ def mailbox_call(spec, digest, operation, value=None):
         raise IdentityError('invalid job mailbox operation')
     from . import job_mailbox
     protected(HELPER)
-    raw = None if operation == 'poll' else json.dumps(job_mailbox.payload(value))
+    consuming = operation == 'submit' and value == {'kind': 'consume-apply'}
+    raw = None if operation == 'poll' else json.dumps(value if consuming else job_mailbox.payload(value))
     if raw is not None and len(raw.encode()) > 16384:
         raise IdentityError('job message exceeds input bound')
     answer = subprocess.run(['/usr/bin/sudo', '-n', '--', str(HELPER), operation, spec['principal'], digest],
@@ -649,7 +675,8 @@ def mailbox_call(spec, digest, operation, value=None):
     if answer.returncode != 0 or len(answer.stdout.encode()) > job_mailbox.MAX_BYTES:
         raise IdentityError('job mailbox operation unproved')
     if operation == 'submit':
-        if answer.stdout.strip() != 'QUEUED ' + digest:
+        expected = 'CONSUMED ' if consuming else 'QUEUED '
+        if answer.stdout.strip() != expected + digest:
             raise IdentityError('job message was not acknowledged')
         return None
     return job_mailbox.validate(json.loads(answer.stdout), spec, digest)

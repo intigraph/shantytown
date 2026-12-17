@@ -128,15 +128,18 @@ the absolute neutral execution source path ending in
 lock directory and `preflight_repo` to the declared inventory checkout.
 Supply absolute executable argument arrays for these commands.
 
-- `guard` checks the job's signing readiness, operator holds, deployment policy
+- `guard` checks operator holds, deployment policy
   and scoped play eligibility. It receives the dispatcher's limit, tags, ref
   and identity flags. Refuse legacy or bootstrap plays and unknown evidence.
 - Optional `stage` builds or stages the pinned artifact after admission.
 - `verify` is the stated read-only probe. Print a short, non-secret measurement
   before and after. Exit nonzero for an unacceptable result.
 
-The job runs `st agent spawn --run-apply` once. It checks its own Shuttle key
-and guard, measures the baseline, stages if configured, then uses the same
+The job runs `st agent spawn --run-apply` once. The authenticated launcher
+consumes the frozen request under the controller ledger lock before any probe.
+The job uses its existing identity without a separate signing precondition.
+It runs the guard before the baseline and immediately before each stage,
+rehearsal and confirmation. It stages only if configured and uses the same
 dispatcher for rehearsal and confirmation. The dispatcher retains CI, scope,
 locking and rehearsal checks. A failed leg or hold stops the sequence. Report
 the before and after measurements or the blocked step to the lead. Reconcile
@@ -1440,8 +1443,8 @@ The generated worker prompt scopes deployment preflight to the action. Source-on
 edit/test/PR work does not require a per-job Shuttle key: the worker states
 `SKIPPED: per-job Shuttle key check (source-only work)` and continues. An advisory
 `shuttle_run` error is recorded rather than becoming a source-publication gate.
-An actual deploy/apply action still requires its signing key; a missing key remains
-MISSING and the action is refused. Ephemeral jobs cannot perform those actions
+Outside the dedicated scoped apply job, a deployment still requires its signing key; a missing key remains
+MISSING and the action is refused. Source jobs cannot perform those actions
 until the separate signing broker exists. This does not authorize key generation,
 injection, borrowing another identity, or bypassing a publication gate.
 

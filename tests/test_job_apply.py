@@ -1,4 +1,7 @@
+import json
 import os
+import shutil
+import subprocess
 from subprocess import CompletedProcess
 
 import pytest
@@ -6,6 +9,7 @@ import pytest
 from shantytown import cli, config, ephemeral as eph, job_apply as apply, job_launch
 from shantytown.actor_identity import IdentityError
 
+DIGEST = "d" * 64
 SHA = "a" * 40
 SCRIPT = "/opt/manual/scripts/ansible-apply-dispatch.sh"
 
@@ -51,15 +55,27 @@ def test_merged_ref_requires_positive_evidence():
 def spec(tmp_path, monkeypatch):
     monkeypatch.setattr(job_launch, "protected", lambda path: None)
     name = "eph-apply-123abc"
-    key = tmp_path / ".config/shuttle/keys" / (name + ".pk8")
-    key.parent.mkdir(parents=True)
-    key.write_text("fixture")
-    key.chmod(0o600)
-    return dict(home=str(tmp_path), principal=name, request=job_launch.request_fields(request()),
-                uid=os.getuid(), environment={"PATH": "/usr/bin"}, review=None,
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "controller"
+    binding = {"uid": 51001, "sha256": DIGEST}
+    eph.write(root, dict(name=name, job="apply", state=eph.LIVE, uid_binding=binding))
+
+    def submit(argv, **kwargs):
+        assert argv[-3:] == ["submit", name, DIGEST]
+        assert json.loads(kwargs["input"]) == {"kind": "consume-apply"}
+        job_launch.consume_apply(manifest, DIGEST)
+        return CompletedProcess(argv, 0, "CONSUMED " + DIGEST, "")
+
+    monkeypatch.setattr(job_launch, "drop_identity", lambda user: None)
+    monkeypatch.setattr(job_launch.subprocess, "run", submit)
+    manifest = dict(home=str(home), principal=name, request=job_launch.request_fields(request()),
+                controller_root=str(root), controller_uid=os.getuid(),
+                uid=51001, environment={"PATH": "/usr/bin"}, review=None,
                 apply=dict(dispatcher=SCRIPT, lock_dir=str(tmp_path), preflight_repo="/opt/site",
                            identity="scoped", forge_url="https://forge.example",
                            guard=["/opt/check"], verify=["/opt/version", "web"]))
+    return manifest
 
 
 def test_manual_argv_and_recap(spec, monkeypatch):
@@ -72,28 +88,72 @@ def test_manual_argv_and_recap(spec, monkeypatch):
         assert kwargs["env"]["ST_AGENT"] == spec["principal"]
         return CompletedProcess(argv, 0, next(versions) if argv[0] == "/opt/version" else "", "")
     spec["apply"]["stage"] = ["/opt/stage"]
-    assert "v1 -> v2" in apply.run(spec, invoke)
+    assert "v1 -> v2" in apply.run(spec, DIGEST, invoke)
     manual = [SCRIPT, "--limit", "web", "--tags", "http,metrics", "--ref", SHA, "--identity", "scoped"]
     assert [a for a in calls if a[0] == SCRIPT] == [manual + ["--dry-run"], manual + ["--confirm"]]
-    assert [a[0] for a in calls] == ["/opt/check", "/opt/version", "/opt/stage", "/opt/check",
+    assert [a[0] for a in calls] == ["/opt/check", "/opt/version", "/opt/check", "/opt/stage", "/opt/check",
                                       SCRIPT, "/opt/check", SCRIPT, "/opt/version"]
-    with pytest.raises(FileExistsError):
-        apply.run(spec, invoke)
 
 
-def test_legacy_and_missing_key_never_dispatch(spec, tmp_path):
+def test_legacy_never_dispatch(spec):
     spec["apply"]["identity"] = "legacy"
     with pytest.raises(IdentityError, match="scoped"):
-        apply.run(spec, pytest.fail)
-    spec["apply"]["identity"] = "scoped"
-    next(tmp_path.rglob("*.pk8")).unlink()
-    with pytest.raises(eph.Refused, match="MISSING"):
-        apply.run(spec, pytest.fail)
+        apply.run(spec, DIGEST, pytest.fail)
 
 
-@pytest.mark.parametrize("step,rc,message", [(1, 2, "legacy only"), (3, 1, "failure"),
-    (3, 0, "DEPLOY_HELD"), (3, 0, "REFUSED"), (3, 0, "UNSIGNED"), (4, 0, "operator hold"),
-    (5, 75, "unverified"), (6, 1, "wrong version")])
+@pytest.mark.parametrize("stage", [False, True])
+def test_hold_during_baseline(spec, stage):
+    if stage:
+        spec["apply"]["stage"] = ["/opt/stage"]
+    calls = []
+    def invoke(argv, **kwargs):
+        calls.append(argv[0])
+        held = "/opt/version" in calls and argv[0] == "/opt/check"
+        return CompletedProcess(argv, 0, "DEPLOY_HELD" if held else "ok", "")
+    with pytest.raises(eph.Refused, match="DEPLOY_HELD"):
+        apply.run(spec, DIGEST, invoke)
+    assert calls == ["/opt/check", "/opt/version", "/opt/check"]
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed", "uncertain"])
+def test_consumption_survives_confirmation_and_home_cleanup(spec, tmp_path, outcome):
+    root, name = spec["controller_root"], spec["principal"]
+    stale = eph.read(root, name)
+    confirmations = []
+    def invoke(argv, **kwargs):
+        assert eph.read(root, name)["apply_consumed"] == DIGEST
+        if "--confirm" in argv:
+            confirmations.append(argv)
+            if outcome == "uncertain":
+                raise subprocess.TimeoutExpired(argv, 10)
+            if outcome == "failed":
+                return CompletedProcess(argv, 1, "", "")
+        return CompletedProcess(argv, 0, "ok", "")
+    if outcome == "success":
+        apply.run(spec, DIGEST, invoke)
+    else:
+        with pytest.raises(eph.Refused, match="apply (stopped|outcome UNKNOWN)"):
+            apply.run(spec, DIGEST, invoke)
+    shutil.rmtree(spec["home"])
+    (tmp_path / "home").mkdir()
+    eph.write(root, stale)
+    with pytest.raises(IdentityError, match="already consumed"):
+        apply.run(spec, DIGEST, pytest.fail)
+    assert len(confirmations) == 1
+
+
+def test_wrong_binding_never_dispatches(spec):
+    root, name = spec["controller_root"], spec["principal"]
+    rec = eph.read(root, name)
+    rec["uid_binding"]["sha256"] = "e" * 64
+    eph.write(root, rec)
+    with pytest.raises(IdentityError, match="unavailable"):
+        apply.run(spec, DIGEST, pytest.fail)
+
+
+@pytest.mark.parametrize("step,rc,message", [(1, 2, "legacy only"), (4, 1, "failure"),
+    (4, 0, "DEPLOY_HELD"), (4, 0, "REFUSED"), (4, 0, "UNSIGNED"), (5, 0, "operator hold"),
+    (6, 75, "unverified"), (7, 1, "wrong version")])
 def test_terminal_at_first_failure(spec, step, rc, message):
     calls = []
     def invoke(argv, **kwargs):
@@ -102,9 +162,9 @@ def test_terminal_at_first_failure(spec, step, rc, message):
             return CompletedProcess(argv, rc, "", message)
         return CompletedProcess(argv, 0, "ok", "")
     with pytest.raises(eph.Refused):
-        apply.run(spec, invoke)
+        apply.run(spec, DIGEST, invoke)
     assert len(calls) == step
-    if step < 5:
+    if step < 6:
         assert not any("--confirm" in a for a in calls)
 
 
